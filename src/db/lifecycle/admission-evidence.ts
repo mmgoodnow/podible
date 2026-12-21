@@ -16,28 +16,29 @@ import { satisfactoryMovie } from "./video-versions";
 import { requestReads } from "./request-reads";
 
 type Reason = "initial" | "recovery" | "upgrade";
-export type AdmissionJob = Parameters<typeof ensureJob>[1] & {
+type JobRecord = Parameters<typeof ensureJob>[1];
+export interface AdmissionJob extends JobRecord {
   payload?:Parameters<typeof ensureJob>[2];
   previousJobId?:number;
   reviewAssetIds?:number[];
   status?:JobStatus;
   nextRunAt?:string|null;
-};
+}
 export type LatestSelection = (bookId:number,id:string)=>Pick<JobRow,"id"|"status">|undefined;
 export type VideoInput = {reason:Reason;decision?:object} & (
   | {kind:"movie";targetId:number;exclude?:number;requestId?:number}
   | {kind:"tv";requestId:number;episodes?:number[];seasons?:boolean}
 );
-type Book = {kind:"book";bookId:number;formats:readonly BookFormat[];options?:AutoAcquireOptions;
+type Book = {kind:"book";bookId:number;formats:readonly BookFormat[];reason?:"recovery";options?:AutoAcquireOptions;
   performance?:{policy:string;edition:string;existing:number|null;required:boolean;decision:object};
   publication?:{edition:number;release:number};
   selection?:{id:string;parts:readonly {infoHash?:string|null;url:string}[]};job?:AdmissionJob};
-type Ordered = {kind:"items";family:string;requestId:string;userId:number;reason:"initial"|"upgrade";itemIds?:string[];
+type Ordered = {kind:"items";family:string;requestId:string;userId:number;reason:Reason;itemIds?:string[];
   recent?:{workId:string;ids:string[];feed:NonNullable<ItemCommand["feed"]>}};
 export type AdmissionInput = ((Book | VideoInput) & {family?:never}) | Ordered;
 
 type Member = {id:string;format?:string;policyKey?:string;group?:string};
-type Grant = {id:string;key?:number;reason:string;authority?:"independent"|"request";itemIds:readonly string[]};
+type Grant = {id:string;key?:number;authority?:"independent"|"request";itemIds:readonly string[]};
 type Encoding = {
   input:Omit<AdmissionJob,"type">;
   grant:Grant | ((row:{id:number;payload_json:string|null})=>Grant);
@@ -84,16 +85,17 @@ function book(db:Database,command:Book,latest:LatestSelection):Coverage {
   const {bookId,job,publication,performance,selection,options} = command;
   if (job && (job.type!==bookJobs.acquire || job.bookId!==bookId || job.releaseId!=null)) throw Error("Invalid discovery job");
   const formats = new Set(command.formats.length ? command.formats : bookFormats);
+  const scope = bookScope(JSON.stringify(job?.payload ?? options) ?? null);
   const members = [...formats].map(format=>{
     const id = format+":"+bookId;
     return {id,format,policyKey:"default",group:job ? undefined : id};
   });
   return {
-    workId:"book:"+bookId,members,reason:"initial",qualification:shared,
+    workId:"book:"+bookId,members,qualification:shared,
+    reason:command.reason ?? (job?.previousJobId !== undefined ? "recovery" : scope.action),
     facts() {
-      const scope = job && bookScope(JSON.stringify(job.payload) ?? null);
       // A continuation needs a new child to validate and persist its item handoff.
-      const directed = job?.previousJobId !== undefined || scope?.specific || scope?.independent ||
+      const directed = job?.previousJobId !== undefined || scope.specific || scope.independent ||
         publication || selection || directedSearch(options ?? {});
       return {existing:selectionOwner(db,latest,command),
         lookup:{directed:!!directed,pinned:performance ? performance.existing ?? -1 : 0},
@@ -130,7 +132,7 @@ function movie(db:Database,{targetId:target,requestId,reason,exclude,decision}:E
     },
     encode(itemIds) {
       const key = videoKey(db,"movie",target);
-      return {decision,grant:{id:"movie:"+key,key,reason,itemIds},
+      return {decision,grant:{id:"movie:"+key,key,itemIds},
         input:{payload:{acquisitionId:key},idempotencyKey:"movie-acquisition:"+key},
         project(now,json) {
           if (json) recordDecisionReleases(db,"movie",key,json);
@@ -187,7 +189,7 @@ function tv(db:Database,command:Extract<VideoInput,{kind:"tv"}>):Coverage {
     encode(itemIds) {
       const key = videoKey(db,"tv",target,requestId);
       const batchEpisodeIds = itemIds.length ? itemIds.map(item=>Number(item.split(":").at(-1))) : undefined;
-      return {grant:{id:"tv:"+key,key,reason,itemIds},
+      return {grant:{id:"tv:"+key,key,itemIds},
         decision:batchEpisodeIds || decision ? {...decision,batchEpisodeIds,searchGroup} : undefined,
         input:{payload:{acquisitionId:key},idempotencyKey:"tv-acquire:"+key}};
     },
@@ -200,7 +202,7 @@ function ordered(db:Database,{requestId,userId,reason,recent,family,itemIds:subs
     throw Error("Invalid feed coverage");
   const ids = recent?.ids ?? subset ?? itemIds;
   const owned = new Set(itemIds);
-  if ((subset && reason!=="initial") || ids.some(id=>!owned.has(id)))
+  if ((subset && reason==="upgrade") || ids.some(id=>!owned.has(id)))
     throw Error(recent ? "Invalid feed coverage" : "Invalid request coverage");
   return {
     workId,members:ids.map(id=>({id})),reason,
@@ -208,12 +210,12 @@ function ordered(db:Database,{requestId,userId,reason,recent,family,itemIds:subs
     receipt:recent && {prefix:"item-feed:",identity:recent},
     facts(item) {
       const satisfied = new Set<string>();
-      if (reason==="initial") for (const id of ids) if (item(id).active) satisfied.add(id);
-      return {satisfied,lookup:{reason:reason==="initial" ? undefined : reason}};
+      if (reason!=="upgrade") for (const id of ids) if (item(id).active) satisfied.add(id);
+      return {satisfied,lookup:{reason:reason==="upgrade" ? reason : undefined}};
     },
     encode(itemIds) {
       const id = crypto.randomUUID(), feed = recent?.feed;
-      return {grant:{id,reason,itemIds},input:{
+      return {grant:{id,itemIds},input:{
         payload:{v:1,id,workId,action:reason,feed},idempotencyKey:itemJobKey(id,feed)}};
     },
   };

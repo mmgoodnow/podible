@@ -58,25 +58,44 @@ export function approvedItemSource(repo: Copies<"get">,workId:string,acquisition
   if (group?.copies.length) return {workId,acquisitionId,selectedKey,digest:reuseDigest(group)};
 }
 
-// Host ingress, never an RPC accepting user-provided download metadata.
-function retainFeed(repo: Pick<Intake, "releaseInbox">, services:FeedClient, family:string, workId:string, offers:Selection[]) {
-  const releaseIds = offers.map(value=>{
-    const entry = feedEntry.parse({workId,offer:value});
-    if (entry.offer.transfer.clientId!==services.client?.id) throw Error("Foreign seed client");
-    return repo.releaseInbox.retainItemOffer(family,entry.offer.release.provider,entry.offer.release.id,JSON.stringify(entry));
-  });
-  return itemFeed.parse({family,workId,releaseIds:[...new Set(releaseIds)].sort((a,b)=>a-b)});
+// A raw title is evidence only for an unambiguous registered catalog work.
+export function identifyWorks(rows: ReturnType<ReleaseInboxRepo["feedWorks"]>, catalog: ItemFamily["sources"]) {
+  const normalize = (title: string) => title.normalize("NFC").trim().toLowerCase();
+  const byTitle = new Map<string, string | null>();
+  for (const {workId, itemId} of rows) {
+    const display = catalog.display(workId, itemId);
+    if (!display) continue;
+    const title = normalize(display.title);
+    if (title) byTitle.set(title, byTitle.has(title) ? null : workId);
+  }
+  return (title: string) => byTitle.get(normalize(title)) ?? null;
 }
 
-export function enqueueItemMatches(repo: Intake, services: FeedClient, workId: string, offers: Selection[]) {
+// Host ingress, never an RPC accepting user-provided download metadata.
+export function enqueueItemMatches(repo: Intake, services: FeedClient, workId: string | null, offers: Selection[],
+  capture?: {family: string; now: string}) {
   if (!offers.length) return;
   return repo.transaction(() => {
-    const missing = repo.itemJobs.feedRequests(workId);
-    const owner = repo.crossSeed.reuseOwner(workId);
-    if (!owner && !missing.length) return;
-    const binding = familyByStorage(repo.itemJobs.family(workId), services.registrations);
-    if (binding.adapter !== "ordered") throw Error("Unsupported work feed codec");
-    const payload = retainFeed(repo, services, binding.family, workId, offers);
+    const missing = workId === null ? [] : repo.itemJobs.feedRequests(workId);
+    const owner = workId !== null && repo.crossSeed.reuseOwner(workId);
+    if (!capture && !owner && !missing.length) return;
+    const storage = workId === null ? capture?.family : repo.itemJobs.family(opaque.parse(workId));
+    if (!storage) throw Error("Missing feed family");
+    const binding = familyByStorage(storage, services.registrations);
+    if (binding.adapter !== "ordered" || (capture && capture.family !== storage))
+      throw Error("Unsupported work feed codec");
+    const family = binding.family;
+    const now = capture?.now ?? new Date().toISOString();
+    const ids = new Set<number>();
+    for (const value of offers) {
+      const offer = locator.parse(value);
+      if (offer.transfer.clientId !== services.client.id) throw Error("Foreign seed client");
+      const row = repo.releaseInbox.retainItemOffer(family, services.client.id, offer.release.provider,
+        offer.release.id, JSON.stringify({workId, offer}), now);
+      if (!capture || row.inserted) ids.add(row.id);
+    }
+    if (!ids.size || (!owner && !missing.length)) return;
+    const payload = itemFeed.parse({family, workId, releaseIds: [...ids].sort((a,b) => a-b)});
     const itemIds = missing.flatMap(row=>row.ids).sort();
     const batch = itemIds.length ? workBatch.parse({...payload,itemIds}) : null;
     const match = batch && repo.createJob({type:binding.jobs.feed,payload:batch,

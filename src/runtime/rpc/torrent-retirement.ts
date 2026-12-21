@@ -1,9 +1,10 @@
+import { stateReads, stewardshipReads } from "./shared-inputs";
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
-import { settings } from "../persistence/accounts";
 import { bookTorrents, testRequests } from "../persistence/books";
 import { registrations, retention } from "../persistence/lifecycle";
-import { readStewardshipInventory, readStewardshipTitles, readTorrentRetirementConsumers } from "../persistence/queries";
+import { readTorrentRetirementConsumers } from "../persistence/queries";
 import { crossSeed, reuse } from "../persistence/transfers";
 import { movies, tv } from "../persistence/video";
 import type { output } from "zod";
@@ -15,52 +16,22 @@ import { torrentRetirementRouter } from "../../rpc/torrent-retirement-router";
 import { bind } from "./binding";
 
 export function bindings(db: Database, jobs: JobStore, adapters: TorrentRetirementAdapters = {}) {
-  const config = settings(db);
-  const books = bookTorrents(db);
-  const history = testRequests(db, jobs);
-  const journal = registrations(db, jobs.writeFence(db));
-  const presence = retention(db);
-  const seeds = crossSeed(db);
-  const film = movies(db);
-  const shows = tv(db);
   const inventory = {
-    transaction: jobs.transaction.bind(jobs),
-    getJobStatus: jobs.getJobStatus.bind(jobs),
-    readSettings: config.readSettings.bind(config),
-    getJsonState: config.getJsonState.bind(config),
+    ...methods(jobs, "transaction", "getJobStatus"),
+    ...stateReads(db),
     readTorrentRetirementConsumers: readTorrentRetirementConsumers(db),
-    readStewardshipInventory: readStewardshipInventory(db),
-    readStewardshipTitles: readStewardshipTitles(db),
+    ...stewardshipReads(db),
     reuseTorrent: reuse(db, jobs).reuseTorrent,
-    registrations: {
-      state: journal.state.bind(journal),
-      claim: journal.claim.bind(journal),
-      finish: journal.finish.bind(journal),
-      review: journal.review.bind(journal),
-      intent: journal.intent.bind(journal),
-      pendingIntents: journal.pendingIntents.bind(journal),
-      bindingOperation: journal.bindingOperation.bind(journal),
-      plan: journal.plan.bind(journal),
-      advance: journal.advance.bind(journal),
-    },
-    bookTorrents: { get: books.get.bind(books) },
-    testRequests: { historicalLinks: history.historicalLinks.bind(history) },
-    movies: { torrent: film.torrent.bind(film) },
-    tv: {
-      packRetirementNomination: shows.packRetirementNomination.bind(shows),
-      target: shows.target.bind(shows),
-      publicationAcquisitionId: shows.publicationAcquisitionId.bind(shows),
-      requestById: shows.requestById.bind(shows),
-      wantedEpisodeIds: shows.wantedEpisodeIds.bind(shows),
-      entry: shows.entry.bind(shows),
-      activeEpisodes: shows.activeEpisodes.bind(shows),
-      version: shows.version.bind(shows),
-      acquisition: shows.acquisition.bind(shows),
-      downloadBindings: shows.downloadBindings.bind(shows),
-      versionDownloads: shows.versionDownloads.bind(shows),
-    },
-    retention: { get: presence.get.bind(presence) },
-    crossSeed: { registrationOwner: seeds.registrationOwner.bind(seeds) },
+    registrations: methods(registrations(db, jobs.writeFence(db)), "state", "claim", "finish", "review", "intent", "pendingIntents",
+        "bindingOperation", "plan", "advance"),
+    bookTorrents: methods(bookTorrents(db), "get"),
+    testRequests: methods(testRequests(db, jobs), "historicalLinks"),
+    movies: methods(movies(db), "torrent"),
+    tv: methods(tv(db), "packRetirementNomination", "target", "publicationAcquisitionId", "requestById",
+        "wantedEpisodeIds", "entry", "activeEpisodes", "version", "acquisition", "downloadBindings",
+        "versionDownloads"),
+    retention: methods(retention(db), "get"),
+    crossSeed: methods(crossSeed(db), "registrationOwner"),
   };
   const service = new TorrentRetirement(inventory, {
     ...adapters,

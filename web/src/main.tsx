@@ -13,9 +13,10 @@ import { RetentionAudit } from "./retention";
 import { SettingsPage, UsersPage, OpsPage } from "./admin";
 import { ReleaseFeedPage } from "./release-feed";
 import { LoginScreen } from "./auth";
-import { Catalog, BookCollection } from "./books";
+import { Catalog } from "./library-search";
+import { BookCollection } from "./books";
 import { BookDetail } from "./book-detail";
-import { UnifiedLibrary } from "./home";
+import { Requests, UnifiedLibrary } from "./home";
 import { TvDetail, TvLibraryDetail, TvRequestDetail } from "./tv";
 import { RecoveryPage } from "./recovery";
 import { TvRetentionAudit, type TvRetentionClient } from "./tv-retention";
@@ -23,9 +24,7 @@ import { TorrentRetirementStatus } from "./torrent-retirement";
 import { StewardshipPage } from "./stewardship";
 import type { StewardshipPanelApi } from "../../src/media/torrent-stewardship-types";
 import {
-  MovieSearch,
   MovieDetail,
-  MovieRequests,
   MovieRequestDetail,
   MovieCredits,
 } from "./movies";
@@ -178,14 +177,14 @@ function ActorLibrary({ isAdmin, initialLibrary }: {
         ) : /^\/movies\/\d+$/.test(route) ? (
           <MovieDetail key={route} tmdbId={Number(route.split("/").at(-1))} />
         ) : route === "/movies" ? (
-          <MovieSearch />
+          <Catalog movies />
         ) : /^\/requests\/\d+$/.test(route) ? (
           <MovieRequestDetail
             key={route}
             requestId={Number(route.split("/").at(-1))}
           />
         ) : route === "/requests" ? (
-          <MovieRequests />
+          <Requests />
         ) : /^\/book\/\d+$/.test(route) ? (
           <BookDetail
             key={route}

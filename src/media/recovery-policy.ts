@@ -78,7 +78,8 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
       if (!Number.isSafeInteger(bookId) || (format !== "audio" && format !== "ebook") ||
           members.some(m => m.format !== format) || !members.some(m => m.item === base) || members.length > 2)
         throw Error("Unknown book policy");
-      return [{kind:"book", bookId, formats:[format], performance:specific && performance(bookId,specific.policy)}];
+      return [{kind:"book", bookId, formats:[format], reason:"recovery",
+        performance:specific && performance(bookId,specific.policy)}];
     },
   },
   movie: {
@@ -136,7 +137,7 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
         batch.itemIds.push(item);
         batches.set(claim.id,batch);
       }
-      return [...batches].map(([requestId,batch]) => ({kind:"items",family,requestId,...batch,reason:"initial"}));
+      return [...batches].map(([requestId,batch]) => ({kind:"items",family,requestId,...batch,reason:"recovery"}));
     },
   },
 };

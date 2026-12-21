@@ -36,8 +36,8 @@ test("the same typed registrations resolve catalog evidence in both hosts withou
   expect(worker.itemServices!.registrations).toBe(registrations);
   const catalogs: FamilyProviders<Work> = {
     book: entry => entry.policy.catalog(1, entry.formats),
-    movie: entry => entry.policy.catalog(2, 3),
-    tv: entry => entry.policy.catalog(4, { targetId: 5, episodeIds: [6, 7] }),
+    movie: entry => entry.policy.catalog(2, { targetId: 3, policyKey: "hd" }),
+    tv: entry => entry.policy.catalog(4, { targetId: 5, policyKey: "hd", episodeIds: [6, 7] }),
     ordered: entry => entry.policy.catalog(album.catalogId, { workId, items: tracks }),
   };
   for (const entry of registrations) {

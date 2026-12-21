@@ -26,15 +26,7 @@ type ImportResult = {
   linkedFiles: string[];
 };
 
-export type ImportInspectionFile = {
-  sourcePath: string;
-  relativePath: string;
-  ext: string;
-  size: number;
-  mtimeMs: number;
-  supportedAudio: boolean;
-  supportedEbook: boolean;
-};
+export type ImportInspectionFile = import("zod").output<typeof import("../book-contracts").importInspectionFileSchema>;
 
 export async function manualBookSource(root:string, media:MediaType, selected?:string[]) {
   const basePath = path.resolve(root);

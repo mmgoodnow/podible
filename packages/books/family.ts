@@ -36,7 +36,7 @@ export const bookFamily = {
   family: "book",
   catalog(bookId: string | number, formats: readonly Format[]) {
     return { workId: "book:" + bookId, items: formats.map(media => ({
-      id: media + ":" + Number(bookId), format: media, policyKey: media,
+      id: media + ":" + Number(bookId), format: media, policyKey: "default",
     })) };
   },
   rank(scope: ItemScope, offers: readonly { id: string }[], evidence: Ranking) {

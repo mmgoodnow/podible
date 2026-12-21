@@ -15,7 +15,7 @@ import { workerInvoker } from "../../src/worker/invoker";
 import { tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { model } from "../fixtures/model";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { fixture, fn, methods, policy, secret, type Inspect, type workerSweep } from "./application-worker-probe";
+import { fixture, fn, methods, policy, secret, selectionGrant, type Inspect, type workerSweep } from "./application-worker-probe";
 
 type Sweep = ReturnType<typeof workerSweep>;
 const novel = { title: "A complete book", author: "Author" };
@@ -28,7 +28,6 @@ const managed = {
 };
 const progress = {
   ...methods("active", "release", "transaction", "imported", "grant", "transfer", "wanted", "observe"),
-  rankings: methods("read", "save"),
   journal: methods("validateSubscription", "registration", "selection", "attached"),
 };
 
@@ -100,8 +99,8 @@ async function acquire(sweep: Sweep, fixed: boolean) {
     },
   };
   const grants = {
-    family: policy("book"),
-    ...methods("active", "book", "log", "transaction", "settle", "release", "history", "register", "failPart"),
+    family: policy("book"), ...selectionGrant,
+    ...methods("active", "book", "log", "transaction", "settle", "release", "register", "failPart"),
     progress, releaseHealth: { isOfferBlocked: fn }, generation: repo.jobs.jobExecutionGeneration(id),
     requiresDemand: !fixed, customModel: !fixed, editionPreference: "",
     files: { ...publisher, ...managed, blocked: fn, upgrade: fn, freshReview: fixed },
@@ -276,7 +275,7 @@ async function publish(sweep: Sweep, local: boolean) {
       },
     },
     grants: {
-      family: policy("book"),
+      family: policy("book"), scope: fn,
       rejection: {
         ...methods("transaction", "reject", "cancel"),
         ...(!local && { demand: methods("automatic", "requested"), reacquire: fn }),

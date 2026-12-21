@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminMutation, adminQuery } from "./framework";
 import {
   emptyParamsSchema,
   importInspectionFileSchema,
@@ -14,39 +14,30 @@ import {
 } from "./schemas";
 
 export const importRouter = defineRouter({
-  reconcile: defineMethod({
-    auth: "admin",
-    summary: "Queue reconcile job for downloaded releases missing assets.",
-    paramsSchema: emptyParamsSchema,
-    resultSchema: jobIdResultSchema,
-  }),
+  reconcile: defineMethod(adminMutation, "Queue reconcile job for downloaded releases missing assets.",
+    emptyParamsSchema, jobIdResultSchema),
 
-  inspect: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "Inspect a local path and list candidate import files.",
-    paramsSchema: emptyParamsSchema.extend({
+  inspect: defineMethod(adminQuery, "Inspect a local path and list candidate import files.",
+    emptyParamsSchema.extend({
       path: nonEmptyStringSchema,
     }),
-    resultSchema: z.object({
+    z.object({
       path: z.string(),
       files: z.array(importInspectionFileSchema),
-    }),
-  }),
+    })
+  ),
 
-  manual: defineMethod({
-    auth: "admin",
-    summary: "Queue a local book import with a fixed file selection.",
-    paramsSchema: emptyParamsSchema.extend({
+  manual: defineMethod(adminMutation, "Queue a local book import with a fixed file selection.",
+    emptyParamsSchema.extend({
       bookId: positiveIntSchema,
       mediaType: mediaSchema,
       path: nonEmptyStringSchema,
       selectedPaths: optionalStringArraySchema,
       title: optionalStringSchema,
     }),
-    resultSchema: z.object({
+    z.object({
       release: releaseRowSchema,
       jobId: positiveIntSchema,
-    }),
-  }),
+    })
+  ),
 });

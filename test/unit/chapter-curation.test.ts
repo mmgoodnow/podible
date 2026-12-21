@@ -5,11 +5,9 @@ import {
   assessEmbeddedAudioChaptersForCuration,
   getEmbeddedAudioChapters,
   getEpubNodeText,
-  getEpubStructure,
   getTranscriptWindowFromContext,
   embeddedNodeBoundaryHasTranscriptEvidence,
   findEmbeddedNodeBoundaryCandidate,
-  findFulcrumCandidates,
   findSpokenHeadingBoundaryCandidate,
   findOpeningInteriorStartCandidate,
   findPartialOpenerBoundaryCandidate,
@@ -29,16 +27,13 @@ import {
   chooseResearchBoundaryCandidate,
   createNodeBoundaryCuratorAgent,
   createRootCurationSpan,
-  rankTargetBoundaries,
   resolveNodeBoundaryChapters,
   researchEpubBoundary,
   searchEpubText,
   submitChapterPlan,
   validateNodeBoundary,
-  validateFulcrumSplit,
   validateAudibleEpubNodeSelection,
   type ChapterCurationContext,
-  type ChapterCurationSpan,
   type ChapterCurationTargetBoundary,
   type ChapterCurationTiming,
   type NodeBoundaryCurationReport,
@@ -334,24 +329,13 @@ describe("chapter curation tools", () => {
     expect(result.bestEarlyCuratedNodeOpeningOverlap).toBeGreaterThanOrEqual(0.3);
   });
 
-  test("getEpubStructure exposes ordered EPUB nodes with rough position data", () => {
-    const result = getEpubStructure(ctx());
-    expect(result.book.title).toBe("Test Book");
-    expect(result.totalWordCount).toBe(16);
-    expect(result.nodes).toHaveLength(2);
-    expect(result.nodes[0]).toMatchObject({
-      id: "front",
-      title: "Prologue",
-      startRatio: 0,
-      endRatio: 0.25,
-    });
-    expect(result.nodes[1]).toMatchObject({
-      id: "chapter-1",
-      title: "Chapter 1",
-      startRatio: 0.25,
-      endRatio: 1,
-      firstWords: "The first real chapter",
-    });
+  test("assigned EPUB nodes retain order and opener text across the chapter boundary", () => {
+    const context = ctx();
+    const nodes = nodeBoundaryTargets(context).map(target => getEpubNodeText(context, target));
+    expect(nodes).toMatchObject([
+      { index: 0, id: "front", title: "Prologue", text: "Once upon a time" },
+      { index: 1, id: "chapter-1", title: "Chapter 1", text: "The first real chapter" },
+    ]);
   });
 
   test("applyAudibleEpubNodeSelection filters non-audio EPUB front matter", () => {
@@ -900,81 +884,6 @@ describe("chapter curation tools", () => {
     });
   });
 
-  test("findFulcrumCandidates searches middle EPUB opener prose and ranks by position", () => {
-    const entries = Array.from({ length: 5 }, (_, index) =>
-      epubEntry({
-        id: `chapter-${index + 1}`,
-        title: `Chapter ${index + 1}`,
-        href: `chapter${index + 1}.xhtml`,
-        wordCount: 10,
-        cumulativeWords: (index + 1) * 10,
-        cumulativeRatio: (index + 1) / 5,
-        words:
-          index === 2
-            ? [word("Helldiver"), word("opened"), word("beneath"), word("Mars"), word("with"), word("furnace"), word("smoke")]
-            : [word("Ordinary"), word("chapter"), word(String(index + 1))],
-      })
-    );
-    const context = ctx({
-      durationMs: 500_000,
-      manifestation: manifestation({ duration_ms: 500_000 }),
-      epubEntries: entries,
-      transcript: transcriptWith("Helldiver opened beneath Mars with furnace smoke and iron rain", 205_000, 212_000),
-    });
-
-    const result = findFulcrumCandidates(context, createRootCurationSpan(context), {
-      candidateNodeCount: 3,
-      searchRadiusSeconds: 120,
-    });
-
-    expect(result.candidates[0]).toMatchObject({
-      epubNodeId: "chapter-3",
-      title: "Chapter 3",
-    });
-    expect(result.candidates[0]?.startTime).toBeGreaterThanOrEqual(205);
-    expect(result.candidates[0]?.ratioDistance).toBeLessThan(0.05);
-    expect(result.candidates[0]?.boundaryScore).toBeGreaterThanOrEqual(0.35);
-  });
-
-  test("findFulcrumCandidates rejects windows that continue opener tokens from pre-roll", () => {
-    const entries = Array.from({ length: 5 }, (_, index) =>
-      epubEntry({
-        id: `chapter-${index + 1}`,
-        title: `Chapter ${index + 1}`,
-        href: `chapter${index + 1}.xhtml`,
-        wordCount: 10,
-        cumulativeWords: (index + 1) * 10,
-        cumulativeRatio: (index + 1) / 5,
-        words:
-          index === 2
-            ? [word("Helldiver"), word("opened"), word("beneath"), word("Mars"), word("with"), word("furnace"), word("smoke")]
-            : [word("Ordinary"), word("chapter"), word(String(index + 1))],
-      })
-    );
-    const context = ctx({
-      durationMs: 500_000,
-      manifestation: manifestation({ duration_ms: 500_000 }),
-      epubEntries: entries,
-      transcript: {
-        version: "test",
-        text: "Helldiver opened beneath Mars with furnace smoke. opened beneath Mars with furnace smoke and iron rain",
-        words: [
-          ...transcriptWith("Helldiver opened beneath Mars with furnace smoke", 198_000, 203_000).words,
-          ...transcriptWith("opened beneath Mars with furnace smoke and iron rain", 205_000, 212_000).words,
-        ],
-        utterances: [],
-      },
-    });
-
-    const result = findFulcrumCandidates(context, createRootCurationSpan(context), {
-      nodeIds: ["chapter-3"],
-      searchRadiusSeconds: 120,
-    });
-
-    expect(result.candidates[0]?.startTime).toBeLessThan(205);
-    expect(result.candidates.every((candidate) => candidate.startTime !== 205)).toBe(true);
-  });
-
   test("researchEpubBoundary returns rare opener phrases with reverse-checked transcript hits", async () => {
     const context = ctx({
       durationMs: 120_000,
@@ -1310,7 +1219,13 @@ describe("chapter curation tools", () => {
   });
 
   test("estimateTimestampFromEpubPosition maps EPUB word position onto duration", () => {
-    const result = estimateTimestampFromEpubPosition(ctx(), { epubNodeId: "chapter-1" });
+    const context = ctx();
+    expect(estimateTimestampFromEpubPosition(context, { epubNodeId: "front" })).toMatchObject({
+      estimatedStartTime: 0,
+      estimatedEndTime: 30,
+      basis: { startRatio: 0, endRatio: 0.25 },
+    });
+    const result = estimateTimestampFromEpubPosition(context, { epubNodeId: "chapter-1" });
     expect(result).toMatchObject({
       epubNodeId: "chapter-1",
       title: "Chapter 1",
@@ -1464,7 +1379,7 @@ describe("chapter curation tools", () => {
     expect(malformed.isFinalOutput).toBe(false);
   });
 
-  test("validateFulcrumSplit accepts a transcript-backed internal boundary", async () => {
+  test("validateNodeBoundary accepts a transcript-backed internal boundary", async () => {
     const context = ctx({
       durationMs: 600_000,
       manifestation: manifestation({ duration_ms: 600_000 }),
@@ -1481,7 +1396,7 @@ describe("chapter curation tools", () => {
       ],
       transcript: transcriptWith("Chapter 1 Helldiver The first thing you should know about me", 180_000, 186_000),
     });
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-1",
       title: "Chapter 1: Helldiver",
@@ -1493,7 +1408,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.targetEpub.headText).toContain("Helldiver");
   });
 
-  test("validateFulcrumSplit treats unspoken EPUB chapter titles as optional", async () => {
+  test("validateNodeBoundary treats unspoken EPUB chapter titles as optional", async () => {
     const context = ctx({
       durationMs: 600_000,
       manifestation: manifestation({ duration_ms: 600_000 }),
@@ -1542,7 +1457,7 @@ describe("chapter curation tools", () => {
       },
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-2",
       title: "Chapter 2: Antonia",
@@ -1556,7 +1471,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.transcriptAfter.startsWith("I passed this test")).toBe(true);
   });
 
-  test("validateFulcrumSplit accepts body opener prefix despite later ASR drift", async () => {
+  test("validateNodeBoundary accepts body opener prefix despite later ASR drift", async () => {
     const context = ctx({
       durationMs: 3_000_000,
       manifestation: manifestation({ duration_ms: 3_000_000 }),
@@ -1618,7 +1533,7 @@ describe("chapter curation tools", () => {
       },
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-2",
       title: "Chapter 2: The Township",
@@ -1631,7 +1546,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.targetEpub.bodyHeadText?.startsWith("My suit")).toBe(true);
   });
 
-  test("validateFulcrumSplit splits boundary audit text with word timings inside an utterance", async () => {
+  test("validateNodeBoundary splits boundary audit text with word timings inside an utterance", async () => {
     const context = ctx({
       durationMs: 600_000,
       manifestation: manifestation({ duration_ms: 600_000 }),
@@ -1674,7 +1589,7 @@ describe("chapter curation tools", () => {
       },
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-2",
       title: "Chapter 2",
@@ -1691,7 +1606,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.boundaryWords?.nearestCleanBoundaryTimes).toContain(180);
   });
 
-  test("validateFulcrumSplit exposes containing words when a proposed split lands inside a word", async () => {
+  test("validateNodeBoundary exposes containing words when a proposed split lands inside a word", async () => {
     const context = ctx({
       durationMs: 600_000,
       manifestation: manifestation({ duration_ms: 600_000 }),
@@ -1730,7 +1645,7 @@ describe("chapter curation tools", () => {
       },
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-2",
       title: "Chapter 2",
@@ -1748,7 +1663,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.boundaryWords?.nearestCleanBoundaryTimes).toEqual(expect.arrayContaining([180, 180.8]));
   });
 
-  test("validateFulcrumSplit marks utterance precision when word timings are unavailable", async () => {
+  test("validateNodeBoundary marks utterance precision when word timings are unavailable", async () => {
     const context = ctx({
       durationMs: 600_000,
       manifestation: manifestation({ duration_ms: 600_000 }),
@@ -1776,7 +1691,7 @@ describe("chapter curation tools", () => {
       },
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-2",
       title: "Chapter 2",
@@ -1790,7 +1705,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.transcriptAfter).toContain("tail tail chapter twelve head head");
   });
 
-  test("validateFulcrumSplit defers title-only evidence to the boundary judge", async () => {
+  test("validateNodeBoundary defers title-only evidence to the boundary judge", async () => {
     const context = ctx({
       durationMs: 600_000,
       manifestation: manifestation({ duration_ms: 600_000 }),
@@ -1807,7 +1722,7 @@ describe("chapter curation tools", () => {
       ],
       transcript: transcriptWith("Chapter 1 Helldiver Gold Mars", 180_000, 183_000),
     });
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-1",
       title: "Chapter 1: Helldiver Gold Mars",
@@ -1819,29 +1734,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.targetEpub.bodyHeadText).toBe("Helldiver The first thing you should know");
   });
 
-  test("validateFulcrumSplit rejects timestamps too close to span edges", async () => {
-    const context = ctx({
-      durationMs: 600_000,
-      manifestation: manifestation({ duration_ms: 600_000 }),
-      epubEntries: [
-        epubEntry({ id: "front", title: "Prologue", cumulativeRatio: 0.2, cumulativeWords: 4 }),
-        epubEntry({ id: "chapter-1", title: "Chapter 1", cumulativeRatio: 0.6, cumulativeWords: 16 }),
-        epubEntry({ id: "chapter-2", title: "Chapter 2", cumulativeRatio: 1, cumulativeWords: 24 }),
-      ],
-      transcript: transcriptWith("Chapter one Once upon a time", 30_000, 34_000),
-    });
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
-      spanPath: "root",
-      epubNodeId: "chapter-1",
-      title: "Chapter 1",
-      startTime: 30,
-    });
-    expect(result.accepted).toBe(false);
-    if (result.accepted) throw new Error("expected rejection");
-    expect(result.errors.join("\n")).toContain("too close");
-  });
-
-  test("validateFulcrumSplit allows the only assigned boundary near a small span edge", async () => {
+  test("validateNodeBoundary allows the only assigned boundary near a small span edge", async () => {
     const context = ctx({
       durationMs: 213_120,
       manifestation: manifestation({ duration_ms: 213_120 }),
@@ -1868,9 +1761,8 @@ describe("chapter curation tools", () => {
       transcript: transcriptWith("Before the new part Part 1 Slave There is flower", 0, 213_120),
     });
 
-    const result = await validateFulcrumSplit(
+    const result = await validateNodeBoundary(
       context,
-      createRootCurationSpan(context),
       {
         spanPath: "root",
         epubNodeId: "part-1",
@@ -1878,6 +1770,7 @@ describe("chapter curation tools", () => {
         startTime: 196.08,
       },
       {
+        span: createRootCurationSpan(context),
         targetBoundary: {
           epubNodeId: "part-1",
           epubIndex: 1,
@@ -1892,7 +1785,7 @@ describe("chapter curation tools", () => {
     if (!result.accepted) throw new Error(result.errors.join("\n"));
   });
 
-  test("validateFulcrumSplit accepts non-middle assigned targets", async () => {
+  test("validateNodeBoundary accepts non-middle assigned targets", async () => {
     const entries = Array.from({ length: 10 }, (_, index) =>
       epubEntry({
         id: `chapter-${index + 1}`,
@@ -1914,7 +1807,7 @@ describe("chapter curation tools", () => {
       transcript: transcriptWith("Helldiver opened beneath Mars with furnace smoke", 1_000_000, 1_006_000),
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-2",
       title: "Chapter 2",
@@ -1925,7 +1818,7 @@ describe("chapter curation tools", () => {
     if (!result.accepted) throw new Error(result.errors.join("\n"));
   });
 
-  test("validateFulcrumSplit defers accidental generic-token overlap to the boundary judge", async () => {
+  test("validateNodeBoundary defers accidental generic-token overlap to the boundary judge", async () => {
     const context = ctx({
       durationMs: 1_000_000,
       manifestation: manifestation({ duration_ms: 1_000_000 }),
@@ -1951,7 +1844,7 @@ describe("chapter curation tools", () => {
       },
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "part-3",
       title: "Part III: Gold",
@@ -1964,7 +1857,7 @@ describe("chapter curation tools", () => {
     expect(result.audit.boundaryComparison.targetEpub.headText).toContain("slingblade");
   });
 
-  test("validateFulcrumSplit defers pre-boundary context to the boundary judge", async () => {
+  test("validateNodeBoundary defers pre-boundary context to the boundary judge", async () => {
     const openerWords = [
       "Northwoods",
       "agony",
@@ -2010,7 +1903,7 @@ describe("chapter curation tools", () => {
       },
     });
 
-    const result = await validateFulcrumSplit(context, createRootCurationSpan(context), {
+    const result = await validateNodeBoundary(context, {
       spanPath: "root",
       epubNodeId: "chapter-target",
       title: "Chapter Target",
@@ -2809,56 +2702,4 @@ describe("chapter curation tools", () => {
 
     expect(candidate).toBeNull();
   });
-
-  test("rankTargetBoundaries ranks by closeness to span midpoint, not word count", () => {
-    const context = ctx({
-      durationMs: 500_000,
-      manifestation: manifestation({ duration_ms: 500_000 }),
-      epubEntries: [
-        epubEntry({ id: "ch-0", title: "Chapter 0", cumulativeRatio: 0.1, cumulativeWords: 10 }),
-        epubEntry({ id: "ch-1", title: "Chapter 1", cumulativeRatio: 0.2, cumulativeWords: 20 }),
-        epubEntry({ id: "ch-2", title: "Chapter 2", cumulativeRatio: 0.5, cumulativeWords: 50 }),
-        epubEntry({ id: "ch-3", title: "Chapter 3", cumulativeRatio: 0.8, cumulativeWords: 80 }),
-        epubEntry({ id: "ch-4", title: "Chapter 4", cumulativeRatio: 1.0, cumulativeWords: 100 }),
-      ],
-    });
-    const span = createRootCurationSpan(context);
-    const ranked = rankTargetBoundaries(context, span);
-
-    // ch-2 is at local node ratio 0.4 (2/5), ch-3 at 0.6 — both equidistant from 0.5 by node count;
-    // ch-2 wins on epubIndex tiebreak. ch-1 (0.2) and ch-3 (0.6) are next, then ch-4 (0.8).
-    expect(ranked.map((t) => t.epubNodeId)).toEqual(["ch-2", "ch-3", "ch-1", "ch-4"]);
-    expect(ranked[0]?.localNodeRatio).toBe(0.4);
-  });
-
-  test("rankTargetBoundaries next entry is a valid fallback when primary target fails", () => {
-    // Verifies that on max-turns the retry loop can pick rankedTargets[1] as an adjacent
-    // boundary that still meaningfully splits the span.
-    const context = ctx({
-      durationMs: 500_000,
-      manifestation: manifestation({ duration_ms: 500_000 }),
-      epubEntries: [
-        epubEntry({ id: "ch-0", title: "Chapter 0", cumulativeRatio: 0.2, cumulativeWords: 20 }),
-        epubEntry({ id: "ch-1", title: "Chapter 1", cumulativeRatio: 0.4, cumulativeWords: 40 }),
-        epubEntry({ id: "ch-2", title: "Chapter 2", cumulativeRatio: 0.6, cumulativeWords: 60 }),
-        epubEntry({ id: "ch-3", title: "Chapter 3", cumulativeRatio: 0.8, cumulativeWords: 80 }),
-        epubEntry({ id: "ch-4", title: "Chapter 4", cumulativeRatio: 1.0, cumulativeWords: 100 }),
-      ],
-    });
-    const span = createRootCurationSpan(context);
-    const ranked = rankTargetBoundaries(context, span);
-
-    // Primary target is the midpoint node; fallback is its nearest neighbor.
-    const primary = ranked[0]!;
-    const fallback = ranked[1]!;
-    expect(primary.epubNodeId).toBe("ch-2");
-    // Fallback is a real internal boundary — distinct from primary and still splits the span.
-    expect(fallback.epubNodeId).not.toBe(primary.epubNodeId);
-    expect(fallback.epubIndex).toBeGreaterThan(span.epubStartIndex);
-    expect(fallback.epubIndex).toBeLessThanOrEqual(span.epubEndIndex);
-    // Fallback expected time is plausible (within the span).
-    expect(fallback.expectedStartTime).toBeGreaterThan(span.startTime);
-    expect(fallback.expectedStartTime).toBeLessThan(span.endTime);
-  });
-
 });

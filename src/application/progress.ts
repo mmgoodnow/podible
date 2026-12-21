@@ -17,19 +17,7 @@ export function distinctReadings(parts: Part[]) {
   return [...readings.values()];
 }
 
-type DownloadProgress = {
-  bytesDone: number | null;
-  sizeBytes: number | null;
-  leftBytes: number | null;
-  downRate: number | null;
-  fraction: number | null;
-  percent: number | null;
-};
-
-export type DownloadRpcView = Download & {
-  fullPseudoProgress: number;
-  downloadProgress?: DownloadProgress;
-};
+export type DownloadRpcView = import("zod").output<typeof import("../book-contracts").downloadRpcViewSchema>;
 
 export async function enrichDownload(
   download: Download,

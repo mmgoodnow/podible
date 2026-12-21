@@ -1,5 +1,6 @@
-import { defineMethod, defineRouter } from "./framework";
-import { downloadRpcViewSchema, emptyParamsSchema, jobRowSchema, positiveIntSchema } from "./schemas";
+import { defineMethod, defineRouter, adminMutation, adminQuery } from "./framework";
+import { downloadRpcViewSchema, emptyParamsSchema, positiveIntSchema } from "./schemas";
+import { jobResult } from "./job-schemas";
 import { z } from "zod";
 
 const selector = emptyParamsSchema.extend({
@@ -8,30 +9,16 @@ const selector = emptyParamsSchema.extend({
 }).refine(input => input.jobId !== undefined || input.contributionId !== undefined);
 
 export const downloadsRouter = defineRouter({
-  list: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "List download jobs with release status/progress.",
-    paramsSchema: emptyParamsSchema,
-    resultSchema: z.object({
+  list: defineMethod(adminQuery, "List download jobs with release status/progress.",
+    emptyParamsSchema,
+    z.object({
       downloads: z.array(downloadRpcViewSchema),
-    }),
-  }),
+    })
+  ),
 
-  get: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "Get one download job with live progress if active.",
-    paramsSchema: selector,
-    resultSchema: downloadRpcViewSchema,
-  }),
+  get: defineMethod(adminQuery, "Get one download job with live progress if active.",
+    selector, downloadRpcViewSchema),
 
-  retry: defineMethod({
-    auth: "admin",
-    summary: "Retry the current owner of a download contribution.",
-    paramsSchema: selector,
-    resultSchema: z.object({
-      job: jobRowSchema,
-    }),
-  }),
+  retry: defineMethod(adminMutation, "Retry the current owner of a download contribution.",
+    selector, jobResult),
 });

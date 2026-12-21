@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import { familyIdentity } from "@podible/application/formats";
 import { defaultSettings } from "@podible/application/settings";
@@ -30,7 +31,7 @@ import { bookDownloadClient } from "../../media/book-torrents";
 import { libraryRouter, releasesRouter } from "../../rpc/library-router";
 import { torznabResultSchema } from "../../rpc/schemas";
 import { readBookTransfers } from "../acquisition-transfer";
-import { bind, bindPrivate, type RpcServices } from "./binding";
+import { bind, bindFields, bindPrivate, type RpcServices } from "./binding";
 import { viewerIdentity } from "./viewer";
 
 function readProgress(reads: Parameters<typeof readBookTransfers>[0], inspection: Parameters<typeof bookDownloadClient>[0],
@@ -114,38 +115,28 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
   const analysis = chapters(db);
   const releases = bookReleases(db);
   const forBook = releases.forBook.bind(releases);
-  const transaction = jobs.transaction.bind(jobs);
-  const admit = jobs.admit.bind(jobs);
-  const createJob = jobs.createJob.bind(jobs);
-  const listJobsByType = jobs.listJobsByType.bind(jobs);
+  const { transaction, admit, createJob, listJobsByType } = methods(jobs, "transaction", "admit", "createJob", "listJobsByType");
   const selection = selectionWrites(db, jobs);
   const inspection = downloadBindings(db);
   const transfers = { activeBookDownloads: jobs.activeBookDownloads.bind(jobs),
     bookReleases: inspection.bookReleases, bookTorrents: { get: inspection.bookTorrents.get } };
   const transcript = {
-    assets: { editions: assets.editions.bind(assets), getAssetFiles: assets.getAssetFiles.bind(assets) },
-    chapters: { analysis: analysis.analysis.bind(analysis), transcript: analysis.transcript.bind(analysis) },
+    assets: methods(assets, "editions", "getAssetFiles"),
+    chapters: methods(analysis, "analysis", "transcript"),
     findQueuedOrRunningJobByManifestation: jobs.findQueuedOrRunningJobByManifestation.bind(jobs),
   };
   const hydration = {
     transaction, createJob, listJobsByType, getSettings: config.ensureSettings.bind(config),
-    catalog: {
-      getBookRow: catalog.getBookRow.bind(catalog),
-      getBookMetadata: catalog.getBookMetadata.bind(catalog),
-      updateBookMetadata: catalog.updateBookMetadata.bind(catalog),
-    },
+    catalog: methods(catalog, "getBookRow", "getBookMetadata", "updateBookMetadata"),
   };
   const requests = testRequests(db, jobs);
   const creation = {
     ...hydration, admit,
-    testRequests: { mark: requests.mark.bind(requests), adopt: requests.adopt.bind(requests) },
+    testRequests: methods(requests, "mark", "adopt"),
     catalog: {
       ...hydration.catalog,
-      findBookByOpenLibraryKey: catalog.findBookByOpenLibraryKey.bind(catalog),
-      findBookByTitleAuthor: catalog.findBookByTitleAuthor.bind(catalog),
-      recordRequest: catalog.recordRequest.bind(catalog),
-      createBook: catalog.createBook.bind(catalog),
-      getBook: catalog.getBook.bind(catalog),
+      ...methods(catalog, "findBookByOpenLibraryKey", "findBookByTitleAuthor", "recordRequest",
+        "createBook", "getBook"),
     },
   };
   const forViewer = (userId: number) => (book: LibraryBook) =>
@@ -226,51 +217,35 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
         },
       };
     }),
-    bindPrivate(routes.series, seriesBooks, ({ origin, userId }, { seriesKey, seriesName, limit }) => {
+    bindFields(routes.series, seriesBooks, ["seriesKey", "seriesName", "limit"], ({ origin, userId }) => {
       const { playback, load } = bookProjection(origin, userId);
       return {
-        input: { seriesKey, seriesName, limit },
-        dependencies: {
-          playback,
-          local: target => catalog.listBooksBySeries(target, load).map(forViewer(userId)),
-          search: (target, limit) => searchOpenLibrarySeries(target, limit),
-        },
-        present: result => result,
+        playback,
+        local: target => catalog.listBooksBySeries(target, load).map(forViewer(userId)),
+        search: (target, limit) => searchOpenLibrarySeries(target, limit),
       };
     }),
-    bindPrivate(routes.author, authorBooks, ({ origin, userId }, { authorName, limit }) => {
+    bindFields(routes.author, authorBooks, ["authorName", "limit"], ({ origin, userId }) => {
       const { playback, load } = bookProjection(origin, userId);
       return {
-        input: { authorName, limit },
-        dependencies: {
-          playback,
-          local: author => catalog.listBooksByAuthor(author, load).map(forViewer(userId)),
-          search: (author, limit) => searchOpenLibraryAuthor(author, limit),
-        },
-        present: result => result,
+        playback,
+        local: author => catalog.listBooksByAuthor(author, load).map(forViewer(userId)),
+        search: (author, limit) => searchOpenLibraryAuthor(author, limit),
       };
     }),
-    bindPrivate(routes.inProgress, inProgressBooks, ({ origin, userId }, { bookIds }) => {
+    bindFields(routes.inProgress, inProgressBooks, ["bookIds"], ({ origin, userId }) => {
       const { playback, load } = bookProjection(origin, userId);
       return {
-        input: { bookIds },
-        dependencies: {
-          playback,
-          readTransfers: readProgress(transfers, inspection, bookTorrentClient),
-          inProgress: ids => catalog.listInProgressBooks(ids, load).map(forViewer(userId)),
-        },
-        present: result => result,
+        playback,
+        readTransfers: readProgress(transfers, inspection, bookTorrentClient),
+        inProgress: ids => catalog.listInProgressBooks(ids, load).map(forViewer(userId)),
       };
     }),
-    bindPrivate(routes.create, createBook, ({ userId, origin }, { openLibraryKey }) => {
+    bindFields(routes.create, createBook, ["openLibraryKey"], ({ userId, origin }) => {
       const { book, playback } = bookProjection(origin, userId);
       return {
-        input: { openLibraryKey },
-        dependencies: {
-          playback, book,
-          createOrReuse: key => createOrReuseBookFromOpenLibrary(creation, key, { addedByUserId: userId }),
-        },
-        present: result => result,
+        playback, book,
+        createOrReuse: key => createOrReuseBookFromOpenLibrary(creation, key, { addedByUserId: userId }),
       };
     }),
     bindPrivate(routes.acquire, acquireBook, (_, {
@@ -289,147 +264,113 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
       },
       present: result => ({ ...result, rejectedUrls }),
     })),
-    bindPrivate(routes.searchReleases, searchBookReleases, ({ userId }, { bookId, mediaType, query, limit }) => {
+    bindFields(routes.searchReleases, searchBookReleases, ["bookId", "mediaType", "query", "limit"], ({ userId }, { bookId, mediaType }) => {
       let pending: { query: string; resultsJson: string } | undefined;
       return {
-        input: { bookId, mediaType, query, limit },
-        dependencies: {
-          book() {
-            const book = catalog.getBookRow(bookId);
-            return book && { title: book.title, author: book.author };
-          },
-          async search(query, limit) {
-            const settings = config.readSettings() ?? defaultSettings();
-            const results = (await runSearch(settings, { query, media: mediaType })).slice(0, limit);
-            pending = { query, resultsJson: JSON.stringify(results) };
-            return results.map(({ title, provider, mediaType, sizeBytes, guid, infoHash, seeders, leechers }) =>
-              ({ title, provider, mediaType, sizeBytes, guid, infoHash, seeders, leechers }));
-          },
-          save(id, expiresAt) {
-            if (!pending) throw new Error("Missing release search");
-            catalog.deleteExpiredReleaseSearches(new Date().toISOString());
-            return catalog.createReleaseSearch({ id, expiresAt, bookId, userId, mediaType, ...pending }).id;
-          },
+        book() {
+          const book = catalog.getBookRow(bookId);
+          return book && { title: book.title, author: book.author };
         },
-        present: result => result,
+        async search(query, limit) {
+          const settings = config.readSettings() ?? defaultSettings();
+          const results = (await runSearch(settings, { query, media: mediaType })).slice(0, limit);
+          pending = { query, resultsJson: JSON.stringify(results) };
+          return results.map(({ title, provider, mediaType, sizeBytes, guid, infoHash, seeders, leechers }) =>
+            ({ title, provider, mediaType, sizeBytes, guid, infoHash, seeders, leechers }));
+        },
+        save(id, expiresAt) {
+          if (!pending) throw new Error("Missing release search");
+          catalog.deleteExpiredReleaseSearches(new Date().toISOString());
+          return catalog.createReleaseSearch({ id, expiresAt, bookId, userId, mediaType, ...pending }).id;
+        },
       };
     }),
-    bindPrivate(routes.createManifestationFromSearch, chooseBookReleases, ({ userId }, { bookId, mediaType, searchId, indexes, manifestation }) => {
+    bindFields(routes.createManifestationFromSearch, chooseBookReleases,
+      ["bookId", "mediaType", "searchId", "indexes", "manifestation"], ({ userId }, { bookId, mediaType, searchId }) => {
       // Never provide the operation with the stored indexer payload, even on a successful lookup.
       let resultsJson: string | undefined;
       const schema = torznabResultSchema.array();
       let results: ReturnType<typeof schema.parse> | undefined;
       return {
-        input: { bookId, mediaType, searchId, indexes, manifestation },
-        dependencies: {
-          bookExists: () => Boolean(catalog.getBookRow(bookId)),
-          lookup() {
-            catalog.deleteExpiredReleaseSearches(new Date().toISOString());
-            const search = catalog.getReleaseSearch(searchId);
-            if (!search) return null;
-            const accessible = search.user_id === null || search.user_id === userId;
-            if (accessible && search.book_id === bookId && search.media_type === mediaType) resultsJson = search.results_json;
-            return { bookId: search.book_id, mediaType: search.media_type, expiresAt: search.expires_at, accessible };
-          },
-          resultCount() {
-            if (!resultsJson) return null;
-            try {
-              results = schema.parse(JSON.parse(resultsJson));
-              return results.length;
-            } catch {
-              return null;
-            }
-          },
-          enqueue(indexes, { label, editionNote, selectionNote }) {
-            if (!results) throw new Error("Missing validated release search");
-            const parts = indexes.map(index => results![index]);
-            return queueBookSelection(selection, { bookId, mediaType, manifestation: { label, editionNote, selectionNote }, parts });
-          },
+        bookExists: () => Boolean(catalog.getBookRow(bookId)),
+        lookup() {
+          catalog.deleteExpiredReleaseSearches(new Date().toISOString());
+          const search = catalog.getReleaseSearch(searchId);
+          if (!search) return null;
+          const accessible = search.user_id === null || search.user_id === userId;
+          if (accessible && search.book_id === bookId && search.media_type === mediaType) resultsJson = search.results_json;
+          return { bookId: search.book_id, mediaType: search.media_type, expiresAt: search.expires_at, accessible };
         },
-        present: result => result,
+        resultCount() {
+          if (!resultsJson) return null;
+          try {
+            results = schema.parse(JSON.parse(resultsJson));
+            return results.length;
+          } catch {
+            return null;
+          }
+        },
+        enqueue(indexes, { label, editionNote, selectionNote }) {
+          if (!results) throw new Error("Missing validated release search");
+          const parts = indexes.map(index => results![index]);
+          return queueBookSelection(selection, { bookId, mediaType, manifestation: { label, editionNote, selectionNote }, parts });
+        },
       };
     }),
-    bindPrivate(routes.refresh, queueRefresh, () => ({
-      input: {},
-      dependencies: bindLibraryRefresh({ transaction, listJobsByType, createJob }),
-      present: result => result,
-    })),
-    bindPrivate(routes.reportImportIssue, reportImportIssue, (_, { bookId, mediaType, releaseId, manifestationId }) => ({
-      input: { bookId, mediaType, releaseId, manifestationId },
-      dependencies: {
-        ...lookup(bookId, manifestationId),
-        releases: () => forBook(bookId).map(({ id, media_type, status }) =>
-          ({ id, mediaType: media_type, status })),
-        assets: () => assets.listAssetsByBook(bookId).map(({ id, mime, source_release_id, manifestation_id }) =>
-          ({ id, mime, source_release_id, manifestation_id })),
-        enqueueReview(releaseId, reviewAssetIds) {
-          const rejectedSourcePaths = reviewAssetIds.flatMap(id =>
-            assets.getAssetFiles(id).map(file => file.source_path ?? file.path));
-          const job = createJob({
-            type: "import", bookId, releaseId, reviewAssetIds,
-            payload: {
-              reason: "user_reported_wrong_file", userReportedIssue: true,
-              rejectedSourcePaths, rejectedManifestationId: manifestationId ?? null,
-            },
-          });
-          return { jobId: job.id, rejectedSourcePathsCount: rejectedSourcePaths.length };
-        },
+    bindFields(routes.refresh, queueRefresh, [], () => bindLibraryRefresh({ transaction, listJobsByType, createJob })),
+    bindFields(routes.reportImportIssue, reportImportIssue,
+      ["bookId", "mediaType", "releaseId", "manifestationId"], (_, { bookId, manifestationId }) => ({
+      ...lookup(bookId, manifestationId),
+      releases: () => forBook(bookId).map(({ id, media_type, status }) =>
+        ({ id, mediaType: media_type, status })),
+      assets: () => assets.listAssetsByBook(bookId).map(({ id, mime, source_release_id, manifestation_id }) =>
+        ({ id, mime, source_release_id, manifestation_id })),
+      enqueueReview(releaseId, reviewAssetIds) {
+        const rejectedSourcePaths = reviewAssetIds.flatMap(id =>
+          assets.getAssetFiles(id).map(file => file.source_path ?? file.path));
+        const job = createJob({
+          type: "import", bookId, releaseId, reviewAssetIds,
+          payload: {
+            reason: "user_reported_wrong_file", userReportedIssue: true,
+            rejectedSourcePaths, rejectedManifestationId: manifestationId ?? null,
+          },
+        });
+        return { jobId: job.id, rejectedSourcePathsCount: rejectedSourcePaths.length };
       },
-      present: result => result,
     })),
-    bindPrivate(routes.rehydrate, rehydrateBooks, (_, { bookId }) => {
+    bindFields(routes.rehydrate, rehydrateBooks, ["bookId"], (_, { bookId }) => {
       // Preserve the original metadata snapshot across asynchronous hydration.
       const targets = new Map<number, LibraryBook>();
       return {
-        input: { bookId },
-        dependencies: {
-          targets() {
-            const books = bookId === undefined ? catalog.listAllBooks() : [catalog.getBook(bookId)];
-            for (const book of books) if (book) targets.set(book.id, book);
-            return [...targets.keys()];
-          },
-          hydrate(id) {
-            const book = targets.get(id);
-            if (!book) throw new Error("Missing hydration target");
-            return hydrateBookFromOpenLibrary(bindHydration(hydration, book));
-          },
+        targets() {
+          const books = bookId === undefined ? catalog.listAllBooks() : [catalog.getBook(bookId)];
+          for (const book of books) if (book) targets.set(book.id, book);
+          return [...targets.keys()];
         },
-        present: result => result,
+        hydrate(id) {
+          const book = targets.get(id);
+          if (!book) throw new Error("Missing hydration target");
+          return hydrateBookFromOpenLibrary(bindHydration(hydration, book));
+        },
       };
     }),
-    bindPrivate(routes.transcriptStatus, transcriptStatus, (_, { bookId, manifestationId }) => ({
-      input: { bookId, manifestationId },
-      dependencies: {
-        ...lookup(bookId, manifestationId),
-        status: () => getBookTranscriptStatus(transcript, bookId, transcription(manifestationId)),
-      },
-      present: result => result,
+    bindFields(routes.transcriptStatus, transcriptStatus, ["bookId", "manifestationId"], (_, { bookId, manifestationId }) => ({
+      ...lookup(bookId, manifestationId),
+      status: () => getBookTranscriptStatus(transcript, bookId, transcription(manifestationId)),
     })),
-    bindPrivate(routes.requestTranscription, requestTranscription, (_, { bookId, manifestationId, force }) => ({
-      input: { bookId, manifestationId, force },
-      dependencies: {
-        ...lookup(bookId, manifestationId),
-        requestTranscript: force => requestBookTranscription({ ...transcript, createJob }, bookId, { ...transcription(manifestationId), force }),
-      },
-      present: result => result,
+    bindFields(routes.requestTranscription, requestTranscription, ["bookId", "manifestationId", "force"], (_, { bookId, manifestationId }) => ({
+      ...lookup(bookId, manifestationId),
+      requestTranscript: force => requestBookTranscription({ ...transcript, createJob }, bookId, { ...transcription(manifestationId), force }),
     })),
-    bindPrivate(routes.withdraw, withdrawBook, ({ userId }, { bookId }) => ({
-      input: {},
-      dependencies: {
-        withdrawMine: () => catalog.withdrawRequest(bookId, userId),
-      },
-      present: result => result,
+    bindFields(routes.withdraw, withdrawBook, [], ({ userId }, { bookId }) => ({
+      withdrawMine: () => catalog.withdrawRequest(bookId, userId),
     })),
-    bindPrivate(routes.delete, deleteBook, (_, { bookId }) => ({
-      input: { bookId },
-      dependencies: {
-        transaction: work => transaction(() => work()),
-        deleteBook: () => catalog.deleteBook(bookId),
-        reconcileBookView() {
-          createJob({ type: "reconcile", payload: { bookViewOnly: true } });
-        },
+    bindFields(routes.delete, deleteBook, ["bookId"], (_, { bookId }) => ({
+      transaction: work => transaction(() => work()),
+      deleteBook: () => catalog.deleteBook(bookId),
+      reconcileBookView() {
+        createJob({ type: "reconcile", payload: { bookViewOnly: true } });
       },
-      present: result => result,
     })),
     bindPrivate(releasesRouter.routes.list, listReleases, (_, input) => {
       const releases = releaseResponse(forBook, input.bookId);

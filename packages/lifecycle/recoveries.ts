@@ -22,11 +22,11 @@ CREATE TABLE IF NOT EXISTS lifecycle_recovery_targets (
   CHECK(position IS NOT NULL OR receipt_json IS NOT NULL)
 ) STRICT;`;
 
-const operationLimit = 256;
+const batchLimit = 20;
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const key = z.strictObject({ namespace: z.string().min(1), id: z.string().min(1) });
 const target = z.strictObject({ key, expectedRevision: digest, action: z.enum(["repair-view", "queue-acquisition"]) });
-const targets = z.array(target).min(1).max(20);
+const targets = z.array(target).min(1).max(batchLimit);
 const outcome = z.strictObject({
   status: z.enum(["queued", "repaired", "unchanged"]),
   jobIds: z.array(z.number().int().positive().safe()),
@@ -50,13 +50,15 @@ export class RecoveryStore {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
 
   operation(requested?: string) {
-    const operationId = requested ?? typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations")
-      .select("operation_id").orderBy("sequence", "desc").limit(1))?.operation_id ?? null;
-    const binding = operationId && typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations")
-      .select("descriptor").where("operation_id", "=", operationId));
-    if (!operationId || !binding) return {status:"not-found", operationId} as const;
+    const operations = dbSql.selectFrom("lifecycle_recovery_operations").select(["operation_id", "descriptor"]);
+    const binding = typedGet(this.db, requested === undefined
+      ? operations.orderBy("sequence", "desc").limit(1)
+      : operations.where("operation_id", "=", requested));
+    if (!binding) return {status:"not-found", operationId: requested ?? null} as const;
+    const operationId = binding.operation_id;
     const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_recovery_targets").selectAll()
-      .where("operation_id", "=", operationId).orderBy("position"));
+      .where("operation_id", "=", operationId).orderBy("position").limit(batchLimit + 1));
+    if (rows.length > batchLimit) throw new Error("Oversized stored recovery batch");
     if (!rows.some(row => row.action !== null)) return {status:"legacy", operationId} as const;
     const batch = targets.parse(rows.map(row => ({
       key:{namespace:row.namespace,id:row.resource_id}, expectedRevision:row.revision, action:row.action,
@@ -77,8 +79,6 @@ export class RecoveryStore {
         .where("operation_id", "=", id).where("descriptor", "=", hash)))
         return false;
     } else {
-      if (typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations").select("operation_id")
-        .limit(1).offset(operationLimit - 1))) return "limit" as const;
       typedRun(this.db, dbSql.insertInto("lifecycle_recovery_operations").values({ operation_id: id, descriptor: hash }));
     }
     // Digest-only commands may already have receipts. Attach them only at the original revision.

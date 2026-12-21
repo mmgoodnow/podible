@@ -9,6 +9,7 @@ import { metricBytes } from "./transfer-metrics-model";
 import { StageTracker } from "./stage-tracker";
 import { ScreenIssuePanel } from "./screen-issues";
 import { useAcquisitionEvents } from "./acquisition-events";
+import { seasonChoices, viewerState } from "../../src/application/viewer";
 import { NotifyMe } from "./notifications";
 import "./tv.css";
 
@@ -61,20 +62,15 @@ function TvSeasonPicker({ tmdbId, showId }: { tmdbId: number; showId?: number })
     void cache.invalidateQueries({ queryKey: trpc.catalog.tvEntry.pathKey() });
     if (request.entryId !== showId) navigate(`/tv/library/${request.entryId}`, { replace: true });
   } }));
-  const series = result.data?.series;
-  if (!series) return null;
+  if (!result.data?.series) return null;
+  const { series } = result.data;
   if (showId && result.data?.showId !== showId) return null;
-  const states = new Map((result.data?.seasons ?? []).map(s => [s.number, s]));
-  const options = series.seasons.filter(s => s.seasonNumber > 0).map(s => {
-    const state = states.get(s.seasonNumber);
-    return { ...s, ready: state?.available === s.episodeCount && s.episodeCount > 0,
-      requested: state?.requested ?? false, available: state?.available ?? 0 };
-  });
-  const selectable = options.filter(s => s.requestable && !s.ready && !s.requested);
+  const options = seasonChoices(series.seasons, result.data.seasons);
+  const selectable = options.filter(s => s.canRequest);
   const selection = selected.filter(n => selectable.some(s => s.seasonNumber === n));
   const visible = showId ? selectable : options;
-  const specials = result.data?.specials ?? [];
-  const selectableSpecials = specials.filter(s => !s.available && !s.requested);
+  const specials = result.data.specials.map(s => ({ ...s, canRequest: !s.available && !s.requested }));
+  const selectableSpecials = specials.filter(s => s.canRequest);
   const specialSelection = selectedSpecials.filter(key => selectableSpecials.some(s => s.episodeKey === key));
   const canSelect = selectable.length > 0 || selectableSpecials.length > 0;
   const specialUnavailable = series.seasons.find(s => s.seasonNumber === 0)?.unavailableReason;
@@ -84,9 +80,9 @@ function TvSeasonPicker({ tmdbId, showId }: { tmdbId: number; showId?: number })
     {visible.length > 0 && <fieldset className="season-options" disabled={request.isPending}>
       <legend>Seasons</legend>
       {visible.map(s => <label key={s.seasonNumber}>
-        <input type="checkbox" checked={selection.includes(s.seasonNumber)} disabled={!s.requestable || s.ready || s.requested}
+        <input type="checkbox" checked={selection.includes(s.seasonNumber)} disabled={!s.canRequest}
           onChange={e => setSelected(previous => e.target.checked ? [...previous, s.seasonNumber] : previous.filter(n => n !== s.seasonNumber))} />
-        <span><strong>{s.title}</strong> · {s.ready ? "Ready in Plex" : s.requested ? "Already requested"
+        <span><strong>{s.title}</strong> · {s.playable ? "Ready in Plex" : s.wantedByMe ? "Already requested"
           : s.available ? `${s.episodeCount - s.available} missing` : `${s.episodeCount} ${s.episodeCount === 1 ? "episode" : "episodes"}`}
           {!s.requestable && <small>{s.unavailableReason ?? "Season information is unavailable."}</small>}</span>
       </label>)}
@@ -94,7 +90,7 @@ function TvSeasonPicker({ tmdbId, showId }: { tmdbId: number; showId?: number })
     {specials.length > 0 && <fieldset className="season-options" disabled={request.isPending}>
       <legend>Specials</legend>
       {specials.map(s => <label key={s.episodeKey}>
-        <input type="checkbox" checked={specialSelection.includes(s.episodeKey)} disabled={s.available || s.requested}
+        <input type="checkbox" checked={specialSelection.includes(s.episodeKey)} disabled={!s.canRequest}
           onChange={e => setSelectedSpecials(previous => e.target.checked
             ? [...previous, s.episodeKey] : previous.filter(key => key !== s.episodeKey))} />
         <span><strong>Special {s.episodeNumber}{s.title ? `: ${s.title}` : ""}</strong>
@@ -139,6 +135,7 @@ export function TvLibraryDetail({ entryId }: { entryId: number }) {
     : future === total && total > 0 ? "Waiting for upcoming episodes" : "Not in Plex yet";
   const seasons = r.progress.seasons;
   const seeds = groupCrossSeeds(seasons, r.crossSeeds);
+  const viewer = viewerState(r.availableEpisodes > 0, r.requests.length > 0);
   const requestedSeasons = new Set(r.requests.flatMap(request => request.seasons));
   const tracked = seasons.filter(s => !requestedSeasons.size || requestedSeasons.has(s.seasonNumber));
   const atStage = (...stages: typeof seasons[number]["stage"][]) => tracked.filter(s => stages.includes(s.stage)).length;
@@ -170,7 +167,7 @@ export function TvLibraryDetail({ entryId }: { entryId: number }) {
         {r.entry.tmdbId && <NotifyMe kind="tv" tmdbId={r.entry.tmdbId} />}
       </div>
     </section>
-    {(active || r.requests.length > 0) && <section className="panel progress-panel" aria-label="TV acquisition progress">
+    {(active || viewer.wantedByMe) && <section className="panel progress-panel" aria-label="TV acquisition progress">
       <div className="progress-heading"><h2>{active
         ? `${r.progress.activeBatches} episode ${r.progress.activeBatches === 1 ? "batch" : "batches"} in progress`
         : "Request progress"}</h2></div>
@@ -243,7 +240,7 @@ export function TvLibraryDetail({ entryId }: { entryId: number }) {
       </details>}
     </section>
     {r.entry.tmdbId && <TvSeasonPicker tmdbId={r.entry.tmdbId} showId={entryId} />}
-    {r.requests.length > 0 && <section className="media-section" aria-label="Manage requests"><h2>Manage requests</h2>
+    {viewer.canWithdraw && <section className="media-section" aria-label="Manage requests"><h2>Manage requests</h2>
       {r.requests.map(request => <div key={request.id} className="tv-request-actions">
         <strong>{request.seasons.map(s => s === 0 ? "Specials" : `Season ${s}`).join(", ")}</strong>
         {request.searchable && <button disabled={retry.isPending} onClick={() => retry.mutate({ requestId: request.id })}>
@@ -256,7 +253,7 @@ export function TvLibraryDetail({ entryId }: { entryId: number }) {
       {retry.isError && <Failure error={retry.error} />}
       {withdraw.isError && <Failure error={withdraw.error} />}
     </section>}
-    {(r.availableEpisodes > 0 || r.requests.length > 0) && <ScreenIssuePanel title={{ media: "tv", entryId }} episodeGroups={seasons} />}
+    {viewer.canReport && <ScreenIssuePanel title={{ media: "tv", entryId }} episodeGroups={seasons} />}
     {r.entry.relations.length > 0 && <section className="media-section"><h2>Related works</h2><ul>{r.entry.relations.map(work => <li key={`${work.key}:${work.relation}`}>
       {work.title} · {work.relation}
     </li>)}</ul></section>}

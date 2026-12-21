@@ -1,13 +1,14 @@
 import { z } from "zod";
+import { AcquisitionSuspended } from "@podible/engine/acquisition";
 import { admitSeed, assertReadable, type ObservationWait } from "@podible/engine/observation";
 import type { FileRecord } from "@podible/engine/item";
 import type { Transfer } from "@podible/application/item-command";
 import { reuseDigest } from "@podible/application/reuse-digest";
+import { providerStep } from "@podible/application/providers";
 import { optimisticRegistrationFits, type OptimisticRegistration, type CrossSeedOutcome } from "./cross-seed-state";
 import type { ReuseCandidateManifest, ReusePlan } from "./reuse-plan";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
 import type { seedControls } from "./transfer-controls";
-import { MetainfoHold, MetainfoHttpError } from "./metainfo-client";
 import { ReuseStepFailure } from "./reuse-failure";
 import { withRegistrationLock } from "./torrent-use";
 
@@ -16,6 +17,7 @@ type Rejection = Omit<CrossSeedOutcome,"at"|"kind"> & {kind:"unsupported"|"skipp
 
 const continuation = z.object({
   v: z.literal(1), config: z.string(), offer: z.string(), client: z.string(),
+  // Accept checkpoints written before provider waits were shared.
   attempted: z.boolean().optional(), holds: z.number().int().min(0).max(3).optional(),
   layout: z.string().nullable(),
 }).strict();
@@ -162,19 +164,18 @@ async function advance(deps:SeedExecution,{stage,state,key:offerKey,hash:infoHas
       progress.prefiltered();
       return unavailable(early ?? {kind:"unsupported",reason:"Client cannot safely add this paused derived v1 layout"});
     }
-    try { await progress.fetch(); }
-    catch (error) {
-      const holds = resume?.holds ?? 0, attempted = resume?.attempted ?? !!resume;
-      if (error instanceof MetainfoHold) {
-        if (holds >= 3 || resume?.layout) throw error;
-        return progress.deferProvider(error.retryAfterMs,{...cursor,attempted,holds:holds+1});
-      }
-      if (error instanceof MetainfoHttpError && error.status===429 && !attempted)
-        return progress.deferProvider(error.retryAfterMs,{...cursor,holds,attempted:true});
-      if (!transfer) return ReuseStepFailure.fail("metainfo",error);
-      throw error;
+    try {
+      await providerStep({
+        assertOperationActive: active,
+        // wait-provider resumes at plan, so a pinned add must wait at register.
+        deferProvider: delay => resume?.layout
+          ? progress.deferRegistration(delay, checkpoint(resume.layout))
+          : progress.deferProvider(delay, cursor),
+      }, progress.fetch);
+    } catch (error) {
+      if (transfer || error instanceof AcquisitionSuspended) throw error;
+      return ReuseStepFailure.fail("metainfo", error);
     }
-    active();
     const candidate = progress.candidate(advertised);
     const hash = candidate.identity.v1;
     if (!hash) throw Error("Missing v1 torrent identity");

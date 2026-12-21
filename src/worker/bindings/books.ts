@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { settings } from "../../runtime/persistence/accounts";
+import { viewReads } from "./library";
+import { indexedCommands, inspectionClient } from "./acquisition";
 import { catalog, assets, bookReleases, bookTorrents } from "../../runtime/persistence/books";
-import { operations } from "../../runtime/persistence/jobs";
-import { rankings, registrations, retention, selections } from "../../runtime/persistence/lifecycle";
-import { registrationCache, releaseHealth, releaseInbox, reuse, trackerAnnounces, transfers } from "../../runtime/persistence/transfers";
+import { rankings, retention } from "../../runtime/persistence/lifecycle";
+import { reuse, transfers } from "../../runtime/persistence/transfers";
 import { isDeepStrictEqual } from "node:util";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { z } from "zod";
@@ -35,120 +35,43 @@ import { bookFacts, bookImport } from "../book-operation";
 import { bookCheckpoint, observeBook, restoreBookPlan, type ProgressTask } from "../book-progress";
 import { rejectImport, recoveryRequest } from "../book-recovery";
 import { bookRegistration, pendingBookRegistration, bookSettlement } from "../book-registration";
-import { bind, evidence, provider, write } from "../binding";
+import { bind, evidence, methods, provider, write, writes } from "../binding";
 import type { PolicyFor } from "../family-policy";
 import type { Turn } from "../turn";
 import { registerGroup } from "../download-plan";
 import { importRelease, type ImportTask, type ImportJobPayload } from "../imports";
 import { reconcileRegistration } from "../settle-add";
 
-function bookCommands(db: Database, jobs: JobStore) {
+function bookCommands(db: Database, jobs: JobStore, turn: BookTurn) {
   const guard = jobs.writeFence(db);
-  const books = catalog(db, jobs);
   const files = assets(db, jobs);
-  const reviews = files.reviews;
   const releases = bookReleases(db, guard);
   const torrents = bookTorrents(db, guard);
-  const parts = jobs.acquisitionParts;
-  const records = transfers(db, guard);
-  const health = releaseHealth(db, guard);
-  const policy = retention(db, guard);
-  const config = settings(db, guard);
-  const journal = registrations(db, guard);
-  const ops = operations(db, guard);
-  const selected = selections(db, guard);
-  const plans = rankings(db, guard);
-  const announces = trackerAnnounces(db, guard);
-  const cache = registrationCache(db, jobs);
-  const inbox = releaseInbox(db, guard);
+  const indexed = indexedCommands(db, jobs, turn, releases);
+  const reservation = methods(jobs, "reservationWanted", "manuallyJoined");
   return {
-    getJob: jobs.getJob.bind(jobs), createJob: jobs.createJob.bind(jobs),
-    markJobCancelled: jobs.markJobCancelled.bind(jobs),
-    recordTransferRejection: jobs.recordTransferRejection.bind(jobs),
-    assertBookReservation: jobs.assertBookReservation.bind(jobs), requiresRequest: jobs.requiresRequest.bind(jobs),
-    candidateHistory: jobs.candidateHistory.bind(jobs), latestDiscovery: jobs.latestDiscovery.bind(jobs),
-    discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    saveDiscoveryDecision: jobs.saveDiscoveryDecision.bind(jobs),
-    authorizeBookSource: jobs.authorizeBookSource.bind(jobs), admit: jobs.admit.bind(jobs),
-    retryJob: jobs.retryJob.bind(jobs), authorizeDownload: jobs.authorizeDownload.bind(jobs),
-    listReleaseDownloadJobs: jobs.listReleaseDownloadJobs.bind(jobs), jobAuthority: jobs.jobAuthority.bind(jobs),
-    reservationWanted: jobs.reservationWanted.bind(jobs), manuallyJoined: jobs.manuallyJoined.bind(jobs),
-    catalog: {
-      getBook: books.getBook.bind(books), getBookRow: books.getBookRow.bind(books),
-      listAllBooks: books.listAllBooks.bind(books), updateBookMetadata: books.updateBookMetadata.bind(books),
-      claims: books.claims.bind(books),
-    },
+    ...indexed,
+    bindings: {bookReleases: indexed.copyWriter.bookReleases, bookTorrents: methods(torrents, "get")},
+    requested: ({bookId, media}: Slot) => requestedForJob(reservation, turn.job.id, bookId, media),
+    rankings: methods(rankings(db, guard), "read"),
+    ...methods(jobs, "getJob", "createJob", "markJobCancelled", "recordTransferRejection",
+      "assertBookReservation", "requiresRequest", "latestDiscovery", "discoveryDecision", "saveDiscoveryDecision",
+      "authorizeBookSource", "retryJob", "authorizeDownload", "listReleaseDownloadJobs", "jobAuthority"),
+    catalog: methods(catalog(db, jobs), "getBook", "getBookRow", "listAllBooks", "updateBookMetadata", "claims"),
     assets: {
-      editions: files.editions.bind(files), getManifestation: files.getManifestation.bind(files),
-      listManifestationsByBook: files.listManifestationsByBook.bind(files),
-      getAssetFiles: files.getAssetFiles.bind(files), findAssetByProducer: files.findAssetByProducer.bind(files),
-      producerForAsset: files.producerForAsset.bind(files), editionPublisher: files.editionPublisher.bind(files),
-      listAssetsByManifestation: files.listAssetsByManifestation.bind(files),
-      listAssetsByBook: files.listAssetsByBook.bind(files),
-      ensureManifestation: files.ensureManifestation.bind(files), stageSelection: files.stageSelection.bind(files),
-      settleSelection: files.settleSelection.bind(files),
-      isManifestationBlocked: files.isManifestationBlocked.bind(files),
-      setManifestationPreference: files.setManifestationPreference.bind(files),
-      pruneEmptyManifestationIfUnreferenced: files.pruneEmptyManifestationIfUnreferenced.bind(files),
-      addAsset: files.addAsset.bind(files), addManifestation: files.addManifestation.bind(files),
-      promoteLocal: files.promoteLocal.bind(files),
-      reviews: {
-        get: reviews.get.bind(reviews), stage: reviews.stage.bind(reviews), finish: reviews.finish.bind(reviews),
-      },
+      ...methods(files, "editions", "getManifestation", "listManifestationsByBook", "getAssetFiles",
+        "findAssetByProducer", "producerForAsset", "editionPublisher", "listAssetsByManifestation",
+        "listAssetsByBook", "ensureManifestation", "stageSelection", "settleSelection", "isManifestationBlocked",
+        "setManifestationPreference", "pruneEmptyManifestationIfUnreferenced", "addAsset", "addManifestation", "promoteLocal"),
+      reviews: methods(files.reviews, "get", "stage", "finish"),
     },
-    bookReleases: {
-      get: releases.get.bind(releases), importReopened: releases.importReopened.bind(releases),
-      setStatus: releases.setStatus.bind(releases), forBook: releases.forBook.bind(releases),
-      byInfoHash: releases.byInfoHash.bind(releases), create: releases.create.bind(releases),
-      forHash: releases.forHash.bind(releases), byProviderGuid: releases.byProviderGuid.bind(releases),
-    },
-    bookTorrents: {
-      get: torrents.get.bind(torrents), attach: torrents.attach.bind(torrents),
-      layout: torrents.layout.bind(torrents), members: torrents.members.bind(torrents),
-      reserve: torrents.reserve.bind(torrents), reclaimOrphan: torrents.reclaimOrphan.bind(torrents),
-    },
-    acquisitionParts: {
-      get: parts.get.bind(parts), source: parts.source.bind(parts),
-      requireDestination: parts.requireDestination.bind(parts), destination: parts.destination.bind(parts),
-      requestedParts: parts.requestedParts.bind(parts), localOutput: parts.localOutput.bind(parts),
-      proof: parts.proof.bind(parts), transferReceipt: parts.transferReceipt.bind(parts),
-      match: parts.match.bind(parts), place: parts.place.bind(parts), start: parts.start.bind(parts),
-      assignSource: parts.assignSource.bind(parts),
-    },
-    transfers: {
-      observe: records.observe.bind(records),
-    },
-    releaseHealth: {
-      isOfferBlocked: health.isOfferBlocked.bind(health), assertEligible: health.assertEligible.bind(health),
-    },
-    retention: {
-      suspended: policy.suspended.bind(policy),
-    },
-    getJsonState: config.getJsonState.bind(config), setJsonState: config.setJsonState.bind(config),
-    registrations: {
-      admit: journal.admit.bind(journal), release: journal.release.bind(journal),
-      assertWritable: journal.assertWritable.bind(journal), settleAdd: journal.settleAdd.bind(journal),
-    },
-    operations: {
-      enqueue: ops.enqueue.bind(ops),
-    },
-    selections: {
-      remember: selected.remember.bind(selected),
-    },
-    rankings: {
-      read: plans.read.bind(plans), save: plans.save.bind(plans),
-    },
-    trackerAnnounces: {
-      currentMetainfo: announces.currentMetainfo.bind(announces),
-    },
-    registrationCache: {
-      namespace: cache.namespace, get: cache.get.bind(cache), blockedUntil: cache.blockedUntil.bind(cache),
-      put: cache.put.bind(cache), defer: cache.defer.bind(cache), registration: cache.registration.bind(cache),
-      pinned: cache.pinned.bind(cache),
-    },
-    releaseInbox: {
-      entries: inbox.entries.bind(inbox), recordPick: inbox.recordPick.bind(inbox),
-    },
+    bookReleases: methods(releases, "get", "importReopened", "setStatus", "forBook",
+      "byInfoHash", "create", "forHash", "byProviderGuid"),
+    bookTorrents: methods(torrents, "get", "attach", "layout", "members", "reserve", "reclaimOrphan"),
+    acquisitionParts: methods(jobs.acquisitionParts, "get", "source", "requireDestination", "destination",
+      "requestedParts", "localOutput", "proof", "transferReceipt", "match", "place", "start", "assignSource"),
+    transfers: methods(transfers(db, guard), "observe"),
+    retention: methods(retention(db, guard), "suspended"),
     reuseTorrent: reuse(db, jobs).reuseTorrent,
   };
 }
@@ -174,11 +97,7 @@ function releaseFor(source:BookCommands,{bookId,media}:Slot,id:number) {
 }
 
 function approve(source:BookCommands,turn:BookTurn,slot:Slot) {
-  const writer = {
-    operations:{ enqueue: source.operations.enqueue },
-    bookReleases:{ get: source.bookReleases.get },
-    selections:{ remember: source.selections.remember },
-  };
+  const writer = {...source.copyWriter, operations: source.operations};
   return (releaseId:number) => {
     const id = turn.transaction(()=>{
       releaseFor(source,slot,releaseId);
@@ -204,20 +123,9 @@ function writerProof(source:BookCommands,slot:Slot) {
       const job = source.getJob(id);
       return job && job.book_id === slot.bookId ? job : null;
     },
-    bookReleases:{ get: source.bookReleases.get },
-    acquisitionParts:{
-      destination: source.acquisitionParts.destination,
-      source: source.acquisitionParts.source,
-      localOutput: source.acquisitionParts.localOutput,
-      proof: source.acquisitionParts.proof,
-    },
-    assets:{
-      getAssetFiles: source.assets.getAssetFiles,
-      listAssetsByManifestation: source.assets.listAssetsByManifestation,
-      producerForAsset: source.assets.producerForAsset,
-      editionPublisher: source.assets.editionPublisher,
-      editions: source.assets.editions,
-    },
+    bookReleases: source.bindings.bookReleases,
+    acquisitionParts: methods(source.acquisitionParts, "destination", "source", "localOutput", "proof"),
+    assets: methods(source.assets, "getAssetFiles", "listAssetsByManifestation", "producerForAsset", "editionPublisher", "editions"),
   };
 }
 
@@ -225,13 +133,9 @@ function reviewIntent(source:BookCommands,turn:BookTurn,slot:Slot) {
   return {
     ...manual(source,slot),transaction:turn.transaction,
     getJob: source.getJob,
-    bookTorrents:{ get: source.bookTorrents.get },
-    bookReleases:{ get: source.bookReleases.get },
+    ...source.bindings,
     assets:{
-      getManifestation: source.assets.getManifestation,
-      editions: source.assets.editions,
-      listAssetsByManifestation: source.assets.listAssetsByManifestation,
-      getAssetFiles: source.assets.getAssetFiles,
+      ...methods(source.assets, "getManifestation", "editions", "listAssetsByManifestation", "getAssetFiles"),
       setManifestationPreference: write(turn, source.assets.setManifestationPreference),
       reviews:{get: source.assets.reviews.get,stage: write(turn, source.assets.reviews.stage)},
     },
@@ -246,16 +150,20 @@ function candidates(source:BookCommands,slot:Slot,selected?:AcquirePayload["publ
   },slot.bookId,slot.media,selected);
 }
 
+function publicationAssets(source: BookCommands, turn: BookTurn) {
+  return {
+    ...methods(source.assets, "getManifestation", "isManifestationBlocked"),
+    ...writes(turn, source.assets, "stageSelection", "settleSelection"),
+  };
+}
+
 function finish(source:BookCommands,turn:BookTurn,providers:Providers,slot:Slot,selected?:number):NonNullable<ImportTask["finish"]> {
   const proof = writerProof(source,slot);
   const publication:Parameters<typeof finalizeBookUpgrade>[0] = {
     ...proof,...manual(source,slot),transaction:turn.transaction,
     catalog:{ getBookRow: source.catalog.getBookRow },
     assets:{
-      ...proof.assets,getManifestation: source.assets.getManifestation,
-      isManifestationBlocked: source.assets.isManifestationBlocked,
-      stageSelection: write(turn, source.assets.stageSelection),
-      settleSelection: write(turn, source.assets.settleSelection),
+      ...proof.assets, ...publicationAssets(source, turn),
       reviews:{get: source.assets.reviews.get,finish: write(turn, source.assets.reviews.finish)},
     },
   };
@@ -276,12 +184,7 @@ function audio(source:BookCommands,turn:BookTurn,slot:Slot,request:number) {
     discoveryDecision: source.discoveryDecision,
     saveDiscoveryDecision: write(turn, source.saveDiscoveryDecision),
     acquisitionParts:{...proof.acquisitionParts,requestedParts: source.acquisitionParts.requestedParts},
-    assets:{
-      ...proof.assets,getManifestation: source.assets.getManifestation,
-      isManifestationBlocked: source.assets.isManifestationBlocked,
-      stageSelection: write(turn, source.assets.stageSelection),
-      settleSelection: write(turn, source.assets.settleSelection),
-    },
+    assets: {...proof.assets, ...publicationAssets(source, turn)},
   };
   return {
     audioPart:(id:number|null,index:number|null)=>audioEditionPart(publication,request,id,index),
@@ -309,19 +212,12 @@ function importFiles(source:BookCommands,turn:BookTurn,providers:Providers,slot:
     if (id !== bookId) throw Error("Import target changed");
     return source.catalog.getBookRow(id);
   }};
-  const view = {
-    catalog:{ listAllBooks: source.catalog.listAllBooks },assets:{
-      listAssetsByBook: source.assets.listAssetsByBook,
-      getAssetFiles: source.assets.getAssetFiles,
-    },
-  };
+  const view = viewReads(source.catalog, source.assets);
   const publish:Parameters<typeof importReleaseFromPath>[0] = {
     transaction,catalog,bookReleases:{get:assigned},
     assets:{
       getAssetFiles: source.assets.getAssetFiles,
-      addAsset: write(turn, source.assets.addAsset),
-      addManifestation: write(turn, source.assets.addManifestation),
-      promoteLocal: write(turn, source.assets.promoteLocal),
+      ...writes(turn, source.assets, "addAsset", "addManifestation", "promoteLocal"),
     },
     publishedAsset:input=>source.assets.findAssetByProducer(job.id,input.producerPart),
     updateMetadata:change=>transaction(()=>{source.catalog.updateBookMetadata(bookId,change);}),
@@ -384,7 +280,7 @@ function importFiles(source:BookCommands,turn:BookTurn,providers:Providers,slot:
       download:provider(turn,async (release,hash,wanted,sealed)=>{
         if (assigned(release).info_hash !== hash) throw Error("Book transfer changed");
         const result = await bookDownloadClient({
-          bookReleases:{ get: source.bookReleases.get },
+          bookReleases: source.bindings.bookReleases,
           bookTorrents:{ get: source.bookTorrents.get, members: source.bookTorrents.members },
           releaseHealth:{ assertEligible: source.releaseHealth.assertEligible },
         },providers.bookTorrentClient,release).getImportSource(hash,()=>{active();wanted?.();},sealed);
@@ -431,7 +327,7 @@ function recovery(source:BookCommands,turn:Turn<"import">,slot:Slot,release:Rele
     transaction,
     ...(!fixed && !directed && {demand:{
       automatic:()=>bookAutomaticUpgradeAllowed(manual(source,slot),slot.bookId,slot.media),
-      requested:()=>requestedForJob({ reservationWanted: source.reservationWanted, manuallyJoined: source.manuallyJoined },job.id,slot.bookId,slot.media),
+      requested:()=>source.requested(slot),
     }}),
     reject:(failure,action)=>transaction(()=>rejectImport({
       getJob: source.getJob, recordTransferRejection: source.recordTransferRejection,
@@ -453,13 +349,7 @@ function pending(source:BookCommands,turn:Turn<"acquire">,providers:Providers,sl
     active:turn.active,
     client(root) {
       const client = providers.bookTorrentClient ?? managedBookTransmission(root);
-      return {
-        id:client.id,
-        inspect:provider(turn,(ref,files)=>{
-          if (ref.clientId !== pin.clientId || ref.nativeId !== pin.cache.infoHash) throw Error("Book registration changed");
-          return client.inspect({clientId:pin.clientId,nativeId:pin.cache.infoHash},files);
-        }),
-      };
+      return inspectionClient(turn, client, pin.clientId, pin.cache.infoHash);
     },
     registrationCache:{ pinned: source.registrationCache.pinned },
     bookReleases:{byInfoHash: source.bookReleases.byInfoHash,create: write(turn, source.bookReleases.create)},
@@ -468,22 +358,10 @@ function pending(source:BookCommands,turn:Turn<"acquire">,providers:Providers,sl
   },turn.job.id,slot.bookId,slot.media,plan,reason);
 }
 
-function cache(source:BookCommands,turn:BookTurn) {
-  const store = source.registrationCache;
-  return {
-    getJsonState: source.getJsonState,setJsonState: write(turn, source.setJsonState),transaction:turn.transaction,
-    registrationCache:{
-      namespace:store.namespace,
-      get: store.get, blockedUntil: store.blockedUntil,defer: write(turn, store.defer), put: write(turn, store.put),
-    },
-  };
-}
-
 function search(source:BookCommands,turn:Turn<"acquire">,providers:Providers,slot:Slot,
   payload:AcquirePayload):NonNullable<Acquire["search"]> {
   const {bookId,media} = slot;
   const {modelProvider} = providers;
-  const traffic = {transaction:turn.transaction,getJsonState: source.getJsonState, setJsonState: source.setJsonState};
   const settings = providers.getSettings();
   return {
     assertOperationActive:turn.active,
@@ -502,14 +380,14 @@ function search(source:BookCommands,turn:Turn<"acquire">,providers:Providers,slo
       turn.active();
       return runSearchBatch(config,{query:plan.primaryQuery,media},{
         alternateQuery:plan.alternateQuery,
-        onRequest:()=>recordIndexerTraffic(traffic,"acquisition","search_text"),
+        onRequest:()=>recordIndexerTraffic(source.state,"acquisition","search_text"),
       });
     }),
     select:provider(turn,async (input,subject,fresh)=>{
       if (input.book?.id !== bookId || input.media !== media) throw Error("Search changed book");
       return selectSearchCandidates(settings,input,{
         subject,modelProvider,preferSearchAgent:!!modelProvider || !!settings.agents.apiKey.trim(),
-        repo:{...cache(source,turn),bookReleases:{ forBook: source.bookReleases.forBook },
+        repo:{...source.providerCache,bookReleases:{ forBook: source.bookReleases.forBook },
           assets:{ listManifestationsByBook: source.assets.listManifestationsByBook }},
         freshAcquisitionDecisions:fresh ? {fetch,minConfidence:0.95,minMargin:0.5} : undefined,
       });
@@ -523,7 +401,6 @@ function registration(source:BookCommands,turn:Turn<"acquire">,providers:Provide
   const {libraryRoot} = providers.getSettings();
   const proof = writerProof(source,slot);
   const review = reviewIntent(source,turn,slot);
-  const intent = {transaction,getJsonState: source.getJsonState, setJsonState: source.setJsonState};
   const snatch:Parameters<typeof planSnatchGroup>[0] = {
     transaction,...manual(source,slot),
     listReleaseDownloadJobs: source.listReleaseDownloadJobs,
@@ -534,30 +411,19 @@ function registration(source:BookCommands,turn:Turn<"acquire">,providers:Provide
     catalog:{ getBookRow: source.catalog.getBookRow },
     bookTorrents:{get: source.bookTorrents.get,attach: write(turn, source.bookTorrents.attach)},
     bookReleases:{
-      get: source.bookReleases.get,
-      byProviderGuid: source.bookReleases.byProviderGuid,
-      forHash: source.bookReleases.forHash,
-      forBook: source.bookReleases.forBook,
-      byInfoHash: source.bookReleases.byInfoHash,
-      create: write(turn, source.bookReleases.create),
-      setStatus: write(turn, source.bookReleases.setStatus),
+      ...methods(source.bookReleases, "get", "byProviderGuid", "forHash", "forBook", "byInfoHash"),
+      ...writes(turn, source.bookReleases, "create", "setStatus"),
     },
     releaseHealth:{ assertEligible: source.releaseHealth.assertEligible },
     assets:{
-      ...proof.assets,...review.assets,listAssetsByBook: source.assets.listAssetsByBook,
-      isManifestationBlocked: source.assets.isManifestationBlocked,
-      ensureManifestation: write(turn, source.assets.ensureManifestation),
-      pruneEmptyManifestationIfUnreferenced: write(turn, source.assets.pruneEmptyManifestationIfUnreferenced),
+      ...proof.assets, ...review.assets, ...methods(source.assets, "listAssetsByBook", "isManifestationBlocked"),
+      ...writes(turn, source.assets, "ensureManifestation", "pruneEmptyManifestationIfUnreferenced"),
     },
     acquisitionParts:{
-      ...proof.acquisitionParts,get: source.acquisitionParts.get,
-      match: source.acquisitionParts.match,
-      requestedParts: source.acquisitionParts.requestedParts,
-      transferReceipt: source.acquisitionParts.transferReceipt,
-      start: write(turn, source.acquisitionParts.start),
-      assignSource: write(turn, source.acquisitionParts.assignSource),
+      ...proof.acquisitionParts, ...methods(source.acquisitionParts, "get", "match", "requestedParts", "transferReceipt"),
+      ...writes(turn, source.acquisitionParts, "start", "assignSource"),
     },
-    selections:{ remember: write(turn, source.selections.remember) },
+    selections: writes(turn, source.selections, "remember"),
     approveCopies:approve(source,turn,slot),
     authorizeDownload:(writer,id)=>transaction(()=>{releaseFor(source,slot,id);source.authorizeDownload(writer,id);}),
     authorizeBookSource:(writer,id)=>transaction(()=>{
@@ -576,51 +442,43 @@ function registration(source:BookCommands,turn:Turn<"acquire">,providers:Provide
         publication:{edition,release}}).primary!;
       return source.retryJob(next.acquisition.jobId).id;
     }),
-    retainManualChoice:(id,title,joined)=>transaction(()=>retainManualChoice(intent,bookId,media,id,title,joined)),
-    retainIntent:(hash,evidence)=>retainBookSelectionIntent(intent,{bookId,mediaType:media},hash,evidence),
+    retainManualChoice:(id,title,joined)=>transaction(()=>retainManualChoice(source.state,bookId,media,id,title,joined)),
+    retainIntent:(hash,evidence)=>retainBookSelectionIntent(source.state,{bookId,mediaType:media},hash,evidence),
     recordPick:(id,reason)=>transaction(()=>{source.releaseInbox.recordPick(id,media,bookId,reason);}),
   };
   const download:Parameters<typeof prepareBookDownload>[0] = {
-    bookTorrents:{get: source.bookTorrents.get, layout: source.bookTorrents.layout,reserve: write(turn, source.bookTorrents.reserve),
-    reclaimOrphan: write(turn, source.bookTorrents.reclaimOrphan)},
+    bookTorrents: {
+      ...methods(source.bookTorrents, "get", "layout"), ...writes(turn, source.bookTorrents, "reserve", "reclaimOrphan"),
+    },
     reuseTorrent: source.reuseTorrent,
     catalog:{ getBookRow: source.catalog.getBookRow },bookReleases:{ forHash: source.bookReleases.forHash },
-    releaseHealth:{
-      assertEligible: source.releaseHealth.assertEligible,
-      isOfferBlocked: source.releaseHealth.isOfferBlocked,
-    },
+    releaseHealth: source.releaseHealth,
   };
   const downloads:Parameters<typeof planSnatchGroup>[1] = {
-    descriptor:provider(turn,(part,{onLog,revalidate})=>getOrFetchCachedTorrentBytes(cache(source,turn),part,{onLog,revalidate})),
+    descriptor:provider(turn,(part,{onLog,revalidate})=>getOrFetchCachedTorrentBytes(source.providerCache,part,{onLog,revalidate})),
     prepare:provider(turn,(descriptor,options,tracker,commit)=>prepareBookDownload(download,{libraryRoot},bookId,descriptor,{
       ...options,bookTorrentClient:providers.bookTorrentClient,assertActive:active,
       currentMetainfo:()=>source.trackerAnnounces.currentMetainfo(tracker,descriptor.bytes),
     },commit,media)),
   };
-  const journal = {transaction,registrations:{
-    admit: source.registrations.admit,
-    release: source.registrations.release,
-    assertWritable: source.registrations.assertWritable,
-    settleAdd: source.registrations.settleAdd,
-  }};
   return provider(turn,async (request,options,progress,baseline)=>{
     if (request.bookId !== bookId || request.mediaType !== media || progress.media !== media)
       throw Error("Book registration changed request");
     const registration = bookRegistration({
-      transaction,bookReleases:{ get: source.bookReleases.get },bookTorrents:{ get: source.bookTorrents.get },
+      transaction, ...source.bindings,
       registrationCache:{pinned: source.registrationCache.pinned,registration: write(turn, source.registrationCache.registration)},
     },job.id,progress,baseline);
     const group = await planSnatchGroup(snatch,downloads,request,{...options,assertActive:active,registration});
     active();
-    return registerGroup(journal,group);
+    return registerGroup(source.journal, group);
   });
 }
 
 function progress(source:BookCommands,turn:Turn<"acquire">,providers:Providers,slot:Slot,initial:ReturnType<typeof bookCheckpoint>) {
   const {job,transaction,active,journal} = turn;
   const {bookId,media} = slot;
-  const acquisitionId = "discovery:"+job.id;
-  const bindings = {bookTorrents:{ get: source.bookTorrents.get },bookReleases:{ get: source.bookReleases.get }};
+  const grant = source.selection("discovery:" + job.id, source.scope, media + ":" + bookId);
+  const {bindings} = source;
   const records = {...bindings,releaseHealth:{ assertEligible: source.releaseHealth.assertEligible }};
   const reads = {
     active,
@@ -641,18 +499,6 @@ function progress(source:BookCommands,turn:Turn<"acquire">,providers:Providers,s
       return bookTransfer(bindings,release);
     },
   };
-  const rankings:ProgressTask["rankings"] = {
-    read(id) {
-      const value = source.rankings.read(id);
-      if (!value || typeof value !== "object" || !("acquisitionId" in value) || value.acquisitionId !== acquisitionId)
-        throw Error("Mismatched selection checkpoint");
-      return value;
-    },
-    save(value) {
-      if (value.acquisitionId !== acquisitionId) throw Error("Ranking belongs to another acquisition");
-      return transaction(()=>source.rankings.save(value));
-    },
-  };
   let latest = selection.parse(initial);
   function save(kind:"selection"|"registration"|"attached"|"inspected",value:unknown) {
     const receipt = selection.parse(value);
@@ -662,15 +508,15 @@ function progress(source:BookCommands,turn:Turn<"acquire">,providers:Providers,s
     latest = receipt;
   }
   const task:ProgressTask = {
-    ...reads,rankings,
+    ...reads,
     transfer(release) {
       const {binding,ref} = reads.transfer(release);
       const {book_id,releaseIds,client_id,root_id,root_path,root_token,relative_path,registrationId,transferId} = binding;
       return {ref,binding:{book_id,releaseIds,client_id,root_id,root_path,root_token,relative_path,registrationId,transferId}};
     },
-    wanted:()=>requestedForJob({ reservationWanted: source.reservationWanted, manuallyJoined: source.manuallyJoined },job.id,bookId,media),
+    wanted:()=>source.requested(slot),
     journal:{
-      validateSubscription:members=>journal.validateSubscription(members),
+      validateSubscription:journal.validateSubscription,
       registration:state=>save("registration",state),
       selection:state=>save("selection",state),
       attached:state=>save("attached",state),
@@ -689,19 +535,12 @@ function progress(source:BookCommands,turn:Turn<"acquire">,providers:Providers,s
       members=>turn.waits.group(members,z.json().parse(state)),()=>save("inspected",state)),
   };
   const settle:Acquire["settle"] = async (plan,reason,acknowledge)=>{
-    if (!latest.selection?.adding || !isDeepStrictEqual(restoreBookPlan(rankings,job,media,latest.selection),plan))
+    if (!latest.selection?.adding || !isDeepStrictEqual(restoreBookPlan(grant.rankings,job,media,latest.selection),plan))
       throw Error("Book registration checkpoint changed");
     const {dependencies,input} = pending(source,turn,providers,slot,plan,reason);
-    await reconcileRegistration({
-      transaction,registrations:{
-        admit: source.registrations.admit,
-        release: source.registrations.release,
-        assertWritable: source.registrations.assertWritable,
-        settleAdd: source.registrations.settleAdd,
-      },
-    },{...bookSettlement(dependencies,input),acknowledge});
+    await reconcileRegistration(source.journal, {...bookSettlement(dependencies,input),acknowledge});
   };
-  return {progress:task,settle};
+  return {...grant, progress:task, settle};
 }
 
 const acquisition = bookSearchOptions.extend({
@@ -717,13 +556,14 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
   {dependencies:Parameters<typeof bookFacts>[0];input:Parameters<typeof bookFacts>[1]} {
   const {job,journal,active} = turn;
   const state = bookCheckpoint(job,journal.cursor.state_json);
-  const settling = turn.stage === "settle-add";
+  const {settling} = journal;
   const media = source.assertBookReservation(job,settling);
   const bookId = state.book;
   const raw = JSON.parse(job.payload_json!);
   if (settling) {
     if (!media || !state.selection?.adding) throw Error("Missing pending registration");
-    const plan = restoreBookPlan({ read: source.rankings.read },job,media,state.selection);
+    const {read} = source.prior("discovery:" + job.id, media + ":" + bookId);
+    const plan = restoreBookPlan({read},job,media,state.selection);
     return pending(source,turn,providers,{bookId,media},plan,
       raw.repairReviewJobId ? "recovery" : state.selection.approved?.assessment ? "upgrade" : "initial");
   }
@@ -740,7 +580,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
   if (selected) {
     if (state.selection || state.attached) throw Error("Cannot replace a pending acquisition");
     return {input,dependencies:{
-      family,active,finish:finish(source,turn,providers,slot,selected.edition),
+      family, scope: source.scope, active, finish:finish(source,turn,providers,slot,selected.edition),
       selected:()=>candidates(source,slot,selected).next().value ?? undefined,
       pending:()=>!!pendingBookReview({assets:{reviews:{ get: source.assets.reviews.get }}},bookId,media,selected.edition),
     }};
@@ -751,14 +591,12 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
   const requiresDemand = source.requiresRequest(job);
   const settings = providers.getSettings();
   const automatic = fixed===undefined && !request && !repair;
-  const review = {assets:{
-    editions: source.assets.editions,
-    getAssetFiles: source.assets.getAssetFiles,
-    listAssetsByManifestation: source.assets.listAssetsByManifestation,
-  },
-    bookReleases:{ get: source.bookReleases.get }};
+  const review = {
+    assets: methods(source.assets, "editions", "getAssetFiles", "listAssetsByManifestation"),
+    bookReleases: source.bindings.bookReleases,
+  };
   return {input:{...input,phase,state},dependencies:{
-    family,...progress(source,turn,providers,slot,state),
+    family, ...progress(source,turn,providers,slot,state),
     active,transaction:turn.transaction,requiresDemand,
     generation:turn.generation,customModel:!!providers.modelProvider,
     log:message=>providers.onLog?.(message),
@@ -768,7 +606,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
       return row && {id:row.id,title:row.title,author:row.author,description:row.description};
     },
     ...(fixed !== undefined ? {
-      fixed:()=>readBookSelection({rankings:{ read: source.rankings.read }},fixed,bookId,media),
+      fixed:()=>readBookSelection({rankings: source.rankings},fixed,bookId,media),
     } : {search:search(source,turn,providers,slot,payload)}),
     ...(request && {
       audioRequest:()=>requireAudioEditionRequest({
@@ -793,7 +631,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
       },
     }),
     ...(repair && {validateRepair:()=>{validateBookRepair({
-      getJob: source.getJob,bookReleases:{ get: source.bookReleases.get },
+      getJob: source.getJob,bookReleases: source.bindings.bookReleases,
     },bookId,media,repair);}}),
     ...(automatic && {
       automatic:()=>bookAutomaticUpgradeAllowed(manual(source,slot),bookId,media),
@@ -812,7 +650,6 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
     ...(!state.selection && requiresDemand && !directedSearch(payload) && !payload.feedCandidateIds &&
       !payload.considerUpgrade && !request && !repair && {pendingEditions:()=>candidates(source,slot)}),
     releaseHealth:{ isOfferBlocked: source.releaseHealth.isOfferBlocked },
-    history:()=>source.candidateHistory(job.id,"discovery:"+job.id,media+":"+bookId),
     release(id) {
       const {book_id,media_type,info_hash,status} = releaseFor(source,slot,id);
       return {book_id,media_type,info_hash,status};
@@ -833,12 +670,12 @@ const localSelection = z.object({
 });
 
 export function bookEvidence(db: Database, providers: Providers, family: PolicyFor<"book">, turn: Turn<"acquire">, jobs: JobStore) {
-  return evidence(bookFacts, acquire(bookCommands(db, jobs), providers, turn, family));
+  return evidence(bookFacts, acquire(bookCommands(db, jobs, turn), providers, turn, family));
 }
 
 export function importBinding(db: Database, providers: Providers, policy: () => PolicyFor<"book">) {
   return bind("import",bookImport, (turn, jobs) => {
-    const source = bookCommands(db, jobs);
+    const source = bookCommands(db, jobs, turn);
     const {job} = turn;
     const release = job.release_id && source.bookReleases.get(job.release_id);
     if (!release || release.book_id !== job.book_id) throw Error("Missing book import source");
@@ -849,7 +686,7 @@ export function importBinding(db: Database, providers: Providers, policy: () => 
       manifestationId,sequenceInManifestation,audioEditionRequestId,repairReviewJobId,userReportedIssue,preferAgentFirst};
     return {
       dependencies:{
-        family:policy(),
+        family:policy(), scope: source.scope,
         rejection:recovery(source,turn,slot,release,payload),
         files:importFiles(source,turn,providers,slot,payload),
       },

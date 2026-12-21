@@ -6,18 +6,14 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import { listIndexers, readSettings, updateSettings } from "../../application/settings";
 import { indexerDiscoveryStatus } from "../../media/indexer-discovery";
 import { settingsRouter } from "../../rpc/settings-router";
-import { bindPrivate } from "./binding";
+import { bindFields, bindPrivate } from "./binding";
 
 export function bindings(db: Database, jobs: JobStore) {
   const config = settings(db, jobs.writeFence(db));
   const routes = settingsRouter.routes;
   const currentSettings = () => config.readSettings() ?? defaultSettings();
   return [
-    bindPrivate(routes.indexers, listIndexers, () => ({
-      dependencies: { discover: () => indexerDiscoveryStatus(currentSettings()) },
-      input: {},
-      present: result => result,
-    })),
+    bindFields(routes.indexers, listIndexers, [], () => ({ discover: () => indexerDiscoveryStatus(currentSettings()) })),
     bindPrivate(routes.get, readSettings, () => {
       let response: AppSettings;
       return {

@@ -59,6 +59,23 @@ export function bind<M extends RpcMethodDefinition, D>(
   };
 }
 
+// Legacy parameter schemas accept extension fields. Publish only the named
+// operation input, even for an empty request, without an identity presenter.
+export function bindFields<M extends RpcMethodDefinition, D, K extends keyof Params<M> & string>(
+  method: M,
+  operation: Decision<D, Pick<Params<M>, NoInfer<K>>, Result<M>>,
+  fields: readonly K[],
+  select: (actor: Actor<M>, parsed: Params<M>) => NoInfer<D>,
+): Binding {
+  return {
+    method, operation,
+    select(actor: Actor<M>, parsed: Params<M>) {
+      const input = Object.fromEntries(fields.map(key => [key, parsed[key]]));
+      return { dependencies: select(actor, parsed), input };
+    },
+  };
+}
+
 // Keep credential-bearing wire fields in a per-call adapter. Neither the
 // credentials nor the response formatter are handed to the operation.
 export function bindPrivate<M extends RpcMethodDefinition, D, I, R>(

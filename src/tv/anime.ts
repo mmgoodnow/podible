@@ -1,3 +1,4 @@
+import { boundedBytes } from "../integrations/http-body";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { TvCatalogEntry } from "./types";
 import {
@@ -101,14 +102,15 @@ export function createAnimeMetadataAdapter(options: AnimeAdapterOptions = {}): A
     if (busy) throw new AnimeMetadataUnavailableError("Anime adapter is busy; retry later");
     busy = true;
     const controller = new AbortController();
-    let reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       if (url === ANILIST_URL && nextAniListRequest > now())
         await sleep(Math.min(interval, nextAniListRequest - now()));
       const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { controller.abort(); void reader?.cancel().catch(() => {});
-          reject(new AnimeMetadataUnavailableError("Anime upstream timed out")); }, timeout);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new AnimeMetadataUnavailableError("Anime upstream timed out"));
+        }, timeout);
       });
       const work = async () => {
         const response = await fetcher(url, { ...init, redirect: "error", signal: controller.signal });
@@ -134,20 +136,12 @@ export function createAnimeMetadataAdapter(options: AnimeAdapterOptions = {}): A
           await response.body?.cancel();
           throw new AnimeMetadataUnavailableError("Anime response exceeds byte limit");
         }
-        reader = response.body?.getReader();
-        if (!reader) throw new AnimeMetadataUnavailableError("Anime upstream returned an empty body");
-        const bytes = Buffer.allocUnsafe(maxBytes);
-        let size = 0;
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (size + value.byteLength > maxBytes) throw new AnimeMetadataUnavailableError("Anime response exceeds byte limit");
-            bytes.set(value, size);
-            size += value.byteLength;
-          }
-          return bytes.toString("utf8", 0, size);
-        } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+        if (!response.body) throw new AnimeMetadataUnavailableError("Anime upstream returned an empty body");
+        const bytes = await boundedBytes(response.body, maxBytes, {
+          signal: controller.signal,
+          overflow: () => new AnimeMetadataUnavailableError("Anime response exceeds byte limit"),
+        });
+        return bytes.toString("utf8");
       };
       return await Promise.race([work(), deadline]);
     } catch (error) {

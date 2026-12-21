@@ -16,6 +16,7 @@ import { feedGapDiagnosticsSchema, type FeedGapDiagnostics } from "./feed-gap";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 import { crossSeedFeedReleaseId, releaseActions, type ReleasePurpose } from "./release-feed-history";
 
+export type FeedMedia = IndexerMedia | `items:${string}`;
 export const releaseFeedMedia = libraryFormats;
 
 function releaseDisplayText(text: string, maxLength: number) {
@@ -41,6 +42,10 @@ export const inboxResultSchema = z.object({
   leechers: z.number().nullable(),
   raw: z.record(z.string(), z.unknown()),
 });
+function decode<T extends {payload_json: string}>(row: T) {
+  return { ...row, result: inboxResultSchema.parse(JSON.parse(row.payload_json)) };
+}
+
 const digest = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 export function feedIdentity(source: SearchSource, media: IndexerMedia) {
@@ -50,6 +55,13 @@ export function feedIdentity(source: SearchSource, media: IndexerMedia) {
 }
 export function feedReleaseKey(result: SearchResult<string>) {
   return digest(result.guid ?? result.infoHash ?? result.url);
+}
+
+export function itemFeedId(family: string, clientId: string) {
+  return "recent:" + digest(JSON.stringify([family, clientId]));
+}
+export function itemReleaseKey(provider: string, key: string) {
+  return digest(JSON.stringify([provider, key]));
 }
 
 export const MAX_FEED_BOUNDARY_KEYS = 5;
@@ -77,18 +89,20 @@ export class ReleaseInboxRepo {
     private db: Database,
     private beforeWrite: () => void = () => {},
   ) {}
-  // A registered provider retains only the host's opaque locator, never a
-  // retrievable URL. Use the same feed/inbox identity and uniqueness fence.
-  retainItemOffer(family:string, provider:string, key:string, payload:string) {
+  // One representative item supplies the catalog display for each candidate.
+  feedWorks(family: string) {
+    return typedAll(this.db, sql<{workId: string; itemId: string}>`
+      SELECT w.id workId, MIN(i.id) itemId FROM lifecycle_works w
+      JOIN lifecycle_items i ON i.work_id=w.id WHERE w.family=${family} GROUP BY w.id`);
+  }
+  retainItemOffer(family: string, clientId: string, provider: string, key: string, payload: string, now: string) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
-      const media = "items:"+family, feed = digest(JSON.stringify([media,provider])), now = new Date().toISOString();
-      typedRun(this.db, dbSql.insertInto("indexer_feeds").orIgnore().values({ id: feed, provider, media_type: media, updated_at: now }));
-      const row = typedGet(this.db, sql<{id:number}>`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
-        SELECT id,${digest(key)},${digest(payload)},${payload},${now} FROM indexer_feeds WHERE id=${feed} AND media_type=${media} AND provider=${provider}
-        ON CONFLICT(feed_id,release_key,content_key) DO UPDATE SET release_key=excluded.release_key
-        WHERE release_inbox.payload_json=excluded.payload_json RETURNING id`);
-      if (!row) throw Error("Changed retained feed identity");
-      return row.id;
+      const media = `items:${family}` as const;
+      const id = itemFeedId(family, clientId);
+      const feed = this.feed(id) ?? this.ensureFeed(id, family, media, now);
+      if (feed.media_type !== media || feed.provider !== family)
+        throw Error("Changed retained feed identity");
+      return this.retain(id, itemReleaseKey(provider, key), digest(payload), payload, now, false);
     });
   }
   itemOffer(id:number,family:string) {
@@ -97,28 +111,18 @@ export class ReleaseInboxRepo {
     if (!row || digest(row.payload_json)!==row.content_key) throw Error("Missing retained item offer");
     return JSON.parse(row.payload_json) as unknown;
   }
-  ensureFeed(id: string, provider: string, media: IndexerMedia, now: string) {
+  ensureFeed(id: string, provider: string, media: FeedMedia, now: string) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
-      typedRun(
-        this.db,
-        dbSql
-          .insertInto("indexer_feeds")
-          .values({
-            id,
-            provider,
-            media_type: media,
-            updated_at: now,
-          })
-          .onConflict((oc) => oc.column("id").doUpdateSet({ provider })),
-      );
-      return this.feed(id)!;
+      typedRun(this.db, dbSql.insertInto("indexer_feeds")
+        .values({ id, provider, media_type: media, updated_at: now })
+        .onConflict(oc => oc.column("id").doUpdateSet({ provider })));
+      const feed = this.feed(id)!;
+      if (feed.media_type !== media) throw Error("Changed retained feed identity");
+      return feed;
     });
   }
   feed(id: string) {
-    return typedGet(
-      this.db,
-      dbSql.selectFrom("indexer_feeds").selectAll().where("id", "=", id),
-    );
+    return typedGet(this.db, dbSql.selectFrom("indexer_feeds").selectAll().where("id", "=", id));
   }
   feeds() {
     return typedAll(
@@ -172,10 +176,7 @@ export class ReleaseInboxRepo {
         .selectAll()
         .where("id", "in", ids)
         .orderBy("id"),
-    ).map((row) => ({
-      ...row,
-      result: inboxResultSchema.parse(JSON.parse(row.payload_json)),
-    }));
+    ).map(decode);
   }
   /** Explicit backfills pin an inbox high-water mark without moving RSS boundaries. */
   retainedHighWater(): number {
@@ -293,78 +294,48 @@ export class ReleaseInboxRepo {
       .selectAll("release_inbox").where("indexer_feeds.media_type", "=", media)
       .where("release_inbox.id", ">", afterId).where("release_inbox.id", "<=", throughId)
       .orderBy("release_inbox.id").limit(limit));
-    return rows.map(row => ({ ...row, result: inboxResultSchema.parse(JSON.parse(row.payload_json)) }));
+    return rows.map(decode);
   }
   /** Retain server search results, returning existing IDs too; never updates a feed cursor. */
   retainSearchResults(feedId: string, results: SearchResult<IndexerMedia>[], now: string) {
     if (results.length > 150) throw new Error("Search retention batch exceeds 150 results");
     const feed = this.feed(feedId);
     if (!feed || results.some(result => result.mediaType !== feed.media_type)) throw new Error("Search retention media does not match its feed");
-    this.ingest(feedId, results, now);
-    return results.map(result => {
-      const row = typedGet(this.db, dbSql.selectFrom("release_inbox").selectAll()
-        .where("feed_id", "=", feedId).where("release_key", "=", feedReleaseKey(result))
-        .where("content_key", "=", digest(JSON.stringify([result.title, result.sizeBytes, result.infoHash]))));
-      if (!row) throw new Error("Search result was not retained");
-      return { ...row, result: inboxResultSchema.parse(JSON.parse(row.payload_json)) };
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      const ids = results.map(result => this.capture(feedId, result, now).id);
+      const unique = new Set(ids);
+      const rows = new Map(this.entries([...unique]).map(row => [row.id, row]));
+      if (rows.size !== unique.size) throw Error("Search result was not retained");
+      return ids.map(id => rows.get(id)!);
     });
   }
   ingest(feedId: string, results: SearchResult<IndexerMedia>[], now: string) {
-    return immediateTransaction(this.db, this.beforeWrite, () => this.ingestRows(feedId, results, now));
+    return immediateTransaction(this.db, this.beforeWrite, () =>
+      results.flatMap(result => {
+        const row = this.capture(feedId, result, now);
+        return row.inserted ? [row.id] : [];
+      }));
   }
-  private ingestRows(feedId: string, results: SearchResult<IndexerMedia>[], now: string) {
-    const inserted: number[] = [];
-    for (const raw of results) {
-      // Keep useful provider identity attributes, not arbitrary HTML descriptions.
-      const result = inboxResultSchema.parse({
-        ...raw,
-        raw: {
-          attr: raw.raw.attr,
-          category: raw.raw.category,
-          pubDate: raw.raw.pubDate,
-        },
-      });
-      const row = typedGet(
-        this.db,
-        dbSql
-          .insertInto("release_inbox")
-          .values({
-            feed_id: feedId,
-            release_key: feedReleaseKey(result),
-            content_key: digest(
-              JSON.stringify([result.title, result.sizeBytes, result.infoHash]),
-            ),
-            payload_json: JSON.stringify(result),
-            first_seen_at: now,
-          })
-          .onConflict((oc) =>
-            oc.columns(["feed_id", "release_key", "content_key"]).doNothing(),
-          )
-          .returning("id"),
-      );
-      if (row) inserted.push(row.id);
-      else
-        typedRun(
-          this.db,
-          dbSql
-            .updateTable("release_inbox")
-            .set({ payload_json: JSON.stringify(result) })
-            .where("feed_id", "=", feedId)
-            .where("release_key", "=", feedReleaseKey(result))
-            .where(
-              "content_key",
-              "=",
-              digest(
-                JSON.stringify([
-                  result.title,
-                  result.sizeBytes,
-                  result.infoHash,
-                ]),
-              ),
-            ),
-        );
-    }
-    return inserted;
+  private capture(feedId: string, raw: SearchResult<IndexerMedia>, now: string) {
+    const { attr, category, pubDate } = raw.raw;
+    const result = inboxResultSchema.parse({ ...raw, raw: { attr, category, pubDate } });
+    const content = digest(JSON.stringify([result.title, result.sizeBytes, result.infoHash]));
+    return this.retain(feedId, feedReleaseKey(result), content, JSON.stringify(result), now, true);
+  }
+  // Refresh expiring links without dispatching duplicates. Opaque locators are immutable.
+  private retain(feedId: string, key: string, content: string, payload: string, now: string, refresh: boolean) {
+    const identity = { feed_id: feedId, release_key: key, content_key: content };
+    const inserted = typedGet(this.db, dbSql.insertInto("release_inbox")
+      .values({ ...identity, payload_json: payload, first_seen_at: now })
+      .onConflict(oc => oc.columns(["feed_id", "release_key", "content_key"]).doNothing())
+      .returning("id"));
+    if (inserted) return { id: inserted.id, inserted: true };
+    const row = typedGet(this.db, dbSql.updateTable("release_inbox")
+      .set({ payload_json: payload })
+      .where("feed_id", "=", feedId).where("release_key", "=", key).where("content_key", "=", content)
+      .$if(!refresh, query => query.where("payload_json", "=", payload)).returning("id"));
+    if (!row) throw Error("Changed retained feed identity");
+    return { id: row.id, inserted: false };
   }
   succeed(
     id: string,
@@ -411,51 +382,30 @@ export class ReleaseInboxRepo {
       );
     });
   }
-  fail(
-    id: string,
-    failure: IndexerFailure,
-    now: string,
-    expectedSuccessAt?: string | null,
-  ) {
+  fail(id: string, failure: IndexerFailure, now: string, expectedSuccessAt?: string | null) {
     immediateTransaction(this.db, this.beforeWrite, () => {
-      if (
-        expectedSuccessAt !== undefined &&
-        this.feed(id)?.last_success_at !== expectedSuccessAt
-      )
-        return;
-      typedRun(
-        this.db,
-        dbSql
-          .updateTable("indexer_feeds")
-          .set({
-            last_polled_at: now,
-            last_error: failure.message,
-            retry_at:
-              failure.retryAt === null
-                ? null
-                : new Date(failure.retryAt).toISOString(),
-            updated_at: now,
-          })
-          .where("id", "=", id),
-      );
+      let update = dbSql.updateTable("indexer_feeds").where("id", "=", id);
+      if (expectedSuccessAt !== undefined)
+        update = update.where("last_success_at", "is", expectedSuccessAt);
+      typedRun(this.db, update.set({
+        last_polled_at: now,
+        last_error: failure.message,
+        retry_at: failure.retryAt === null ? null : new Date(failure.retryAt).toISOString(),
+        updated_at: now,
+      }));
     });
   }
-  considered(
-    releaseId: number,
-    kind: string,
-    targetId: number,
-    revision: string,
-  ) {
-    return typedGet(
-      this.db,
-      dbSql
-        .selectFrom("release_considerations")
-        .select("job_id")
-        .where("release_id", "=", releaseId)
-        .where("target_kind", "=", kind)
-        .where("target_id", "=", targetId)
-        .where("target_revision", "=", revision),
-    );
+  private consideration(releaseId: number, kind: string, targetId: number) {
+    return dbSql.selectFrom("release_considerations").select("job_id")
+      .where("release_id", "=", releaseId)
+      .where("target_kind", "=", kind)
+      .where("target_id", "=", targetId);
+  }
+  considered(releaseId: number, kind: string, targetId: number, revision: string) {
+    return typedGet(this.db, this.consideration(releaseId, kind, targetId).where("target_revision", "=", revision));
+  }
+  consideredForDispatch(releaseId: number, kind: string, targetId: number, sourceJobId: number) {
+    return typedGet(this.db, this.consideration(releaseId, kind, targetId).where("source_job_id", "=", sourceJobId));
   }
   /** Read retained matching evidence, independent of the acquisition's later outcome. */
   consideredEntries(kind: string, targetId: number, limit = 1000) {
@@ -472,24 +422,7 @@ export class ReleaseInboxRepo {
         .where("release_considerations.target_id", "=", targetId)
         .orderBy("release_inbox.id", "desc")
         .limit(limit),
-    ).map((row) => ({ ...row, result: inboxResultSchema.parse(JSON.parse(row.payload_json)) }));
-  }
-  consideredForDispatch(
-    releaseId: number,
-    kind: string,
-    targetId: number,
-    sourceJobId: number,
-  ) {
-    return typedGet(
-      this.db,
-      dbSql
-        .selectFrom("release_considerations")
-        .select("job_id")
-        .where("release_id", "=", releaseId)
-        .where("target_kind", "=", kind)
-        .where("target_id", "=", targetId)
-        .where("source_job_id", "=", sourceJobId),
-    );
+    ).map(decode);
   }
   consider(
     releaseId: number,

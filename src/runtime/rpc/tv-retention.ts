@@ -1,6 +1,7 @@
+import { stateReads } from "./shared-inputs";
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
-import { settings } from "../persistence/accounts";
 import { retention, tvRetention } from "../persistence/lifecycle";
 import { tv } from "../persistence/video";
 import { auditSeason, evictSeason, previewSeasons } from "../../application/tv-retention";
@@ -9,26 +10,13 @@ import { tvRetentionRouter } from "../../rpc/tv-retention-router";
 import { bind } from "./binding";
 
 export function bindings(db: Database, jobs: JobStore, adapters: TvRetentionAdapters = {}) {
-  const config = settings(db);
-  const presence = retention(db);
-  const journal = tvRetention(db, jobs.writeFence(db));
-  const shows = tv(db);
   const service = new TvRetentionService({
-    readSettings: config.readSettings.bind(config),
-    getJsonState: config.getJsonState.bind(config),
+    ...stateReads(db),
     createJob: jobs.createJob.bind(jobs),
-    tvRetention: {
-      inventory: journal.inventory.bind(journal),
-      selected: journal.selected.bind(journal),
-      eviction: journal.eviction.bind(journal),
-      queue: journal.queue.bind(journal),
-      demandChanged: journal.demandChanged.bind(journal),
-      assert: journal.assert.bind(journal),
-      withFence: journal.withFence.bind(journal),
-      restoreSelection: journal.restoreSelection.bind(journal),
-    },
-    tv: { target: shows.target.bind(shows), publicationViewRows: shows.publicationViewRows.bind(shows) },
-    retention: { get: presence.get.bind(presence) },
+    tvRetention: methods(tvRetention(db, jobs.writeFence(db)), "inventory", "selected", "eviction", "queue", "demandChanged", "assert",
+        "withFence", "restoreSelection"),
+    tv: methods(tv(db), "target", "publicationViewRows"),
+    retention: methods(retention(db), "get"),
   }, adapters);
   const { routes } = tvRetentionRouter;
   return [

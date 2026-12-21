@@ -32,6 +32,15 @@ const display = (id:string) => id.slice("transfer:".length);
 
 export function offer(name:string) { return listing(name,"remaster"); }
 
+export function recentPage(offers: Selection[], title = "Live Set") {
+  return {
+    async page(offset: number, limit: number) {
+      const results = offers.slice(offset, offset + limit).map(offer => ({title, offer}));
+      return {results, count: results.length, total: offers.length};
+    },
+  };
+}
+
 function listing(name:string, source:string): Selection {
   const nativeId = inspectMetainfo(torrent(name,source)).infoHash;
   names.set(nativeId,name);
@@ -187,7 +196,7 @@ export function albumIntegrations(parent:string,complete=()=>true, family=albumP
     transmission:{readIdentity:() => ({username:"fixture",password:"fixture"}),fetcher},
     indexer:{
       families: [album.family],
-      async recent() { return []; },
+      async recent() { return recentPage([]); },
       async fetch({transfer}) {
         return torrent(display(transfer.id),records.has("transfer:remaster") ? "remaster" : "original");
       },

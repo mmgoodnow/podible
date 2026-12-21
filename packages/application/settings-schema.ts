@@ -106,7 +106,6 @@ export const tvSettingsSchema = z.object({
   maximumReleaseBytes: z.number().int().positive().safe().nullable().default(null),
   pathMappings: z.array(z.object({ remoteRoot: z.string().min(1), localRoot: z.string().min(1) }).strict()).default([]),
 }).strict();
-export type TvSettings = z.infer<typeof tvSettingsSchema>;
 
 const address = z.email();
 
@@ -147,71 +146,65 @@ export function parseNotificationSettings(value: unknown): AppSettings["notifica
   };
 }
 
-export type AuthMode = "plex";
-
-export type TorznabSource = {
-  name: string;
-  baseUrl: string;
-  apiKey?: string;
-  categories?: {
-    audio?: string;
-    ebook?: string;
-  };
-};
-
-export type AppSettings = {
-  prowlarr: z.infer<typeof prowlarrSettingsSchema>;
-  movies: MovieSettings;
-  tv: TvSettings;
-  retention: RetentionPolicy;
-  torznab: TorznabSource[];
-  rtorrent: {
-    transport: "http-xmlrpc";
-    url: string;
-    username?: string;
-    password?: string;
-    downloadPath?: string;
-  };
-  libraryRoot: string;
-  storageRoot?: string;
-  polling: {
-    rtorrentMs: number;
-  };
-  feed: {
-    title: string;
-    author: string;
-  };
-  auth: {
-    mode: AuthMode;
-    appRedirectURIs: string[];
-    plex: {
-      productName: string;
-      ownerToken: string;
-      ownerClientIdentifier: string;
-      machineId: string;
-    };
-  };
-  agents: {
-    apiKey: string;
-    editionPreference: string;
-    timeoutMs: number;
-  };
-  notifications: {
-    delivery?: "dry-run" | "live";
-    email: {
-      host: string;
-      port: number;
-      security: "starttls" | "tls";
-      username: string;
-      password: string;
-      from: string;
-      recipients: string;
-    };
-    pushover: {
-      enabled: boolean;
-      lifecycleEnabled: boolean;
-      apiToken: string;
-      userKey: string;
-    };
-  };
-};
+export const appSettingsSchema = z.object({
+  prowlarr: prowlarrSettingsSchema.prefault({}),
+  movies: movieSettingsSchema.default(defaultMovieSettings()),
+  tv: tvSettingsSchema.prefault({}),
+  retention: retentionPolicySchema.prefault({}),
+  torznab: z.array(
+    z.object({
+      name: z.string(),
+      baseUrl: z.string(),
+      apiKey: z.string().optional(),
+      categories: z
+        .object({
+          audio: z.string().optional(),
+          ebook: z.string().optional(),
+        })
+        .optional(),
+    })
+  ),
+  rtorrent: z.object({
+    transport: z.literal("http-xmlrpc"),
+    url: z.string(),
+    username: z.string().optional(),
+    password: z.string().optional(),
+    downloadPath: z.string().optional(),
+  }),
+  libraryRoot: z.string(),
+  storageRoot: z.string().optional(),
+  polling: z.object({
+    rtorrentMs: z.number(),
+  }),
+  feed: z.object({
+    title: z.string(),
+    author: z.string(),
+  }),
+  auth: z.object({
+    mode: z.literal("plex"),
+    appRedirectURIs: z.array(z.string()),
+    plex: z.object({
+      productName: z.string(),
+      ownerToken: z.string(),
+      ownerClientIdentifier: z.string(),
+      machineId: z.string(),
+    }),
+  }),
+  agents: z.object({
+    apiKey: z.string(),
+    editionPreference: z.string(),
+    timeoutMs: z.number(),
+  }),
+  notifications: z.object({
+    delivery: z.enum(["dry-run", "live"]).optional(),
+    email: emailSettingsSchema,
+    pushover: z.object({
+      enabled: z.boolean(),
+      lifecycleEnabled: z.boolean(),
+      apiToken: z.string(),
+      userKey: z.string(),
+    }),
+  }),
+});
+export type AppSettings = z.output<typeof appSettingsSchema>;
+export type TorznabSource = AppSettings["torznab"][number];

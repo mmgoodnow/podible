@@ -65,31 +65,8 @@ export type OpenLibraryMetadata = {
   series?: BookSeriesMembership[];
 };
 
-export type OpenLibraryCandidate = {
-  openLibraryKey: string;
-  title: string;
-  author: string;
-  publishedAt?: string;
-  language?: string;
-  coverId?: number;
-  coverEditionKey?: string;
-  editionTitle?: string;
-  identifiers: Record<string, string>;
-  series: BookSeriesMembership[];
-};
-
-export type OpenLibraryCoverCandidate = {
-  coverId: number;
-  coverUrl: string;
-  source: "work" | "edition";
-  openLibraryKey: string;
-  editionKey?: string;
-  title?: string;
-  publishDate?: string;
-  publisher?: string;
-  language?: string;
-  isbn?: string;
-};
+export type OpenLibraryCandidate = import("zod").output<typeof import("../book-contracts").openLibraryCandidateSchema>;
+export type OpenLibraryCoverCandidate = import("zod").output<typeof import("../book-contracts").openLibraryCoverCandidateSchema>;
 
 type ResolveOptions = {
   openLibraryKey?: string | null;

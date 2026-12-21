@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import { acquisitionStreams } from "../../application/acquisition-streams";
 import type { SessionWithUserRow } from "../../app-types";
 import type { Database } from "bun:sqlite";
@@ -15,13 +16,10 @@ import { viewerIdentity } from "./viewer";
 
 type WatchReads = Parameters<typeof canWatchTransfer>[0];
 export function bindWatchReads(db: Database, jobs: JobStore): WatchReads {
-  const catalog = books(db, jobs);
-  const movies = film(db);
-  const tv = shows(db);
   return {
-    catalog: { getBookRow: catalog.getBookRow.bind(catalog), claims: catalog.claims.bind(catalog) },
-    movies: { requestById: movies.requestById.bind(movies) },
-    tv: { showRequests: tv.showRequests.bind(tv) },
+    catalog: methods(books(db, jobs), "getBookRow", "claims"),
+    movies: methods(film(db), "requestById"),
+    tv: methods(shows(db), "showRequests"),
   };
 }
 
@@ -29,17 +27,12 @@ export function bindWatchReads(db: Database, jobs: JobStore): WatchReads {
 type SampleReads = Parameters<typeof transferSamples>[0];
 function bindSampleReads(db: Database, jobs: JobStore): SampleReads {
   const config = settings(db);
-  const movies = film(db);
-  const tv = shows(db);
   return {
     ...downloadBindings(db),
-    activeBookDownloads: jobs.activeBookDownloads.bind(jobs),
-    getJobStatus: jobs.getJobStatus.bind(jobs),
-    getJobStatuses: jobs.getJobStatuses.bind(jobs),
+    ...methods(jobs, "activeBookDownloads", "getJobStatus", "getJobStatuses"),
     readSettings: config.readSettings.bind(config),
-    movies: { requestById: movies.requestById.bind(movies), latestAcquisition: movies.latestAcquisition.bind(movies),
-      latestTransferStage: movies.latestTransferStage.bind(movies), downloads: movies.downloads.bind(movies) },
-    tv: { showDownloadingAcquisitions: tv.showDownloadingAcquisitions.bind(tv), downloadBindings: tv.downloadBindings.bind(tv) },
+    movies: methods(film(db), "requestById", "latestAcquisition", "latestTransferStage", "downloads"),
+    tv: methods(shows(db), "showDownloadingAcquisitions", "downloadBindings"),
   };
 }
 

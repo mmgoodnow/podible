@@ -1,5 +1,5 @@
 import { XMLParser } from "fast-xml-parser";
-import type { DiscoveredIndexer } from "./prowlarr";
+import { readIndexerBody, type DiscoveredIndexer } from "./prowlarr";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 
@@ -179,7 +179,6 @@ export type IndexerRequest = { media: IndexerMedia; query?: string; offset?: num
   mode?: "caps" | "movie" | "tvsearch"; id?: { key: SearchIdKey; value: string };
   season?: number; episode?: number; onRequest?: SearchOptions["onRequest"] };
 const MAX_ENTRIES = 128;
-const MAX_XML_BYTES = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES = 32 * 1024 * 1024;
 
 function digest(value: string): string {
@@ -201,25 +200,6 @@ export class IndexerGateway {
     private fetcher: (url: URL, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
     private now: () => number = () => Date.now(),
   ) {}
-
-  private async readXml(response: Response): Promise<string> {
-    if (!response.body) throw new Error("Missing indexer response");
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > MAX_XML_BYTES) throw new Error("Indexer response is too large");
-        chunks.push(value);
-      }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-    return Buffer.concat(chunks).toString("utf8");
-  }
 
   private evictCache(key: string): void {
     const cached = this.cache.get(key);
@@ -270,7 +250,8 @@ export class IndexerGateway {
     if (criteria.mode !== "caps") criteria.onRequest?.(criteria.id ? "id" : "text");
     const request = (async () => {
       try {
-        const response = await this.fetcher(url, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(20_000) });
+        const signal = AbortSignal.timeout(20_000);
+        const response = await this.fetcher(url, { method: "GET", redirect: "manual", signal });
         if (!response.ok) {
           const delay = Math.max(INDEXER_RETRY_MS, parseIndexerRetryAfter(response.headers.get("retry-after"), this.now()) ?? 0);
           await response.body?.cancel().catch(() => {});
@@ -279,7 +260,7 @@ export class IndexerGateway {
           }
           throw new IndexerError(indexerFailure(source.name, response.status, this.now() + delay));
         }
-        const xml = await this.readXml(response);
+        const xml = await readIndexerBody(response, signal);
         const doc = parser.parse(xml) as Record<string, unknown>;
         if (doc.error) {
           const code = Number((doc.error as Record<string, unknown>).code);

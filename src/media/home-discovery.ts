@@ -1,3 +1,4 @@
+import { boundedBytes } from "../integrations/http-body";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { backdropUrlSchema, tmdbImageUrl } from "./tmdb-artwork";
@@ -47,19 +48,8 @@ export class HomeDiscovery {
       else headers.authorization = `Bearer ${token}`;
       const response = await this.fetcher(url, { headers, redirect: "error", signal: AbortSignal.timeout(8_000) });
       if (!response.ok) { await response.body?.cancel(); return { items: [], unavailable: true }; }
-      const reader = response.body?.getReader();
-      if (!reader) return { items: [], unavailable: true };
-      const chunks: Uint8Array[] = []; let size = 0;
-      try {
-        while (true) {
-          const next = await reader.read(); if (next.done) break;
-          size += next.value.byteLength;
-          if (size > 512 * 1024) { await reader.cancel(); return { items: [], unavailable: true }; }
-          chunks.push(next.value);
-        }
-      } finally { reader.releaseLock(); }
-      const bytes = new Uint8Array(size); let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+      if (!response.body) return { items: [], unavailable: true };
+      const bytes = await boundedBytes(response.body, 512 * 1024);
       const data = upstream.parse(JSON.parse(new TextDecoder().decode(bytes)));
       const seen = new Set<number>();
       return { unavailable: false, items: data.results.filter(row => !row.adult && (kind === "movie" ? row.title : row.name)?.trim())

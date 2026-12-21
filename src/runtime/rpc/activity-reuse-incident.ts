@@ -1,8 +1,8 @@
+import { reuseOffers } from "./shared-inputs";
 import type { Database } from "bun:sqlite";
 import { catalog } from "../persistence/books";
-import { selections } from "../persistence/lifecycle";
 import { activityReads } from "../persistence/queries";
-import { crossSeed, releaseInbox } from "../persistence/transfers";
+import { crossSeed } from "../persistence/transfers";
 import { movies, tv } from "../persistence/video";
 import { z } from "zod";
 import type { ReuseIncident, ReuseItem } from "../../application/activity-reuse-incident";
@@ -18,12 +18,7 @@ export function bindIncidents(db: Database, jobs: JobStore) {
   const shows = tv(db);
   const activity = activityReads(db);
   const seeds = crossSeed(db);
-  const copies = selections(db);
-  const inbox = releaseInbox(db);
-  const offers = {
-    selections: { copy: copies.copy.bind(copies) },
-    releaseInbox: { entries: inbox.entries.bind(inbox) },
-  };
+  const offers = reuseOffers(db);
 
   function reuseTitle(scope: CrossSeedScope, label: (value: string) => string): ReuseItem {
     if (scope.media === "tv") {

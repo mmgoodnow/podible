@@ -22,7 +22,11 @@ import {
   type EpubBoundaryResearchHit,
   type ResearchEpubBoundaryResult,
   assessEmbeddedAudioChaptersForCuration,
-  estimateTimestampFromEpubPosition,
+  isStructuralTitleToken,
+  normalizedWordTokens,
+  summarizeFirstBodyWords,
+  summarizeOptionalHeadingText,
+  textTokens,
   fuzzySearchTranscript,
   getEmbeddedAudioChapters,
   getEpubNodeText,
@@ -44,13 +48,11 @@ import {
   type ChapterBoundaryJudgeProposal,
   type NodeBoundaryCurationReport,
   type NodeBoundaryDecision,
+  type SubmitNodeBoundaryResult,
   savedNodeDecision,
   type ChapterCurationAgentTrace,
   type SubmitFulcrumJudgmentResult,
-  type SubmitFulcrumSplitResult,
   type SubmitChapterPlanResult,
-  type SubmitNodeBoundaryResult,
-  type SubmittedChapter,
   applyAudibleEpubNodeSelection,
   applyEmbeddedAudioChapterNodeScope,
   applyTranscriptEndpointEpubNodeScope,
@@ -65,7 +67,6 @@ import {
   submitFulcrumJudgmentSchema,
   audibleEpubNodeSelectionSchema,
   summarizeSubmittedChapterObjects,
-  validateFulcrumSplit,
   validateNodeBoundary,
   parseNodeBoundaryOutput,
   parseFulcrumJudgmentOutput,
@@ -195,10 +196,6 @@ function serializeAgentError(error: unknown): unknown {
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function retryableAgentError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /\b(429|rate limit|timeout|temporarily|aborted|network|ECONNRESET|ETIMEDOUT)\b/i.test(message);
@@ -222,18 +219,6 @@ class NodeBoundaryRejectedLimitError extends Error {
 
 function nodeBoundaryRejectedLimitError(error: unknown): boolean {
   return error instanceof NodeBoundaryRejectedLimitError;
-}
-
-function normalizedWordTokens(value: string): string[] {
-  return value
-    .toLowerCase()
-    .match(/[a-z0-9]+(?:'[a-z0-9]+)?/g)
-    ?.map((token) => token.replace(/[^a-z0-9]+/g, ""))
-    .filter(Boolean) ?? [];
-}
-
-function textTokens(value: string): string[] {
-  return normalizedWordTokens(value).filter((token) => token.length >= 4);
 }
 
 const boundaryDiagnosticStopTokens = new Set(
@@ -599,48 +584,6 @@ function romanNumeralValue(value: string): number | null {
   return total > 0 && total < 100 ? total : null;
 }
 
-function isStructuralTitleToken(token: string): boolean {
-  return (
-    token === "chapter" ||
-    token === "part" ||
-    token === "book" ||
-    token === "section" ||
-    /^\d+$/.test(token) ||
-    /^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)$/.test(token)
-  );
-}
-
-function entryTitlePrefixWordCount(entry: EpubChapterEntry): number {
-  const wordTokens = entry.words.map((word) => normalizedWordTokens(word.text)[0] ?? "");
-  const titleTokens = normalizedWordTokens(entry.title).filter((token) => !isStructuralTitleToken(token));
-  const maxPrefix = Math.min(8, wordTokens.length, titleTokens.length);
-  for (let length = maxPrefix; length > 0; length--) {
-    const titleSuffix = titleTokens.slice(titleTokens.length - length);
-    const wordPrefix = wordTokens.slice(0, length);
-    if (titleSuffix.every((token, index) => token === wordPrefix[index])) return length;
-  }
-  return 0;
-}
-
-function summarizeOptionalHeadingText(entry: EpubChapterEntry): string {
-  const headingWords: string[] = [];
-  for (const word of entry.words) {
-    if (word.kind !== "heading") break;
-    headingWords.push(word.text);
-  }
-  if (headingWords.length > 0) return headingWords.join(" ").trim();
-
-  const prefixWordCount = entryTitlePrefixWordCount(entry);
-  if (prefixWordCount <= 0) return "";
-  return entry.words.slice(0, prefixWordCount).map((word) => word.text).join(" ").trim();
-}
-
-function summarizeFirstBodyWords(entry: EpubChapterEntry, limit = 40): string {
-  const firstBodyIndex = entry.words.findIndex((word) => word.kind === "body");
-  const start = firstBodyIndex >= 0 ? firstBodyIndex : entryTitlePrefixWordCount(entry);
-  return entry.words.slice(start, start + limit).map((word) => word.text).join(" ").trim();
-}
-
 function spokenHeadingVariants(entry: EpubChapterEntry): string[] {
   const variants = new Set<string>();
   const sources = [entry.title, summarizeOptionalHeadingText(entry)].map((value) => normalizeToolText(value)).filter(Boolean);
@@ -939,24 +882,6 @@ export async function judgeChapterBoundary(
   } finally {
     await provider.close().catch(() => undefined);
   }
-}
-
-export async function judgeFulcrumSplit(
-  credentials: CurationProvider,
-  ctx: ChapterCurationContext,
-  span: ChapterCurationSpan,
-  split: Extract<SubmitFulcrumSplitResult, { accepted: true }>
-): Promise<SubmitFulcrumJudgmentResult | null> {
-  return judgeChapterBoundary(credentials, ctx, span, {
-    kind: "fulcrum",
-    spanPath: split.spanPath,
-    epubNodeId: split.epubNodeId,
-    epubIndex: split.epubIndex,
-    title: split.title,
-    startTime: split.startTime,
-    notes: split.notes,
-    audit: split.audit,
-  });
 }
 
 function createAudibleEpubNodeSelectionAgent(ctx: ChapterCurationContext): Agent {
@@ -1396,16 +1321,7 @@ export function createNodeBoundaryCuratorAgent(
               recordRejectedBoundary(result.errors[0] ?? "validation rejected boundary");
               return result;
             }
-            const judgment = await judge(ctx, span, {
-              kind: "node_boundary",
-              spanPath: result.spanPath,
-              epubNodeId: result.epubNodeId,
-              epubIndex: result.epubIndex,
-              title: result.title,
-              startTime: result.startTime,
-              notes: result.notes,
-              audit: result.audit,
-            });
+            const judgment = await judge(ctx, span, judgeProposal(result));
             if (judgment && !judgment.accepted) {
               rejectedBoundaries.add(rejectedKey);
               rejectedBoundaryRequiresEvidence = true;
@@ -1893,6 +1809,63 @@ export function findEmbeddedNodeBoundaryCandidate(
   return matches[0]?.chapter ?? null;
 }
 
+function judgeProposal({ accepted, ...proposal }: NodeBoundaryDecision): ChapterBoundaryJudgeProposal {
+  return proposal;
+}
+
+async function reviewDeterministicBoundary(
+  judge: Judge,
+  ctx: ChapterCurationContext,
+  span: ChapterCurationSpan,
+  targetBoundary: ChapterCurationTargetBoundary,
+  validated: SubmitNodeBoundaryResult,
+  options: {
+    source: "embedded=1" | "endpoint_hint=1" | "heading=1" | null;
+    acceptedNote: string;
+    transcriptEvidence?: boolean;
+    details?: Record<string, unknown>;
+  }
+): Promise<NodeBoundaryDecision | null> {
+  const prefix = `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId}`;
+  const message = options.source ? `${prefix} ${options.source}` : prefix;
+  const reject = (reason: string, judgment?: SubmitFulcrumJudgmentResult | null) => {
+    logChapterCurationEvent(ctx, {
+      type: "deterministic-node-boundary-rejected",
+      message: `${message} ${reason}`,
+      span,
+      targetBoundary,
+      result: validated,
+      ...(judgment === undefined ? {} : { judgment }),
+      ...options.details,
+    });
+  };
+  if (!validated.accepted) {
+    reject("validation=0");
+    return null;
+  }
+  const judgment = await judge(ctx, span, judgeProposal(validated));
+  if (!judgment?.accepted) {
+    reject("judge=0", judgment);
+    // Endpoint debug logs also record the unsuccessful hint as a whole.
+    if (options.source === "endpoint_hint=1") reject("validation=0");
+    return null;
+  }
+  const accepted = {
+    ...validated,
+    notes: [validated.notes, options.acceptedNote].filter(Boolean).join(" "),
+  };
+  const transcript = options.transcriptEvidence ? " transcript=1" : "";
+  logChapterCurationEvent(ctx, {
+    type: "deterministic-node-boundary-accepted",
+    message: `${message}${transcript} judge=1 accepted=1 time=${Math.round(accepted.startTime)}s`,
+    span,
+    targetBoundary,
+    result: accepted,
+    ...options.details,
+  });
+  return accepted;
+}
+
 async function tryDeterministicNodeBoundary(
   ctx: ChapterCurationContext,
   span: ChapterCurationSpan,
@@ -1923,65 +1896,17 @@ async function tryDeterministicNodeBoundary(
       },
       { span, targetBoundary }
     );
-    if (validated.accepted) {
-      const judgment = await judge(ctx, span, {
-        kind: "node_boundary",
-        spanPath: validated.spanPath,
-        epubNodeId: validated.epubNodeId,
-        epubIndex: validated.epubIndex,
-        title: validated.title,
-        startTime: validated.startTime,
-        notes: validated.notes,
-        audit: validated.audit,
-      });
-      if (judgment?.accepted) {
-        const accepted: NodeBoundaryDecision = {
-          ...validated,
-          notes: [
-            validated.notes,
-            isHighConfidenceEmbeddedMarker
-              ? "Accepted by high-confidence named embedded audio marker set after judge validation."
-              : hasDeterministicEvidence
-                ? "Accepted by embedded audio marker plus deterministic transcript evidence after judge validation."
-                : "Accepted by embedded audio marker after judge validation.",
-          ]
-            .filter(Boolean)
-            .join(" "),
-        };
-        logChapterCurationEvent(ctx, {
-          type: "deterministic-node-boundary-accepted",
-          message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId} embedded=1${
-            hasDeterministicEvidence ? " transcript=1" : ""
-          } judge=1 accepted=1 time=${Math.round(accepted.startTime)}s`,
-          span,
-          targetBoundary,
-          result: accepted,
-          embeddedCandidate,
-          embeddedAssessment,
-        });
-        return accepted;
-      }
-      logChapterCurationEvent(ctx, {
-        type: "deterministic-node-boundary-rejected",
-        message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId} embedded=1 judge=0`,
-        span,
-        targetBoundary,
-        result: validated,
-        judgment,
-        embeddedCandidate,
-        embeddedAssessment,
-      });
-    } else {
-      logChapterCurationEvent(ctx, {
-        type: "deterministic-node-boundary-rejected",
-        message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId} embedded=1 validation=0`,
-        span,
-        targetBoundary,
-        result: validated,
-        embeddedCandidate,
-        embeddedAssessment,
-      });
-    }
+    const accepted = await reviewDeterministicBoundary(judge, ctx, span, targetBoundary, validated, {
+      source: "embedded=1",
+      transcriptEvidence: hasDeterministicEvidence,
+      acceptedNote: isHighConfidenceEmbeddedMarker
+        ? "Accepted by high-confidence named embedded audio marker set after judge validation."
+        : hasDeterministicEvidence
+          ? "Accepted by embedded audio marker plus deterministic transcript evidence after judge validation."
+          : "Accepted by embedded audio marker after judge validation.",
+      details: { embeddedCandidate, embeddedAssessment },
+    });
+    if (accepted) return accepted;
   }
 
   const headingCandidate = await findSpokenHeadingBoundaryCandidate(ctx, span, targetBoundary);
@@ -2001,49 +1926,11 @@ async function tryDeterministicNodeBoundary(
       },
       { span, targetBoundary }
     );
-      if (validated.accepted) {
-      const judgment = await judge(ctx, span, {
-        kind: "node_boundary",
-        spanPath: validated.spanPath,
-        epubNodeId: validated.epubNodeId,
-        epubIndex: validated.epubIndex,
-        title: validated.title,
-        startTime: validated.startTime,
-        notes: validated.notes,
-        audit: validated.audit,
-      });
-      if (judgment?.accepted) {
-        const accepted: NodeBoundaryDecision = {
-          ...validated,
-          notes: [validated.notes, "Accepted by deterministic pre-agent endpoint hint after judge validation."].filter(Boolean).join(" "),
-        };
-        logChapterCurationEvent(ctx, {
-          type: "deterministic-node-boundary-accepted",
-          message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId} endpoint_hint=1 judge=1 accepted=1 time=${Math.round(
-            accepted.startTime
-          )}s`,
-          span,
-          targetBoundary,
-          result: accepted,
-        });
-        return accepted;
-      }
-      logChapterCurationEvent(ctx, {
-        type: "deterministic-node-boundary-rejected",
-        message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId} endpoint_hint=1 judge=0`,
-        span,
-        targetBoundary,
-        result: validated,
-        judgment,
-      });
-    }
-    logChapterCurationEvent(ctx, {
-      type: "deterministic-node-boundary-rejected",
-      message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId} endpoint_hint=1 validation=0`,
-      span,
-      targetBoundary,
-      result: validated,
+    const accepted = await reviewDeterministicBoundary(judge, ctx, span, targetBoundary, validated, {
+      source: "endpoint_hint=1",
+      acceptedNote: "Accepted by deterministic pre-agent endpoint hint after judge validation.",
     });
+    if (accepted) return accepted;
   }
 
   if (headingCandidate) {
@@ -2100,7 +1987,7 @@ async function validateDeterministicNodeBoundaryCandidate(
   span: ChapterCurationSpan,
   targetBoundary: ChapterCurationTargetBoundary,
   candidate: DeterministicBoundaryCandidate,
-  options: { eventSuffix: string | null }
+  options: { eventSuffix: "heading=1" | null }
 ): Promise<NodeBoundaryDecision | null> {
   const openingFallback = targetBoundary.epubIndex === 0 && candidate.source === "near_opener_fallback";
   const startTime = openingFallback ? openingAudioOnlyEndTime(ctx, span) : candidate.startTime;
@@ -2146,65 +2033,11 @@ async function validateDeterministicNodeBoundaryCandidate(
       ],
     }
   );
-  if (!validated.accepted) {
-    logChapterCurationEvent(ctx, {
-      type: "deterministic-node-boundary-rejected",
-      message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId}${
-        options.eventSuffix ? ` ${options.eventSuffix}` : ""
-      } validation=0`,
-      span,
-      targetBoundary,
-      result: validated,
-      candidate,
-    });
-    return null;
-  }
-
-  const judgment = await judge(ctx, span, {
-    kind: "node_boundary",
-    spanPath: validated.spanPath,
-    epubNodeId: validated.epubNodeId,
-    epubIndex: validated.epubIndex,
-    title: validated.title,
-    startTime: validated.startTime,
-    notes: validated.notes,
-    audit: validated.audit,
+  return reviewDeterministicBoundary(judge, ctx, span, targetBoundary, validated, {
+    source: options.eventSuffix,
+    acceptedNote: "Accepted by deterministic pre-agent node-boundary candidate after judge validation.",
+    details: { candidate },
   });
-  if (!judgment?.accepted) {
-    logChapterCurationEvent(ctx, {
-      type: "deterministic-node-boundary-rejected",
-      message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId}${
-        options.eventSuffix ? ` ${options.eventSuffix}` : ""
-      } judge=0`,
-      span,
-      targetBoundary,
-      result: validated,
-      judgment,
-      candidate,
-    });
-    return null;
-  }
-
-  const accepted: NodeBoundaryDecision = {
-    ...validated,
-    notes: [validated.notes, "Accepted by deterministic pre-agent node-boundary candidate after judge validation."].filter(Boolean).join(" "),
-  };
-  logChapterCurationEvent(ctx, {
-    type: "deterministic-node-boundary-accepted",
-    message: `deterministic node boundary span=${span.path} target=${targetBoundary.epubNodeId}${
-      options.eventSuffix ? ` ${options.eventSuffix}` : ""
-    } judge=1 accepted=1 time=${Math.round(accepted.startTime)}s`,
-    span,
-    targetBoundary,
-    result: accepted,
-    candidate,
-  });
-  return accepted;
-}
-
-export async function runAgenticChapterCuration(ctx: ChapterCurationContext, credentials: CurationProvider): Promise<SubmitChapterPlanResult | null> {
-  const detailed = await runAgenticChapterCurationDetailed(ctx, credentials);
-  return detailed.result;
 }
 
 export async function runNodeParallelAgenticChapterCurationDetailed(ctx: ChapterCurationContext, credentials: CurationProvider): Promise<ChapterCurationDetailedResult> {
@@ -2218,28 +2051,42 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
     agentCallsStarted: 0,
     exhaustedReason: null as string | null,
   };
+  let budget = () => emptyBudget;
+  const nodeBoundaryReports: NodeBoundaryCurationReport[] = [];
+  const nodeBoundaryTraces: ChapterCurationAgentTrace[] = [];
+  function finish(
+    scope: ChapterCurationContext,
+    result: SubmitChapterPlanResult | null,
+    failureDiagnostic?: NodeBoundaryFailureDiagnostic,
+    skipped = false
+  ): ChapterCurationDetailedResult {
+    return {
+      result,
+      finalOutput: result,
+      newItems: [],
+      rawResponses: [],
+      nodeBoundaryReports,
+      nodeBoundaryTraces,
+      ...(failureDiagnostic ? { nodeBoundaryFailureDiagnostic: failureDiagnostic } : {}),
+      curationSummary: buildChapterCurationRunSummary({
+        ctx: scope,
+        result,
+        reports: nodeBoundaryReports,
+        failureDiagnostic,
+        startedAt: runStartedAt,
+        skipped,
+        ...budget(),
+      }),
+    };
+  }
+
   const apiKey = credentials.apiKey.trim();
   if (!apiKey) {
     logChapterCurationEvent(ctx, {
       type: "node-parallel-run-skipped",
       message: "node parallel run skipped=no_api_key",
     });
-    return {
-      result: null,
-      finalOutput: null,
-      newItems: [],
-      rawResponses: [],
-      nodeBoundaryReports: [],
-      nodeBoundaryTraces: [],
-      curationSummary: buildChapterCurationRunSummary({
-        ctx,
-        result: null,
-        reports: [],
-        startedAt: runStartedAt,
-        skipped: true,
-        ...emptyBudget,
-      }),
-    };
+    return finish(ctx, null, undefined, true);
   }
   ensureTracingInitialized(apiKey);
   const provider = new OpenAIProvider({ apiKey, useResponses: true });
@@ -2302,30 +2149,11 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
         message: `node parallel preflight accepted=0 reason=epub_transcript_opening_mismatch best_overlap=${preflightDiagnostic.bestEarlyCuratedNodeOpeningOverlap ?? "unknown"}`,
         nodeBoundaryFailureDiagnostic: preflightDiagnostic,
       });
-      const reports: NodeBoundaryCurationReport[] = [];
-      return {
-        result: null,
-        finalOutput: null,
-        newItems: [],
-        rawResponses: [],
-        nodeBoundaryReports: reports,
-        nodeBoundaryTraces: [],
-        nodeBoundaryFailureDiagnostic: preflightDiagnostic,
-        curationSummary: buildChapterCurationRunSummary({
-          ctx: curationCtx,
-          result: null,
-          reports,
-          failureDiagnostic: preflightDiagnostic,
-          startedAt: runStartedAt,
-          ...emptyBudget,
-        }),
-      };
+      return finish(curationCtx, null, preflightDiagnostic);
     }
 
     const embeddedAssessment = assessEmbeddedAudioChaptersForCuration(curationCtx);
     const rootSpan = createRootCurationSpan(curationCtx);
-    const nodeBoundaryReports: NodeBoundaryCurationReport[] = [];
-    const nodeBoundaryTraces: ChapterCurationAgentTrace[] = [];
     const nodeBoundaryMaxConcurrency = Math.max(1, Number(process.env.PODIBLE_CHAPTER_NODE_CONCURRENCY ?? 12));
     const nodeBoundaryMaxTurns = Math.max(4, Number(process.env.PODIBLE_CHAPTER_NODE_MAX_TURNS ?? 64));
     const minNodeBoundaryCoverage = Math.max(0, Math.min(1, Number(process.env.PODIBLE_CHAPTER_NODE_MIN_COVERAGE ?? 0.9)));
@@ -2338,7 +2166,7 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
     const markBudgetExhausted = (reason: string): void => {
       exhaustedReason ??= reason;
     };
-    const budgetReturn = () => ({
+    budget = () => ({
       maxAgentNodeTasks,
       maxAgentCalls,
       maxWallMs,
@@ -2423,114 +2251,105 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
           throw new Error("Chapter curation agent node-task budget exhausted.");
         }
         agentNodeTasksStarted++;
-        const attempts = [{ model: TEXT_AGENT_MODEL, delayMs: 0 }];
-        for (let attempt = 0; attempt < attempts.length; attempt++) {
-          const attemptConfig = attempts[attempt]!;
-          if (attemptConfig.delayMs > 0) await sleep(attemptConfig.delayMs);
-          if (maxWallMs > 0 && Date.now() - runStartedAt > maxWallMs) {
-            markBudgetExhausted("wall_clock_budget_exhausted");
-            throw new Error("Chapter curation wall-clock budget exhausted.");
-          }
-          if (agentCallsStarted >= maxAgentCalls) {
-            markBudgetExhausted("agent_call_budget_exhausted");
-            throw new Error("Chapter curation agent-call budget exhausted.");
-          }
-          agentCallsStarted++;
-          try {
-            ctx.assertOperationActive?.();
-            const result = await runner.run(
-              createNodeBoundaryCuratorAgent(curationCtx, rootSpan, targetBoundary, judge),
-              nodeBoundaryPrompt(curationCtx, rootSpan, targetBoundary),
-              {
-                maxTurns: nodeBoundaryMaxTurns,
-                toolExecution: { maxFunctionToolConcurrency: 1 },
-              }
-            );
-            ctx.assertOperationActive?.();
-            logAgentUsageEvent(curationCtx, {
-              role: "node-boundary-curator",
-              model: attemptConfig.model,
-              rawResponses: result.rawResponses as unknown[],
-              span: rootSpan,
-            });
-            const decision = parseNodeBoundaryOutput(result.finalOutput);
-            const elapsedMs = Date.now() - startedAt;
-            const tracePayload = {
-              span: rootSpan,
-              targetBoundary,
-              attempt: attempt + 1,
-              elapsedMs,
-              finalOutput: result.finalOutput,
-              newItems: result.newItems as unknown[],
-              rawResponses: result.rawResponses as unknown[],
-            };
-            const tracePath = writeChapterCurationTrace(curationCtx, `node-${targetBoundary.epubIndex}-${targetBoundary.epubNodeId}-attempt-${attempt + 1}`, tracePayload);
-            nodeBoundaryTraces.push({
-              path: rootSpan.path,
-              depth: rootSpan.depth,
-              targetBoundary,
-              finalOutput: result.finalOutput,
-              newItems: result.newItems as unknown[],
-              rawResponses: result.rawResponses as unknown[],
-            });
-            logChapterCurationEvent(curationCtx, {
-              type: "node-boundary-result",
-              message: `node boundary epub=${targetBoundary.epubNodeId} elapsed_ms=${elapsedMs} attempt=${attempt + 1} accepted=${decision ? 1 : 0}${
-                decision ? ` time=${Math.round(decision.startTime)}s` : ""
-              } model=${attemptConfig.model}`,
-              span: rootSpan,
-              targetBoundary,
-              attempt: attempt + 1,
-              elapsedMs,
-              model: attemptConfig.model,
-              decision,
-              tracePath,
-            });
-            if (decision) return decision;
-            if (attempt < attempts.length - 1) continue;
-            return null;
-          } catch (error) {
-            const elapsedMs = Date.now() - startedAt;
-            const serializedError = serializeAgentError(error);
-            logAgentUsageEvent(curationCtx, {
-              role: "node-boundary-curator",
-              model: attemptConfig.model,
-              serializedError,
-              span: rootSpan,
-            });
-            const tracePath = writeChapterCurationTrace(curationCtx, `node-${targetBoundary.epubIndex}-${targetBoundary.epubNodeId}-attempt-${attempt + 1}-error`, {
-              span: rootSpan,
-              targetBoundary,
-              attempt: attempt + 1,
-              elapsedMs,
-              error: serializedError,
-            });
-            nodeBoundaryTraces.push({
-              path: rootSpan.path,
-              depth: rootSpan.depth,
-              targetBoundary,
-              finalOutput: null,
-              newItems: [],
-              rawResponses: [],
-              error: serializedError,
-            });
-            logChapterCurationEvent(curationCtx, {
-              type: "node-boundary-error",
-              message: `node boundary epub=${targetBoundary.epubNodeId} elapsed_ms=${elapsedMs} attempt=${attempt + 1} model=${attemptConfig.model} error=${JSON.stringify((error as Error).message)}`,
-              span: rootSpan,
-              targetBoundary,
-              attempt: attempt + 1,
-              elapsedMs,
-              model: attemptConfig.model,
-              retryable: retryableAgentError(error) || maxTurnsAgentError(error) || nodeBoundaryRejectedLimitError(error),
-              tracePath,
-              error: serializedError,
-            });
-            if (attempt < attempts.length - 1 && (retryableAgentError(error) || maxTurnsAgentError(error) || nodeBoundaryRejectedLimitError(error))) continue;
-            return null;
-          }
+        if (maxWallMs > 0 && Date.now() - runStartedAt > maxWallMs) {
+          markBudgetExhausted("wall_clock_budget_exhausted");
+          throw new Error("Chapter curation wall-clock budget exhausted.");
         }
-        return null;
+        if (agentCallsStarted >= maxAgentCalls) {
+          markBudgetExhausted("agent_call_budget_exhausted");
+          throw new Error("Chapter curation agent-call budget exhausted.");
+        }
+        agentCallsStarted++;
+        try {
+          ctx.assertOperationActive?.();
+          const result = await runner.run(
+            createNodeBoundaryCuratorAgent(curationCtx, rootSpan, targetBoundary, judge),
+            nodeBoundaryPrompt(curationCtx, rootSpan, targetBoundary),
+            {
+              maxTurns: nodeBoundaryMaxTurns,
+              toolExecution: { maxFunctionToolConcurrency: 1 },
+            }
+          );
+          ctx.assertOperationActive?.();
+          logAgentUsageEvent(curationCtx, {
+            role: "node-boundary-curator",
+            model: TEXT_AGENT_MODEL,
+            rawResponses: result.rawResponses as unknown[],
+            span: rootSpan,
+          });
+          const decision = parseNodeBoundaryOutput(result.finalOutput);
+          const elapsedMs = Date.now() - startedAt;
+          const tracePayload = {
+            span: rootSpan,
+            targetBoundary,
+            attempt: 1,
+            elapsedMs,
+            finalOutput: result.finalOutput,
+            newItems: result.newItems as unknown[],
+            rawResponses: result.rawResponses as unknown[],
+          };
+          const tracePath = writeChapterCurationTrace(curationCtx, `node-${targetBoundary.epubIndex}-${targetBoundary.epubNodeId}-attempt-1`, tracePayload);
+          nodeBoundaryTraces.push({
+            path: rootSpan.path,
+            depth: rootSpan.depth,
+            targetBoundary,
+            finalOutput: result.finalOutput,
+            newItems: result.newItems as unknown[],
+            rawResponses: result.rawResponses as unknown[],
+          });
+          logChapterCurationEvent(curationCtx, {
+            type: "node-boundary-result",
+            message: `node boundary epub=${targetBoundary.epubNodeId} elapsed_ms=${elapsedMs} attempt=1 accepted=${decision ? 1 : 0}${
+              decision ? ` time=${Math.round(decision.startTime)}s` : ""
+            } model=${TEXT_AGENT_MODEL}`,
+            span: rootSpan,
+            targetBoundary,
+            attempt: 1,
+            elapsedMs,
+            model: TEXT_AGENT_MODEL,
+            decision,
+            tracePath,
+          });
+          return decision;
+        } catch (error) {
+          const elapsedMs = Date.now() - startedAt;
+          const serializedError = serializeAgentError(error);
+          logAgentUsageEvent(curationCtx, {
+            role: "node-boundary-curator",
+            model: TEXT_AGENT_MODEL,
+            serializedError,
+            span: rootSpan,
+          });
+          const tracePath = writeChapterCurationTrace(curationCtx, `node-${targetBoundary.epubIndex}-${targetBoundary.epubNodeId}-attempt-1-error`, {
+            span: rootSpan,
+            targetBoundary,
+            attempt: 1,
+            elapsedMs,
+            error: serializedError,
+          });
+          nodeBoundaryTraces.push({
+            path: rootSpan.path,
+            depth: rootSpan.depth,
+            targetBoundary,
+            finalOutput: null,
+            newItems: [],
+            rawResponses: [],
+            error: serializedError,
+          });
+          logChapterCurationEvent(curationCtx, {
+            type: "node-boundary-error",
+            message: `node boundary epub=${targetBoundary.epubNodeId} elapsed_ms=${elapsedMs} attempt=1 model=${TEXT_AGENT_MODEL} error=${JSON.stringify((error as Error).message)}`,
+            span: rootSpan,
+            targetBoundary,
+            attempt: 1,
+            elapsedMs,
+            model: TEXT_AGENT_MODEL,
+            retryable: retryableAgentError(error) || maxTurnsAgentError(error) || nodeBoundaryRejectedLimitError(error),
+            tracePath,
+            error: serializedError,
+          });
+          return null;
+        }
       }, savedNodeDecision),
       { maxConcurrency: nodeBoundaryMaxConcurrency, reports: nodeBoundaryReports }
     );
@@ -2543,14 +2362,7 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
       const coverage = nodeBoundaryReports.length === 0 ? 0 : resolvedReports / nodeBoundaryReports.length;
       if (coverage < minNodeBoundaryCoverage || droppedReports > 0) {
         const nodeBoundaryFailureDiagnostic = buildNodeBoundaryFailureDiagnostic(curationCtx, nodeBoundaryReports);
-        const curationSummary = buildChapterCurationRunSummary({
-          ctx: curationCtx,
-          result: null,
-          reports: nodeBoundaryReports,
-          failureDiagnostic: nodeBoundaryFailureDiagnostic,
-          startedAt: runStartedAt,
-          ...budgetReturn(),
-        });
+        const outcome = finish(curationCtx, null, nodeBoundaryFailureDiagnostic);
         logChapterCurationEvent(curationCtx, {
           type: "node-parallel-merge-rejected",
           message: `node parallel merge accepted=0 reason=${droppedReports > 0 ? "dropped_boundaries" : "low_coverage"} chapters=${nodeChapters.length} coverage=${coverage.toFixed(3)} failed=${failedReports} dropped=${droppedReports}`,
@@ -2562,18 +2374,9 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
           droppedReports,
           nodeBoundaryReports,
           nodeBoundaryFailureDiagnostic,
-          curationSummary,
+          curationSummary: outcome.curationSummary,
         });
-        return {
-          result: null,
-          finalOutput: null,
-          newItems: [],
-          rawResponses: [],
-          nodeBoundaryReports,
-          nodeBoundaryTraces,
-          nodeBoundaryFailureDiagnostic,
-          curationSummary,
-        };
+        return outcome;
       }
       logChapterCurationEvent(curationCtx, {
         type: "node-parallel-merge-start",
@@ -2589,38 +2392,18 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
         notes: "Merged from one independently curated boundary task per audible EPUB node after the non-narrated EPUB-node pre-pass.",
       });
       if (nodeResult.accepted) {
-        const curationSummary = buildChapterCurationRunSummary({
-          ctx: curationCtx,
-          result: nodeResult,
-          reports: nodeBoundaryReports,
-          startedAt: runStartedAt,
-          ...budgetReturn(),
-        });
+        const outcome = finish(curationCtx, nodeResult);
         logChapterCurationEvent(curationCtx, {
           type: "node-parallel-merge-accepted",
           message: `node parallel merge accepted=1 chapters=${nodeResult.chapters.length}`,
           chapters: nodeResult.chapters.length,
           result: nodeResult,
           nodeBoundaryReports,
-          curationSummary,
+          curationSummary: outcome.curationSummary,
         });
-        return {
-          result: nodeResult,
-          finalOutput: nodeResult,
-          newItems: [],
-          rawResponses: [],
-          nodeBoundaryReports,
-          nodeBoundaryTraces,
-          curationSummary,
-        };
+        return outcome;
       }
-      const curationSummary = buildChapterCurationRunSummary({
-        ctx: curationCtx,
-        result: null,
-        reports: nodeBoundaryReports,
-        startedAt: runStartedAt,
-        ...budgetReturn(),
-      });
+      const { curationSummary } = finish(curationCtx, null);
       logChapterCurationEvent(curationCtx, {
         type: "node-parallel-merge-rejected",
         message: `node parallel merge accepted=0 chapters=${nodeChapters.length} errors=${JSON.stringify(nodeResult.errors.slice(0, 5))}`,
@@ -2633,54 +2416,19 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
       });
     } else {
       const nodeBoundaryFailureDiagnostic = buildNodeBoundaryFailureDiagnostic(curationCtx, nodeBoundaryReports);
-      const curationSummary = buildChapterCurationRunSummary({
-        ctx: curationCtx,
-        result: null,
-        reports: nodeBoundaryReports,
-        failureDiagnostic: nodeBoundaryFailureDiagnostic,
-        startedAt: runStartedAt,
-        ...budgetReturn(),
-      });
+      const outcome = finish(curationCtx, null, nodeBoundaryFailureDiagnostic);
       logChapterCurationEvent(curationCtx, {
         type: "node-parallel-result-null",
         message: "node parallel result=null",
         nodeBoundaryReports,
         nodeBoundaryFailureDiagnostic,
-        curationSummary,
+        curationSummary: outcome.curationSummary,
       });
-      return {
-        result: null,
-        finalOutput: null,
-        newItems: [],
-        rawResponses: [],
-        nodeBoundaryReports,
-        nodeBoundaryTraces,
-        nodeBoundaryFailureDiagnostic,
-        curationSummary,
-      };
+      return outcome;
     }
 
-    const curationSummary = buildChapterCurationRunSummary({
-      ctx: curationCtx,
-      result: null,
-      reports: nodeBoundaryReports,
-      startedAt: runStartedAt,
-      ...budgetReturn(),
-    });
-    return {
-      result: null,
-      finalOutput: null,
-      newItems: [],
-      rawResponses: [],
-      nodeBoundaryReports,
-      nodeBoundaryTraces,
-      curationSummary,
-    };
+    return finish(curationCtx, null);
   } finally {
     await provider.close().catch(() => undefined);
   }
-}
-
-export async function runAgenticChapterCurationDetailed(ctx: ChapterCurationContext, credentials: CurationProvider): Promise<ChapterCurationDetailedResult> {
-  return runNodeParallelAgenticChapterCurationDetailed(ctx, credentials);
 }

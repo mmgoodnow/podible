@@ -1,3 +1,4 @@
+import { boundedBytes } from "../integrations/http-body";
 import { z } from "zod";
 import type { TorznabSource, prowlarrSettingsSchema } from "@podible/application/settings-schema";
 type Category = { id: number; subCategories?: Category[] | null };
@@ -40,29 +41,12 @@ export type DiscoveredIndexer = TorznabSource & {
 export type ProviderDownloadOrigins = ReadonlyMap<string, ReadonlySet<string>>;
 export const prowlarrProviderIdentity = (name: string) => name.trim().toLowerCase();
 
-async function boundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
-  if (!response.body) throw new Error("Missing Prowlarr discovery response");
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener("abort", abort, { once: true });
-  try {
-    signal.throwIfAborted();
-    for (;;) {
-      const { done, value } = await reader.read();
-      signal.throwIfAborted();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 8 * 1024 * 1024) throw new Error("Prowlarr discovery response is too large");
-      chunks.push(value);
-    }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } finally {
-    signal.removeEventListener("abort", abort);
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
+export async function readIndexerBody(response: Response, signal: AbortSignal): Promise<string> {
+  if (!response.body) throw new Error("Missing indexer response");
+  const bytes = await boundedBytes(response.body, 8 * 1024 ** 2, {
+    signal, overflow: () => new Error("Indexer response is too large"),
+  });
+  return bytes.toString("utf8");
 }
 
 /** Configured categories and temporary health are separate: outages never remove a source. */
@@ -78,9 +62,26 @@ export class ProwlarrDiscovery {
   ) {
     this.settings = { ...settings };
   }
-  private requestSignal() {
+  private async request(endpoint: "indexer" | "indexerstatus"): Promise<unknown> {
+    const label = endpoint === "indexer" ? "Prowlarr discovery" : "Prowlarr health discovery";
     const timeout = AbortSignal.timeout(20_000);
-    return this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
+    const signal = this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
+    let response: Response;
+    try {
+      signal.throwIfAborted();
+      response = await this.fetcher(new URL("api/v1/" + endpoint, this.base()), {
+        headers: { "X-Api-Key": this.settings.apiKey },
+        redirect: "manual",
+        signal,
+      });
+    } catch {
+      throw new Error(label + " is unavailable");
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`${label} returned HTTP ${response.status}; check its URL base and credentials`);
+    }
+    return JSON.parse(await readIndexerBody(response, signal));
   }
   private base() {
     const base = new URL(this.settings.url.replace(/\/+$/, "") + "/");
@@ -101,46 +102,7 @@ export class ProwlarrDiscovery {
       return this.cached.indexers;
     if (this.inflight) return this.inflight;
     this.inflight = (async () => {
-      const signal = this.requestSignal();
-      let response: Response;
-      try {
-        signal.throwIfAborted();
-        response = await this.fetcher(new URL("api/v1/indexer", this.base()), {
-          headers: { "X-Api-Key": this.settings.apiKey },
-          redirect: "manual",
-          signal,
-        });
-      } catch {
-        throw new Error("Prowlarr discovery is unavailable");
-      }
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        throw new Error(
-          `Prowlarr discovery returned HTTP ${response.status}; check its URL base and credentials`,
-        );
-      }
-      const indexers = z.array(indexerSchema).max(1024).parse(await boundedJson(response, signal));
-      const statusSignal = this.requestSignal();
-      let statusResponse: Response;
-      try {
-        statusSignal.throwIfAborted();
-        statusResponse = await this.fetcher(
-          new URL("api/v1/indexerstatus", this.base()),
-          {
-            headers: { "X-Api-Key": this.settings.apiKey },
-            redirect: "manual",
-            signal: statusSignal,
-          },
-        );
-      } catch {
-        throw new Error("Prowlarr health discovery is unavailable");
-      }
-      if (!statusResponse.ok) {
-        await statusResponse.body?.cancel().catch(() => {});
-        throw new Error(
-          `Prowlarr health discovery returned HTTP ${statusResponse.status}`,
-        );
-      }
+      const indexers = z.array(indexerSchema).max(1024).parse(await this.request("indexer"));
       const statuses = z
         .array(
           z.object({
@@ -149,7 +111,7 @@ export class ProwlarrDiscovery {
           }),
         )
         .max(1024)
-        .parse(await boundedJson(statusResponse, statusSignal));
+        .parse(await this.request("indexerstatus"));
       for (const indexer of indexers)
         indexer.status =
           statuses.find((s) => s.indexerId === indexer.id) ?? indexer.status;

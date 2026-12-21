@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AssetRow, LibraryBook, ManifestationRow } from "../app-types";
+import type { AssetRow, ManifestationRow } from "../app-types";
 import { streamExtension } from "../library/stream-extension";
 
 type Edition = { manifestation: ManifestationRow; containers: AssetRow[] };
@@ -8,36 +8,20 @@ export type PlaybackReads = {
   chapters: { transcript(id: number): { status: string; transcript_path: string | null } | null };
 };
 
-export type LibraryPlaybackAudio = {
-  manifestationId: number;
-  label: string | null;
-  editionNote: string | null;
-  streamUrl: string;
-  chaptersUrl: string;
-  transcriptUrl: string | null;
-  mimeType: string;
-  durationMs: number | null;
-  sizeBytes: number;
-};
+export type LibraryPlayback = import("zod").output<typeof import("../book-contracts").libraryPlaybackSchema>;
 
-export type LibraryPlayback = {
-  audio: LibraryPlaybackAudio | null;
-  audioOptions: LibraryPlaybackAudio[];
-  ebook: {
-    assetId: number;
-    downloadUrl: string;
-    mimeType: string;
-    sizeBytes: number;
-  } | null;
-};
-
-export type LibraryBookWithPlayback = LibraryBook & {
-  playback: LibraryPlayback;
-};
+export function ebookPlayback(asset: Pick<AssetRow, "id" | "mime" | "total_size">, origin: string) {
+  return {
+    assetId: asset.id,
+    downloadUrl: new URL(`/ebook/${asset.id}`, origin).href,
+    mimeType: asset.mime,
+    sizeBytes: asset.total_size,
+  };
+}
 
 export function buildLibraryPlayback(reads: PlaybackReads, origin: string, bookId: number): LibraryPlayback {
   const { audio: audioChoice, options: audioCandidates, ebookAsset } = reads.assets.editions(bookId);
-  const buildAudioOption = (candidate: (typeof audioCandidates)[number]): LibraryPlaybackAudio | null => {
+  const buildAudioOption = (candidate: Edition) => {
     if (candidate.manifestation.kind !== "audio" || candidate.containers.length === 0) return null;
     const primaryAudio = candidate.containers[0];
     const transcript = reads.chapters.transcript(candidate.manifestation.id);
@@ -55,26 +39,10 @@ export function buildLibraryPlayback(reads: PlaybackReads, origin: string, bookI
       sizeBytes: candidate.manifestation.total_size || primaryAudio.total_size,
     };
   };
-  const audioOptions = audioCandidates.map(buildAudioOption).filter((option): option is LibraryPlaybackAudio => option !== null);
+  const audioOptions = audioCandidates.map(buildAudioOption).filter(option => option !== null);
   const audio = audioChoice ? (audioOptions.find((option) => option.manifestationId === audioChoice.manifestation.id) ?? null) : null;
 
-  const ebook = ebookAsset
-    ? {
-        assetId: ebookAsset.id,
-        downloadUrl: `${origin}/ebook/${ebookAsset.id}`,
-        mimeType: ebookAsset.mime,
-        sizeBytes: ebookAsset.total_size,
-      }
-    : null;
-
-  return { audio, audioOptions, ebook };
-}
-
-export function enrichLibraryBookPlayback(reads: PlaybackReads, origin: string, book: LibraryBook): LibraryBookWithPlayback {
-  return {
-    ...book,
-    playback: buildLibraryPlayback(reads, origin, book.id),
-  };
+  return { audio, audioOptions, ebook: ebookAsset ? ebookPlayback(ebookAsset, origin) : null };
 }
 
 export function uniqueManualInfoHash(bookId: number, mediaType: "audio" | "ebook", sourcePath: string): string {

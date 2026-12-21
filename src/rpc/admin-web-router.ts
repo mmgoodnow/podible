@@ -7,7 +7,7 @@ import { copyDispatchId } from "../media/reuse-dispatch";
 import { reviewInput, reviewOutput, scanInput, confirmInput } from "../media/library-intake";
 import { migrationPlanParams, migrationPlanSchema, migrationPreviewParams, migrationPreviewSchema } from "../application/admin-migration";
 import { rehearsalAdvanceInput, rehearsalInput, rehearsalStatusResult } from "../application/admin-rehearsal";
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminMutation, adminQuery } from "./framework";
 
 const empty = z.object({}).strict();
 const id = z.number().int().positive().safe();
@@ -70,30 +70,35 @@ export const adminWebOpsSchema = z.object({
 export type AdminWebOps = z.infer<typeof adminWebOpsSchema>;
 
 export const adminWebRouter = defineRouter({
-  migrationPlan: defineMethod({ auth: "admin", readOnly: true, summary: "Compare existing libraries against saved Podible records. Does not change libraries, files or clients.",
-    paramsSchema: migrationPlanParams, resultSchema: migrationPlanSchema }),
-  migrationPreview: defineMethod({ auth: "admin", readOnly: true, summary: "Preview existing Radarr or Sonarr inventory without importing, acquiring or claiming files.",
-    paramsSchema: migrationPreviewParams, resultSchema: migrationPreviewSchema }),
-  migrationRehearsal: defineMethod({ auth: "admin", readOnly: true, summary: "Read the current isolated migration rehearsal.",
-    paramsSchema: empty, resultSchema: rehearsalStatusResult }),
-  prepareMigrationRehearsal: defineMethod({ auth: "admin", readOnly: false, summary: "Record a bounded, exact single-title staging manifest.",
-    paramsSchema: rehearsalInput, resultSchema: rehearsalStatusResult }),
-  advanceMigrationRehearsal: defineMethod({ auth: "admin", readOnly: false, summary: "Stage or roll back a bounded batch of rehearsal links.",
-    paramsSchema: rehearsalAdvanceInput, resultSchema: rehearsalStatusResult }),
-  importReview: defineMethod({auth:"admin",readOnly:true,summary:"Review protected files and torrents.",
-    paramsSchema:reviewInput,resultSchema:reviewOutput }),
-  importInventory: defineMethod({auth:"admin",readOnly:false,summary:"Record existing files and torrents without controlling them.",
-    paramsSchema:scanInput,resultSchema:reviewOutput }),
-  confirmImport: defineMethod({auth:"admin",readOnly:false,summary:"Associate a protected file with a library item.",
-    paramsSchema:confirmInput,resultSchema:reviewOutput }),
-  users: defineMethod({ auth: "admin", readOnly: true, summary: "Read user account metadata, never sessions or credentials.", paramsSchema: empty, resultSchema: adminWebUsersSchema }),
-  plexServers: defineMethod({ auth: "admin", readOnly: true, summary: "Read Plex access-control server metadata with token-scoped cache freshness.", paramsSchema: empty, resultSchema: adminWebPlexServersSchema }),
-  selectPlexServer: defineMethod({ auth: "admin", summary: "Select an exact freshly verified Plex server without replacing other settings.",
-    paramsSchema: z.object({ machineId }).strict(), resultSchema: z.object({ selectedMachineId: z.string() }) }),
-  ops: defineMethod({ auth: "admin", readOnly: true, summary: "Read active media work, genuine failures, provider cooldowns, and verified/unknown storage facts.",
-    paramsSchema: z.object({ includeJobs: z.boolean().default(false) }).strict(), resultSchema: adminWebOpsSchema }),
-  retryCopyDispatch: defineMethod({ auth: "admin", summary: "Retry only a stopped check for selected release alternatives.",
-    paramsSchema: z.object({ id: copyDispatchId }).strict(), resultSchema: z.object({ queued: z.literal(true) }) }),
-  refresh: defineMethod({ auth: "admin", summary: "Queue one bounded full-library refresh through the existing transactional outbox.", paramsSchema: empty,
-    resultSchema: z.object({ jobId: id, shared: z.boolean() }) }),
+  migrationPlan: defineMethod(adminQuery,
+    "Compare existing libraries against saved Podible records. Does not change libraries, files or clients.",
+    migrationPlanParams, migrationPlanSchema),
+  migrationPreview: defineMethod(adminQuery,
+    "Preview existing Radarr or Sonarr inventory without importing, acquiring or claiming files.",
+    migrationPreviewParams, migrationPreviewSchema),
+  migrationRehearsal: defineMethod(adminQuery, "Read the current isolated migration rehearsal.",
+    empty, rehearsalStatusResult),
+  prepareMigrationRehearsal: defineMethod(adminMutation, "Record a bounded, exact single-title staging manifest.",
+    rehearsalInput, rehearsalStatusResult),
+  advanceMigrationRehearsal: defineMethod(adminMutation, "Stage or roll back a bounded batch of rehearsal links.",
+    rehearsalAdvanceInput, rehearsalStatusResult),
+  importReview: defineMethod(adminQuery, "Review protected files and torrents.", reviewInput, reviewOutput),
+  importInventory: defineMethod(adminMutation, "Record existing files and torrents without controlling them.",
+    scanInput, reviewOutput),
+  confirmImport: defineMethod(adminMutation, "Associate a protected file with a library item.",
+    confirmInput, reviewOutput),
+  users: defineMethod(adminQuery, "Read user account metadata, never sessions or credentials.",
+    empty, adminWebUsersSchema),
+  plexServers: defineMethod(adminQuery, "Read Plex access-control server metadata with token-scoped cache freshness.",
+    empty, adminWebPlexServersSchema),
+  selectPlexServer: defineMethod(adminMutation,
+    "Select an exact freshly verified Plex server without replacing other settings.",
+    z.object({ machineId }).strict(), z.object({ selectedMachineId: z.string() })),
+  ops: defineMethod(adminQuery,
+    "Read active media work, genuine failures, provider cooldowns, and verified/unknown storage facts.",
+    z.object({ includeJobs: z.boolean().default(false) }).strict(), adminWebOpsSchema),
+  retryCopyDispatch: defineMethod(adminMutation, "Retry only a stopped check for selected release alternatives.",
+    z.object({ id: copyDispatchId }).strict(), z.object({ queued: z.literal(true) })),
+  refresh: defineMethod(adminMutation, "Queue one bounded full-library refresh through the existing transactional outbox.",
+    empty, z.object({ jobId: id, shared: z.boolean() })),
 });

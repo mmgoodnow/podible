@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { nowIso } from "../db";
-import type { AppLoginAttemptRow, AuthCodeRow, AuthProvider, PlexLoginAttemptRow, SessionKind, SessionWithUserRow, UserRow } from "../app-types";
+import type { AuthProvider, SessionKind, SessionWithUserRow, UserRow } from "../app-types";
 import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { assertPositiveInt } from "./positive-id";
 import { immediateTransaction } from "../db-transaction";
@@ -95,7 +95,7 @@ export class IdentityStore {
     });
   }
 
-  createPlexLoginAttempt(input: { pinId: number; clientIdentifier: string; publicJwkJson: string; privateKeyPkcs8: string }): PlexLoginAttemptRow {
+  createPlexLoginAttempt(input: { pinId: number; clientIdentifier: string; publicJwkJson: string; privateKeyPkcs8: string }) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const fields = { client_identifier: input.clientIdentifier, public_jwk_json: input.publicJwkJson,
         private_key_pkcs8: input.privateKeyPkcs8, created_at: nowIso() };
@@ -104,7 +104,7 @@ export class IdentityStore {
     });
   }
 
-  getPlexLoginAttempt(pinId: number): PlexLoginAttemptRow | null {
+  getPlexLoginAttempt(pinId: number) {
     assertPositiveInt(pinId);
     return typedGet(this.db, dbSql.selectFrom("plex_login_attempts").selectAll().where("pin_id", "=", pinId));
   }
@@ -122,7 +122,7 @@ export class IdentityStore {
     });
   }
 
-  createAppLoginAttempt(input: { id: string; redirectUri: string; state: string; expiresAt: string }): AppLoginAttemptRow {
+  createAppLoginAttempt(input: { id: string; redirectUri: string; state: string; expiresAt: string }) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const row = required(typedGet(this.db, dbSql.insertInto("app_login_attempts").values({
         id: input.id, redirect_uri: input.redirectUri, state: input.state, expires_at: input.expiresAt, created_at: nowIso(),
@@ -131,7 +131,7 @@ export class IdentityStore {
     });
   }
 
-  getAppLoginAttempt(id: string): AppLoginAttemptRow | null {
+  getAppLoginAttempt(id: string) {
     const row = typedGet(this.db, dbSql.selectFrom("app_login_attempts").selectAll().where("id", "=", id));
     return row && { ...row, id: required(row.id) };
   }
@@ -148,7 +148,7 @@ export class IdentityStore {
     });
   }
 
-  createAuthCode(input: { codeHash: string; userId: number; attemptId: string; expiresAt: string }): AuthCodeRow {
+  createAuthCode(input: { codeHash: string; userId: number; attemptId: string; expiresAt: string }) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const row = required(typedGet(this.db, dbSql.insertInto("auth_codes").values({ code_hash: input.codeHash,
         user_id: input.userId, attempt_id: input.attemptId, expires_at: input.expiresAt, used_at: null, created_at: nowIso() }).returningAll()));
@@ -156,7 +156,7 @@ export class IdentityStore {
     });
   }
 
-  consumeAuthCode(codeHash: string): (AuthCodeRow & { user: UserRow }) | null {
+  consumeAuthCode(codeHash: string) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const now = nowIso();
       const row = typedGet(this.db, dbSql.updateTable("auth_codes").set({ used_at: now })

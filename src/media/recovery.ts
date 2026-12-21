@@ -1,7 +1,6 @@
 import path from "node:path";
 import type { RecoveryStore } from "@podible/lifecycle/recoveries";
 import type { JobStore } from "../db/job-store";
-import type { SyncTransactionCallback } from "../db-transaction";
 import type { SettingsStore } from "../db/settings-store";
 import type { AdmissionCommand } from "../db/lifecycle/admission";
 import type { ContentLossRepo } from "./content-loss";
@@ -13,7 +12,7 @@ import { linkedFamilies, type FamilyRegistration } from "./formats";
 import { publicationRepair } from "@podible/engine/activation";
 import type { LibraryViewEntry } from "./library-view";
 import {
-  observeRecoveryMount, observeRecoveryView, readMountPin, recoveryDigest, recoveryViewFence, repairRecoveryView,
+  observeRecoveryMount, observeRecoveryView, recoveryDigest, repairRecoveryView,
   type RecoveryMount, type RecoveryView,
 } from "./recovery-filesystem";
 import {
@@ -43,45 +42,16 @@ type RecoverySources = Parameters<typeof recoveryPerformance>[0]
     retention: Pick<RetentionRepo, "get">;
   };
 
-function bindRecovery(source: RecoverySources) {
-  const { movies, tv, contentLoss, recoveryCommands, retention } = source;
+function recoverySettings(settings: RecoverySettings | null) {
   const roots = ({ managedRoot, plexViewPath }: RecoverySettings["movies"]) => ({ managedRoot, plexViewPath });
-  return {
-    readSettings() {
-      const settings = source.readSettings();
-      return settings && { libraryRoot: settings.libraryRoot, movies: roots(settings.movies), tv: roots(settings.tv) };
-    },
-    mountPin: (root: string) => readMountPin(source, root),
-    readRecoveryInventory: (input: RecoveryReadInput) => source.readRecoveryInventory(input),
-    getJobStatus: source.getJobStatus.bind(source),
-    intent: retention.get.bind(retention),
-    performance: (bookId: number, key: string) => recoveryPerformance({
-      latestDiscovery: source.latestDiscovery.bind(source), discoveryDecision: source.discoveryDecision.bind(source),
-    }, bookId, key),
-    movies: { target: movies.target.bind(movies), movie: movies.movie.bind(movies), version: movies.version.bind(movies) },
-    tv: { publicationViewRows: tv.publicationViewRows.bind(tv) },
-    contentLoss: {
-      inventory: contentLoss.inventory.bind(contentLoss), plan: contentLoss.plan.bind(contentLoss),
-      invalidate: contentLoss.invalidate.bind(contentLoss),
-    },
-    recoveryCommands: {
-      operation: recoveryCommands.operation.bind(recoveryCommands), bind: recoveryCommands.bind.bind(recoveryCommands),
-      receipt: recoveryCommands.receipt.bind(recoveryCommands), record: recoveryCommands.record.bind(recoveryCommands),
-    },
-    transaction: <T>(work: SyncTransactionCallback<T>) => source.transaction(work),
-    reconcile: (type: "movie_reconcile" | "tv_reconcile", idempotencyKey: string) =>
-      source.createJob({ type, idempotencyKey, maxAttempts: 3 }).id,
-    admit: (command: AdmissionCommand) => source.admit(command).all.map(row => row.acquisition.jobId),
-  };
+  return settings && { libraryRoot: settings.libraryRoot, movies: roots(settings.movies), tv: roots(settings.tv) };
 }
 
 export class RecoveryService {
-  private readonly repo;
   private readonly registrations: readonly FamilyRegistration[];
   private readonly contentRoot;
 
-  constructor(source: RecoverySources, services?: { registrations: readonly FamilyRegistration[]; storage?: { contentRoot: string } }) {
-    this.repo = bindRecovery(source);
+  constructor(private readonly repo: RecoverySources, services?: { registrations: readonly FamilyRegistration[]; storage?: { contentRoot: string } }) {
     this.registrations = services ? [...services.registrations] : linkedFamilies.descriptors;
     this.contentRoot = services?.storage?.contentRoot ?? "";
   }
@@ -108,7 +78,7 @@ export class RecoveryService {
     const params = recoveryRecoverParamsSchema.parse(input);
     const { operationId } = params;
     const store = this.repo.recoveryCommands;
-    // Do not spend a durable command slot on an unresolved family. On replay,
+    // Do not bind a new command to an unresolved family. On replay,
     // the exact stored batch and receipts take precedence over today's library.
     const prepared = store.operation(operationId).status === "not-found"
       ? params.targets.map(({key}) => this.inspect(key)) : undefined;
@@ -121,46 +91,43 @@ export class RecoveryService {
     }
     const accepted = this.repo.transaction(() => store.bind(params));
     const results = params.targets.map((command,index): RecoveryResult => {
-      if (accepted === true) {
+      // New batches already have a preview. For retries, skip inspection of completed targets.
+      if (accepted && !prepared) {
         const saved = store.receipt(operationId, command);
         if (saved) return recoveryResultSchema.parse(saved);
       }
-      const current = prepared?.[index] ?? this.inspect(command.key);
-      const blocked = (code: string, message: string): RecoveryResult => ({
-        key: command.key, status: "blocked", revision: current.resource.revision, jobIds: [], reasons: [reason(code, message)],
-      });
-      if (accepted !== true) return accepted === "limit"
-        ? blocked("operation-budget", "Durable recovery operation budget is full. Existing operations remain retryable; receipts are never silently forgotten.")
-        : blocked("operation-conflict", "Operation ID is already bound to a different exact batch. Preview and use a new ID.");
+      const fresh = prepared?.[index] ?? this.inspect(command.key);
+      const { key, revision, action, reasons } = fresh.resource;
+      const blocked = (...reasons: RecoveryResult["reasons"]): RecoveryResult =>
+        ({ key, revision, status: "blocked", jobIds: [], reasons });
+      if (!accepted) return blocked(reason("operation-conflict", "Operation ID is already bound to a different exact batch. Preview and use a new ID."));
       return this.repo.transaction(() => {
         const saved = store.receipt(operationId, command);
         if (saved) return recoveryResultSchema.parse(saved);
-        const fresh = current;
-        if (fresh.resource.revision !== command.expectedRevision)
-          return { ...blocked("stale-revision", "Recovery evidence or intent changed. Preview again; no action was taken."),
-            reasons: [reason("stale-revision", "Recovery evidence or intent changed. Preview again; no action was taken."), ...fresh.resource.reasons] };
-        if (fresh.resource.action === "blocked") return { ...blocked("blocked", "Recovery is blocked."), reasons: fresh.resource.reasons };
-        if (fresh.resource.action === "none") {
-          const result = { key: command.key, status: "unchanged", revision: fresh.resource.revision, jobIds: [], reasons: fresh.resource.reasons } satisfies RecoveryResult;
+        if (revision !== command.expectedRevision)
+          return blocked(reason("stale-revision", "Recovery evidence or intent changed. Preview again; no action was taken."), ...reasons);
+        if (action === "blocked") return blocked(...reasons);
+        if (action === "none") {
+          const result = { key, revision, status: "unchanged", jobIds: [], reasons } satisfies RecoveryResult;
           store.record(operationId, result);
           return result;
         }
-        if (fresh.resource.action !== command.action)
-          return blocked("action-mismatch", "Command does not match the current preview action; no fallback/download was attempted.");
+        if (action !== command.action)
+          return blocked(reason("action-mismatch", "Command does not match the current preview action; no fallback/download was attempted."));
         // The transaction already holds the immediate writer before filesystem effects.
         // Full inventory/rendering is outside the writer. This fence is target-scoped,
         // <=20 exact canonical/view paths, and does not hash media or call the network.
         if (this.quickFence(fresh) !== fresh.fence)
-          return blocked("stale-revision", "Targeted recovery fence changed; no action was taken.");
+          return blocked(reason("stale-revision", "Targeted recovery fence changed; no action was taken."));
         const jobIds: number[] = [];
         const missingSelected = fresh.resource.canonical.files.filter(file => file.selected && file.presence === "missing").map(file => file.id);
         if (command.action === "queue-acquisition" && missingSelected.length) {
-          this.repo.contentLoss.invalidate(command.key, fresh.resource.targetRevision, missingSelected, params.operationId, this.registrations);
+          this.repo.contentLoss.invalidate(key, fresh.resource.targetRevision, missingSelected, operationId, this.registrations);
           const projection = fresh.policy!.projection;
-          if (projection) jobIds.push(this.repo.reconcile(
-            projection.reconcile,
-            `recovery-view:${params.operationId}:${keyString(command.key)}`,
-          ));
+          if (projection) jobIds.push(this.repo.createJob({
+            type: projection.reconcile, maxAttempts: 3,
+            idempotencyKey: `recovery-view:${operationId}:${keyString(key)}`,
+          }).id);
         }
         if (command.action === "repair-view") {
           repairRecoveryView(fresh.mount!,fresh.entries,fresh.view);
@@ -168,16 +135,16 @@ export class RecoveryService {
           if (!fresh.commands.length) throw Error("Missing recovery demand");
           for (const [index,input] of fresh.commands.entries()) {
             const queued = this.repo.admit({...input,
-              commandId:"recovery:"+operationId+":"+recoveryDigest(command.key)+":"+index});
+              commandId:"recovery:"+operationId+":"+recoveryDigest(command.key)+":"+index}).all;
             if (!queued.length) throw Error("Recovery admission produced no job");
-            jobIds.push(...queued);
+            jobIds.push(...queued.map(row => row.acquisition.jobId));
           }
         }
-        const mount = observeRecoveryMount({ mountPin: this.repo.mountPin },fresh.mount!.root,fresh.policy!.mount);
+        const mount = observeRecoveryMount(this.repo,fresh.mount!.root,fresh.policy!.mount);
         if (mount.state!=="verified" || JSON.stringify(mount.evidence)!==JSON.stringify(fresh.mount!.evidence))
           throw Error("Recovery mount changed before acknowledgement");
         const result = {
-          key: command.key, status: command.action === "repair-view" ? "repaired" : "queued", revision: fresh.resource.revision, jobIds,
+          key, revision, jobIds, status: action === "repair-view" ? "repaired" : "queued",
           reasons: [reason(command.action === "repair-view" ? "view-repaired" : "acquisition-queued",
             command.action === "repair-view" ? "Missing declarative links repaired using surviving selected owned content; Plex indexing was not verified."
               : "Existing requests retained; recovery acquisition and job command committed together. No network/download was performed by this command.")],
@@ -186,17 +153,17 @@ export class RecoveryService {
         return result;
       });
     });
-    return { operationId: params.operationId, results };
+    return { operationId, results };
   }
 
   private facts(key:RecoveryTarget, fence=false) {
     const inventory = this.repo.contentLoss.inventory(key,this.registrations);
     const {projection} = recoveryPolicies[inventory.adapter];
-    const settings = this.repo.readSettings();
+    const settings = recoverySettings(this.repo.readSettings());
     const target = projection && {namespace:projection.namespace,id:key.id};
     const database = target ? this.repo.readRecoveryInventory({namespace:target.namespace,targetId:Number(target.id),fence}).snapshot : null;
     if (target && !database) throw Error("Missing publication evidence");
-    const intent = target ? this.repo.intent(target) : null;
+    const intent = target ? this.repo.retention.get(target) : null;
     const jobs = (database?.acquisitions ?? []).map(a=>({
       id:Number(a.id),jobId:a.job_id ? Number(a.job_id) : null,
       status:a.job_id ? this.repo.getJobStatus(Number(a.job_id)) ?? undefined : undefined,
@@ -206,19 +173,20 @@ export class RecoveryService {
 
   private mount({inventory,settings}:ReturnType<RecoveryService["facts"]>) {
     const policy = recoveryPolicies[inventory.adapter];
-    return observeRecoveryMount({mountPin:this.repo.mountPin},policy.root(settings,this.contentRoot),policy.mount);
+    return observeRecoveryMount(this.repo,policy.root(settings,this.contentRoot),policy.mount);
   }
 
-  private fence(facts:ReturnType<RecoveryService["facts"]>, mount:RecoveryMount, files:File[], entries:LibraryViewEntry[]) {
+  private fence(facts:ReturnType<RecoveryService["facts"]>, mount:RecoveryMount, files:File[], view:RecoveryView) {
     const policy = recoveryPolicies[facts.inventory.adapter];
     const observations = files.map(file => policy.observe(mount,file));
-    const view = policy.projection ? recoveryViewFence(mount,entries) : null;
-    return { observations, digest: JSON.stringify([facts,mount.evidence,observations,view]) };
+    return { observations, digest: JSON.stringify([facts,mount.evidence,observations,view.fence]) };
   }
 
-  private quickFence({resource:{key},files,entries}:Snapshot) {
+  private quickFence({resource:{key},files,entries,view}:Snapshot) {
     const facts = this.facts(key,true);
-    return this.fence(facts,this.mount(facts),files,entries).digest;
+    const mount = this.mount(facts);
+    const current = view.fence ? observeRecoveryView(mount,entries,view) : view;
+    return this.fence(facts,mount,files,current).digest;
   }
 
   private inspect(key: RecoveryTarget): Snapshot {
@@ -227,7 +195,7 @@ export class RecoveryService {
       desiredPresence:"unknown", requestIds:[],mount:{state:"unavailable",contentId:null,reason:"Unknown storage"},
       canonical:{state:"unknown",files:[]},view:{state:"unknown",files:[]},activeAcquisitions:[],action:"blocked",reasons:[],
     };
-    const snapshot:Snapshot = {resource,entries:[],commands:[],files:[],fence:"",view:{state:"not-selected",files:[],evidence:null,manifest:null}};
+    const snapshot:Snapshot = {resource,entries:[],commands:[],files:[],fence:"",view:{state:"not-selected",files:[],evidence:null}};
     const block = (code:string,message:string)=>resource.reasons.push(reason(code,message));
     try {
       const facts = this.facts(key);
@@ -250,7 +218,8 @@ export class RecoveryService {
           (status ? ["queued","running"].includes(status) : !database.acquisitions[i]!.finished_at)
             ? [{id,jobId,status:status ?? "unknown"}] : []);
         // Keep the catalog title even when an invalid view root blocks inspection.
-        const target = projection.describe(this.repo,Number(key.id),database);
+        const { movies, tv } = this.repo;
+        const target = projection.describe({ movies, tv }, Number(key.id), database);
         resource.title = target.title;
         snapshot.entries = target.entries(mount,settings);
         snapshot.files = database.files.map(f=>({id:String(f.id),relativePath:String(f.relative_path),sizeBytes:Number(f.size_bytes)}));
@@ -275,7 +244,7 @@ export class RecoveryService {
         block("no-active-requests","No active requests.");
       if (database?.publications.length || inventory.members.some(m=>m.pending)) block("active-publication","A publication is pending.");
       if (resource.activeAcquisitions.length || inventory.members.some(m=>m.busy)) block("active-acquisition","An acquisition owns this target.");
-      const {observations,digest} = this.fence(facts,mount,files,entries);
+      const {observations,digest} = this.fence(facts,mount,files,view);
       snapshot.fence = digest;
       const observed = resource.canonical.files = files.map((file,i)=>({...file,presence:observations[i]!.presence,
         selected:selected.has(policy.inventoryId(file.id))}));
@@ -290,7 +259,8 @@ export class RecoveryService {
       if (!resource.reasons.length) {
         try {
           const {needed} = this.repo.contentLoss.plan(inventory,missing);
-          if (needed.length) snapshot.commands = policy.encode(key,inventory,needed,this.repo.performance);
+          if (needed.length) snapshot.commands = policy.encode(key,inventory,needed,
+            (bookId, policyKey) => recoveryPerformance(this.repo, bookId, policyKey));
         } catch { block("loss-invalidation-blocked","Selection, ownership or demand cannot be proven."); }
       }
       if (!missing.length && snapshot.commands.length && observed.some(f=>!f.selected && f.presence==="present"))
@@ -300,7 +270,8 @@ export class RecoveryService {
         if (resource.action!=="none" && (files.length>20 || entries.length>20 || jobs.length>20 ||
             (database?.links.length ?? 0)>20 || (database?.versions.length ?? 0)>20 || snapshot.commands.length>20 || inventory.files.length>20 ||
             inventory.members.length>20 || new Set(inventory.claims.map(c=>c.id)).size>20 ||
-            JSON.stringify([database,inventory]).length>65536 || JSON.stringify(view.manifest).length>65536)) {
+            Buffer.byteLength(JSON.stringify([database,inventory]))>65536 ||
+            (resource.action==="repair-view" && view.update && Buffer.byteLength(view.update)>65536))) {
           block("mutation-limit","Recovery exceeds the short-fence budget.");
           resource.action="blocked";
         }

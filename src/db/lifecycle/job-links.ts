@@ -2,7 +2,7 @@ import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { executionJoin, liveExecution } from "../execution-link";
 import { ownsReservation, type Writer } from "@podible/engine/demand";
-import { bookSelection, cancelSources, outstandingSource, restoreInspection } from "./discovery";
+import { bookScope, bookSelection, cancelSources, outstandingSource, restoreInspection } from "./discovery";
 import { AcquisitionParts } from "./parts";
 import { AttemptStore, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
 import { jobPolicy, type JobName } from "../../job-types";
@@ -62,14 +62,17 @@ export type Lookup = {
   request?:string; unscoped?:boolean; exclude?:number;
   reason?:string; pinned?:number; directed?:boolean;
 };
-const specific = `CASE WHEN a.reason IN ('discovery','specific-discovery') THEN a.reason='specific-discovery' ELSE
-  EXISTS(SELECT 1 FROM lifecycle_contributions WHERE job_id=j.id AND requested_by IS NOT NULL) END`;
 type Binding = WriterEvidence & {
-  attempt:string; reason:string; job:number; specific:number; required_request_id:string|null;
+  attempt:string; reason:string; job:number; directed:number; required_request_id:string|null; payload_json:string|null;
 };
 
 function binding(db:Database) {
-  return `a.id AS attempt,a.reason,a.required_request_id,j.id AS job,${specific} AS specific,${writerFields(db)}`;
+  return `a.id AS attempt,a.reason,a.required_request_id,j.id AS job,j.payload_json,${writerFields(db)},
+    EXISTS(SELECT 1 FROM lifecycle_contributions WHERE job_id=j.id AND requested_by IS NOT NULL) AS directed`;
+}
+
+function specific(row: Binding) {
+  return row.kind === "acquire" ? bookScope(row.payload_json).specific : !!row.directed;
 }
 
 // Read once per writer, including competitors on the unrequested part of a
@@ -104,14 +107,15 @@ export function reservedJobs(db:Database, ids:readonly string[], lookup:Lookup =
     seen.add(attempt);
     const writer = reservationWriter(db,job,attempt,row);
     if (!row.footprint) throw Error("Incomplete acquisition authorization");
+    const limited = specific(row);
     if ((exclude !== undefined && key===exclude) || (reason && reason!==row.reason) ||
-        (pinned!==undefined && (pinned ? !row.specific || pinned!==job : !!row.specific))) return [];
+        (pinned!==undefined && (pinned ? !limited || pinned!==job : limited))) return [];
     const footprint:string[] = JSON.parse(row.footprint);
     const covered:string[] = request ? JSON.parse(row.claims) : footprint;
     const bound = request && !footprint.length && row.required_request_id===request;
     const items = bound || (unscoped && covered.length) ? [...ids] : covered.filter(id=>requested.has(id));
     return [{job:{id:attempt,jobId:job,key},footprint,items,writers:[writer] as [Writer],
-      occupied:ownsReservation(writer),specific:!!row.specific,publishing:!!row.publisher}];
+      occupied:ownsReservation(writer),specific:limited,publishing:!!row.publisher}];
   });
 }
 
@@ -141,8 +145,8 @@ export function reservationWriter(db: Database, id: number, attempt: string, row
 // A release import may be a contributor, not the owner of the entire choice.
 export function transitionWriter(db:Database,run:string,status:string,at:string,guard:()=>void) {
   const row = typedGet(db, sql<Binding & {
-    phase:string; release_id:number|null; payload_json:string|null;
-  }>`SELECT ${sql.raw(binding(db))},a.status AS phase,j.release_id,j.payload_json
+    phase:string; release_id:number|null;
+  }>`SELECT ${sql.raw(binding(db))},a.status AS phase,j.release_id
     FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     ${sql.raw(executionJoin)} WHERE e.run_id=${run}`);
   if (!row) return;
@@ -168,7 +172,7 @@ export function transitionWriter(db:Database,run:string,status:string,at:string,
   const checkpoint = book_id===null ? row.state_json : bookSelection(stage,row.state_json);
   // A fresh search generation has no checkpoint. Recover the original
   // membership from the ledger, not the worker's encoded media list.
-  const reset = status==="restart" && (row.reason==="discovery" || row.reason==="specific-discovery");
+  const reset = status==="restart" && kind==="acquire" && attempt==="discovery:"+job;
   const items:string[] = reset ? typedAll(db, dbSql.selectFrom("lifecycle_acquisition_items").select("item_id").where("acquisition_id", "=", attempt)).map(m=>m.item_id)
     : JSON.parse(row.footprint);
   const request = row.required_request_id ?? undefined;
@@ -187,7 +191,7 @@ export function transitionWriter(db:Database,run:string,status:string,at:string,
     // A cancelled contender can queue behind an existing publisher for view
     // reconciliation. It must not reclaim the publisher's reservation.
     if (phase==="cancelled" && other.publishing) return;
-    if (other.job.id===attempt || (!row.specific && !other.specific))
+    if (other.job.id===attempt || (!specific(row) && !other.specific))
       throw Error("Another job already owns this item");
   }
   if (release_id!==null) {

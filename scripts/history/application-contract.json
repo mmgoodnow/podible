@@ -16,6 +16,12 @@
       "testLines": 91616
     }
   },
+  "simplification": {
+    "commit": "5b376315b4fbbdad78a1c6e80ba06396a70906ae",
+    "tree": "ff08bcb45a7080d37fdc2c603c16c5dbf63b2660",
+    "appLines": 96160,
+    "minimumRemoved": 3000
+  },
   "phases": [
     {
       "id": "A1",
@@ -221,6 +227,61 @@
           "proof": [
             "architecture/application-retirement.test.ts#A6.3 serve mixed family work through the normal application together",
             "architecture/application-retirement.test.ts#A6.3 restart mixed work during withdrawal and cleanup without loss duplication or leaks"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S",
+      "title": "Simplification",
+      "checks": [
+        {
+          "id": "S1",
+          "label": "One account of what to acquire",
+          "detail": "Use the saved items, policy, demand, active versions and files for audio, ebook, movies, TV and the test family. Reject stale or mismatched items before acting. No action-only shortcut.",
+          "proof": [
+            "architecture/simplification-scope.test.ts#S1 persisted scopes drive acquisition across families",
+            "architecture/simplification-scope.test.ts#S1 content loss reopens book and ordered workers with recovery intent",
+            "architecture/simplification-scope.test.ts#S1 stale scopes cannot start acquisition"
+          ]
+        },
+        {
+          "id": "S2",
+          "label": "Build worker capabilities once",
+          "detail": "Use shared construction for common job operations. Remove parallel translations without granting broader access to persistence, other jobs or other viewers.",
+          "proof": [
+            "architecture/simplification-worker.test.ts#S2 workers share integration capabilities",
+            "architecture/simplification-worker.test.ts#S2 workers reject excess authority"
+          ]
+        },
+        {
+          "id": "S3",
+          "label": "One feed and provider recovery path",
+          "detail": "A new family can match raw releases with shared paging and replay. Downloads and cross-seeds respect the same provider holds and selection identity without allowing seed-only repairs.",
+          "proof": [
+            "architecture/simplification-discovery.test.ts#S3 registered families share feed discovery",
+            "architecture/simplification-discovery.test.ts#S3 missed pages and duplicate offers are safe",
+            "architecture/simplification-provider.test.ts#S3 provider holds apply to acquisition and reuse",
+            "architecture/simplification-provider.test.ts#S3 recovery cannot substitute an unrelated offer"
+          ]
+        },
+        {
+          "id": "S4",
+          "label": "One answer for each viewer",
+          "detail": "Library, detail, search and request views agree on availability, my requests and allowed actions. Another viewer's request cannot disable mine or reveal their activity.",
+          "proof": [
+            "architecture/simplification-viewer.test.ts#S4 viewer state agrees across library surfaces",
+            "architecture/simplification-viewer.test.ts#S4 book ownership beyond the first request page uses the exact viewer claim",
+            "architecture/simplification-viewer.test.ts#S4 another viewer cannot block or expose my requests"
+          ]
+        },
+        {
+          "id": "S5",
+          "label": "Retire obsolete code and lifetime limits",
+          "detail": "Keep accepting recovery commands without forgetting past results. Retire superseded implementations. Measure the net change across the entire app, not individual directories or tests.",
+          "proof": [
+            "integration/recovery.test.ts#S5 recovery remains usable beyond 256 commands",
+            "integration/recovery.test.ts#S5 historical replay cannot repeat a repair"
           ]
         }
       ]

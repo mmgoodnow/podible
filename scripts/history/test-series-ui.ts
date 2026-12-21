@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { baseline } from "./application-contract.json";
+import { baseline, simplification } from "./application-contract.json";
 
 const keys = Object.keys(baseline.metrics);
 const metrics = (i: number) => Object.fromEntries(keys.map((key, j) => [key, 100 + j * 10 + i]));
@@ -20,6 +20,10 @@ function audit(i: number, state: string) {
   const checks = [{ id: "A1.1", label: "Ownership", state, detail: "Fixture" }];
   const phases = [{ id: "A1", title: "Application", checks }];
   const application = { version: "v1", scopeGuard: "passed", baseline, metrics: metrics(i), phases };
+  if (i === 5) {
+    application.metrics.appLines = simplification.appLines - 1250;
+    Object.assign(application, {simplification, version: "v2"});
+  }
   return { application, rows: [], sizes: { app: 100, tests: 200 } };
 }
 const audits = { tree3: audit(3, "failed"), tree5: audit(5, "passed") };
@@ -52,7 +56,10 @@ try {
   assert.equal(await trends.count(), 11);
   const shown = await trends.evaluateAll(nodes => nodes.map(n => n.getAttribute("data-app-series")));
   assert.deepEqual(new Set(shown), new Set(keys));
-  assert.equal(await page.locator("#app-scores [data-app-series] svg:visible").count(), 2);
+  assert.equal(await page.locator("#app-scores [data-app-series] svg:visible").count(), 3);
+  const removed = page.locator("#app-scores [data-app-series=removed] strong");
+  assert.equal(await removed.innerText(), "1,250 / 3,000");
+  assert.equal(await page.innerText("#app-trend strong"), "1,250");
   assert.equal(await page.locator("#app-phases [data-app-series] svg:visible").count(), 1);
 
   async function select(fraction: number, i: number, score?: string) {
@@ -63,7 +70,8 @@ try {
       assert((await page.innerText(id)).includes(sha), `${id} should show ${sha}`);
     }
     assert.equal(await page.inputValue("#revision-range"), String(i));
-    const totals = await page.locator("#app-scores strong").allTextContents();
+    const totals = await page.locator("#app-scores button:not([data-app-series=removed]) strong").allTextContents();
+    if (i !== 5) assert.equal(await removed.innerText(), "— / 3,000");
     if (score) assert.deepEqual(totals, [score, score]);
     else assert.doesNotMatch(totals.join(""), /\d/, "No score without a report");
     const cell = await page.innerText("#app-table tr:has([aria-pressed=true]) .current");

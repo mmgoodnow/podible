@@ -5,7 +5,6 @@ import path from "node:path";
 
 import { rgPath } from "@vscode/ripgrep";
 import uFuzzy from "@leeoniya/ufuzzy";
-import { z } from "zod";
 
 import type { AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../app-types";
 import type { ChapterExecutionContext } from "./chapter-execution";
@@ -46,14 +45,6 @@ export type ChapterCurationContext = ChapterExecutionContext & {
   debugReasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 };
 
-export type ChapterCurationSpanBoundary = {
-  epubNodeId: string;
-  epubIndex: number;
-  title: string;
-  startTime: number;
-  source: "parent_split";
-};
-
 export type ChapterCurationSpan = {
   epubStartIndex: number;
   epubEndIndex: number;
@@ -61,7 +52,6 @@ export type ChapterCurationSpan = {
   endTime: number;
   depth: number;
   path: string;
-  startBoundary?: ChapterCurationSpanBoundary;
 };
 
 export type ChapterCurationTargetBoundary = {
@@ -70,34 +60,6 @@ export type ChapterCurationTargetBoundary = {
   title: string;
   expectedStartTime: number;
   localNodeRatio: number;
-};
-
-export type FulcrumValidationAudit = {
-  epubNodeId: string | null;
-  title: string;
-  startTime: number;
-  boundaryComparison: {
-    transcriptPrecision: "word" | "utterance";
-    transcriptPrecisionNote: string | null;
-    previousEpub: {
-      epubNodeId: string | null;
-      title: string | null;
-      tailText: string;
-    };
-    targetEpub: {
-      epubNodeId: string | null;
-      title: string;
-      headText: string;
-      bodyHeadText?: string;
-      optionalHeadingText?: string;
-      headingMayBeUnspoken?: boolean;
-    };
-    transcriptBefore: string;
-    transcriptAfter: string;
-    boundaryWords?: TranscriptBoundaryWords;
-  };
-  transcriptWindow: string;
-  candidates: BoundaryEvidenceCandidate[];
 };
 
 export type TranscriptWindow = {
@@ -206,7 +168,7 @@ export function summarizeFirstWords(entry: EpubChapterEntry, limit = 40): string
   return entry.words.slice(0, limit).map((word) => word.text).join(" ").trim();
 }
 
-function isStructuralTitleToken(token: string): boolean {
+export function isStructuralTitleToken(token: string): boolean {
   return (
     token === "chapter" ||
     token === "part" ||
@@ -217,9 +179,9 @@ function isStructuralTitleToken(token: string): boolean {
   );
 }
 
-function entryTitlePrefixWordCount(entry: EpubChapterEntry): number {
-  const wordTokens = entry.words.map((word) => normalizedWordTokens(word.text)[0] ?? "");
-  const titleTokens = normalizedWordTokens(entry.title).filter((token) => !isStructuralTitleToken(token));
+function entryTitlePrefixWordCount(entry: EpubChapterEntry, tokenize: typeof normalizedWordTokens): number {
+  const wordTokens = entry.words.map((word) => tokenize(word.text)[0] ?? "");
+  const titleTokens = tokenize(entry.title).filter((token) => !isStructuralTitleToken(token));
   const maxPrefix = Math.min(8, wordTokens.length, titleTokens.length);
   for (let length = maxPrefix; length > 0; length--) {
     const titleSuffix = titleTokens.slice(titleTokens.length - length);
@@ -229,13 +191,13 @@ function entryTitlePrefixWordCount(entry: EpubChapterEntry): number {
   return 0;
 }
 
-function summarizeFirstBodyWords(entry: EpubChapterEntry, limit = 40): string {
+export function summarizeFirstBodyWords(entry: EpubChapterEntry, limit = 40, tokenize = normalizedWordTokens): string {
   const firstBodyIndex = entry.words.findIndex((word) => word.kind === "body");
-  const start = firstBodyIndex >= 0 ? firstBodyIndex : entryTitlePrefixWordCount(entry);
+  const start = firstBodyIndex >= 0 ? firstBodyIndex : entryTitlePrefixWordCount(entry, tokenize);
   return entry.words.slice(start, start + limit).map((word) => word.text).join(" ").trim();
 }
 
-function summarizeOptionalHeadingText(entry: EpubChapterEntry): string {
+export function summarizeOptionalHeadingText(entry: EpubChapterEntry, tokenize = normalizedWordTokens): string {
   const headingWords: string[] = [];
   for (const word of entry.words) {
     if (word.kind !== "heading") break;
@@ -243,7 +205,7 @@ function summarizeOptionalHeadingText(entry: EpubChapterEntry): string {
   }
   if (headingWords.length > 0) return headingWords.join(" ").trim();
 
-  const prefixWordCount = entryTitlePrefixWordCount(entry);
+  const prefixWordCount = entryTitlePrefixWordCount(entry, tokenize);
   if (prefixWordCount <= 0) return "";
   return entry.words.slice(0, prefixWordCount).map((word) => word.text).join(" ").trim();
 }
@@ -262,28 +224,6 @@ export function inferEntryEndRatio(entries: EpubChapterEntry[], index: number): 
   const entry = entries[index];
   return entry ? entry.cumulativeRatio : 1;
 }
-
-export type EpubStructureNode = {
-  id: string;
-  title: string;
-  href: string;
-  index: number;
-  wordCount: number;
-  cumulativeRatio: number;
-  startRatio: number;
-  endRatio: number;
-  firstWords: string;
-};
-
-export type EpubStructureResult = {
-  book: {
-    id: number;
-    title: string;
-    author: string;
-  };
-  totalWordCount: number;
-  nodes: EpubStructureNode[];
-};
 
 export type EpubNodeTextResult = {
   id: string;
@@ -355,28 +295,6 @@ const GENERIC_AUDIO_CHAPTER_TITLE_RE = [
   /^\s*track\s+[0-9a-z]+\s*$/i,
   /^\s*part\s+[0-9a-z]+\s*$/i,
 ];
-
-export function getEpubStructure(ctx: Pick<ChapterCurationContext, "book" | "epubEntries">): EpubStructureResult {
-  return {
-    book: {
-      id: ctx.book.id,
-      title: ctx.book.title,
-      author: ctx.book.author,
-    },
-    totalWordCount: ctx.epubEntries.reduce((sum, entry) => sum + entry.wordCount, 0),
-    nodes: ctx.epubEntries.map((entry, index) => ({
-      id: entry.id,
-      title: entry.title,
-      href: entry.href,
-      index,
-      wordCount: entry.wordCount,
-      cumulativeRatio: entry.cumulativeRatio,
-      startRatio: inferEntryStartRatio(ctx.epubEntries, index),
-      endRatio: inferEntryEndRatio(ctx.epubEntries, index),
-      firstWords: summarizeFirstWords(entry),
-    })),
-  };
-}
 
 function phraseVariant(words: EpubChapterEntry["words"], startWord: number, wordCount: number): EpubNodeTextResult["phraseVariants"][number] | null {
   const text = words.slice(startWord, startWord + wordCount).map((word) => word.text).join(" ").trim();
@@ -826,7 +744,7 @@ function fixedPhraseWordMatches(
   scope: TranscriptSearchScope | undefined,
   limit: number
 ): Array<Omit<TranscriptSearchMatch, "before" | "after">> {
-  const queryTokens = normalizedSearchTokens(pattern);
+  const queryTokens = normalizedWordTokens(pattern);
   if (queryTokens.length === 0) return [];
   const startMs = secondsToMs(scope?.startTime ?? 0);
   const endMs = secondsToMs(scope?.endTime ?? Number.POSITIVE_INFINITY);
@@ -849,11 +767,7 @@ function fixedPhraseWordMatches(
   return matches;
 }
 
-function normalizedSearchTokens(value: string): string[] {
-  return normalizedWordTokens(value);
-}
-
-function normalizedWordTokens(value: string): string[] {
+export function normalizedWordTokens(value: string): string[] {
   return value
     .toLowerCase()
     .match(/[a-z0-9]+(?:'[a-z0-9]+)?/g)
@@ -900,69 +814,6 @@ export async function fuzzySearchTranscript(
     });
   }
   return { matches };
-}
-
-export type BoundaryEvidenceCandidate = {
-  startTime: number;
-  endTime: number;
-  text: string;
-  afterText: string;
-  quality: "none" | "weak" | "medium" | "strong";
-};
-
-function evidenceQuality(overlapCount: number): BoundaryEvidenceCandidate["quality"] {
-  if (overlapCount >= 5) return "strong";
-  if (overlapCount >= 2) return "medium";
-  if (overlapCount >= 1) return "weak";
-  return "none";
-}
-
-function transcriptWordEvidenceMatches(
-  ctx: Pick<ChapterCurationContext, "transcript" | "durationMs">,
-  queryTokens: string[],
-  scope: TranscriptSearchScope,
-  limit: number
-): Array<BoundaryEvidenceCandidate & { score: number }> {
-  const distinctQueryTokens = queryTokens.filter((token, index) => token.length >= 4 && queryTokens.indexOf(token) === index);
-  if (distinctQueryTokens.length === 0) return [];
-  const startMs = secondsToMs(scope.startTime ?? 0);
-  const endMs = secondsToMs(scope.endTime ?? msToSeconds(ctx.durationMs));
-  const words = [...ctx.transcript.words]
-    .filter((word) => word.endMs >= startMs && word.startMs <= endMs)
-    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-  const candidates: Array<BoundaryEvidenceCandidate & { score: number }> = [];
-  const windowSize = Math.min(56, Math.max(24, distinctQueryTokens.length * 4));
-
-  for (let index = 0; index < words.length; index++) {
-    const window = words.slice(index, index + windowSize);
-    if (window.length === 0) continue;
-    const windowTokens = new Set(window.map((word) => word.token || textTokens(word.text)[0] || "").filter(Boolean));
-    const matchedQueryTerms = distinctQueryTokens.filter((token) => windowTokens.has(token));
-    if (matchedQueryTerms.length === 0) continue;
-    const evidenceStartIndex = window.findIndex((word) => matchedQueryTerms.includes(word.token || textTokens(word.text)[0] || ""));
-    const alignedWindow = evidenceStartIndex > 0 ? window.slice(evidenceStartIndex) : window;
-    const orderedBonus = distinctQueryTokens.reduce((score, token, tokenIndex) => {
-      const foundIndex = window.findIndex((word) => (word.token || textTokens(word.text)[0]) === token);
-      return foundIndex >= 0 && foundIndex <= tokenIndex * 6 + 12 ? score + 0.25 : score;
-    }, 0);
-    candidates.push({
-      startTime: msToSeconds(alignedWindow[0]!.startMs),
-      endTime: msToSeconds(alignedWindow.at(-1)!.endMs),
-      text: normalizeToolText(alignedWindow.map((word) => word.text).join(" ")),
-      afterText: normalizeToolText(getTranscriptWindowFromContext(ctx, alignedWindow[0]!.startMs, 20_000).text).slice(0, 500),
-      quality: evidenceQuality(matchedQueryTerms.length),
-      score: matchedQueryTerms.length + orderedBonus,
-    });
-  }
-
-  const deduped: Array<BoundaryEvidenceCandidate & { score: number }> = [];
-  for (const candidate of candidates.sort((a, b) => b.score - a.score || a.startTime - b.startTime)) {
-    if (deduped.some((existing) => Math.abs(existing.startTime - candidate.startTime) < 30)) continue;
-    deduped.push(candidate);
-    if (deduped.length >= limit) break;
-  }
-
-  return deduped;
 }
 
 export async function researchEpubBoundary(
@@ -1164,38 +1015,7 @@ export type ResearchEpubBoundaryResult = {
   bestCandidates: EpubBoundaryResearchHit[];
 };
 
-export type FulcrumCandidate = {
-  epubNodeId: string;
-  epubIndex: number;
-  title: string;
-  expectedStartTime: number;
-  startTime: number;
-  endTime: number;
-  score: number;
-  textScore: number;
-  boundaryScore: number;
-  positionScore: number;
-  ratioDistance: number;
-  openerTokenOffset: number;
-  preStartGapSeconds: number | null;
-  query: string;
-  transcriptWindow: string;
-};
-
-export type FindFulcrumCandidatesInput = {
-  nodeIds?: string[];
-  candidateNodeCount?: number;
-  searchRadiusSeconds?: number;
-  limitPerNode?: number;
-};
-
-export type FindFulcrumCandidatesResult = {
-  spanPath: string;
-  midpointEpubRatio: number;
-  candidates: FulcrumCandidate[];
-};
-
-function textTokens(value: string): string[] {
+export function textTokens(value: string): string[] {
   return normalizedWordTokens(value).filter((token) => token.length >= 4);
 }
 
@@ -1234,28 +1054,6 @@ const evidenceStopTokens = new Set([
   "would",
   "your",
 ]);
-
-function entryStartRatio(entries: EpubChapterEntry[], index: number): number {
-  return inferEntryStartRatio(entries, index);
-}
-
-function localRatio(value: number, start: number, end: number): number {
-  const width = end - start;
-  if (width <= 0) return 0;
-  return Math.max(0, Math.min(1, (value - start) / width));
-}
-
-function candidateQueryTokens(entry: EpubChapterEntry): string[] {
-  const out: string[] = [];
-  for (const word of entry.words.slice(0, 120)) {
-    const token = word.token || textTokens(word.text)[0];
-    if (!token || token.length < 4 || evidenceStopTokens.has(token)) continue;
-    if (out.includes(token)) continue;
-    out.push(token);
-    if (out.length >= 24) break;
-  }
-  return out;
-}
 
 function normalizedEpubEntryTokens(entry: EpubChapterEntry): string[] {
   return entry.words.map(epubWordToken).filter(Boolean);
@@ -1361,223 +1159,3 @@ function generateEpubBoundaryAnchorPhrases(
   }
   return deduped;
 }
-
-function candidateTranscriptWords(
-  ctx: Pick<ChapterCurationContext, "transcript">,
-  startTime: number,
-  endTime: number
-): Array<{ text: string; token: string; startMs: number; endMs: number }> {
-  const startMs = secondsToMs(startTime);
-  const endMs = secondsToMs(endTime);
-  return [...ctx.transcript.words]
-    .map((word) => ({
-      text: word.text,
-      token: word.token || textTokens(word.text)[0] || "",
-      startMs: word.startMs,
-      endMs: word.endMs,
-    }))
-    .filter((word) => word.token && word.endMs >= startMs && word.startMs <= endMs)
-    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-}
-
-function candidatePreStartTokens(ctx: Pick<ChapterCurationContext, "transcript">, startTime: number, seconds = 20): string[] {
-  const startMs = secondsToMs(startTime);
-  const endMs = Math.max(0, startMs - 1);
-  const windowStartMs = Math.max(0, startMs - secondsToMs(seconds));
-  return [...ctx.transcript.words]
-    .filter((word) => word.endMs >= windowStartMs && word.startMs <= endMs)
-    .map((word) => word.token || textTokens(word.text)[0] || "")
-    .filter(Boolean);
-}
-
-function candidatePreStartGapSeconds(ctx: Pick<ChapterCurationContext, "transcript">, startTime: number, seconds = 20): number | null {
-  const startMs = secondsToMs(startTime);
-  const windowStartMs = Math.max(0, startMs - secondsToMs(seconds));
-  const previous = ctx.transcript.words
-    .filter((word) => word.endMs >= windowStartMs && word.endMs <= startMs)
-    .sort((a, b) => b.endMs - a.endMs)[0];
-  return previous ? msToSeconds(Math.max(0, startMs - previous.endMs)) : null;
-}
-
-function selectFulcrumCandidateEntries(
-  ctx: Pick<ChapterCurationContext, "epubEntries">,
-  span: ChapterCurationSpan,
-  input: FindFulcrumCandidatesInput
-): Array<{ entry: EpubChapterEntry; epubIndex: number }> {
-  const requestedIds = new Set(input.nodeIds?.map((id) => id.trim()).filter(Boolean));
-  const internal = ctx.epubEntries
-    .map((entry, epubIndex) => ({ entry, epubIndex }))
-    .filter(({ epubIndex, entry }) => epubIndex > span.epubStartIndex && epubIndex <= span.epubEndIndex && (requestedIds.size === 0 || requestedIds.has(entry.id)));
-  if (requestedIds.size > 0) return internal;
-
-  const spanStartRatio = entryStartRatio(ctx.epubEntries, span.epubStartIndex);
-  const spanEndRatio = inferEntryEndRatio(ctx.epubEntries, span.epubEndIndex);
-  const midpoint = spanStartRatio + (spanEndRatio - spanStartRatio) / 2;
-  const count = Math.max(1, Math.min(15, input.candidateNodeCount ?? 7));
-  return internal
-    .sort((a, b) => Math.abs(entryStartRatio(ctx.epubEntries, a.epubIndex) - midpoint) - Math.abs(entryStartRatio(ctx.epubEntries, b.epubIndex) - midpoint))
-    .slice(0, count)
-    .sort((a, b) => a.epubIndex - b.epubIndex);
-}
-
-function scoreFulcrumCandidateWindow(
-  ctx: Pick<ChapterCurationContext, "epubEntries" | "durationMs" | "transcript">,
-  span: ChapterCurationSpan,
-  entry: EpubChapterEntry,
-  epubIndex: number,
-  queryTokens: string[],
-  words: Array<{ text: string; token: string; startMs: number; endMs: number }>
-): FulcrumCandidate | null {
-  if (queryTokens.length === 0 || words.length === 0) return null;
-  const estimate = estimateTimestampFromEpubPosition(ctx, { epubNodeId: entry.id });
-  if (!estimate) return null;
-  const spanEpubStart = entryStartRatio(ctx.epubEntries, span.epubStartIndex);
-  const spanEpubEnd = inferEntryEndRatio(ctx.epubEntries, span.epubEndIndex);
-  const expectedLocalRatio = localRatio(entryStartRatio(ctx.epubEntries, epubIndex), spanEpubStart, spanEpubEnd);
-  const windowSize = Math.min(80, Math.max(18, queryTokens.length * 3));
-  const anchorTokens = queryTokens.slice(0, Math.min(6, queryTokens.length));
-  let best: FulcrumCandidate | null = null;
-
-  for (let index = 0; index < words.length; index++) {
-    const window = words.slice(index, index + windowSize);
-    if (window.length === 0) continue;
-    const windowTokens = new Set(window.map((word) => word.token));
-    const matchedQueryTerms = queryTokens.filter((token) => windowTokens.has(token));
-    if (matchedQueryTerms.length < Math.min(3, queryTokens.length)) continue;
-    const openerTokenOffset = window.findIndex((word) => anchorTokens.includes(word.token));
-    if (openerTokenOffset < 0 || openerTokenOffset > 4) continue;
-    const anchorWindowTokens = new Set(window.slice(0, Math.min(12, window.length)).map((word) => word.token));
-    const anchorMatches = anchorTokens.filter((token) => anchorWindowTokens.has(token));
-    if (anchorMatches.length < Math.min(3, anchorTokens.length)) continue;
-    let orderedMatches = 0;
-    let searchFrom = 0;
-    for (const token of queryTokens) {
-      const found = window.findIndex((word, wordIndex) => wordIndex >= searchFrom && word.token === token);
-      if (found < 0) continue;
-      orderedMatches++;
-      searchFrom = found + 1;
-    }
-    const startTime = msToSeconds(window[0]!.startMs);
-    const audioLocalRatio = localRatio(startTime, span.startTime, span.endTime);
-    const ratioDistance = Math.abs(audioLocalRatio - expectedLocalRatio);
-    const positionScore = Math.max(0, 1 - ratioDistance / 0.12);
-    const textScore = matchedQueryTerms.length / queryTokens.length + orderedMatches / queryTokens.length;
-    const preStartTokens = new Set(candidatePreStartTokens(ctx, startTime));
-    const preStartTokenOverlap = queryTokens.filter((token) => preStartTokens.has(token));
-    const preStartGapSeconds = candidatePreStartGapSeconds(ctx, startTime);
-    const continuousPreRollPenalty = preStartGapSeconds !== null && preStartGapSeconds < 1.5 ? 0.35 : preStartGapSeconds !== null && preStartGapSeconds < 3 ? 0.2 : 0;
-    const preStartPenalty = Math.min(1, preStartTokenOverlap.length / Math.max(1, anchorTokens.length));
-    const boundaryScore = Math.max(0, anchorMatches.length / anchorTokens.length - preStartPenalty - continuousPreRollPenalty);
-    if (boundaryScore < 0.35) continue;
-    const score = textScore * 12 + boundaryScore * 18 + positionScore * 8 - ratioDistance * 10;
-    const candidate: FulcrumCandidate = {
-      epubNodeId: entry.id,
-      epubIndex,
-      title: entry.title,
-      expectedStartTime: estimate.estimatedStartTime,
-      startTime,
-      endTime: msToSeconds(window.at(-1)!.endMs),
-      score: Math.round(score * 1000) / 1000,
-      textScore: Math.round(textScore * 1000) / 1000,
-      boundaryScore: Math.round(boundaryScore * 1000) / 1000,
-      positionScore: Math.round(positionScore * 1000) / 1000,
-      ratioDistance: Math.round(ratioDistance * 1000) / 1000,
-      openerTokenOffset,
-      preStartGapSeconds: preStartGapSeconds === null ? null : Math.round(preStartGapSeconds * 1000) / 1000,
-      query: queryTokens.join(" "),
-      transcriptWindow: normalizeToolText(window.map((word) => word.text).join(" ")).slice(0, 700),
-    };
-    if (!best || candidate.score > best.score || (candidate.score === best.score && candidate.ratioDistance < best.ratioDistance)) best = candidate;
-  }
-
-  return best;
-}
-
-export function findFulcrumCandidates(
-  ctx: Pick<ChapterCurationContext, "epubEntries" | "durationMs" | "transcript">,
-  span: ChapterCurationSpan,
-  input: FindFulcrumCandidatesInput = {}
-): FindFulcrumCandidatesResult {
-  const spanEpubStart = entryStartRatio(ctx.epubEntries, span.epubStartIndex);
-  const spanEpubEnd = inferEntryEndRatio(ctx.epubEntries, span.epubEndIndex);
-  const midpointEpubRatio = spanEpubStart + (spanEpubEnd - spanEpubStart) / 2;
-  const radiusSeconds = Math.max(600, Math.min(7_200, input.searchRadiusSeconds ?? spanDurationSeconds(span) / 4));
-  const limitPerNode = Math.max(1, Math.min(5, input.limitPerNode ?? 3));
-  const candidates: FulcrumCandidate[] = [];
-
-  for (const { entry, epubIndex } of selectFulcrumCandidateEntries(ctx, span, input)) {
-    const estimate = estimateTimestampFromEpubPosition(ctx, { epubNodeId: entry.id });
-    if (!estimate) continue;
-    const queryTokens = candidateQueryTokens(entry);
-    const words = candidateTranscriptWords(
-      ctx,
-      Math.max(span.startTime, estimate.estimatedStartTime - radiusSeconds),
-      Math.min(span.endTime, estimate.estimatedStartTime + radiusSeconds)
-    );
-    const best = scoreFulcrumCandidateWindow(ctx, span, entry, epubIndex, queryTokens, words);
-    if (!best) continue;
-    const alternates = transcriptWordEvidenceMatches(
-      ctx,
-      queryTokens,
-      {
-        startTime: Math.max(span.startTime, estimate.estimatedStartTime - radiusSeconds),
-        endTime: Math.min(span.endTime, estimate.estimatedStartTime + radiusSeconds),
-      },
-      limitPerNode
-    ).map((match) => {
-      const audioLocalRatio = localRatio(match.startTime, span.startTime, span.endTime);
-      const expectedLocalRatio = localRatio(entryStartRatio(ctx.epubEntries, epubIndex), spanEpubStart, spanEpubEnd);
-      const ratioDistance = Math.abs(audioLocalRatio - expectedLocalRatio);
-      const positionScore = Math.max(0, 1 - ratioDistance / 0.12);
-      const matchTokens = queryTokens.filter((token) => new Set(textTokens(`${match.text} ${match.afterText}`)).has(token));
-      const textScore = matchTokens.length / Math.max(1, queryTokens.length);
-      const preStartTokens = new Set(candidatePreStartTokens(ctx, match.startTime));
-      const anchorTokens = queryTokens.slice(0, Math.min(6, queryTokens.length));
-      const preStartTokenOverlap = queryTokens.filter((token) => preStartTokens.has(token));
-      const preStartGapSeconds = candidatePreStartGapSeconds(ctx, match.startTime);
-      const continuousPreRollPenalty = preStartGapSeconds !== null && preStartGapSeconds < 1.5 ? 0.35 : preStartGapSeconds !== null && preStartGapSeconds < 3 ? 0.2 : 0;
-      const boundaryScore = Math.max(
-        0,
-        matchTokens.filter((token) => anchorTokens.includes(token)).length / Math.max(1, anchorTokens.length) -
-          Math.min(1, preStartTokenOverlap.length / Math.max(1, anchorTokens.length)) -
-          continuousPreRollPenalty
-      );
-      return {
-        epubNodeId: entry.id,
-        epubIndex,
-        title: entry.title,
-        expectedStartTime: estimate.estimatedStartTime,
-        startTime: match.startTime,
-        endTime: match.endTime,
-        score: Math.round((textScore * 12 + boundaryScore * 18 + positionScore * 8 - ratioDistance * 10) * 1000) / 1000,
-        textScore: Math.round(textScore * 1000) / 1000,
-        boundaryScore: Math.round(boundaryScore * 1000) / 1000,
-        positionScore: Math.round(positionScore * 1000) / 1000,
-        ratioDistance: Math.round(ratioDistance * 1000) / 1000,
-        openerTokenOffset: 0,
-        preStartGapSeconds: preStartGapSeconds === null ? null : Math.round(preStartGapSeconds * 1000) / 1000,
-        query: queryTokens.join(" "),
-        transcriptWindow: match.afterText,
-      } satisfies FulcrumCandidate;
-    }).filter((candidate) => candidate.boundaryScore >= 0.35);
-    candidates.push(best, ...alternates);
-  }
-
-  const deduped: FulcrumCandidate[] = [];
-  for (const candidate of candidates.sort((a, b) => b.score - a.score || a.ratioDistance - b.ratioDistance || a.startTime - b.startTime)) {
-    if (deduped.some((existing) => existing.epubNodeId === candidate.epubNodeId && Math.abs(existing.startTime - candidate.startTime) < 30)) continue;
-    deduped.push(candidate);
-  }
-  return {
-    spanPath: span.path,
-    midpointEpubRatio: Math.round(midpointEpubRatio * 1000) / 1000,
-    candidates: deduped.slice(0, 20),
-  };
-}
-
-function spanDurationSeconds(span: ChapterCurationSpan): number {
-  return Math.max(0, span.endTime - span.startTime);
-}
-
-// Re-export z so validation module can import it
-export { z };

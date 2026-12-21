@@ -1,44 +1,24 @@
 import { z } from "zod";
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminMutation, adminQuery } from "./framework";
 import { emptyParamsSchema, jobRowSchema, jobTypeSchema, limitSchema, positiveIntSchema } from "./schemas";
+import { jobResult } from "./job-schemas";
+
+const jobParams = emptyParamsSchema.extend({ jobId: positiveIntSchema });
 
 export const jobsRouter = defineRouter({
-  list: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "List recent jobs (optionally filtered by type).",
-    paramsSchema: emptyParamsSchema.extend({
+  list: defineMethod(adminQuery, "List recent jobs (optionally filtered by type).",
+    emptyParamsSchema.extend({
       limit: limitSchema.optional(),
       type: z.preprocess((value) => {
         if (value === undefined || value === null || value === "") return undefined;
         return value;
       }, jobTypeSchema.optional()),
     }),
-    resultSchema: z.object({
+    z.object({
       jobs: z.array(jobRowSchema),
-    }),
-  }),
+    })
+  ),
 
-  get: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "Get one job row.",
-    paramsSchema: emptyParamsSchema.extend({
-      jobId: positiveIntSchema,
-    }),
-    resultSchema: z.object({
-      job: jobRowSchema,
-    }),
-  }),
-
-  retry: defineMethod({
-    auth: "admin",
-    summary: "Retry a failed/cancelled job.",
-    paramsSchema: emptyParamsSchema.extend({
-      jobId: positiveIntSchema,
-    }),
-    resultSchema: z.object({
-      job: jobRowSchema,
-    }),
-  }),
+  get: defineMethod(adminQuery, "Get one job row.", jobParams, jobResult),
+  retry: defineMethod(adminMutation, "Retry a failed/cancelled job.", jobParams, jobResult),
 });

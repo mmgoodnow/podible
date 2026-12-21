@@ -198,8 +198,10 @@ export class AttemptStore {
 
   // Read every reserved member, including withdrawn parts. Claim counts on
   // the item alone cannot establish permission for a directed acquisition.
-  scope(id:string, expected?:{workId:string;reason:string;settling:boolean}) {
-    if (this.authority(id) !== "request") throw Error("Incomplete acquisition authorization");
+  scope(id:string, expected?:{workId?:string;reason?:string;settling?:boolean;authority?:Authority;importing?:boolean}) {
+    const authority = this.authority(id);
+    if (!expected?.importing && authority !== (expected?.authority ?? "request"))
+      throw Error("Incomplete acquisition authorization");
     if (expected?.settling && typedGet(this.db, dbSql.selectFrom("lifecycle_versions").select("acquisition_id")
       .where("acquisition_id", "=", id)))
       throw Error("Cannot settle registration after staging");
@@ -211,9 +213,11 @@ export class AttemptStore {
       FROM (${sql.raw(attemptDemand)}) m LEFT JOIN lifecycle_items i ON i.id=m.item_id
       JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
       LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
-      WHERE a.id=${id} AND a.status=${expected?.settling ? "cancelled" : "open"} GROUP BY m.item_id ORDER BY i.id`);
+      WHERE a.id=${id} AND (a.status=${expected?.settling ? "cancelled" : "open"}
+        OR (${Number(!!expected?.importing)} AND a.status='finished')) GROUP BY m.item_id ORDER BY i.id`);
     if (members.some(m => !m.id || m.uncertain)) throw Error("Incomplete acquisition authorization");
-    if (expected && (!members.length || members.some(m => m.workId !== expected.workId || m.reason !== expected.reason)))
+    if (expected && (!members.length || members.some(m => m.workId !== (expected.workId ?? members[0]!.workId) ||
+        (expected.reason !== undefined && m.reason !== expected.reason))))
       throw Error("Missing or mismatched acquisition coverage");
     return members;
   }

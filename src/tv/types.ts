@@ -101,6 +101,7 @@ export type TvEntry = Omit<z.output<typeof tvCatalogEntrySchema>, "episodes"> & 
 };
 export type TvPolicy = Record<string, unknown>;
 export type TvTarget = {
+  policy_key: string;
   id: number;
   entry_id: number;
   policy_json: string;

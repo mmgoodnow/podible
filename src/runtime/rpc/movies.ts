@@ -1,3 +1,4 @@
+import { stateWrites } from "./shared-inputs";
 import type { JobStore } from "../../db/job-store";
 import type { Database } from "bun:sqlite";
 import { settings } from "../persistence/accounts";
@@ -29,11 +30,7 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
     return (id: number) => views(binding, [id])[0]!;
   };
   const removal = withdrawal(db, jobs);
-  const traffic = {
-    transaction: jobs.transaction.bind(jobs),
-    getJsonState: config.getJsonState.bind(config),
-    setJsonState: config.setJsonState.bind(config),
-  };
+  const traffic = stateWrites(jobs, config);
   const { routes } = moviesRouter;
   const requests = movieRequestsRouter.routes;
   const settingsForRead = () => config.readSettings() ?? defaultSettings();

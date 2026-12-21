@@ -17,7 +17,7 @@ import * as jobs from "../../src/application/jobs";
 import * as library from "../../src/application/library";
 import { refreshLibrary } from "../../src/application/library-refresh";
 import * as dual from "../../src/application/movie-dual-write";
-import * as shadow from "../../src/application/movie-shadow";
+import * as shadow from "../../src/application/shadow";
 import * as movies from "../../src/application/movies";
 import * as notifications from "../../src/application/notifications";
 import * as openlibrary from "../../src/application/openlibrary";
@@ -32,7 +32,6 @@ import * as retirement from "../../src/application/torrent-retirement";
 import * as metrics from "../../src/application/transfer-metrics";
 import * as tv from "../../src/application/tv";
 import * as seasons from "../../src/application/tv-retention";
-import * as tvShadow from "../../src/application/tv-shadow";
 import type { ApplicationWire, WireCall } from "./application-wire";
 
 export const method = Symbol("method");
@@ -138,10 +137,10 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "movieDualWrite.status": [dual.movieFeedStatus, methods("feed latestSync")],
     "movieDualWrite.sync": [dual.syncMovieFeed, methods("configured enqueue")],
     "movieShadow.get": [shadow.getMovieShadowCase, methods("readCase")],
-    "movieShadow.list": [shadow.listMovieShadowCases, methods("cases")],
+    "movieShadow.list": [shadow.listCases, methods("cases")],
     "movieShadow.retry": [shadow.retryMovieShadow, methods("caseExecution")],
     "movieShadow.review": [shadow.reviewMovieShadow, methods("readCase recordReview")],
-    "movieShadow.status": [shadow.movieShadowStatus, methods("configuration latestSync")],
+    "movieShadow.status": [shadow.shadowStatus, methods("configuration latestSync")],
     "movieShadow.sync": [shadow.syncMovieShadow, methods("enabled enqueueSync")],
     "movies.get": [movies.getMovie, methods("saved fetchMovie myRequests available")],
     "movies.pageExtras": [movies.moviePageExtras, methods("extras")],
@@ -201,11 +200,11 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "tvRetention.audit": [seasons.auditSeason, methods("audit")],
     "tvRetention.evict": [seasons.evictSeason, methods("revalidateAndQueue")],
     "tvRetention.preview": [seasons.previewSeasons, methods("preview")],
-    "tvShadow.get": [tvShadow.getTvShadowCase, methods("readCase")],
-    "tvShadow.list": [tvShadow.listTvShadowCases, methods("cases")],
-    "tvShadow.retry": [tvShadow.retryTvShadow, methods("caseExecution")],
-    "tvShadow.status": [tvShadow.tvShadowStatus, methods("configuration latestSync")],
-    "tvShadow.sync": [tvShadow.syncTvShadow, methods("sonarrConfigured enqueueSync")],
+    "tvShadow.get": [shadow.getTvShadowCase, methods("readCase")],
+    "tvShadow.list": [shadow.listCases, methods("cases")],
+    "tvShadow.retry": [shadow.retryTvShadow, methods("caseExecution")],
+    "tvShadow.status": [shadow.shadowStatus, methods("configuration latestSync")],
+    "tvShadow.sync": [shadow.syncTvShadow, methods("sonarrConfigured enqueueSync")],
   };
 }
 

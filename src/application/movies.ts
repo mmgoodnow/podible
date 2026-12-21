@@ -3,6 +3,7 @@ import type { VideoQualityPolicy } from "@podible/video/quality";
 import type { MovieRequestView } from "../movies/contracts";
 import type { AvailableMovie, CatalogMovie, MoviePageExtras } from "../movies/types";
 import { ApplicationError } from "./error";
+import { movieViewer } from "./viewer";
 
 type MovieId = { tmdbId: number };
 type Lookup = {
@@ -33,7 +34,9 @@ export async function getMovie(d: Lookup & {
 }, { tmdbId }: MovieId) {
   const movie = d.saved(tmdbId) ?? await d.fetchMovie(tmdbId);
   const availableCopies = d.available(tmdbId);
-  return { movie, requests: d.myRequests(tmdbId), availableInLibrary: availableCopies.length > 0, availableCopies };
+  const requests = d.myRequests(tmdbId);
+  const viewer = movieViewer(availableCopies.length > 0, requests);
+  return { movie, requests, availableInLibrary: viewer.playable, availableCopies };
 }
 
 export function moviePageExtras(d: { extras(tmdbId: number): Promise<MoviePageExtras | null> }, { tmdbId }: MovieId) {
@@ -52,10 +55,6 @@ export async function requestMovie(d: Lookup & Transaction & {
     return claim.view();
   });
   return { request };
-}
-
-export function listMovieRequests(d: { myRequests(): MovieRequestView[] }) {
-  return { requests: d.myRequests() };
 }
 
 type Owned<T> = { mine(id: number): T | null };

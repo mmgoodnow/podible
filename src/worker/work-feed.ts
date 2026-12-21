@@ -12,8 +12,8 @@ type WorkFeed = FeedDispatch & {
   acquire(batch: Batch, releaseIds: number[]): number;
 };
 
-// The provider supplies an exact work identity. It does not supply ownership,
-// coverage, transfer authority, or a replacement for a suspended item.
+// Catalog identity does not establish ownership, coverage, transfer authority,
+// or a replacement for a suspended item.
 export function matchWorkFeed(ctx: WorkFeed, input: {
   workId: string; itemIds: string[]; kind: string;
   entries: (FeedEntry & { workId: string })[];
@@ -31,7 +31,7 @@ export function matchWorkFeed(ctx: WorkFeed, input: {
   const open = itemIds.filter(id => entries.some(row => !ctx.considered(row.id, kind, position(id), revision(id))));
   const inventory = open.length ? ctx.requests(open).map(({ids}) => ({id: position(ids[0]!), workId, ids})) : [];
   const restore = (item: Target, releaseIndexes: number[]) => ({
-    ...item, releaseIndexes, reason: "Provider matched the requested work ID",
+    ...item, releaseIndexes, reason: "Feed release matched the requested catalog work",
   });
   return matchFeedItems<Target, Target, Match, Scope, Batch>(ctx, {
     entries, inventory, kind: () => kind, decisionScope: kind + ":",

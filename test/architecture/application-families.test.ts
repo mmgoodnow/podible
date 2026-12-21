@@ -11,7 +11,7 @@ import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { rpcInvoker } from "../../src/runtime/rpc/invoker";
 import { workerInvoker } from "../../src/worker/invoker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { album, albumIntegrations, itemIds, offer, workId } from "../fixtures/album";
+import { album, albumIntegrations, itemIds, offer, workId, recentPage } from "../fixtures/album";
 import { orderedAlbumPolicy } from "../fixtures/album-family";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixture } from "../fixtures/pressure";
@@ -86,7 +86,7 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   using shows = spyOn(tv.services, "search");
   const disc = albumIntegrations(root, () => true, orderedAlbumPolicy);
   using search = spyOn(disc.clients.indexer, "search").mockResolvedValueOnce([]);
-  using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue([{workId, offers: [offer("original")]}]);
+  using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
   const families = linkFamilies([...productionFamilies, orderedRegistration(disc.policy)], disc.clients);
   const [books, movies, series, catalog] = families.descriptors;
   using editions = spyOn(books.policy, "catalog");
@@ -142,8 +142,14 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   const aired = repo.tv.requestedEpisodeIds(tvRequest.requestId)[0]!;
   expect(editions).toHaveBeenCalledWith(book.book.id, ["ebook"]);
   expect(editions).toHaveBeenCalledWith(book.book.id, ["audio"]);
-  expect(targets).toHaveBeenCalledWith(expect.any(Number), movieRequest.targetId);
-  expect(episodes).toHaveBeenCalledWith(expect.any(Number), {targetId: tvRequest.targetId, episodeIds: [aired]});
+  const policyKey = (id: string) => f.db.query<{policy_key: string}, [string]>(
+    "SELECT policy_key FROM lifecycle_items WHERE id=?").get(id)!.policy_key;
+  expect(targets).toHaveBeenCalledWith(expect.any(Number), {
+    targetId: movieRequest.targetId, policyKey: policyKey("movie:" + movieRequest.targetId),
+  });
+  expect(episodes).toHaveBeenCalledWith(expect.any(Number), {
+    targetId: tvRequest.targetId, episodeIds: [aired], policyKey: policyKey(`tv:${tvRequest.targetId}:${aired}`),
+  });
   expect(works).toHaveBeenCalledWith(album.catalogId, expect.objectContaining({workId}));
   expect(tv.selections[0]).toMatchObject({ids: [aired], keys: ["tvdb:7001"]});
   const active = () => f.db.query("SELECT p.item_id, t.native_id FROM lifecycle_publications p " +

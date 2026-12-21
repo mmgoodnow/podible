@@ -5,7 +5,7 @@ import { assessTvImport, type TvImportPlan } from "./import";
 import { tvLink } from "./plex";
 
 type TvEvidence = VideoEvidence & {
-  catalog: { targetId:number; episodeIds:readonly number[] };
+  catalog: { targetId:number; policyKey:string; episodeIds:readonly number[] };
   coverage: { plan: TvImportPlan; inspection: ImportEvidence; reusable: boolean;
     promotion: Parameters<typeof assessTvImport>[3] };
   publication: { entry: Parameters<typeof tvLink>[0]; targetId: number;
@@ -14,22 +14,21 @@ type TvEvidence = VideoEvidence & {
 
 export const tvFamily = {
   family: "tv",
-  catalog(seriesId, {targetId,episodeIds}) {
-    const policyKey = "tv:" + targetId;
+  catalog(seriesId, {targetId,policyKey,episodeIds}) {
     return { workId: "tv:" + seriesId, items: episodeIds.map(id => ({
-      id: policyKey + ":" + id, format: "tv", policyKey,
+      id: "tv:" + targetId + ":" + id, format: "tv", policyKey,
     })) };
   },
   rank: rankVideo,
   assess: assessCandidate,
   coverage(scope, files, { plan, inspection, reusable, promotion }) {
     const decision = assessTvImport(plan, inspection, reusable, promotion);
-    const target = scope.items[0]?.policyKey;
-    if (!target || scope.items.some(item => item.policyKey !== target)) throw Error("Mismatched TV target");
+    const target = /^tv:\d+:/.exec(scope.items[0]?.id ?? "")?.[0];
+    if (!target || scope.items.some(item => !item.id.startsWith(target))) throw Error("Mismatched TV target");
     return videoAssignments(scope, files, inspection, "eligible" in decision ? {
       eligible:decision.eligible,
       assignments:decision.eligible.flatMap(({file,mapping}) => mapping.episodeIds.map(id => ({
-        itemId:target+":"+id, fileIds:[String(file.index)],
+        itemId:target+id, fileIds:[String(file.index)],
       }))),
     } : decision);
   },

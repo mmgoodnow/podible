@@ -1,3 +1,4 @@
+import { boundedBytes } from "../integrations/http-body";
 import { ProviderFailure, providerDelay, INDEXER_RETRY_MS, parseIndexerRetryAfter } from "@podible/application/providers";
 
 export class ReleaseIndexerError extends ProviderFailure {
@@ -35,21 +36,9 @@ async function retrieve(downloadUrl: string, redirect: "manual" | "follow", fetc
     throw new MetainfoHttpError(response.status, retryDelay(response.headers.get("retry-after")));
   }
   if (!response.body) throw new Error("Metainfo response has no body");
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_METAINFO_BYTES) throw new Error("Metainfo exceeds 8 MiB");
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  return Buffer.concat(chunks);
+  return boundedBytes(response.body, MAX_METAINFO_BYTES, {
+    overflow: () => new Error("Metainfo exceeds 8 MiB"),
+  });
 }
 
 export function fetchTorrentBytes(url: string): Promise<Uint8Array> {

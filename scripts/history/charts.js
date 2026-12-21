@@ -353,7 +353,7 @@ const applicationMetrics = {
   cyclicModules: "Modules in cycles", runtimeCyclicModules: "Modules in runtime cycles",
   appLines: "App lines", testLines: "Test lines",
 };
-const appTrend = {series:"repoConsumers",axis:"commit",range:"all",expanded:new Set()};
+const appTrend = {series:"removed",axis:"commit",range:"all",expanded:new Set()};
 const short = p => p.sha.slice(0,8);
 const ink = key => key === "storeConsumers" ? "#b4551c" : "#10796c";
 
@@ -388,7 +388,13 @@ function applicationHistory(data, audits) {
     point.failed = sum("failed");
     point.total = sum("total");
   }
-  for (const p of points) p.metrics = p.score?.metrics ?? p.reference?.score.baseline.metrics ?? p.structural;
+  const goal = latest?.score.simplification;
+  for (const p of points) {
+    p.metrics = p.score?.metrics ?? p.reference?.score.baseline.metrics ?? p.structural;
+    if (!goal) continue;
+    if (p.sha === goal.commit && p.tree === goal.tree) p.removed = 0;
+    else if (p.score?.simplification?.tree === goal.tree) p.removed = goal.appLines - p.metrics.appLines;
+  }
   const base = latest?.score.baseline;
   const baseline = byCommit.get(base?.commit);
   return {points,latest,baseline:baseline?.tree === base?.tree ? baseline : undefined};
@@ -466,6 +472,8 @@ function applicationView(data, audits, select, el) {
   const signed = n => (n > 0 ? "+" : "") + number(n);
   const recent = $("#app-recent"), tip = $("#app-tip"), base = $("#app-baseline");
   const chart = $("#app-chart"), labels = {...applicationMetrics,passed:"Checks passed",proven:"Phases proven"};
+  const goal = latest?.score.simplification;
+  if (goal) labels.removed = "Net app lines removed since "+goal.commit.slice(0,8);
   for (const p of points) for (const phase of p.phases || []) labels["phase:"+phase.id] = phase.id+" · "+phase.title+" passed";
   if (!(appTrend.series in labels)) appTrend.series = "repoConsumers";
   base.hidden = !baseline;
@@ -506,7 +514,13 @@ function applicationView(data, audits, select, el) {
     const structure = history.slice(history.findIndex(p => p.metrics));
     // Proof has its own extent: source-only commits are not zeroes or failed checks.
     const reports = history.slice(history.findIndex(p => p.score),history.findLastIndex(p => p.score)+1);
-    const domain = k => k in applicationMetrics ? structure : reports.length ? reports : history.slice(-1);
+    const domain = k => {
+      if (k === "removed" || k === "phase:S") {
+        const first = history.findIndex(p => Number.isFinite(appValue(p,k)));
+        if (first >= 0) return history.slice(first);
+      }
+      return k in applicationMetrics ? structure : reports.length ? reports : history.slice(-1);
+    };
     for (const button of document.querySelectorAll("[data-app-series]")) {
       const key = button.dataset.appSeries;
       button.setAttribute("aria-pressed",String(series === key));
@@ -586,6 +600,13 @@ function applicationView(data, audits, select, el) {
     const prior = new Map(point.previous?.phases.flatMap(p => p.checks.map(c => [c.id,c.state])));
     const totals = $("#app-scores");
     totals.replaceChildren();
+    if (goal) {
+      const button = seriesButton("removed");
+      const name = el("div","Net app lines removed");
+      name.prepend(el("strong",(Number.isFinite(point.removed) ? number(point.removed) : "—")+" / "+number(goal.minimumRemoved)));
+      button.append(name);
+      totals.append(button);
+    }
     for (const key of ["passed","proven"]) {
       const button = seriesButton(key), name = el("div",labels[key]);
       const total = key === "passed" ? point.total : point.phases?.length;
@@ -597,7 +618,8 @@ function applicationView(data, audits, select, el) {
     for (const phase of point.phases || latest?.phases || []) {
       const group = el("div","");
       group.className = "phase";
-      host.append(group);
+      if (phase.id === "S") host.prepend(group);
+      else host.append(group);
       const button = seriesButton("phase:"+phase.id);
       const heading = el(point.score ? "summary" : "div","");
       heading.className = "heading";

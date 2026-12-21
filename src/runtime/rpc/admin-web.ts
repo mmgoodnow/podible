@@ -1,3 +1,5 @@
+import { stateWrites } from "./shared-inputs";
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
 import { identity, settings as configuration } from "../persistence/accounts";
@@ -39,19 +41,15 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
   const queue = operations(db, beforeWrite);
   const coverage = readMigrationCoverage(db);
   const activity = bindActivity(db, jobs, options.transmission, bookTorrentClient);
-  const transaction = jobs.transaction.bind(jobs);
-  const getJsonState = config.getJsonState.bind(config);
-  const setJsonState = config.setJsonState.bind(config);
-  const rehearsal = { transaction, getJsonState, setJsonState, getSettings: config.ensureSettings.bind(config) };
+  const state = stateWrites(jobs, config);
+  const { getJsonState, setJsonState } = state;
+  const rehearsal = { ...state, getSettings: config.ensureSettings.bind(config) };
   const selection = {
-    transaction, getJsonState, setJsonState,
-    readSettings: config.readSettings.bind(config),
-    selectPlexMachine: config.selectPlexMachine.bind(config),
+    ...state,
+    ...methods(config, "readSettings", "selectPlexMachine"),
   };
-  const refresh = {
-    transaction, createJob: jobs.createJob.bind(jobs), listJobsByType: jobs.listJobsByType.bind(jobs),
-  };
-  const retry = { operations: { retryFailed: queue.retryFailed.bind(queue) } };
+  const refresh = methods(jobs, "transaction", "createJob", "listJobsByType");
+  const retry = { operations: methods(queue, "retryFailed") };
 
   // Each validated call owns a lazy snapshot. Commits and owner checks read again.
   const readCurrent = () => config.readSettings() ?? defaultSettings();

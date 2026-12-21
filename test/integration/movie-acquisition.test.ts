@@ -4,7 +4,6 @@ import {
 } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
-import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
@@ -632,8 +631,6 @@ test("a capacity rejection before restart leaves the movie blocked, not waiting 
   try {
     const {services} = s.fixture;
     s.fixture.addOffer("too-large",1920);
-    const length = 1024 ** 5;
-    services.fetchMetainfo = async () => bencode.encode({info:{name:"large.mkv",length,"piece length":length,pieces:Buffer.alloc(20)}});
     const search = services.search;
     let interrupted = false;
     services.search = async (...args) => {
@@ -644,7 +641,12 @@ test("a capacity rejection before restart leaves the movie blocked, not waiting 
       return search(...args);
     };
     const job = s.enqueue().job_id!;
-    await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted after capacity rejection");
+    const disk = await fs.statfs(s.root, { bigint: true });
+    const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, blocks: 1n, bavail: 0n });
+    try {
+      await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted after capacity rejection");
+    } finally { space.mockRestore(); }
+    expect(s.repo.activityReads.decisions([job]).get(job)?.[0]).toMatchObject({ reason: "capacity", outcome: "next" });
     const repo = testStores(s.db);
     repo.jobs.retryJob(job);
     expect(await operationDispatcher({...s.context,db: repo.db})()).toBe(true);

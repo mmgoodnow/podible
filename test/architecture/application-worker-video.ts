@@ -12,20 +12,19 @@ import { movieInputs, tvInputs } from "../../src/worker/video-plan";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { tickJob } from "../fixtures/native-worker";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
-import { emptyGetter, fixture, fn, methods, policy, type Inspect, type workerSweep } from "./application-worker-probe";
+import { emptyGetter, fixture, fn, methods, policy, selectionGrant, type Inspect, type workerSweep } from "./application-worker-probe";
 
 const review = {
-  generation: 0,
+  generation: 0, ...selectionGrant,
   ...methods("assertOperationActive", "prepareStorage", "assertStorage", "onAcquisitionChange",
     "downloadNetworkAvailable", "deferProvider", "publication", "stagedVersion", "listen", "viewLatency",
-    "publicationLatency", "rememberCopies", "approveCopies", "history", "recordPick", "refreshOffers",
+    "publicationLatency", "rememberCopies", "approveCopies", "recordPick", "refreshOffers",
     "registrationReference", "currentMetainfo", "register", "configuration", "publish"),
   transferWait: methods("location", "recovery"),
   publicationWait: { ...methods("assertSeal", "verify"), pending: undefined, sealed: false },
   repo: {
     transaction: fn,
     releaseHealth: methods("isOfferBlocked", "assertEligible"),
-    rankings: methods("read", "save"),
   },
 };
 const records = methods("torrent", "versionDownloads", "canInterruptDownload", "downloads", "bindDownload",

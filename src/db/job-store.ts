@@ -1,5 +1,6 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { admit, type AdmissionCommand } from "./lifecycle/admission";
+import type { AdmissionJob as CreateJobInput } from "./lifecycle/admission-evidence";
 import { sourceOrigin, SourceStore } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import type { Resume, WithdrawalPlan } from "@podible/engine/demand";
@@ -12,12 +13,12 @@ import { AcquisitionParts } from "./lifecycle/parts";
 import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, attachedSources, bookSelection, bookScope,
+import { assertDiscovery, attachedSources, bookSelection, bookScope, reservation,
   selectedSources } from "./lifecycle/discovery";
 import { bookJobs, familyByStorage, requireFamilyIdentity, type BookFormat, type FamilyIdentity } from "@podible/application/formats";
 import { seedJobPayload } from "@podible/application/reuse-command";
 import { candidateHistory } from "./lifecycle/decisions";
-import { acquisitionFamily } from "./lifecycle/admission-scope";
+import { acquisitionFamily, persistedScope } from "./lifecycle/admission-scope";
 import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
@@ -26,18 +27,7 @@ import { nowIso } from "../db";
 import type { JobRow, JobStatus, JobType } from "../app-types";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 
-export type CreateJobInput = {
-  type: JobType;
-  previousJobId?: number;
-  reviewAssetIds?: number[];
-  status?: JobStatus;
-  bookId?: number | null;
-  releaseId?: number | null;
-  payload?: unknown;
-  maxAttempts?: number;
-  nextRunAt?: string | null;
-  idempotencyKey?: string;
-};
+export type { CreateJobInput };
 
 // Only installation creates the marker. Missing evidence is not an empty queue.
 export function initializeJobs(db: Database, extra?: Parameters<typeof operationJobs>[2]) {
@@ -388,6 +378,17 @@ export class JobStore {
   }
   jobAuthority(job:JobRow) {
     return new AttemptStore(this.db).authority(this.boundAcquisition(job));
+  }
+  acquisitionScope(job: JobRow) {
+    return this.db.transaction(() => {
+      const { adapter } = this.acquisitionFamily(job);
+      const id = this.boundAcquisition(job);
+      if (adapter !== "book") return persistedScope(this.db, id, {});
+      // Standalone sources and pre-action discoveries predate the canonical reason.
+      if (job.type === bookJobs.import) return persistedScope(this.db, id, { importing:true });
+      const { authority, legacy } = reservation({ ...job, book_id: job.book_id! });
+      return persistedScope(this.db, id, { authority, legacy });
+    })();
   }
   requiresRequest(job:JobRow) {
     const authority = this.jobAuthority(job);

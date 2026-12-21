@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, userMutation, userQuery } from "./framework";
 import {
   emptyParamsSchema,
   libraryBookSchema,
@@ -12,45 +12,37 @@ import {
 } from "./schemas";
 
 export const openLibraryRouter = defineRouter({
-  search: defineMethod({
-    auth: "user",
-    readOnly: true,
-    summary: "Search Open Library for works to add.",
-    paramsSchema: emptyParamsSchema.extend({
+  search: defineMethod(userQuery, "Search Open Library for works to add.",
+    emptyParamsSchema.extend({
       q: nonEmptyStringSchema,
       limit: limitSchema.optional(),
     }),
-    resultSchema: z.object({
+    z.object({
       results: z.array(openLibraryCandidateSchema.extend({ libraryBookId: positiveIntSchema.optional() })),
-    }),
-  }),
+    })
+  ),
 
-  covers: defineMethod({
-    auth: "user",
-    readOnly: true,
-    summary: "List alternate Open Library cover candidates for a library book.",
-    paramsSchema: emptyParamsSchema.extend({
+  covers: defineMethod(userQuery, "List alternate Open Library cover candidates for a library book.",
+    emptyParamsSchema.extend({
       bookId: positiveIntSchema,
       limit: limitSchema.optional(),
     }),
-    resultSchema: z.object({
+    z.object({
       results: z.array(openLibraryCoverCandidateSchema),
-    }),
-  }),
+    })
+  ),
 
-  setCover: defineMethod({
-    auth: "user",
-    summary: "Download and apply an Open Library cover ID to a library book.",
-    paramsSchema: emptyParamsSchema.extend({
+  setCover: defineMethod(userMutation, "Download and apply an Open Library cover ID to a library book.",
+    emptyParamsSchema.extend({
       bookId: positiveIntSchema,
       coverId: positiveIntSchema,
     }),
-    resultSchema: z.object({
+    z.object({
       book: libraryBookSchema,
       cover: z.object({
         coverId: positiveIntSchema,
         coverUrl: z.string(),
       }),
-    }),
-  }),
+    })
+  ),
 });

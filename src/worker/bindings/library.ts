@@ -19,7 +19,7 @@ import {
 import { CURRENT_OPENLIBRARY_METADATA_VERSION, hydrateBookFromOpenLibrary } from "../../library/hydration";
 import { bindCoverQueue, bindHydration, type HydrationSource } from "../../library/hydration-source";
 import { importScannedFiles, type LibraryScan } from "../../library/scanner";
-import { bind, provider, write } from "../binding";
+import { bind, methods, provider, writes } from "../binding";
 import type { Turn } from "../turn";
 import { advanceChapters, chapterDecisions, readChapterCursor } from "../chapter-operation";
 import { processFullLibraryRefreshJob, processReconcileJob } from "../maintenance";
@@ -27,15 +27,9 @@ import { processMetadataHydrationJob } from "../metadata-hydration";
 
 function hydration(books: BookCatalog, jobs: JobStore, providers: Providers): HydrationSource {
   return {
-    catalog: {
-      getBookRow: books.getBookRow.bind(books),
-      getBookMetadata: books.getBookMetadata.bind(books),
-      updateBookMetadata: books.updateBookMetadata.bind(books),
-    },
+    catalog: methods(books, "getBookRow", "getBookMetadata", "updateBookMetadata"),
     getSettings: providers.getSettings,
-    transaction: jobs.transaction.bind(jobs),
-    listJobsByType: jobs.listJobsByType.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    ...methods(jobs, "transaction", "listJobsByType", "createJob"),
   };
 }
 
@@ -46,7 +40,8 @@ type Providers = {
   coverDeps?: Partial<CoverGenerationDeps>;
 };
 
-function viewReads(books: BookCatalog, files: BookAssets): BookStorageRepo {
+export function viewReads(books: Pick<BookCatalog, "listAllBooks">,
+  files: Pick<BookAssets, "listAssetsByBook" | "getAssetFiles">): BookStorageRepo {
   return {
     catalog: {
       listAllBooks: () => books.listAllBooks().map(({ id, title, author }) => ({ id, title, author })),
@@ -61,7 +56,7 @@ function viewReads(books: BookCatalog, files: BookAssets): BookStorageRepo {
 
 function storage(books: BookCatalog, files: BookAssets, turn: Turn<"reconcile" | "full_library_refresh">) {
   const { catalog, assets } = viewReads(books, files);
-  return { catalog, assets: { ...assets, relocateAssetFile: write(turn, files.relocateAssetFile.bind(files)) } };
+  return { catalog, assets: { ...assets, ...writes(turn, files, "relocateAssetFile") } };
 }
 
 function libraryScan(catalog: BookCatalog, assets: BookAssets, source: HydrationSource, turn: Turn<"full_library_refresh">, libraryRoot: string): LibraryScan {
@@ -136,11 +131,7 @@ function chapters(db: Database, jobs: JobStore, providers: Providers, turn: Turn
   dependencies: Parameters<typeof advanceChapters>[0]; input: Parameters<typeof advanceChapters>[1];
 } {
   const { book_id, payload_json, id, attempt_count } = turn.job;
-  const files = bookAssets(db, jobs);
-  const assets = {
-    editions: files.editions.bind(files), getManifestationWithContainers: files.getManifestationWithContainers.bind(files),
-    getAssetWithFiles: files.getAssetWithFiles.bind(files),
-  };
+  const assets = methods(bookAssets(db, jobs), "editions", "getManifestationWithContainers", "getAssetWithFiles");
   const inputs = () => chapterInputs({ assets }, { book_id, payload_json });
   const assertOperationActive = turn.active;
   if (turn.stage === "identify")

@@ -4,19 +4,16 @@ import { type FunctionToolResult, type ToolsToFinalOutputResult } from "@openai/
 import type { EpubChapterEntry } from "./chapter-evidence";
 import { rethrowChapterExecutionError } from "./chapter-execution";
 import {
-  type AudioOnlyInterval,
-  type BoundaryEvidenceCandidate,
   type ChapterCurationContext,
   type ChapterCurationSpan,
-  type ChapterCurationSpanBoundary,
   type ChapterCurationTargetBoundary,
-  type FulcrumValidationAudit,
-  type TranscriptBoundaryWords,
-  type TranscriptWindow,
   getEmbeddedAudioChapters,
   getTranscriptWindowFromContext,
   estimateTimestampFromEpubPosition,
-  inferEntryEndRatio,
+  isStructuralTitleToken,
+  normalizedWordTokens as searchTokens,
+  summarizeFirstBodyWords,
+  summarizeOptionalHeadingText,
   inferEntryStartRatio,
   msToSeconds,
   normalizeToolText,
@@ -27,10 +24,6 @@ import {
 } from "./chapter-curation-tools";
 
 export type SubmittedChapter = z.infer<typeof submittedChapterSchema>;
-export type SubmitChapterPlanInput = z.infer<typeof submitChapterPlanSchema>;
-export type SubmitFulcrumSplitInput = z.infer<typeof submitFulcrumSplitSchema>;
-export type SubmitNodeBoundaryInput = z.infer<typeof submitNodeBoundarySchema>;
-export type SubmitFulcrumJudgmentInput = z.infer<typeof submitFulcrumJudgmentSchema>;
 export type AudibleEpubNodeSelection = z.infer<typeof audibleEpubNodeSelectionSchema>;
 
 export type ChapterPlanAuditEntry = {
@@ -55,7 +48,7 @@ export type SubmitChapterPlanResult =
       accepted: true;
       strategy: string;
       notes: string | null;
-      chapters: Array<{ title: string; startTime: number; epubNodeId?: string; source?: "curated" | "epub_position_estimate" }>;
+      chapters: SubmittedChapter[];
       warnings: string[];
       audit: ChapterPlanAuditEntry[];
     }
@@ -67,62 +60,21 @@ export type SubmitChapterPlanResult =
       instruction: string;
     };
 
-export type SubmitFulcrumSplitResult =
-  | {
-      accepted: true;
-      kind: "split";
-      spanPath: string;
-      epubNodeId: string;
-      epubIndex: number;
-      title: string;
-      startTime: number;
-      notes: string | null;
-      audit: FulcrumValidationAudit;
-    }
-  | {
-      accepted: false;
-      kind: "split";
-      errors: string[];
-      warnings: string[];
-      audit: FulcrumValidationAudit | null;
-      instruction: string;
-    };
-
-export type SubmitFulcrumJudgmentResult = SubmitFulcrumJudgmentInput;
-
-export type ChapterBoundaryJudgeProposal = {
-  kind: "fulcrum" | "node_boundary";
-  spanPath: string;
-  epubNodeId: string;
-  epubIndex: number;
-  title: string;
-  startTime: number;
-  notes: string | null;
-  audit: FulcrumValidationAudit;
-};
+export type SubmitFulcrumJudgmentResult = z.infer<typeof submitFulcrumJudgmentSchema>;
+export type NodeBoundaryDecision = NonNullable<z.infer<typeof savedNodeDecision>>;
+export type ChapterBoundaryJudgeProposal = Omit<NodeBoundaryDecision, "accepted">;
+type BoundaryAudit = NodeBoundaryDecision["audit"];
 
 export type SubmitNodeBoundaryResult =
-  | {
-      accepted: true;
-      kind: "node_boundary";
-      spanPath: string;
-      epubNodeId: string;
-      epubIndex: number;
-      title: string;
-      startTime: number;
-      notes: string | null;
-      audit: FulcrumValidationAudit;
-    }
+  | NodeBoundaryDecision
   | {
       accepted: false;
       kind: "node_boundary";
       errors: string[];
       warnings: string[];
-      audit: FulcrumValidationAudit | null;
+      audit: BoundaryAudit | null;
       instruction: string;
     };
-
-export type NodeBoundaryDecision = Extract<SubmitNodeBoundaryResult, { accepted: true }>;
 
 // Only completed decisions are resumable. The model's intermediate tool
 // messages and scratch state never enter the application operation.
@@ -144,7 +96,7 @@ export const savedNodeDecision = z.object({
     }),
     candidates: interval.extend({ afterText: z.string(), quality: z.enum(["none", "weak", "medium", "strong"]) }).array(),
   }),
-}).nullable() satisfies z.ZodType<NodeBoundaryDecision | null>;
+}).nullable();
 
 type MergeNodeBoundaryDecision = Pick<NodeBoundaryDecision, "epubNodeId" | "epubIndex" | "title" | "startTime"> & {
   source?: "curated" | "epub_position_estimate";
@@ -185,15 +137,6 @@ const submitChapterPlanSchema = z.object({
   manifestationId: z.number().int().positive(),
   strategy: z.string().trim().min(1),
   chapters: z.array(submittedChapterSchema).min(1).max(300),
-  notes: z.string().trim().optional(),
-});
-
-const submitFulcrumSplitSchema = z.object({
-  spanPath: z.string().trim().min(1),
-  epubNodeId: z.string().trim().min(1),
-  title: z.string().trim().min(1),
-  startTime: z.number().finite().nonnegative(),
-  evidence: z.string().trim().optional(),
   notes: z.string().trim().optional(),
 });
 
@@ -254,33 +197,12 @@ function chapterTitleKey(value: string): string {
 }
 
 function normalizedWordTokens(value: string): string[] {
-  return value
-    .toLowerCase()
-    .replace(/[’‘]/g, "'")
-    .match(/[a-z0-9]+(?:'[a-z0-9]+)?/g)
-    ?.map((token) => token.replace(/[^a-z0-9]+/g, ""))
-    .filter(Boolean) ?? [];
+  // Validation treats curly apostrophes as contractions; search and prompts do not.
+  return searchTokens(value.replace(/[’‘]/g, "'"));
 }
 
 function textTokens(value: string): string[] {
   return normalizedWordTokens(value).filter((token) => token.length >= 4);
-}
-
-function summarizeFirstBodyWords(entry: EpubChapterEntry, limit = 40): string {
-  const firstBodyIndex = entry.words.findIndex((word) => word.kind === "body");
-  const start = firstBodyIndex >= 0 ? firstBodyIndex : entryTitlePrefixWordCount(entry);
-  return entry.words.slice(start, start + limit).map((word) => word.text).join(" ").trim();
-}
-
-function isStructuralTitleToken(token: string): boolean {
-  return (
-    token === "chapter" ||
-    token === "part" ||
-    token === "book" ||
-    token === "section" ||
-    /^\d+$/.test(token) ||
-    /^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx)$/.test(token)
-  );
 }
 
 export function isShortHeadingOnlyEntry(entry: EpubChapterEntry): boolean {
@@ -296,31 +218,6 @@ function chapterTitleSpecificityScore(value: string): number {
   const tokens = normalizedWordTokens(value);
   const meaningful = tokens.filter((token) => !isStructuralTitleToken(token));
   return meaningful.length * 10 + (value.includes(":") || value.includes("—") || value.includes("-") ? 5 : 0) + Math.min(4, value.length / 20);
-}
-
-function entryTitlePrefixWordCount(entry: EpubChapterEntry): number {
-  const wordTokens = entry.words.map((word) => normalizedWordTokens(word.text)[0] ?? "");
-  const titleTokens = normalizedWordTokens(entry.title).filter((token) => !isStructuralTitleToken(token));
-  const maxPrefix = Math.min(8, wordTokens.length, titleTokens.length);
-  for (let length = maxPrefix; length > 0; length--) {
-    const titleSuffix = titleTokens.slice(titleTokens.length - length);
-    const wordPrefix = wordTokens.slice(0, length);
-    if (titleSuffix.every((token, index) => token === wordPrefix[index])) return length;
-  }
-  return 0;
-}
-
-function summarizeOptionalHeadingText(entry: EpubChapterEntry): string {
-  const headingWords: string[] = [];
-  for (const word of entry.words) {
-    if (word.kind !== "heading") break;
-    headingWords.push(word.text);
-  }
-  if (headingWords.length > 0) return headingWords.join(" ").trim();
-
-  const prefixWordCount = entryTitlePrefixWordCount(entry);
-  if (prefixWordCount <= 0) return "";
-  return entry.words.slice(0, prefixWordCount).map((word) => word.text).join(" ").trim();
 }
 
 function transcriptAfterStart(ctx: Pick<ChapterCurationContext, "transcript">, startMs: number, radiusMs: number): string {
@@ -339,66 +236,28 @@ function transcriptBeforeStart(ctx: Pick<ChapterCurationContext, "transcript">, 
     .join(" ");
 }
 
-function transcriptBoundaryWords(ctx: Pick<ChapterCurationContext, "transcript">, startMs: number, limit = 8): TranscriptBoundaryWords | undefined {
-  const timedWords = ctx.transcript.words
-    .filter((word) => Number.isFinite(word.startMs) && Number.isFinite(word.endMs))
-    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-  if (timedWords.length === 0) return undefined;
-  const compact = (word: { text: string; startMs: number; endMs: number }) => ({
-    text: normalizeToolText(word.text),
-    startTime: msToSeconds(word.startMs),
-    endTime: msToSeconds(word.endMs),
-  });
-  const before = timedWords.filter((word) => word.endMs <= startMs).slice(-limit).map(compact);
-  const containing = timedWords.filter((word) => word.startMs < startMs && word.endMs > startMs).map(compact);
-  const after = timedWords.filter((word) => word.startMs >= startMs).slice(0, limit).map(compact);
-  const nearestCleanBoundaryTimes = Array.from(
-    new Set(
-      [...before.slice(-1).map((word) => word.endTime), ...containing.flatMap((word) => [word.startTime, word.endTime]), ...after.slice(0, 1).map((word) => word.startTime)]
-        .filter((time) => Number.isFinite(time))
-        .map((time) => Math.round(time * 1000) / 1000)
-    )
-  ).sort((a, b) => Math.abs(a - msToSeconds(startMs)) - Math.abs(b - msToSeconds(startMs)));
-  return {
-    before,
-    containing,
-    after,
-    nearestCleanBoundaryTimes,
-  };
-}
-
-function transcriptWordsBeforeStart(ctx: Pick<ChapterCurationContext, "transcript">, startMs: number, radiusMs: number): string | null {
+function timedWordText(ctx: ChapterCurationContext, edge: "startMs" | "endMs", from: number, to: number): string | null {
   const words = ctx.transcript.words
-    .filter((word) => Number.isFinite(word.startMs) && Number.isFinite(word.endMs) && word.endMs >= startMs - radiusMs && word.endMs <= startMs)
+    .filter(word => Number.isFinite(word.startMs) && Number.isFinite(word.endMs) && word[edge] >= from && word[edge] <= to)
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
   if (words.length === 0) return null;
   return words.map((word) => normalizeToolText(word.text)).filter(Boolean).join(" ");
 }
 
-function transcriptWordsAfterStart(ctx: Pick<ChapterCurationContext, "transcript">, startMs: number, radiusMs: number): string | null {
-  const words = ctx.transcript.words
-    .filter((word) => Number.isFinite(word.startMs) && Number.isFinite(word.endMs) && word.startMs >= startMs && word.startMs <= startMs + radiusMs)
-    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-  if (words.length === 0) return null;
-  return words.map((word) => normalizeToolText(word.text)).filter(Boolean).join(" ");
-}
-
-function transcriptBoundaryText(ctx: Pick<ChapterCurationContext, "transcript">, startMs: number, radiusMs: number): {
+function transcriptBoundaryText(ctx: ChapterCurationContext, startMs: number, radiusMs: number): {
   before: string;
   after: string;
   precision: "word" | "utterance";
   note: string | null;
-  boundaryWords?: TranscriptBoundaryWords;
 } {
-  const wordBefore = transcriptWordsBeforeStart(ctx, startMs, radiusMs);
-  const wordAfter = transcriptWordsAfterStart(ctx, startMs, radiusMs);
+  const wordBefore = timedWordText(ctx, "endMs", startMs - radiusMs, startMs);
+  const wordAfter = timedWordText(ctx, "startMs", startMs, startMs + radiusMs);
   if (wordBefore !== null || wordAfter !== null) {
     return {
       before: normalizeToolText(wordBefore ?? ""),
       after: normalizeToolText(wordAfter ?? ""),
       precision: "word",
       note: null,
-      boundaryWords: transcriptBoundaryWords(ctx, startMs),
     };
   }
   return {
@@ -496,36 +355,6 @@ function spanContainsEpubIndex(span: ChapterCurationSpan, index: number): boolea
   return index >= span.epubStartIndex && index <= span.epubEndIndex;
 }
 
-function spanEpubLocalRatio(ctx: Pick<ChapterCurationContext, "epubEntries">, span: ChapterCurationSpan, index: number): number | null {
-  if (!spanContainsEpubIndex(span, index)) return null;
-  const spanStart = inferEntryStartRatio(ctx.epubEntries, span.epubStartIndex);
-  const spanEnd = inferEntryEndRatio(ctx.epubEntries, span.epubEndIndex);
-  return localRatio(inferEntryStartRatio(ctx.epubEntries, index), spanStart, spanEnd);
-}
-
-export function spanInternalBoundaryCount(span: ChapterCurationSpan): number {
-  return Math.max(0, span.epubEndIndex - span.epubStartIndex);
-}
-
-export function rankTargetBoundaries(ctx: Pick<ChapterCurationContext, "epubEntries">, span: ChapterCurationSpan): ChapterCurationTargetBoundary[] {
-  const candidates: ChapterCurationTargetBoundary[] = [];
-  const nodeCount = Math.max(1, span.epubEndIndex - span.epubStartIndex + 1);
-  for (let index = span.epubStartIndex + 1; index <= span.epubEndIndex; index++) {
-    const entry = ctx.epubEntries[index];
-    if (!entry) continue;
-    const localNodeRatio = (index - span.epubStartIndex) / nodeCount;
-    const localTimePriorRatio = spanEpubLocalRatio(ctx, span, index) ?? localNodeRatio;
-    candidates.push({
-      epubNodeId: entry.id,
-      epubIndex: index,
-      title: entry.title,
-      expectedStartTime: span.startTime + spanDurationSeconds(span) * localTimePriorRatio,
-      localNodeRatio: Math.round(localNodeRatio * 1000) / 1000,
-    });
-  }
-  return candidates.sort((a, b) => Math.abs(a.localNodeRatio - 0.5) - Math.abs(b.localNodeRatio - 0.5) || a.epubIndex - b.epubIndex);
-}
-
 export function nodeBoundaryTargets(
   ctx: Pick<ChapterCurationContext, "epubEntries" | "durationMs" | "chapterStartTimeHints">
 ): ChapterCurationTargetBoundary[] {
@@ -546,31 +375,21 @@ export function spanDurationSeconds(span: ChapterCurationSpan): number {
   return Math.max(0, span.endTime - span.startTime);
 }
 
-function localRatio(value: number, start: number, end: number): number {
-  const width = end - start;
-  if (width <= 0) return 0;
-  return Math.max(0, Math.min(1, (value - start) / width));
-}
-
 function buildBoundaryComparisonAudit(
   ctx: ChapterCurationContext,
-  input: {
-    epubIndex: number;
-    title: string;
-    startTime: number;
-    transcriptWindow?: TranscriptWindow;
-    candidates?: BoundaryEvidenceCandidate[];
-  }
-): FulcrumValidationAudit {
-  const entry = ctx.epubEntries[input.epubIndex] ?? null;
-  const previous = input.epubIndex > 0 ? (ctx.epubEntries[input.epubIndex - 1] ?? null) : null;
-  const startMs = secondsToMs(input.startTime);
-  const transcriptWindow = input.transcriptWindow ?? getTranscriptWindowFromContext(ctx, startMs, 45_000);
+  epubIndex: number,
+  startTime: number,
+  candidates: BoundaryAudit["candidates"] = []
+): BoundaryAudit {
+  const entry = ctx.epubEntries[epubIndex]!;
+  const previous = ctx.epubEntries[epubIndex - 1];
+  const startMs = secondsToMs(startTime);
+  const transcriptWindow = getTranscriptWindowFromContext(ctx, startMs, 45_000);
   const boundaryText = transcriptBoundaryText(ctx, startMs, 45_000);
   return {
-    epubNodeId: entry?.id ?? null,
-    title: entry?.title ?? input.title,
-    startTime: input.startTime,
+    epubNodeId: entry.id,
+    title: entry.title,
+    startTime,
     boundaryComparison: {
       transcriptPrecision: boundaryText.precision,
       transcriptPrecisionNote: boundaryText.note,
@@ -580,23 +399,23 @@ function buildBoundaryComparisonAudit(
         tailText: previous ? summarizeLastWords(previous, 56) : "",
       },
       targetEpub: {
-        epubNodeId: entry?.id ?? null,
-        title: entry?.title ?? input.title,
-        headText: entry ? summarizeFirstWords(entry, 260) : "",
-        bodyHeadText: entry ? summarizeFirstBodyWords(entry, 260) : "",
-        optionalHeadingText: entry ? summarizeOptionalHeadingText(entry) : "",
+        epubNodeId: entry.id,
+        title: entry.title,
+        headText: summarizeFirstWords(entry, 260),
+        bodyHeadText: summarizeFirstBodyWords(entry, 260, normalizedWordTokens),
+        optionalHeadingText: summarizeOptionalHeadingText(entry, normalizedWordTokens),
         headingMayBeUnspoken: true,
       },
       transcriptBefore: boundaryText.before.slice(-1_000),
       transcriptAfter: boundaryText.after.slice(0, 1_000),
-      boundaryWords: boundaryText.boundaryWords,
+      boundaryWords: boundaryText.precision === "word" ? transcriptWindow.boundaryWords : undefined,
     },
     transcriptWindow: normalizeToolText(transcriptWindow.text).slice(0, 1_000),
-    candidates: input.candidates ?? [],
+    candidates,
   };
 }
 
-function hasTargetOpenerEvidence(audit: FulcrumValidationAudit | null): boolean {
+function hasTargetOpenerEvidence(audit: BoundaryAudit | null): boolean {
   if (!audit) return false;
   const targetText = audit.boundaryComparison.targetEpub.bodyHeadText || audit.boundaryComparison.targetEpub.headText;
   const targetTokens = textTokens(targetText).filter((token) => !isStructuralTitleToken(token)).slice(0, 24);
@@ -607,85 +426,10 @@ function hasTargetOpenerEvidence(audit: FulcrumValidationAudit | null): boolean 
   return openerMatched && (matched.length >= 4 || matched.length / Math.max(1, targetTokens.length) >= 0.35);
 }
 
-export async function validateFulcrumSplit(
-  ctx: ChapterCurationContext,
-  span: ChapterCurationSpan,
-  input: unknown,
-  options: { targetBoundary?: ChapterCurationTargetBoundary } = {}
-): Promise<SubmitFulcrumSplitResult> {
-  const parsed = submitFulcrumSplitSchema.safeParse(input);
-  if (!parsed.success) {
-    return {
-      accepted: false,
-      kind: "split",
-      errors: parsed.error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`),
-      warnings: [],
-      audit: null,
-      instruction: "Revise the submission to match the submitBoundarySplit schema.",
-    };
-  }
-
-  const split = parsed.data;
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  if (split.spanPath !== span.path) errors.push(`spanPath ${split.spanPath} does not match current span ${span.path}`);
-  const epubIndex = ctx.epubEntries.findIndex((entry) => entry.id === split.epubNodeId);
-  const entry = epubIndex >= 0 ? ctx.epubEntries[epubIndex] : null;
-  if (options.targetBoundary && split.epubNodeId !== options.targetBoundary.epubNodeId) {
-    errors.push(`This span is assigned to prove ${options.targetBoundary.epubNodeId}; do not submit ${split.epubNodeId}.`);
-  }
-  if (!entry || !spanContainsEpubIndex(span, epubIndex)) {
-    errors.push(`epubNodeId ${split.epubNodeId} is not inside the current span`);
-  }
-  if (epubIndex <= span.epubStartIndex || epubIndex > span.epubEndIndex) {
-    errors.push("The split must leave non-empty EPUB ranges on both sides.");
-  }
-  if (split.startTime <= span.startTime || split.startTime >= span.endTime) {
-    errors.push("startTime must be inside the current span time range.");
-  }
-  const edgeMargin = Math.max(120, spanDurationSeconds(span) * 0.05);
-  const isOnlyRemainingAssignedBoundary = Boolean(options.targetBoundary && spanInternalBoundaryCount(span) === 1);
-  if (!isOnlyRemainingAssignedBoundary && (split.startTime - span.startTime < edgeMargin || span.endTime - split.startTime < edgeMargin)) {
-    errors.push("startTime is too close to the span boundary — the split must leave a meaningful region on each side.");
-  }
-
-  const window = getTranscriptWindowFromContext(ctx, secondsToMs(split.startTime), 45_000);
-  const audit = buildBoundaryComparisonAudit(ctx, {
-    epubIndex,
-    title: entry?.title ?? split.title,
-    startTime: split.startTime,
-    transcriptWindow: window,
-    candidates: [],
-  });
-
-  if (errors.length > 0) {
-    return {
-      accepted: false,
-      kind: "split",
-      errors,
-      warnings,
-      audit,
-      instruction: "Find the assigned target boundary with stronger transcript evidence and submit a corrected startTime.",
-    };
-  }
-
-  return {
-    accepted: true,
-    kind: "split",
-    spanPath: span.path,
-    epubNodeId: entry!.id,
-    epubIndex,
-    title: entry!.title,
-    startTime: split.startTime,
-    notes: split.notes ?? null,
-    audit,
-  };
-}
-
 export async function validateNodeBoundary(
   ctx: ChapterCurationContext,
   input: unknown,
-  options: { span?: ChapterCurationSpan; targetBoundary?: ChapterCurationTargetBoundary; candidates?: BoundaryEvidenceCandidate[] } = {}
+  options: { span?: ChapterCurationSpan; targetBoundary?: ChapterCurationTargetBoundary; candidates?: BoundaryAudit["candidates"] } = {}
 ): Promise<SubmitNodeBoundaryResult> {
   const parsed = submitNodeBoundarySchema.safeParse(input);
   if (!parsed.success) {
@@ -724,16 +468,7 @@ export async function validateNodeBoundary(
   if (span && (boundary.startTime < span.startTime || boundary.startTime > span.endTime)) {
     errors.push("startTime must be inside the current span time range.");
   }
-  const audit =
-    epubIndex >= 0
-      ? buildBoundaryComparisonAudit(ctx, {
-          epubIndex,
-          title: entry?.title ?? boundary.title,
-          startTime: boundary.startTime,
-          transcriptWindow: getTranscriptWindowFromContext(ctx, secondsToMs(boundary.startTime), 45_000),
-          candidates: options.candidates ?? [],
-        })
-      : null;
+  const audit = entry ? buildBoundaryComparisonAudit(ctx, epubIndex, boundary.startTime, options.candidates) : null;
   const enclosingAudioOnlyInterval = (ctx.audioOnlyIntervals ?? []).find(
     (interval) => boundary.startTime > interval.startTime + 0.25 && boundary.startTime < interval.endTime - 0.25
   );
@@ -930,47 +665,20 @@ function safeJsonParse(value: string): unknown {
   }
 }
 
-export function fulcrumJudgeToolUseBehavior(_: unknown, toolResults: FunctionToolResult[]): ToolsToFinalOutputResult {
-  const terminalResult = toolResults.find(
-    (result) => result.type === "function_output" && result.tool.name === "submitBoundaryJudgment" && parseFulcrumJudgmentOutput(result.output)
-  );
-  if (!terminalResult || terminalResult.type !== "function_output") {
+function terminalTool(name: string, parse: (output: unknown) => unknown) {
+  return (_: unknown, toolResults: FunctionToolResult[]): ToolsToFinalOutputResult => {
+    for (const result of toolResults) {
+      if (result.type !== "function_output" || result.tool.name !== name) continue;
+      const value = parse(result.output);
+      if (value) return { isFinalOutput: true, isInterrupted: undefined, finalOutput: JSON.stringify(value) };
+    }
     return { isFinalOutput: false, isInterrupted: undefined };
-  }
-  return {
-    isFinalOutput: true,
-    isInterrupted: undefined,
-    finalOutput: JSON.stringify(parseFulcrumJudgmentOutput(terminalResult.output) ?? terminalResult.output),
   };
 }
 
-export function nodeBoundaryToolUseBehavior(_: unknown, toolResults: FunctionToolResult[]): ToolsToFinalOutputResult {
-  const terminalResult = toolResults.find(
-    (result) => result.type === "function_output" && result.tool.name === "submitNodeBoundary" && parseNodeBoundaryOutput(result.output)
-  );
-  if (!terminalResult || terminalResult.type !== "function_output") {
-    return { isFinalOutput: false, isInterrupted: undefined };
-  }
-  return {
-    isFinalOutput: true,
-    isInterrupted: undefined,
-    finalOutput: JSON.stringify(parseNodeBoundaryOutput(terminalResult.output) ?? terminalResult.output),
-  };
-}
-
-export function audibleEpubNodeSelectionToolUseBehavior(_: unknown, toolResults: FunctionToolResult[]): ToolsToFinalOutputResult {
-  const terminalResult = toolResults.find(
-    (result) => result.type === "function_output" && result.tool.name === "submitAudibleEpubNodeSelection" && parseAudibleEpubNodeSelectionOutput(result.output)
-  );
-  if (!terminalResult || terminalResult.type !== "function_output") {
-    return { isFinalOutput: false, isInterrupted: undefined };
-  }
-  return {
-    isFinalOutput: true,
-    isInterrupted: undefined,
-    finalOutput: JSON.stringify(parseAudibleEpubNodeSelectionOutput(terminalResult.output) ?? terminalResult.output),
-  };
-}
+export const fulcrumJudgeToolUseBehavior = terminalTool("submitBoundaryJudgment", parseFulcrumJudgmentOutput);
+export const nodeBoundaryToolUseBehavior = terminalTool("submitNodeBoundary", parseNodeBoundaryOutput);
+export const audibleEpubNodeSelectionToolUseBehavior = terminalTool("submitAudibleEpubNodeSelection", parseAudibleEpubNodeSelectionOutput);
 
 export function validateAudibleEpubNodeSelection(
   ctx: Pick<ChapterCurationContext, "epubEntries">,
@@ -1306,7 +1014,7 @@ function skipLikelyUnnarratedSupplementalNodeReason(ctx: ChapterCurationContext,
   if (!entry || entry.id !== target.epubNodeId) return null;
   if (!isSupplementalFrontBackMatterTitle(entry.title)) return null;
 
-  const openerTokens = Array.from(new Set(textTokens(summarizeFirstBodyWords(entry, 64)))).slice(0, 24);
+  const openerTokens = Array.from(new Set(textTokens(summarizeFirstBodyWords(entry, 64, normalizedWordTokens)))).slice(0, 24);
   if (openerTokens.length < 4) return null;
 
   const centerMs = secondsToMs(target.expectedStartTime);
@@ -1530,6 +1238,4 @@ export function applyTranscriptEndpointEpubNodeScope(ctx: ChapterCurationContext
   };
 }
 
-// Export Zod schemas needed by runner
-export { submitFulcrumSplitSchema, audibleEpubNodeSelectionSchema as audibleEpubNodeSelectionSchemaExport };
 export { parseNodeBoundaryOutput, parseFulcrumJudgmentOutput, parseAudibleEpubNodeSelectionOutput };

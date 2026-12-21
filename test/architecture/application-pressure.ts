@@ -9,7 +9,7 @@ import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { workerInvoker } from "../../src/worker/invoker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { album, albumIntegrations, day, itemIds, offer, workId } from "../fixtures/album";
+import { album, albumIntegrations, day, itemIds, offer, recentPage } from "../fixtures/album";
 import { addEdition, clientId, fixture } from "../fixtures/pressure";
 import { rpcToken } from "../fixtures/rpc";
 import { fixture as addSeason } from "../fixtures/whole-season";
@@ -153,7 +153,7 @@ export async function rankFamilies() {
   expect(readFileSync(book.link)).toEqual(readFileSync(book.file));
   expect(new Set([...f.rpcCalls, ...season.rpcCalls])).toEqual(new Set(["torrent-get"]));
   await f.reopen();
-  using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue([{workId, offers:[offer("original")]}]);
+  using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
   using search = spyOn(disc.clients.indexer, "search");
   const restarted = operationDispatcher({...f.context, ...bindWorkerFamilies(families), indexerFeedMediaSources:async () => []});
   const sync = f.repo.jobs.createJob({type:"indexer_feed_sync"}).id;

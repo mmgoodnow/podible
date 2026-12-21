@@ -1,4 +1,5 @@
 import type { JobStore } from "../db/job-store";
+import type { ItemScope } from "@podible/engine/item";
 import type { BookAssets } from "../library/book-assets";
 import type { CandidateHistory } from "@podible/engine/choices";
 import type { ReleaseRow, BookRow } from "../app-types";
@@ -81,6 +82,7 @@ type Request = {id:number;book_id:number;media:MediaType;payload:AcquirePayload}
 type Register = Parameters<typeof planSnatchGroup>[3];
 type Finish = (id:number, wanted?:()=>void)=>ReturnType<typeof finalizeBookUpgrade>;
 export type PublicationTask = {
+  scope(): ItemScope;
   family:PolicyFor<"book">;
   active():void;
   selected():number|undefined;
@@ -94,7 +96,7 @@ export function publishSelected(ctx:PublicationTask, job:Request) {
   if (!payload.oneShot || payload.media?.length !== 1 || payload.bookId !== job.book_id ||
       payload.fixedSelection !== undefined || payload.audioEdition || payload.feedCandidateIds)
     throw new Error("Invalid book publication request");
-  const {items,assertActive} = acquisitionSubject(ctx.family,job.book_id,[media],"initial",ctx.active);
+  const {items,assertActive} = acquisitionSubject(ctx.family,job.book_id,[media],ctx.scope(),ctx.active);
   return {intent:"offers" as const,inventory:{
     items,assertActive,stagedVersion:async()=>chosen,
     async publish() {
@@ -112,6 +114,7 @@ type Search = Parameters<typeof selectWithIndexerRecovery>[0] & {
     fresh:boolean):ReturnType<typeof selectSearchCandidates>;
 };
 type AcquireTask = Parameters<typeof reconcileBookRegistration>[0] & Parameters<typeof sourcePolicy>[0] & {
+  scope: PublicationTask["scope"];
   family:PolicyFor<"book">;
   files:Parameters<typeof bookImportStages>[0];
   book():Pick<BookRow,"id"|"title"|"author"|"description">|null;
@@ -164,8 +167,8 @@ export function bookInputs(ctx: AcquireTask, job: Request, progress: BookProgres
   const book = payload.bookId && ctx.book();
   if (!book) return null;
   const {media} = progress;
-  const subject = acquisitionSubject(ctx.family,book.id,[media],payload.considerUpgrade ? "upgrade" : "initial",
-    ctx.active);
+  const scope = ctx.scope();
+  const subject = acquisitionSubject(ctx.family,book.id,[media],scope,ctx.active);
   const {items,assertActive} = subject;
   let skipped = false;
   let held = false;
@@ -226,8 +229,8 @@ export function bookInputs(ctx: AcquireTask, job: Request, progress: BookProgres
     const repair = payload.repairReviewJobId !== undefined;
     if (repair) ctx.validateRepair!();
     const baseline = fixed || audioEdition || repair ? null : ctx.baseline!();
-    subject.scope.action = baseline ? "upgrade" : "initial";
-    subject.scope.items[0]!.active = baseline ? "book:" + baseline.id : null;
+    if (baseline && scope.items[0]!.active !== "book:" + baseline.id)
+      throw Error("Book upgrade baseline changed");
     const rules = fingerprint([book.id,book.title,book.author,media,audioEdition,payload.repairReviewJobId,
       baseline?.fingerprint,ctx.editionPreference]);
     const registration = selectionCheckpoint(rejected, [

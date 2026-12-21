@@ -1,15 +1,20 @@
+import type { Selectable } from "@podible/database";
+import type { DB } from "@podible/database/schema";
+import type { z } from "zod";
+import type {
+  assetRowSchema, bookSeriesMembershipSchema, downloadViewSchema, jobRowSchema, libraryBookSchema, releaseRowSchema,
+} from "./book-contracts";
+
 export type MediaType = import("@podible/application/formats").BookFormat;
 
-export type ReleaseStatus = "snatched" | "downloading" | "downloaded" | "imported" | "failed" | "cancelled";
+export type ReleaseStatus = ReleaseRow["status"];
 
 export type JobType = (typeof import("./job-types").JOB_TYPES)[number];
 
-export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type JobStatus = JobRow["status"];
 
-export type ChapterAnalysisStatus = "pending" | "succeeded" | "failed";
-export type AssetTranscriptStatus = "pending" | "succeeded" | "failed";
+type AnalysisStatus = "pending" | "succeeded" | "failed";
 
-export type AssetKind = "single" | "multi";
 
 export type AuthProvider = "plex" | "local";
 export type SessionKind = "browser" | "app";
@@ -23,77 +28,33 @@ export type PlexJwk = {
   use?: "sig";
 };
 
-export type BookRow = {
-  id: number;
-  title: string;
-  author: string;
-  cover_path: string | null;
-  duration_ms: number | null;
-  word_count: number | null;
-  added_by_user_id: number | null;
-  added_at: string;
-  updated_at: string;
-  published_at: string | null;
-  description: string | null;
-  description_html: string | null;
-  language: string | null;
-  identifiers_json: string | null;
-  series_json: string | null;
-  openlibrary_metadata_version: number;
-  openlibrary_hydrated_at: string | null;
-};
+// Keep the projection explicit: schema additions must not expand host contracts.
+type Row<Table extends keyof DB, Column extends keyof Selectable<DB[Table]>> =
+  Pick<Selectable<DB[Table]>, Column>;
 
-export type BookSeriesMembership = {
-  key: string | null;
-  name: string;
-  position: string | null;
-};
+export type BookRow = Row<"books",
+  "id" | "title" | "author" | "cover_path" | "duration_ms" | "word_count" | "added_by_user_id" |
+  "added_at" | "updated_at" | "published_at" | "description" | "description_html" | "language" |
+  "identifiers_json" | "series_json" | "openlibrary_metadata_version" | "openlibrary_hydrated_at">;
 
-export type ReleaseRow = {
-  id: number;
-  book_id: number;
-  provider: string;
-  provider_guid: string | null;
-  title: string;
-  media_type: MediaType;
-  info_hash: string;
-  size_bytes: number | null;
-  url: string;
-  snatched_at: string;
-  status: ReleaseStatus;
-  error: string | null;
-  updated_at: string;
-};
+export type BookSeriesMembership = z.output<typeof bookSeriesMembershipSchema>;
+export type LibraryBook = z.output<typeof libraryBookSchema>;
+export type ReleaseRow = z.output<typeof releaseRowSchema>;
+export type DownloadView = z.output<typeof downloadViewSchema>;
 
-export type ReleaseSearchRow = {
-  id: string;
-  user_id: number | null;
-  book_id: number;
-  media_type: MediaType;
-  query: string;
-  results_json: string;
-  expires_at: string;
-  created_at: string;
-};
+export type ReleaseSearchRow = Row<"release_searches",
+  "id" | "user_id" | "book_id" | "media_type" | "query" | "results_json" | "expires_at" | "created_at"> &
+  { id: string; media_type: MediaType };
 
-export type AssetRow = {
-  id: number;
-  book_id: number;
-  kind: AssetKind;
-  mime: string;
-  total_size: number;
-  duration_ms: number | null;
-  source_release_id: number | null;
+export type AssetRow = z.output<typeof assetRowSchema> & {
   manifestation_id: number | null;
   /** Query projection, not an assets column. Negative preferences are staged upgrades. */
   manifestation_preferred_score?: number;
   sequence_in_manifestation: number;
   import_note: string | null;
-  created_at: string;
-  updated_at: string;
 };
 
-export type ManifestationKind = "audio" | "ebook";
+export type ManifestationKind = MediaType;
 
 export type ManifestationRow = {
   id: number;
@@ -125,145 +86,24 @@ export type AssetFileRow = {
   updated_at: string;
 };
 
-export type JobRow = {
-  id: number;
-  type: JobType | "download";
-  status: JobStatus;
-  book_id: number | null;
-  book_title?: string | null;
-  release_id: number | null;
-  payload_json: string | null;
-  error: string | null;
-  attempt_count: number;
-  max_attempts: number;
-  next_run_at: string | null;
-  created_at: string;
-  updated_at: string;
-};
+// Historical download rows are readable, but not accepted by the RPC job codec.
+export type JobRow = Omit<z.output<typeof jobRowSchema>, "type"> & { type: JobType | "download" };
 
-export type ChapterAnalysisRow = {
-  manifestation_id: number;
-  status: ChapterAnalysisStatus;
-  source: string;
-  algorithm_version: string;
-  fingerprint: string;
-  chapters_json: string | null;
-  debug_json: string | null;
-  resolved_boundary_count: number;
-  total_boundary_count: number;
-  error: string | null;
-  updated_at: string;
-};
+type AnalysisColumns = "manifestation_id" | "status" | "source" | "algorithm_version" | "fingerprint" | "error" | "updated_at";
 
-export type ManifestationTranscriptRow = {
-  manifestation_id: number;
-  status: AssetTranscriptStatus;
-  source: string;
-  algorithm_version: string;
-  fingerprint: string;
-  transcript_path: string | null;
-  error: string | null;
-  updated_at: string;
-};
+export type ChapterAnalysisRow = Row<"chapter_analysis", AnalysisColumns |
+  "chapters_json" | "debug_json" | "resolved_boundary_count" | "total_boundary_count"> & { status: AnalysisStatus };
 
-export type UserRow = {
-  id: number;
-  provider: AuthProvider;
-  provider_user_id: string;
-  username: string;
-  display_name: string | null;
-  thumb_url: string | null;
-  is_admin: number;
-  created_at: string;
-  updated_at: string;
-};
+export type ManifestationTranscriptRow = Row<"manifestation_transcripts", AnalysisColumns | "transcript_path"> &
+  { status: AnalysisStatus };
 
-export type SessionRow = {
-  id: number;
-  user_id: number;
-  kind: SessionKind;
-  token_hash: string;
-  expires_at: string | null;
-  created_at: string;
-  last_seen_at: string;
-};
+export type UserRow = Row<"users",
+  "id" | "provider" | "provider_user_id" | "username" | "display_name" | "thumb_url" | "is_admin" |
+  "created_at" | "updated_at"> & { provider: AuthProvider };
 
-export type SessionWithUserRow = SessionRow & {
-  provider: AuthProvider;
-  provider_user_id: string;
-  username: string;
-  display_name: string | null;
-  thumb_url: string | null;
-  is_admin: number;
-};
+export type SessionRow = Row<"sessions",
+  "id" | "user_id" | "kind" | "token_hash" | "expires_at" | "created_at" | "last_seen_at"> &
+  { kind: SessionKind };
 
-export type PlexLoginAttemptRow = {
-  pin_id: number;
-  client_identifier: string;
-  public_jwk_json: string;
-  private_key_pkcs8: string;
-  created_at: string;
-};
-
-export type AppLoginAttemptRow = {
-  id: string;
-  redirect_uri: string;
-  state: string;
-  expires_at: string;
-  created_at: string;
-};
-
-export type AuthCodeRow = {
-  code_hash: string;
-  user_id: number;
-  attempt_id: string;
-  expires_at: string;
-  used_at: string | null;
-  created_at: string;
-};
-
-export type DownloadView = {
-  contribution_id: number;
-  registration_id: number | null;
-  part: number;
-  stage: string | null;
-  current: boolean;
-  job_id: number;
-  job_type: JobType;
-  job_status: JobStatus;
-  job_error: string | null;
-  release_id: number;
-  release_status: ReleaseStatus;
-  release_error: string | null;
-  media_type: MediaType | null;
-  info_hash: string | null;
-  book_id: number | null;
-};
-
-export type LibraryBook = {
-  id: number;
-  title: string;
-  author: string;
-  coverUrl: string | null;
-  durationMs: number | null;
-  wordCount: number | null;
-  addedByUserId: number | null;
-  addedByUser: {
-    id: number;
-    username: string;
-    displayName: string | null;
-    thumbUrl: string | null;
-  } | null;
-  addedAt: string;
-  updatedAt: string;
-  publishedAt: string | null;
-  description: string | null;
-  descriptionHtml: string | null;
-  language: string | null;
-  identifiers: Record<string, string>;
-  series: BookSeriesMembership[];
-  audioStatus: "wanted" | "snatched" | "downloading" | "downloaded" | "imported" | "error";
-  ebookStatus: "wanted" | "snatched" | "downloading" | "downloaded" | "imported" | "error";
-  status: "wanted" | "snatched" | "downloading" | "downloaded" | "imported" | "error" | "partial";
-  fullPseudoProgress: number;
-};
+export type SessionWithUserRow = SessionRow & Pick<UserRow,
+  "provider" | "provider_user_id" | "username" | "display_name" | "thumb_url" | "is_admin">;

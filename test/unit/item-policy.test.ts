@@ -3,15 +3,21 @@ import { album, albumPolicy, tracks, workId } from "../fixtures/album-family";
 import { bookFamily } from "@podible/books/family";
 import { movieFamily } from "@podible/movies/family";
 import { tvFamily } from "@podible/tv/family";
-import { itemScope, type FileRecord, type ItemPolicy, type PolicyEvidence } from "@podible/engine/item";
+import type { FileRecord, ItemPolicy, ItemScope, PolicyEvidence, Work } from "@podible/engine/item";
 import { factsFromVideoProbe } from "@podible/video/facts";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 
 const offers = ["original", "other"].map(id => ({ id, provider: "fixture", externalId: id }));
 
+function fixtureScope(work: Work, action: ItemScope["action"]): ItemScope {
+  return { workId: work.workId, action, items: work.items.map(item => ({
+    ...item, wanted: true, active: null, files: [],
+  })) };
+}
+
 // No family-specific argument lists, including for the ordered/shared file cases.
 function review<E extends PolicyEvidence>(family: ItemPolicy<E>, evidence: E, files: FileRecord[], id: string | number = 7) {
-  const scope = itemScope(family.catalog(id, evidence.catalog), "initial");
+  const scope = fixtureScope(family.catalog(id, evidence.catalog), "initial");
   const item = scope.items[0]!;
   const ranked = family.rank(scope, offers, evidence.rank);
   const parts = ranked[0]!.map(index => offers[index]!);
@@ -62,15 +68,16 @@ const inventory = [{ id: "object", path: "video.mkv", sizeBytes: 100 }];
 const rank = { policy, facts: [facts, { ...facts, proper: true }] };
 
 test("video ranking defers ties; equal movie quality requires a confirmed repair", () => {
-  const work = movieFamily.catalog(7, 12);
-  expect(work.items).not.toEqual(movieFamily.catalog(7, 13).items);
-  const scope = itemScope(work, "upgrade");
+  const catalog = { targetId: 12, policyKey: "hd" };
+  const work = movieFamily.catalog(7, catalog);
+  expect(work.items).not.toEqual(movieFamily.catalog(7, { ...catalog, targetId: 13 }).items);
+  const scope = fixtureScope(work, "upgrade");
   expect(movieFamily.rank(scope, offers, { policy, facts: [facts, facts] })).toEqual([]);
   const plan = { fileIndex: 4, facts: claims, reason: "main film" };
   const coverage = { plan, inspection, current: facts, confirmedDefect: true };
   expect(() => movieFamily.coverage(scope, inventory, { ...coverage, confirmedDefect: false })).toThrow();
   const result = review(movieFamily, {
-    catalog: 12, rank, assess: { policy, facts, current: facts, confirmedDefect: true }, coverage,
+    catalog, rank, assess: { policy, facts, current: facts, confirmedDefect: true }, coverage,
     publication: { movie: { title: "Film", tmdbId: 2 }, index: 0, extension: ".mkv" },
   }, inventory);
   expect(result.ranked).toEqual([[1], [0]]);
@@ -84,13 +91,13 @@ test("one file supplies two episodes without claiming the missing third", () => 
   ] };
   const coverage = { plan, inspection, reusable: false, promotion: undefined };
   const result = review(tvFamily, {
-    catalog: {targetId:2,episodeIds:[10, 11, 12]}, rank, assess: { policy, facts, current: null, confirmedDefect: false }, coverage,
+    catalog: {targetId:2,policyKey:"hd",episodeIds:[10, 11, 12]}, rank, assess: { policy, facts, current: null, confirmedDefect: false }, coverage,
     publication: { entry: { title: "Series", tvdbId: 1 }, targetId: 2,
       coordinates: [{ season: 1, episode: 1 }, { season: 1, episode: 2 }], extension: ".mkv" },
   }, inventory);
   expect(result.assignments).toEqual(["tv:2:10", "tv:2:11"].map(itemId => ({ itemId, fileIds: ["object"] })));
   expect(result.destination).toContain("S01E01-E02");
-  expect(tvFamily.catalog(7,{targetId:3,episodeIds:[10]}).items[0]!.id).toBe("tv:3:10");
-  const narrower = itemScope(tvFamily.catalog(7, {targetId:2,episodeIds:[10]}), "initial");
+  expect(tvFamily.catalog(7,{targetId:3,policyKey:"hd",episodeIds:[10]}).items[0]!.id).toBe("tv:3:10");
+  const narrower = fixtureScope(tvFamily.catalog(7, {targetId:2,policyKey:"hd",episodeIds:[10]}), "initial");
   expect(() => tvFamily.coverage(narrower, inventory, coverage)).toThrow("Unexpected video item");
 });

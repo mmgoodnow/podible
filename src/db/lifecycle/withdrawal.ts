@@ -1,8 +1,8 @@
 import { dbSql, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { withdrawalCommands, type WithdrawalPlan } from "@podible/engine/demand";
+import { withdrawalCommands, type Resume, type WithdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
-import type { JobStore } from "../job-store";
+import type { AdmissionJob } from "./admission-evidence";
 import type { JobName } from "../../job-types";
 import { executionJoin } from "../execution-link";
 import { reservationWriter, writerFields, type WriterEvidence } from "./job-links";
@@ -19,8 +19,11 @@ export type WithdrawalService = {
 
 // The caller holds the request transaction. Check every writer before
 // redirecting any of them: a mutable job link alone isn't proof of ownership.
-export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters"|"cancelAcquisition"|"createJob">,
-  plan: WithdrawalPlan, service: WithdrawalService) {
+export function applyWithdrawal(db: Database, jobs: {
+  resumeWriters(actions: readonly Resume[]): void;
+  cancelAcquisition(id: number): void;
+  createJob(input: AdmissionJob): { id: number };
+}, plan: WithdrawalPlan, service: WithdrawalService) {
   if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
   const commands = withdrawalCommands(plan, attempt => {
     const binding = service.ownership;

@@ -1,3 +1,4 @@
+import { boundedBytes } from "../integrations/http-body";
 import { sql, typedAll } from "@podible/database";
 import { z } from "zod";
 import type { Database } from "bun:sqlite";
@@ -60,21 +61,7 @@ export async function readMigrationInventory<T>(settings: AppSettings, source: S
       await response.body?.cancel();
       throw new Error();
     }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > 16 * 1024 * 1024) throw new Error();
-        chunks.push(value);
-      }
-    } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-    const bytes = new Uint8Array(size);
-    let position = 0;
-    for (const chunk of chunks) { bytes.set(chunk, position); position += chunk.byteLength; }
+    const bytes = await boundedBytes(response.body, 16 * 1024 ** 2);
     return schema.parse(JSON.parse(new TextDecoder().decode(bytes)));
   } catch {
     // Never include upstream payloads, paths, URLs or credentials in the API error.

@@ -78,7 +78,7 @@ not rewrite the retention repository's last persisted presence observation.
 
 `repair-view` reuses selected, surviving owned canonical files and the existing
 movie/TV declarative view renderers. It adds missing directories/symlinks and
-durably merges their ownership into `.podible-view.json`. It does not remove
+durably updates `.podible-view.json` only if ownership is missing. It does not remove
 stale links, replace existing files/links, modify media bytes, promote another
 version, scan Plex, control torrents, or invoke general movie/TV maintenance.
 Foreign/conflicting paths, an unmarked nonempty view, mismatched view identity,
@@ -89,8 +89,7 @@ media decode or content digest.
 
 `queue-acquisition` requires retained present intent, active original requests,
 a verified mount, no competing acquisition/publication, and no unsupported reuse
-case. It calls `queueMovieAcquisition(..., "recovery")` or
-`queueTvAcquisition(originalRequestId, "recovery")` inside the existing transaction.
+case. It submits the corresponding recovery commands through acquisition admission.
 It preserves original requests and intent and atomically commits acquisition,
 job/outbox command, and recovery receipt. TV queues requests with unselected aired
 episodes, including coverage invalidated by confirmed loss. This command itself performs no search or download;
@@ -128,8 +127,7 @@ invented from size, title, last-known completion, or a pathname.
 
 ## Bounds And Fences
 
-The narrow `BooksRepo.readRecoveryInventory` bridge delegates only read-only
-queries to `recovery-query.ts`. Inventory pagination uses target ID keyset
+The read-only inventory queries in `recovery-query.ts` use target ID keyset pagination:
 `WHERE id > ? ORDER BY id LIMIT ?`. Preview uses target-scoped joins with explicit
 LIMITs, not global admin table scans/counts. More than 5,000 unrelated episodes
 does not disable recovery. One preview target is bounded to 20 requests,
@@ -137,22 +135,24 @@ does not disable recovery. One preview target is bounded to 20 requests,
 targets return a blocker rather than a partial absence claim.
 
 Mutation is stricter: at most 20 canonical files, view paths, file links,
-acquisitions, and versions per target; database/manifest metadata is capped at
-64 KiB. Full inspection, domain rendering, and revision hashing occur **outside**
-the writer transaction. Inside, one target-scoped database read (8 movie or 13 TV
-fixed SELECTs), bounded job lifecycle reads, current intent/settings, mount
+acquisitions, and versions per target. The database snapshot and any required
+ownership rewrite each have a 64 KiB budget. An existing manifest is validated
+outside the writer within the 1 MiB marker read bound. If it already owns the
+paths, repair rechecks its identity and the exact links without rewriting it.
+Full inspection, domain rendering, and revision hashing occur **outside**
+the writer transaction. Inside, one target-scoped database read,
+bounded job lifecycle reads, current intent/settings, mount
 marker, and at most 20 exact canonical/view paths are revalidated. No tree scan,
 media hashing, network I/O, async wait, or full `inspect()` runs under the writer.
-The operation binding is written before this fence to acquire the SQLite writer
-even in WAL mode, preventing concurrent application intent commits through the
-filesystem effects. Each target has its own transaction, not one library-wide
+Each target has its own immediate transaction, excluding concurrent SQLite
+writers through the filesystem effects even in WAL mode, not one library-wide
 writer transaction. Filesystem fsync latency still depends on storage; the local
 focused test enforces a 250 ms writer ceiling, not a production latency guarantee.
 
 An operation UUID and its exact ordered batch, expected revisions, and actions
 are saved before any target is applied. Reusing it with different input is
-`operation-conflict`. Successful
-per-target results are stored in `app_state` in the action's transaction; reopen
+`operation-conflict`. The operation ID is unique in `lifecycle_recovery_operations`.
+Successful per-target results are stored in `lifecycle_recovery_targets` in the action's transaction; reopen
 and lost-response replay return those receipts without repeating effects.
 Blocked results are not cached as success. Storage errors remain errors; an
 outbox failure rolls back the acquisition, job, and success receipt together.
@@ -174,10 +174,9 @@ remaining work. Preexisting digest-only records return `legacy`: their command
 cannot be reconstructed, but resubmitting the original exact command fills it
 in without rerunning committed targets. An unknown UUID returns `not-found`.
 
-Receipt storage has a hard limit of 256 operation bindings, each with at most 20
-results. When full, new UUIDs return `operation-budget`; existing operations stay
-retryable. Receipts are not silently expired/forgotten, which could defeat
-idempotency. Receipt archival/compaction is deliberately unsupported here.
+There is no lifetime command limit. Storage grows with submitted batches;
+admission never counts or prunes history. Each lookup reads only the requested
+or latest binding and its bounded batch. Receipts do not expire.
 
 ## Verification
 

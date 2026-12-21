@@ -1,12 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { settings } from "../../runtime/persistence/accounts";
+import { indexedCommands, inspectionClient, registerOwned, viewState } from "./acquisition";
 import { bookReleases } from "../../runtime/persistence/books";
-import { itemJobs, operations } from "../../runtime/persistence/jobs";
-import { registrations, retention, rankings, selections, contentLoss } from "../../runtime/persistence/lifecycle";
-import { crossSeed, registrationCache, releaseHealth, releaseInbox, trackerAnnounces } from "../../runtime/persistence/transfers";
+import { itemJobs } from "../../runtime/persistence/jobs";
+import { retention, contentLoss } from "../../runtime/persistence/lifecycle";
+import { crossSeed, registrationCache, releaseHealth } from "../../runtime/persistence/transfers";
 import { acquisitionLatency } from "../../runtime/persistence/queries";
 import { movies, tv } from "../../runtime/persistence/video";
-import { createHash } from "node:crypto";
+import { fingerprint } from "../../media/ranking";
 import type { ModelProvider } from "@openai/agents-core";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { videoAcquisitionCommand, type VideoAttempt } from "@podible/application/video-attempt";
@@ -43,10 +43,9 @@ import { configuredTvServices, type TvServices } from "../../tv/runtime";
 import { readTvSeasonPromotion } from "../../tv/season-promotion";
 import { tvSeasonPackPromotionTargets } from "../../tv/season-promotion-pilot";
 import { reusableTvSources } from "../../tv/source-reuse";
-import { bind, evidence, provider, write } from "../binding";
+import { bind, evidence, methods, provider, writes } from "../binding";
 import type { PolicyFor } from "../family-policy";
 import type { BaseTurn, Turn } from "../turn";
-import { registerGroup } from "../download-plan";
 import type { CompletedVideo } from "../media-completion";
 import { acquisitionProgress } from "../transfer-wait";
 import type { MovieTask, Review, TvTask } from "../video-attempt";
@@ -54,76 +53,16 @@ import { reconcileMovies, reconcileTv } from "../video-maintenance";
 import { movieInputs, tvInputs } from "../video-plan";
 import type { WithdrawnVideo } from "../video-settlement";
 
-function viewState(db: Database, jobs: JobStore) {
-  const store = settings(db, jobs.writeFence(db));
-  return { getJsonState: store.getJsonState.bind(store), setJsonState: store.setJsonState.bind(store) };
-}
-
-function videoCommands(db: Database, jobs: JobStore) {
+function videoCommands(db: Database, jobs: JobStore, turn: VideoTurn) {
   const guard = jobs.writeFence(db);
-  const items = itemJobs(db, jobs).store;
-  const journal = registrations(db, guard);
-  const ops = operations(db, guard);
-  const selected = selections(db, guard);
-  const plans = rankings(db, guard);
-  const announces = trackerAnnounces(db, guard);
-  const inbox = releaseInbox(db, guard);
   const cache = registrationCache(db, jobs);
-  const releases = bookReleases(db, guard);
-  const policy = retention(db, guard);
-  const loss = contentLoss(db, jobs);
-  const seeds = crossSeed(db, guard);
-  const health = releaseHealth(db, guard);
+  const base = indexedCommands(db, jobs, turn, bookReleases(db, guard), cache);
   return {
-    candidateHistory: jobs.candidateHistory.bind(jobs),
-    jobExecutionGeneration: jobs.jobExecutionGeneration.bind(jobs), getJobStatuses: jobs.getJobStatuses.bind(jobs),
-    admit: jobs.admit.bind(jobs), linkContinuation: jobs.linkContinuation.bind(jobs),
-    registrations: {
-      admit: journal.admit.bind(journal), release: journal.release.bind(journal),
-      assertWritable: journal.assertWritable.bind(journal), settleAdd: journal.settleAdd.bind(journal),
-    },
-    operations: {
-      enqueue: ops.enqueue.bind(ops),
-    },
-    selections: {
-      remember: selected.remember.bind(selected),
-    },
-    rankings: {
-      read: plans.read.bind(plans), save: plans.save.bind(plans),
-    },
-    trackerAnnounces: {
-      currentMetainfo: announces.currentMetainfo.bind(announces),
-    },
-    releaseInbox: {
-      entries: inbox.entries.bind(inbox), recordPick: inbox.recordPick.bind(inbox),
-    },
-    registrationCache: {
-      namespace: cache.namespace, get: cache.get.bind(cache), blockedUntil: cache.blockedUntil.bind(cache),
-      put: cache.put.bind(cache), defer: cache.defer.bind(cache), registration: cache.registration.bind(cache),
-      pinned: cache.pinned.bind(cache), resolve: cache.resolve.bind(cache),
-    },
-    bookReleases: {
-      get: releases.get.bind(releases),
-    },
-    retention: {
-      get: policy.get.bind(policy), retiredFileIds: policy.retiredFileIds.bind(policy),
-    },
-    contentLoss: {
-      retryDownloads: loss.retryDownloads.bind(loss),
-    },
-    crossSeed: {
-      saveTvProof: seeds.saveTvProof.bind(seeds),
-    },
-    releaseHealth: {
-      isOfferBlocked: health.isOfferBlocked.bind(health), assertEligible: health.assertEligible.bind(health),
-      currentMovieNuke: health.currentMovieNuke.bind(health),
-      importedMovieSources: health.importedMovieSources.bind(health),
-      bindMovieVersionSource: health.bindMovieVersionSource.bind(health),
-      isContentFileBlocked: health.isContentFileBlocked.bind(health),
-    },
-    ...viewState(db, jobs),
+    ...base,
+    registrationCache: {...base.registrationCache, ...methods(cache, "resolve")},
+    ...methods(contentLoss(db, jobs), "retryDownloads"),
     ...acquisitionLatency(db, jobs),
-    publication: items.publication.bind(items),
+    ...methods(itemJobs(db, jobs).store, "publication"),
   };
 }
 type VideoCommands = ReturnType<typeof videoCommands>;
@@ -145,17 +84,8 @@ type VideoTurn = Turn<"movie_acquire" | "tv_acquire">;
 type Media = "movie" | "tv";
 
 function movieConfigurationIdentity(settings: AppSettings, clientId: string): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        settings.movies.managedRoot,
-        clientId,
-        settings.movies.plexUrl,
-        settings.movies.plexSectionId,
-        settings.movies.plexViewPath,
-      ]),
-    )
-    .digest("hex");
+  const {managedRoot, plexUrl, plexSectionId, plexViewPath} = settings.movies;
+  return fingerprint([managedRoot, clientId, plexUrl, plexSectionId, plexViewPath]);
 }
 
 function tvConfigurationIdentity(current: AppSettings, clientId: string,
@@ -163,15 +93,15 @@ function tvConfigurationIdentity(current: AppSettings, clientId: string,
   // The byte limit governs new sends, not the identity of an in-flight add.
   // Keep the full fingerprint for selection, attached transfers and publication.
   const tv = phase === "add" ? { ...current.tv, maximumReleaseBytes: null } : current.tv;
-  return createHash("sha256").update(JSON.stringify([
+  return fingerprint([
     tv, current.movies.plexUrl, clientId,
     ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
     ...(promotion ? [promotion.fingerprint] : []),
-  ])).digest("hex");
+  ]);
 }
 
 function storage(source:ViewState, turn:BaseTurn, roots:()=>ViewRoots) {
-  const state = {getJsonState: source.getJsonState, setJsonState: write(turn, source.setJsonState)};
+  const state = {getJsonState: source.getJsonState, ...writes(turn, source, "setJsonState")};
   return {
     prepareStorage:provider(turn, () => prepareVideoStorage(state,roots().contentRoot)),
     assertStorage:provider(turn, () => assertVideoStorage(state,roots().contentRoot)),
@@ -192,10 +122,22 @@ function seriesLibrary(turn:BaseTurn, library:()=>TvLibrary):TvLibrary {
 }
 
 function movieView(repo:MovieRepo) {
-  return {movie: repo.movie.bind(repo),
-  target: repo.target.bind(repo),
-  version: repo.version.bind(repo),
-  publications: repo.publications.bind(repo), targets:() => repo.targets({forPublication:true})};
+  return {...methods(repo, "movie", "target", "version", "publications"), targets: () => repo.targets({forPublication: true})};
+}
+
+function moviePublisher(turn: BaseTurn, repo: MovieRepo) {
+  return {
+    ...movieView(repo), transaction: turn.transaction,
+    ...writes(turn, repo, "stagePublication", "clearPublication", "event"),
+  };
+}
+
+function tvPublisher(turn: BaseTurn, repo: TvRepo) {
+  return {
+    transaction: turn.transaction,
+    ...methods(repo, "publicationViewRows", "entry", "target", "version", "publications", "stagedVersion", "activeEpisodes"),
+    ...writes(turn, repo, "stagePublication", "abortPublication", "clearPublication", "event"),
+  };
 }
 
 function maintenance(source: ViewState, hasTargets: () => boolean, providers:Providers, turn:BaseTurn, media:Media) {
@@ -221,11 +163,7 @@ function movieRecovery(db: Database, jobs: JobStore, providers:Providers, turn:B
   let library:MovieLibrary | undefined;
   return {
     ...task,
-    catalog:{...movieView(repo), publicationRecovery: repo.publicationRecovery.bind(repo), transaction:turn.transaction,
-      abortPublication: write(turn, repo.abortPublication.bind(repo)),
-      clearPublication: write(turn, repo.clearPublication.bind(repo)),
-      stagePublication: write(turn, repo.stagePublication.bind(repo)),
-      event: write(turn, repo.event.bind(repo))},
+    catalog: {...moviePublisher(turn, repo), ...methods(repo, "publicationRecovery"), ...writes(turn, repo, "abortPublication")},
     library:filmLibrary(turn, () => library ??= providers.movieServices?.library ?? new PlexMovieLibrary(plex())),
   };
 }
@@ -236,18 +174,7 @@ function tvRecovery(db: Database, jobs: JobStore, providers:Providers, turn:Base
   let library:TvLibrary | undefined;
   return {
     ...task,
-    catalog:{publicationRecovery: repo.publicationRecovery.bind(repo),
-    publicationViewRows: repo.publicationViewRows.bind(repo),
-    entry: repo.entry.bind(repo),
-    target: repo.target.bind(repo),
-    version: repo.version.bind(repo),
-    publications: repo.publications.bind(repo),
-    stagedVersion: repo.stagedVersion.bind(repo),
-    activeEpisodes: repo.activeEpisodes.bind(repo), transaction:turn.transaction,
-      abortPublication: write(turn, repo.abortPublication.bind(repo)),
-      clearPublication: write(turn, repo.clearPublication.bind(repo)),
-      stagePublication: write(turn, repo.stagePublication.bind(repo)),
-      event: write(turn, repo.event.bind(repo))},
+    catalog: {...tvPublisher(turn, repo), ...methods(repo, "publicationRecovery")},
     library:seriesLibrary(turn, () => library ??= providers.tvServices?.library ?? new PlexTvLibrary(plex())),
   };
 }
@@ -257,13 +184,14 @@ function input(turn:VideoTurn) {
   return {id:turn.job.id, acquisitionId};
 }
 
-function completed(source:VideoCommands, turn:VideoTurn, roots:()=>ViewRoots,
+function completed(source:ViewState, turn:VideoTurn, roots:()=>ViewRoots,
   selected:CompletedVideo["selected"], files:CompletedVideo["files"], view:CompletedVideo["view"]):CompletedVideo {
   return {active:turn.active, transaction:turn.transaction, roots, selected, files, view,
     assertStorage:storage(source,turn,roots).assertStorage};
 }
 
-function settlement(source:VideoCommands, turn:VideoTurn, repo:MovieRepo | TvRepo,
+function settlement(source:ViewState, pinned:VideoCommands["registrationCache"]["pinned"],
+  turn:VideoTurn, repo:MovieRepo | TvRepo,
   pin:NonNullable<MovieTask["inspections"]["adding"] | TvInspectionStore["adding"]>,
   client:TorrentClient, roots:()=>ViewRoots, root:string, owner:string, validate:()=>void):WithdrawnVideo {
   const {acquisitionId,cache,location,offer,clientId} = pin;
@@ -272,14 +200,11 @@ function settlement(source:VideoCommands, turn:VideoTurn, repo:MovieRepo | TvRep
     const row = repo.acquisition(acquisitionId);
     return !!row?.finished_at && row.job_id === turn.job.id;
   };
-  const record = () => source.registrationCache.pinned(cache,offer.provider).metadata;
+  const record = () => pinned(cache,offer.provider).metadata;
   return {
     active:turn.active, withdrawn, validate, owner, root,
     pin:{acquisitionId, clientId, location:{...location}, infoHash, advertised:"infoHash" in offer ? offer.infoHash : undefined},
-    client:{id:client.id, inspect:provider(turn,(ref,files) => {
-      if (ref.clientId!==clientId || ref.nativeId!==infoHash) throw Error("Interrupted registration changed identity");
-      return client.inspect({clientId,nativeId:infoHash},files);
-    })},
+    client: inspectionClient(turn, client, clientId, infoHash),
     records:{torrent:(client,hash)=>client===clientId && hash===infoHash ? repo.torrent(clientId,infoHash) : null}, assertStorage:storage(source,turn,roots).assertStorage,
     metadata() {
       const {infoHash,files} = record();
@@ -313,7 +238,7 @@ function downloadClient(source:VideoCommands, downloads: MovieRepo["downloads"] 
         if (location.rootId !== rootId) throw Error("Registration root changed");
         const identity = {clientId:ref.clientId,infoHash:ref.nativeId};
         const operation = downloadAddId(identity,owner,acquisition.id,location.relativePath);
-        if (operationId !== operation || !source.registrations.assertWritable(identity,token).users
+        if (operationId !== operation || !source.journal.registrations.assertWritable(identity,token).users
             .some(user=>user.token===token && user.operationId===operation))
           throw Error("Missing registration hold for this acquisition");
       },
@@ -322,15 +247,6 @@ function downloadClient(source:VideoCommands, downloads: MovieRepo["downloads"] 
     ...scopedDownloadControls(client,scope),
     ...scopedInterruptControls(client,scope),
   });
-}
-
-function providerCache(source:VideoCommands, turn:VideoTurn) {
-  const cache = source.registrationCache;
-  return {
-    transaction:turn.transaction, getJsonState: source.getJsonState, setJsonState: write(turn, source.setJsonState),
-    registrationCache:{namespace:cache.namespace, get: cache.get, blockedUntil: cache.blockedUntil, defer: write(turn, cache.defer),
-    put: write(turn, cache.put)},
-  };
 }
 
 function commonProviders(source:VideoCommands, downloads: MovieRepo["downloads"] | TvRepo["downloads"], turn:VideoTurn, services:MovieServices | TvServices, media:Media,
@@ -354,29 +270,6 @@ function commonProviders(source:VideoCommands, downloads: MovieRepo["downloads"]
   };
 }
 
-// Use the guarded transaction for the hold, assignment and settlement. The task
-// receives no journal, so it cannot inspect or release another producer's hold.
-function registration(source:VideoCommands, turn:VideoTurn, acquisitionId:number, owner:string, client:Download["client"]):Review["register"] {
-  const journal = {
-    transaction:turn.transaction,
-    registrations:{
-      admit: source.registrations.admit,
-      release: source.registrations.release,
-      assertWritable: source.registrations.assertWritable,
-      settleAdd: source.registrations.settleAdd,
-    },
-  };
-  return group => registerGroup(journal,{
-    ...group,
-    async prepare(...args) {
-      const step = await group.prepare(...args);
-      if ("history" in step || step.client !== client || step.acquisitionId !== acquisitionId || step.layout.owner !== owner)
-        throw Error("Registration does not belong to this acquisition");
-      return step;
-    },
-  });
-}
-
 function review(source:VideoCommands, stagedVersion: Review["stagedVersion"], providers:Providers, turn:VideoTurn, media:Media,
   acquisition:VideoAttempt<Media>, roots:ViewRoots, config:Review["settings"], client:Download["client"]):Omit<Review,"publish"> {
   const {id:acquisitionId,target_id:targetId,created_at:queuedAt,reason} = acquisition;
@@ -385,24 +278,18 @@ function review(source:VideoCommands, stagedVersion: Review["stagedVersion"], pr
   const {managedRoot,maximumReleaseBytes,plexSectionId} = config;
   const {transferWait,publicationWait} = turn.waits;
   const inbox = {releaseInbox:{ entries: source.releaseInbox.entries }};
-  const copyWriter = {selections:{ remember: source.selections.remember }, bookReleases:{ get: source.bookReleases.get }};
-  const samples = {transaction:turn.transaction,getJsonState: source.getJsonState,
-  setJsonState: source.setJsonState,
-  readAcquisitionEventTime: source.readAcquisitionEventTime,
-  claimAcquisitionLatency: source.claimAcquisitionLatency};
+  const {copyWriter} = source;
+  const samples = {...source.state, ...methods(source, "readAcquisitionEventTime", "claimAcquisitionLatency")};
   return {
     settings:{managedRoot,maximumReleaseBytes,plexSectionId}, roots:{...roots},
+    ...source.selection(attempt, source.scope),
     generation:turn.generation, assertOperationActive:turn.active,
     ...storage(source,turn,()=>roots),
     onAcquisitionChange:providers.onAcquisitionChange && (()=>providers.onAcquisitionChange!()),
     downloadNetworkAvailable:providers.downloadNetworkAvailable && provider(turn,()=>providers.downloadNetworkAvailable!()),
     deferProvider:ms=>turn.waits.deferProvider(ms),
-    transferWait:{
-      location: transferWait.location.bind(transferWait),
-      recovery: transferWait.recovery.bind(transferWait),
-    },
-    publicationWait:{assertSeal: publicationWait.assertSeal.bind(publicationWait),
-    verify: publicationWait.verify.bind(publicationWait), pending:publicationWait.pending, sealed:publicationWait.sealed},
+    transferWait: methods(transferWait, "location", "recovery"),
+    publicationWait: {...methods(publicationWait, "assertSeal", "verify"), pending:publicationWait.pending, sealed:publicationWait.sealed},
     publication:()=>source.publication(attempt,media + ":" + targetId),
     stagedVersion,
     listen(wake) {
@@ -419,37 +306,22 @@ function review(source:VideoCommands, stagedVersion: Review["stagedVersion"], pr
       turn.transaction(()=>{ rememberSelectedCopies(copyWriter,scope,acquisitionId,offer,copies); });
     },
     approveCopies(selectedKey,promotion) {
-      const id = turn.transaction(()=>approvedCopies({...copyWriter,operations:{ enqueue: source.operations.enqueue }},
+      const id = turn.transaction(()=>approvedCopies({...copyWriter,operations: source.operations},
         {scope,acquisitionId,selectedKey},promotion).id);
       turn.copyReady(id);
     },
-    history:()=>source.candidateHistory(turn.job.id,attempt),
     recordPick:inboxId=>turn.transaction(()=>{source.releaseInbox.recordPick(inboxId,media,targetId,reason);}),
     refreshOffers:offers=>refreshFeedOffers(inbox,media,offers),
     registrationReference:(offer,bytes,hash)=>turn.transaction(()=>registrationReference({
       registrationCache:{ registration: source.registrationCache.registration },
     },offer,bytes,hash)),
-    currentMetainfo:(provider,bytes)=>source.trackerAnnounces.currentMetainfo(provider,bytes),
-    register:registration(source,turn,acquisitionId,media === "movie" ? "Podible Movies" : "Podible TV",client),
-    repo:{
-      transaction:turn.transaction,
-      releaseHealth:{
-        isOfferBlocked: source.releaseHealth.isOfferBlocked,
-        assertEligible: source.releaseHealth.assertEligible,
-      },
-      rankings:{
-        read(id) {
-          const plan = source.rankings.read(id);
-          if (plan && (typeof plan !== "object" || !("acquisitionId" in plan) || plan.acquisitionId !== attempt))
-            throw Error("Ranking belongs to a different acquisition");
-          return plan;
-        },
-        save(plan) {
-          if (plan.acquisitionId !== attempt) throw Error("Ranking belongs to a different acquisition");
-          // The ranking store requires the existing selection transaction.
-          return source.rankings.save(plan);
-        },
-      },
+    currentMetainfo: source.trackerAnnounces.currentMetainfo,
+    register: registerOwned(source.journal, {
+      client, acquisitionId, owner: media === "movie" ? "Podible Movies" : "Podible TV",
+    }),
+    repo: {
+      transaction: turn.transaction,
+      releaseHealth: source.releaseHealth,
     },
   };
 }
@@ -467,9 +339,7 @@ function records(turn:VideoTurn, repo:MovieRepo | TvRepo, acquisition:VideoAttem
     return download;
   };
   return {
-    torrent: repo.torrent.bind(repo),
-    versionDownloads: repo.versionDownloads.bind(repo),
-    canInterruptDownload: repo.canInterruptDownload.bind(repo),
+    ...methods(repo, "torrent", "versionDownloads", "canInterruptDownload"),
     downloads:(requested:number, owner?:number)=>repo.downloads(scopeId(requested,target),owner === undefined ? undefined : scopeId(owner,id)),
     bindDownload:(owner:number,...args:ParametersAfterId<MovieRepo["bindDownload"]>)=>
       turn.transaction(()=>repo.bindDownload(scopeId(owner,id),...args)),
@@ -483,26 +353,31 @@ type ParametersAfterId<F> = F extends (id:number, ...args:infer A)=>unknown ? A 
 
 function movieTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"movie_acquire">,
   job:ReturnType<typeof input>, family:PolicyFor<"movie">):Parameters<typeof movieInputs>[0] {
-  const source = videoCommands(db, jobs);
-  const repo = movies(db, jobs.writeFence(db));
+  const guard = jobs.writeFence(db);
+  const repo = movies(db, guard);
   const settings = providers.getSettings();
   const {managedRoot,plexViewPath} = settings.movies;
   const roots = ()=>movieRoots(managedRoot,plexViewPath);
   const id = job.acquisitionId;
-  if (turn.stage === "settle-add") {
+  if (turn.journal.settling) {
     const pin = addIntent.parse(JSON.parse(turn.state_json ?? "null"));
     const client = providers.movieServices?.client ?? managedTransmission(managedRoot);
-    return settlement(source,turn,repo,pin,client,roots,managedRoot,"Podible Movies",()=>{
+    const cache = registrationCache(db, jobs);
+    return settlement(viewState(db, jobs), cache.pinned.bind(cache), turn, repo, pin,
+      client, roots, managedRoot, "Podible Movies",()=>{
       if (pin.acquisitionId !== id || pin.jobId !== turn.job.id || pin.targetId !== repo.acquisition(id)?.target_id ||
           pin.configuration !== movieConfigurationIdentity(providers.getSettings(),client.id)) throw Error("Movie registration no longer matches its request");
     });
   }
   const acquisition = repo.acquisition(id);
   if (!acquisition || acquisition.job_id !== turn.job.id) throw Error("Invalid acquisition identity");
-  if (acquisition.finished_at) return completed(source,turn,roots,
+  if (acquisition.finished_at) return completed(viewState(db, jobs),turn,roots,
     ()=>repo.publishedItems(acquisition), version=>repo.version(version)?.files ?? [],
     ()=>movieViewEntries(movieView(repo),roots()));
-  const services = providers.movieServices ?? configuredMovieServices(settings,providers.modelProvider,providerCache(source,turn));
+  const source = videoCommands(db, jobs, turn);
+  const health = releaseHealth(db, guard);
+  const retired = retention(db, guard);
+  const services = providers.movieServices ?? configuredMovieServices(settings,providers.modelProvider,source.providerCache);
   const configuration = ()=>movieConfigurationIdentity(providers.getSettings(),services.client.id);
   const inspections = acquisitionProgress(turn.journal,turn.waits,{registration:addIntent,attachment:transferIntent,inspection:movieInspection});
   const target = acquisition.target_id;
@@ -516,17 +391,11 @@ function movieTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<
       targetId:target, publisherId:id, roots:roots(), pendingIsExpected:true,
       versionId,batch,assertActive,verification,onWithdrawn,onReconcile,
       library:filmLibrary(turn,()=>services.library),
-      repo:{...movieView(repo), transaction:turn.transaction,
-        stagePublication: write(turn, repo.stagePublication.bind(repo)),
-        selectVersion: write(turn, repo.selectVersion.bind(repo)),
-        clearPublication: write(turn, repo.clearPublication.bind(repo)),
-        event: write(turn, repo.event.bind(repo))},
+      repo: {...moviePublisher(turn, repo), ...writes(turn, repo, "selectVersion")},
     }),
     catalog:{
-      movie: repo.movie.bind(repo), target: repo.target.bind(repo), version: repo.version.bind(repo), ...records(turn,repo,acquisition),
-      demand: repo.demand.bind(repo),
-      publishedVersionsForMovie: repo.publishedVersionsForMovie.bind(repo),
-      importedVersion: repo.importedVersion.bind(repo),
+      ...records(turn, repo, acquisition),
+      ...methods(repo, "movie", "target", "version", "demand", "publishedVersionsForMovie", "importedVersion"),
       acquisition:owner=>repo.acquisition(scopeId(owner,id)),
       recordVersion:(owner,facts,files)=>turn.transaction(()=>repo.recordVersion(scopeId(owner,id),facts,files)),
       event:(requested,owner,...args)=>turn.transaction(()=>repo.event(scopeId(requested,target),scopeId(owner!,id),...args)),
@@ -541,13 +410,13 @@ function movieTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<
       },
     },
     candidates:{
-      retryKeys:()=>source.contentLoss.retryDownloads(candidates).map(row=>row.offer_key),
-      retiredDownloads:()=>source.releaseHealth.importedMovieSources(target,source.retention.retiredFileIds(target)),
-      nukedVersion:()=>source.releaseHealth.currentMovieNuke(target)?.versionId,
+      retryKeys:()=>source.retryDownloads(candidates).map(row=>row.offer_key),
+      retiredDownloads:()=>health.importedMovieSources(target,retired.retiredFileIds(target)),
+      nukedVersion:()=>health.currentMovieNuke(target)?.versionId,
     },
     bindVersionSource:(version,download,key)=>turn.transaction(()=>{
       if (repo.importedVersion(id)!==version) throw Error("Movie version belongs to another import attempt");
-      source.releaseHealth.bindMovieVersionSource(version,download,key);
+      health.bindMovieVersionSource(version,download,key);
     }),
   };
 }
@@ -569,28 +438,34 @@ function tvProgress(turn:VideoTurn, providers:Providers):TvInspectionStore {
 
 function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv_acquire">,
   job:ReturnType<typeof input>, family:PolicyFor<"tv">):Parameters<typeof tvInputs>[0] {
-  const source = videoCommands(db, jobs);
-  const repo = tv(db, jobs.writeFence(db));
+  const guard = jobs.writeFence(db);
+  const repo = tv(db, guard);
   const settings = providers.getSettings();
   const {managedRoot,plexViewPath,plexSectionId} = settings.tv;
   const roots = ()=>tvRoots(managedRoot,plexViewPath);
   const id = job.acquisitionId;
-  if (turn.stage === "settle-add") {
+  if (turn.journal.settling) {
     const pin = tvRegistration.parse(JSON.parse(turn.state_json ?? "null"));
     const client = providers.tvServices?.client ?? managedTvTransmission(managedRoot);
     const configuration:TvTask["configuration"] = (promotion,phase)=>
       tvConfigurationIdentity(providers.getSettings(),client.id,promotion,phase);
-    return settlement(source,turn,repo,pin,client,roots,managedRoot,"Podible TV",()=>{
+    const cache = registrationCache(db, jobs);
+    return settlement(viewState(db, jobs), cache.pinned.bind(cache), turn, repo, pin,
+      client, roots, managedRoot, "Podible TV",()=>{
       if (pin.acquisitionId !== id) throw Error("Missing TV registration");
       assertTvRegistration({ acquisition: repo.acquisition.bind(repo), target: repo.target.bind(repo) },configuration,pin);
     });
   }
   const acquisition = repo.acquisition(id);
   if (!acquisition || acquisition.job_id !== turn.job.id) throw Error("Invalid acquisition identity");
-  if (acquisition.finished_at) return completed(source,turn,roots,
+  if (acquisition.finished_at) return completed(viewState(db, jobs),turn,roots,
     ()=>repo.publishedItems(acquisition), version=>repo.version(version)?.files ?? [],
     ()=>tvViewEntries({ publicationViewRows: repo.publicationViewRows.bind(repo) },roots()));
-  const services = providers.tvServices ?? configuredTvServices(settings,providers.modelProvider,providerCache(source,turn));
+  const source = videoCommands(db, jobs, turn);
+  const retained = methods(retention(db, guard), "get");
+  const seeds = crossSeed(db, guard);
+  const health = releaseHealth(db, guard);
+  const services = providers.tvServices ?? configuredTvServices(settings,providers.modelProvider,source.providerCache);
   const configuration:TvTask["configuration"] = (promotion,phase)=>
     tvConfigurationIdentity(providers.getSettings(),services.client.id,promotion,phase);
   const inspections = tvProgress(turn,providers);
@@ -607,39 +482,19 @@ function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv
     ...review(source, () => repo.publications().find(row => row.target_id === target)?.version_id,
       providers,turn,"tv",acquisition,roots(),settings.tv,common.client),
     family,configuration,
-    destination:()=>createHash("sha256").update(JSON.stringify([
+    destination:()=>fingerprint([
       roots(),settings.movies.plexUrl,plexSectionId,services.client.id,target,requestId,
-    ])).digest("hex"),
+    ]),
     publish:({versionId,batch,assertActive,verification,onWithdrawn,onReconcile,guard,wanted})=>publishTvVersion({
       targetId:target, roots:roots(), pendingIsExpected:true,
       versionId,batch,assertActive,verification,onWithdrawn,onReconcile,guard,wanted,
       library:seriesLibrary(turn,()=>services.library),
-      repo:{transaction:turn.transaction,
-        publicationViewRows: repo.publicationViewRows.bind(repo),
-        entry: repo.entry.bind(repo),
-        target: repo.target.bind(repo),
-        version: repo.version.bind(repo),
-        publications: repo.publications.bind(repo),
-        stagedVersion: repo.stagedVersion.bind(repo),
-        activeEpisodes: repo.activeEpisodes.bind(repo),
-        stagePublication: write(turn, repo.stagePublication.bind(repo)),
-        promotePublication: write(turn, repo.promotePublication.bind(repo)),
-        abortPublication: write(turn, repo.abortPublication.bind(repo)),
-        clearPublication: write(turn, repo.clearPublication.bind(repo)),
-        event: write(turn, repo.event.bind(repo))},
+      repo: {...tvPublisher(turn, repo), ...writes(turn, repo, "promotePublication")},
     }),
     catalog:{
       ...records(turn,repo,acquisition), transaction:turn.transaction,
-      entry: repo.entry.bind(repo),
-      target: repo.target.bind(repo),
-      requestById: repo.requestById.bind(repo),
-      episode: repo.episode.bind(repo),
-      version: repo.version.bind(repo),
-      activeEpisodes: repo.activeEpisodes.bind(repo),
-      missingEpisodes: repo.missingEpisodes.bind(repo),
-      requestedEpisodeIds: repo.requestedEpisodeIds.bind(repo),
-      batchDemand: repo.batchDemand.bind(repo),
-      episodeRejections: repo.episodeRejections.bind(repo),
+      ...methods(repo, "entry", "target", "requestById", "episode", "version", "activeEpisodes", "missingEpisodes",
+        "requestedEpisodeIds", "batchDemand", "episodeRejections"),
       acquisition:owner=>repo.acquisition(scopeId(owner,id)),
       acquisitionDownloads:owner=>repo.acquisitionDownloads(scopeId(owner,id)),
       event:(requested,owner,...args)=>turn.transaction(()=>repo.event(scopeId(requested,target),scopeId(owner!,id),...args)),
@@ -666,37 +521,31 @@ function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv
     promotion:{
       promotionAllowed:()=>tvSeasonPackPromotionTargets({ getJsonState: source.getJsonState }).has(target),
       seasonScope:season=>readTvSeasonPromotion({
-        tv:{
-          target: repo.target.bind(repo),
-          requestById: repo.requestById.bind(repo),
-          entry: repo.entry.bind(repo),
-          wantedEpisodeIds: repo.wantedEpisodeIds.bind(repo),
-          activeEpisodes: repo.activeEpisodes.bind(repo),
-        },
-        retention:{ get: source.retention.get },
+        tv: methods(repo, "target", "requestById", "entry", "wantedEpisodeIds", "activeEpisodes"),
+        retention: retained,
       },target,requestId,season),
       resolve:provider(turn, tmdbId=>(services.seasonCatalog ?? configuredTvCatalog(settings,{fresh:true})).resolve(tmdbId)),
     },
-    evicted:()=>source.retention.get(targetKey)?.desiredPresence === "evicted",
+    evicted:()=>retained.get(targetKey)?.desiredPresence === "evicted",
     sources:{
       reusableSources:ids=>reusableTvSources({
         tv:{ versionSources: repo.versionSources.bind(repo) }, releaseHealth:{ isOfferBlocked: source.releaseHealth.isOfferBlocked },
-        jobExecutionGeneration: source.jobExecutionGeneration, getJsonState: source.getJsonState,
+        ...methods(jobs, "jobExecutionGeneration"), getJsonState: source.getJsonState,
       },target,id,ids),
-      retryHashes:()=>source.contentLoss.retryDownloads(targetKey).map(row=>row.native_id),
+      retryHashes:()=>source.retryDownloads(targetKey).map(row=>row.native_id),
     },
     livePacks() {
       const rows = repo.siblingPackEvidence(target,id).map(row=>({
         id:row.torrent_id,evidence:row.source_json,jobs:JSON.parse(row.job_ids_json) as number[],
       }));
-      const statuses = source.getJobStatuses(rows.flatMap(row=>row.jobs));
+      const statuses = jobs.getJobStatuses(rows.flatMap(row=>row.jobs));
       return rows.flatMap(row=>{
         const jobs = row.jobs.filter(job=>["queued","running"].includes(statuses.get(job) ?? ""));
         return jobs.length ? [{...row,jobs}] : [];
       });
     },
     searchCache:{
-      fingerprint:entry=>createHash("sha256").update(JSON.stringify([providers.getSettings(),entry.key,entry.title])).digest("hex"),
+      fingerprint:entry=>fingerprint([providers.getSettings(),entry.key,entry.title]),
       read:wave=>source.getJsonState(searchKey(wave)),
       save:(wave,page)=>turn.transaction(()=>{ source.setJsonState(searchKey(wave),page); }),
     },
@@ -705,10 +554,10 @@ function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv
       const admission = {tv:{ acquisition: repo.acquisition.bind(repo) }, admit: source.admit};
       const next = excluded ? [queueTvPackFallback(admission,owner,ids,excluded)] : queueTvSeasons(admission,owner,"recovery",ids);
       return next.flatMap(({shared,acquisition:{job_id:child}})=>shared || child===null ? [] :
-        [()=>turn.transaction(()=>{source.linkContinuation(turn.job.id,child);})]);
+        [()=>turn.transaction(()=>{jobs.linkContinuation(turn.job.id,child);})]);
     }),
-    saveProof:(prefix,proof)=>turn.transaction(()=>{ source.crossSeed.saveTvProof(id,turn.job.id,prefix,proof); }),
-    isContentFileBlocked:file=>source.releaseHealth.isContentFileBlocked(file),
+    saveProof:(prefix,proof)=>turn.transaction(()=>{ seeds.saveTvProof(id,turn.job.id,prefix,proof); }),
+    isContentFileBlocked:file=>health.isContentFileBlocked(file),
   };
 }
 

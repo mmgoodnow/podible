@@ -1,6 +1,7 @@
+import { stateReads } from "./shared-inputs";
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
-import { settings } from "../persistence/accounts";
 import { contentLoss, retention } from "../persistence/lifecycle";
 import { retentionInventory } from "../persistence/queries";
 import { movies } from "../persistence/video";
@@ -14,27 +15,13 @@ import { retentionRouter } from "../../rpc/retention-router";
 import { bind } from "./binding";
 
 export function bindings(db: Database, jobs: JobStore, adapters: RetentionAdapters = {}) {
-  const config = settings(db);
-  const loss = contentLoss(db, jobs);
   const presence = retention(db, jobs.writeFence(db));
-  const film = movies(db);
   const reads = {
-    readSettings: config.readSettings.bind(config),
-    getJsonState: config.getJsonState.bind(config),
+    ...stateReads(db),
     retentionInventory: retentionInventory(db),
-    contentLoss: { fileIds: loss.fileIds.bind(loss) },
-    movies: {
-      target: film.target.bind(film),
-      targets: film.targets.bind(film),
-      movie: film.movie.bind(film),
-      activeRequestCount: film.activeRequestCount.bind(film),
-    },
-    retention: {
-      get: presence.get.bind(presence),
-      retiredFileIds: presence.retiredFileIds.bind(presence),
-      seedDownloads: presence.seedDownloads.bind(presence),
-      lastRequestAt: presence.lastRequestAt.bind(presence),
-    },
+    contentLoss: methods(contentLoss(db, jobs), "fileIds"),
+    movies: methods(movies(db), "target", "targets", "movie", "activeRequestCount"),
+    retention: methods(presence, "get", "retiredFileIds", "seedDownloads", "lastRequestAt"),
   };
   const eviction = {
     ...reads, createJob: jobs.createJob.bind(jobs),

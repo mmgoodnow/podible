@@ -20,19 +20,19 @@ import type { TvFeedMatcher } from "../../tv/feed";
 import { createTvFeedMatcher } from "../../tv/feed-agent";
 import { captureTvSeasonScope } from "../../tv/season-promotion";
 import { tvSeasonPackPromotionTargets } from "../../tv/season-promotion-pilot";
-import type { ItemFamily, ItemServices } from "../../media/item-family";
+import type { ItemFamily, ItemListing, ItemServices } from "../../media/item-family";
 import { bindFamily, familyByStorage, type FamilyRegistration } from "../../media/formats";
 import { enqueueReleaseMatches } from "../../media/enqueue-release-matches";
 import { sourceInventory } from "../../media/indexer-discovery";
 import { indexerGateway, type IndexerGateway, type SearchResult } from "../../media/indexer-gateway";
 import type { DiscoveredIndexer } from "../../media/prowlarr";
-import { boundedFeedBoundary, feedIdentity, feedReleaseKey, type ReleaseInboxRepo } from "../../media/release-inbox";
+import { feedIdentity, feedReleaseKey, itemFeedId, itemReleaseKey, type FeedMedia, type ReleaseInboxRepo } from "../../media/release-inbox";
 import { feedBatch, identityReceipt, type RecentWorkMatches } from "../../media/feed-identity";
 import { refreshFeedOffers } from "../../media/feed-offers";
 import { releaseOfferFromResult } from "../../media/release-offer";
 import type { Listing, VideoFeed } from "../../media/feed-routing";
 import { AUTOBRR_ID_PREFIX } from "../../media/autobrr";
-import { admitFeedCopies, enqueueItemMatches, itemFeed, seedListings, workBatch, workFeedEntries, workMatchKey } from "../../media/reuse-items";
+import { admitFeedCopies, enqueueItemMatches, identifyWorks, itemFeed, seedListings, workBatch, workFeedEntries, workMatchKey } from "../../media/reuse-items";
 import { canReuse } from "../../media/reuse-policy";
 import { queueMatchedReuse } from "../../media/seed-queue";
 import type { CrossSeedBackfillAdapters } from "../../media/cross-seed-backfill";
@@ -46,53 +46,23 @@ import { matchBookFeed } from "../book-feeds";
 import { matchWorkFeed } from "../work-feed";
 import { syncIndexerFeeds, type FeedInventory, type Poll } from "../indexer-feeds";
 import { discoverCrossSeeds, matchMovieFeed, matchTvFeed, type FeedDispatch } from "../feed-matching";
-import { bind, evidence, provider, type Evidence } from "../binding";
+import { bind, evidence, methods, provider, type Evidence } from "../binding";
 import type { BaseTurn, JobResult, Turn } from "../turn";
 
 function reuseCommands(db: Database, jobs: JobStore) {
   const guard = jobs.writeFence(db);
-  const config = settings(db, guard);
-  const books = catalog(db, jobs);
-  const films = movies(db, guard);
-  const shows = tv(db, guard);
-  const policy = retention(db, guard);
-  const inbox = releaseInbox(db, guard);
-  const items = itemJobs(db, jobs);
-  const selected = selections(db, guard);
-  const seeds = crossSeed(db, guard);
   return {
-    getJobStatus: jobs.getJobStatus.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
-    getJsonState: config.getJsonState.bind(config), setJsonState: config.setJsonState.bind(config),
-    catalog: {
-      listAllBooks: books.listAllBooks.bind(books), getBookRow: books.getBookRow.bind(books),
-    },
-    movies: { targets: films.targets.bind(films), target: films.target.bind(films), movie: films.movie.bind(films) },
-    tv: {
-      targets: shows.targets.bind(shows), target: shows.target.bind(shows), entry: shows.entry.bind(shows),
-      activeEpisodes: shows.activeEpisodes.bind(shows),
-    },
-    retention: { get: policy.get.bind(policy) },
-    releaseInbox: {
-      ensureFeed: inbox.ensureFeed.bind(inbox), entries: inbox.entries.bind(inbox), itemOffer: inbox.itemOffer.bind(inbox),
-      retainedHighWater: inbox.retainedHighWater.bind(inbox), retainedPage: inbox.retainedPage.bind(inbox),
-      retainSearchResults: inbox.retainSearchResults.bind(inbox),
-    },
-    itemJobs: {
-      owned: items.owned.bind(items), family: items.family.bind(items),
-      seedScope: items.seedScope.bind(items),
-    },
-    selections: {
-      copy: selected.copy.bind(selected),
-    },
-    crossSeed: {
-      hasFiles: seeds.hasFiles.bind(seeds), contentRevision: seeds.contentRevision.bind(seeds),
-      attemptsForOffer: seeds.attemptsForOffer.bind(seeds),
-      optimisticRegistration: seeds.optimisticRegistration.bind(seeds),
-      hasRegistration: seeds.hasRegistration.bind(seeds), saveReceipt: seeds.saveReceipt.bind(seeds),
-      receipt: seeds.receipt.bind(seeds), reuseOwner: seeds.reuseOwner.bind(seeds),
-      seedReceipt: seeds.seedReceipt.bind(seeds),
-    },
+    ...methods(jobs, "getJobStatus", "createJob"),
+    ...methods(settings(db, guard), "getJsonState", "setJsonState"),
+    catalog: methods(catalog(db, jobs), "listAllBooks", "getBookRow"),
+    movies: methods(movies(db, guard), "targets", "target", "movie"),
+    tv: methods(tv(db, guard), "targets", "target", "entry", "activeEpisodes"),
+    retention: methods(retention(db, guard), "get"),
+    releaseInbox: methods(releaseInbox(db, guard), "ensureFeed", "entries", "retainedHighWater",
+      "retainedPage", "retainSearchResults"),
+    selections: methods(selections(db, guard), "copy"),
+    crossSeed: methods(crossSeed(db, guard), "hasFiles", "contentRevision", "attemptsForOffer",
+      "optimisticRegistration", "hasRegistration", "saveReceipt", "receipt"),
   };
 }
 type ReuseCommands = ReturnType<typeof reuseCommands>;
@@ -112,16 +82,10 @@ export type DiscoveryProviders = {
 type Providers = DiscoveryProviders;
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
-type Sync = Parameters<typeof syncIndexerFeeds>[0];
-type InboxEntry = ReturnType<ReleaseInboxRepo["entries"]>[number];
 type MatchTurn = Turn<"book_feed_match" | "movie_feed_match" | "tv_feed_match" | "torrent_reuse_feed">;
 
 type SyncTurn = Turn<"indexer_feed_sync">;
-type Scope = ReturnType<typeof pollScope>;
-export type FeedSlot = {
-  order: number;
-  inventory(scope: Scope): FeedInventory | null;
-};
+type Page<T> = (offset: number, limit: number) => Promise<{results: T[]; count: number; total: number | null}>;
 
 function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: SyncTurn) {
   const guard = jobs.writeFence(db);
@@ -140,128 +104,141 @@ function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: Syn
     movies: { hasTargets: () => movies(db, guard).hasTargets() },
     tv: { hasTargets: () => tv(db, guard).hasTargets() },
   };
-  return { db, jobs, providers, turn, guard, inbox, active, configuration, inventory };
+
+  // Only overlap keys leave the binding. A failed page discards the whole capture.
+  function poll<T>(id: string, name: string, media: FeedMedia, source: {
+    page: Page<T>;
+    pagination?: boolean;
+    key(row: T): string;
+    retain(rows: T[], now: string): void;
+    check?(): void;
+    receipt?: string;
+  }): Poll | null {
+    const key = source.receipt ?? configuration + ":" + id;
+    const receipt = turn.syncReceipts.feed(key);
+    if (receipt === "committed") return null;
+    function check() {
+      active();
+      source.check?.();
+    }
+    check();
+    const feed = turn.transaction(() => inbox.ensureFeed(id, indexerFailure(name, null, null).provider, media, new Date().toISOString()));
+    const rows: T[] = [];
+    return {
+      previousSuccessAt: feed.last_success_at, previousPollAt: feed.last_polled_at,
+      previousPollFailed: feed.last_error !== null, retryAt: feed.retry_at,
+      previousFailure: receipt && receipt.previous === feed.last_success_at
+        ? indexerFailure(name, receipt.status, receipt.retryAt) : undefined,
+      pagination: source.pagination,
+      anchors: () => inbox.boundaryKeys(feed),
+      page: provider({active: check}, async (offset: number, limit: number) => {
+        const {results, count, total} = await source.page(offset, limit);
+        rows.push(...results);
+        return {results: results.map(source.key), count, total};
+      }),
+      fail(failure) {
+        check();
+        // Keep cooldown if the following failure record cannot be committed.
+        turn.transaction(() => turn.syncReceipts.recordFeed(key, {
+          status: failure.status, retryAt: failure.retryAt, previous: feed.last_success_at,
+        }));
+        turn.transaction(() => inbox.fail(id, failure, new Date().toISOString(), feed.last_success_at));
+      },
+      commit(keys, now, gap, diagnostics) {
+        turn.transaction(() => {
+          check();
+          source.retain(rows, now);
+          inbox.succeed(id, keys[0] ?? null, gap, now, feed.head_key, keys, feed.boundary_json, diagnostics);
+          turn.syncReceipts.recordFeed(key, "committed");
+        });
+      },
+    };
+  }
+
+  return {db, guard, turn, active, inventory, providers, poll, jobs, inbox};
 }
 
-function indexers(db: Database, jobs: JobStore, providers: Providers, turn: SyncTurn, slots: readonly FeedSlot[]): Sync {
-  const scope = pollScope(db, jobs, providers, turn);
-  return { inventories: slots.flatMap(slot => slot.inventory(scope) ?? []) };
-}
+type Scope = ReturnType<typeof pollScope>;
+export type FeedSlot = {
+  order: number;
+  enabled(scope: Scope): boolean;
+  discover(scope: Scope): ReturnType<FeedInventory>;
+};
 
-export function categoryFeeds(registration: FamilyRegistration<"book" | "movie" | "tv">): FeedSlot[] {
+export function indexerSources(registration: FamilyRegistration<"book" | "movie" | "tv">): FeedSlot[] {
   return registration.formats.map(media => ({
     order: libraryFormats.indexOf(media),
-    inventory({ providers, inventory, active, jobs, turn, inbox, configuration }) {
-      // The no-argument test inventory only provides movie evidence.
-      if (!providers.indexerFeedMediaSources &&
-          (providers.indexerFeedSources ? media !== "movie" : !registration.active(inventory))) return null;
+    enabled({providers, inventory}) {
+      if (providers.indexerFeedMediaSources) return true;
+      return providers.indexerFeedSources ? media === "movie" : registration.active(inventory);
+    },
+    async discover({providers, jobs, inbox, poll}) {
+      const {sources, failure} = providers.indexerFeedMediaSources
+        ? {sources: await providers.indexerFeedMediaSources(media), failure: null}
+        : providers.indexerFeedSources ? {sources: await providers.indexerFeedSources(), failure: null}
+        : await sourceInventory(providers.getSettings(), media, "rss");
       const gateway = providers.indexerFeedGateway ?? indexerGateway;
-      return provider({active}, async () => {
-        const {sources, failure} = providers.indexerFeedMediaSources
-          ? {sources: await providers.indexerFeedMediaSources(media), failure: null}
-          : providers.indexerFeedSources ? {sources: await providers.indexerFeedSources(), failure: null}
-          : await sourceInventory(providers.getSettings(), media, "rss");
-        return { failure, feeds: sources.map(raw => (): Poll | null => {
-          const indexer: DiscoveredIndexer = { ...raw, categories: {audio: "3030", ebook: "7020", ...raw.categories} };
-          const id = feedIdentity(indexer, media);
-          const key = configuration + ":" + id;
-          const receipt = turn.syncReceipts.feed(key);
-          if (receipt === "committed") return null;
-          active();
-          const feed = turn.transaction(() => inbox.ensureFeed(id, indexerFailure(raw.name, null, null).provider, media, new Date().toISOString()));
-          // Keep retrievable URLs in this one poll. Only overlap keys leave the adapter.
-          const rows: SearchResult<LibraryFormat>[] = [];
-          return {
-            previousSuccessAt: feed.last_success_at, previousPollAt: feed.last_polled_at,
-            previousPollFailed: feed.last_error !== null, retryAt: feed.retry_at,
-            previousFailure: receipt && receipt.previous === feed.last_success_at
-              ? indexerFailure(raw.name, receipt.status, receipt.retryAt) : undefined,
-            pagination: indexer.supportsPagination,
-            anchors: () => inbox.boundaryKeys(feed),
-            page: provider({active}, async (offset: number, limit: number) => {
-              const {results, count, total} = await gateway.page(indexer, media, offset, limit);
-              rows.push(...results);
-              return {results: results.map(feedReleaseKey), count, total};
-            }),
-            fail(failure) {
-              active();
-              // Keep cooldown if the following failure record cannot be committed.
-              turn.transaction(() => turn.syncReceipts.recordFeed(key, {
-                status: failure.status, retryAt: failure.retryAt, previous: feed.last_success_at,
-              }));
-              turn.transaction(() => inbox.fail(id, failure, new Date().toISOString(), feed.last_success_at));
-            },
-            commit(keys, anchors, now, gap, diagnostics) {
-              turn.transaction(() => {
-                active();
-                const inserted = inbox.ingest(id, rows, now);
-                enqueueReleaseMatches({ createJob: jobs.createJob.bind(jobs) }, id, media, inserted);
-                inbox.succeed(id, keys[0] ?? null, gap, now, feed.head_key,
-                  boundedFeedBoundary([...keys, ...anchors]), feed.boundary_json, diagnostics);
-                turn.syncReceipts.recordFeed(key, "committed");
-              });
-            },
-          };
-        }) };
-      });
+      return {failure, feeds: sources.map(raw => () => {
+        const indexer: DiscoveredIndexer = {...raw, categories: {audio: "3030", ebook: "7020", ...raw.categories}};
+        const id = feedIdentity(indexer, media);
+        return poll<SearchResult<LibraryFormat>>(id, raw.name, media, {
+          pagination: indexer.supportsPagination, key: feedReleaseKey,
+          page: (offset, limit) => gateway.page(indexer, media, offset, limit),
+          retain(rows, now) {
+            if (rows.some(row => row.mediaType !== media)) throw Error("Mismatched feed format");
+            enqueueReleaseMatches(methods(jobs, "createJob"), id, media, inbox.ingest(id, rows, now));
+          },
+        });
+      })};
     },
   }));
 }
 
-// A recent snapshot has one complete, non-paginated page. Keep the opaque
-// offers local to that poll, just like retrievable URLs for a category feed.
-export function snapshotFeeds(registration: FamilyRegistration<"ordered">,
-  services: Pick<ItemServices, "client" | "recent">): FeedSlot[] {
+export function catalogSource(registration: FamilyRegistration<"ordered">,
+  services: Pick<ItemServices, "client" | "recent">, sources: ItemFamily["sources"]): FeedSlot {
   const {family} = registration;
-  return [{
+  return {
     order: libraryFormats.length,
-    inventory({db, jobs, inventory, active, guard, inbox, turn}) {
-      if (!registration.active(inventory)) return null;
+    enabled: ({inventory}) => registration.active(inventory),
+    async discover({db, jobs, guard, turn, inbox, poll}) {
       const clientId = services.client.id;
-      const key = "recent:" + digest(JSON.stringify([family, clientId]));
-      const check = () => {
-        active();
-        if (services.client.id !== clientId) throw Error("Feed client changed");
-      };
-      return provider({active: check}, async () => ({failure: null, feeds: [() => {
-        check();
-        if (turn.syncReceipts.feed(key) === "committed") return null;
-        const grouped = new Map<string, Selection[]>();
-        return {
-          previousSuccessAt: null, previousPollAt: null, previousPollFailed: false, retryAt: null,
-          anchors: () => [], pagination: false,
-          page: provider({active: check}, async () => {
-            const batch = await services.recent(family);
-            const results = batch.flatMap(({workId, offers}) => {
-              const rows = grouped.get(workId) ?? [];
-              for (const offer of offers) rows.push(offer);
-              grouped.set(workId, rows);
-              return offers.map(({release}) => digest(JSON.stringify([workId, release.provider, release.id])));
-            });
-            return {results, count: results.length, total: results.length};
-          }),
-          commit() {
-            turn.transaction(() => {
-              check();
-              const items = itemJobs(db, jobs), seeds = crossSeed(db, guard);
-              const intake = {
-                transaction: turn.transaction,
-                itemJobs: {
-                  family: items.family.bind(items), feedRequests: items.feedRequests.bind(items),
-                },
-                crossSeed: { reuseOwner: seeds.reuseOwner.bind(seeds) },
-                releaseInbox: { retainItemOffer: inbox.retainItemOffer.bind(inbox) },
-                createJob: jobs.createJob.bind(jobs),
-              };
-              const client = {registrations: [registration], client: {id: clientId}};
-              for (const [workId, offers] of grouped) enqueueItemMatches(intake, client, workId, offers);
-              turn.syncReceipts.recordFeed(key, "committed");
-            });
-          },
-        };
-      }]}));
+      const id = itemFeedId(family, clientId);
+      let recent: Awaited<ReturnType<ItemServices["recent"]>>;
+      return {failure: null, feeds: [() => poll<ItemListing>(id, family, `items:${family}`, {
+        receipt: id,
+        check() {
+          if (services.client.id !== clientId) throw Error("Feed client changed");
+        },
+        key: ({offer}) => itemReleaseKey(offer.release.provider, offer.release.id),
+        async page(offset, limit) {
+          recent ??= await services.recent(family);
+          turn.active();
+          return recent.page(offset, limit);
+        },
+        retain(rows, now) {
+          if (!rows.length) return;
+          const identify = identifyWorks(inbox.feedWorks(registration.storageFamily), sources);
+          const grouped = new Map<string | null, Selection[]>();
+          for (const {title, offer} of rows) {
+            const workId = identify(title);
+            const offers = grouped.get(workId) ?? [];
+            offers.push(offer);
+            grouped.set(workId, offers);
+          }
+          const intake = {
+            transaction: turn.transaction,
+            itemJobs: methods(itemJobs(db, jobs), "family", "feedRequests"),
+            crossSeed: methods(crossSeed(db, guard), "reuseOwner"),
+            releaseInbox: methods(inbox, "retainItemOffer"),
+            ...methods(jobs, "createJob"),
+          };
+          const client = {registrations: [registration], client: {id: clientId}};
+          for (const [workId, offers] of grouped)
+            enqueueItemMatches(intake, client, workId, offers, {now, family});
+        },
+      })]};
     },
-  }];
+  };
 }
 
 function entries(read: ReleaseInboxRepo["entries"], ids: number[]) {
@@ -335,33 +312,30 @@ function matchSeries(turn: BaseTurn, providers: Providers, mode: "acquire" | "jo
   return provider(turn, input => (providers.tvFeedMatcher ?? createTvFeedMatcher(providers.getSettings(), providers.modelProvider, mode))(input));
 }
 
-function videoFeed(rows: InboxEntry[], jobId: number): VideoFeed {
-  return {
-    jobId,
-    entries: rows.map(row => {
-      const { feed_id, release_key, content_key, first_seen_at } = row;
-      return { ...listing(row), feed_id, release_key, content_key, first_seen_at };
-    }),
-    offers: rows.map(({id, result}) => {
-      const {key, title, provider, sizeBytes, seeders} = releaseOfferFromResult(result);
-      return {inboxId: id, key, title, provider, sizeBytes, seeders, attributes: {attr: result.raw.attr}};
-    }),
-  };
-}
-
 type FeedTarget = {
   acquisition(id: number): { id: number; job_id: number | null; decision_json: string | null } | null;
   decision(id: number, value: unknown): void;
 };
 
-function videoQueue(records: FeedTarget, read: ReleaseInboxRepo["entries"], admit: JobStore["admit"],
-  turn: MatchTurn, rows: InboxEntry[], media: "movie" | "tv") {
+function videoFeed(inbox: ReleaseInboxRepo, jobs: JobStore, turn: MatchTurn,
+  registration: FamilyRegistration<"movie" | "tv">, records: FeedTarget) {
+  const {adapter: media} = registration;
+  const {dispatch, rows} = readFeed(inbox, jobs.createJob.bind(jobs), turn, registration);
   const offers = rows.map(({id, result}) => ({...releaseOfferFromResult(result), inboxId: id}));
-  return (id: number, reason: "upgrade" | "recovery", indexes: number[], episodes?: number[], evidence?: object) =>
+  const input: VideoFeed = {
+    jobId: turn.job.id,
+    entries: rows.map(row => {
+      const {feed_id, release_key, content_key, first_seen_at} = row;
+      return {...listing(row), feed_id, release_key, content_key, first_seen_at};
+    }),
+    offers: offers.map(({inboxId, key, title, provider, sizeBytes, seeders, attributes}) =>
+      ({inboxId, key, title, provider, sizeBytes, seeders, attributes: {attr: attributes.attr}})),
+  };
+  const queue = (id: number, reason: "upgrade" | "recovery", indexes: number[], episodes?: number[], evidence?: object) =>
     turn.transaction(() => {
-      const feedOffers = refreshFeedOffers({releaseInbox: { entries: read }}, media,
+      const feedOffers = refreshFeedOffers({releaseInbox: methods(inbox, "entries")}, media,
         indexes.map(index => offers[index]!));
-      const {shared, acquisition} = admit(media === "movie"
+      const {shared, acquisition} = jobs.admit(media === "movie"
         ? {kind: "movie", targetId: id, reason}
         : {kind: "tv", requestId: id, reason, episodes, seasons: false}).primary!;
       const row = records.acquisition(acquisition.key!)!;
@@ -371,6 +345,7 @@ function videoQueue(records: FeedTarget, read: ReleaseInboxRepo["entries"], admi
       });
       return row.job_id;
     });
+  return {input, dispatch, queue};
 }
 
 function review(db: Database, jobs: JobStore, forBook: ReturnType<typeof bookReleases>["forBook"], providers: Providers): Parameters<typeof matchBookFeed>[0]["review"] {
@@ -409,27 +384,17 @@ function memory(providers: Providers) {
 
 function reuse(source: ReuseCommands, turn: BaseTurn) {
   const demand = {
-    catalog: { getBookRow: source.catalog.getBookRow },
-    movies: { target: source.movies.target },
-    tv: { target: source.tv.target },
-    retention: { get: source.retention.get },
-    crossSeed: { hasFiles: source.crossSeed.hasFiles },
+    catalog: methods(source.catalog, "getBookRow"),
+    movies: methods(source.movies, "target"),
+    tv: methods(source.tv, "target"),
+    retention: source.retention,
+    crossSeed: methods(source.crossSeed, "hasFiles"),
   };
   const queue = {
     ...demand, transaction: turn.transaction,
-    releaseInbox: { entries: source.releaseInbox.entries },
-    selections: { copy: source.selections.copy },
-    crossSeed: {
-      hasFiles: source.crossSeed.hasFiles,
-      contentRevision: source.crossSeed.contentRevision,
-      attemptsForOffer: source.crossSeed.attemptsForOffer,
-      optimisticRegistration: source.crossSeed.optimisticRegistration,
-      hasRegistration: source.crossSeed.hasRegistration,
-      saveReceipt: source.crossSeed.saveReceipt,
-      receipt: source.crossSeed.receipt,
-    },
-    getJobStatus: source.getJobStatus,
-    createJob: (input: Parameters<Parameters<typeof queueMatchedReuse>[0]["createJob"]>[0]) => source.createJob(input),
+    releaseInbox: methods(source.releaseInbox, "entries"),
+    selections: source.selections, crossSeed: source.crossSeed,
+    ...methods(source, "getJobStatus", "createJob"),
   };
   return {
     eligible: (scope: Target["scope"]) => canReuse(demand, scope),
@@ -452,29 +417,6 @@ type Retained = {
   dependencies: Parameters<typeof discoverCrossSeeds>[0]; input: Parameters<typeof discoverCrossSeeds>[1];
 };
 
-function workCopies(source: ReuseCommands, services: Pick<ItemServices, "client">, registration: FamilyRegistration<"ordered">,
-  {sources}: Pick<ItemFamily, "sources">, turn: MatchTurn, batch: z.infer<typeof itemFeed>): Retained {
-  const client = {id: services.client.id};
-  const releaseInbox = { itemOffer: source.releaseInbox.itemOffer };
-  const listings = seedListings(sources);
-  return { dependencies: { copies: () => turn.transaction(() => admitFeedCopies({
-    releaseInbox, itemJobs: {
-      owned: source.itemJobs.owned,
-      family: source.itemJobs.family,
-      seedScope: source.itemJobs.seedScope,
-    },
-    crossSeed: {
-      reuseOwner: source.crossSeed.reuseOwner,
-      attemptsForOffer: source.crossSeed.attemptsForOffer,
-      seedReceipt: source.crossSeed.seedReceipt,
-      optimisticRegistration: source.crossSeed.optimisticRegistration,
-      hasRegistration: source.crossSeed.hasRegistration,
-      saveReceipt: source.crossSeed.saveReceipt,
-    },
-    getJobStatus: id => source.getJobStatus(id), createJob: input => source.createJob(input),
-  }, batch, {registrations: [registration], sources:listings, client})) }, input: undefined };
-}
-
 export function workFeedEvidence(db: Database, services: Pick<ItemServices, "client">,
   registration: FamilyRegistration<"ordered">, provider: Pick<ItemFamily, "sources">, turn: MatchTurn, jobs: JobStore): Evidence<JobResult> {
   const batch = z.union([workBatch, itemFeed]).parse(JSON.parse(turn.job.payload_json!));
@@ -482,8 +424,21 @@ export function workFeedEvidence(db: Database, services: Pick<ItemServices, "cli
   if (batch.family !== registration.family || items.family(batch.workId) !== registration.storageFamily)
     throw Error("Changed feed family");
   if (jobs.jobDedupeKey(turn.job.id) !== workMatchKey(batch)) throw Error("Changed feed match");
-  if (!("itemIds" in batch))
-    return evidence(discoverCrossSeeds, workCopies(reuseCommands(db, jobs), services, registration, provider, turn, batch));
+  if (!("itemIds" in batch)) {
+    const guard = jobs.writeFence(db);
+    const access = {
+      releaseInbox: methods(releaseInbox(db, guard), "itemOffer"),
+      itemJobs: methods(items, "owned", "family", "seedScope"),
+      crossSeed: methods(crossSeed(db, guard), "reuseOwner", "attemptsForOffer", "seedReceipt",
+        "optimisticRegistration", "hasRegistration", "saveReceipt"),
+      ...methods(jobs, "getJobStatus", "createJob"),
+    };
+    const client = {id: services.client.id};
+    const sources = seedListings(provider.sources);
+    return evidence(discoverCrossSeeds, {input: undefined, dependencies: {
+      copies: () => turn.transaction(() => admitFeedCopies(access, batch, {registrations: [registration], sources, client})),
+    }});
+  }
 
   const {family, workId, itemIds, releaseIds} = batch;
   const roster = new Set(itemIds);
@@ -730,18 +685,12 @@ export function movieFeedEvidence(db: Database, providers: Providers, registrati
   turn: MatchTurn, jobs: JobStore): Evidence<JobResult> {
   const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
   const films = movies(db, guard), health = releaseHealth(db, guard);
-  const { dispatch, rows } = readFeed(inbox, jobs.createJob.bind(jobs), turn, registration);
-  const queue = videoQueue({
-    acquisition: films.acquisition.bind(films), decision: films.decision.bind(films),
-  }, inbox.entries.bind(inbox), jobs.admit.bind(jobs), turn, rows, "movie");
-  return evidence(matchMovieFeed, { input: videoFeed(rows, turn.job.id), dependencies: {
+  const {input, dispatch, queue} = videoFeed(inbox, jobs, turn, registration, methods(films, "acquisition", "decision"));
+  return evidence(matchMovieFeed, { input, dependencies: {
     ...dispatch, match: matchMovies(turn, providers),
     queue: (id, reason, indexes) => queue(id, reason, indexes),
     films: {
-      targets: films.targets.bind(films),
-      target: films.target.bind(films),
-      demand: films.demand.bind(films),
-      movie: films.movie.bind(films),
+      ...methods(films, "targets", "target", "demand", "movie"),
       repairSource: id => health.currentMovieNuke(id)?.evidence.source.id,
       busy: id => !!films.currentAcquisition(id),
     },
@@ -752,16 +701,13 @@ export function tvFeedEvidence(db: Database, providers: Providers, registration:
   turn: MatchTurn, jobs: JobStore): Evidence<JobResult> {
   const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
   const shows = tv(db, guard), policy = retention(db, guard), config = settings(db, guard);
-  const { dispatch, rows } = readFeed(inbox, jobs.createJob.bind(jobs), turn, registration);
-  const queue = videoQueue({
-    acquisition: shows.acquisition.bind(shows), decision: shows.decision.bind(shows),
-  }, inbox.entries.bind(inbox), jobs.admit.bind(jobs), turn, rows, "tv");
-  return evidence(matchTvFeed, { input: videoFeed(rows, turn.job.id), dependencies: {
+  const {input, dispatch, queue} = videoFeed(inbox, jobs, turn, registration, methods(shows, "acquisition", "decision"));
+  return evidence(matchTvFeed, { input, dependencies: {
     ...dispatch, match: matchSeries(turn, providers, "acquire"),
     ...(dispatch.share && { joint: matchSeries(turn, providers, "joint") }),
     queue: (id, episodes, reason, indexes, evidence) => queue(id, reason, indexes, episodes, evidence),
     series: {
-      feedInventory: shows.feedInventory.bind(shows), entry: shows.entry.bind(shows),
+      ...methods(shows, "feedInventory", "entry"),
       promotionEnabled: id => tvSeasonPackPromotionTargets({ getJsonState: config.getJsonState.bind(config) }).has(id),
       season(...args) {
         const scope = captureTvSeasonScope({retention: { get: policy.get.bind(policy) }}, ...args);
@@ -773,13 +719,16 @@ export function tvFeedEvidence(db: Database, providers: Providers, registration:
   }});
 }
 
-export function discoveryBindings(db: Database, providers: Providers, slots: () => FeedSlot[]) {
-  // Declaration order is part of the persisted resume sequence. Providers
-  // with the same order keep the registry's stable installation order.
+export function discoveryBindings(db: Database, providers: Providers, feeds: FeedSlot[]) {
+  // Preserve persisted format order and stable registration order on ties.
+  feeds.sort((a, b) => a.order - b.order);
   return [
-    bind("indexer_feed_sync", syncIndexerFeeds, (turn, jobs) => ({
-      dependencies: indexers(db, jobs, providers, turn, slots().sort((a, b) => a.order - b.order)), input: undefined,
-    })),
+    bind("indexer_feed_sync", syncIndexerFeeds, (turn, jobs) => {
+      const scope = pollScope(db, jobs, providers, turn);
+      const inventories = feeds.flatMap(feed =>
+        feed.enabled(scope) ? [provider(scope, () => feed.discover(scope))] : []);
+      return {dependencies: {inventories}, input: undefined};
+    }),
     bind("torrent_reuse_backfill", advanceBackfill, (turn, jobs) => backfill(reuseCommands(db, jobs), providers, turn)),
   ] as const;
 }

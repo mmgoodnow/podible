@@ -7,7 +7,7 @@ import { executeSeed } from "../../src/media/seed-execution";
 import { orderedInputs } from "../../src/worker/acquisition-input";
 import { orderedCandidates } from "../../src/worker/selection";
 import { album, albumClients, itemIds, tracks, workId } from "../fixtures/album";
-import { fixture, fn, methods, policy, type workerSweep } from "./application-worker-probe";
+import { fixture, fn, methods, policy, selectionGrant, type workerSweep } from "./application-worker-probe";
 
 export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
   using f = fixture();
@@ -42,6 +42,7 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
   await sweep.run(f, {
     kind: "item_lifecycle", id: jobId!, operation: orderedInputs, input: { id, workId },
     grants: {
+      ...selectionGrant,
       phase: undefined, transaction: fn, releaseHealth: methods("isOfferBlocked"), assertOpen: fn,
       family: {
         ...policy(album.family),
@@ -49,8 +50,8 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
       },
       candidates: {
         writer: jobId, cursor: { stage: "discover", state_json: null },
-        ...methods("history", "assertPrefix", "reserve", "scope", "registration", "selection", "deferProvider"),
-        rankings: methods("read", "save"), source: methods("discover", "remember"),
+        ...methods("assertPrefix", "reserve", "registration", "selection", "deferProvider"),
+        source: methods("discover", "remember"),
       },
       inspection: { storage, client: { id: "fixture", files: fn } },
       assertDownload: fn, transfer: fn, staging: methods("stage", "staged"),
@@ -60,15 +61,15 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
     },
     inspect(d, check, hostile) {
       if (!("candidates" in d)) throw Error("Missing initial acquisition");
-      const scope = Reflect.apply(d.candidates.scope, { workId: "other" }, ["other"]);
+      const scope = Reflect.apply(d.scope, { workId: "other" }, ["other"]);
       check(scope, demand, "candidate scope");
       check(d.publication.scope(), demand, "publication scope");
       check(d.restore?.pending(), false, "pending removal");
-      const offers = orderedCandidates(d.candidates, id, scope, d.family, d.assertOpen, () => undefined);
+      const offers = orderedCandidates(d.candidates, {scope: d.scope, rankings: d.rankings, history: d.history}, id, scope, d.family, d.assertOpen, () => undefined);
       check(offers.plan.history.entries, [], "prior decisions");
       check(d.transfer(offers), methods("attach", "download"), "ordered transfer");
       if (hostile) {
-        expect(() => d.candidates.rankings.save({ acquisitionId: "other" })).toThrow("Ranking belongs to a different acquisition");
+        expect(() => d.rankings.save({ acquisitionId: "other" })).toThrow("Ranking belongs to a different acquisition");
         expect(() => d.publication.cancel()).toThrow("Publication must commit with its acknowledgement");
       }
     },

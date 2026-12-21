@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
 import { settings } from "../persistence/accounts";
@@ -12,22 +13,13 @@ import { bind } from "./binding";
 
 export function bindings(db: Database, jobs: JobStore) {
   const config = settings(db);
-  const files = assets(db, jobs);
-  const books = catalog(db, jobs);
-  const film = movies(db);
-  const shows = tv(db);
   const metrics = transferMetrics(db, jobs);
   const inventory = {
     getSettings: () => config.readSettings() ?? defaultSettings(),
-    catalog: { listAllBooks: books.listAllBooks.bind(books) },
-    assets: { editions: files.editions.bind(files), getAssetFiles: files.getAssetFiles.bind(files) },
-    movies: { targets: film.targets.bind(film), version: film.version.bind(film) },
-    tv: {
-      targets: shows.targets.bind(shows),
-      activeEpisodes: shows.activeEpisodes.bind(shows),
-      version: shows.version.bind(shows),
-      episode: shows.episode.bind(shows),
-    },
+    catalog: methods(catalog(db, jobs), "listAllBooks"),
+    assets: methods(assets(db, jobs), "editions", "getAssetFiles"),
+    movies: methods(movies(db), "targets", "version"),
+    tv: methods(tv(db), "targets", "activeEpisodes", "version", "episode"),
   };
   const { routes } = transferMetricsRouter;
   return [

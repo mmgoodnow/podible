@@ -81,7 +81,7 @@ export function admit(db:Database, command:AdmissionCommand, jobs:AdmissionJobs)
           ...qualification,independent:authority==="independent",
         });
         else if (!requiredRequest) throw Error("Missing acquisition authorization");
-        attempts.start({id,reason:grant.reason,createdAt:now,itemIds,authority,requiredRequest});
+        attempts.start({id,reason,createdAt:now,itemIds,authority,requiredRequest});
         const row = allocate();
         if (row.acquisition_id || jobs.getJobExecution(row.id)) throw Error("Conflicting admission job");
         linkJob(db,row.id,id);

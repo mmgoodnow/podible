@@ -1,9 +1,6 @@
 import { z } from "zod";
 
 export const RECOVERY_BATCH_LIMIT = 20;
-export const RECOVERY_ROW_LIMIT = 5000;
-export const RECOVERY_FILE_LIMIT = 500;
-export const RECOVERY_OPERATION_LIMIT = 256;
 const id = z.string().regex(/^[1-9]\d*$/).refine((value) => Number.isSafeInteger(Number(value)), "Unsafe ID");
 const count = z.number().int().nonnegative().safe();
 const videoKey = z.object({ namespace: z.enum(["movie-target", "tv-target"]), id }).strict();

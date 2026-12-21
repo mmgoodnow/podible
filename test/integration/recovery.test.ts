@@ -6,8 +6,7 @@ import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
-import { unlinkSync } from "node:fs";
+import { promises as fs, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
@@ -18,7 +17,7 @@ import { Database } from "bun:sqlite";
 import { RecoveryService } from "../../src/media/recovery";
 import { readMigrationCoverage } from "../../src/media/library-migration";
 import { recoveryDigest } from "../../src/media/recovery-filesystem";
-import { RECOVERY_OPERATION_LIMIT, recoveryPreviewSchema, type RecoveryKey } from "../../src/media/recovery-types";
+import { recoveryPreviewSchema, type RecoveryKey } from "../../src/media/recovery-types";
 import { testStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { defaultVideoQualityPolicy, type VideoFacts } from "@podible/video/quality";
@@ -635,19 +634,87 @@ test("writer fence never performs full inspection and has one targeted read, no 
   } finally { readSpy.mockRestore(); transactionSpy.mockRestore(); inspectSpy.mockRestore(); }
 });
 
-test("durable receipt storage has a hard operation budget and never forgets receipts to admit new commands", async () => {
+async function repairHistory(f: Awaited<ReturnType<typeof fixture>>, count: number) {
+  const movie = await f.addVersion("movies");
+  const key = f.keys[0]!;
+  await fs.unlink(movie.view!);
+  const command = f.command(key, "repair-view");
+  const result = f.service.recover(command);
+  expect(result.results[0]!.status).toBe("repaired");
+  for (let i = 1; i < count; i++) {
+    await fs.unlink(movie.view!);
+    const next = f.service.recover({ ...command, operationId: randomUUID() });
+    expect(next.results).toEqual(result.results);
+  }
+  expect(await fs.realpath(movie.view!)).toBe(movie.canonical);
+  await fs.unlink(movie.view!);
+  return { movie, command, result };
+}
+
+test("S5 recovery remains usable beyond 256 commands", async () => {
   await using f = await fixture();
   const first = f.command(f.keys[1]!, "queue-acquisition");
   const queued = f.service.recover(first);
   expect(queued.results[0]!.status).toBe("queued");
-  f.repo.jobs.transaction(() => {
-    for (let i = 1; i < RECOVERY_OPERATION_LIMIT; i++)
-      expect(f.repo.recoveryCommands.bind({...first,operationId:randomUUID()})).toBe(true);
+  const { movie } = await repairHistory(f, 255);
+  const rpc = appRouter.createCaller(rpcContext(f.repo, rpcToken(f.repo, f.user.id), { startTime: 0 })).recovery;
+  const command = f.command(f.keys[0]!, "repair-view");
+  const result = await rpc.recover(command);
+  expect(result.results[0]!.status).toBe("repaired");
+  expect(await fs.realpath(movie.view!)).toBe(movie.canonical);
+  expect(await rpc.operation({})).toEqual({ status: "recorded", command, receipts: result.results });
+  expect(await rpc.recover(first)).toEqual(queued);
+  expect(f.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(1);
+}, 30000);
+
+test("S5 historical replay cannot repeat a repair", async () => {
+  await using f = await fixture();
+  const { movie, command, result } = await repairHistory(f, 257);
+  using db = openDatabase(path.join(f.root, "app.sqlite"));
+  const service = new RecoveryService(forRecoveryService(testStores(db)));
+  const fresh = f.command(f.keys[0]!, "repair-view");
+  expect(fresh.targets).toEqual(command.targets);
+  expect(service.operation({ operationId: command.operationId })).toEqual({ status: "recorded", command, receipts: result.results });
+  expect(service.recover(command)).toEqual(result);
+  await expect(fs.lstat(movie.view!)).rejects.toMatchObject({ code: "ENOENT" });
+  const wrong = f.command(f.keys[1]!, "queue-acquisition", command.operationId);
+  expect(codes(service.recover(wrong).results[0]!)).toContain("operation-conflict");
+  expect(service.recover(fresh).results).toEqual(result.results);
+  expect(await fs.realpath(movie.view!)).toBe(movie.canonical);
+}, 30000);
+
+test("a small repair reuses unchanged ownership in a large manifest but cannot rewrite it", async () => {
+  await using f = await fixture();
+  const movie = await f.addVersion("movies");
+  const key = f.keys[0]!;
+  const root = f.roots("movies").viewRoot;
+  const marker = path.join(root, ".podible-view.json");
+  const manifest = JSON.parse(await fs.readFile(marker, "utf8"));
+  for (let i = 0; i < 5100; i++) manifest.files[`other/${i}.mkv`] = [`files/${i}.mkv`];
+  await fs.writeFile(marker, JSON.stringify(manifest));
+  const before = await fs.stat(marker);
+  expect(before.size).toBeGreaterThan(65536);
+  await fs.unlink(movie.view!);
+  const command = f.command(key, "repair-view");
+  const pending = path.join(root, ".podible-view-pending.json");
+  const { bind } = f.inputs.recoveryCommands;
+  using change = spyOn(f.inputs.recoveryCommands, "bind").mockImplementationOnce(batch => {
+    const accepted = bind(batch);
+    writeFileSync(pending, "{}");
+    return accepted;
   });
-  const result = f.service.recover(f.command(f.keys[0]!, "queue-acquisition"));
-  expect(codes(result.results[0]!)).toContain("operation-budget");
-  expect(f.service.recover(first)).toEqual(queued);
-  expect(f.repo.movies.acquisitions(f.requestedMovie.targetId)).toHaveLength(0);
+  expect(codes(f.service.recover(command).results[0]!)).toContain("stale-revision");
+  expect(change).toHaveBeenCalledTimes(1);
+  await expect(fs.lstat(movie.view!)).rejects.toMatchObject({ code: "ENOENT" });
+  await fs.unlink(pending);
+  expect(f.service.recover(command).results[0]!.status).toBe("repaired");
+  expect(await fs.realpath(movie.view!)).toBe(movie.canonical);
+  expect((await fs.stat(marker)).ino).toBe(before.ino);
+  await fs.unlink(movie.view!);
+  delete manifest.files[path.relative(root, movie.view!)];
+  await fs.writeFile(marker, JSON.stringify(manifest));
+  expect(codes(f.preview(key))).toContain("mutation-limit");
+  await expect(fs.lstat(movie.view!)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 test("mutation file limits block before holding a writer for a large selected movie", async () => {

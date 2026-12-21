@@ -8,6 +8,7 @@ import { canReuse, reusePolicy, type ReuseDemand } from "./reuse-policy";
 import { familyByStorage, type FamilyRegistration } from "./formats";
 import { selectedCopyOffer, selectedCopyId } from "./selected-copies";
 import { releaseOfferFromResult } from "./release-offer";
+import { retainedRelease } from "./release-retrieval";
 import {
   crossSeedCommandSchema, seedCommandHash,
   type CrossSeedRepo, type CrossSeedScope, type CrossSeedCommand, type CrossSeedOrigin, type CrossSeedReceipt, type SeedCommand, type SeedReceipt,
@@ -50,11 +51,15 @@ export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) 
 }
 
 export function crossSeedOffer(repo: ReuseOffers, command: Pick<CrossSeedCommand, "scope" | "releaseId" | "selectionCopyId">) {
-  if (command.selectionCopyId) return selectedCopyOffer(repo, command.scope, command.selectionCopyId);
-  if (!command.releaseId) throw new Error("Missing reuse candidate");
-  const entry = repo.releaseInbox.entries([command.releaseId])[0];
-  if (!entry || entry.result.mediaType !== command.scope.media) throw new Error("Reuse release is not a retained result for this media type");
-  return releaseOfferFromResult(entry.result);
+  const { scope, selectionCopyId, releaseId } = command;
+  const copy = selectionCopyId ? selectedCopyOffer(repo, scope, selectionCopyId) : undefined;
+  if (copy && !copy.inboxId) return copy;
+  const id = copy ? copy.inboxId : releaseId;
+  if (!id) throw new Error("Missing reuse candidate");
+  const entry = repo.releaseInbox.entries([id])[0];
+  if (!entry || entry.result.mediaType !== scope.media) throw new Error("Reuse release is not a retained result for this media type");
+  const current = releaseOfferFromResult(entry.result);
+  return copy ? retainedRelease(copy, current) : current;
 }
 
 export function queueCrossSeed(repo: MatchQueue, raw: z.input<typeof crossSeedCommandSchema>,

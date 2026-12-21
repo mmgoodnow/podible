@@ -5,7 +5,7 @@ import { assessChoice, type Family } from "./member-import";
 import type { ReleaseChoice } from "@podible/application/item-command";
 import type { ItemScope } from "@podible/engine/item";
 import { resumeRetirement, type ItemRetirement } from "../media/torrent-retirement-worker";
-import type { Intent } from "./acquisition-types";
+import type { Intent, SelectionGrant } from "./acquisition-types";
 import { admission, orderedCandidates, type Candidates } from "./selection";
 import { type orderedTransfer, orderedSettlement, BlockedRegistration, type Settlement } from "./ordered-transfer";
 import { orderedDestination, orderedPublisher, type Publication, type Staging } from "./publish-versions";
@@ -32,7 +32,7 @@ export function acquisitionInput<A,R,D,S,I,V>(repo: Parameters<typeof admission>
   };
 }
 
-export type Acquisition = Parameters<typeof admission>[0] & {
+export type Acquisition = Parameters<typeof admission>[0] & SelectionGrant & {
   family:Family;
   candidates:Candidates;
   transfer(offers:Parameters<typeof orderedTransfer>[1]):ReturnType<typeof orderedTransfer>;
@@ -64,7 +64,7 @@ export async function orderedInputs(deps:Operation, command:Command):Promise<Int
   }};
 
   const {family,candidates,phase,restore,transaction,releaseHealth} = deps;
-  const demand = candidates.scope();
+  const demand = deps.scope();
   const subject = acquisitionSubject(family,command.workId,family.sources.snapshot(demand),demand,deps.assertOpen);
   const {scope,items,assertActive} = subject;
   const assessment = {scope,family,releaseHealth,subject};
@@ -92,7 +92,9 @@ export async function orderedInputs(deps:Operation, command:Command):Promise<Int
     transaction:(write:()=>void)=>deps.transaction(write),
     close(result:OutcomeKind) { if (result === "exhausted") deps.exhausted(); },
   },async ranking() {
-    const offers = orderedCandidates(candidates,command.id,scope,family,assertActive,choice=>assessChoice(assessment,choice));
+    const {scope:readScope, rankings, history} = deps;
+    const offers = orderedCandidates(candidates,{scope:readScope, rankings, history},command.id,scope,family,assertActive,
+      choice=>assessChoice(assessment,choice));
     const {plan,current,discovery,select,guard,canReplace} = offers;
     const pinned = phase ? current()[plan.part ?? 0]! : undefined;
     const saved = pinned && {

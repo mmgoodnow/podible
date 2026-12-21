@@ -12,7 +12,7 @@ import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { album, albumIntegrations, offer, tracks, workId } from "../fixtures/album";
+import { album, albumIntegrations, offer, tracks, recentPage } from "../fixtures/album";
 import { orderedAlbumPolicy } from "../fixtures/album-family";
 import { model } from "../fixtures/model";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
@@ -204,7 +204,7 @@ export async function withPendingFeed(run: (app: Library, items: LibraryRequests
   await withLibrary(async app => {
     const { f, disc, movie, tv } = app;
     using search = spyOn(disc.clients.indexer, "search").mockResolvedValue([]);
-    using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue([{ workId, offers: [offer("original")] }]);
+    using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
     const { items } = await app.request();
     await app.drain();
     const searches = () => [search.mock.calls.length, movie.stats.searches, tv.stats.searches];

@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import type { JobStore } from "../../db/job-store";
 import { bindWatchReads } from "./streams";
 import type { Database } from "bun:sqlite";
@@ -72,20 +73,17 @@ export function bindings(db: Database, jobs: JobStore) {
   const watch = bindWatchReads(db, jobs);
   const parts = jobs.acquisitionParts;
   const status = {
-    discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    latestDiscovery: jobs.latestDiscovery.bind(jobs),
-    getJobStatus: jobs.getJobStatus.bind(jobs),
-    getJobs: jobs.getJobs.bind(jobs),
-    acquisitionParts: { requestedParts: parts.requestedParts.bind(parts) },
-    assets: { editions: assets.editions.bind(assets) },
+    ...methods(jobs, "discoveryDecision", "latestDiscovery", "getJobStatus", "getJobs"),
+    acquisitionParts: methods(parts, "requestedParts"),
+    assets: methods(assets, "editions"),
   };
   const requests = {
-    ...status, transaction: jobs.transaction.bind(jobs), admit: jobs.admit.bind(jobs),
-    catalog: { recordRequest: books.recordRequest.bind(books) },
+    ...status, ...methods(jobs, "transaction", "admit"),
+    catalog: methods(books, "recordRequest"),
   };
   const playback = {
-    assets: { getManifestationWithContainers: assets.getManifestationWithContainers.bind(assets) },
-    chapters: { analysis: chapters.analysis.bind(chapters), transcript: chapters.transcript.bind(chapters) },
+    assets: methods(assets, "getManifestationWithContainers"),
+    chapters: methods(chapters, "analysis", "transcript"),
   };
   const { routes } = bookWebRouter;
   const exists = (id: number) => () => Boolean(books.getBookRow(id));

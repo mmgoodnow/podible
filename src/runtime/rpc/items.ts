@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
 import { itemJobs } from "../persistence/jobs";
@@ -24,17 +25,10 @@ export function bindings(db: Database, queue: JobStore, itemServices?: RpcServic
   }
   const seeds = crossSeed(db, queue.writeFence(db));
   const discovery = {
-    transaction: queue.transaction.bind(queue),
-    getJobStatus: queue.getJobStatus.bind(queue),
-    createJob: queue.createJob.bind(queue),
-    itemJobs: { owned: jobs.owned.bind(jobs), seedScope: jobs.seedScope.bind(jobs), family: jobs.family.bind(jobs) },
-    crossSeed: {
-      optimisticRegistration: seeds.optimisticRegistration.bind(seeds),
-      hasRegistration: seeds.hasRegistration.bind(seeds),
-      saveReceipt: seeds.saveReceipt.bind(seeds),
-      attemptsForOffer: seeds.attemptsForOffer.bind(seeds),
-      seedReceipt: seeds.seedReceipt.bind(seeds),
-    },
+    ...methods(queue, "transaction", "getJobStatus", "createJob"),
+    itemJobs: methods(jobs, "owned", "seedScope", "family"),
+    crossSeed: methods(seeds, "optimisticRegistration", "hasRegistration", "saveReceipt", "attemptsForOffer",
+        "seedReceipt"),
   };
   const { routes } = itemsRouter;
   const ownedProvider = (userId: number) => (id: string) => {

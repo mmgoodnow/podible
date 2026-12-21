@@ -1,22 +1,23 @@
-import type { RegistrationCache } from "../db/registration-cache";
+import type { RegistrationCache, RegistrationCacheRef } from "../db/registration-cache";
 import { providerStep, type ProviderContext } from "@podible/application/providers";
 import { refreshFeedOffer } from "./feed-offers";
 import type { MetainfoFetcher, ReleaseOffer, ReleaseSearch } from "./offers";
 import { MetainfoHttpError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
 import type { DownloadLocation } from "./torrent-client";
-import type { RegistrationCacheRef } from "../db/registration-cache";
 
-// Refresh inside each attempt, never outside a durable wait. Only checkpoint
-// the descriptor, not an expiring URL or credentials from the refreshed offer.
-export async function retrieveRelease(offer: ReleaseOffer, refresh: () => ReleaseOffer, fetch: MetainfoFetcher) {
-  const current = refresh();
-  if (current.key !== offer.key) throw new Error("Release changed identity");
-  return Buffer.from(await fetch(current)).toString("base64");
+function sameRelease(a: ReleaseOffer, b: ReleaseOffer) {
+  return a.key === b.key && a.provider === b.provider && a.infoHash === b.infoHash &&
+    a.sizeBytes === b.sizeBytes && a.title === b.title;
 }
 
-export function readRelease(encoded: string | Uint8Array, expected?: string | null) {
-  const metainfo = typeof encoded === "string" ? Buffer.from(encoded, "base64") : encoded;
+// A retained listing can rotate its URL, not the reviewed identity or tracker attributes.
+export function retainedRelease(offer: ReleaseOffer, current: ReleaseOffer) {
+  if (!sameRelease(offer, current)) throw new Error("Release changed identity");
+  return { ...offer, url: current.url };
+}
+
+export function readRelease(metainfo: Uint8Array, expected?: string | null) {
   return { metainfo, metadata: inspectMetainfo(metainfo, expected) };
 }
 
@@ -36,7 +37,7 @@ export async function downloadDescriptor(
   const { offer } = release;
   const bytes = await providerStep(ctx, async () => {
     try {
-      return await retrieveRelease(offer, () => refreshFeedOffer(ctx.repo, media, offer), fetch);
+      return await fetch(retainedRelease(offer, refreshFeedOffer(ctx.repo, media, offer)));
     } catch (error) {
       // Only the transport URL can change. Never substitute another release
       // or mistake a rate limit for an expired link.
@@ -44,12 +45,11 @@ export async function downloadDescriptor(
           !(error instanceof MetainfoHttpError) || ![403, 404, 410].includes(error.status)) throw error;
       ctx.assertOperationActive?.();
       const { offers } = await rediscover();
-      const fresh = offers.find(o => o.key === offer.key && o.provider === offer.provider &&
-        o.infoHash === offer.infoHash && o.sizeBytes === offer.sizeBytes && o.title === offer.title && o.url !== offer.url);
+      const fresh = offers.find(o => sameRelease(offer, o) && o.url !== offer.url);
       if (!fresh) throw error;
       ctx.assertOperationActive?.();
-      return retrieveRelease(offer, () => ({...offer, url:fresh.url}), fetch);
+      return fetch(retainedRelease(offer, fresh));
     }
   });
-  return readRelease(bytes);
+  return readRelease(bytes, offer.infoHash);
 }

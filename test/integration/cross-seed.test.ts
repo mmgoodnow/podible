@@ -45,21 +45,16 @@ test.each(["http", "network", "inventory"])("detached Activity explains a failed
       await fs.rename(f.canonical, f.canonical + ".old");
       await fs.symlink(f.canonical + ".old", f.canonical);
     } else f.adapters.fetchMetainfo = async () => {
-      throw scenario === "http" ? new MetainfoHttpError(429, 5000) : new Error("private podible:metainfo-http:429");
+      throw scenario === "http" ? new MetainfoHttpError(401, 5000) : new Error("private podible:metainfo-http:429");
     };
     const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
     f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(jobId);
     const tick = operationDispatcher(f.ctx);
-    if (scenario === "http") {
-      await tick();
-      expect(f.repo.jobs.activityReuseFailure(jobId)).toBeNull();
-      f.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(f.repo.jobs.getJobExecution(jobId)!.run_id);
-    }
     await expect(tick()).rejects.toThrow();
     const reopened = testStores(f.db);
     expect(reopened.jobs.getJob(jobId)?.error).not.toContain("private");
     expect(reopened.jobs.activityReuseFailure(jobId)).toEqual(scenario === "inventory" ? { stage: "inventory" }
-      : { stage: "metainfo", httpStatus: scenario === "http" ? 429 : null });
+      : { stage: "metainfo", httpStatus: scenario === "http" ? 401 : null });
     reopened.jobs.retryJob(jobId);
     expect(reopened.jobs.activityReuseFailure(jobId)).toBeNull();
     expect(f.counts().adds).toBe(0);
@@ -196,7 +191,7 @@ test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cool
   } finally { await f.cleanup(); }
 });
 
-test.each([false, true])("a proxy 429 parks reuse before one new attempt; recovered=%s", async recovered => {
+test.each([false, true])("a proxy 429 parks reuse until recovery or a configuration failure; recovered=%s", async recovered => {
   const f = await fixture("abcdefgh", "different");
   try {
     const calls: number[] = [];
@@ -212,7 +207,8 @@ test.each([false, true])("a proxy 429 parks reuse before one new attempt; recove
         const original = f.repo.releaseInbox.entries([f.command.releaseId!])[0]!;
         f.repo.releaseInbox.ingest("reuse-fixture", [{ ...original.result, url: rotated }], new Date().toISOString());
       }
-      if (calls.length === 1 || (!recovered && calls.length === 2)) throw new MetainfoHttpError(429, 150);
+      if (calls.length === 1) throw new MetainfoHttpError(429, 150);
+      if (!recovered && calls.length === 2) throw new MetainfoHttpError(401, 0);
       return f.metainfo;
     };
     const result = await execute(f, undefined, !recovered);
@@ -221,7 +217,7 @@ test.each([false, true])("a proxy 429 parks reuse before one new attempt; recove
     expect(calls[1]! - calls[0]!).toBeGreaterThanOrEqual(140);
     if (recovered) expect(result.outcome?.kind).toBe("skipped");
     else {
-      expect(f.repo.jobs.activityReuseFailure(result.jobId)).toEqual({ stage: "metainfo", httpStatus: 429 });
+      expect(f.repo.jobs.activityReuseFailure(result.jobId)).toEqual({ stage: "metainfo", httpStatus: 401 });
       f.repo.jobs.retryJob(result.jobId);
       expect((await execute(f, result)).outcome?.kind).toBe("skipped");
       expect(calls).toHaveLength(3);

@@ -1,7 +1,7 @@
 import bencode from "bencode";
 import { expect, test } from "bun:test";
 import { nextProviderDelay, providerDelay } from "@podible/application/providers";
-import { readRelease, retrieveRelease } from "../../src/media/release-retrieval";
+import { readRelease, retainedRelease } from "../../src/media/release-retrieval";
 
 test("alternatives use the first usable deadline, not a one-hour retry loop", () => {
   const now = Date.now();
@@ -12,13 +12,12 @@ test("alternatives use the first usable deadline, not a one-hour retry loop", ()
   expect(providerDelay(-1)).toBe(1000);
 });
 
-test("a fresh URL is used only for the same release", async () => {
+test("a fresh URL is used only for the same release", () => {
   const offer: import("../../src/media/offers").ReleaseOffer = { key: "a", provider: "p", title: "test", infoHash: null, sizeBytes: null, seeders: null, url: "old", attributes: {} };
-  const fetched: string[] = [];
-  const fetch = async (current: typeof offer) => { fetched.push(current.url); return Uint8Array.of(1); };
-  expect(await retrieveRelease(offer, () => ({ ...offer, url: "new" }), fetch)).toBe("AQ==");
-  await expect(retrieveRelease(offer, () => ({ ...offer, key: "b" }), fetch)).rejects.toThrow("identity");
-  expect(fetched).toEqual(["new"]);
+  const fresh = { ...offer, url: "new", attributes: { guid: "other" } };
+  expect(retainedRelease(offer, fresh)).toEqual({ ...offer, url: "new" });
+  for (const change of [{ key: "b" }, { title: "other" }, { sizeBytes: 10 }, { provider: "other" }, { infoHash: "other" }])
+    expect(() => retainedRelease(offer, { ...fresh, ...change })).toThrow("identity");
 });
 
 test("a pinned release rejects substituted bytes before registration", () => {

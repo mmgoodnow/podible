@@ -887,13 +887,15 @@ test("TV uses verified byte requirements, rejecting a pack that cannot fit befor
     s.fixture.addPack("capacity-fallback", ["tvdb:201"]);
     const fetch = s.fixture.services.fetchMetainfo;
     const length = 1024 ** 5;
-    s.fixture.services.fetchMetainfo = offer => offer.key === tooLarge.key
-      ? Promise.resolve(bencode.encode({ info: { name: "enormous.mkv", length, "piece length": length, pieces: Buffer.alloc(20) } }))
-      : fetch(offer);
+    const descriptor = bencode.encode({ info: { name: "enormous.mkv", length, "piece length": length, pieces: Buffer.alloc(20) } });
+    tooLarge.infoHash = inspectMetainfo(descriptor).infoHash;
+    s.fixture.services.fetchMetainfo = async offer => offer.key === tooLarge.key ? descriptor : fetch(offer);
     const acquisition = s.enqueue();
     await acquireTv(s.context, s.repo.jobs.getJob(acquisition.job_id!)!, s.fixture.services);
     expect(s.fixture.sourceAdds).toBe(1);
     expect(s.repo.tv.downloads(s.request.targetId).map(download => download.offer_key)).toEqual(["capacity-fallback"]);
+    expect(s.repo.activityReads.decisions([acquisition.job_id!]).get(acquisition.job_id!))
+      .toContainEqual(expect.objectContaining({ reason: "capacity", outcome: "next" }));
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
   } finally { await s.close(); }
 });
@@ -2737,10 +2739,11 @@ test("archive-only TV metainfo is rejected before snatch and its durable exclusi
 test("archive-only TV searches finish bounded without downloads or periodic recovery jobs", async () => {
   const s = await setup(["tvdb:201"]);
   try {
-    s.fixture.addRelease("archive-only", ["tvdb:201"]);
+    const archive = s.fixture.addRelease("archive-only", ["tvdb:201"]);
     const bytes = Buffer.from("synthetic archive bytes");
     const metainfo = bencode.encode({ info: { name: "scene.rar", length: bytes.length,
       "piece length": 16384, pieces: createHash("sha1").update(bytes).digest() } });
+    archive.infoHash = inspectMetainfo(metainfo).infoHash;
     s.fixture.services.fetchMetainfo = async () => metainfo;
     const acquisition = s.enqueue();
     await acquireTv(s.context, s.repo.jobs.getJob(acquisition.job_id!)!, s.fixture.services);

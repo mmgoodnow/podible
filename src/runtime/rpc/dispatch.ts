@@ -31,7 +31,7 @@ import { bindings as items } from "./items";
 import { bindings as jobRoutes } from "./jobs";
 import { bindings as library } from "./library";
 import { bindings as movieDualWrite } from "./movie-dual-write";
-import { bindings as movieShadow } from "./movie-shadow";
+import { bindings as shadow } from "./shadow";
 import { bindings as movies } from "./movies";
 import { bindings as notifications } from "./notifications";
 import { bindings as openlibrary } from "./openlibrary";
@@ -45,7 +45,6 @@ import { bindings as torrentRetirement } from "./torrent-retirement";
 import { bindings as transferMetrics } from "./transfer-metrics";
 import { bindings as tv } from "./tv";
 import { bindings as tvRetention } from "./tv-retention";
-import { bindings as tvShadow } from "./tv-shadow";
 
 export type RpcProviders = {
   "admin-web"?: Parameters<typeof adminWeb>[3];
@@ -77,7 +76,7 @@ function registry(db: Database, jobs: JobStore, services: RpcServices, providers
     ...jobRoutes(db, jobs),
     ...library(db, jobs, bookTorrentClient, itemServices),
     ...movieDualWrite(db, jobs, itemServices),
-    ...movieShadow(db, jobs),
+    ...shadow(db, jobs),
     ...movies(db, jobs, movieServices, itemServices),
     ...notifications(db, jobs),
     ...openlibrary(db, jobs),
@@ -86,7 +85,6 @@ function registry(db: Database, jobs: JobStore, services: RpcServices, providers
     ...settings(db, jobs),
     ...system(db, jobs, startTime),
     ...transferMetrics(db, jobs),
-    ...tvShadow(db, jobs),
     ...adminWeb(db, jobs, bookTorrentClient, providers["admin-web"]),
     ...catalog(db, jobs, movieServices, providers.catalog, itemServices),
     ...retention(db, jobs, providers.retention),

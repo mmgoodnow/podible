@@ -23,6 +23,21 @@ export function availableEpisodes(db: Database, binding: FamilyIdentity<"tv"> = 
   return sql`(SELECT target_id,entry_id,episode_id,version AS version_id FROM ${verifiedSelection(db, binding)})`;
 }
 
+// Demand is independent of publication. Only the special-selection exclusion
+// needs to know about competing demand, never who holds it.
+export function episodeDemand(db: Database, userId: number, keys: string[]) {
+  const rows = typedAll(db, sql<{ key: string; mine: number }>`
+    SELECT DISTINCT e.episode_key AS key, r.user_id IS ${userId} AS mine
+    FROM json_each(${JSON.stringify(keys)}) keys JOIN tv_episodes e ON e.episode_key=keys.value
+    JOIN ${sql.raw(requestReads.wanted)} w ON w.episode_id=e.id
+    JOIN ${sql.raw(requestReads.tvClaims)} r ON r.id=w.request_id
+    LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(r.target_id AS TEXT)
+    WHERE p.desired_presence IS NOT 'evicted'`);
+  const mine = new Set<string>(), others = new Set<string>();
+  for (const row of rows) (row.mine ? mine : others).add(row.key);
+  return { mine, others };
+}
+
 // Start at the claim, never at the pack. A handoff releases a reservation
 // without deleting its history. A newer sibling job is not a retry of this item.
 export function tvClaimItems(db: Database, binding?: FamilyIdentity<"tv">) {

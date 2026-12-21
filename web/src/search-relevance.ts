@@ -1,4 +1,5 @@
 export type SearchMedia = "book" | "movie" | "tv";
+export type LibraryFilter = "all" | "books" | "movies" | "tv";
 
 type SearchTitle = {
   title: string;

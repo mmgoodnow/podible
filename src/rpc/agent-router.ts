@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminQuery } from "./framework";
 import {
   emptyParamsSchema,
   importInspectionFileSchema,
@@ -15,11 +15,8 @@ import {
 
 export const agentRouter = defineRouter({
   search: defineRouter({
-    plan: defineMethod({
-      auth: "admin",
-      readOnly: true,
-      summary: "Run search selection planning (deterministic/agent) without snatching.",
-      paramsSchema: emptyParamsSchema.extend({
+    plan: defineMethod(adminQuery, "Run search selection planning (deterministic/agent) without snatching.",
+      emptyParamsSchema.extend({
         query: nonEmptyStringSchema,
         media: mediaSchema,
         bookId: optionalPositiveIntSchema,
@@ -27,31 +24,28 @@ export const agentRouter = defineRouter({
         priorFailure: optionalBooleanSchema,
         rejectedUrls: optionalStringArraySchema,
       }),
-      resultSchema: z.object({
+      z.object({
         resultCount: z.number().int().nonnegative(),
         decision: searchSelectionDecisionSchema,
-      }),
-    }),
+      })
+    ),
   }),
 
   import: defineRouter({
-    plan: defineMethod({
-      auth: "admin",
-      readOnly: true,
-      summary: "Run import-file selection planning (deterministic/agent) without importing.",
-      paramsSchema: emptyParamsSchema.extend({
+    plan: defineMethod(adminQuery, "Run import-file selection planning (deterministic/agent) without importing.",
+      emptyParamsSchema.extend({
         path: nonEmptyStringSchema,
         mediaType: mediaSchema,
         bookId: optionalPositiveIntSchema,
         forceAgent: optionalBooleanSchema,
         priorFailure: optionalBooleanSchema,
       }),
-      resultSchema: z.object({
+      z.object({
         path: z.string(),
         fileCount: z.number().int().nonnegative(),
         files: z.array(importInspectionFileSchema),
         decision: manualImportSelectionDecisionSchema,
-      }),
-    }),
+      })
+    ),
   }),
 });

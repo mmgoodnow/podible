@@ -7,7 +7,7 @@ import { searchReleases, snatchGroup, snatchRelease } from "../../application/se
 import { runSearch } from "../../library/service";
 import { queueBookSelection } from "../../media/book-selection";
 import { searchRouter, snatchRouter } from "../../rpc/search-router";
-import { bindPrivate } from "./binding";
+import { bindFields, bindPrivate } from "./binding";
 
 export function bindings(db: Database, jobs: JobStore) {
   const config = settings(db);
@@ -26,27 +26,19 @@ export function bindings(db: Database, jobs: JobStore) {
         present: () => ({ results }),
       };
     }),
-    bindPrivate(snatchRouter.routes.create, snatchRelease, (_, part) => {
-      const { bookId, mediaType, manifestationId, sequenceInManifestation } = part;
+    bindFields(snatchRouter.routes.create, snatchRelease, ["manifestationId", "sequenceInManifestation"], (_, part) => {
+      const { bookId, mediaType } = part;
       return {
-        input: { manifestationId, sequenceInManifestation },
-        dependencies: {
-          enqueuePart: destination => queueBookSelection(selection, {
-            bookId, mediaType, manifestationId: destination.manifestationId,
-            sequenceInManifestation: destination.sequenceInManifestation, parts: [part],
-          }),
-        },
-        present: result => result,
+        enqueuePart: destination => queueBookSelection(selection, {
+          bookId, mediaType, manifestationId: destination.manifestationId,
+          sequenceInManifestation: destination.sequenceInManifestation, parts: [part],
+        }),
       };
     }),
-    bindPrivate(snatchRouter.routes.createGroup, snatchGroup, (_, { bookId, mediaType, manifestation, releases }) => ({
-      input: { manifestation },
-      dependencies: {
-        enqueueGroup: edition => queueBookSelection(selection, {
-          bookId, mediaType, manifestation: { label: edition.label, editionNote: edition.editionNote }, parts: releases,
-        }),
-      },
-      present: result => result,
+    bindFields(snatchRouter.routes.createGroup, snatchGroup, ["manifestation"], (_, { bookId, mediaType, releases }) => ({
+      enqueueGroup: edition => queueBookSelection(selection, {
+        bookId, mediaType, manifestation: { label: edition.label, editionNote: edition.editionNote }, parts: releases,
+      }),
     })),
   ];
 }

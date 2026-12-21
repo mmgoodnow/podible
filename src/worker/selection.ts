@@ -1,3 +1,4 @@
+import type { SelectionGrant } from "./acquisition-types";
 import type { SyncTransactionCallback } from "../db-transaction";
 import type { RankingStore } from "@podible/lifecycle/rankings";
 import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
@@ -135,7 +136,7 @@ export function incumbents(scope: ItemScope) {
 
 export function checkBaseline(scope: ItemScope, expected: Baseline) {
   if (JSON.stringify(incumbents(scope)) !== JSON.stringify(expected) ||
-      scope.items.some(item => (scope.action === "initial") !== (item.active === null)))
+      scope.items.some(item => (scope.action !== "upgrade") !== (item.active === null)))
     throw new Error("Candidate comparison baseline changed");
 }
 
@@ -191,11 +192,8 @@ export function restorePlan(rankings: Pick<RankingStore,"read">, assertPrefix:Pr
 export type Candidates = {
   writer:number;
   cursor:Checkpoint;
-  history():CandidateHistory;
-  rankings:Pick<RankingStore,"read"|"save">;
   assertPrefix:Prefix;
   reserve(parts:Selection[],index:number,group?:Group):void;
-  scope():ItemScope;
   registration(value:{v:3;rankingId:string;part?:number}):void;
   selection(value:{v:3;rankingId:string}):void;
   deferProvider(delay:number):never;
@@ -204,10 +202,10 @@ export type Candidates = {
     remember(scope:ItemScope,part:Selection,copies:Selection[]):void;
   };
 };
-export function orderedCandidates(deps: Candidates,acquisitionId:string,scope:ItemScope,family:Parameters<typeof rankOffers>[1],
+export function orderedCandidates(deps: Candidates, selectionGrant: SelectionGrant, acquisitionId:string,scope:ItemScope,family:Parameters<typeof rankOffers>[1],
   active:()=>void, assess:(choice:ReleaseChoice)=>RejectedRelease|undefined) {
   const {writer,source,cursor:claim} = deps;
-  const history = deps.history();
+  const history = selectionGrant.history();
   const copies = new Map<string,Selection[]>();
   const search = (first:number,distinct?:Distinct) => searchRanked({assertOperationActive:active,deferProvider:deps.deferProvider},{
     probe:!!distinct,
@@ -222,17 +220,17 @@ export function orderedCandidates(deps: Candidates,acquisitionId:string,scope:It
     review:async offers => ({selections:rankOffers(scope,family,offers,history,first,distinct)}),
   });
   const plan:Plan = claim.stage !== "discover" || claim.state_json !== null || history.checkpoint || history.entries.length
-    ? restorePlan(deps.rankings,deps.assertPrefix,acquisitionId,claim,writer,history)
+    ? restorePlan(selectionGrant.rankings,deps.assertPrefix,acquisitionId,claim,writer,history)
     : {history,baseline:incumbents(scope),attempts:[],first:0,position:0};
   const {baseline} = plan;
   const checkpoint = selectionCheckpoint(history,baseline);
   const current = () => plan.attempts[plan.position]!.parts;
   function guard() {
     active();
-    checkBaseline(deps.scope(),baseline);
+    checkBaseline(selectionGrant.scope(),baseline);
   }
   guard();
-  const reserve = itemRankings.reserve(deps.rankings,acquisitionId,checkpoint);
+  const reserve = itemRankings.reserve(selectionGrant.rankings,acquisitionId,checkpoint);
   const page = reviewedPage<ReleaseChoice,number,ReleaseChoice>({
     initial:plan,discovery:{attempt:n=>n},position:n=>n,
     probe:probeReplacement,checkpoint,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,

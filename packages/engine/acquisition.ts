@@ -1,6 +1,6 @@
 import { resolveReleaseIndexes } from "./rules";
 import type { FileRecord, Listing, Inspection as Assessment } from "./item";
-import { itemKey, itemScope, type ItemPolicy, type ItemScope, type PolicyEvidence, type LibraryItemRef } from "./item";
+import { itemKey, type ItemPolicy, type ItemScope, type PolicyEvidence, type LibraryItemRef } from "./item";
 import { type Choice, type Member, type replacementAvailable, remainingPositions, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
 
 // These are in-memory transitions, not new journal entries. An exception (including
@@ -71,22 +71,19 @@ export type RejectionPolicy = {
 // versions and demand; catalog metadata cannot grant a writer extra items.
 export function acquisitionSubject<P extends ItemPolicy<PolicyEvidence>>(
   family:P, catalogId:string|number, evidence:Parameters<P["catalog"]>[1],
-  demand:ItemScope | ItemScope["action"], assertActive:()=>void,
+  scope:ItemScope, assertActive:()=>void,
 ) {
   const work = family.catalog(catalogId,evidence);
-  const scope = itemScope(work,typeof demand === "string" ? demand : demand.action);
-  if (typeof demand !== "string") {
-    if (work.workId !== demand.workId || work.items.length !== demand.items.length)
-      throw Error("Catalog scope no longer matches demand");
-    scope.items = scope.items.map((item,i) => {
-      const saved = demand.items[i]!;
-      if (item.id !== saved.id || item.format !== saved.format || item.policyKey !== saved.policyKey)
-        throw Error("Catalog item no longer matches demand");
-      return {...item,wanted:saved.wanted,active:saved.active,files:saved.files};
-    });
-  }
+  if (work.workId !== scope.workId || work.items.length !== scope.items.length)
+    throw Error("Catalog scope no longer matches demand");
   const byId = new Map(scope.items.map(item=>[item.id,item]));
-  const items = scope.items.map(item=>item.id);
+  const items = work.items.map(({id,format,policyKey}, index) => {
+    const saved = scope.items[index]!;
+    if (saved.id !== id || saved.format !== format || saved.policyKey !== policyKey ||
+        typeof saved.wanted !== "boolean" || (saved.active === null) !== !saved.files.length)
+      throw Error("Catalog item no longer matches demand");
+    return id;
+  });
   function member(id:string) {
     const item = byId.get(id);
     if (!item) throw Error("Unknown acquisition item");

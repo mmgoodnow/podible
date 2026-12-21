@@ -1,6 +1,7 @@
+import { methods } from "@podible/application/capabilities";
 import { withdrawal } from "./video-inputs";
 import type { JobStore } from "../../db/job-store";
-import { readTvClaims } from "../../db/lifecycle/publication-reads";
+import { episodeDemand, readTvClaims } from "../../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import type { FamilyIdentity } from "@podible/application/formats";
 import { settings as configuration } from "../persistence/accounts";
@@ -44,17 +45,12 @@ function progressReads(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv
   const presence = retention(db);
   return {
     getJobs: jobs.getJobs.bind(jobs),
-    retention: { get: presence.get.bind(presence) },
+    retention: methods(presence, "get"),
     tv: {
-      target: tv.target.bind(tv),
-      entry: tv.entry.bind(tv),
+      ...methods(tv, "target", "entry"),
       claims: (requests: TvRequest[]) => readTvClaims(db, { requestIds: requests.map(r => r.id) }, binding),
-      acquisitions: tv.acquisitions.bind(tv),
-      requestHistory: tv.requestHistory.bind(tv),
-      events: tv.events.bind(tv),
-      origins: tv.origins.bind(tv),
-      requestDownloadObservations: tv.requestDownloadObservations.bind(tv),
-      publishingEpisodeIds: tv.publishingEpisodeIds.bind(tv),
+      ...methods(tv, "acquisitions", "requestHistory", "events", "origins",
+        "requestDownloadObservations", "publishingEpisodeIds"),
     },
   };
 }
@@ -125,31 +121,22 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
   const config = configuration(db, beforeWrite);
   const presence = retention(db, beforeWrite);
   const seasons = tvRetention(db, beforeWrite);
-  const tests = testRequests(db, jobs);
   const removal = withdrawal(db, jobs);
   const progress = () => progressReads(db, jobs, viewerIdentity(itemServices, "tv"));
   const intent = {
     transaction: jobs.transaction.bind(jobs),
-    retention: { get: presence.get.bind(presence), request: presence.request.bind(presence) },
+    retention: methods(presence, "get", "request"),
   };
   const selection = (binding: FamilyIdentity<"tv">) => ({
     ...intent, admit: jobs.admit.bind(jobs),
-    tvRetention: { restoreDemand: seasons.restoreDemand.bind(seasons) },
+    tvRetention: methods(seasons, "restoreDemand"),
     getSettings: config.ensureSettings.bind(config),
-    testRequests: { mark: tests.mark.bind(tests), adopt: tests.adopt.bind(tests) },
+    testRequests: methods(testRequests(db, jobs), "mark", "adopt"),
     tv: {
       entries: tv.entries.bind(tv),
       publishedEpisodeKeys: (keys: Iterable<string>) => tv.publishedEpisodeKeys(keys, binding),
-      requestedEpisodeKeys: tv.requestedEpisodeKeys.bind(tv),
-      requests: tv.requests.bind(tv),
-      requestById: tv.requestById.bind(tv),
-      requestedEpisodes: tv.requestedEpisodes.bind(tv),
-      wantedEpisodeIds: tv.wantedEpisodeIds.bind(tv),
-      target: tv.target.bind(tv),
-      entry: tv.entry.bind(tv),
-      recordSelection: tv.recordSelection.bind(tv),
-      claimGeneration: tv.claimGeneration.bind(tv),
-      missingEpisodes: tv.missingEpisodes.bind(tv),
+      ...methods(tv, "requestedEpisodeKeys", "requests", "requestById", "requestedEpisodes",
+        "wantedEpisodeIds", "target", "entry", "recordSelection", "claimGeneration", "missingEpisodes"),
     },
   });
   const { routes } = tvRouter;
@@ -204,7 +191,7 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
           };
         }),
         published: keys => tv.publishedEpisodeKeys(keys, binding),
-        requested: keys => tv.requestedEpisodeKeys(keys),
+        requested: keys => episodeDemand(db, userId, keys),
       };
     }),
     bind(routes.request, operations.requestTv, ({ userId }) => ({

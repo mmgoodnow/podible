@@ -13,16 +13,20 @@ export function validMutationOrigin(request: Request) {
   return (origin === null || origin === external.origin) && request.headers.get("sec-fetch-site") !== "cross-site";
 }
 
-type MethodConfig<P extends ZodType, R extends ZodType, A extends RpcAuthLevel, Read extends boolean> = {
-  auth: A;
-  readOnly?: Read;
-  summary: string;
-  paramsSchema: P;
-  resultSchema: R;
-};
+export const publicQuery = Object.freeze({ auth: "public", readOnly: true } as const);
+export const publicMutation = Object.freeze({ auth: "public", readOnly: false } as const);
+export const userQuery = Object.freeze({ auth: "user", readOnly: true } as const);
+export const userMutation = Object.freeze({ auth: "user", readOnly: false } as const);
+export const adminQuery = Object.freeze({ auth: "admin", readOnly: true } as const);
+export const adminMutation = Object.freeze({ auth: "admin", readOnly: false } as const);
 
-export type RpcMethodDefinition<TParams = unknown, TResult = unknown> =
-  Readonly<MethodConfig<ZodType<TParams>, ZodType<TResult>, RpcAuthLevel, boolean> & { kind: "method"; readOnly: boolean }>;
+type RpcAccessPolicy = { auth: RpcAuthLevel; readOnly: boolean };
+export type RpcMethodDefinition<TParams = unknown, TResult = unknown> = Readonly<RpcAccessPolicy & {
+  kind: "method";
+  summary: string;
+  paramsSchema: ZodType<TParams>;
+  resultSchema: ZodType<TResult>;
+}>;
 
 export interface RpcRouterDefinition<
   TRoutes extends Record<string, RpcNode> = Record<string, RpcNode>,
@@ -33,16 +37,12 @@ export interface RpcRouterDefinition<
 
 export type RpcNode = RpcMethodDefinition<any, any> | RpcRouterDefinition;
 
-// Keep the declared access mode available to typed transports. Omission means a write.
-export function defineMethod<P extends ZodType, R extends ZodType, const A extends RpcAuthLevel, const Read extends boolean = false>(
-  config: MethodConfig<P, R, A, Read>,
-): Readonly<MethodConfig<P, R, A, Read> & { kind: "method"; readOnly: Read }> {
-  const { auth, summary, paramsSchema, resultSchema } = config;
-  if ("handler" in config) throw new Error("RPC declarations cannot contain handlers");
-  return Object.freeze({
-    kind: "method" as const, auth, summary, paramsSchema, resultSchema,
-    readOnly: (config.readOnly ?? false) as Read,
-  });
+// Preserve the literal operation kind and both concrete schemas for typed transports.
+export function defineMethod<const A extends RpcAccessPolicy, P extends ZodType, R extends ZodType>(
+  access: A, summary: string, paramsSchema: P, resultSchema: R,
+) {
+  if ("handler" in access) throw new Error("RPC declarations cannot contain handlers");
+  return Object.freeze({ ...access, kind: "method" as const, summary, paramsSchema, resultSchema });
 }
 
 export function defineRouter<const TRoutes extends Record<string, RpcNode>>(
@@ -75,32 +75,23 @@ export function parseMethodParams<TParams>(
   method: RpcMethodDefinition<TParams>,
   rawParams: Record<string, unknown>,
 ): TParams {
-  try {
-    return method.paramsSchema.parse(rawParams);
-  } catch (error) {
-    if (error instanceof ZodError) {
-      const issue = error.issues[0];
-      throw new RpcError(-32602, issue?.message || "Invalid params", {
-        issues: error.issues.map((entry) => ({
-          path: entry.path.join("."),
-          message: entry.message,
-        })),
-      });
-    }
-    throw error;
-  }
+  return parseSchema(method.paramsSchema, rawParams, -32602, "Invalid params");
 }
 
 export function parseMethodResult<TResult>(
   method: RpcMethodDefinition<any, TResult>,
   rawResult: unknown,
 ): TResult {
+  return parseSchema(method.resultSchema, rawResult, -32603, "Invalid result");
+}
+
+function parseSchema<T>(schema: ZodType<T>, raw: unknown, code: number, fallback: string): T {
   try {
-    return method.resultSchema.parse(rawResult);
+    return schema.parse(raw);
   } catch (error) {
     if (error instanceof ZodError) {
       const issue = error.issues[0];
-      throw new RpcError(-32603, issue?.message || "Invalid result", {
+      throw new RpcError(code, issue?.message || fallback, {
         issues: error.issues.map((entry) => ({
           path: entry.path.join("."),
           message: entry.message,

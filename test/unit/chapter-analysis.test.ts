@@ -1,5 +1,5 @@
 import {
-  forChapterQueue, forGetBookTranscriptStatus, forRequestBookTranscription, forTranscriptReads,
+  forBuildManifestationChapters, forChapterQueue, forGetBookTranscriptStatus, forRequestBookTranscription, forTranscriptReads,
 } from "../fixtures/inputs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -24,7 +24,7 @@ import {
   requestBookTranscription,
   transcriptionLanguageForBook,
 } from "../../src/library/chapter-analysis";
-import { buildChapters } from "../../src/library/media";
+import { buildManifestationChapters } from "../../src/library/media";
 import { testStores, type TestStores } from "../fixtures/stores";
 import type { JobRow } from "../../src/app-types";
 import { libraryTask } from "../fixtures/library-worker";
@@ -377,7 +377,8 @@ describe("chapter analysis", () => {
       ]);
       expect(transcript?.chunks?.length).toBe(1);
       expect(repo.chapters.analysis(manifestation.id)?.chapters_json).toBeNull();
-      expect(await buildChapters(forTranscriptReads(repo), asset, repo.assets.getAssetFiles(asset.id))).toBeNull();
+      const containers = [{ asset, files: repo.assets.getAssetFiles(asset.id) }];
+      expect(await buildManifestationChapters(forBuildManifestationChapters(repo), manifestation, containers)).toBeNull();
     } finally {
       db.close();
       await rm(root, { recursive: true, force: true });

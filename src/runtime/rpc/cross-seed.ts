@@ -1,10 +1,12 @@
+import { reuseOffers, stateWrites } from "./shared-inputs";
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
 import { identity, settings } from "../persistence/accounts";
 import { catalog } from "../persistence/books";
-import { retention, selections } from "../persistence/lifecycle";
+import { retention } from "../persistence/lifecycle";
 import { movies, tv } from "../persistence/video";
-import { crossSeed, releaseHealth, releaseInbox } from "../persistence/transfers";
+import { crossSeed, releaseHealth } from "../persistence/transfers";
 import {
   backfillStatus, cancelBackfill, createCrossSeed, crossSeedStatus, latestBackfill,
   previewCrossSeed, reportNuked, startBackfill,
@@ -29,66 +31,39 @@ function receipt({ command, commandHash, jobId, createdAt, origin, outcome }: Cr
 export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"]) {
   const beforeWrite = jobs.writeFence(db);
   const config = settings(db, beforeWrite);
-  const accounts = identity(db);
   const seeds = crossSeed(db, beforeWrite);
   const health = releaseHealth(db, beforeWrite);
   const presence = retention(db);
-  const books = catalog(db, jobs);
   const film = movies(db, beforeWrite);
-  const shows = tv(db);
-  const selected = selections(db);
-  const inbox = releaseInbox(db);
   const cache = metainfoCache(db, jobs);
-  const transaction = jobs.transaction.bind(jobs);
-  const createJob = jobs.createJob.bind(jobs);
-  const getJobStatus = jobs.getJobStatus.bind(jobs);
-  const getJsonState = config.getJsonState.bind(config);
-  const setJsonState = config.setJsonState.bind(config);
+  const state = stateWrites(jobs, config);
+  const { getJsonState, transaction } = state;
+  const { createJob, getJobStatus } = methods(jobs, "createJob", "getJobStatus");
   const progress = { getJsonState, getJobStatus };
-  const backfill = { ...progress, transaction, setJsonState };
+  const backfill = { ...state, getJobStatus };
   const reportStore = {
-    transaction, getJsonState, setJsonState, admit: jobs.admit.bind(jobs),
-    identity: { getUserById: accounts.getUserById.bind(accounts) },
-    releaseHealth: {
-      recordConfirmedNuke: health.recordConfirmedNuke.bind(health),
-      activeMovieTargets: health.activeMovieTargets.bind(health),
-    },
-    movies: { activeRequestCount: film.activeRequestCount.bind(film), event: film.event.bind(film) },
-    retention: { get: presence.get.bind(presence) },
+    ...state, admit: jobs.admit.bind(jobs),
+    identity: methods(identity(db), "getUserById"),
+    releaseHealth: methods(health, "recordConfirmedNuke", "activeMovieTargets"),
+    movies: methods(film, "activeRequestCount", "event"),
+    retention: methods(presence, "get"),
   };
-  const offers = {
-    selections: { copy: selected.copy.bind(selected) },
-    releaseInbox: { entries: inbox.entries.bind(inbox) },
-  };
+  const offers = reuseOffers(db);
   const demand = {
-    catalog: { getBookRow: books.getBookRow.bind(books) },
-    movies: { target: film.target.bind(film) },
-    tv: { target: shows.target.bind(shows) },
-    retention: { get: presence.get.bind(presence) },
+    catalog: methods(catalog(db, jobs), "getBookRow"),
+    movies: methods(film, "target"),
+    tv: methods(tv(db), "target"),
+    retention: methods(presence, "get"),
   };
   const inventory = {
     ...demand, getJsonState,
-    crossSeed: {
-      filePages: seeds.filePages.bind(seeds),
-      sourceDownloadPages: seeds.sourceDownloadPages.bind(seeds),
-      sourceProofs: seeds.sourceProofs.bind(seeds),
-    },
-    releaseHealth: {
-      isOfferBlocked: health.isOfferBlocked.bind(health),
-      isContentFileBlocked: health.isContentFileBlocked.bind(health),
-    },
+    crossSeed: methods(seeds, "filePages", "sourceDownloadPages", "sourceProofs"),
+    releaseHealth: methods(health, "isOfferBlocked", "isContentFileBlocked"),
   };
   const queue = {
     ...demand, ...offers, transaction, createJob, getJobStatus,
-    crossSeed: {
-      optimisticRegistration: seeds.optimisticRegistration.bind(seeds),
-      hasRegistration: seeds.hasRegistration.bind(seeds),
-      saveReceipt: seeds.saveReceipt.bind(seeds),
-      contentRevision: seeds.contentRevision.bind(seeds),
-      receipt: seeds.receipt.bind(seeds),
-      hasFiles: seeds.hasFiles.bind(seeds),
-      attemptsForOffer: seeds.attemptsForOffer.bind(seeds),
-    },
+    crossSeed: methods(seeds, "optimisticRegistration", "hasRegistration", "saveReceipt", "contentRevision",
+        "receipt", "hasFiles", "attemptsForOffer"),
   };
   const { routes } = crossSeedRouter;
   return [

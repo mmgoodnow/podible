@@ -22,7 +22,16 @@ PROBE_KEYS = {"rpcMethods", "rpcRepoRefs", "workerKinds", "storeConsumers", "rpc
               "workerCycle", "cyclicModules", "runtimeCyclicModules", "repoConsumers"}
 METRICS = PROBE_KEYS | {"appLines", "testLines"}
 TITLES = ("Application ownership", "Dependency inversion", "Persistence and recovery",
-          "Media families", "Read models", "Retirement and enforcement")
+          "Media families", "Read models", "Retirement and enforcement", "Simplification")
+SIMPLIFICATION = dict(commit="5b376315b4fbbdad78a1c6e80ba06396a70906ae",
+                      tree="ff08bcb45a7080d37fdc2c603c16c5dbf63b2660", appLines=96160, minimumRemoved=3000)
+SIMPLIFICATION_SUITES = {
+    "S1": {"architecture/simplification-scope.test.ts": 3},
+    "S2": {"architecture/simplification-worker.test.ts": 2},
+    "S3": {"architecture/simplification-discovery.test.ts": 2, "architecture/simplification-provider.test.ts": 2},
+    "S4": {"architecture/simplification-viewer.test.ts": 3},
+    "S5": {"integration/recovery.test.ts": 2},
+}
 
 
 def unique_object(pairs):
@@ -39,6 +48,8 @@ def validate_metrics(values, keys):
 
 
 def has_proof_pairs(check_id, keys):
+    if check_id in SIMPLIFICATION_SUITES:
+        return Counter(k.partition("#")[0] for k in keys) == SIMPLIFICATION_SUITES[check_id]
     if not check_id.startswith("A4."):
         return len(keys) == 2
     return Counter(key.partition("#")[0] for key in keys) == {
@@ -49,33 +60,35 @@ def has_proof_pairs(check_id, keys):
 
 def contract():
     data = json.loads(CONTRACT.read_text(), object_pairs_hook=unique_object)
-    if set(data) != {"baseline", "phases"}:
-        raise ValueError("Expected application baseline and phases")
+    if set(data) != {"baseline", "phases", "simplification"} or data["simplification"] != SIMPLIFICATION:
+        raise ValueError("Expected pinned application and simplification baselines")
     base = data["baseline"]
     if set(base) != {"commit", "tree", "metrics"} or base["commit"] != COMMIT or base["tree"] != TREE:
         raise ValueError("Wrong application baseline")
     validate_metrics(base["metrics"], METRICS)
     phases = data["phases"]
     if not isinstance(phases, list) or len(phases) != len(TITLES):
-        raise ValueError("Expected application phases A1 through A6")
+        raise ValueError("Expected application phases A1 through A6 and S")
     proofs = {GUARD}
     for i, phase in enumerate(phases, 1):
-        if (set(phase) != {"id", "title", "checks"} or phase["id"] != f"A{i}"
+        group = "S" if i == len(TITLES) else f"A{i}"
+        if (set(phase) != {"id", "title", "checks"} or phase["id"] != group
                 or phase["title"] != TITLES[i-1] or not isinstance(phase["checks"], list)
-                or len(phase["checks"]) != 3):
-            raise ValueError(f"Invalid application phase A{i}")
+                or len(phase["checks"]) != (len(SIMPLIFICATION_SUITES) if group == "S" else 3)):
+            raise ValueError(f"Invalid application phase {group}")
         for j, check in enumerate(phase["checks"], 1):
             if (set(check) - {"id", "label", "detail", "proof", "zero"}
-                    or check.get("id") != f"A{i}.{j}"
+                    or check.get("id") != (f"S{j}" if group == "S" else f"{group}.{j}")
                     or not all(isinstance(check.get(k), str) and check[k].strip() for k in ("label", "detail"))
                     or not isinstance(check.get("proof"), list)):
-                raise ValueError(f"Invalid application criterion A{i}.{j}: {check}")
+                raise ValueError(f"Invalid application criterion in {group}: {check}")
             zero = check.get("zero", [])
             if not isinstance(zero, list) or len(set(zero)) != len(zero) or not set(zero) <= METRICS:
                 raise ValueError(f"Invalid zero targets for {check['id']}")
             for key in check["proof"]:
                 if (not isinstance(key, str) or key in proofs
-                        or not re.fullmatch(r"architecture/(?:[\w-]+/)*[\w.-]+\.test\.tsx?#"
+                        or not re.fullmatch(("integration" if check["id"] == "S5" else "architecture")
+                                            + r"/(?:[\w-]+/)*[\w.-]+\.test\.tsx?#"
                                             + re.escape(check["id"]) + r" \S[^\r\n]*", key)):
                     raise ValueError(f"Invalid or duplicate application proof: {key}")
                 proofs.add(key)
@@ -99,6 +112,10 @@ def verify_baseline(base):
     observed = metrics(COMMIT, consolidation.sizes(TREE))
     if observed != base["metrics"]:
         raise ValueError(f"Application baseline drift: expected {base['metrics']}, measured {observed}")
+    start = SIMPLIFICATION
+    if (consolidation.git("rev-parse", start["commit"] + "^{tree}") != start["tree"]
+            or consolidation.sizes(start["tree"])["app"] != start["appLines"]):
+        raise ValueError("Simplification baseline drift")
 
 
 def validate_properties(properties):
@@ -167,6 +184,12 @@ def evaluate(check, results, values):
           and all(values[k] == 0 for k in zero)):
         state = "passed"
     detail = [check["detail"], *(f"{key} = {values[key]} (required: 0)" for key in zero)]
+    if check["id"] == "S5":
+        removed = SIMPLIFICATION["appLines"] - values["appLines"]
+        required = SIMPLIFICATION["minimumRemoved"]
+        detail.append(f"{removed:,} net app lines removed (required: {required:,}).")
+        if removed < required and state == "passed":
+            state = "open"
     return dict(id=check["id"], label=check["label"], state=state, detail="\n".join(detail), proofs=states)
 
 
@@ -183,7 +206,9 @@ def measure(tree, sizes, require_application=False):
                  acceptance.HERE / "acceptance.py", acceptance.HERE / "consolidation.py"):
         revision.update(path.read_bytes())
     guard = results.get(GUARD, "missing")
-    audit = dict(version=revision.hexdigest()[:12], baseline=base, metrics=values, phases=phases, scopeGuard=guard)
+    audit = dict(version=revision.hexdigest()[:12], baseline=base, metrics=values, phases=phases,
+                 simplification=data["simplification"], scopeGuard=guard)
+    print("Simplification:", phases[-1]["checks"][-1]["detail"].splitlines()[-1])
     print("Application scope guard:", guard, GUARD)
     states = [check["state"] for phase in phases for check in phase["checks"]]
     print(f'Application: {states.count("passed")}/{len(states)} passed, '

@@ -1,6 +1,7 @@
 import { z } from "zod";
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminMutation, adminQuery } from "./framework";
 import { emptyParamsSchema } from "./schemas";
+import { syncReceipt, syncStatus } from "./job-schemas";
 import { feedGapDiagnosticsSchema } from "../media/feed-gap";
 import { libraryFormats } from "@podible/application/formats";
 import { releasePurposes } from "../media/release-feed-history";
@@ -10,17 +11,14 @@ const media = z.enum(libraryFormats);
 const positiveInteger = z.number().int().positive();
 
 export const indexerFeedsRouter = defineRouter({
-  releases: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "List retained releases and their recorded acquisition routing.",
-    paramsSchema: z.object({
+  releases: defineMethod(adminQuery, "List retained releases and their recorded acquisition routing.",
+    z.object({
       media: media.optional(),
       pickedOnly: z.boolean().optional(),
       cursor: positiveInteger.optional(),
       limit: positiveInteger.max(100).default(50),
     }).strict(),
-    resultSchema: z.object({
+    z.object({
       items: z.array(z.object({
         id: positiveInteger,
         title: z.string(),
@@ -39,37 +37,16 @@ export const indexerFeedsRouter = defineRouter({
         })),
       })),
       nextCursor: positiveInteger.nullable(),
-    }),
-  }),
-  status: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "Inspect recent-release feed coverage and safe provider health.",
-    paramsSchema: emptyParamsSchema.strict(),
-    resultSchema: z.object({
+    })
+  ),
+  status: defineMethod(adminQuery, "Inspect recent-release feed coverage and safe provider health.",
+    emptyParamsSchema.strict(),
+    z.object({
       configured: z.boolean(),
       intervalMinutes: z.number(),
-      lastSync: z
-        .object({
-          jobId: z.number(),
-          status: z.string(),
-          error: z.string().nullable(),
-        })
-        .nullable(),
-      lastMatch: z
-        .object({
-          jobId: z.number(),
-          status: z.string(),
-          error: z.string().nullable(),
-        })
-        .nullable(),
-      lastBookMatch: z
-        .object({
-          jobId: z.number(),
-          status: z.string(),
-          error: z.string().nullable(),
-        })
-        .nullable(),
+      lastSync: syncStatus.nullable(),
+      lastMatch: syncStatus.nullable(),
+      lastBookMatch: syncStatus.nullable(),
       feeds: z.array(
         z.object({
           id: z.string(),
@@ -84,13 +61,8 @@ export const indexerFeedsRouter = defineRouter({
           gapDiagnostics: feedGapDiagnosticsSchema.nullable(),
         }),
       ),
-    }),
-  }),
-  sync: defineMethod({
-    auth: "admin",
-    summary:
-      "Poll configured book and movie RSS feeds without any per-title searches.",
-    paramsSchema: emptyParamsSchema.strict(),
-    resultSchema: z.object({ jobId: z.number() }),
-  }),
+    })
+  ),
+  sync: defineMethod(adminMutation, "Poll configured book and movie RSS feeds without any per-title searches.",
+    emptyParamsSchema.strict(), syncReceipt),
 });

@@ -83,6 +83,7 @@ footer { text-align:center }
 #app-summary .guard-warning { background:#fae5de; color:var(--red); border-radius:5px; padding:3px 8px }
 #app-scores { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:7px }
 #app-scores strong { display:block; font:normal 21px Georgia,serif }
+#app-scores [data-app-series=removed] { grid-column:1/-1 }
 #application [data-app-series] { display:grid; grid-template-columns:1fr 35%; align-items:center; gap:4px; width:100%; text-align:left }
 #application [data-app-series] svg { width:100%; height:26px; display:block }
 #application [data-app-series][aria-pressed=true] { color:#154e4c; background:#e0f2ed; box-shadow:inset 3px 0 #127569 }

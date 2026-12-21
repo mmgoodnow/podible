@@ -34,28 +34,12 @@ export class IndexerError extends Error {
     super(failure.message);
     this.name = "IndexerError";
   }
-
-  get retryAfterMs(): number | null {
-    return this.failure.retryAt === null ? null : Math.max(0, this.failure.retryAt - Date.now());
-  }
-
-  get retryable(): boolean {
-    return this.failure.kind === "unavailable";
-  }
 }
 
 export class IndexerSearchError extends Error {
   constructor(readonly failures: IndexerFailure[]) {
     super(failures.map((failure) => failure.message).join("; "));
     this.name = "IndexerSearchError";
-  }
-
-  get retryAfterMs(): number | null {
-    return nextProviderDelay(this.failures);
-  }
-
-  get retryable(): boolean {
-    return this.failures.some((failure) => failure.kind === "unavailable");
   }
 }
 
@@ -104,9 +88,23 @@ export class ProviderFailure extends Error {
 
 export type ProviderContext = Lease & { deferProvider?: (delayMs: number) => never };
 
+// Bun exposes transport codes directly; fetch implementations may wrap them in cause.
+const connectivity = new Set([
+  "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN",
+  "ConnectionRefused", "ConnectionClosed", "FailedToOpenSocket", "SocketError",
+]);
+
+function transportFailure(error: unknown) {
+  return error instanceof Error && "code" in error && typeof error.code === "string" && connectivity.has(error.code);
+}
+
 export function providerRetryDelay(error: unknown) {
-  if (error instanceof IndexerSearchError) return error.retryAfterMs;
-  if (error instanceof ProviderFailure && error.retryable) return providerDelay(error.retryAfterMs);
+  if (error instanceof IndexerSearchError) return nextProviderDelay(error.failures);
+  if (error instanceof IndexerError) return nextProviderDelay([error.failure]);
+  if (error instanceof ProviderFailure) return error.retryable ? providerDelay(error.retryAfterMs) : undefined;
+  if (!(error instanceof Error) || error.name === "AbortError") return;
+  if (error.name === "TimeoutError" || transportFailure(error) || (error instanceof TypeError && transportFailure(error.cause)))
+    return INDEXER_RETRY_MS;
 }
 
 // Workers release the lease immediately. Only standalone callers retry in place.

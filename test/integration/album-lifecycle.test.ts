@@ -26,7 +26,7 @@ import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
 import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
-import { album, albumClients, workId, tracks, itemIds, day, offer } from "../fixtures/album";
+import { album, albumClients, workId, tracks, itemIds, day, offer, recentPage } from "../fixtures/album";
 
 type Result = { requestId: string; jobId: number | null };
 
@@ -641,10 +641,10 @@ test("registered recent offers publish missing demand after an empty search with
   expectTracks(1,null);
   f.services.discover = async ()=>{throw Error("Unexpected title search");};
   const sync = ()=>run(repo.jobs.createJob({type:"indexer_feed_sync"}).id);
-  f.services.recent = async ()=>[{workId:"unknown",offers:[offer("original")]},{workId,offers:[]}];
+  f.services.recent = async ()=>recentPage([offer("original")], "Unknown");
   await sync();
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
-  f.services.recent = async ()=>[{workId,offers:[offer("original"),offer("original")]}];
+  f.services.recent = async ()=>recentPage([offer("original"), offer("original")]);
   await sync();
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
   const [match] = repo.jobs.listJobsByType("torrent_reuse_feed");
@@ -673,7 +673,7 @@ test("registered recent commits free items once, then resumes the busy sibling w
   f.services.families[0]!.resolve = async ()=>({workId,items:[tracks[0]!]});
   const busy = (await command("second")).jobId!;
   db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,operation(busy).id]);
-  f.services.recent = async ()=>[{workId,offers:[offer("original")]}];
+  f.services.recent = async ()=>recentPage([offer("original")]);
   await run(repo.jobs.createJob({type:"indexer_feed_sync"}).id);
   const match = repo.jobs.latestJobByType("torrent_reuse_feed")!;
   await step(match.id);
@@ -729,7 +729,7 @@ test("registered recent retry follows the surviving shared item after requester 
   f.services.families[0]!.resolve = async ()=>({workId,items:[tracks[0]!]});
   expect((await command("second")).jobId).toBe(first.jobId);
   db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,operation(first.jobId!).id]);
-  f.services.recent = async ()=>[{workId,offers:[offer("original")]}];
+  f.services.recent = async ()=>recentPage([offer("original")]);
   await run(repo.jobs.createJob({type:"indexer_feed_sync"}).id);
   const [pending] = repo.jobs.listJobsByType("torrent_reuse_feed");
   await step(pending!.id);
@@ -845,7 +845,7 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
       release:{...mirrors[0]!.release,externalId:"https://private.invalid/token"}}])).toThrow();
     f.services.recent = async family=>{
       expect(family).toBe(album.family);
-      return [{workId,offers:mirrors}];
+      return recentPage(mirrors);
     };
     await app.run(app.repo.jobs.createJob({type:"indexer_feed_sync"}).id);
     const [feed] = app.repo.jobs.listJobsByType("torrent_reuse_feed");

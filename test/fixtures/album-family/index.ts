@@ -51,7 +51,7 @@ export const albumPolicy: ItemPolicy<AlbumEvidence> = {
     }) };
   },
   rank(scope, offers, catalog) {
-    const wanted = { initial:"original", upgrade:"remaster", reuse:catalog.mirror }[scope.action];
+    const wanted = { initial:"original", recovery:"original", upgrade:"remaster", reuse:catalog.mirror }[scope.action];
     const groups = new Map<string,{index:number;disc:Disc}[]>();
     const recordings:number[][] = [];
     for (const [index,offer] of offers.entries()) {

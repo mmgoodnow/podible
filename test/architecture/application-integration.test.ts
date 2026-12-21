@@ -16,7 +16,7 @@ import * as reuse from "../../src/media/seed-queue";
 import type { catalogPage } from "../../src/rpc/library-router";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { workerInvoker } from "../../src/worker/invoker";
-import { album, offer, workId } from "../fixtures/album";
+import { album, offer, workId, recentPage } from "../fixtures/album";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { type LibraryRequests, withLibrary, withPendingFeed } from "./application-integration-host";
 import { novel } from "./application-mixed-host";
@@ -82,7 +82,7 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     using tracks = spyOn(albumEntry.policy, "coverage");
     using cuts = spyOn(film.policy, "coverage");
     using episodes = spyOn(show.policy, "coverage");
-    using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue([{ workId, offers: [offer("original")] }]);
+    using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
     using search = spyOn(disc.clients.indexer, "search").mockResolvedValueOnce([]);
     const stages = new Map<number, Set<string>>();
     const drive = acquisition.drive;

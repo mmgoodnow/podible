@@ -12,13 +12,13 @@ export type Poll = {
   pagination?: boolean;
   previousFailure?: IndexerFailure;
   page(offset: number, limit: number): Promise<{ results: string[]; count: number; total: number | null }>;
-  fail?(failure: IndexerFailure): void;
-  commit(keys: string[], anchors: string[], now: string, gap: string | null, diagnostics: FeedGapDiagnostics | null): void;
+  fail(failure: IndexerFailure): void;
+  commit(keys: string[], now: string, gap: string | null, diagnostics: FeedGapDiagnostics | null): void;
 };
 
 export type FeedInventory = () => Promise<{ feeds: (() => Poll | null)[]; failure: IndexerFailure | null }>;
 
-/** One category-scoped recent-release feed per provider/media, never scheduled title searches. */
+/** Every registered feed catches up by overlap, never by scheduled title searches. */
 export async function syncIndexerFeeds(ctx: { inventories: FeedInventory[] }): Promise<"done"> {
   const feeds: (() => Poll | null)[] = [];
   let discoveryError: IndexerFailure | null = null;
@@ -36,7 +36,7 @@ export async function syncIndexerFeeds(ctx: { inventories: FeedInventory[] }): P
       if (feed.previousFailure) throw new IndexerError(feed.previousFailure);
       snapshot = await pollFeed(anchors, feed.pagination, key => key, feed.page);
     } catch (error) {
-      if (isExecutionInterruption(error) || !(error instanceof IndexerError) || !feed.fail) throw error;
+      if (isExecutionInterruption(error) || !(error instanceof IndexerError)) throw error;
       feed.fail(error.failure);
       continue;
     }
@@ -49,7 +49,7 @@ export async function syncIndexerFeeds(ctx: { inventories: FeedInventory[] }): P
       previousSuccessAt: feed.previousSuccessAt, previousPollAt: feed.previousPollAt,
       previousPollFailed: feed.previousPollFailed,
     } : null;
-    feed.commit(snapshot.keys, [...anchors], now, gap, diagnostics);
+    feed.commit(snapshot.keys, now, gap, diagnostics);
   }
   if (discoveryError) throw new IndexerError(discoveryError);
   return "done";

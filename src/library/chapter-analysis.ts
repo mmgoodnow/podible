@@ -24,9 +24,8 @@ import { configDir, ensureConfigDirSync } from "../config";
 import type { AssetFileRow, AssetRow, BookRow, JobRow, ManifestationRow } from "../app-types";
 import { readFfprobeChapters } from "../media/probe-cache";
 import { slugify } from "../utils/strings";
-import type { ChapterCurationContext, ChapterCurationDetailedResult } from "./chapter-curation";
+import type { ChapterCurationContext, ChapterCurationDetailedResult, ChapterCurationTiming } from "./chapter-curation";
 import { rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
-import type { ChapterCurationTiming } from "./chapter-curation";
 
 type TranscriptReads = {
   assets: Pick<BookAssets, "getManifestationWithContainers">;
@@ -1132,11 +1131,6 @@ async function persistTranscriptArtifact(manifestationId: number, fingerprint: s
   await writeFile(temporaryPath, transcriptJson);
   await rename(temporaryPath, filePath);
   return filePath;
-}
-
-export function hasStoredManifestationTranscriptPayload(repo: Pick<TranscriptReads, "chapters">, manifestationId: number): boolean {
-  const row = repo.chapters.transcript(manifestationId);
-  return Boolean(row && row.status === "succeeded" && row.transcript_path);
 }
 
 // Listing a library must not stat every recording. Verify at the point of use,

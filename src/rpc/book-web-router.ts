@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { performanceFields, audioEditionSchema, audioEditionStatusSchema } from "../library/audio-editions";
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminQuery, userMutation, userQuery } from "./framework";
 import { positiveIntSchema } from "./schemas";
 
 const bookParams = z.object({ bookId: z.number().int().positive() });
@@ -26,25 +26,18 @@ const analysisSchema = z.object({
 });
 
 export const bookWebRouter = defineRouter({
-  audioEditionRequests: defineMethod({
-    auth: "user",
-    readOnly: true,
-    summary: "Read safe acquisition status for the supported audiobook performances.",
-    paramsSchema: bookParams.extend(performanceFields).strict(),
-    resultSchema: z.object({ enabled: z.boolean(), requests: z.array(audioEditionStatusSchema) }),
-  }),
-  requestAudioEdition: defineMethod({
-    auth: "user",
-    summary: "Request a specific audiobook performance without replacing current playback.",
-    paramsSchema: bookParams.extend({ edition: audioEditionSchema,...performanceFields }).strict(),
-    resultSchema: audioEditionStatusSchema,
-  }),
-  diagnostics: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "Inspect a book's manifestation tree and bounded curation diagnostics.",
-    paramsSchema: bookParams,
-    resultSchema: z.object({
+  audioEditionRequests: defineMethod(userQuery, "Read safe acquisition status for the supported audiobook performances.",
+    bookParams.extend(performanceFields).strict(),
+    z.object({ enabled: z.boolean(), requests: z.array(audioEditionStatusSchema) })
+  ),
+  requestAudioEdition: defineMethod(userMutation,
+    "Request a specific audiobook performance without replacing current playback.",
+    bookParams.extend({ edition: audioEditionSchema,...performanceFields }).strict(),
+    audioEditionStatusSchema
+  ),
+  diagnostics: defineMethod(adminQuery, "Inspect a book's manifestation tree and bounded curation diagnostics.",
+    bookParams,
+    z.object({
       manifestations: z.array(z.object({
         id: positiveIntSchema,
         kind: z.enum(["audio", "ebook"]),
@@ -77,15 +70,11 @@ export const bookWebRouter = defineRouter({
           })),
         })),
       })),
-    }),
-  }),
-  activity: defineMethod({
-    auth: "user",
-    readOnly: true,
-    summary:
-      "Show book acquisition progress without exposing provider credentials or logs.",
-    paramsSchema: bookParams,
-    resultSchema: z.object({
+    })
+  ),
+  activity: defineMethod(userQuery, "Show book acquisition progress without exposing provider credentials or logs.",
+    bookParams,
+    z.object({
       activeAcquisition: z.boolean(),
       watchDownload: z.boolean(),
       jobs: z.array(
@@ -114,14 +103,11 @@ export const bookWebRouter = defineRouter({
           updatedAt: z.string(),
         }),
       ),
-    }),
-  }),
-  editions: defineMethod({
-    auth: "user",
-    readOnly: true,
-    summary: "List downloadable ebook editions with server-owned media URLs.",
-    paramsSchema: bookParams,
-    resultSchema: z.object({
+    })
+  ),
+  editions: defineMethod(userQuery, "List downloadable ebook editions with server-owned media URLs.",
+    bookParams,
+    z.object({
       audio: z.array(
         z.object({
           manifestationId: positiveIntSchema,
@@ -140,17 +126,14 @@ export const bookWebRouter = defineRouter({
           downloadUrl: z.string(),
         }),
       ),
-    }),
-  }),
-  chapters: defineMethod({
-    auth: "user",
-    readOnly: true,
-    summary: "Preview chapters for an audio edition belonging to this book.",
-    paramsSchema: bookParams.extend({
+    })
+  ),
+  chapters: defineMethod(userQuery, "Preview chapters for an audio edition belonging to this book.",
+    bookParams.extend({
       manifestationId: z.number().int().positive(),
     }),
-    resultSchema: z.object({
+    z.object({
       chapters: z.array(z.object({ startTime: z.number(), title: z.string() })),
-    }),
-  }),
+    })
+  ),
 });

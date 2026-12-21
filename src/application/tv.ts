@@ -3,6 +3,7 @@ import type { z } from "zod";
 import type { TvCatalogDetails, TvSearchResult } from "../tv/catalog";
 import type { tvRequestProgressSchema } from "../tv/request-progress";
 import type { tvCatalogEntrySchema } from "../tv/types";
+import { coverage } from "./viewer";
 import { ApplicationError } from "./error";
 
 type CatalogResult<T> = { value: T } | { failure: { reason: string; message: string } };
@@ -22,7 +23,7 @@ export async function tvDetails(d: Configured & {
   visibleShowId(id: number): number | null;
   details(id: number): Promise<CatalogResult<TvCatalogDetails>>;
   published(keys: string[]): Set<string>;
-  requested(keys: string[]): Set<string>;
+  requested(keys: string[]): { mine: Set<string>; others: Set<string> };
 }, { tmdbId }: { tmdbId: number }) {
   const showId = d.visibleShowId(tmdbId);
   const result = await d.details(tmdbId);
@@ -31,14 +32,15 @@ export async function tvDetails(d: Configured & {
   const series = result.value;
   const episodes = series.episodeKeysBySeason ?? new Map<number, string[]>();
   const keys = [...new Set([...episodes.values()].flat().concat((series.specials ?? []).map(special => special.episodeKey)))];
-  const available = d.published(keys), requested = d.requested(keys);
+  const available = d.published(keys), { mine, others } = d.requested(keys);
   const seasons = [...episodes].map(([number, keys]) => {
     const missing = keys.filter(key => !available.has(key));
     return { number, available: keys.length - missing.length,
-      requested: missing.length > 0 && missing.every(key => requested.has(key)) };
+      requested: missing.length > 0 && missing.every(key => mine.has(key)) };
   });
   const specials = (series.specials ?? []).map(special => ({ ...special,
-    available: available.has(special.episodeKey), requested: requested.has(special.episodeKey) }));
+    available: available.has(special.episodeKey),
+    requested: mine.has(special.episodeKey) || others.has(special.episodeKey) }));
   return { showId, seasons, specials, configured: d.configured(), unavailableReason: series.seasons.find(s => s.unavailableReason)?.unavailableReason ??
     (series.seasons.length ? null : "No canonical TVDB seasons are available for this work."), series };
 }
@@ -57,14 +59,6 @@ export type RequestFacts = {
   events: { stage: string; createdAt: string; message?: string }[];
   externalRequestId?: number | null;
 };
-
-function coverage(items: RequestFacts["progress"]["episodeStates"]) {
-  return {
-    requestedEpisodes: items.length,
-    availableEpisodes: items.filter(item => item.state === "ready").length,
-    futureEpisodes: items.filter(item => item.state === "upcoming").length,
-  };
-}
 
 function requestView(facts: RequestFacts) {
   const { seasons, hasDemand, evicted, acquisitions, events, ...request } = facts;

@@ -1,20 +1,17 @@
 import { useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAcquisitionEvents } from "./acquisition-events";
+import { useQuery } from "@tanstack/react-query";
+import { useViewer, videoCard } from "./viewer";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../../src/trpc";
 import { useTRPC } from "./rpc";
 import { Failure, Library } from "./books";
 import { Link, navigate, useLocation } from "./router";
 import { ScreenCard } from "./screen-card";
-import { movieBadge, movieDetail, tvBadge, tvDetail } from "./screen-status";
 import { ContentRail, RailBook } from "./content-rail";
-import { LibrarySearch, type LibraryFilter } from "./library-search";
+import { LibrarySearch } from "./library-search";
+import type { LibraryFilter as Media } from "./search-relevance";
 
-type Media = LibraryFilter;
 const mediaTypes: Media[] = ["all", "books", "movies", "tv"];
-type MovieRequest = inferRouterOutputs<AppRouter>["requests"]["list"]["requests"][number];
-type TvRequest = inferRouterOutputs<AppRouter>["tv"]["requestCards"]["requests"][number];
 
 export function UnifiedLibrary({ initialPage }: {
   initialPage?: inferRouterOutputs<AppRouter>["library"]["bootstrap"];
@@ -70,59 +67,52 @@ function LibraryBrowse({ initialPage, media }: {
   media: Media;
 }) {
   const trpc = useTRPC();
-  const cache = useQueryClient();
-  const booksShown = media === "all" || media === "books";
-  const moviesShown = media === "all" || media === "movies";
-  const tvShown = media === "all" || media === "tv";
+  const { cards, requested, claim, sources, published } = useViewer(media);
   const homeRails = media === "all";
   const recent = useQuery(trpc.catalog.recent.queryOptions({ limit: 12 }, { enabled: homeRails, staleTime: 60_000 }));
   const discovery = useQuery(trpc.catalog.discovery.queryOptions({}, { enabled: homeRails, staleTime: 10 * 60_000, retry: false }));
-  const movies = useQuery(trpc.requests.list.queryOptions({}, { enabled: moviesShown }));
-  const tv = useQuery(trpc.tv.requestCards.queryOptions({}, { enabled: tvShown }));
-  const available = useQuery(trpc.catalog.available.queryOptions({ query: "", limit: 50 }, { enabled: !homeRails && (moviesShown || tvShown) }));
-  useAcquisitionEvents(moviesShown || tvShown, () => {
-    if (moviesShown) void cache.invalidateQueries({ queryKey: trpc.requests.list.pathKey() });
-    if (tvShown) void cache.invalidateQueries({ queryKey: trpc.tv.requestCards.pathKey() });
-    if (homeRails) void cache.invalidateQueries({ queryKey: trpc.catalog.recent.pathKey() });
-    else void cache.invalidateQueries({ queryKey: trpc.catalog.available.pathKey() });
-  });
-  const movieItems = movies.data?.requests.filter(r => r.state !== "withdrawn") ?? [];
-  const tvItems = tv.data?.requests ?? [];
-  const requestedMovies = new Set(movieItems.map(r => r.movie.tmdbId));
-  const requestedTv = new Set(tvItems.map(r => r.entry.key));
-  const sharedMovies = available.data?.movies.filter(movie => !requestedMovies.has(movie.tmdbId)) ?? [];
-  const publishedTv = available.data?.tv ?? [];
-  const publishedTvKeys = new Set(publishedTv.map(entry => entry.key));
-  const tvRequestByShow = new Map(tvItems.map(request => [request.entry.key, request]));
-  const readyMovies = movieItems.filter(request => request.available);
-  const pendingMovies = movieItems.filter(request => !request.available);
-  const readyTv = tvItems.filter(request => request.availableEpisodes > 0 && !request.intentionallyAbsent && !publishedTvKeys.has(request.entry.key));
-  const pendingTv = tvItems.filter(request => request.availableEpisodes === 0 || request.intentionallyAbsent);
-  const outstandingTv = tvItems.filter(request => request.intentionallyAbsent || request.availableEpisodes < request.requestedEpisodes);
-  const hasRequests = pendingMovies.length > 0 || outstandingTv.length > 0;
-  const loadingRequests = !hasRequests && (movies.isPending || tv.isPending);
-  const movieCard = (request: MovieRequest) => <ScreenCard key={`request:movie:${request.id}`} title={request.movie.title} year={request.movie.year}
-    posterUrl={request.movie.posterUrl} href={`/movies/${request.movie.tmdbId}`} media="movie" badge={movieBadge(request)} source={homeRails ? "Movie" : "Your request"}
-    detail={homeRails && request.movie.releaseDate && request.movie.releaseDate > new Date().toISOString().slice(0, 10)
-      ? "Releases " + new Date(request.movie.releaseDate).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })
-      : homeRails ? undefined : movieDetail(request)}
-    progress={!request.available && request.state === "running" && request.stage === "downloading" && request.download?.bytesDone != null && request.download.sizeBytes != null ? {
-      value: request.download.bytesDone, max: request.download.sizeBytes, label: `${request.movie.title} download progress`,
-    } : undefined} />;
-  const tvCard = (request: TvRequest) => <ScreenCard key={`request:tv:${request.requestId}`} title={request.entry.title} year={request.entry.year} posterUrl={request.entry.posterUrl ?? null}
-    href={`/tv/library/${request.entryId}`} media="tv" badge={tvBadge(request)} source={`Season${request.seasonNumbers.length === 1 ? "" : "s"} ${request.seasonNumbers.join(", ")}`}
-    detail={tvDetail(request)}
-    progress={request.intentionallyAbsent ? undefined : { value: request.availableEpisodes, max: request.requestedEpisodes, label: `${request.entry.title} available episodes` }} />;
-  return homeRails ? <div className="home-rails">
-      {(loadingRequests || hasRequests) && <ContentRail title="Your requests" variant="requests" loading={loadingRequests} more={[
-        ...(pendingMovies.length ? [{ href: "/library?media=movies", label: `Movies (${pendingMovies.length})` }] : []),
-        ...(outstandingTv.length ? [{ href: "/library?media=tv", label: `TV (${outstandingTv.length})` }] : []),
-      ]}>
-        {loadingRequests ? [0, 1, 2, 3].map(i => <div key={i} className="content-rail__placeholder" aria-hidden="true" />)
-          : <>{pendingMovies.slice(0, 10).map(movieCard)}{outstandingTv.slice(0, 10).map(tvCard)}</>}
+  const errors = sources.map((source, index) => source.isError &&
+    <Failure key={index} error={source.error} retry={() => void source.refetch()} />);
+  const loading = sources.some(source => source.isPending);
+  if (media === "books") return <section className="media-section library-books" aria-label="Your books">
+    <h2 className="visually-hidden">Books</h2>
+    {errors}
+    <Library initialPage={initialPage} claim={claim} />
+  </section>;
+  if (!homeRails) {
+    const movie = media === "movies";
+    const label = movie ? "Movie requests" : "TV requests";
+    const ready = cards.filter(card => card.viewer.playable);
+    const pending = cards.filter(card => !card.viewer.playable);
+    const truncated = movie ? published.data?.movieTruncated : published.data?.tvTruncated;
+    return <section className="media-section screen-shelf" aria-label={movie ? "Your movies" : "TV"}>
+      <div className="screen-shelf__heading"><h2>{movie ? "Movies" : "TV"}</h2><span>{ready.length} available</span></div>
+      {errors}
+      <div className="screen-grid">{ready.map(videoCard)}</div>
+      {pending.length > 0 && <section className="screen-requests" aria-label={label}>
+        <div className="screen-shelf__heading"><h3>{label}</h3><span>{pending.length} not available</span></div>
+        <div className="screen-grid">{pending.slice(0, 6).map(videoCard)}</div>
+        {pending.length > 6 && <details className="screen-requests__more">
+          <summary>Show all requests <span>{pending.length - 6} more</span></summary>
+          <div className="screen-grid">{pending.slice(6).map(videoCard)}</div>
+        </details>}
+      </section>}
+      {truncated && <p className="muted">Showing the first 50 published titles. Refine your search for more.</p>}
+      {loading ? <p role="status">Loading library...</p> : !cards.length && <p className="muted">Search above to find and request titles.</p>}
+    </section>;
+  }
+  const pending = cards.filter(card => card.viewer.outstanding);
+  const books = requested.filter(book => book.viewer.outstanding);
+  return <div className="home-rails">
+      {(loading || pending.length + books.length > 0) && <ContentRail title="Your requests" variant="requests"
+        loading={loading} more={{ href: "/requests", label: "All requests" }}>
+        {loading ? [0, 1, 2, 3].map(i => <div key={i} className="content-rail__placeholder" aria-hidden="true" />)
+          : <>
+            {(["movie", "tv"] as const).map(kind => pending.filter(card => card.media === kind).slice(0, 10).map(videoCard))}
+            {books.slice(0, 10).map(book => <RailBook key={book.id} book={book} />)}
+          </>}
       </ContentRail>}
-      {movies.isError && <Failure error={movies.error} retry={() => void movies.refetch()} />}
-      {tv.isError && <Failure error={tv.error} retry={() => void tv.refetch()} />}
+      {errors}
       {recent.isPending && <p role="status">Loading library...</p>}
       {recent.isError && <Failure error={recent.error} retry={() => void recent.refetch()} />}
       <div className="recent-shelves">
@@ -166,56 +156,25 @@ function LibraryBrowse({ initialPage, media }: {
             badge={{ label: kind === "movies" ? "Movie" : "TV series", tone: "catalog" }} detail={kind === "movies" ? "View movie" : "Choose seasons"} />)}
         </ContentRail> : section?.unavailable ? <p className="muted" key={kind}>Trending {kind === "movies" ? "movies" : "TV"} unavailable right now.</p> : null;
       })}
-    </div> : <section aria-label="In the library">
-      {booksShown && <section className="media-section library-books" aria-label="Your books">
-        <h2 className="visually-hidden">Books</h2><Library initialPage={initialPage} query="" embedded />
-      </section>}
-      {moviesShown && <section className="media-section screen-shelf" aria-label="Your movies">
-        <div className="screen-shelf__heading"><h2>Movies</h2><span>{readyMovies.length + sharedMovies.length} available</span></div>
-        {available.isError && <Failure error={available.error} retry={() => void available.refetch()} />}
-        <div className="screen-grid">
-          {readyMovies.map(movieCard)}
-          {sharedMovies.map(movie => <ScreenCard key={`shared:${movie.tmdbId}`} title={movie.title} year={movie.year} posterUrl={movie.posterUrl}
-            href={`/movies/${movie.tmdbId}`} media="movie" badge={{ label: "Available", tone: "available" }} detail="Ready in Plex" />)}
-        </div>
-        {pendingMovies.length > 0 && <section className="screen-requests" aria-label="Movie requests">
-          <div className="screen-shelf__heading"><h3>Movie requests</h3><span>{pendingMovies.length} not available</span></div>
-          <div className="screen-grid">{pendingMovies.slice(0, 6).map(movieCard)}</div>
-          {pendingMovies.length > 6 && <details className="screen-requests__more">
-            <summary>Show all requests <span>{pendingMovies.length - 6} more</span></summary>
-            <div className="screen-grid">{pendingMovies.slice(6).map(movieCard)}</div>
-          </details>}
-        </section>}
-        {available.data?.movieTruncated && <p className="muted">Showing the first 50 published movies. Refine your search for more.</p>}
-        {movies.isError ? <Failure error={movies.error} retry={() => void movies.refetch()} /> : movies.isPending ? <p role="status">Loading your movies...</p> : !movieItems.length && !sharedMovies.length ?
-          <p className="muted">Search above to find and request a movie.</p> : null}
-      </section>}
-      {tvShown && <section className="media-section screen-shelf" aria-label="TV">
-        <div className="screen-shelf__heading"><h2>TV</h2><span>{readyTv.length + publishedTv.length} available</span></div>
-        {available.isError && <Failure error={available.error} retry={() => void available.refetch()} />}
-        <div className="screen-grid">
-          {readyTv.map(tvCard)}
-          {publishedTv.map(entry => {
-            const request = tvRequestByShow.get(entry.key);
-            return <ScreenCard key={`show:${entry.entryId}`} title={entry.title} year={entry.year} posterUrl={entry.posterUrl}
-              href={`/tv/library/${entry.entryId}`} media="tv" badge={{ label: "Available", tone: "available" }}
-              progress={request && !request.intentionallyAbsent && request.availableEpisodes < request.requestedEpisodes ? {
-                value: request.availableEpisodes, max: request.requestedEpisodes, label: `${entry.title} available episodes`,
-              } : undefined}
-              detail={`${entry.availableEpisodes} episode${entry.availableEpisodes === 1 ? "" : "s"} ready`} />;
-          })}
-        </div>
-        {pendingTv.length > 0 && <section className="screen-requests" aria-label="TV requests">
-          <div className="screen-shelf__heading"><h3>TV requests</h3><span>{pendingTv.length} not available</span></div>
-          <div className="screen-grid">{pendingTv.slice(0, 6).map(tvCard)}</div>
-          {pendingTv.length > 6 && <details className="screen-requests__more">
-            <summary>Show all requests <span>{pendingTv.length - 6} more</span></summary>
-            <div className="screen-grid">{pendingTv.slice(6).map(tvCard)}</div>
-          </details>}
-        </section>}
-        {available.data?.tvTruncated && <p className="muted">Showing the first 50 published TV works. Refine your search for more.</p>}
-        {tv.isError ? <Failure error={tv.error} retry={() => void tv.refetch()} /> : tv.isPending ? <p role="status">Loading TV requests...</p> : !tvItems.length && !publishedTv.length ?
-          <p className="muted">Search above to find TV and choose seasons.</p> : null}
-      </section>}
-    </section>;
+    </div>;
+}
+
+export function Requests() {
+  const { cards, books, requested, sources, movies } = useViewer("all");
+  const active = cards.filter(card => card.viewer.wantedByMe);
+  const history = movies.data?.requests.filter(r => r.state === "withdrawn") ?? [];
+  return <>
+    <h1>Your requests</h1>
+    {sources.map((source, i) => source.isError && <Failure key={i} error={source.error} retry={() => void source.refetch()} />)}
+    {sources.some(source => source.isPending) ? <p role="status">Loading requests...</p> :
+      !active.length && !requested.length && <p>No active requests. <Link href="/library">Find a title</Link>.</p>}
+    <div className="screen-grid">
+      {active.map(videoCard)}
+      {requested.map(book => <RailBook key={book.id} book={book} />)}
+    </div>
+    {books.hasNextPage && <button disabled={books.isFetchingNextPage} onClick={() => void books.fetchNextPage()}>More book requests</button>}
+    {!!history.length && <details><summary>Withdrawn movies</summary>
+      {history.map(r => <Link className="request-row" key={r.id} href={`/movies/${r.movie.tmdbId}`}>{r.movie.title} ({r.versionLabel})</Link>)}
+    </details>}
+  </>;
 }

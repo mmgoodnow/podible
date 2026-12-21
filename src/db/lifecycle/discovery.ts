@@ -16,6 +16,7 @@ const request = bookSearchOptions.extend({
   fixedSelection: z.string().min(1).optional(),
   audioEdition: z.unknown().optional(),
   feedCandidateIds: z.unknown().optional(),
+  considerUpgrade: z.boolean().optional(),
 });
 type Search = { id:number; book_id:number; payload_json:string|null; created_at:string };
 
@@ -27,6 +28,8 @@ export function bookScope(payload: string|null) {
   const input = request.parse(JSON.parse(payload ?? "{}"));
   return {
     media: input.media?.length ? [...new Set(input.media)] : bookFormats,
+    action: input.repairReviewJobId !== undefined || input.priorFailure ? "recovery" as const
+      : input.considerUpgrade ? "upgrade" as const : "initial" as const,
     // A manually selected copy fulfills the ordinary format. A limited
     // search, repair or requested performance cannot promise that.
     specific: (!input.fixedSelection && directedSearch(input)) || specificAttachment(input) || input.audioEdition !== undefined ||
@@ -36,21 +39,22 @@ export function bookScope(payload: string|null) {
 }
 
 export function reservation(job: Pick<Search, "id" | "book_id" | "payload_json">) {
-  const { media, specific, independent } = bookScope(job.payload_json);
+  const { media, action, specific, independent } = bookScope(job.payload_json);
   return {
     id: "discovery:" + job.id,
-    reason: specific ? "specific-discovery" : "discovery",
+    legacy: { reason:specific ? "specific-discovery" : "discovery", action },
     authority: independent ? "independent" as const : "request" as const,
     itemIds: media.map(format => format + ":" + job.book_id),
   };
 }
 
 export function assertDiscovery(db: Database, job: Search, settling = false) {
-  const { id, reason, itemIds } = reservation(job);
+  const { id, itemIds, legacy } = reservation(job);
   const rows = typedAll(db, sql<{item_id:string;reserved:number;format:string}>`
     SELECT m.item_id,m.reserved,i.format FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id JOIN lifecycle_items i ON i.id=m.item_id
-    WHERE j.id=${job.id} AND a.id=${id} AND a.reason=${reason} AND (a.status='open' OR ${Number(settling)}=1)
+    WHERE j.id=${job.id} AND a.id=${id} AND a.reason IN ('initial','upgrade','recovery',${legacy.reason})
+      AND (a.status='open' OR ${Number(settling)}=1)
       AND a.reservation_manifest=${sql.raw(reservationManifest)}`);
   if (rows.length !== itemIds.length || rows.some(row => !itemIds.includes(row.item_id) || row.item_id !== row.format+":"+job.book_id))
     throw new Error("Book search no longer matches its reservation");

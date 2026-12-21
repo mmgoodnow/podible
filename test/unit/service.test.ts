@@ -212,7 +212,7 @@ describe("snatch transport", () => {
       const {results} = await automatic(f,"audio",[1,2].map(i => "https://fixture.invalid/part-"+i+".mp3"));
       const jobId = results[0]!.jobId;
       const origin = "discovery:"+jobId;
-      expect(db.query("SELECT id,reason FROM lifecycle_acquisitions").values()).toEqual([[origin,"discovery"]]);
+      expect(db.query("SELECT id,reason FROM lifecycle_acquisitions").values()).toEqual([[origin,"initial"]]);
       expect(new Set(results.map(({release}) => release.id)).size).toBe(2);
       expect(new Set(results.map(({release}) => release.info_hash)).size).toBe(2);
       expect(db.query(`SELECT acquisition_id,part,release_id,phase FROM lifecycle_release_sources ORDER BY part`).values())

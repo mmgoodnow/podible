@@ -4,6 +4,7 @@ import { useAcquisitionEvents } from "./acquisition-events";
 import { NotifyMe } from "./notifications";
 import { useTRPC } from "./rpc";
 import { Link, navigate } from "./router";
+import { movieViewer, movieActions } from "../../src/application/viewer";
 import type { MovieRequestView } from "../../src/movies/contracts";
 import { StageTracker } from "./stage-tracker";
 import { ContentRail } from "./content-rail";
@@ -26,103 +27,6 @@ function bytes(n: number | null) {
     : n > 1024 ** 3
       ? `${(n / 1024 ** 3).toFixed(1)} GiB`
       : `${(n / 1024 ** 2).toFixed(1)} MiB`;
-}
-export function MovieSearch() {
-  const trpc = useTRPC();
-  const initial = new URLSearchParams(location.search).get("q") ?? "";
-  const [draft, setDraft] = useState(initial);
-  const [query, setQuery] = useState(initial);
-  const status = useQuery(trpc.movies.status.queryOptions({}));
-  const results = useQuery({
-    ...trpc.movies.search.queryOptions({ query }),
-    enabled: Boolean(
-      query.trim() && status.data?.catalogConfigured,
-    ),
-  });
-  return (
-    <>
-      <div className="library-toolbar"><h1>Movies</h1></div>
-      <form
-        className="movie-search"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const q = draft.trim();
-          if (q === query) void results.refetch();
-          else setQuery(q);
-          history.replaceState(
-            null,
-            "",
-            `/movies${q ? `?q=${encodeURIComponent(q)}` : ""}`,
-          );
-        }}
-      >
-        <label className="search">
-          Search movies
-          <input
-            type="search"
-            value={draft}
-            placeholder="Movie title"
-            onChange={(event) => setDraft(event.target.value)}
-            required
-            maxLength={200}
-          />
-        </label>
-        <button
-          disabled={!draft.trim() || results.isFetching}
-          aria-busy={results.isFetching}
-        >
-          {results.isFetching ? "Searching..." : "Search"}
-        </button>
-      </form>
-      {status.isError ? (
-        <Failure message={status.error.message} />
-      ) : status.isPending ? (
-        <p role="status">Checking movie catalog...</p>
-      ) : !status.data.catalogConfigured ? (
-        <p className="notice">
-          The movie catalog needs a TMDB credential. Ask an administrator to
-          configure movies.
-        </p>
-      ) : results.isError ? (
-        <Failure message={results.error.message} />
-      ) : results.isFetching ? (
-        <p role="status">Searching the catalog...</p>
-      ) : results.data ? (
-        <>
-          <p className="muted">
-            {results.data.results.length} results for &ldquo;{query}&rdquo;
-          </p>
-          <div className="book-grid movie-grid">
-            {results.data.results.map((movie) => (
-              <Link
-                className="book-card"
-                key={movie.tmdbId}
-                href={`/movies/${movie.tmdbId}`}
-              >
-                <div className="jacket">
-                  {movie.posterUrl ? (
-                    <img src={movie.posterUrl} alt="" loading="lazy" />
-                  ) : (
-                    <span>{movie.title}</span>
-                  )}
-                </div>
-                <h2>{movie.title}</h2>
-                <p>{movie.year ?? "Year unknown"}</p>
-              </Link>
-            ))}
-          </div>
-          {!results.data.results.length && (
-            <p>No movies found. Try a shorter title or a different spelling.</p>
-          )}
-        </>
-      ) : (
-        <p className="muted">
-          Search by title, then request the movie. We will keep you updated from
-          search to Plex.
-        </p>
-      )}
-    </>
-  );
 }
 function useMovieRefresh(tmdbId: number) {
   const trpc = useTRPC(), cache = useQueryClient();
@@ -151,9 +55,7 @@ export function MovieDetail({ tmdbId }: { tmdbId: number }) {
   if (details.isError) return <Failure message={details.error.message} />;
   if (!details.data) return <p role="status">Loading movie...</p>;
   const { movie, requests, availableInLibrary } = details.data;
-  const existing = requests.find((entry) => entry.state !== "withdrawn");
-  const tracked = requests.some(entry => entry.state !== "withdrawn")
-    ? requests.filter(entry => entry.state !== "withdrawn") : requests.slice(0, 1);
+  const { playable, tracked, canReport, canRequest } = movieViewer(availableInLibrary, requests);
   return (
     <>
       <Link href="/library" className="back">
@@ -176,7 +78,7 @@ export function MovieDetail({ tmdbId }: { tmdbId: number }) {
           <p className="synopsis">
             {movie.overview || "No description available."}
           </p>
-          {availableInLibrary ? <p className="state ready">Available in Plex</p> : !existing && (
+          {playable ? <p className="state ready">Available in Plex</p> : canRequest && (
             <button
               disabled={request.isPending}
               onClick={() => request.mutate({ tmdbId })}
@@ -195,7 +97,7 @@ export function MovieDetail({ tmdbId }: { tmdbId: number }) {
         {tracked.length > 1 && <h2>{entry.versionLabel}</h2>}
         <MovieRequestPanel request={entry} />
       </section>)}
-      {(availableInLibrary || existing) && <ScreenIssuePanel key={tmdbId} title={{ media: "movie", tmdbId }} />}
+      {canReport && <ScreenIssuePanel key={tmdbId} title={{ media: "movie", tmdbId }} />}
       {extra && (extra.cast.length > 0 || extra.related.length > 0) && <div className="movie-extras">
         {extra.cast.length > 0 && <ContentRail title="Cast" variant="cast">
           {extra.cast.map(actor => <CastPortrait key={actor.id} actor={actor} />)}
@@ -261,55 +163,6 @@ function CastPortrait({ actor }: { actor: MoviePageExtras["cast"][number] }) {
     <h3>{actor.name}</h3>
     {actor.character && <p>{actor.character}</p>}
   </article>;
-}
-export function MovieRequests() {
-  const trpc = useTRPC();
-  const cache = useQueryClient();
-  const requests = useQuery(trpc.requests.list.queryOptions({}));
-  useAcquisitionEvents(true, () => {
-    void cache.invalidateQueries({ queryKey: trpc.requests.list.pathKey() });
-  });
-  return (
-    <>
-      <div className="library-toolbar"><h1>Requests</h1></div>
-      {requests.isError ? (
-        <Failure message={requests.error.message} />
-      ) : !requests.data ? (
-        <p role="status">Loading requests...</p>
-      ) : requests.data.requests.length ? (
-        <div className="request-list">
-          {requests.data.requests.map((request) => (
-            <Link
-              href={`/movies/${request.movie.tmdbId}`}
-              key={request.id}
-              className="request-row"
-            >
-              <div>
-                <h2>{request.movie.title}</h2>
-                <p>
-                  {request.movie.year} /{" "}
-                  {request.available
-                    ? request.upgrading
-                      ? "Available; looking for an upgrade"
-                      : "Available in Plex"
-                    : request.state === "waiting-for-release" ? "No matching release found yet" : request.state}
-                </p>
-              </div>
-              <span className={`state ${request.available ? "ready" : ""}`}>
-                {request.available
-                  ? "Ready to watch"
-                  : request.state === "waiting-for-release" ? "Watching for releases" : (request.stage ?? "Withdrawn")}
-              </span>
-            </Link>
-          ))}
-        </div>
-      ) : (
-        <p>
-          No movie requests yet. <Link href="/library?media=movies">Find a movie</Link>.
-        </p>
-      )}
-    </>
-  );
 }
 function ReleaseSearch({
   requestId,
@@ -466,53 +319,29 @@ function MovieRequestPanel({ request }: { request: MovieRequestView }) {
   const requestId = request.id;
   const trpc = useTRPC();
   const refresh = useMovieRefresh(request.movie.tmdbId);
-  const retry = useMutation(
-    trpc.requests.retry.mutationOptions({ onSuccess: refresh }),
-  );
-  const upgrade = useMutation(
-    trpc.requests.checkUpgrade.mutationOptions({ onSuccess: refresh }),
-  );
-  const withdraw = useMutation(
-    trpc.requests.withdraw.mutationOptions({ onSuccess: refresh }),
-  );
-  const working =
-    ["queued", "running"].includes(request.state) || request.upgrading;
+  const actions = movieActions(request);
+  const options = { onSuccess: refresh };
+  const commands = [
+    { label: "Retry acquisition", visible: actions.canRetry,
+      action: useMutation(trpc.requests.retry.mutationOptions(options)) },
+    { label: "Check for upgrade", visible: actions.canUpgrade, disabled: actions.working,
+      action: useMutation(trpc.requests.checkUpgrade.mutationOptions(options)) },
+    { label: "Withdraw my request", visible: actions.canWithdraw, secondary: true,
+      action: useMutation(trpc.requests.withdraw.mutationOptions(options)) },
+  ];
   return (
     <>
       <Progress request={request} />
       <div className="actions">
-        {request.state === "blocked" && (
-          <button
-            disabled={retry.isPending}
-            onClick={() => retry.mutate({ requestId })}
-          >
-            Retry acquisition
+        {commands.map(({ label, visible, disabled, secondary, action }) => visible && (
+          <button key={label} className={secondary ? "secondary" : undefined}
+            disabled={disabled || action.isPending} onClick={() => action.mutate({ requestId })}>
+            {label}
           </button>
-        )}
-        {request.available && request.state !== "withdrawn" && (
-          <button
-            disabled={working || upgrade.isPending}
-            onClick={() => upgrade.mutate({ requestId })}
-          >
-            Check for upgrade
-          </button>
-        )}
-        {request.state !== "withdrawn" && (
-          <button
-            className="secondary"
-            disabled={withdraw.isPending}
-            onClick={() => withdraw.mutate({ requestId })}
-          >
-            Withdraw my request
-          </button>
-        )}
-      </div>
-      {[retry.error, upgrade.error, withdraw.error]
-        .filter(Boolean)
-        .map((error, i) => (
-          <Failure key={i} message={error!.message} />
         ))}
-      {request.state !== "withdrawn" && !working && (
+      </div>
+      {commands.map(({ label, action }) => action.error && <Failure key={label} message={action.error.message} />)}
+      {actions.canSelect && (
         <ReleaseSearch requestId={requestId} onSelected={refresh} />
       )}
       <div className="request-columns">

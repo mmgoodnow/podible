@@ -17,8 +17,8 @@ export type FileRecord = { id: string; path: string; sizeBytes: number };
 export type Coverage = { itemId: string; files: FileRecord[] }[];
 export type ItemScope = {
   workId: string;
-  action: "initial" | "upgrade" | "reuse";
-  items: (Work["items"][number] & { wanted: boolean; active: string | null; files: FileRecord[] })[];
+  readonly action: "initial" | "upgrade" | "recovery" | "reuse";
+  items: Readonly<Work["items"][number] & { wanted: boolean; active: string | null; files: FileRecord[] }>[];
 };
 
 export type Assignments = readonly { itemId: string; fileIds: readonly string[] }[];
@@ -43,9 +43,3 @@ export type ItemPolicy<E extends PolicyEvidence> = {
   coverage(scope: ItemScope, files: readonly FileRecord[], evidence: E["coverage"]): Assignments;
   publication(itemId: string, destinationId: string, evidence: E["publication"]): string;
 };
-
-export function itemScope(work: Work, action: ItemScope["action"]): ItemScope {
-  return { workId: work.workId, action, items: work.items.map(item => ({
-    ...item, wanted: true, active: null, files: [],
-  })) };
-}

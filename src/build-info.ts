@@ -22,18 +22,6 @@ export function getBuildInfo(): BuildInfo | null {
   return buildInfoFromGitCommand();
 }
 
-export function formatProcessUptime(uptimeSeconds = process.uptime()): string {
-  const totalSeconds = Math.max(0, Math.floor(uptimeSeconds));
-  const days = Math.floor(totalSeconds / 86_400);
-  const hours = Math.floor((totalSeconds % 86_400) / 3_600);
-  const minutes = Math.floor((totalSeconds % 3_600) / 60);
-  const seconds = totalSeconds % 60;
-  if (days > 0) return `${days}d ${hours}h ${pad(minutes)}m`;
-  if (hours > 0) return `${hours}h ${pad(minutes)}m`;
-  if (minutes > 0) return `${minutes}m ${pad(seconds)}s`;
-  return `${seconds}s`;
-}
-
 function buildInfoFromEnv(): BuildInfo | null {
   const sha = process.env.GIT_COMMIT_SHA || process.env.GIT_SHA || "";
   const message = process.env.GIT_COMMIT_MESSAGE || "";
@@ -101,8 +89,4 @@ function isDirectory(path: string): boolean {
   } catch {
     return false;
   }
-}
-
-function pad(value: number): string {
-  return String(value).padStart(2, "0");
 }

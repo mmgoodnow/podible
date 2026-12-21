@@ -5,13 +5,13 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
-  openSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync,
+  openSync, opendirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, writeFileSync,
   type BigIntStats,
 } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { LibraryViewEntry } from "./library-view";
-import { RECOVERY_ROW_LIMIT } from "./recovery-types";
+import type { RecoveryResource } from "./recovery-types";
 
 export function recoveryDigest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -116,69 +116,78 @@ export function observeFinalizedFile(mount:RecoveryMount, file:{id:string;relati
 }
 
 const manifestSchema = z.object({ contentId: z.string().uuid(), files: z.record(z.string(), z.array(z.string()).max(20)) }).strict();
-export type RecoveryView = {
-  state: "present" | "missing" | "conflict" | "unknown" | "not-selected";
-  files: { relativePath: string; presence: "present" | "missing" | "conflict" | "unknown" }[];
+export type RecoveryView = RecoveryResource["view"] & {
   evidence: unknown;
-  manifest: z.infer<typeof manifestSchema> | null;
+  fence?: [exists: boolean, marker: ReturnType<typeof recoveryIdentity>, pending: null, ...paths: unknown[]];
+  manifest?: z.infer<typeof manifestSchema>;
+  update?: string;
 };
-export function observeRecoveryView(mount: RecoveryMount, entries: LibraryViewEntry[]): RecoveryView {
-  const unknown: RecoveryView = { state: "unknown", files: [], evidence: null, manifest: null };
+
+/** Under the writer reuse only the validated manifest, never the pending marker or path observations. */
+export function observeRecoveryView(mount: RecoveryMount, entries: LibraryViewEntry[], verified?: RecoveryView): RecoveryView {
+  const unknown: RecoveryView = { state: "unknown", files: [], evidence: null };
   if (mount.state !== "verified") return unknown;
   try {
     const exists = recoveryDirectory(mount.viewRoot);
-    const raw = exists ? recoveryJson(path.join(mount.viewRoot, ".podible-view.json")) : null;
+    const marker = path.join(mount.viewRoot, ".podible-view.json");
+    const identity = recoveryIdentity(recoveryStat(marker));
     if (exists && recoveryStat(path.join(mount.viewRoot, ".podible-view-pending.json"))) return unknown;
-    const manifest = raw === null ? { contentId: mount.contentId!, files: {} } : manifestSchema.parse(raw);
-    if (manifest.contentId !== mount.contentId || Object.keys(manifest.files).length > RECOVERY_ROW_LIMIT) return unknown;
-    if (exists && raw === null && readdirSync(mount.viewRoot).length) return unknown;
-    for (const [relative, sources] of Object.entries(manifest.files)) {
-      recoveryContained(mount.viewRoot, relative);
-      for (const source of sources) recoveryContained(mount.contentRoot, source);
+    if (verified && JSON.stringify(verified.fence?.[1]) !== JSON.stringify(identity)) return unknown;
+    if (!identity && exists) {
+      const directory = opendirSync(mount.viewRoot);
+      try { if (directory.readSync()) return unknown; } finally { directory.closeSync(); }
     }
+    const manifest = verified?.manifest ?? (identity ? manifestSchema.parse(recoveryJson(marker)) : { contentId: mount.contentId!, files: {} });
+    if (manifest.contentId !== mount.contentId) return unknown;
+    if (!verified) {
+      for (const [relative, sources] of Object.entries(manifest.files)) {
+        recoveryContained(mount.viewRoot, relative);
+        for (const source of sources) recoveryContained(mount.contentRoot, source);
+      }
+      if (JSON.stringify(recoveryIdentity(recoveryStat(marker))) !== JSON.stringify(identity)) return unknown;
+    }
+    // Preserve the pre-existing revision inputs for unreceipted targets on retry.
+    const fence: RecoveryView["fence"] = [exists, identity, null];
     const evidence: unknown[] = [manifest];
     const files: RecoveryView["files"] = [];
+    let additions: typeof manifest.files | undefined;
     for (const entry of entries) {
       const destination = recoveryContained(mount.viewRoot, entry.relativePath);
-      recoveryContained(mount.contentRoot, path.relative(mount.contentRoot, entry.contentPath));
-      if (!recoveryDirectory(path.dirname(destination))) {
-        files.push({ relativePath: entry.relativePath, presence: "missing" }); evidence.push(null); continue;
+      const parent = recoveryDirectory(path.dirname(destination));
+      const found = parent ? recoveryStat(destination) : null;
+      const link = found?.isSymbolicLink() ? readlinkSync(destination) : null;
+      const source = path.relative(mount.contentRoot, entry.contentPath);
+      recoveryContained(mount.contentRoot, source);
+      const sources = manifest.files[entry.relativePath] ?? [];
+      const owned = sources.includes(source);
+      if (!owned && !verified) {
+        if (sources.length >= 20) return unknown;
+        additions ??= Object.create(null) as typeof manifest.files;
+        additions[entry.relativePath] = [...sources, source];
       }
-      const found = recoveryStat(destination);
       let presence: RecoveryView["files"][number]["presence"] = "missing";
-      let link: string | null = null;
-      if (found?.isSymbolicLink()) {
-        link = readlinkSync(destination);
-        presence = path.resolve(path.dirname(destination), link) === entry.contentPath &&
-          manifest.files[entry.relativePath]?.includes(path.relative(mount.contentRoot, entry.contentPath)) ? "present" : "conflict";
+      if (link !== null) {
+        presence = owned && path.resolve(path.dirname(destination), link) === entry.contentPath ? "present" : "conflict";
       } else if (found) {
         const canonical = recoveryStat(entry.contentPath);
         presence = found.isFile() && canonical?.isFile() && !canonical.isSymbolicLink() &&
           found.dev === canonical.dev && found.ino === canonical.ino ? "present" : "conflict";
       }
       files.push({ relativePath: entry.relativePath, presence });
-      evidence.push([recoveryIdentity(found), link]);
+      const stat = recoveryIdentity(found);
+      evidence.push(parent ? [stat, link] : null);
+      fence.push([entry.relativePath, parent, stat, link]);
     }
+    const update = additions && JSON.stringify({ contentId: manifest.contentId, files: { ...manifest.files, ...additions } });
     return { state: !entries.length ? "not-selected" : files.some((file) => file.presence === "conflict") ? "conflict"
-      : files.some((file) => file.presence === "missing") ? "missing" : "present", files, manifest, evidence };
+      : files.some((file) => file.presence === "missing") ? "missing" : "present", files, manifest, fence, evidence, update };
   } catch { return unknown; }
 }
 
-/** Short command fence: metadata and at most 20 exact projected paths, not a tree/manifest scan. */
-export function recoveryViewFence(mount: RecoveryMount, entries: LibraryViewEntry[]) {
-  return [recoveryDirectory(mount.viewRoot), ...[".podible-view.json", ".podible-view-pending.json"].map((name) =>
-    recoveryIdentity(recoveryStat(path.join(mount.viewRoot, name)))), ...entries.map((entry) => {
-      const destination = recoveryContained(mount.viewRoot, entry.relativePath);
-      const parent = recoveryDirectory(path.dirname(destination));
-      const found = parent ? recoveryStat(destination) : null;
-      return [entry.relativePath, parent, recoveryIdentity(found), found?.isSymbolicLink() ? readlinkSync(destination) : null];
-    })];
-}
-
-function durableJson(file: string, value: unknown) {
+function durableJson(file: string, value: string) {
   const temporary = `${file}-recovery-${randomUUID()}`;
   const fd = openSync(temporary, "wx", 0o600);
-  try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
+  try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(temporary, file);
   const directory = openSync(path.dirname(file), "r");
   try { fsyncSync(directory); } finally { closeSync(directory); }
@@ -186,17 +195,12 @@ function durableJson(file: string, value: unknown) {
 
 /** Synchronous, additive, idempotent replay. Never unlinks/overwrites any content or view entry. */
 export function repairRecoveryView(mount: RecoveryMount, entries: LibraryViewEntry[], expected: RecoveryView) {
-  const current = observeRecoveryView(mount, entries);
-  if (JSON.stringify(current.evidence) !== JSON.stringify(expected.evidence) || !current.manifest ||
+  const current = observeRecoveryView(mount, entries, expected);
+  if (JSON.stringify(current.fence) !== JSON.stringify(expected.fence) ||
       !["present", "missing"].includes(current.state)) throw new Error("Recovery view changed or is unsupported");
-  const files = { ...current.manifest.files };
-  for (const entry of entries) {
-    const source = path.relative(mount.contentRoot, entry.contentPath);
-    files[entry.relativePath] = [...new Set([...(files[entry.relativePath] ?? []), source])];
-  }
   recoveryDirectory(mount.viewRoot, true);
   // Persist ownership before adding links. A failed receipt/write is safe to inspect and retry.
-  durableJson(path.join(mount.viewRoot, ".podible-view.json"), { contentId: mount.contentId, files });
+  if (expected.update) durableJson(path.join(mount.viewRoot, ".podible-view.json"), expected.update);
   for (const entry of entries) {
     const destination = recoveryContained(mount.viewRoot, entry.relativePath);
     recoveryDirectory(path.dirname(destination), true);
@@ -205,5 +209,6 @@ export function repairRecoveryView(mount: RecoveryMount, entries: LibraryViewEnt
     const directory = openSync(path.dirname(destination), "r");
     try { fsyncSync(directory); } finally { closeSync(directory); }
   }
-  if (observeRecoveryView(mount, entries).state !== "present") throw new Error("Recovery view could not be verified");
+  if (observeRecoveryView(mount, entries, expected.update ? undefined : expected).state !== "present")
+    throw new Error("Recovery view could not be verified");
 }

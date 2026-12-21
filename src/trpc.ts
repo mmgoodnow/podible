@@ -101,15 +101,18 @@ type Forwarded<Input, Output> = {
 
 // Only explicitly listed methods are exposed. Even a narrower web input must
 // pass the method's own permission check and validation in the checked dispatcher.
+type WebMethod = RpcMethodDefinition<Record<string, unknown>>;
+type WebProcedure<M extends WebMethod, Input = z.input<M["paramsSchema"]>> = M["readOnly"] extends true
+  ? TRPCQueryProcedure<Forwarded<Input, z.output<M["resultSchema"]>>>
+  : TRPCMutationProcedure<Forwarded<Input, z.output<M["resultSchema"]>>>;
+
 function forward<
-  M extends RpcMethodDefinition<Record<string, unknown>>,
+  M extends WebMethod,
   WebInput = z.input<M["paramsSchema"]>,
 >(
   method: M,
   options?: WebOptions<z.output<M["paramsSchema"]>, z.output<M["resultSchema"]>, WebInput>,
-): M["readOnly"] extends true
-  ? TRPCQueryProcedure<Forwarded<WebInput, z.output<M["resultSchema"]>>>
-  : TRPCMutationProcedure<Forwarded<WebInput, z.output<M["resultSchema"]>>>;
+): WebProcedure<M, WebInput>;
 function forward<P extends Record<string, unknown>, R>(
   method: RpcMethodDefinition<P, R>,
   options?: WebOptions<P, R, unknown>,
@@ -122,11 +125,17 @@ function forward<P extends Record<string, unknown>, R>(
   return method.readOnly ? route.query(resolve) : route.mutation(resolve);
 }
 
+// Only the listed keys are forwarded, never new siblings added to the RPC router.
+function web<Routes extends Record<string, WebMethod>, K extends keyof Routes & string>(
+  router: { routes: Routes }, ...names: K[]
+) {
+  return Object.fromEntries(names.map(name => [name, forward(router.routes[name]!)])) as {
+    [Name in K]: WebProcedure<Routes[Name]>
+  };
+}
+
 export const appRouter = t.router({
-  notifications: t.router({
-    watchStatus: forward(notificationsRouter.routes.watchStatus),
-    setWatch: forward(notificationsRouter.routes.setWatch),
-  }),
+  notifications: web(notificationsRouter, "watchStatus", "setWatch"),
   acquisition: t.router({
     changes: procedure.subscription(({ ctx, signal }) => {
       const stream = ctx.changes(signal);
@@ -141,125 +150,38 @@ export const appRouter = t.router({
       return stream;
     }),
   }),
-  crossSeed: t.router({
-    startBackfill: forward(crossSeedRouter.routes.startBackfill),
-    backfillLatest: forward(crossSeedRouter.routes.backfillLatest),
-    backfillStatus: forward(crossSeedRouter.routes.backfillStatus),
-    cancelBackfill: forward(crossSeedRouter.routes.cancelBackfill),
-  }),
-  transferMetrics: t.router({
-    published: forward(transferMetricsRouter.routes.published),
-    status: forward(transferMetricsRouter.routes.status),
-    library: forward(transferMetricsRouter.routes.library),
-  }),
-  tvRetention: t.router({
-    audit: forward(tvRetentionRouter.routes.audit),
-    preview: forward(tvRetentionRouter.routes.preview),
-    evict: forward(tvRetentionRouter.routes.evict),
-  }),
-  torrentRetirement: t.router({
-    preview: forward(torrentRetirementRouter.routes.preview),
-    get: forward(torrentRetirementRouter.routes.get),
-  }),
-  stewardship: t.router({
-    status: forward(stewardshipRouter.routes.status),
-    collect: forward(stewardshipRouter.routes.collect),
-  }),
-  catalog: t.router({
-    recent: forward(catalogRouter.routes.recent),
-    discovery: forward(catalogRouter.routes.discovery),
-    backdrop: forward(catalogRouter.routes.backdrop),
-    available: forward(catalogRouter.routes.available),
-    tvEntry: forward(catalogRouter.routes.tvEntry),
-  }),
-  recovery: t.router({
-    inventory: forward(recoveryRouter.routes.inventory),
-    preview: forward(recoveryRouter.routes.preview),
-    operation: forward(recoveryRouter.routes.operation),
-    recover: forward(recoveryRouter.routes.recover),
-  }),
-  issues: t.router({
-    create: forward(issuesRouter.routes.create),
-    listMine: forward(issuesRouter.routes.listMine),
-    inbox: forward(issuesRouter.routes.inbox),
-    diagnose: forward(issuesRouter.routes.diagnose),
-  }),
-  adminWeb: t.router({
-    migrationPlan: forward(adminWebRouter.routes.migrationPlan),
-    migrationPreview: forward(adminWebRouter.routes.migrationPreview),
-    importReview: forward(adminWebRouter.routes.importReview),
-    importInventory: forward(adminWebRouter.routes.importInventory),
-    confirmImport: forward(adminWebRouter.routes.confirmImport),
-    migrationRehearsal: forward(adminWebRouter.routes.migrationRehearsal),
-    prepareMigrationRehearsal: forward(adminWebRouter.routes.prepareMigrationRehearsal),
-    advanceMigrationRehearsal: forward(adminWebRouter.routes.advanceMigrationRehearsal),
-    users: forward(adminWebRouter.routes.users),
-    plexServers: forward(adminWebRouter.routes.plexServers),
-    selectPlexServer: forward(adminWebRouter.routes.selectPlexServer),
-    ops: forward(adminWebRouter.routes.ops),
-    retryCopyDispatch: forward(adminWebRouter.routes.retryCopyDispatch),
-    refresh: forward(adminWebRouter.routes.refresh),
-  }),
-  settings: t.router({
-    indexers: forward(settingsRouter.routes.indexers),
-    get: forward(settingsRouter.routes.get),
-    update: forward(settingsRouter.routes.update),
-  }),
-  jobs: t.router({
-    list: forward(jobsRouter.routes.list),
-    get: forward(jobsRouter.routes.get),
-    retry: forward(jobsRouter.routes.retry),
-  }),
-  downloads: t.router({
-    list: forward(downloadsRouter.routes.list),
-    get: forward(downloadsRouter.routes.get),
-    retry: forward(downloadsRouter.routes.retry),
-  }),
-  tv: t.router({
-    search: forward(tvRouter.routes.search),
-    details: forward(tvRouter.routes.details),
-    request: forward(tvRouter.routes.request),
-    myRequests: forward(tvRouter.routes.myRequests),
-    requestCards: forward(tvRouter.routes.requestCards),
-    myRequest: forward(tvRouter.routes.myRequest),
-    withdraw: forward(tvRouter.routes.withdraw),
-    retryMyRequest: forward(tvRouter.routes.retryMyRequest),
-    status: forward(tvRouter.routes.status),
-    list: forward(tvRouter.routes.list),
-    get: forward(tvRouter.routes.get),
-    sync: forward(tvRouter.routes.sync),
-    backfill: forward(tvRouter.routes.backfill),
-    retry: forward(tvRouter.routes.retry),
-  }),
-  retention: t.router({
-    status: forward(retentionRouter.routes.status),
-    audit: forward(retentionRouter.routes.audit),
-    preview: forward(retentionRouter.routes.preview),
-    evict: forward(retentionRouter.routes.evict),
-  }),
-  tvShadow: t.router({
-    status: forward(tvShadowRouter.routes.status),
-    list: forward(tvShadowRouter.routes.list),
-    get: forward(tvShadowRouter.routes.get),
-    sync: forward(tvShadowRouter.routes.sync),
-    retry: forward(tvShadowRouter.routes.retry),
-  }),
-  indexerFeeds: t.router({
-    releases: forward(indexerFeedsRouter.routes.releases),
-    status: forward(indexerFeedsRouter.routes.status),
-    sync: forward(indexerFeedsRouter.routes.sync),
-  }),
-  book: t.router({
-    audioEditionRequests: forward(bookWebRouter.routes.audioEditionRequests),
-    requestAudioEdition: forward(bookWebRouter.routes.requestAudioEdition),
-    diagnostics: forward(bookWebRouter.routes.diagnostics),
-    activity: forward(bookWebRouter.routes.activity),
-    editions: forward(bookWebRouter.routes.editions),
-    chapters: forward(bookWebRouter.routes.chapters),
-  }),
+  crossSeed: web(crossSeedRouter, "startBackfill", "backfillLatest", "backfillStatus", "cancelBackfill"),
+  transferMetrics: web(transferMetricsRouter, "published", "status", "library"),
+  tvRetention: web(tvRetentionRouter, "audit", "preview", "evict"),
+  torrentRetirement: web(torrentRetirementRouter, "preview", "get"),
+  stewardship: web(stewardshipRouter, "status", "collect"),
+  catalog: web(catalogRouter, "recent", "discovery", "backdrop", "available", "tvEntry"),
+  recovery: web(recoveryRouter, "inventory", "preview", "operation", "recover"),
+  issues: web(issuesRouter, "create", "listMine", "inbox", "diagnose"),
+  adminWeb: web(adminWebRouter,
+    "migrationPlan", "migrationPreview", "importReview", "importInventory",
+    "confirmImport", "migrationRehearsal", "prepareMigrationRehearsal", "advanceMigrationRehearsal",
+    "users", "plexServers", "selectPlexServer", "ops",
+    "retryCopyDispatch", "refresh",
+  ),
+  settings: web(settingsRouter, "indexers", "get", "update"),
+  jobs: web(jobsRouter, "list", "get", "retry"),
+  downloads: web(downloadsRouter, "list", "get", "retry"),
+  tv: web(tvRouter,
+    "search", "details", "request", "myRequests",
+    "requestCards", "myRequest", "withdraw", "retryMyRequest",
+    "status", "list", "get", "sync",
+    "backfill", "retry",
+  ),
+  retention: web(retentionRouter, "status", "audit", "preview", "evict"),
+  tvShadow: web(tvShadowRouter, "status", "list", "get", "sync", "retry"),
+  indexerFeeds: web(indexerFeedsRouter, "releases", "status", "sync"),
+  book: web(bookWebRouter,
+    "audioEditionRequests", "requestAudioEdition", "diagnostics", "activity",
+    "editions", "chapters",
+  ),
   openlibrary: t.router({
-    search: forward(openLibraryRouter.routes.search),
-    covers: forward(openLibraryRouter.routes.covers),
+    ...web(openLibraryRouter, "search", "covers"),
     setCover: forward(openLibraryRouter.routes.setCover, {
       map: result => ({ ...result, book: freshArtwork(result.book) }),
     }),
@@ -275,39 +197,14 @@ export const appRouter = t.router({
       }),
     }),
   }),
-  movieDualWrite: t.router({
-    status: forward(movieDualWriteRouter.routes.status),
-    list: forward(movieDualWriteRouter.routes.list),
-    sync: forward(movieDualWriteRouter.routes.sync),
-    backfill: forward(movieDualWriteRouter.routes.backfill),
-  }),
-  movieShadow: t.router({
-    status: forward(movieShadowRouter.routes.status),
-    list: forward(movieShadowRouter.routes.list),
-    get: forward(movieShadowRouter.routes.get),
-    sync: forward(movieShadowRouter.routes.sync),
-    retry: forward(movieShadowRouter.routes.retry),
-    review: forward(movieShadowRouter.routes.review),
-  }),
-  movies: t.router({
-    status: forward(moviesRouter.routes.status),
-    search: forward(moviesRouter.routes.search),
-    get: forward(moviesRouter.routes.get),
-    pageExtras: forward(moviesRouter.routes.pageExtras),
-    request: forward(moviesRouter.routes.request),
-  }),
+  movieDualWrite: web(movieDualWriteRouter, "status", "list", "sync", "backfill"),
+  movieShadow: web(movieShadowRouter, "status", "list", "get", "sync", "retry", "review"),
+  movies: web(moviesRouter, "status", "search", "get", "pageExtras", "request"),
   requests: t.router({
     list: forward(movieRequestsRouter.routes.list, { input: z.union([z.strictObject({}), familyPage]) }),
-    get: forward(movieRequestsRouter.routes.get),
-    retry: forward(movieRequestsRouter.routes.retry),
-    checkUpgrade: forward(movieRequestsRouter.routes.checkUpgrade),
-    withdraw: forward(movieRequestsRouter.routes.withdraw),
-    searchReleases: forward(movieRequestsRouter.routes.searchReleases),
-    selectRelease: forward(movieRequestsRouter.routes.selectRelease),
+    ...web(movieRequestsRouter, "get", "retry", "checkUpgrade", "withdraw", "searchReleases", "selectRelease"),
   }),
-  auth: t.router({
-    me: forward(authRouter.routes.me),
-  }),
+  auth: web(authRouter, "me"),
   library: t.router({
     bootstrap: forward(libraryRouter.routes.bootstrap, {
       map: result => ({ ...result, library: { ...result.library, items: result.library.items.map(freshArtwork) } }),
@@ -332,13 +229,10 @@ export const appRouter = t.router({
     reportImportIssue: forward(libraryRouter.routes.reportImportIssue, {
       input: bookInput.extend({ mediaType: media, releaseId: id.optional(), manifestationId: id.optional() }),
     }),
-    transcriptStatus: forward(libraryRouter.routes.transcriptStatus),
-    requestTranscription: forward(libraryRouter.routes.requestTranscription),
-    searchReleases: forward(libraryRouter.routes.searchReleases),
-    createManifestationFromSearch: forward(libraryRouter.routes.createManifestationFromSearch),
-    rehydrate: forward(libraryRouter.routes.rehydrate),
-    withdraw: forward(libraryRouter.routes.withdraw),
-    delete: forward(libraryRouter.routes.delete),
+    ...web(libraryRouter,
+      "transcriptStatus", "requestTranscription", "searchReleases", "createManifestationFromSearch",
+      "rehydrate", "withdraw", "delete",
+    ),
     list: forward(libraryRouter.routes.list, {
       input: libraryPageInput,
       map: result => ({ ...result, items: result.items.map(freshArtwork) }),

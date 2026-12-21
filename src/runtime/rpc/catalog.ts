@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import type { JobStore } from "../../db/job-store";
 import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
@@ -25,20 +26,15 @@ const label = (value: string | null) => value?.replace(/(?:https?:\/\/|magnet:\?
 function showProgress(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv">) {
   const config = settings(db);
   const shows = tv(db);
-  const seeds = crossSeed(db);
   return {
     readSettings: config.readSettings.bind(config),
     getJobStatuses: jobs.getJobStatuses.bind(jobs),
-    crossSeed: { showRegistrations: seeds.showRegistrations.bind(seeds) },
+    crossSeed: methods(crossSeed(db), "showRegistrations"),
     tv: {
       publishedEpisodeIds: (entryId: number) => shows.publishedEpisodeIds(entryId, binding),
-      showRequests: shows.showRequests.bind(shows),
-      entry: shows.entry.bind(shows),
-      showAcquisitions: shows.showAcquisitions.bind(shows),
-      showProgressEvents: shows.showProgressEvents.bind(shows),
+      ...methods(shows, "showRequests", "entry", "showAcquisitions", "showProgressEvents"),
       claims: (entryId: number, userId: number) => readTvClaims(db, { entryId, userId }, binding),
-      requestDownloadObservations: shows.requestDownloadObservations.bind(shows),
-      publishingEpisodeIds: shows.publishingEpisodeIds.bind(shows),
+      ...methods(shows, "requestDownloadObservations", "publishingEpisodeIds"),
     },
   };
 }

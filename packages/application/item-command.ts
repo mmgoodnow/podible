@@ -23,7 +23,7 @@ export const feedSource = z.strictObject({
   family:key, releaseIds:z.array(z.number().int().positive()).min(1).max(2000),
 });
 export const itemCommand = z.strictObject({
-  v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","retire"]),
+  v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","recovery","retire"]),
   feed:feedSource.optional(),
 }).refine(command=>!command.feed || command.action==="initial");
 export type ItemCommand = z.infer<typeof itemCommand>;

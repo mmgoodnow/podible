@@ -1,3 +1,4 @@
+import { boundedBytes } from "../integrations/http-body";
 import type { JobStore } from "../db/job-store";
 import type { SettingsStore } from "../db/settings-store";
 import type { setStewardshipBindingProof } from "../db/lifecycle/transfers";
@@ -74,19 +75,11 @@ export type StewardshipAdapters = {
 export const boundedStewardshipFetch: typeof fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
   const response = await fetch(input, init);
   if (!response.ok) return response;
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Missing private engine response");
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  try {
-    for (;;) {
-      const part = await reader.read(); if (part.done) break;
-      bytes += part.value.byteLength;
-      if (bytes > 4 * 1024 * 1024) throw new Error("Private engine response exceeded observation budget");
-      chunks.push(part.value);
-    }
-  } catch (error) { void reader.cancel().catch(() => {}); throw error; }
-  return new Response(Buffer.concat(chunks), { status: response.status, headers: response.headers });
+  if (!response.body) throw new Error("Missing private engine response");
+  const bytes = await boundedBytes(response.body, 4 * 1024 ** 2, {
+    overflow: () => new Error("Private engine response exceeded observation budget"),
+  });
+  return new Response(bytes, { status: response.status, headers: response.headers });
 }, { preconnect: fetch.preconnect });
 export function stewardshipConnection(adapters: StewardshipAdapters): StewardshipConnection | null {
   if (adapters.connection !== undefined) return adapters.connection;

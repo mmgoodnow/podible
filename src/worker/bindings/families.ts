@@ -14,8 +14,8 @@ import { workerJobs } from "../job-connection";
 import type { JobResult, Turn } from "../turn";
 import { bookEvidence, importBinding, type BookProviders } from "./books";
 import {
-  bookFeedEvidence, categoryFeeds, discoveryBindings, feedOwner, movieFeedEvidence, retainedFeedEvidence,
-  snapshotFeeds, tvFeedEvidence, workFeedEvidence, type DiscoveryProviders, type FeedSlot,
+  bookFeedEvidence, catalogSource, discoveryBindings, feedOwner, indexerSources, movieFeedEvidence, retainedFeedEvidence,
+  tvFeedEvidence, workFeedEvidence, type DiscoveryProviders, type FeedSlot,
 } from "./discovery";
 import { orderedEvidence, seedBinding, type OrderedProviders } from "./ordered";
 import { movieEvidence, reconciliationBindings, tvEvidence, type VideoProviders } from "./video";
@@ -27,7 +27,7 @@ type Providers = BookProviders & DiscoveryProviders & VideoProviders & OrderedPr
 type Slots = {
   acquire(turn: Turn<Acquire>, jobs: JobStore): Evidence<Intent | null>;
   feed(turn: Turn<Feed>, jobs: JobStore): Evidence<JobResult>;
-  polls: FeedSlot[];
+  sources: FeedSlot[];
   localImport?: Binding<"import">;
 };
 
@@ -36,23 +36,23 @@ type Slots = {
 function projections(db: Database, providers: Providers, check: (entry: FamilyRegistration) => void): FamilyProviders<Slots> {
   return {
     book: registration => ({
+      sources: indexerSources(registration),
       acquire: (turn, jobs) => bookEvidence(db, providers, policyGrant(registration.policy), turn, jobs),
       feed: (turn, jobs) => bookFeedEvidence(db, providers, registration, turn, jobs),
-      polls: categoryFeeds(registration),
       localImport: importBinding(db, providers, () => {
         check(registration);
         return policyGrant(registration.policy);
       }),
     }),
     movie: registration => ({
+      sources: indexerSources(registration),
       acquire: (turn, jobs) => movieEvidence(db, providers, policyGrant(registration.policy), turn, jobs),
       feed: (turn, jobs) => movieFeedEvidence(db, providers, registration, turn, jobs),
-      polls: categoryFeeds(registration),
     }),
     tv: registration => ({
+      sources: indexerSources(registration),
       acquire: (turn, jobs) => tvEvidence(db, providers, policyGrant(registration.policy), turn, jobs),
       feed: (turn, jobs) => tvFeedEvidence(db, providers, registration, turn, jobs),
-      polls: categoryFeeds(registration),
     }),
     ordered: registration => {
       const services = providers.itemServices;
@@ -60,9 +60,9 @@ function projections(db: Database, providers: Providers, check: (entry: FamilyRe
       const {sources} = familyFor(services.families, registration.family);
       const family = {sources, position: registration.policy.position?.bind(registration.policy)};
       return {
+        sources: [catalogSource(registration, services, sources)],
         acquire: (turn, jobs) => orderedEvidence(db, providers, policyGrant(registration.policy), family, turn, jobs),
         feed: (turn, jobs) => workFeedEvidence(db, services, registration, family, turn, jobs),
-        polls: snapshotFeeds(registration, services),
       };
     },
   };
@@ -158,8 +158,7 @@ export function familyBindings(db: Database, registrations: readonly FamilyRegis
         return localImport.select(admission, turn, jobs);
       },
     } satisfies Binding<"import">]),
-    ...discoveryBindings(db, providers, () => registrations.flatMap(entry =>
-      resolve("feed", entry.jobs.feed, entry).polls)),
+    ...discoveryBindings(db, providers, slots.flatMap(slot => slot.sources)),
     ...reconciliationBindings(db, providers),
     seedBinding(db, providers, registrations),
   ] as const;

@@ -1,19 +1,17 @@
 import { useEffect, useState } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../../src/trpc";
-import { bookCoverSources, Failure, ResultArtwork, useAddBook, type BookCandidate } from "./books";
-import { useAcquisitionEvents } from "./acquisition-events";
-import { Link } from "./router";
+import { AddCandidate, bookCoverSources, BookLabel, useBookPage, Failure, ResultArtwork, useAddBook, type BookCandidate } from "./books";
+import { useViewer } from "./viewer";
+import { Link, navigate, useLocation } from "./router";
 import { useTRPC } from "./rpc";
-import { movieBadge, tvBadge } from "./screen-status";
-import { isExactTitle, matchesSearch, prepareSearch, rankSearchHits, type SearchHit, type SearchMedia } from "./search-relevance";
+import { isExactTitle, matchesSearch, prepareSearch, rankSearchHits, type LibraryFilter, type SearchHit, type SearchMedia } from "./search-relevance";
 import "./library-search.css";
 
-export type LibraryFilter = "all" | "books" | "movies" | "tv";
 type Result = SearchHit & {
   byline?: string;
-  status?: string;
+  status?: React.ReactNode;
   art: string[];
 } & ({ href: string; candidate?: never } | { href?: never; candidate: BookCandidate });
 
@@ -50,17 +48,52 @@ function CatalogBookResult({ result }: { result: Result & { candidate: BookCandi
   </article>;
 }
 
-export function LibrarySearch({ query, media, initialPage }: {
+export function Catalog({ movies = false }: { movies?: boolean }) {
+  const trpc = useTRPC();
+  const cache = useQueryClient();
+  const q = new URLSearchParams(useLocation().split("?")[1]).get("q") ?? "";
+  const [draft, setDraft] = useState(q);
+  const books = useQuery(trpc.openlibrary.search.queryOptions({ q, limit: 30 }, { enabled: !movies && !!q }));
+  const queryKey = movies ? trpc.movies.search.pathKey() : trpc.openlibrary.search.pathKey();
+  const busy = useIsFetching({ queryKey }) > 0;
+  return <>
+    <div className="library-toolbar"><h1>{movies ? "Movies" : "Find books"}</h1></div>
+    <form className="movie-search" onSubmit={event => {
+      event.preventDefault();
+      const query = draft.trim();
+      if (query === q) void cache.invalidateQueries({ queryKey });
+      else navigate((movies ? "/movies?" : "/add?") + new URLSearchParams({ q: query }), { replace: movies });
+    }}>
+      <label className="search">
+        {movies ? "Search movies" : "Search the book catalog"}
+        <input type="search" value={draft} required maxLength={200}
+          placeholder={movies ? "Movie title" : "Title or author"}
+          onChange={event => setDraft(event.target.value)} />
+      </label>
+      <button disabled={busy || !draft.trim()} aria-busy={busy}>
+        {busy ? "Searching..." : movies ? "Search" : "Search books"}
+      </button>
+    </form>
+    {movies ? q && <LibrarySearch query={q} media="movies" submitted /> :
+      !q ? null : books.isPending ? <p role="status">Searching Open Library...</p> :
+      books.isError ? <Failure error={books.error} retry={() => void books.refetch()} /> : <>
+        <p className="results-label">{books.data.results.length} matches for <strong>{q}</strong></p>
+        {books.data.results.length
+          ? books.data.results.map(candidate => <AddCandidate key={candidate.openLibraryKey} candidate={candidate} />)
+          : <p>No books found.</p>}
+      </>}
+  </>;
+}
+
+export function LibrarySearch({ query, media, initialPage, submitted }: {
+  submitted?: boolean;
   query: string; media: LibraryFilter;
   initialPage?: inferRouterOutputs<AppRouter>["library"]["bootstrap"];
 }) {
   const trpc = useTRPC();
-  const cache = useQueryClient();
   const search = prepareSearch(query);
-  const lookup = search.lookup;
-  const booksShown = media === "all" || media === "books";
-  const moviesShown = media === "all" || media === "movies";
-  const tvShown = media === "all" || media === "tv";
+  const lookup = submitted ? query : search.lookup;
+  const { moviesShown, tvShown, booksShown, cards, claim, published, movies, tv, books: claims } = useViewer(media, lookup);
   const screenShown = moviesShown || tvShown;
   const [settled, setSettled] = useState("");
   const [expanded, setExpanded] = useState({ key: "", count: pageSize });
@@ -71,26 +104,9 @@ export function LibrarySearch({ query, media, initialPage }: {
     return () => clearTimeout(timer);
   }, [lookup]);
   const catalogEligible = lookup.length >= 2 && Boolean(search.words);
-  const catalogReady = catalogEligible && settled === lookup;
+  const catalogReady = submitted || (catalogEligible && settled === lookup);
 
-  const listOptions = trpc.library.list.infiniteQueryOptions({ q: lookup, limit: bookPageSize }, {
-    enabled: booksShown, getNextPageParam: page => page.nextCursor, trpc: { abortOnUnmount: true },
-  });
-  const books = useInfiniteQuery({
-    ...listOptions,
-    initialData: initialPage?.q === lookup ? {
-      pages: [initialPage.library], pageParams: [listOptions.initialPageParam],
-    } : undefined,
-  });
-  const movies = useQuery(trpc.requests.list.queryOptions({}, { enabled: moviesShown }));
-  const tv = useQuery(trpc.tv.requestCards.queryOptions({}, { enabled: tvShown }));
-  const published = useQuery(trpc.catalog.available.queryOptions({ query: lookup, limit: 50 },
-    { enabled: screenShown, trpc: { abortOnUnmount: true } }));
-  useAcquisitionEvents(screenShown, () => {
-    if (moviesShown) void cache.invalidateQueries({ queryKey: trpc.requests.list.pathKey() });
-    if (tvShown) void cache.invalidateQueries({ queryKey: trpc.tv.requestCards.pathKey() });
-    void cache.invalidateQueries({ queryKey: trpc.catalog.available.pathKey() });
-  });
+  const books = useBookPage(lookup, booksShown, initialPage);
   const movieStatus = useQuery(trpc.movies.status.queryOptions({}, { enabled: moviesShown && catalogReady, staleTime: 60_000 }));
   const remoteBooks = useQuery(trpc.openlibrary.search.queryOptions({ q: lookup, limit: 20 },
     { ...catalogOptions, enabled: booksShown && catalogReady }));
@@ -103,7 +119,8 @@ export function LibrarySearch({ query, media, initialPage }: {
   if (booksShown) {
     for (const book of books.data?.pages.flatMap(page => page.items) ?? []) {
       hits.push({ key: `book:${book.id}`, media: "book", local: true, title: book.title, author: book.author,
-        byline: book.author, year: bookYear(book.publishedAt), art: art(book.coverUrl), status: "In library", href: `/book/${book.id}` });
+        byline: book.author, year: bookYear(book.publishedAt), art: art(book.coverUrl),
+        status: <BookLabel book={book} claim={claim} />, href: `/book/${book.id}` });
     }
     if (catalogReady) for (const book of remoteBooks.data?.results ?? []) {
       const hit = { media: "book" as const, title: book.title, author: book.author,
@@ -114,38 +131,17 @@ export function LibrarySearch({ query, media, initialPage }: {
         : { ...hit, key: `book:${book.openLibraryKey}`, local: false, candidate: book });
     }
   }
+  for (const card of cards) {
+    if (card.matchedCatalog || matchesSearch(search, card))
+      hits.push({ ...card, local: true, art: art(card.posterUrl), status: card.badge.label });
+  }
   if (moviesShown) {
-    const publishedMovies = published.data?.movies ?? [];
-    const publishedIds = new Set(publishedMovies.map(movie => movie.tmdbId));
-    const own = [...movies.data?.requests ?? []].sort((a, b) => Number(b.available) - Number(a.available));
-    for (const request of own) {
-      const movie = request.movie;
-      if (request.state === "withdrawn" || (!request.available && publishedIds.has(movie.tmdbId)) ||
-        !matchesSearch(search, { ...movie, aliases: [movie.originalTitle] })) continue;
-      hits.push({ ...movie, key: `movie:${movie.tmdbId}`, media: "movie", local: true, aliases: [movie.originalTitle],
-        art: art(movie.posterUrl), status: movieBadge(request).label, href: `/movies/${movie.tmdbId}` });
-    }
-    for (const movie of publishedMovies) {
-      hits.push({ ...movie, key: `movie:${movie.tmdbId}`, media: "movie", local: true, aliases: [movie.originalTitle],
-        art: art(movie.posterUrl), status: "Ready in Plex", href: `/movies/${movie.tmdbId}` });
-    }
     if (catalogReady && movieStatus.data?.catalogConfigured) for (const movie of remoteMovies.data?.results ?? []) {
       hits.push({ ...movie, key: `movie:${movie.tmdbId}`, media: "movie", local: false, aliases: [movie.originalTitle],
         art: art(movie.posterUrl), href: `/movies/${movie.tmdbId}` });
     }
   }
   if (tvShown) {
-    for (const entry of published.data?.tv ?? []) {
-      hits.push({ ...entry, key: `tv:${entry.tmdbId ?? entry.key}`, media: "tv", local: true, art: art(entry.posterUrl),
-        status: `${entry.availableEpisodes} episode${entry.availableEpisodes === 1 ? "" : "s"} ready in Plex`, href: `/tv/library/${entry.entryId}` });
-    }
-    const own = [...tv.data?.requests ?? []].sort((a, b) => b.availableEpisodes - a.availableEpisodes);
-    for (const request of own) {
-      const entry = request.entry;
-      if (!matchesSearch(search, entry)) continue;
-      hits.push({ ...entry, key: `tv:${entry.tmdbId ?? entry.key}`, media: "tv", local: true, art: art(entry.posterUrl),
-        status: tvBadge(request).label, href: `/tv/library/${request.entryId}` });
-    }
     if (catalogReady) for (const entry of remoteTv.data?.results ?? []) {
       hits.push({ ...entry, key: `tv:${entry.tmdbId}`, media: "tv", local: false, aliases: [entry.originalTitle],
         art: art(entry.posterUrl), href: `/tv/${entry.tmdbId}` });
@@ -161,7 +157,10 @@ export function LibrarySearch({ query, media, initialPage }: {
     if (query.isPending) pending.push(name);
     if (query.error) notices.push(<Failure key={name} error={{ message: `${name}: ${query.error.message}` }} retry={() => void query.refetch()} />);
   };
-  if (booksShown) report("library books", books);
+  if (booksShown) {
+    report("library books", books);
+    report("book requests", claims);
+  }
   if (moviesShown) report("movie requests", movies);
   if (tvShown) report("TV requests", tv);
   if (screenShown) report("published movies and TV", published);
@@ -170,7 +169,7 @@ export function LibrarySearch({ query, media, initialPage }: {
     if (moviesShown) {
       if (movieStatus.isPending || movieStatus.isError) report("movie catalog", movieStatus);
       else if (movieStatus.data?.catalogConfigured) report("movie catalog", remoteMovies);
-      else notices.push(<p className="muted" key="movie-setup">Movie catalog is not configured.</p>);
+      else notices.push(<p className="muted" key="movie-setup">Movie catalog is not configured. Ask an administrator to configure the TMDB credential.</p>);
     }
     if (tvShown) {
       report("TV catalog", remoteTv);

@@ -25,6 +25,11 @@ export function methods(...names: string[]) {
   return Object.fromEntries(names.map(name => [name, fn]));
 }
 
+export const selectionGrant = {
+  ...methods("scope", "history"),
+  rankings: methods("read", "save"),
+};
+
 export function policy(family: string) {
   return {family, ...methods("catalog", "rank", "assess", "coverage", "publication")};
 }

@@ -1,21 +1,14 @@
-// Barrel re-export — all public API from the three focused modules.
-// Existing imports of "./chapter-curation" continue to work unchanged.
-
 export type {
   ChapterCurationTiming,
   ChapterCurationContainer,
   AudioOnlyInterval,
   ChapterCurationContext,
-  ChapterCurationSpanBoundary,
   ChapterCurationSpan,
   ChapterCurationTargetBoundary,
-  FulcrumValidationAudit,
   TranscriptWindow,
   TranscriptBoundaryWords,
   TranscriptSearchScope,
   TranscriptSearchMatch,
-  EpubStructureNode,
-  EpubStructureResult,
   EpubNodeTextResult,
   EpubTextSearchResult,
   EmbeddedAudioChapterDiagnostics,
@@ -23,7 +16,6 @@ export type {
   EmbeddedAudioChapterCurationAssessment,
   RgSearchTranscriptInput,
   FuzzySearchTranscriptInput,
-  BoundaryEvidenceCandidate,
   EstimateTimestampFromEpubPositionInput,
   EstimateTimestampFromEpubPositionResult,
   GetTranscriptWindowInput,
@@ -31,9 +23,6 @@ export type {
   EpubBoundaryAnchorPhrase,
   EpubBoundaryResearchHit,
   ResearchEpubBoundaryResult,
-  FulcrumCandidate,
-  FindFulcrumCandidatesInput,
-  FindFulcrumCandidatesResult,
 } from "./chapter-curation-tools";
 
 export {
@@ -46,7 +35,6 @@ export {
   summarizeLastWords,
   inferEntryStartRatio,
   inferEntryEndRatio,
-  getEpubStructure,
   getEpubNodeText,
   searchEpubText,
   getEmbeddedAudioChapters,
@@ -56,19 +44,13 @@ export {
   researchEpubBoundary,
   estimateTimestampFromEpubPosition,
   getTranscriptWindow,
-  findFulcrumCandidates,
 } from "./chapter-curation-tools";
 
 export type {
   SubmittedChapter,
-  SubmitChapterPlanInput,
-  SubmitFulcrumSplitInput,
-  SubmitNodeBoundaryInput,
-  SubmitFulcrumJudgmentInput,
   AudibleEpubNodeSelection,
   ChapterPlanAuditEntry,
   SubmitChapterPlanResult,
-  SubmitFulcrumSplitResult,
   SubmitNodeBoundaryResult,
   SubmitFulcrumJudgmentResult,
   NodeBoundaryDecision,
@@ -79,10 +61,8 @@ export type {
 
 export {
   submitChapterPlan,
-  validateFulcrumSplit,
   validateNodeBoundary,
   resolveNodeBoundaryChapters,
-  rankTargetBoundaries,
   nodeBoundaryTargets,
   createRootCurationSpan,
   applyAudibleEpubNodeSelection,
@@ -99,13 +79,11 @@ export type { ChapterCurationDetailedResult } from "./chapter-curation-runner";
 export {
   buildNodeBoundaryPreflightDiagnostic,
   runNodeParallelAgenticChapterCurationDetailed,
-  runAgenticChapterCuration,
-  runAgenticChapterCurationDetailed,
+  runNodeParallelAgenticChapterCurationDetailed as runAgenticChapterCurationDetailed,
   classifyAudibleEpubNodes,
   createNodeBoundaryCuratorAgent,
   nodeBoundaryReasoningEffortForRejectedSubmissions,
   judgeChapterBoundary,
-  judgeFulcrumSplit,
   findSpokenHeadingBoundaryCandidate,
   findEmbeddedNodeBoundaryCandidate,
   embeddedNodeBoundaryHasTranscriptEvidence,

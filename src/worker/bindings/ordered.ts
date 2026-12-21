@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { notifications, settings } from "../../runtime/persistence/accounts";
 import { catalog } from "../../runtime/persistence/books";
-import { itemJobs, operations } from "../../runtime/persistence/jobs";
-import { rankings, registrations, retention, selections } from "../../runtime/persistence/lifecycle";
+import { itemJobs } from "../../runtime/persistence/jobs";
+import { registrations, retention, selections } from "../../runtime/persistence/lifecycle";
 import { crossSeed, registrationCache, releaseHealth, releaseInbox, reuse, trackerAnnounces } from "../../runtime/persistence/transfers";
 import { movies, tv } from "../../runtime/persistence/video";
 import { acquisitionSubject } from "@podible/engine/acquisition";
@@ -33,14 +33,14 @@ import { downloadLocation, scopedDownloadControls, scopedSeedClient, seedControl
 import { approvedCopies } from "../../media/reuse-dispatch";
 import { approvedItemSource, approvedOffers, checkRetained, feedOffers, registeredInventory, saveItemCopies, seedListings } from "../../media/reuse-items";
 import { orderedInputs, type Acquisition } from "../acquisition-input";
-import { registerGroup } from "../download-plan";
+import { acquisitionCommands, inspectionClient, registerOwned, registrationRights } from "./acquisition";
 import { orderedTransfer, type Downloads, type Settlement } from "../ordered-transfer";
 import { publicationSnapshot, type Publication } from "../publish-versions";
 import { restorePlan, type Candidates } from "../selection";
-import { bind, evidence, provider } from "../binding";
+import { bind, evidence, methods, provider } from "../binding";
 import type { PolicyFor } from "../family-policy";
 import type { Turn } from "../turn";
-import { bindItemRetirement } from "./maintenance";
+import { bindItemRetirement, itemStorage } from "./maintenance";
 
 type VideoProvider = {client:TorrentClient;fetchMetainfo:MetainfoFetcher};
 export type OrderedProviders = {
@@ -53,64 +53,25 @@ export type OrderedProviders = {
 };
 type Providers = OrderedProviders;
 
-function itemCommands(db: Database, jobs: JobStore) {
+function itemCommands(db: Database, jobs: JobStore, turn: ItemTurn) {
   const guard = jobs.writeFence(db);
   const items = itemJobs(db, jobs);
-  const store = items.store, delivery = notifications(db, guard).delivery;
-  const parts = jobs.acquisitionParts;
   const holds = registrations(db, guard);
-  const ops = operations(db, guard);
   const selected = selections(db, guard);
-  const cache = registrationCache(db, jobs);
-  const inbox = releaseInbox(db, guard);
-  const health = releaseHealth(db, guard);
-  const policy = retention(db, guard);
-  const plans = rankings(db, guard);
   return {
-    candidateHistory: jobs.candidateHistory.bind(jobs),
+    ...acquisitionCommands(db, jobs, turn, holds, selected),
+    registrationCache: methods(registrationCache(db, jobs), "registration", "pinned"),
     itemJobs: {
-      authorize: items.authorize.bind(items), scope: items.scope.bind(items),
-      versionFiles: items.versionFiles.bind(items), registerDownload: items.registerDownload.bind(items),
-      withdrawnDownload: items.withdrawnDownload.bind(items), assertDownload: items.assertDownload.bind(items),
-      assertPartPrefix: items.assertPartPrefix.bind(items), confirmPart: items.confirmPart.bind(items),
-      reservePart: items.reservePart.bind(items), registration: items.registration.bind(items),
-      family: items.family.bind(items),
-      store: {
-        versionSources: store.versionSources.bind(store), activate: store.activate.bind(store),
-        cancelStaged: store.cancelStaged.bind(store), assertStaged: store.assertStaged.bind(store),
-        status: store.status.bind(store), stage: store.stage.bind(store), exhausted: store.exhausted.bind(store),
-      },
+      ...methods(items, "authorize", "scope", "versionFiles", "registerDownload", "withdrawnDownload",
+        "assertDownload", "assertPartPrefix", "confirmPart", "reservePart", "registration", "family"),
+      store: methods(items.store, "versionSources", "activate", "cancelStaged", "assertStaged", "status", "stage", "exhausted"),
     },
-    acquisitionParts: {
-      proof: parts.proof.bind(parts), linkVersion: parts.linkVersion.bind(parts),
-    },
-    registrations: {
-      state: holds.state.bind(holds), admit: holds.admit.bind(holds), release: holds.release.bind(holds),
-      assertWritable: holds.assertWritable.bind(holds), settleAdd: holds.settleAdd.bind(holds),
-    },
-    operations: {
-      enqueue: ops.enqueue.bind(ops),
-    },
-    selections: {
-      get: selected.get.bind(selected), remember: selected.remember.bind(selected),
-    },
-    registrationCache: {
-      registration: cache.registration.bind(cache), pinned: cache.pinned.bind(cache),
-    },
-    releaseInbox: {
-      itemOffer: inbox.itemOffer.bind(inbox),
-    },
-    releaseHealth: {
-      isOfferBlocked: health.isOfferBlocked.bind(health), assertEligible: health.assertEligible.bind(health),
-    },
-    retention: {
-      pendingItemRemoval: policy.pendingItemRemoval.bind(policy),
-      finishRestoredItems: policy.finishRestoredItems.bind(policy),
-    },
-    rankings: {
-      read: plans.read.bind(plans), save: plans.save.bind(plans),
-    },
-    fulfilled: delivery.fulfilled.bind(delivery),
+    acquisitionParts: methods(jobs.acquisitionParts, "proof", "linkVersion"),
+    registrationState: holds.state.bind(holds),
+    selected: selected.get.bind(selected),
+    releaseInbox: methods(releaseInbox(db, guard), "itemOffer"),
+    retention: methods(retention(db, guard), "pendingItemRemoval", "finishRestoredItems"),
+    ...methods(notifications(db, guard).delivery, "fulfilled"),
     reuseTorrent: reuse(db, jobs).reuseTorrent,
   };
 }
@@ -167,9 +128,9 @@ function publication(source:ItemCommands, turn:ItemTurn, owner:Owner):Publicatio
       writing();
       for (const {source:release} of store.versionSources(version,id)) {
         const approval = approvedItemSource({
-          itemJobs:{ family: jobs.family }, selections:{ get: source.selections.get },
+          itemJobs:{ family: jobs.family }, selections:{ get: source.selected },
         },workId,id,release.key);
-        if (approval) turn.copyReady(approvedCopies({operations:{ enqueue: source.operations.enqueue }},approval).id);
+        if (approval) turn.copyReady(approvedCopies({operations: source.operations},approval).id);
       }
     },
     notify(first) {
@@ -189,27 +150,19 @@ function cached(source:ItemCommands, {release,transfer}:Selection, bytes?:Uint8A
 
 function admitted(source:ItemCommands, id:string, part:Selection) {
   const {clientId,nativeId:infoHash} = part.transfer;
-  return source.registrations.state({clientId,infoHash}).users.some(user=>
+  return source.registrationState({clientId,infoHash}).users.some(user=>
     !user.removing && (user.operationId === id || source.itemJobs.withdrawnDownload(user.operationId,part)));
-}
-
-function readRanking(source:ItemCommands, acquisitionId:string) {
-  return (id:string) => {
-    const value = source.rankings.read(id);
-    if (value && (typeof value !== "object" || !("acquisitionId" in value) || value.acquisitionId !== acquisitionId))
-      throw Error("Ranking belongs to a different acquisition");
-    return value;
-  };
 }
 
 function settlement(source:ItemCommands, turn:ItemTurn, owner:Owner):Settlement {
   const {active,command,family,services:{client,storage}} = owner;
   const {id} = command, jobs = source.itemJobs, writer = turn.job.id;
+  const {read, history} = source.prior(id);
   function current() {
     active();
     jobs.scope(command,"settle-add",family.position);
-    const plan = restorePlan({read:readRanking(source,id)},(...args)=>jobs.assertPartPrefix(id,...args),
-      id,turn.journal.cursor,writer,source.candidateHistory(writer,id));
+    const plan = restorePlan({read},(...args)=>jobs.assertPartPrefix(id,...args),
+      id,turn.journal.cursor,writer,history());
     const index = plan.part ?? 0;
     const part = plan.attempts[plan.position]!.parts[index]!;
     if (part.transfer.clientId !== client.id) throw Error("Registration client changed");
@@ -222,9 +175,9 @@ function settlement(source:ItemCommands, turn:ItemTurn, owner:Owner):Settlement 
       const {transfer,release} = part;
       const location = downloadLocation(transfer);
       return {
-        client:{id:client.id,inspect:provider(owner,(_ref,files)=>client.inspect(transfer,files))},
+        client: inspectionClient(owner, client, transfer.clientId, transfer.nativeId),
         metadata:{infoHash:transfer.nativeId},location,
-        layout:{contentRoot:storage.contentRoot,downloadRoot:storage.downloadRoot,rootId:location.rootId,
+        layout:{...itemStorage(storage),rootId:location.rootId,
           owner:id,assigned:{transferId:transfer.id,offerKey:release.id}},
         records:{torrent:()=>source.reuseTorrent(transfer)},
         selection:{operationId:id,metadata:()=>cached(source,part)?.metadata,admitted:()=>admitted(source,id,part)},
@@ -252,15 +205,6 @@ function downloads(source:ItemCommands, turn:ItemTurn, owner:Owner, network?:()=
     jobs.assertDownload(id,part,location);
     return location;
   }
-  const journal = {
-    transaction:turn.transaction,
-    registrations:{
-      admit: source.registrations.admit,
-      release: source.registrations.release,
-      assertWritable: source.registrations.assertWritable,
-      settleAdd: source.registrations.settleAdd,
-    },
-  };
   const writer = turn.job.id;
   const projected:Downloads["client"] = Object.freeze({
     ...scopedDownloadClient(client,{
@@ -269,7 +213,7 @@ function downloads(source:ItemCommands, turn:ItemTurn, owner:Owner, network?:()=
         const expected = downloadLocation(ref);
         const identity = {clientId:ref.clientId,infoHash:ref.nativeId};
         if (operationId !== id || location.rootId !== expected.rootId || location.relativePath !== expected.relativePath ||
-            !source.registrations.assertWritable(identity,token).users.some(user=>user.token === token && user.operationId === id))
+            !source.journal.registrations.assertWritable(identity,token).users.some(user=>user.token === token && user.operationId === id))
           throw Error("Missing item registration admission");
       },
     }),
@@ -277,7 +221,7 @@ function downloads(source:ItemCommands, turn:ItemTurn, owner:Owner, network?:()=
     ...scopedDownloadControls(client,{active,owned}),
   });
   const transfer:Downloads = {
-    storage:{contentRoot:storage.contentRoot,downloadRoot:storage.downloadRoot},
+    storage:itemStorage(storage),
     client:projected,
     cached:part=>cached(source,part),
     descriptor:provider(owner,async (part,guard)=>{
@@ -299,17 +243,7 @@ function downloads(source:ItemCommands, turn:ItemTurn, owner:Owner, network?:()=
       if (group.writer !== writer) throw Error("Mismatched registration writer");
       return jobs.registration(parts,group,count);
     },
-    register:group=>registerGroup(journal,{
-      ...group,
-      async prepare(...args) {
-        const step = await group.prepare(...args);
-        active();
-        if ("history" in step || step.client !== projected || step.acquisitionId !== writer || step.layout.owner !== id ||
-            step.selection?.operationId !== id || step.layout.rootId !== "items")
-          throw Error("Registration does not belong to this acquisition");
-        return step;
-      },
-    }),
+    register: registerOwned(source.journal, {client: projected, acquisitionId: writer, owner: id}, {active}),
     assertDownload(part) {
       jobs.assertDownload(id,part,downloadLocation(part.transfer));
       observed.set(part.transfer.nativeId,part);
@@ -324,32 +258,23 @@ function downloads(source:ItemCommands, turn:ItemTurn, owner:Owner, network?:()=
 }
 
 function candidates(source:ItemCommands, turn:ItemTurn, owner:Owner):Candidates {
-  const {command,family,services} = owner;
+  const {command,services} = owner;
   const {id,workId,feed} = command;
   const jobs = source.itemJobs, writer = turn.job.id;
   const {cursor} = turn.journal;
   const itemJobs = { family: jobs.family };
   return {
     writer,cursor:{stage:cursor.stage,state_json:cursor.state_json},
-    history:()=>source.candidateHistory(writer,id),
-    rankings:{
-      read:readRanking(source,id),
-      save(plan) {
-        if (plan.acquisitionId !== id) throw Error("Ranking belongs to a different acquisition");
-        return source.rankings.save(plan);
-      },
-    },
     assertPrefix:(...args)=>jobs.assertPartPrefix(id,...args),
     reserve:(parts,index,group)=>turn.transaction(()=>{
       if (group && group.writer !== writer) throw Error("Mismatched registration writer");
       jobs.reservePart(id,parts,index,group);
     }),
-    scope:()=>jobs.scope(command,"acquire",family.position),
-    registration:value=>turn.journal.registration(value),
-    selection:value=>turn.journal.selection(value),
+    registration:turn.journal.registration,
+    selection:turn.journal.selection,
     deferProvider:delay=>turn.waits.deferProvider(delay),
     source:feed ? {
-      feed:()=>feedOffers({itemJobs,releaseInbox:{ itemOffer: source.releaseInbox.itemOffer }},
+      feed:()=>feedOffers({itemJobs, releaseInbox: source.releaseInbox},
         {client:{id:services.client.id}},{workId,...feed}),
     } : {
       discover:provider(owner,scope=>{
@@ -358,34 +283,8 @@ function candidates(source:ItemCommands, turn:ItemTurn, owner:Owner):Candidates 
       }),
       remember:(scope,part,copies)=>turn.transaction(()=>{
         if (scope.workId !== workId) throw Error("Changed copy target");
-        saveItemCopies({itemJobs,selections:{ remember: source.selections.remember }},scope,id,part,copies);
+        saveItemCopies({itemJobs, selections: source.selections},scope,id,part,copies);
       }),
-    },
-  };
-}
-
-function retirement(retire: ReturnType<typeof bindItemRetirement>, {command:{workId,id},active,family}:Owner):ReturnType<typeof bindItemRetirement> {
-  const {workFamily,reviews,available,busy,sealed} = retire;
-  function check(work:string) {
-    active();
-    if (work !== workId) throw Error("Retirement work changed");
-  }
-  return {
-    active,busy,available,
-    workFamily(work) { check(work); return workFamily(workId); },
-    reviews(work) { check(work); return reviews(workId); },
-    sealed:sealed && {
-      registered:key=>key===family.family && sealed.registered(key),
-      unfinished:()=>sealed.unfinished().filter(row=>row.workId===workId),
-      retire(work,transfer,operationId) {
-        check(work);
-        // An older dispatch with a lost reply must keep its original
-        // journal identity, but it cannot authorize a different transfer.
-        if (operationId !== id && !sealed.unfinished().some(row=>row.workId === workId &&
-            row.operationId === operationId && row.transfer.id === transfer.id))
-          throw Error("Unknown retirement command");
-        return sealed.retire(workId,transfer,operationId);
-      },
     },
   };
 }
@@ -396,7 +295,7 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
 } {
   const services = providers.itemServices;
   if (!services) throw Error("Unconfigured item job");
-  const source = itemCommands(db, scoped);
+  const source = itemCommands(db, scoped, turn);
   const jobs = source.itemJobs;
   const {command,active} = jobs.authorize(turn.job.id,turn.job.payload_json,turn.active);
   const {id,workId} = command, input = {id,workId};
@@ -404,9 +303,11 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
   if (jobs.family(workId) !== family.family || (command.feed && command.feed.family !== family.family))
     throw Error("Mismatched acquisition family");
   const owner = {command,active,services,family};
-  if (turn.stage === "settle-add") return {input,dependencies:{settle:settlement(source,turn,owner)}};
+  if (turn.journal.settling) return {input,dependencies:{settle:settlement(source,turn,owner)}};
   if (command.action === "retire")
-    return {input,dependencies:{retire:retirement(bindItemRetirement(db, scoped, services, active), owner)}};
+    return {input, dependencies: {
+      retire: bindItemRetirement(db, scoped, services, active, {workId, id, family: family.family}),
+    }};
   const {phase,cursor,initial} = turn.journal;
   const publisher = publication(source,turn,owner);
   if (phase === "publication") {
@@ -426,17 +327,9 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
     if (jobs.store.status(id) !== "open") throw Error("Acquisition closed");
   };
   const dependencies:Acquisition = {
+    ...source.selection(id, () => jobs.scope(command, "acquire", family.position)),
     phase,transaction:turn.transaction,releaseHealth,assertOpen,
-    family:{
-      ...policy,
-      sources:{
-        snapshot: family.sources.snapshot.bind(family.sources),
-        listings: family.sources.listings.bind(family.sources),
-        probe: family.sources.probe.bind(family.sources),
-        inventory: family.sources.inventory.bind(family.sources),
-        destination: family.sources.destination.bind(family.sources),
-      },
-    },
+    family: {...policy, sources: methods(family.sources, "snapshot", "listings", "probe", "inventory", "destination")},
     candidates:selection,inspection,assertDownload:transfer.assertDownload,
     transfer:offers=>orderedTransfer({
       downloads:transfer,acquisitionId:id,assertActive:assertOpen,releaseHealth,
@@ -447,10 +340,10 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
         jobs.store.stage({...evidence,acquisitionId:id,versionId:"version:"+id});
         if (choice) source.acquisitionParts.linkVersion(choice,turn.job.id,"version:"+id);
       }),
-      staged:receipt=>turn.journal.staged(receipt),
+      staged:turn.journal.staged,
     },
     publication:publisher,
-    ...(cursor.stage === "observe-transfer" && {
+    ...(turn.journal.observing && {
       validateSubscription:parts=>turn.journal.validateSubscription(()=>parts.map(part=>part.transfer)),
     }),
     exhausted:()=>turn.commit(()=>jobs.store.exhausted(id)),
@@ -542,9 +435,8 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
     return {dependencies:{finished:true},input:{stage}};
   const {operationId,policy} = receipt.command;
   const items = itemJobs(db, jobs);
-  const source = seedSource(installed,jobs.familyIdentities,providers,{
-    family:items.family.bind(items), owned:items.owned.bind(items), seedScope:items.seedScope.bind(items),
-  },receipt.command);
+  const source = seedSource(installed, jobs.familyIdentities, providers,
+    methods(items, "family", "owned", "seedScope"), receipt.command);
   const {rootId,storage,configuration:configurationId} = source;
   const pin = "pin" in source ? source.pin : undefined;
   const scope = "scope" in source ? source.scope : undefined;
@@ -572,15 +464,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
   }
 
   let client:TorrentClient;
-  const journal = {
-    transaction:turn.transaction,
-    registrations:{
-      admit: holds.admit.bind(holds),
-      release: holds.release.bind(holds),
-      assertWritable: holds.assertWritable.bind(holds),
-      settleAdd: holds.settleAdd.bind(holds),
-    },
-  };
+  const journal = registrationRights(turn, holds);
   function bindSeed(intent:Pending["intent"]) {
     if (!reuseTorrent(intent.ref))
       reserveReuseTorrent(intent.ref,intent.location,key,"scope" in source ? source.scope : source.pin.offer,operationId);
@@ -600,7 +484,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
       intent:pending,
       observe:()=>observePinnedTransfer({id:client.id,inspect:provider(turn,(_,files)=>client.inspect(ref,files))},
         ref,location,owned,plan.candidate.files),
-      ...(stage === "settle-add" && {verify:provider(turn,async ()=>{
+      ...(turn.journal.settling && {verify:provider(turn,async ()=>{
         await verifySeedLayout({assertOperationActive:owned},pending,rootId,(await storage()).downloadRoot);
       })}),
       settle(seen) {
@@ -616,7 +500,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
       },
     };
   }
-  if (stage === "settle-add") return {dependencies,input};
+  if (turn.journal.settling) return {dependencies,input};
 
   const books = catalog(db, jobs), films = movies(db, guard), series = tv(db, guard);
   const policyStore = retention(db, guard), checks = releaseHealth(db, guard);
@@ -624,11 +508,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
     catalog:{ getBookRow: books.getBookRow.bind(books) },movies:{ target: films.target.bind(films) },
     tv:{ target: series.target.bind(series) },retention:{ get: policyStore.get.bind(policyStore) },
   };
-  const health = {
-    isOfferBlocked: checks.isOfferBlocked.bind(checks),
-    isContentFileBlocked: checks.isContentFileBlocked.bind(checks),
-    isLibraryFileBlocked: checks.isLibraryFileBlocked.bind(checks),
-  };
+  const health = methods(checks, "isOfferBlocked", "isContentFileBlocked", "isLibraryFileBlocked");
   const blocked:Live["blocked"] = plan=>seedBlocked({releaseHealth:health},!!scope,key,plan);
   function current() {
     owned();
@@ -672,7 +552,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
     },
     observe(transfer,state) {
       const group = [transfer];
-      if (stage === "observe-transfer") turn.waits.resumeGroup(group);
+      turn.journal.validateSubscription(()=>group);
       return turn.waits.group(group,state);
     },
     record:(outcome,sources)=>turn.transaction(()=>{
@@ -683,14 +563,13 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
     pollMs:adapters?.pollMs,maxPolls:adapters?.maxPolls,
   };
   dependencies.live = live;
-  if (stage === "observe-transfer" || saved()) return {input,dependencies};
+  if (turn.journal.observing || saved()) return {input,dependencies};
 
   // Keep credentials and tracker-bearing metainfo on the provider side.
   // Only the candidate manifest and exact layout return to the machine.
   let bytes:Uint8Array;
   const config = settings(db, guard), announces = trackerAnnounces(db, guard);
-  const traffic = {transaction:turn.transaction,getJsonState: config.getJsonState.bind(config),
-  setJsonState: config.setJsonState.bind(config)};
+  const traffic = {transaction:turn.transaction, ...methods(config, "getJsonState", "setJsonState")};
   const cache = registrationCache(db, jobs);
   live.planning = {
     supported() {
@@ -715,24 +594,16 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
       (!!reuseTorrent(ref) && seedStore.registrationOwner(ref)!==operationId),
     fetch:provider(turn,async ()=>{
       bytes = "pin" in source ? await source.fetch() : await source.fetch(retained(),offer=>
-        cachedReleaseMetainfo({...traffic,registrationCache:{namespace:cache.namespace,
-          get: cache.get.bind(cache),
-          put: cache.put.bind(cache),
-          blockedUntil: cache.blockedUntil.bind(cache),
-          defer: cache.defer.bind(cache)}},offer,"reuse"));
+        cachedReleaseMetainfo({...traffic, registrationCache: {
+          namespace: cache.namespace, ...methods(cache, "get", "put", "blockedUntil", "defer"),
+        }}, offer, "reuse"));
     }),
     candidate:expected=>reuseCandidate(bytes,expected),
     qualify:provider(turn,(candidate,files)=>qualifySeed("scope" in source ? {
       scope:source.scope,settings:source.roots,repo:{
-        ...demand,getJsonState: config.getJsonState.bind(config),releaseHealth:{
-          isOfferBlocked: checks.isOfferBlocked.bind(checks),
-          isContentFileBlocked: checks.isContentFileBlocked.bind(checks),
-        },
-        crossSeed:{
-          filePages: seedStore.filePages.bind(seedStore),
-          sourceDownloadPages: seedStore.sourceDownloadPages.bind(seedStore),
-          sourceProofs: seedStore.sourceProofs.bind(seedStore),
-        },
+        ...demand, ...methods(config, "getJsonState"),
+        releaseHealth: methods(checks, "isOfferBlocked", "isContentFileBlocked"),
+        crossSeed: methods(seedStore, "filePages", "sourceDownloadPages", "sourceProofs"),
       },
     } : {contentRoot:source.storage().contentRoot,files:files!,checkCurrent:current,blocked:health.isLibraryFileBlocked},
     candidate,policy,error=>ReuseStepFailure.fail("inventory",error))),
@@ -758,7 +629,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
     }),
     deferProvider:(delay,state)=>turn.waits.deferProvider(delay,state),
     deferRegistration:(delay,state)=>turn.waits.deferRegistration(delay,state),
-    registration:state=>turn.journal.registration(state),
+    registration:turn.journal.registration,
   };
   return {dependencies,input};
 }

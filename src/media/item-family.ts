@@ -30,6 +30,12 @@ export type CatalogDisplay = {
   display(workId: string, itemId: string): { title: string; itemTitle: string; position: number } | null;
 };
 
+// A locator identifies a release, not a catalog work or a request.
+export type ItemListing = { title: string; offer: Selection };
+type Recent = {
+  page(offset: number, limit: number): Promise<{ results: ItemListing[]; count: number; total: number | null }>;
+};
+
 // Check observations against the concrete rules before linking heterogeneous
 // policies. Lookups, probes and display capabilities stay on the provider.
 export function orderedEvidence<P extends ItemPolicy<PolicyEvidence>, const F extends readonly [string, ...string[]]>(
@@ -92,7 +98,7 @@ export type ItemServices = {
   storage: {contentRoot:string; downloadRoot:string};
   metainfo(selection: Selection): Promise<Uint8Array>;
   discover(scope: ItemScope): Promise<Selection[]>;
-  recent(family:string):Promise<readonly {workId:string;offers:Selection[]}[]>;
+  recent(family: string): Promise<Recent>;
   client: TorrentClient;
   // Idempotent per (version, item): a crash can hide both the acknowledgement
   // and the external effect until the consumer's index catches up.

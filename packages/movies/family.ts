@@ -5,7 +5,7 @@ import { assessMovieImport } from "./import";
 import { movieLink } from "./plex";
 
 type MovieEvidence = VideoEvidence & {
-  catalog: number;
+  catalog: { targetId: number; policyKey: string };
   coverage: { plan: Parameters<typeof assessMovieImport>[0]; inspection: ImportEvidence;
     current: VideoEvidence["assess"]["current"]; confirmedDefect: boolean };
   publication: { movie: Parameters<typeof movieLink>[0]; index: number; extension: string };
@@ -13,9 +13,9 @@ type MovieEvidence = VideoEvidence & {
 
 export const movieFamily = {
   family: "movie",
-  catalog(movieId, targetId) {
+  catalog(movieId, { targetId, policyKey }) {
     const id = itemKey({ media: "movie", id: targetId });
-    return { workId: "movie:" + movieId, items: [{ id, format: "movie", policyKey: id }] };
+    return { workId: "movie:" + movieId, items: [{ id, format: "movie", policyKey }] };
   },
   rank: rankVideo,
   assess: assessCandidate,

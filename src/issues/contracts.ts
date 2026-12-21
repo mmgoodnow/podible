@@ -71,7 +71,6 @@ export const screenIssueDiagnosisRequestResultSchema = z.discriminatedUnion("sta
 ]);
 
 export type ScreenIssueTitle = z.infer<typeof screenIssueTitleSchema>;
-export type ScreenIssueSubject = z.infer<typeof subject>;
 export type ScreenIssueCategory = z.infer<typeof category>;
 export type ScreenIssueFinding = z.infer<typeof finding>;
 export type CreateScreenIssue = z.infer<typeof createScreenIssueSchema>;

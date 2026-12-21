@@ -2,7 +2,8 @@ import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { orderedRegistration } from "@podible/engine/parts";
 import { feedBatches } from "@podible/engine/feed";
 import type { Database } from "bun:sqlite";
-import { AttemptStore, InventoryStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
+import { AttemptStore, InventoryStore, DemandStore, LifecycleStore } from "@podible/lifecycle/store";
+import { inventory, persistedScope } from "./admission-scope";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RequestRestoration } from "../retention-relations";
@@ -127,16 +128,8 @@ export class ItemJobs {
     });
   }
 
-  files(versionId: string, itemId: string) {
-    return this.versionFiles(versionId,[itemId])[0]!.files;
-  }
-
   versionFiles(versionId: string, items: readonly string[]) {
-    const files = new Map(items.map(id => [id,[] as FileRecord[]]));
-    const rows = typedAll(this.db, sql<FileRecord & {item_id:string}>`
-      SELECT item_id,id,path,size_bytes AS sizeBytes FROM (${retainedVersionFiles(JSON.stringify(items))})
-      WHERE version_id=${versionId} ORDER BY item_id,sequence`);
-    for (const {item_id,...file} of rows) files.get(item_id)!.push(file);
+    const files = inventory(this.db,items,versionId);
     return items.map(itemId => ({itemId,files:files.get(itemId)!}));
   }
 
@@ -215,13 +208,9 @@ export class ItemJobs {
     position?:(itemId:string)=>number): ItemScope {
     const settling = phase === "settle-add";
     if (action === "retire") throw Error("Missing or mismatched acquisition coverage");
-    const items = new AttemptStore(this.db).scope(id,{workId,reason:action,settling});
-    const members = items.map(({ id,format,policyKey,active,wanted }) => {
-      const files = active ? this.files(active,id) : [];
-      return { id,format,policyKey,wanted:!!wanted,active,files };
-    });
-    if (phase === "acquire" && !members.some(item => item.wanted)) throw new Error("Item demand changed");
-    return this.ordered({workId,action,items:members},position);
+    const scope = this.db.transaction(() => persistedScope(this.db,id,{workId,reason:action,settling}))();
+    if (phase === "acquire" && !scope.items.some(item => item.wanted)) throw new Error("Item demand changed");
+    return this.ordered(scope,position);
   }
 
   seedScope(requestId:string,userId:number,position?: (id:string)=>number) {

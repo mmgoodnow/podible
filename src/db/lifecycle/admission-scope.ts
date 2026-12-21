@@ -3,7 +3,8 @@ import { sql, typedAll, typedGet } from "@podible/database";
 import { bookJobs, familyByStorage, type FamilyAdapter, type FamilyIdentity } from "@podible/application/formats";
 import { videoAcquisitionCommand } from "@podible/application/video-attempt";
 import { itemCommand } from "@podible/application/item-command";
-import { reservationManifest } from "@podible/lifecycle/store";
+import { AttemptStore, reservationManifest, retainedVersionFiles } from "@podible/lifecycle/store";
+import type { FileRecord, ItemScope } from "@podible/engine/item";
 import type { JobRow } from "../../app-types";
 
 type Member = {
@@ -33,6 +34,11 @@ const ownership: Record<FamilyAdapter,(db:Database,job:JobRow,scope:Member[])=>b
     const {acquisitionId} = videoAcquisitionCommand.parse(JSON.parse(job.payload_json ?? "null"));
     const target = typedGet(db,sql<{id:number;entry_id:number;policy_key:string;request_id:number|null}>`
       SELECT t.id,t.entry_id,t.policy_key,k.request_id FROM tv_attempt_keys k JOIN tv_target_keys t ON t.id=k.target_id
+      JOIN lifecycle_acquisitions a ON a.id='tv:'||k.id
+        AND (a.reason<>'upgrade' OR a.required_request_id='tv:'||k.request_id)
+        AND (a.decision_json->'$.batchEpisodeIds' IS NULL OR a.reservation_manifest=(
+          SELECT json_group_array('tv:'||t.id||':'||value ORDER BY CAST(value AS TEXT))
+          FROM json_each(a.decision_json,'$.batchEpisodeIds')))
       WHERE k.id=${acquisitionId}`);
     return !!target && scope.every(m=>m.attempt==="tv:"+acquisitionId &&
       (m.request===null || m.request==="tv:"+target.request_id) &&
@@ -74,4 +80,29 @@ export function acquisitionFamily(db:Database,job:JobRow,installed:readonly Fami
       rows.some(m=>m.work!==first.work || !identity.formats.some(format=>format===m.format)) ||
       !ownership[identity.adapter](db,job,rows)) throw Error("Mismatched job acquisition");
   return identity;
+}
+
+export function inventory(db: Database, items: readonly string[], version?: string) {
+  const files = new Map(items.map(id => [id, [] as FileRecord[]]));
+  if (!items.length) return files;
+  const rows = typedAll(db, sql<FileRecord & { item_id: string }>`
+    SELECT item_id,id,path,size_bytes AS sizeBytes FROM (${retainedVersionFiles(JSON.stringify(items))}) f
+    WHERE ${version === undefined ? sql`EXISTS (SELECT 1 FROM lifecycle_publications p
+      WHERE p.item_id=f.item_id AND p.version_id=f.version_id AND p.status='active')` : sql`version_id=${version}`}
+    ORDER BY item_id,sequence`);
+  for (const {item_id,...file} of rows) files.get(item_id)!.push(file);
+  return files;
+}
+
+export function persistedScope(db: Database, id: string,
+  expected: NonNullable<Parameters<AttemptStore["scope"]>[1]> & {legacy?: {reason:string;action:ItemScope["action"]}}): ItemScope {
+  const members = new AttemptStore(db).scope(id, expected);
+  const { workId, reason } = members[0]!;
+  const files = inventory(db, members.filter(item => item.active).map(item => item.id));
+  if ([...files.values()].some(group => !group.length)) throw Error("Incomplete active version files");
+  const action = reason === expected.legacy?.reason ? expected.legacy.action :
+    expected.importing && (reason === "manual" || reason === "snatch") ? "initial" : reason;
+  if (action !== "initial" && action !== "upgrade" && action !== "recovery") throw Error("Invalid acquisition reason");
+  return { workId, action, items: members.map(({ id, format, policyKey, wanted, active }) =>
+    ({ id, format, policyKey, wanted: !!wanted, active, files: files.get(id) ?? [] })) };
 }

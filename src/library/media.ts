@@ -44,12 +44,6 @@ type ServedChapter = {
   source?: "curated" | "epub_position_estimate";
 };
 
-type StoredCuratedChapter = {
-  title: string;
-  startTime: number;
-  source?: "curated" | "epub_position_estimate";
-};
-
 export { streamExtension, streamExtensionForManifestation } from "./stream-extension";
 
 function containerDurationMs(asset: AssetRow, files: AssetFileRow[]): number {
@@ -248,7 +242,7 @@ async function buildTranscriptProposedChapterTimings(
 
   const analysis = repo.chapters.analysis(manifestation.id);
   if (!analysis?.chapters_json) return null;
-  const allChapters = JSON.parse(analysis.chapters_json) as StoredCuratedChapter[];
+  const allChapters = JSON.parse(analysis.chapters_json) as ServedChapter[];
   if (!Array.isArray(allChapters) || allChapters.length === 0) return null;
 
   return allChapters.map((chapter, index) => {
@@ -262,23 +256,6 @@ async function buildTranscriptProposedChapterTimings(
       source: chapter.source,
     };
   });
-}
-
-export async function buildChapters(
-  repo: TranscriptReads,
-  asset: AssetRow,
-  files: AssetFileRow[]
-): Promise<{ version: string; chapters: ServedChapter[] } | null> {
-  const timings = await buildChapterTimings(repo, asset, files);
-  if (!timings || timings.length === 0) return null;
-  return {
-    version: "1.2.0",
-    chapters: timings.map((chapter) => ({
-      startTime: chapter.startMs / 1000,
-      title: chapter.title,
-      ...(chapter.source ? { source: chapter.source } : {}),
-    })),
-  };
 }
 
 async function buildManifestationChapterTimings(

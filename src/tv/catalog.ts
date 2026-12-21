@@ -1,3 +1,4 @@
+import { boundedBytes } from "../integrations/http-body";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
@@ -149,24 +150,19 @@ class CatalogHttp {
       void response.body?.cancel().catch(() => {});
       throw new TvCatalogError(`${provider} metadata returned HTTP ${response.status}; check provider availability/configuration or retry later`);
     }
-    const reader = response.body?.getReader();
-    if (!reader) throw new TvCatalogError("TV catalog returned an empty response");
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
+    if (!response.body) throw new TvCatalogError("TV catalog returned an empty response");
+    let body: Buffer;
     try {
-      for (;;) {
-        const chunk = await abortable(reader.read(), signal);
-        if (chunk.done) break;
-        bytes += chunk.value.byteLength;
-        if (bytes > 8 * 1024 * 1024) throw new TvCatalogError("TV catalog response exceeds the supported metadata size");
-        chunks.push(chunk.value);
-      }
+      body = await boundedBytes(response.body, 8 * 1024 ** 2, {
+        signal, overflow: () => new TvCatalogError("TV catalog response exceeds the supported metadata size"),
+      });
     } catch (error) {
-      void reader.cancel().catch(() => {});
+      if (signal.aborted) throw new TvCatalogError("TV catalog request timed out; retry later");
       if (error instanceof TvCatalogError) throw error;
       throw new TvCatalogError("TV catalog response was interrupted; retry later");
     }
-    const text = Buffer.concat(chunks).toString("utf8");
+    const bytes = body.byteLength;
+    const text = body.toString("utf8");
     try { JSON.parse(text); }
     catch { throw new TvCatalogError("TV catalog returned invalid JSON; check provider configuration"); }
     const old = this.cache.get(key);

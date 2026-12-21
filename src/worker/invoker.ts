@@ -20,7 +20,8 @@ import { holdJobLease } from "./job-operation";
 import { maintenanceReceipts } from "./maintenance-operation";
 import type { Admission } from "./operation-admission";
 import { JOB_TYPES, isMachineJob, isOperationJob, jobPolicy, type JobName } from "../job-types";
-import type { Binding } from "./binding";
+import { methods, type Binding } from "./binding";
+import { registrationRights } from "./bindings/acquisition";
 import type { BaseTurn, JobResult, MaintenanceKind } from "./turn";
 import { familyBindings } from "./bindings/families";
 import { bindings as diagnosis } from "./bindings/diagnosis";
@@ -28,49 +29,14 @@ import { bindings as library } from "./bindings/library";
 import { bindings as maintenance } from "./bindings/maintenance";
 import { bindings as sync } from "./bindings/sync";
 
-type Media = Parameters<typeof familyBindings>[2];
-type Maintenance = Parameters<typeof maintenance>[1];
-type Sync = Parameters<typeof sync>[1];
-
-// Only the composition root sees these provider overrides. No runtime
-// handler receives the startup arguments, even through a narrower type.
-export type WorkerStartup = {
+// Startup accepts the union of provider overrides, but each selector below
+// receives only its own providers, never the host or the dispatch controls.
+export type WorkerStartup = Parameters<typeof familyBindings>[2] & Parameters<typeof maintenance>[1] &
+  Parameters<typeof diagnosis>[1] & Parameters<typeof library>[1] & Parameters<typeof sync>[1] & {
   db: Database;
-  getSettings(): AppSettings;
-  onLog?(message: string): void;
   activeLocks?: Set<string>;
   shouldStop?(): boolean;
-  downloadNetworkAvailable?(): Promise<boolean>;
   registrations?: readonly FamilyRegistration[];
-  modelProvider?: Media["modelProvider"];
-  itemServices?: Maintenance["itemServices"];
-  assessScreenIssue?: Parameters<typeof diagnosis>[1]["assessScreenIssue"];
-  bookTorrentClient?: Media["bookTorrentClient"];
-  chapterDeps?: Parameters<typeof library>[1]["chapterDeps"];
-  coverDeps?: Parameters<typeof library>[1]["coverDeps"];
-  seerrSource?: Sync["seerrSource"];
-  tvSyncServices?: Sync["tvSyncServices"];
-  movieShadowServices?: Sync["movieShadowServices"];
-  tvShadowServices?: Sync["tvShadowServices"];
-  recentWorkMatches?: Media["recentWorkMatches"];
-  bookFeedMatcher?: Media["bookFeedMatcher"];
-  movieFeedMatcher?: Media["movieFeedMatcher"];
-  tvFeedMatcher?: Media["tvFeedMatcher"];
-  indexerFeedSources?: Media["indexerFeedSources"];
-  indexerFeedMediaSources?: Media["indexerFeedMediaSources"];
-  indexerFeedGateway?: Media["indexerFeedGateway"];
-  backfill?: Media["backfill"];
-  transferMetricsAdapters?: Maintenance["transferMetricsAdapters"];
-  stewardshipAdapters?: Maintenance["stewardshipAdapters"];
-  retentionAdapters?: Maintenance["retentionAdapters"];
-  tvRetentionAdapters?: Maintenance["tvRetentionAdapters"];
-  crossSeedAdapters?: Media["crossSeedAdapters"];
-  movieServices?: Media["movieServices"];
-  tvServices?: Media["tvServices"];
-  afterBatch?: Media["afterBatch"];
-  connectPublisher?: Media["connectPublisher"];
-  onPlexChange?: Media["onPlexChange"];
-  onAcquisitionChange?: Media["onAcquisitionChange"];
 };
 type Registered = { [K in JobName]: Binding<K> }[JobName] | ReturnType<typeof familyBindings>["bindings"][number];
 
@@ -166,17 +132,9 @@ async function dispatch(db: Database, scoped: JobStore, ops: ReturnType<typeof o
   if (isMachineJob(kind)) {
     if (kind === "chapter_analysis" || kind === "torrent_reuse_backfill") next = await call(kind, base);
     else {
-      const journal = registrations(db, scoped.writeFence(db));
       const control = {
-        operations: {
-          get: ops.get.bind(ops), advance: ops.advance.bind(ops),
-          checkpoint: ops.checkpoint.bind(ops), wake: ops.wake.bind(ops),
-        },
-        registrations: {
-          admit: journal.admit.bind(journal), assertWritable: journal.assertWritable.bind(journal),
-          release: journal.release.bind(journal), settleAdd: journal.settleAdd.bind(journal),
-        },
-        transaction: base.transaction,
+        operations: methods(ops, "get", "advance", "checkpoint", "wake"),
+        ...registrationRights(base, registrations(db, scoped.writeFence(db))),
       };
       return advanceAcquisition(control, claim, kind, base, id => {
         base.check();
@@ -185,7 +143,7 @@ async function dispatch(db: Database, scoped: JobStore, ops: ReturnType<typeof o
     }
   } else if (isMaintenance(kind)) {
     if (!admission.exclusive) throw new Error("Maintenance requires exclusive admission");
-    const maintenance = maintenanceReceipts({ checkpoint: ops.checkpoint.bind(ops) }, claim, base.active);
+    const maintenance = maintenanceReceipts(methods(ops, "checkpoint"), claim, base.active);
     next = await call(kind, { ...base, maintenance });
   } else {
     const handler = handlerTurn(base);

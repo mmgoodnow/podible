@@ -37,6 +37,7 @@ import { canReplaceConfirmedNuke } from "../media/release-health";
 import { NotificationsRepo } from "../notifications/repo";
 
 export type MovieTarget = {
+  policy_key: string;
   id: number;
   movie_id: number;
   policy_json: string;

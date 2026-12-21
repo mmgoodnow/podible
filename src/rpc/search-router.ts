@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { queuedSelection } from "../media/book-selection";
 
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminMutation, adminQuery } from "./framework";
 import {
   emptyParamsSchema,
   mediaSchema,
@@ -12,25 +12,26 @@ import {
 } from "./schemas";
 
 export const searchRouter = defineRouter({
-  run: defineMethod({
-    auth: "admin",
-    readOnly: true,
-    summary: "Run Torznab search and return normalized results.",
-    paramsSchema: emptyParamsSchema.extend({
+  run: defineMethod(adminQuery, "Run Torznab search and return normalized results.",
+    emptyParamsSchema.extend({
       query: nonEmptyStringSchema,
       media: mediaSchema,
     }),
-    resultSchema: z.object({
+    z.object({
       results: z.array(torznabResultSchema),
-    }),
-  }),
+    })
+  ),
 });
 
+function nullableInteger(value: unknown) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value === "number") return Math.trunc(value);
+  return Number.parseInt(String(value), 10);
+}
+
 export const snatchRouter = defineRouter({
-  create: defineMethod({
-    auth: "admin",
-    summary: "Queue acquisition for a chosen search result.",
-    paramsSchema: emptyParamsSchema.extend({
+  create: defineMethod(adminMutation, "Queue acquisition for a chosen search result.",
+    emptyParamsSchema.extend({
       bookId: positiveIntSchema,
       provider: nonEmptyStringSchema,
       title: nonEmptyStringSchema,
@@ -38,29 +39,15 @@ export const snatchRouter = defineRouter({
       url: nonEmptyStringSchema,
       infoHash: optionalStringSchema,
       guid: optionalStringSchema,
-      sizeBytes: z.preprocess((value) => {
-        if (value === undefined || value === null || value === "") return null;
-        if (typeof value === "number") return Math.trunc(value);
-        return Number.parseInt(String(value), 10);
-      }, z.number().int().nullable()),
-      manifestationId: z.preprocess((value) => {
-        if (value === undefined || value === null || value === "") return null;
-        if (typeof value === "number") return Math.trunc(value);
-        return Number.parseInt(String(value), 10);
-      }, z.number().int().positive().nullable()),
-      sequenceInManifestation: z.preprocess((value) => {
-        if (value === undefined || value === null || value === "") return null;
-        if (typeof value === "number") return Math.trunc(value);
-        return Number.parseInt(String(value), 10);
-      }, z.number().int().nonnegative().nullable()),
+      sizeBytes: z.preprocess(nullableInteger, z.number().int().nullable()),
+      manifestationId: z.preprocess(nullableInteger, z.number().int().positive().nullable()),
+      sequenceInManifestation: z.preprocess(nullableInteger, z.number().int().nonnegative().nullable()),
     }),
-    resultSchema: queuedSelection,
-  }),
+    queuedSelection
+  ),
 
-  createGroup: defineMethod({
-    auth: "admin",
-    summary: "Create a grouped manifestation from ordered search results.",
-    paramsSchema: emptyParamsSchema.extend({
+  createGroup: defineMethod(adminMutation, "Create a grouped manifestation from ordered search results.",
+    emptyParamsSchema.extend({
       bookId: positiveIntSchema,
       mediaType: mediaSchema,
       manifestation: z.object({
@@ -69,6 +56,6 @@ export const snatchRouter = defineRouter({
       }),
       releases: z.array(torznabResultSchema).min(1),
     }),
-    resultSchema: queuedSelection,
-  }),
+    queuedSelection
+  ),
 });

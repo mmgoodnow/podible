@@ -238,7 +238,7 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     const show = () => s.ctx("two").execute(catalogRouter.routes.tvEntry, { entryId: request.entryId });
     await expect(show()).rejects.toMatchObject({ code: -32602 });
     const details = async () => (await s.call("details", { tmdbId: 70 }, "two")) as any;
-    expect((await details()).seasons.find((season: any) => season.number === 2)).toEqual({ number: 2, available: 0, requested: true });
+    expect((await details()).seasons.find((season: any) => season.number === 2)).toEqual({ number: 2, available: 0, requested: false });
     const a = queueTvAcquisition(forTvAdmission(s.repo), request.requestId, "initial").acquisition;
     const published = episodes.filter(ep => ["tvdb:7004", "tvdb:7001"].includes(ep.key));
     const files = published.map(ep => ({

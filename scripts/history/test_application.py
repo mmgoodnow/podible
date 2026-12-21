@@ -17,6 +17,22 @@ import consolidation
 
 
 class ContractTest(unittest.TestCase):
+    def test_simplification_requires_both_discovery_and_provider_evidence_and_fixed_budget(self):
+        data = application.contract()
+        checks = data["phases"][-1]["checks"]
+        self.assertEqual([c["id"] for c in checks], ["S1", "S2", "S3", "S4", "S5"])
+        with patch.object(application, "CONTRACT") as file:
+            for key in ("appLines", "minimumRemoved"):
+                file.read_text.return_value = json.dumps(dict(data, simplification={**data["simplification"], key: 1}))
+                with self.assertRaises(ValueError):
+                    application.contract()
+            for check in checks:
+                key = check["proof"].pop()
+                file.read_text.return_value = json.dumps(data)
+                with self.assertRaises(ValueError):
+                    application.contract()
+                check["proof"].append(key)
+
     def test_a4_keeps_both_suites_and_rejects_substitutions(self):
         data = application.contract()
         checks = data["phases"][3]["checks"]
@@ -172,7 +188,7 @@ class GateTest(unittest.TestCase):
             audit, ok = self.measure()
             self.assertEqual(ok, status == "passed")
             self.assertEqual(audit["scopeGuard"], status or "missing")
-            self.assertEqual([c["state"] for p in audit["phases"] for c in p["checks"]], ["open"] * 18)
+            self.assertEqual([c["state"] for p in audit["phases"] for c in p["checks"]], ["open"] * 23)
         self.assertFalse(self.measure(strict=True)[1])
         self.values["runtimeCyclicModules"] = 1
         self.assertFalse(self.measure()[1])
@@ -194,6 +210,20 @@ class GateTest(unittest.TestCase):
                     self.assertEqual(audit["phases"][3]["checks"][i]["state"], "failed")
                     self.results[key] = "passed"
         self.assertTrue(self.measure(strict=True)[1])
+
+    def test_only_net_application_savings_count_and_do_not_replace_evidence(self):
+        self.results.update({key: "passed" for c in self.checks for key in c["proof"]})
+        self.values.update(appLines=93161, testLines=0)
+        audit, ok = self.measure(strict=True)
+        self.assertFalse(ok)
+        self.assertIn("2,999 net", audit["phases"][-1]["checks"][-1]["detail"])
+        self.values.update(appLines=93160, testLines=200000)
+        self.assertTrue(self.measure(strict=True)[1])
+        for c in self.data["phases"][-1]["checks"]:
+            for key in c["proof"]:
+                self.results.pop(key)
+                self.assertFalse(self.measure(strict=True)[1])
+                self.results[key] = "passed"
 
     def test_failures_block_normal_and_unmet_zero_blocks_strict(self):
         self.results[self.checks[0]["proof"][0]] = "failed"

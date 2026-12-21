@@ -1,6 +1,9 @@
 import { audioEditionSchema, type AudioEdition, type PerformanceConstraints } from "@podible/books/performance";
 import type { AssetFileRow, AssetRow, JobRow, ManifestationRow, ReleaseRow } from "../app-types";
 import { bookOutcome, jobActive } from "../job-outcome";
+import type { z } from "zod";
+import type { audioEditionStatusSchema } from "../library/audio-editions";
+import { ebookPlayback } from "./playback";
 import { ApplicationError } from "./error";
 
 type BookLookup = { bookExists(): boolean };
@@ -9,12 +12,7 @@ function requireBook(d: BookLookup) {
   if (!d.bookExists()) throw new ApplicationError(-32000, "Book not found", { error: "not_found" });
 }
 
-type Status = {
-  edition: AudioEdition;
-  status: "idle" | "queued" | "searching" | "importing" | "ready" | "no_match" | "failed";
-  jobId: number | null;
-  manifestationId: number | null;
-};
+type Status = z.output<typeof audioEditionStatusSchema>;
 
 type Performance = { bookId: number } & PerformanceConstraints;
 type EditionReads = BookLookup & {
@@ -142,39 +140,21 @@ export function bookEditions(d: EditionOptions) {
       .filter(({ manifestation }) => manifestation.kind === "audio")
       .map(({ manifestation: edition, containers }) => ({
         manifestationId: edition.id,
-        releaseIds: Array.from(
-          new Set(
-            containers.flatMap((asset) =>
-                asset.source_release_id ? [asset.source_release_id] : [],
-              ),
-          ),
-        ),
+        releaseIds: [...new Set(containers.flatMap(asset => asset.source_release_id ? [asset.source_release_id] : []))],
       })),
     ebooks: options
       .filter(({ manifestation }) => manifestation.kind === "ebook")
-      .flatMap(({ containers }) => containers)
-      .filter(
-        (asset) =>
-          asset.mime === "application/epub+zip" ||
-          asset.mime === "application/pdf",
-      )
-      .map((asset) => {
-        const manifestation = options.find(entry => entry.manifestation.id === asset.manifestation_id)?.manifestation;
-        return {
-          assetId: asset.id,
+      .flatMap(({ manifestation, containers }) => containers.flatMap(asset => {
+        if (asset.mime !== "application/epub+zip" && asset.mime !== "application/pdf") return [];
+        const edition = manifestation.id === asset.manifestation_id ? manifestation : null;
+        return [{
+          ...ebookPlayback(asset, d.origin),
           manifestationId: asset.manifestation_id,
           releaseId: asset.source_release_id,
-          label:
-            manifestation?.label ||
-            (asset.mime === "application/pdf"
-              ? "PDF edition"
-              : "EPUB edition"),
-          editionNote: manifestation?.edition_note ?? null,
-          mimeType: asset.mime,
-          sizeBytes: asset.total_size,
-          downloadUrl: new URL(`/ebook/${asset.id}`, d.origin).href,
-        };
-      }),
+          label: edition?.label || (asset.mime === "application/pdf" ? "PDF edition" : "EPUB edition"),
+          editionNote: edition?.edition_note ?? null,
+        }];
+      })),
   };
 }
 

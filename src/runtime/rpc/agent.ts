@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import { defaultSettings } from "@podible/application/settings";
 import type { JobStore } from "../../db/job-store";
@@ -9,17 +10,15 @@ import { metainfoCache } from "./book-inputs";
 import { inspectImportPath } from "../../library/importer";
 import { runSearch } from "../../library/service";
 import { agentRouter } from "../../rpc/agent-router";
-import { bindPrivate } from "./binding";
+import { bindFields, bindPrivate } from "./binding";
 
 export function bindings(db: Database, jobs: JobStore) {
   const books = catalog(db, jobs);
   const config = configuration(db);
-  const files = assets(db, jobs);
-  const releases = bookReleases(db);
   const inspection = {
     ...metainfoCache(db, jobs),
-    assets: { listManifestationsByBook: files.listManifestationsByBook.bind(files) },
-    bookReleases: { forBook: releases.forBook.bind(releases) },
+    assets: methods(assets(db, jobs), "listManifestationsByBook"),
+    bookReleases: methods(bookReleases(db), "forBook"),
   };
   const bookFor = (bookId?: number) => () => {
     const row = bookId === undefined ? null : books.getBookRow(bookId);
@@ -51,14 +50,10 @@ export function bindings(db: Database, jobs: JobStore) {
         present: ({ resultCount }) => ({ resultCount, decision }),
       };
     }),
-    bindPrivate(agentRouter.routes.import.routes.plan, planImport, (_, { bookId, mediaType, path, forceAgent, priorFailure }) => ({
-      input: { bookId, mediaType, path, forceAgent, priorFailure },
-      dependencies: {
-        book: bookFor(bookId),
-        inspect: source => inspectImportPath(source),
-        select: options => selectManualImportPaths(config.readSettings() ?? defaultSettings(), options),
-      },
-      present: result => result,
+    bindFields(agentRouter.routes.import.routes.plan, planImport, ["bookId", "mediaType", "path", "forceAgent", "priorFailure"], (_, { bookId }) => ({
+      book: bookFor(bookId),
+      inspect: source => inspectImportPath(source),
+      select: options => selectManualImportPaths(config.readSettings() ?? defaultSettings(), options),
     })),
   ];
 }

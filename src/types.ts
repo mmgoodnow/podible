@@ -1,5 +1,3 @@
-export type BookKind = "single" | "multi";
-
 export type AudioSegment = {
   path: string;
   name: string;
@@ -17,48 +15,6 @@ export type ChapterTiming = {
   endMs: number;
   startOffset?: number;
   endOffset?: number;
-};
-
-export type Book = {
-  id: string;
-  title: string;
-  author: string;
-  kind: BookKind;
-  mime: string;
-  totalSize: number;
-  primaryFile?: string;
-  files?: AudioSegment[];
-  coverPath?: string;
-  durationSeconds?: number;
-  publishedAt?: Date;
-  addedAt?: Date;
-  description?: string;
-  descriptionHtml?: string;
-  language?: string;
-  isbn?: string;
-  identifiers?: Record<string, string>;
-  chapters?: ChapterTiming[];
-};
-
-export type OpfMetadata = {
-  title?: string;
-  author?: string;
-  description?: string;
-  descriptionHtml?: string;
-  language?: string;
-  publishedAt?: Date;
-  isbn?: string;
-  identifiers: Record<string, string>;
-};
-
-export type AudioTagMetadata = {
-  title?: string;
-  artist?: string;
-  albumArtist?: string;
-  description?: string;
-  descriptionHtml?: string;
-  language?: string;
-  date?: Date;
 };
 
 export type ProbeData = {

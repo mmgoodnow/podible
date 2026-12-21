@@ -1,3 +1,4 @@
+import { boundedChunks } from "./http-body";
 import { z } from "zod";
 
 export const DECISIONS_MODEL = "gpt-6-luna";
@@ -29,25 +30,12 @@ export function decisionUsage(raw: unknown) {
 
 async function boundedJson(response: Response, signal: AbortSignal, maxBytes: number): Promise<unknown> {
   if (!response.body) throw new Error("Missing Decisions body");
-  const reader = response.body.getReader(), decoder = new TextDecoder("utf-8", { fatal: true });
-  const cancel = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener("abort", cancel, { once: true });
-  let size = 0, text = "";
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) return JSON.parse(text + decoder.decode());
-      size += value.byteLength;
-      if (size > maxBytes) {
-        cancel();
-        throw new Error("Oversized Decisions body");
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    reader.releaseLock();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let text = "";
+  for await (const chunk of boundedChunks(response.body, maxBytes, { signal })) {
+    text += decoder.decode(chunk, { stream: true });
   }
+  return JSON.parse(text + decoder.decode());
 }
 
 type RequestResult = { ok: true; raw: unknown } | { ok: false; error: DecisionRequestError };

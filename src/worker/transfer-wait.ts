@@ -103,6 +103,8 @@ export function acquisitionJournal(ops:Pick<OperationStore, "get" | "checkpoint"
   }
   return {
     cursor,phase,initial,
+    observing,
+    settling: claim.stage === "settle-add",
     validateSubscription(members:()=>Registration[]) { if (observing) waits.resumeGroup(members()); },
     selection:(value:unknown) => save(initial,value),
     registration:(value:unknown) => save("register",value),

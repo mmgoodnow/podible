@@ -1,4 +1,4 @@
-import { useDeferredValue, useState } from "react";
+import { useState } from "react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -7,6 +7,8 @@ import {
 } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../../src/trpc";
+import { bookViewer } from "../../src/application/viewer";
+import { bookStatus } from "./screen-status";
 import { useTRPC } from "./rpc";
 import { Link, navigate, useLocation } from "./router";
 import { BookJacket } from "./content-rail";
@@ -41,7 +43,26 @@ export function Failure({
   );
 }
 
-export function BookCard({ book }: { book: Book }) {
+function bookLabel(book: Book, mine: boolean) {
+  return bookStatus(bookViewer(book.playback, mine)) ||
+    (book.status === "error" ? "Needs attention" : "Finding editions");
+}
+
+function ExactBookLabel({ bookId }: { bookId: number }) {
+  const trpc = useTRPC();
+  const { data, isError } = useQuery(trpc.library.get.queryOptions({ bookId }));
+  if (isError) return "Request status unavailable";
+  return data && "book" in data ? bookLabel(data.book, data.requestedByMe) : "Checking request...";
+}
+
+type Claim = (id: number) => boolean | null | undefined;
+export function BookLabel({ book, claim }: { book: Book; claim: Claim }) {
+  const mine = claim(book.id);
+  if (mine === null) return "Checking request...";
+  return mine === undefined ? <ExactBookLabel bookId={book.id} /> : bookLabel(book, mine);
+}
+
+function BookCard({ book, claim }: { book: Book; claim?: Claim }) {
   return (
     <Link className="book-card" href={`/book/${book.id}`}>
       <div className="jacket">
@@ -49,95 +70,46 @@ export function BookCard({ book }: { book: Book }) {
       </div>
       <h2>{book.title}</h2>
       <p>{book.author}</p>
-      <span className="state">
-        {[book.playback.audio && "Audio", book.playback.ebook && "Ebook"]
-          .filter(Boolean)
-          .join(" + ") ||
-          (book.status === "error"
-            ? "Needs attention"
-            : "Finding your editions")}
-      </span>
+      <span className="state">{claim ? <BookLabel book={book} claim={claim} /> : bookLabel(book, false)}</span>
     </Link>
   );
 }
 
-export function Library({ initialPage, query, embedded = false }: {
-  initialPage?: { q: string; library: inferRouterOutputs<AppRouter>["library"]["list"] };
-  query?: string;
-  embedded?: boolean;
-} = {}) {
+type Bootstrap = inferRouterOutputs<AppRouter>["library"]["bootstrap"];
+export function useBookPage(q: string, enabled: boolean, initialPage?: Bootstrap) {
   const trpc = useTRPC();
-  const [draft, setQ] = useState(
-    new URLSearchParams(location.search).get("q") ?? "",
-  );
-  const q = query ?? draft;
-  const deferredQ = useDeferredValue(q);
-  const listOptions = trpc.library.list.infiniteQueryOptions(
-    { q: deferredQ, limit: 48 },
-    { getNextPageParam: (last) => last.nextCursor, refetchInterval: 15_000 },
-  );
-  const books = useInfiniteQuery({
-    ...listOptions,
-    // Preserve tRPC's omitted first cursor when the seeded page is refetched.
-    initialData: initialPage?.q === deferredQ ? {
-      pages: [initialPage.library], pageParams: [listOptions.initialPageParam],
+  const options = trpc.library.list.infiniteQueryOptions({ q, limit: 48 }, {
+    enabled, getNextPageParam: page => page.nextCursor,
+    refetchInterval: q ? false : 15_000, trpc: { abortOnUnmount: true },
+  });
+  return useInfiniteQuery({
+    ...options,
+    initialData: initialPage?.q === q ? {
+      pages: [initialPage.library], pageParams: [options.initialPageParam],
     } : undefined,
   });
-  const items = books.data?.pages.flatMap((page) => page.items) ?? [];
-  return (
-    <>
-      {!embedded && <div className="library-toolbar">
-        <h1>Library</h1>
-        <label className="search">
-          Filter library
-          <input
-            type="search"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="Title or author"
-          />
-        </label>
-        <Link className="button" href="/add">Find a book</Link>
-      </div>}
-      {books.isPending ? (
-        <p role="status">Loading your library...</p>
-      ) : books.isError ? (
-        <Failure error={books.error} retry={() => void books.refetch()} />
-      ) : items.length === 0 && embedded && q ? (
-        <p className="muted">No matching books in your library.</p>
-      ) : items.length === 0 ? (
-        <section className="empty-shelf">
-          <h2>
-            {q ? "No matching books." : "No books yet."}
-          </h2>
-          <p>Find a title and we will look for audio and ebook editions.</p>
-          <Link className="button" href="/add">
-            Explore the catalog
-          </Link>
-        </section>
-      ) : (
-        <>
-          <div className="book-grid" aria-busy={q !== deferredQ}>
-            {items.map((book) => (
-              <BookCard key={book.id} book={book} />
-            ))}
-          </div>
-          {books.hasNextPage && (
-            <div className="load-more">
-              <button
-                disabled={books.isFetchingNextPage}
-                onClick={() => void books.fetchNextPage()}
-              >
-                {books.isFetchingNextPage
-                  ? "Loading..."
-                  : "Load more"}
-              </button>
-            </div>
-          )}
-        </>
-      )}
-    </>
-  );
+}
+
+export function Library({ initialPage, claim }: { initialPage?: Bootstrap; claim: Claim }) {
+  const books = useBookPage("", true, initialPage);
+  if (books.isPending) return <p role="status">Loading your library...</p>;
+  if (books.isError) return <Failure error={books.error} retry={() => void books.refetch()} />;
+  const items = books.data.pages.flatMap(page => page.items);
+  if (!items.length) return <section className="empty-shelf">
+    <h2>No books yet.</h2>
+    <p>Find a title and we will look for audio and ebook editions.</p>
+    <Link className="button" href="/add">Explore the catalog</Link>
+  </section>;
+  return <>
+    <div className="book-grid">
+      {items.map(book => <BookCard key={book.id} book={book} claim={claim} />)}
+    </div>
+    {books.hasNextPage && <div className="load-more">
+      <button disabled={books.isFetchingNextPage} onClick={() => void books.fetchNextPage()}>
+        {books.isFetchingNextPage ? "Loading..." : "Load more"}
+      </button>
+    </div>}
+  </>;
 }
 
 export function useAddBook() {
@@ -146,7 +118,8 @@ export function useAddBook() {
   return useMutation(
     trpc.library.create.mutationOptions({
       onSuccess: (result) => {
-        void cache.invalidateQueries({ queryKey: trpc.library.list.pathKey() });
+        void cache.invalidateQueries({ queryKey: trpc.library.pathKey() });
+        void cache.invalidateQueries({ queryKey: trpc.requests.list.pathKey() });
         void cache.invalidateQueries({ queryKey: trpc.openlibrary.search.pathKey() });
         if (result.book) navigate(`/book/${result.book.id}`);
       },
@@ -224,68 +197,6 @@ export function seriesHref(series: { key: string | null; name: string }) {
   const params = new URLSearchParams({ name: series.name });
   if (series.key) params.set("key", series.key);
   return `/series?${params}`;
-}
-
-export function Catalog() {
-  const trpc = useTRPC();
-  const route = useLocation();
-  const params = new URLSearchParams(route.split("?")[1]);
-  const query = params.get("q") ?? "";
-  const [draft, setDraft] = useState(query);
-  const search = useQuery(
-    trpc.openlibrary.search.queryOptions(
-      { q: query, limit: 30 },
-      { enabled: Boolean(query.trim()) },
-    ),
-  );
-  return (
-    <>
-      <section className="catalog-intro">
-        <h1>Find books</h1>
-      </section>
-      <form
-        className="catalog-search"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (draft.trim())
-            navigate(`/add?${new URLSearchParams({ q: draft.trim() })}`);
-        }}
-      >
-        <label className="search">
-          Search the book catalog
-          <input
-            type="search"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder="A title or author..."
-            required
-          />
-        </label>
-        <button disabled={!draft.trim()}>Search books</button>
-      </form>
-      {!query ? null : search.isPending ? (
-        <p role="status">Searching Open Library...</p>
-      ) : search.isError ? (
-        <Failure error={search.error} retry={() => void search.refetch()} />
-      ) : (
-        <>
-          <p className="results-label">
-            {search.data.results.length} matches for <strong>{query}</strong>
-          </p>
-          {search.data.results.length ? (
-            search.data.results.map((candidate) => (
-              <AddCandidate
-                key={candidate.openLibraryKey}
-                candidate={candidate}
-              />
-            ))
-          ) : (
-            <p>No books found. Try another title or author.</p>
-          )}
-        </>
-      )}
-    </>
-  );
 }
 
 export function BookCollection({ kind }: { kind: "series" | "author" }) {

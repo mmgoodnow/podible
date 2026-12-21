@@ -1,6 +1,5 @@
 import { acquisitionSubject, continueItems, settlement } from "@podible/engine/acquisition";
-import type { CandidateHistory } from "@podible/engine/choices";
-import type { RankingStore } from "@podible/lifecycle/rankings";
+import type { SelectionGrant } from "./acquisition-types";
 import type { VideoProbe } from "@podible/video/facts";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import type { VideoAttempt } from "@podible/application/video-attempt";
@@ -39,7 +38,7 @@ type VideoProviders = {
   timing?: {stallMs?:number; plexAttempts?:number; plexRetryMs?:number};
 };
 
-export type Review = {
+export type Review = SelectionGrant & {
   register:import("./download-plan").RegisterGroup;
   settings: {managedRoot:string; maximumReleaseBytes?:number|null; plexSectionId:string};
   roots: ViewRoots;
@@ -67,7 +66,6 @@ export type Review = {
     rankingId():string|undefined;
     readRanking(key:string,id:string):{offer:ReleaseOffer; review:{matchingOffers?:ReleaseOffer[]}};
   }):void;
-  history():CandidateHistory;
   recordPick(inboxId:number|undefined):void;
   registrationReference(offer:ReleaseOffer, metainfo:Uint8Array, hash:string):RegistrationCacheRef|null;
   refreshOffers(offers:ReleaseOffer[]):ReleaseOffer[];
@@ -75,7 +73,6 @@ export type Review = {
   repo: {
     transaction<T>(write:SyncTransactionCallback<T>):T;
     releaseHealth:Pick<ReleaseHealthRepo,"isOfferBlocked" | "assertEligible">;
-    rankings:Pick<RankingStore,"read" | "save">;
   };
 };
 
@@ -176,8 +173,10 @@ export async function prepareMovie(ctx:MovieTask, job:VideoJob) {
     candidates.assertChoice();
   };
   const policy = videoQualityPolicySchema.parse(initial.policy);
-  const subject = acquisitionSubject(ctx.family,movie.id,target.id,current ? "upgrade" : "initial",active);
-  if (initial.currentVersionId !== null) subject.scope.items[0]!.active = String(initial.currentVersionId);
+  const scope = ctx.scope();
+  if (scope.items[0]?.active !== (initial.currentVersionId === null ? null : "movie:" + initial.currentVersionId))
+    throw Error("Movie selection changed during review");
+  const subject = acquisitionSubject(ctx.family,movie.id,{targetId:target.id,policyKey:target.policy_key},scope,active);
   const history = await startReview(initial, manual.manualOffer?.key);
   return {
     subject,
@@ -244,6 +243,13 @@ export async function prepareTv(ctx:TvTask, job:VideoJob) {
     retain("exhausted",missing().length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
     return null;
   }
+  const demand = ctx.scope();
+  const episodeKey = (id:number) => `tv:${target.id}:${id}`;
+  const order = new Map(snapshot.episodeIds.map((id, index) => [episodeKey(id), index]));
+  demand.items.sort((a,b) => order.get(a.id)! - order.get(b.id)!);
+  const subject = acquisitionSubject(ctx.family,entry.id,{
+    targetId:target.id,policyKey:target.policy_key,episodeIds:snapshot.episodeIds,
+  },demand,active);
   const history = await startReview(snapshot);
   if (promotion && !recordedVersion) {
     const selection = promotionSelection();
@@ -264,8 +270,7 @@ export async function prepareTv(ctx:TvTask, job:VideoJob) {
   const recover = (ids:number[],excluded?:StalledPack[]) => continueItems(continuation,ids,excluded);
   let retained:string|undefined;
   return {
-    episodeKey:(id:number)=>`tv:${target.id}:${id}`,
-    subject:acquisitionSubject(ctx.family,entry.id,{targetId:target.id,episodeIds:snapshot.episodeIds},promotion ? "upgrade" : "initial",active),
+    episodeKey, subject,
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
     promotion, settings, roots, expected, registration, destination, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, verifyRoster,

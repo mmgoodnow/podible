@@ -41,11 +41,10 @@ export type Acquisition = Request & {
 export type ProgressTask = BookSources & {
   transaction<T>(write:SyncTransactionCallback<T>):T;
   observe(pin:Attachment,wanted:()=>void,replace:Parameters<typeof observeBook>[4],state:z.infer<typeof selection>):ReturnType<typeof observeBook>;
-  rankings:Parameters<typeof bookRankings.save>[0];
   wanted():boolean;
   journal:Pick<AcquisitionProgress["journal"],"selection"|"registration"|"attached"|"validateSubscription">;
 };
-export function readProgress(ctx: ProgressTask, job:Acquisition) {
+export function readProgress(ctx: ProgressTask, job:Acquisition, rankings: Parameters<typeof bookRankings.save>[0]) {
   const {journal,active} = ctx;
   const {media,phase,state} = job;
   let outcome:OutcomeKind|undefined;
@@ -91,7 +90,7 @@ export function readProgress(ctx: ProgressTask, job:Acquisition) {
     },
     read() {
       const saved = state.selection;
-      return saved ? restoreBookPlan(ctx.rankings,job,media,saved) : undefined;
+      return saved ? restoreBookPlan(rankings,job,media,saved) : undefined;
     },
     save(value:BookPage & Partial<Pin>, settled?:Pin["adding"]) {
       active();
@@ -101,7 +100,7 @@ export function readProgress(ctx: ProgressTask, job:Acquisition) {
       return ctx.transaction(() => {
         validate(media,value);
         const {approved,adding,attempts,baseline,first,context} = value;
-        const id = bookRankings.save(ctx.rankings,{acquisitionId:"discovery:"+job.id,attempts,baseline,
+        const id = bookRankings.save(rankings,{acquisitionId:"discovery:"+job.id,attempts,baseline,
           first,position:first+(approved?.position ?? 0),context},prior?.rankingId);
         const receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
         (adding ? journal.registration : journal.selection)({...state,selection:receipt});

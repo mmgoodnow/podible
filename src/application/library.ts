@@ -5,8 +5,9 @@ import type { OpenLibraryCandidate } from "../library/openlibrary";
 import { pseudoProgressForBook } from "../library/progress";
 import { deriveBookStatus } from "../library/status";
 import { ApplicationError } from "./error";
+import { viewerState } from "./viewer";
 import { refreshLibrary } from "./library-refresh";
-import { listMovieRequests } from "./movies";
+import type { MovieRequestView } from "../movies/contracts";
 import type { LibraryPlayback } from "./playback";
 import type { CurrentProfile } from "./profile";
 import { enrichLibraryBookProgress } from "./progress";
@@ -54,9 +55,10 @@ function readCatalog(d: Catalog, input: CatalogSelection | CatalogDetail) {
   const page = d.catalog();
   if (!page || ("workId" in input && !page.entries.length))
     throw new ApplicationError(-32000, "Library item not found", { error: "not_found" });
-  const catalog = page.entries.map(entry => ({
-    ...entry, ready: entry.files.length > 0, requestedByMe: entry.requestIds.length > 0,
-  }));
+  const catalog = page.entries.map(entry => {
+    const state = viewerState(entry.files.length > 0, entry.requestIds.length > 0);
+    return { ...entry, ready: state.playable, requestedByMe: state.wantedByMe };
+  });
   return { family: input.family, catalog, ...(page.nextCursor && { nextCursor: page.nextCursor }) };
 }
 
@@ -66,9 +68,9 @@ export function readLibraryPage(d: Page | Catalog, input: List | CatalogSelectio
   throw new ApplicationError(-32602, "Invalid library selection");
 }
 
-export function listRequests(d: Parameters<typeof listMovieRequests>[0] | Catalog, input: {} | CatalogSelection) {
+export function listRequests(d: { myRequests(): MovieRequestView[] } | Catalog, input: {} | CatalogSelection) {
   if ("catalog" in d && "family" in input) return { requests: [], ...readCatalog(d, input) };
-  if ("myRequests" in d && !("family" in input)) return listMovieRequests(d);
+  if ("myRequests" in d && !("family" in input)) return { requests: d.myRequests() };
   throw new ApplicationError(-32602, "Invalid request selection");
 }
 

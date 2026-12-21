@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTRPC } from "./rpc";
 import { Link, navigate, useLocation } from "./router";
-import { bytes, Failure, seriesHref } from "./books";
+import { bookViewer } from "../../src/application/viewer";
+import { bytes, Failure, seriesHref, useAddBook } from "./books";
 import { BookAdmin } from "./book-admin";
 import { DownloadStage } from "./stage-tracker";
 
@@ -341,6 +342,7 @@ export function BookDetail({
   const refresh = () => {
     void cache.invalidateQueries({ queryKey: trpc.library.pathKey() });
     void cache.invalidateQueries({ queryKey: trpc.book.pathKey() });
+    void cache.invalidateQueries({ queryKey: trpc.requests.list.pathKey() });
   };
   const acquire = useMutation(
     trpc.library.acquire.mutationOptions({ onSuccess: refresh }),
@@ -353,6 +355,7 @@ export function BookDetail({
       },
     }),
   );
+  const join = useAddBook();
   const withdraw = useMutation(trpc.library.withdraw.mutationOptions({ onSuccess: refresh }));
   const remove = useMutation(
     trpc.library.delete.mutationOptions({
@@ -372,7 +375,9 @@ export function BookDetail({
         <Failure error={detail.error} retry={() => void detail.refetch()} />
       </>
     );
-  const { book, releases } = detail.data;
+  const { book, releases, requestedByMe } = detail.data;
+  const viewer = bookViewer(book.playback, requestedByMe);
+  const openLibraryKey = book.identifiers.openlibrary;
   const audio =
     book.playback.audioOptions.find(
       (option) => option.manifestationId === requested,
@@ -429,22 +434,9 @@ export function BookDetail({
             ))}
           </div>
           <div className="book-facts">
-            <span>
-              Audio ·{" "}
-              {book.playback.audio
-                ? "Available"
-                : book.audioStatus === "wanted" && latest?.status === "failed"
-                  ? "Acquisition stopped"
-                  : book.audioStatus}
-            </span>
-            <span>
-              Ebook ·{" "}
-              {book.playback.ebook
-                ? "Available"
-                : book.ebookStatus === "wanted" && latest?.status === "failed"
-                  ? "Acquisition stopped"
-                  : book.ebookStatus}
-            </span>
+            {viewer.formats.map(format => <span key={format.kind}>
+              {format.label} · {format.playable ? "Available" : book[`${format.kind}Status`]}
+            </span>)}
             {book.publishedAt && <span>{book.publishedAt}</span>}
             {book.language && <span>{book.language}</span>}
           </div>
@@ -628,20 +620,10 @@ export function BookDetail({
                     ? "Retry acquisition"
                     : "Find both"}
               </button>
-              <button
-                className="secondary"
-                disabled={acquisitionBusy}
-                onClick={() => acquire.mutate({ bookId, media: ["audio"] })}
-              >
-                Find audio
-              </button>
-              <button
-                className="secondary"
-                disabled={acquisitionBusy}
-                onClick={() => acquire.mutate({ bookId, media: ["ebook"] })}
-              >
-                Find ebook
-              </button>
+              {viewer.formats.map(({ kind }) => <button key={kind} className="secondary"
+                disabled={acquisitionBusy} onClick={() => acquire.mutate({ bookId, media: [kind] })}>
+                Find {kind}
+              </button>)}
             </div>
             {acquire.isError && <Failure error={acquire.error} />}
             {acquire.isSuccess && (
@@ -739,7 +721,11 @@ export function BookDetail({
               <p>No releases yet.</p>
             )}
           </details>
-          {detail.data.requestedByMe && (
+          {viewer.canRequest && openLibraryKey && <div className="panel">
+            <button disabled={join.isPending} onClick={() => join.mutate({ openLibraryKey })}>Request this book</button>
+            {join.isError && <Failure error={join.error} />}
+          </div>}
+          {viewer.canWithdraw && (
             <div className="panel">
               <button className="secondary" disabled={withdraw.isPending} onClick={() => withdraw.mutate({ bookId })}>
                 Withdraw my request

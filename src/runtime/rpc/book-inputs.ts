@@ -1,3 +1,5 @@
+import { stateWrites } from "./shared-inputs";
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
 import { settings } from "../persistence/accounts";
@@ -6,26 +8,19 @@ import { rankings } from "../persistence/lifecycle";
 import { registrationCache, releaseHealth } from "../persistence/transfers";
 
 export function selectionWrites(db: Database, jobs: JobStore) {
-  const books = catalog(db, jobs);
-  const files = assets(db, jobs);
-  const rank = rankings(db, jobs.writeFence(db));
   return {
-    transaction: jobs.transaction.bind(jobs),
-    admit: jobs.admit.bind(jobs),
-    catalog: { getBookRow: books.getBookRow.bind(books) },
-    assets: { getManifestation: files.getManifestation.bind(files) },
-    rankings: { save: rank.save.bind(rank) },
+    ...methods(jobs, "transaction", "admit"),
+    catalog: methods(catalog(db, jobs), "getBookRow"),
+    assets: methods(assets(db, jobs), "getManifestation"),
+    rankings: methods(rankings(db, jobs.writeFence(db)), "save"),
   };
 }
 
 export function downloadBindings(db: Database) {
-  const releases = bookReleases(db);
-  const torrents = bookTorrents(db);
-  const health = releaseHealth(db);
   return {
-    bookReleases: { get: releases.get.bind(releases) },
-    bookTorrents: { get: torrents.get.bind(torrents), members: torrents.members.bind(torrents) },
-    releaseHealth: { assertEligible: health.assertEligible.bind(health) },
+    bookReleases: methods(bookReleases(db), "get"),
+    bookTorrents: methods(bookTorrents(db), "get", "members"),
+    releaseHealth: methods(releaseHealth(db), "assertEligible"),
   };
 }
 
@@ -33,15 +28,10 @@ export function metainfoCache(db: Database, jobs: JobStore) {
   const config = settings(db, jobs.writeFence(db));
   const cache = registrationCache(db, jobs);
   return {
-    transaction: jobs.transaction.bind(jobs),
-    getJsonState: config.getJsonState.bind(config),
-    setJsonState: config.setJsonState.bind(config),
+    ...stateWrites(jobs, config),
     registrationCache: {
       namespace: cache.namespace,
-      get: cache.get.bind(cache),
-      blockedUntil: cache.blockedUntil.bind(cache),
-      defer: cache.defer.bind(cache),
-      put: cache.put.bind(cache),
+      ...methods(cache, "get", "blockedUntil", "defer", "put"),
     },
   };
 }

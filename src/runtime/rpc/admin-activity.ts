@@ -1,3 +1,4 @@
+import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import { settings as configuration } from "../persistence/accounts";
 import { operations } from "../persistence/jobs";
@@ -102,9 +103,9 @@ function jobContext(job: JobRow) {
 export function bindActivity(db: Database, jobs: JobStore, transmission?: AdminTransmissionReader | null, bookClient?: TorrentClient) {
   const activity = activityReads(db);
   const config = configuration(db);
-  const state = { getJsonState: config.getJsonState.bind(config) };
+  const state = methods(config, "getJsonState");
   const queue = operations(db);
-  const failures = { operations: { failed: queue.failed.bind(queue) } };
+  const failures = { operations: methods(queue, "failed") };
   const { reuseTitle, readIncident } = bindIncidents(db, jobs);
   const inspection = downloadBindings(db);
   const transfers = {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineMethod, defineRouter } from "./framework";
+import { defineMethod, defineRouter, adminMutation, adminQuery } from "./framework";
 import { crossSeedCommandSchema, crossSeedOriginSchema } from "../media/cross-seed-state";
 import { confirmedReleaseNukeSchema } from "../media/release-health";
 import {
@@ -15,33 +15,40 @@ const receipt = z.object({ command: crossSeedCommandSchema, commandHash: z.strin
   origin: crossSeedOriginSchema.optional(), outcome: outcome.optional() });
 
 export const crossSeedRouter = defineRouter({
-  startBackfill: defineMethod({ auth: "admin", summary: "Explicitly snapshot and search the retained library for cross-seed candidates.",
-    paramsSchema: backfillStartSchema, resultSchema: backfillSummarySchema,
-  }),
-  backfillStatus: defineMethod({ auth: "admin", readOnly: true, summary: "Read paginated cross-seed backfill progress without polling providers or torrents.",
-    paramsSchema: backfillStatusParamsSchema, resultSchema: backfillStatusSchema,
-  }),
-  backfillLatest: defineMethod({ auth: "admin", readOnly: true, summary: "Read the latest or active explicit cross-seed backfill.",
-    paramsSchema: z.object({}).strict(), resultSchema: z.object({ backfill: backfillSummarySchema.nullable() }),
-  }),
-  cancelBackfill: defineMethod({ auth: "admin", summary: "Cancel one explicit cross-seed backfill without cancelling its already queued child attempts.",
-    paramsSchema: z.object({ requestId: z.string().uuid() }).strict(), resultSchema: backfillSummarySchema,
-  }),
-  reportNuked: defineMethod({ auth: "admin", summary: "Record a confirmed release defect and queue replacement without withdrawing the playable version.",
-    paramsSchema: confirmedReleaseNukeSchema,
-    resultSchema: z.object({ commandHash: z.string(), evidence: z.object({ source: z.object({ id: z.number() }).passthrough() }).passthrough(),
-      replacements: z.array(z.object({ targetId: z.number(), acquisitionId: z.number(), jobId: z.number(), shared: z.boolean() })), idempotent: z.boolean() }),
-  }),
-  preview: defineMethod({ auth: "admin", readOnly: true,
-    summary: "Estimate reuse of one retained release against registered target files. No layout, torrent or library writes.",
-    paramsSchema: crossSeedCommandSchema, resultSchema: z.object({ candidateHash: z.string().optional(), status: z.string(),
-      likelyReuseBytes: z.number(), totalBytes: z.number(), reasons: z.array(z.string()), verification: z.string() }),
-  }),
-  create: defineMethod({ auth: "admin", summary: "Queue an optimistic seed-only reuse attempt without bulk hashing or changing Plex selection.",
-    paramsSchema: crossSeedCommandSchema, resultSchema: receipt,
-  }),
-  status: defineMethod({ auth: "admin", readOnly: true, summary: "Read bounded reuse intents and outcomes; never polls or controls the daemon.",
-    paramsSchema: z.object({ operationId: z.string().uuid().optional(), limit: z.number().int().min(1).max(100).default(25) }).strict(),
-    resultSchema: z.object({ operations: z.array(receipt) }),
-  }),
+  startBackfill: defineMethod(adminMutation,
+    "Explicitly snapshot and search the retained library for cross-seed candidates.",
+    backfillStartSchema, backfillSummarySchema),
+  backfillStatus: defineMethod(adminQuery,
+    "Read paginated cross-seed backfill progress without polling providers or torrents.",
+    backfillStatusParamsSchema, backfillStatusSchema),
+  backfillLatest: defineMethod(adminQuery, "Read the latest or active explicit cross-seed backfill.",
+    z.object({}).strict(), z.object({ backfill: backfillSummarySchema.nullable() })),
+  cancelBackfill: defineMethod(adminMutation,
+    "Cancel one explicit cross-seed backfill without cancelling its already queued child attempts.",
+    z.object({ requestId: z.string().uuid() }).strict(), backfillSummarySchema),
+  reportNuked: defineMethod(adminMutation,
+    "Record a confirmed release defect and queue replacement without withdrawing the playable version.",
+    confirmedReleaseNukeSchema,
+    z.object({
+      commandHash: z.string(),
+      evidence: z.object({ source: z.object({ id: z.number() }).passthrough() }).passthrough(),
+      replacements: z.array(z.object({
+        targetId: z.number(), acquisitionId: z.number(), jobId: z.number(), shared: z.boolean(),
+      })),
+      idempotent: z.boolean(),
+    })
+  ),
+  preview: defineMethod(adminQuery,
+    "Estimate reuse of one retained release against registered target files. No layout, torrent or library writes.",
+    crossSeedCommandSchema,
+    z.object({ candidateHash: z.string().optional(), status: z.string(),
+      likelyReuseBytes: z.number(), totalBytes: z.number(), reasons: z.array(z.string()), verification: z.string() })
+  ),
+  create: defineMethod(adminMutation,
+    "Queue an optimistic seed-only reuse attempt without bulk hashing or changing Plex selection.",
+    crossSeedCommandSchema, receipt),
+  status: defineMethod(adminQuery, "Read bounded reuse intents and outcomes; never polls or controls the daemon.",
+    z.object({ operationId: z.string().uuid().optional(), limit: z.number().int().min(1).max(100).default(25) }).strict(),
+    z.object({ operations: z.array(receipt) })
+  ),
 });

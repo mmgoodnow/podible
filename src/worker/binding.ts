@@ -5,6 +5,8 @@ import type { Admission } from "./operation-admission";
 import { consumeSelection } from "./job-operation";
 import type { AcquisitionKind, BaseTurn, JobResult, Turn } from "./turn";
 
+export { methods } from "@podible/application/capabilities";
+
 type Result<K extends JobName> = K extends AcquisitionKind ? Intent | null : JobResult;
 type Task<D, I, R> = (dependencies: D, input: I) => R | Promise<R>;
 
@@ -64,4 +66,16 @@ export function provider<A extends unknown[], R>(
     try { return await call(...args); }
     finally { turn.active(); }
   };
+}
+
+type SyncMethod<T> = {
+  [K in keyof T]-?: T[K] extends Command
+    ? Extract<ReturnType<T[K]>, PromiseLike<unknown>> extends never ? K : never
+    : never
+}[keyof T];
+
+export function writes<T, K extends SyncMethod<T>>(
+  turn: Pick<BaseTurn, "transaction">, receiver: T & Record<K, Command>, ...names: K[]
+): Pick<T, K> {
+  return Object.fromEntries(names.map(name => [name, write<Command>(turn, receiver[name].bind(receiver))])) as Pick<T, K>;
 }

@@ -6,10 +6,11 @@ background jobs call those operations. [History](http://127.0.0.1:8765/#applicat
 tracks the measured state of each commit. Production rollout is separate.
 
 The [contract](../scripts/history/application-contract.json) is the source of
-truth for 18 checks, their exact Bun test names and any required zero counts.
+truth for 18 application checks and five simplification checks, their exact
+Bun test names, required zero counts and net application size limit.
 The architect delegates whole slices: take a real entry point through its
 decision and effects to the result people see, including what must not happen
-on failure. A phase is complete only when all three checks pass together.
+on failure. A phase is complete only when all its checks pass together.
 
 | Phase | Question the evidence must answer |
 | --- | --- |
@@ -19,6 +20,27 @@ on failure. A phase is complete only when all three checks pass together.
 | A4 Media families | Do audio and ebooks, movies, TV and a test-only album use one registered integration from admission through cleanup, without shipping music? |
 | A5 Read models | Can every page use the same verified availability while keeping each account's requests, progress and permitted actions separate? |
 | A6 Retirement and enforcement | Can the service start, run mixed work and recover with the old paths deleted, and will a disguised bypass fail review checks? |
+| S Simplification | Do the same saved facts drive every family, with fewer implementations and at least 3,000 fewer application lines? |
+
+## Simplification: what counts
+
+History starts this comparison at `5b376315` (96,160 app lines), not the
+earlier A1-A6 baseline. Select **Net app lines removed** to see each measured
+commit. Old reports keep their own grades. The five checks require 14 cases:
+positive and negative evidence for each, separate coverage for discovery and
+provider recovery, plus restart and off-page request regressions.
+
+| Check | What has to change | What to reject in review |
+| --- | --- | --- |
+| S1 | Every worker sees the saved items, their policy, who still wants them and the versions and files we already have. | Rebuilding that state from just “initial” or “upgrade”, or filling it in after validation. |
+| S2 | Build the common worker operations once. Give each job only the reads and guarded writes it needs. | A shared name around several copies of the same work, or passing a whole store to avoid wiring individual capabilities. |
+| S3 | Process raw feed results through shared discovery, including the test family. Honor provider outages for both downloads and cross-seeds. | Requiring a fourth family to supply already matched releases, charging a retry during a provider hold, or changing the selected torrent on retry. |
+| S4 | Use the same viewer-specific facts for what can be played or requested everywhere. | Blocking my request because someone else asked first, leaking their activity, or hiding a usable copy during an upgrade. |
+| S5 | Retire replaced paths. Let the next manual repair run even after 256 commands. Remember previous results. | Forgetting old receipts, repeating a repair, or meeting the size limit through line packing, moving code out of the count or dropping product behavior. |
+
+S5 remains open above **93,160 app lines**, even if all the behavioral cases
+pass. Test and tooling changes never offset application growth. Review the
+actual deleted implementations alongside the measurement before signing off.
 
 ## Where decisions live
 
@@ -105,7 +127,7 @@ case makes it **failed**. The planned names are not passing tests.
 
 Each A4 check keeps its two original family cases and adds a positive and
 negative [integration case](../test/architecture/application-integration.test.ts).
-All four are required. The other checks still require two cases each.
+All four are required. Other A-series checks require two cases each.
 
 Trace each production family, including **both** book formats, and the test
 album through the same operation at each stage. Check the actual evidence
@@ -156,8 +178,8 @@ third defines it. Consumer counts include type-only imports.
 [consolidation.sizes](../scripts/history/consolidation.py)
 counts complete Git blobs for application (85,576 lines) and tests (91,616).
 Explain growth against this split: what new behavior or protection needs the
-lines, and what duplication went away? There is no line budget or credit for
-deleting coverage.
+lines, and what duplication went away? The S-series uses the same counting
+method against its own starting commit. There is no credit for deleting coverage.
 
 From the repository root, inspect the snapshot and verify all eleven numbers
 without writing a score:
@@ -177,7 +199,7 @@ bun run acceptance --require-application
 
 Normal acceptance allows open checks, not failed cases, a missing or broken
 scope guard or new runtime cycles. Use the strict form for final acceptance;
-all 18 checks must pass **in addition** to the existing safeguards.
+all 23 checks must pass **in addition** to the existing safeguards.
 
 Each measured tree's `architecture.json` keeps its rows, journeys and sizes.
 The added `application` field records the contract version hash, pinned

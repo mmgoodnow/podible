@@ -66,8 +66,8 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
   const owner = scope.media + ":" + acquisitionId;
   const entry = z.strictObject({offer:releaseOfferSchema,review:schema});
   const plans = rankings(entry,releaseOfferSchema.array().max(50).nullable(), ({offer}) => [sourceMember(offer)]);
-  const readRanking = (key:string,id:string) => plans.read(repo.rankings,id,owner,{member:{key}}).current;
-  const reserve = plans.reserve(repo.rankings,owner,checkpoint);
+  const readRanking = (key:string,id:string) => plans.read(ctx.rankings,id,owner,{member:{key}}).current;
+  const reserve = plans.reserve(ctx.rankings,owner,checkpoint);
   const fixed = input.kind === "fixed";
   const {reason,eligible,review:reviewSources} = sourcePolicy(repo,history,active,fixed ? undefined : maximumBytes);
   const sources = () => searchSources(input,history,eligible);
@@ -113,7 +113,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
     members:plans.members,eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
     accept:({offer}) => eligible(offer) && includes(sources()[0]!,offer),
     restore() {
-      const page = plans.restore(repo.rankings,owner,history,()=>checkpoint.cursor());
+      const page = plans.restore(ctx.rankings,owner,history,()=>checkpoint.cursor());
       const {current,position,context:saved} = page;
       const reviewSaved = saved?.length ? async (distinct:(member:Member)=>boolean) => {
         const review = reviewBatch(spec.query(position,true),position,distinct);

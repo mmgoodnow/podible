@@ -1,6 +1,8 @@
 import type { AcquisitionPlan, OutcomeKind } from "@podible/engine/acquisition";
 import type { Transition } from "@podible/operations/store";
-import type { JobRow } from "../app-types";
+import type { CandidateHistory } from "@podible/engine/choices";
+import type { ItemScope } from "@podible/engine/item";
+import type { RankingStore } from "@podible/lifecycle/rankings";
 import type { RegistrationCheck } from "./settle-add";
 import type { acquisitionJournal, AcquisitionWaits } from "./transfer-wait";
 
@@ -19,9 +21,8 @@ export type AcquisitionProgress = {
   commit(write: () => void): void;
 };
 
-export type Scope<C> = AcquisitionProgress & {
-  ctx: C;
-  job: JobRow;
-  claim: { stage: string; state_json: string | null };
-  active(): void;
+export type SelectionGrant = {
+  scope(): ItemScope;
+  rankings: Pick<RankingStore, "read" | "save">;
+  history(): CandidateHistory;
 };
