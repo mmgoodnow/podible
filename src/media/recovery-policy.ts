@@ -35,8 +35,10 @@ type Projection = {
   requests: RecoveryResource["requestIds"][number]["namespace"];
   reconcile: "movie_reconcile" | "tv_reconcile";
   ownsSelection(database: RecoveryDatabase): boolean;
-  render(repo: RecoveryViews, id: number, mount: RecoveryMount, settings: RecoverySettings | null,
-    database: RecoveryDatabase): {title: string; entries: LibraryViewEntry[]};
+  describe(repo: RecoveryViews, id: number, database: RecoveryDatabase): {
+    title: string;
+    entries(mount: RecoveryMount, settings: RecoverySettings | null): LibraryViewEntry[];
+  };
 };
 
 // These codecs supply facts and wire identities, never the decision to repair,
@@ -87,10 +89,10 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
       kind:"movie", namespace:"movie-target", requests:"movie-request", reconcile:"movie_reconcile",
       ownsSelection: db => db.versions.some(v => v.id === db.target?.active_version_id &&
         db.acquisitions.some(a => a.id === v.acquisition_id)),
-      render({movies}, id, mount, settings) {
+      describe({movies}, id) {
         const target = movies.target(id)!;
         return {title:movies.movie(target.movie_id)!.title,
-          entries:movieViewEntries({...movies, targets:() => [target], publications:() => []}, {
+          entries:(mount, settings) => movieViewEntries({...movies, targets:() => [target], publications:() => []}, {
             contentRoot:mount.contentRoot, viewRoot:mount.viewRoot, serverViewRoot:settings?.movies.plexViewPath ?? "",
           })};
       },
@@ -104,9 +106,9 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
     projection: {
       kind:"tv", namespace:"tv-target", requests:"tv-request", reconcile:"tv_reconcile",
       ownsSelection: () => true,
-      render({tv}, id, mount, settings, database) {
+      describe({tv}, id, database) {
         return {title:JSON.parse(String(database.entry!.metadata_json)).title,
-          entries:tvViewEntries(tv,tvRoots(mount.root,settings?.tv.plexViewPath ?? ""),{targetId:id,includeStaged:false})};
+          entries:(mount, settings) => tvViewEntries(tv,tvRoots(mount.root,settings?.tv.plexViewPath ?? ""),{targetId:id,includeStaged:false})};
       },
     },
     encode(_, {claims}, needed) {

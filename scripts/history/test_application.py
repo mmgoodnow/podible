@@ -82,10 +82,12 @@ class ProofTest(unittest.TestCase):
         keys = ["architecture/one.test.ts#A1.1 first", "architecture/two.test.ts#A1.1 second"]
         check = dict(id="A1.1", label="one", detail="proof", proof=keys)
         phases = [dict(checks=[check])]
-        # The fixture is its own checkout. Keep Bun's CI-relative JUnit paths
-        # rooted there, not in the parent Actions workspace outside the fixture.
-        with TemporaryDirectory() as tmp, patch.object(acceptance, "ROOT", Path(tmp).resolve()), \
-             patch.dict(os.environ, CI="true", GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(acceptance.ROOT)), \
+        # Exercise Bun's suite-level ci and commit properties even outside Actions.
+        ci = dict(CI="true", GITHUB_ACTIONS="true", GITHUB_REPOSITORY="fixture/app",
+                  GITHUB_SERVER_URL="https://ci.example.invalid", GITHUB_SHA="a" * 40,
+                  GITHUB_REF="refs/heads/main", GITHUB_RUN_ID="1001", GITHUB_RUN_NUMBER="308", GITHUB_RUN_ATTEMPT="1")
+        with TemporaryDirectory() as tmp, patch.object(acceptance, "ROOT", Path(tmp)), \
+             patch.dict(os.environ, ci), \
              patch.object(subprocess, "run", partial(subprocess.run, capture_output=True)):
             root = acceptance.ROOT / "test"
             (root / "architecture").mkdir(parents=True)
@@ -110,10 +112,44 @@ class ProofTest(unittest.TestCase):
                     self.assertEqual(outcome["proofs"], {keys[0]: "passed", keys[1]: status})
                     self.assertEqual(outcome["detail"], "proof")
 
+    def test_suite_properties_are_not_proofs(self):
+        metadata = """
+            <properties>
+              <property name="ci" value="https://ci.example.invalid/fixture/app/actions/runs/1001"/>
+              <property name="commit" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>
+            </properties>"""
+        xml = f"""<testsuites>
+            <testsuite>{metadata}</testsuite>
+            <testsuite>{metadata}
+              <testcase file="test/architecture/a.test.ts" name="A1.1 first" assertions="1"/>
+              <testcase file="test/architecture/a.test.ts" name="A1.1 second" assertions="1"><failure/></testcase>
+              <testcase file="test/architecture/a.test.ts" name="A1.1 third" assertions="0"/>
+            </testsuite>
+        </testsuites>"""
+        self.assertEqual(application.outcomes(io.StringIO(xml)), {
+            "architecture/a.test.ts#A1.1 first": "passed",
+            "architecture/a.test.ts#A1.1 second": "failed",
+            "architecture/a.test.ts#A1.1 third": "missing",
+        })
+
+    def test_malformed_or_nested_junit_metadata_is_rejected(self):
+        case = '<testcase file="test/architecture/a.test.ts" name="A1.1 first" assertions="1"/>'
+        prop = '<property name="ci" value="fixture"/>'
+        metadata = f"<properties>{prop}</properties>"
+        bad = [prop, metadata * 2, '<properties assertions="1"/>', "<properties>text</properties>",
+               '<properties><property name="ci"/></properties>', '<properties><property value="x"/></properties>',
+               '<properties><property name=" " value="x"/></properties>', f"<properties>{prop}text</properties>"]
+        for hidden in (case, "<failure/>", "<error/>", "<skipped/>", "<unknown/>", metadata):
+            bad.append(f"<properties>{prop}{hidden}</properties>")
+            bad.append(f'<properties><property name="ci" value="x">{hidden}</property></properties>')
+        for fragment in bad:
+            with self.subTest(fragment=fragment), self.assertRaises(ValueError):
+                application.outcomes(io.StringIO(f"<testsuites><testsuite>{fragment}{case}</testsuite></testsuites>"))
+
     def test_malformed_or_ambiguous_junit_cannot_pass(self):
         case = '<testcase file="test/architecture/a.test.ts" name="A1.1 first" assertions="1"/>'
         for cases in (case + case, case.replace('"1"', '"-1"'), case.replace('file="test/', 'file="../test/'),
-                      "<testcase/>", "<error/>"):
+                      "<testcase/>", "<error/>", case.replace("/>", "><skipped><error/></skipped></testcase>")):
             with self.assertRaises(ValueError):
                 application.outcomes(io.StringIO(f"<testsuites><testsuite>{cases}</testsuite></testsuites>"))
 

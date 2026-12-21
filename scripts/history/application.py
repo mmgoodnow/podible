@@ -101,17 +101,35 @@ def verify_baseline(base):
         raise ValueError(f"Application baseline drift: expected {base['metrics']}, measured {observed}")
 
 
+def validate_properties(properties):
+    # Bun adds CI metadata to each suite. Only flat name/value pairs are
+    # metadata; never discard a subtree that could contain test results.
+    if properties.attrib or (properties.text or "").strip():
+        raise ValueError("Invalid application JUnit properties")
+    for prop in properties:
+        if (prop.tag != "property" or set(prop.attrib) != {"name", "value"} or not prop.get("name").strip()
+                or len(prop) or (prop.text or "").strip() or (prop.tail or "").strip()):
+            raise ValueError("Invalid application JUnit property")
+
+
 def outcomes(xml):
     root = ET.parse(xml).getroot()
     if root.tag != "testsuites" or any(s.tag != "testsuite" for s in root):
         raise ValueError("Expected Bun JUnit test suites")
     results = {}
     for suite in root:
+        seen_properties = False
         for case in suite:
+            if case.tag == "properties":
+                if seen_properties:
+                    raise ValueError("Duplicate application JUnit properties")
+                validate_properties(case)
+                seen_properties = True
+                continue
             path, name = case.get("file", ""), case.get("name", "")
             if (case.tag != "testcase" or not path.startswith("test/") or not name
                     or not re.fullmatch("[0-9]+", case.get("assertions", "0"))
-                    or any(child.tag not in ("failure", "error", "skipped") for child in case)):
+                    or any(child.tag not in ("failure", "error", "skipped") or len(child) for child in case)):
                 raise ValueError(f"Invalid application JUnit case: tag={case.tag!r}, file={path!r}, "
                                  f"name={name!r}, assertions={case.get('assertions')!r}, "
                                  f"children={[child.tag for child in case]}")

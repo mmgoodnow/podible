@@ -132,6 +132,25 @@ test("read-only inventory keeps cross-domain target/request IDs separate and nev
   expect(f.repo.settings.readSettings()).toBeNull();
 });
 
+test("an unavailable TV mount with no Plex path keeps its catalog title without authorizing recovery", async () => {
+  await using f = await fixture();
+  const key = f.keys[1]!;
+  f.settings.tv.managedRoot = path.join(f.root, "unavailable-tv-mount");
+  f.settings.tv.plexViewPath = "";
+  f.repo.settings.updateSettings(f.settings);
+  const before = f.db.query("SELECT total_changes() AS n").get();
+  const [resource] = f.service.inventory({ namespace: "tv-target" }).resources;
+  expect(resource).toMatchObject({
+    key, title: tv.title, action: "blocked", mount: { state: "unavailable" },
+    canonical: { state: "unknown" }, view: { state: "unknown" },
+  });
+  expect(codes(resource!)).toContain("mount-unavailable");
+  expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
+  expect(f.service.recover(f.command(key, "queue-acquisition")).results[0]).toMatchObject({ status: "blocked", jobIds: [] });
+  expect(f.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(0);
+  await expect(fs.stat(f.settings.tv.managedRoot)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
 for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
   test(`${kind}: surviving selected bytes repair only missing declarative links, with durable replay`, async () => {
     await using f = await fixture();

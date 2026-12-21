@@ -249,9 +249,10 @@ export class RecoveryService {
         resource.activeAcquisitions = jobs.flatMap(({id,jobId,status},i)=>
           (status ? ["queued","running"].includes(status) : !database.acquisitions[i]!.finished_at)
             ? [{id,jobId,status:status ?? "unknown"}] : []);
-        const rendered = projection.render(this.repo,Number(key.id),mount,settings,database);
-        resource.title = rendered.title;
-        snapshot.entries = rendered.entries;
+        // Keep the catalog title even when an invalid view root blocks inspection.
+        const target = projection.describe(this.repo,Number(key.id),database);
+        resource.title = target.title;
+        snapshot.entries = target.entries(mount,settings);
         snapshot.files = database.files.map(f=>({id:String(f.id),relativePath:String(f.relative_path),sizeBytes:Number(f.size_bytes)}));
         const paths = new Set(snapshot.entries.map(e=>path.relative(mount.contentRoot,e.contentPath)));
         if (paths.size!==selected.size || inventory.files.some(f=>!paths.has(f.path))) throw Error("Incomplete view membership");
