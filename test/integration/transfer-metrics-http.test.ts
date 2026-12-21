@@ -5,20 +5,20 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { transferMetricsPrometheus } from "../../src/media/transfer-metrics-prometheus";
 import { transferMetricsStatusSchema } from "../../src/media/transfer-metrics-types";
 
 test("metrics use admin authentication, expose no tracker editor, and reads have no daemon side effects", async () => {
-  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db); repo.ensureSettings();
+  const db = new Database(":memory:"); initializeApplication(db); const repo = testStores(db); repo.settings.ensureSettings();
   try {
     const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "metrics-admin", username: "Administrator", isAdmin: true });
     const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "metrics-reader", username: "Reader", isAdmin: false });
     repo.identity.createSession(admin.id, hashSessionToken("metrics-admin-token"), null, "app");
     repo.identity.createSession(reader.id, hashSessionToken("metrics-reader-token"), null, "app");
-    const fetch = createPodibleFetchHandler(repo, Date.now());
+    const fetch = createPodibleFetchHandler(repo.db, Date.now());
     const request = (pathname: string, token?: string, body?: unknown) => fetch(new Request(`http://fixture.invalid${pathname}`, {
       method: body ? "POST" : "GET", headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
@@ -78,9 +78,9 @@ test("scrape token grants only metrics access and can be rotated without restart
   const db = new Database(":memory:");
   try {
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
-    const fetch = createPodibleFetchHandler(repo, Date.now(), null, { metricsTokenDigestPath: digestPath });
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
+    const fetch = createPodibleFetchHandler(repo.db, Date.now(), null, { metricsTokenDigestPath: digestPath });
     const token = randomBytes(32).toString("hex");
     const request = (path: string, body?: object) => fetch(new Request(`http://fixture.invalid${path}`, {
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -104,8 +104,8 @@ test("scrapes use one saved transfer sample and distinguish stale gauges from ob
   const db = new Database(":memory:");
   try {
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
     const now = Date.parse("2026-11-08T10:00:00Z");
     expect(repo.transferMetrics.scrapeSnapshot(now)).toBeNull();
     const sample = repo.transferMetrics.status({}, now);

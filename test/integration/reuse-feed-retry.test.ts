@@ -1,3 +1,4 @@
+import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { expireCurrentLease, feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -13,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 
@@ -22,7 +23,7 @@ const unavailable = () => new APIError(503, { message: "SECRET_PROVIDER_BODY" },
 async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv" | "ebook" = "ebook") {
   const root = await mkdtemp(path.join(os.tmpdir(), "reuse-feed-retry-"));
   const db = new Database(path.join(root, "app.sqlite")); initializeApplication(db);
-  const repo = new BooksRepo(db); repo.ensureSettings();
+  const repo = testStores(db); repo.settings.ensureSettings();
   const book = repo.catalog.createBook({ title: "Retained work", author: "Fixture Author" });
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
   repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, kind: "single", mime: "application/epub+zip", totalSize: 8,
@@ -30,16 +31,16 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "fixture", username: "fixture", isAdmin: true });
   const id = randomUUID(), file = { id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} };
   if (media === "movie") {
-    const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+    const request = repo.movies.request(user.id, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [file]);
     publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
     repo.movies.finishAcquisition(acquisition.id);
   } else if (media === "tv") {
     const request = repo.tv.request(user.id, { key: "tvdb:123", tvdbId: 123, tmdbId: null, title: "Fixture TV", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: "tvdb:1234", title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
-        numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.getSettings().movies.qualityPolicy, ["tvdb:1234"]);
-    const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
+        numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.settings.ensureSettings().movies.qualityPolicy, ["tvdb:1234"]);
+    const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial").acquisition;
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...file, episodeIds: request.episodeIds }]);
     const revision = repo.tv.target(request.targetId)!.revision;
     repo.tv.stagePublication(request.targetId, version, revision);
@@ -52,8 +53,8 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
   repo.releaseInbox.ensureFeed("fixture", "Fixture", media, now);
   const releaseIds = repo.releaseInbox.ingest("fixture", [{ title: book.title, provider: "Fixture", mediaType: media,
     guid: "candidate", url: "https://fixture.invalid/book", infoHash: null, sizeBytes: 8, seeders: 1, leechers: 0, raw: {} }], now);
-  const job = repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds }, maxAttempts: 3 });
-  const ctx: FeedHost = { repo, getSettings: () => repo.getSettings(), onLog() {}, bookFeedMatcher: async ({ targets }) => {
+  const job = repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds }, maxAttempts: 3 });
+  const ctx: FeedHost = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {}, bookFeedMatcher: async ({ targets }) => {
     beforeMatch();
     return targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: [0], reason: "Same work" }));
   }, movieFeedMatcher: async ({ targets }) => {
@@ -69,7 +70,7 @@ test("reuse matcher outages outlive the job retry budget, back off durably, and 
   let calls = 0;
   const f = await fixture(() => { if (++calls <= 8) throw calls === 3 ? new APIUserAbortError() : unavailable(); });
   try {
-    const run = f.repo.getJobExecution(f.job.id)!.run_id;
+    const run = f.repo.jobs.getJobExecution(f.job.id)!.run_id;
     for (let attempt = 1; attempt <= 8; attempt++) {
       const started = Date.now();
       await operationDispatcher(f.ctx)();
@@ -82,7 +83,7 @@ test("reuse matcher outages outlive the job retry budget, back off durably, and 
       f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
     }
     await operationDispatcher(f.ctx)();
-    expect(f.repo.getJobStatus(f.job.id)).toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(f.job.id)).toBe("succeeded");
     expect(calls).toBe(9);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()[0]!.command.releaseId).toBe(f.releaseIds[0]);
@@ -124,20 +125,20 @@ for (const media of ["movie", "tv", "ebook"] as const) test(media + ": backfill 
 for (const change of ["url", "release", "catalog"] as const) test(`shared negative survives replay and invalidates on identity changes: ${change}`, async () => {
   const f = await fixture();
   try {
-    const settings = f.repo.getSettings();
+    const settings = f.repo.settings.ensureSettings();
     settings.agents.apiKey = "fixture";
-    f.repo.updateSettings(settings);
-    const job = f.repo.createJob({ type: "book_feed_match", payload: { releaseIds: f.releaseIds, shareIdentity: 1 } });
+    f.repo.settings.updateSettings(settings);
+    const job = f.repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds: f.releaseIds, shareIdentity: 1 } });
     let attempts = 0;
     f.ctx.bookFeedMatcher = async () => {
       if (++attempts === 1) throw unavailable();
       return [];
     };
-    const run = f.repo.getJobExecution(job.id)!.run_id;
+    const run = f.repo.jobs.getJobExecution(job.id)!.run_id;
     f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
     await operationDispatcher(f.ctx)();
     expect(f.repo.operations.get(run)?.status).toBe("waiting");
-    expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+    expect(f.repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
     f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
     f.db.exec(`CREATE TRIGGER interrupt_completion BEFORE UPDATE OF status ON operations
       WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT,'interrupted completion'); END`);
@@ -147,9 +148,9 @@ for (const change of ["url", "release", "catalog"] as const) test(`shared negati
     f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
     f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
     await operationDispatcher(f.ctx)();
-    expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
     expect(attempts).toBe(2);
-    const jobs = f.repo.listJobsByType("torrent_reuse_feed").filter(j => j.id !== f.job.id);
+    const jobs = f.repo.jobs.listJobsByType("torrent_reuse_feed").filter(j => j.id !== f.job.id);
     expect(jobs).toHaveLength(1);
     expect(jobs[0]!.payload_json).not.toContain("SECRET_PROVIDER_BODY");
     expect(jobs[0]!.payload_json).not.toContain("fixture.invalid");
@@ -178,7 +179,7 @@ test("repeated discovery uses the same registration receipt and job", async () =
     const receipt = f.repo.crossSeed.receipts()[0]!;
     await feedTask(ctx, f.job);
     expect(f.repo.crossSeed.receipts()).toEqual([receipt]);
-    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
+    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
   } finally { await f.close(); }
 });
 
@@ -215,24 +216,24 @@ for (const media of ["movie", "tv", "ebook"] as const) test(`${media} SQLite res
   let calls = 0;
   const f = await fixture(() => { if (++calls <= 4) throw calls === 3 ? new APIUserAbortError() : unavailable(); }, media);
   try {
-    const run = f.repo.getJobExecution(f.job.id)!.run_id;
+    const run = f.repo.jobs.getJobExecution(f.job.id)!.run_id;
     f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
     await operationDispatcher(f.ctx)();
     expect(f.repo.operations.get(run)?.status).toBe("waiting");
-    expect(f.repo.getJobStatus(f.job.id)).toBe("queued");
+    expect(f.repo.jobs.getJobStatus(f.job.id)).toBe("queued");
     expect(calls).toBe(1);
     const db = new Database(f.db.filename);
     try {
-      const repo = new BooksRepo(db);
-      const resume = operationDispatcher({ ...f.ctx, repo, getSettings: () => repo.getSettings() });
+      const repo = testStores(db);
+      const resume = operationDispatcher({ ...f.ctx, db: repo.db, getSettings: () => repo.settings.ensureSettings() });
       for (let attempt = 1; attempt <= 4; attempt++) {
         expect(repo.operations.get(run)?.state_json).not.toContain("SECRET_PROVIDER_BODY");
         expect(repo.operations.get(run)?.status).toBe("waiting");
         db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
         await resume();
       }
-      expect(repo.getJobStatus(f.job.id)).toBe("succeeded");
-      expect(repo.getJobExecution(f.job.id)?.run_id).toBe(run);
+      expect(repo.jobs.getJobStatus(f.job.id)).toBe("succeeded");
+      expect(repo.jobs.getJobExecution(f.job.id)?.run_id).toBe(run);
       expect(calls).toBe(5);
       expect(repo.crossSeed.receipts()).toHaveLength(1);
       expect(repo.operations.get(run)?.status).toBe("done");
@@ -244,7 +245,7 @@ test.each(["movie", "tv", "ebook"] as const)("a retry reuses %s identity but che
   let calls = 0;
   const f = await fixture(() => { calls++; }, media);
   try {
-    const id = f.repo.getJobExecution(f.job.id)!.run_id;
+    const id = f.repo.jobs.getJobExecution(f.job.id)!.run_id;
     f.db.exec(`CREATE TRIGGER interrupt_reuse BEFORE UPDATE OF status ON operations
       WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT,'interrupted reuse'); END`);
     const interrupt = async () => {
@@ -264,13 +265,13 @@ test.each(["movie", "tv", "ebook"] as const)("a retry reuses %s identity but che
     f.repo.releaseInbox.ingest(entry.feed_id, [{ ...result, raw: { attr: [{ name: "year", value: "2021" }] } }],
       new Date().toISOString());
     f.db.exec("DROP TRIGGER interrupt_reuse");
-    expect(f.repo.getJobStatus(f.job.id)).toBe("failed");
-    f.repo.retryJob(f.job.id);
+    expect(f.repo.jobs.getJobStatus(f.job.id)).toBe("failed");
+    f.repo.jobs.retryJob(f.job.id);
     f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, id]);
     await operationDispatcher(f.ctx)();
-    expect(f.repo.getJobStatus(f.job.id)).toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(f.job.id)).toBe("succeeded");
     expect(calls).toBe(2);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
-    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
+    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
   } finally { await f.close(); }
 });

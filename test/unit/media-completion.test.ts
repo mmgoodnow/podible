@@ -1,3 +1,4 @@
+import { forTvAdmission } from "../fixtures/inputs";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { FakeBookTorrentClient } from "../mocks/book-torrent";
@@ -11,7 +12,7 @@ import { plexSubscription } from "../../src/worker/media-completion";
 import { activateVerified } from "@podible/engine/activation";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { OperationStore } from "../../src/db/operations";
 import { acquisitionTurn } from "../../src/worker/transfer-wait";
 import { downloadNetworkProbe } from "../../src/worker/download-network";
@@ -102,20 +103,20 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
   expect(events).toEqual(["subscribed","read","observed","sealed"]);
 });
 
-function admittedTv(repo: BooksRepo) {
+function admittedTv(repo: TestStores) {
   const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer" });
   const request = repo.tv.request(viewer.id, fixtureTvEntry(), {}, ["tvdb:7001"]);
-  const { acquisition } = queueTvAcquisition(repo, request.requestId, "initial", request.episodeIds);
-  return { acquisition, job: repo.getJob(acquisition.job_id!)!, episode: request.episodeIds[0]! };
+  const { acquisition } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds);
+  return { acquisition, job: repo.jobs.getJob(acquisition.job_id!)!, episode: request.episodeIds[0]! };
 }
 
 async function observeTurns(ctx: Pick<Parameters<typeof observeOne>[0], "downloadNetworkAvailable">,
   watch: Parameters<typeof observeOne>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const { job } = admittedTv(repo);
-  const id = repo.getJobExecution(job.id)!.run_id;
+  const id = repo.jobs.getJobExecution(job.id)!.run_id;
   let now = Date.now();
   const ops = new OperationStore(db, () => {}, () => now);
   for (;;) {
@@ -236,9 +237,9 @@ async function plexTurns(ctx: Parameters<typeof plexSubscription>[0], input: {
 }, expectedDelay?: number) {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const { job, acquisition, episode } = admittedTv(repo);
-  const id = repo.getJobExecution(job.id)!.run_id;
+  const id = repo.jobs.getJobExecution(job.id)!.run_id;
   const ops = new OperationStore(db, () => {}, () => Date.now());
   const identity = { acquisitionId: acquisition.id, versionId: 2, configuration: "a".repeat(64), items: [episode] };
   const seal = "b".repeat(64);
@@ -251,7 +252,7 @@ async function plexTurns(ctx: Parameters<typeof plexSubscription>[0], input: {
       }, subscribe => {
         const {scan} = subscribe();
         return activateVerified({
-          transaction:commit => repo.transaction(commit),
+          transaction:commit => repo.jobs.transaction(commit),
           bindings:() => [{itemId:`tv:${acquisition.target_id}:${episode}`,identity:seal}],
           verify:async () => await input.attempt(scan) || "pending",
           pending:() => false,

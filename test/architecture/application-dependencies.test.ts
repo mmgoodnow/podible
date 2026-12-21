@@ -14,6 +14,8 @@ import { discoveryJobs } from "./application-worker-discovery";
 import { bookJobs } from "./application-worker-books";
 import { videoJobs } from "./application-worker-video";
 import { orderedJobs } from "./application-worker-ordered";
+import { runBoundOperations } from "./application-dispatch";
+import { checkApplicationImports } from "./application-imports";
 
 // Unlike the exhaustive sweep, execute these decisions and check what the
 // caller receives, as well as what the decision (before presentation) can see.
@@ -68,7 +70,7 @@ test("A2.1 probe the capabilities passed by real RPC dispatch", async () => {
   const changed = { feed: { title: "Updated" }, agents: { apiKey: "replacement-private-key" } };
   expect(await call("trpc", "settings.update")).toMatchObject(changed);
   expect(version.get()).not.toEqual(before);
-  expect(wire.repo.readSettings()).toMatchObject(changed);
+  expect(wire.repo.settings.readSettings()).toMatchObject(changed);
   expect(await call("rpc", "settings.get")).toMatchObject(changed);
   expect(persisted.query("SELECT * FROM jobs").all()).toEqual([]);
 });
@@ -79,7 +81,7 @@ test("A2.1 deny unrelated writes and hidden context access from a dispatched rea
   const call = liveCalls(wire, true);
   // Seed another account's claim, which supplies local catalog data for
   // movies.request. The viewer must not inherit that account's authority.
-  const other = wire.repo.movies.request(wire.admin.id, fixtureMovie, wire.repo.getSettings().movies.qualityPolicy);
+  const other = wire.repo.movies.request(wire.admin.id, fixtureMovie, wire.repo.settings.ensureSettings().movies.qualityPolicy);
   const created = await call("rpc", "movies.request", { tmdbId: fixtureMovie.tmdbId });
   const { request } = z.object({ request: z.object({
     id: z.number(), state: z.literal("queued"), job: z.object({ id: z.number(), status: z.literal("queued") }),
@@ -92,7 +94,7 @@ test("A2.1 deny unrelated writes and hidden context access from a dispatched rea
   const before = version.get();
   expect(active.values()).toEqual([[wire.user.id], [wire.admin.id]]);
   expect(jobs.values()).toEqual([[request.job.id, "movie_acquire"]]);
-  expect(wire.repo.getJobStatus(request.job.id)).toBe("queued");
+  expect(wire.repo.jobs.getJobStatus(request.job.id)).toBe("queued");
 
   for (const protocol of ["rpc", "trpc"] as const) {
     const read = await call(protocol, "requests.get", params, grants => {
@@ -111,7 +113,7 @@ test("A2.1 deny unrelated writes and hidden context access from a dispatched rea
     expect(version.get()).toEqual(before);
     expect(active.values()).toEqual([[wire.user.id], [wire.admin.id]]);
     expect(jobs.values()).toEqual([[request.job.id, "movie_acquire"]]);
-    expect(wire.repo.getJobStatus(request.job.id)).toBe("queued");
+    expect(wire.repo.jobs.getJobStatus(request.job.id)).toBe("queued");
   }
 
   const withdrawn = await call("trpc", "requests.withdraw", params);
@@ -140,4 +142,12 @@ test("A2.2 probe actual handler values for every dispatched job kind", async () 
 
 test("A2.2 reject extra powers reachable through supplied worker dependencies", async () => {
   (await dispatchWorkers(true)).verify();
+}, 30_000);
+
+test("A2.3 run production operations with independently bound dependencies", async () => {
+  await runBoundOperations();
+}, 30_000);
+
+test("A2.3 reject indirect imports and type backdoors into aggregate contexts", () => {
+  checkApplicationImports();
 }, 30_000);

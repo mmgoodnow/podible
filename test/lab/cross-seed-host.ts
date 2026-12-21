@@ -1,3 +1,7 @@
+import {
+  forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
+  forStateWrite,
+} from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 /** Real local daemon with host-native CoW storage. All media and trackers are synthetic. */
@@ -8,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import bencode from "bencode";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -58,8 +62,8 @@ async function docker(...args: string[]) {
   return text.trim();
 }
 const db = new Database(path.join(base, "app.sqlite")); initializeApplication(db);
-const repo = new BooksRepo(db), settings = repo.ensureSettings();
-settings.movies.managedRoot = root; repo.updateSettings(settings);
+const repo = testStores(db), settings = repo.settings.ensureSettings();
+settings.movies.managedRoot = root; repo.settings.updateSettings(settings);
 let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
 try {
   await docker("run", "--rm", "--detach", "--name", name, "--publish", "127.0.0.1::9091", "--volume", `${base}:${base}`,
@@ -71,10 +75,10 @@ try {
     catch { if (attempt >= 100) throw new Error("Local daemon was not ready"); await Bun.sleep(100); }
   }
   const client = new TransmissionAdapter({ clientId: `transmission:${identity.id}`, roots: { movies: path.join(root, "downloads") }, ownershipTag: "Podible Movies", rpc });
-  await prepareVideoStorage(repo, path.join(root, "objects"));
+  await prepareVideoStorage(forStateWrite(repo), path.join(root, "objects"));
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "lab", username: "lab", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-  const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+  const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(root, "objects", relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, original, { mode: 0o444 });
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
@@ -94,27 +98,27 @@ try {
     if (discovery === "selection") {
       const selected = { key: "original", title: "Fixture film", provider: "Original tracker", sizeBytes: original.length,
         url: "https://fixture.invalid/original", infoHash: old.nativeId, seeders: 1, attributes: {} };
-      rememberSelectedCopies(repo, scope, acquisition.id, selected, [{ ...selected, key: "other-tracker",
+      rememberSelectedCopies(forRememberSelectedCopies(repo), scope, acquisition.id, selected, [{ ...selected, key: "other-tracker",
         provider: "Another tracker", sizeBytes: metadata.size, infoHash: metadata.infoHash }]);
-      return queueSelectedCrossSeeds(repo, scope, acquisition.id, selected.key)[0]!;
+      return queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(repo), scope, acquisition.id, selected.key)[0]!;
     }
     if (discovery !== "rss") throw new Error("Unknown lab discovery mode");
     repo.releaseInbox.ensureFeed("lab", "Another tracker", "movie", new Date().toISOString());
     const [releaseId] = repo.releaseInbox.ingest("lab", [{ title: "Fixture pack on another tracker", provider: "Another tracker", mediaType: "movie",
       sizeBytes: metadata.size, url: "https://fixture.invalid/metainfo", guid: "lab-candidate", infoHash: metadata.infoHash, seeders: 1, leechers: 0, raw: {} }], new Date().toISOString());
-    return queueCrossSeed(repo, { operationId: randomUUID(), scope, releaseId,
+    return queueCrossSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope, releaseId,
       policy: { minimumReuseRatio: 0.9, maximumExtraBytes: 64 * 1024 } });
   })();
   const command = receipt.command;
-  const ctx = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: { client: () => client, fetchMetainfo: async () => candidate, pollMs: 100, maxPolls: 1200 } };
+  const ctx = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), crossSeedAdapters: { client: () => client, fetchMetainfo: async () => candidate, pollMs: 100, maxPolls: 1200 } };
   runtime = await testWorker(ctx);
   await runtime.reconcile();
   const deadline = Date.now() + 180_000;
-  while (!["succeeded", "failed"].includes(repo.getJob(receipt.jobId)?.status ?? "")) {
+  while (!["succeeded", "failed"].includes(repo.jobs.getJob(receipt.jobId)?.status ?? "")) {
     if (Date.now() > deadline) throw new Error("Real cross-seeding transfer timed out"); await Bun.sleep(100);
   }
   const current = repo.crossSeed.receipt(command.operationId)!;
-  if (repo.getJob(receipt.jobId)?.status !== "succeeded") throw new Error(String(repo.getJob(receipt.jobId)?.error));
+  if (repo.jobs.getJob(receipt.jobId)?.status !== "succeeded") throw new Error(String(repo.jobs.getJob(receipt.jobId)?.error));
   if (current.outcome?.kind !== "seeding") throw new Error(`Real daemon reuse did not seed: ${JSON.stringify(current.outcome)}`);
   if (!Buffer.from(await fs.readFile(canonical)).equals(original) || repo.movies.target(request.targetId)!.active_version_id !== version ||
     await fs.realpath(path.join(viewRoot, "Movie.mkv")) !== canonical) throw new Error("Reuse changed the existing canonical bytes or Plex selection");

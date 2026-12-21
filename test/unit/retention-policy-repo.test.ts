@@ -1,3 +1,4 @@
+import { forMovieAdmission, forStateWrite } from "../fixtures/inputs";
 import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -7,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { retentionEvictionPlanSchema } from "../../src/media/retention-policy-types";
@@ -15,14 +16,14 @@ import { retentionEvictionPlanSchema } from "../../src/media/retention-policy-ty
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-fence-")));
   const filename = path.join(root, "app.sqlite"), db = openDatabase(filename);
-  const repo = new BooksRepo(db), settings = repo.getSettings();
-  settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies"; repo.updateSettings(settings);
-  const contentRoot = path.join(root, "objects"); await prepareVideoStorage(repo, contentRoot);
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
+  settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies"; repo.settings.updateSettings(settings);
+  const contentRoot = path.join(root, "objects"); await prepareVideoStorage(forStateWrite(repo), contentRoot);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "fence", username: "viewer", isAdmin: true });
   const movie = { tmdbId: 1, title: "Owned movie", originalTitle: "Owned movie", year: 2020, overview: "Fixture",
     originalLanguage: "en", posterUrl: null, imdbId: null };
   const request = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
-  const acquisition = admittedJob(repo, queueMovieAcquisition(repo, request.targetId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial"), { status: "succeeded" }).acquisition;
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(contentRoot, relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, Buffer.alloc(5000, 65));
   const facts = { identityVerified: true, source: "web" as const, cut: null, proper: false, width: 1280, height: 720,
@@ -34,14 +35,14 @@ async function fixture() {
   const stat = await fs.stat(canonical, { bigint: true });
   const plan = retentionEvictionPlanSchema.parse({ id: randomUUID(), targetId: request.targetId, mode: "operator", reason: "Fixture eviction",
     expectedRevision: 1, expectedTargetRevision: 1, activeVersionId: versionId, intentRevision: 2, targetRevision: 2,
-    settingsHash: createHash("sha256").update(JSON.stringify(repo.readSettings())).digest("hex"),
+    settingsHash: createHash("sha256").update(JSON.stringify(repo.settings.readSettings())).digest("hex"),
     contentId: JSON.parse(await fs.readFile(path.join(contentRoot, ".podible-content.json"), "utf8")).id, device: String(stat.dev),
     files: [{ id: fileId, relativePath, sizeBytes: 5000, device: String(stat.dev), inode: String(stat.ino),
       mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs), allocatedBytes: Number(stat.blocks * 512n), reclaimableBytes: Number(stat.blocks * 512n) }],
     createdAt: new Date().toISOString() });
-  const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.createJob({ type: "retention_cleanup", payload: { evictionId } }).id);
+  const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.jobs.createJob({ type: "retention_cleanup", payload: { evictionId } }).id);
   function supersede(files:{present:string[]; absent:string[]}) {
-    repo.transaction(() => repo.retention.removals.finish(eviction.id,{outcome:"superseded",...files,
+    repo.jobs.transaction(() => repo.retention.removals.finish(eviction.id,{outcome:"superseded",...files,
       restore:present => repo.retention.restoreMovie(plan,present)}));
     return repo.retention.eviction(eviction.id)!;
   }
@@ -98,7 +99,7 @@ test("superseded eviction restores a proven complete selection without retiring 
 test("supersession retains only verified absence tombstones and never overwrites a newer selected version", async () => {
   await using f = await fixture();
   f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
-  const acquisition = queueMovieAcquisition(f.repo, f.request.targetId, "recovery").acquisition;
+  const acquisition = queueMovieAcquisition(forMovieAdmission(f.repo), f.request.targetId, "recovery").acquisition;
   const id = randomUUID();
   const newer = f.repo.movies.recordVersion(acquisition.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
   publishFixtureMovie(f.repo.movies, f.request.targetId, newer, 2); f.repo.movies.finishAcquisition(acquisition.id);
@@ -121,7 +122,7 @@ test("seed bindings include every removal-file origin but not other downloads at
   const original = f.repo.movies.bindDownload(first.id, { clientId: "fixture-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "old-seed" }, "old-release");
   f.repo.releaseHealth.bindMovieVersionSource(f.versionId, original);
   f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
-  const next = queueMovieAcquisition(f.repo, f.request.targetId, "recovery").acquisition;
+  const next = queueMovieAcquisition(forMovieAdmission(f.repo), f.request.targetId, "recovery").acquisition;
   const id = randomUUID();
   const version = f.repo.movies.recordVersion(next.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
   f.repo.movies.finishAcquisition(next.id);

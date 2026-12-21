@@ -1,24 +1,21 @@
+import type { Database } from "bun:sqlite";
+import { identity, settings } from "../../runtime/persistence/accounts";
+import { movies, movieSeerr, movieShadow, tv as series, tvShadow } from "../../runtime/persistence/video";
+import { retention, tvRetention } from "../../runtime/persistence/lifecycle";
 import type { ModelProvider } from "@openai/agents-core";
 import { providerStep } from "@podible/application/providers";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { createHash } from "node:crypto";
-import type { IdentityStore } from "../../db/identity-store";
 import type { JobStore } from "../../db/job-store";
-import type { SettingsStore } from "../../db/settings-store";
 import { observedFiles } from "../../media/observed-files";
 import { probeVideo } from "../../media/probe-video";
-import type { RetentionRepo } from "../../media/retention-repo";
 import { seerrDemand, seerrInstance } from "../../media/seerr";
-import type { TvRetentionRepo } from "../../media/tv-retention-repo";
 import { createMovieDecider } from "../../movies/agents";
 import { dualWritePayloadSchema, syncSeerrRequests } from "../../movies/dual-write";
-import type { MovieRepo } from "../../movies/repo";
 import { approvedSeerrMovie, SeerrClient, type SeerrSource } from "../../movies/seerr";
-import type { MovieSeerrRepo } from "../../movies/seerr-repo";
 import { evaluateMovieShadow, shadowInventory, syncMovieShadow, type MovieShadowServices } from "../../movies/shadow";
 import type { ShadowObservation } from "../../movies/shadow-types";
 import { RadarrObserver } from "../../movies/shadow-radarr";
-import type { MovieShadowRepo } from "../../movies/shadow-repo";
 import { admitTvDemand } from "../../tv/admission";
 import { createTvDecider } from "../../tv/agents";
 import { ANILIST_URL, ANIME_LINKS_URL, ANIME_MAPPING_URL, enrichAnimeEntry } from "../../tv/anime";
@@ -26,28 +23,16 @@ import { configuredTvCatalog } from "../../tv/catalog";
 import { episodeMappingDecisionSchema } from "../../tv/episode-crosswalk";
 import { createEpisodeMappingResearch } from "../../tv/episode-mapping-agent";
 import { nativeTvRequestScope, verifyNativeExtension } from "../../tv/native";
-import type { TvRepo } from "../../tv/repo";
 import { evaluateTvShadow, projectTvShadowObservation, syncTvShadow, tvShadowInput,
   type TvShadowObservation, type TVShadowServices } from "../../tv/shadow";
-import type { TvShadowRepo } from "../../tv/shadow-repo";
 import { tvShadowResultSchema, type TvShadowInput } from "../../tv/shadow-types";
 import { SonarrCatalog, SonarrObserver } from "../../tv/sonarr";
 import { feedSchema, legacyOriginSourceSchema, syncTvRequests, tvSeerrFeedKey, tvSeerrMappingIssueSchema,
   tvSeerrMappingKey, tvSyncPayloadSchema, type TvSync, type TvSyncServices } from "../../tv/sync";
 import { approvedSeerrTv, SeerrTvClient } from "../../tv/upstream";
-import { bind, methods, provider, type Turn } from "../binding";
+import { bind, provider } from "../binding";
+import type { Turn } from "../turn";
 
-type Sources = Pick<JobStore, "admit" | "createJob"> & Pick<SettingsStore, "getJsonState" | "setJsonState"> & {
-  identity: Pick<IdentityStore, "listUsers" | "upsertUser">;
-  movies: Pick<MovieRepo, "request">;
-  movieSeerr: Pick<MovieSeerrRepo, "feed" | "start" | "advance" | "origin" | "attach">;
-  movieShadow: Pick<MovieShadowRepo, "capture" | "attachJob" | "get" | "finish">;
-  tvShadow: Pick<TvShadowRepo, "capture" | "attachJob" | "get" | "finish">;
-  tv: Pick<TvRepo, "upsertEntry" | "entryByKey" | "entry" | "target" | "requests" | "requestById" | "requestedEpisodes"
-    | "missingEpisodes" | "recordSelection" | "requestNativeSelection" | "origins" | "missingArtwork" | "updateArtwork">;
-  tvRetention: Pick<TvRetentionRepo, "restoreDemand">;
-  retention: Pick<RetentionRepo, "get" | "request">;
-};
 type Providers = {
   getSettings(): AppSettings;
   onLog?(message: string): void;
@@ -63,14 +48,15 @@ function log(providers: Providers, message: string) {
   else console.log(message);
 }
 
-function requester(identity: Sources["identity"]): Parameters<typeof seerrDemand>[0] {
+function requester(db: Database, jobs: JobStore): Parameters<typeof seerrDemand>[0] {
+  const users = identity(db, jobs.writeFence(db));
   return {
-    find: (provider, principal) => identity.listUsers(provider).find(u => u.provider_user_id === principal)?.id,
-    registerLocal: (providerUserId, username) => identity.upsertUser({ provider: "local", providerUserId, username, isAdmin: false }).id,
+    find: (provider, principal) => users.listUsers(provider).find(u => u.provider_user_id === principal)?.id,
+    registerLocal: (providerUserId, username) => users.upsertUser({ provider: "local", providerUserId, username, isAdmin: false }).id,
   };
 }
 
-function movieSync(source: Sources, providers: Providers, turn: Turn<"movie_dual_write_sync">) {
+function movieSync(db: Database, jobs: JobStore, providers: Providers, turn: Turn<"movie_dual_write_sync">) {
   const { seerr, qualityPolicy } = providers.getSettings().movies;
   if (!seerr.url) throw new Error("Configure the Seerr request feed URL");
   const input = dualWritePayloadSchema.parse(JSON.parse(turn.job.payload_json ?? "{}"));
@@ -81,7 +67,9 @@ function movieSync(source: Sources, providers: Providers, turn: Turn<"movie_dual
     if (instance !== seerrInstance(providers.getSettings().movies.seerr.url))
       throw new Error("Seerr connection changed; start a new sync");
   };
-  const sync = source.movieSeerr;
+  const guard = jobs.writeFence(db);
+  const sync = movieSeerr(db, guard), targets = movies(db, guard);
+  const users = requester(db, jobs);
   const imported = (id: number) => !!sync.origin(instance, id);
   const project = ({ baselineId, cursor }: { baselineId: number; cursor: string }) => ({ baselineId, cursor });
   const ids = input.backfillRequestIds && new Set(input.backfillRequestIds);
@@ -100,10 +88,10 @@ function movieSync(source: Sources, providers: Providers, turn: Turn<"movie_dual
         throw new Error("Not an approved movie in this sync");
       // A competing writer can import the same request during metadata I/O.
       if (imported(request.id)) return;
-      const { userId, policy } = seerrDemand(requester(source.identity), instance, request, qualityPolicy);
-      const { requestId, targetId } = source.movies.request(userId, movie, policy, { instance, externalRequestId: request.id });
+      const { userId, policy } = seerrDemand(users, instance, request, qualityPolicy);
+      const { requestId, targetId } = targets.request(userId, movie, policy, { instance, externalRequestId: request.id });
       sync.attach(instance, request, requestId);
-      source.admit({ kind: "movie", targetId, requestId, reason: "initial" });
+      jobs.admit({ kind: "movie", targetId, requestId, reason: "initial" });
     }),
     ...(ids ? { request: provider({ active }, (id: number) => {
       if (!ids.has(id)) throw new Error("Outside requested movie backfill");
@@ -116,7 +104,27 @@ function movieSync(source: Sources, providers: Providers, turn: Turn<"movie_dual
   return { dependencies, input };
 }
 
-function artwork(source: Sources, providers: Providers, turn: Turn<"tv_sync">, tv: AppSettings["tv"]): TvSync["artwork"] {
+function tvSyncCommands(db: Database, jobs: JobStore) {
+  const guard = jobs.writeFence(db);
+  const config = settings(db, guard), tv = series(db, guard);
+  const episodes = tvRetention(db, guard), policy = retention(db, guard);
+  return {
+    users: requester(db, jobs), admit: jobs.admit.bind(jobs),
+    getJsonState: config.getJsonState.bind(config), setJsonState: config.setJsonState.bind(config),
+    tv: {
+      upsertEntry: tv.upsertEntry.bind(tv), entryByKey: tv.entryByKey.bind(tv), entry: tv.entry.bind(tv),
+      target: tv.target.bind(tv), requests: tv.requests.bind(tv), requestById: tv.requestById.bind(tv),
+      requestedEpisodes: tv.requestedEpisodes.bind(tv), missingEpisodes: tv.missingEpisodes.bind(tv),
+      recordSelection: tv.recordSelection.bind(tv), requestNativeSelection: tv.requestNativeSelection.bind(tv),
+      origins: tv.origins.bind(tv), missingArtwork: tv.missingArtwork.bind(tv), updateArtwork: tv.updateArtwork.bind(tv),
+    },
+    tvRetention: { restoreDemand: episodes.restoreDemand.bind(episodes) },
+    retention: { get: policy.get.bind(policy), request: policy.request.bind(policy) },
+  };
+}
+type TvSyncCommands = ReturnType<typeof tvSyncCommands>;
+
+function artwork(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_sync">, tv: AppSettings["tv"]): TvSync["artwork"] {
   if (!tv.sonarrUrl || !tv.sonarrApiKey) return;
   const { sonarrUrl, sonarrApiKey } = tv;
   let catalog: TvSyncServices["catalog"];
@@ -155,7 +163,7 @@ function artwork(source: Sources, providers: Providers, turn: Turn<"tv_sync">, t
   };
 }
 
-function nativeRefresh(source: Sources, providers: Providers, turn: Turn<"tv_sync">, settings: AppSettings): NonNullable<TvSync["native"]> {
+function nativeRefresh(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_sync">, settings: AppSettings): NonNullable<TvSync["native"]> {
   const cursorKey = "tv-native-catalog-refresh-cursor";
   const config = ({ movies, tv }: AppSettings) => JSON.stringify([movies.tmdbAccessToken, tv.sonarrUrl, tv.sonarrApiKey]);
   const expected = config(settings);
@@ -187,7 +195,7 @@ function nativeRefresh(source: Sources, providers: Providers, turn: Turn<"tv_syn
   };
 }
 
-function tvBridge(source: Sources, providers: Providers, turn: Turn<"tv_sync">,
+function tvBridge(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_sync">,
   settings: AppSettings, backfill?: number[]): TvSync["bridge"] {
   const { tv: config, movies: { seerr, qualityPolicy } } = settings;
   const supplied = providers.tvSyncServices;
@@ -280,7 +288,7 @@ function tvBridge(source: Sources, providers: Providers, turn: Turn<"tv_sync">,
     admitApproved: (request, projection, wanted) => turn.transaction(() => {
       active();
       if (!approvedSeerrTv(request) || (allowed && !allowed.has(request.id))) throw new Error("Not an approved request in this TV sync");
-      const { userId, policy } = seerrDemand(requester(source.identity), instance, request, qualityPolicy);
+      const { userId, policy } = seerrDemand(source.users, instance, request, qualityPolicy);
       const target = (id: number) => ({ namespace: "tv-target", id: String(id) });
       admitTvDemand({
         source: "seerr", is4k: request.is4k, entries: projection.entries, wanted, policy, backfill: !!allowed,
@@ -303,7 +311,7 @@ function tvBridge(source: Sources, providers: Providers, turn: Turn<"tv_sync">,
   };
 }
 
-function tvSync(source: Sources, providers: Providers, turn: Turn<"tv_sync">) {
+function tvSync(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_sync">) {
   const input = tvSyncPayloadSchema.parse(JSON.parse(turn.job.payload_json ?? "{}"));
   const settings = providers.getSettings();
   const dependencies: TvSync = { log: message => log(providers, message) };
@@ -348,11 +356,12 @@ function probeAt(files: { path: string }[], index: number, probe: typeof probeVi
   return probe(path);
 }
 
-export function bindings(source: Sources, providers: Providers) {
+export function bindings(db: Database, providers: Providers) {
   return [
-    bind("movie_dual_write_sync", syncSeerrRequests, turn => movieSync(source, providers, turn)),
-    bind("tv_sync", syncTvRequests, turn => tvSync(source, providers, turn)),
-    bind("movie_shadow_sync", syncMovieShadow, turn => {
+    bind("movie_dual_write_sync", syncSeerrRequests, (turn, jobs) => movieSync(db, jobs, providers, turn)),
+    bind("tv_sync", syncTvRequests, (turn, jobs) => tvSync(tvSyncCommands(db, jobs), providers, turn)),
+    bind("movie_shadow_sync", syncMovieShadow, (turn, jobs) => {
+      const cases = movieShadow(db, jobs);
       const { shadow, qualityPolicy } = providers.getSettings().movies;
       if (!shadow.enabled) throw new Error("Movie shadow mode is disabled");
       const reader = providers.movieShadowServices ?? new RadarrObserver(shadow);
@@ -361,11 +370,11 @@ export function bindings(source: Sources, providers: Providers) {
           observe: provider(turn, () => reader.observe()),
           inventory: provider(turn, (observation: ShadowObservation) => shadowInventory(observation, qualityPolicy, shadow.pathMappings)),
           capture: input => turn.transaction(() => {
-            const { created, caseId } = source.movieShadow.capture(input);
+            const { created, caseId } = cases.capture(input);
             if (created) {
-              const job = source.createJob({ type: "movie_shadow_evaluate", payload: { caseId },
+              const job = jobs.createJob({ type: "movie_shadow_evaluate", payload: { caseId },
                 idempotencyKey: "movie-shadow:" + caseId, maxAttempts: 3 });
-              source.movieShadow.attachJob(caseId, job.id);
+              cases.attachJob(caseId, job.id);
             }
             return created;
           }),
@@ -373,15 +382,16 @@ export function bindings(source: Sources, providers: Providers) {
         input: { maxCases: shadow.maxCasesPerSync },
       };
     }),
-    bind("movie_shadow_evaluate", evaluateMovieShadow, turn => {
+    bind("movie_shadow_evaluate", evaluateMovieShadow, (turn, jobs) => {
+      const cases = movieShadow(db, jobs);
       const settings = providers.getSettings(), { shadow } = settings.movies;
       if (!shadow.enabled) throw new Error("Movie shadow mode is disabled");
       const jobId = turn.job.id, caseId = caseIdOf(turn.job.payload_json, "movie");
-      const row = source.movieShadow.get(caseId);
+      const row = cases.get(caseId);
       if (!row || row.jobId !== jobId) throw new Error("Unknown shadow case execution");
       const { files, policy, observation } = row.input;
       const supplied = providers.movieShadowServices;
-      const probe = supplied ? methods(supplied, "probe").probe : probeVideo;
+      const probe = supplied ? supplied.probe.bind(supplied) : probeVideo;
       return {
         dependencies: {
           unchanged: provider(turn, async () => {
@@ -391,9 +401,9 @@ export function bindings(source: Sources, providers: Providers) {
           probe: provider(turn, (index: number) => probeAt(files, index, probe)),
           inspect: provider(turn, (input: Parameters<MovieShadowServices["inspect"]>[0]) => (supplied ?? createMovieDecider(settings, providers.modelProvider)).inspect(input)),
           finish: result => turn.transaction(() => {
-            const current = source.movieShadow.get(caseId);
+            const current = cases.get(caseId);
             if (!current || current.jobId !== jobId || current.result) throw new Error("Movie shadow result is immutable or execution changed");
-            source.movieShadow.finish(caseId, result);
+            cases.finish(caseId, result);
           }),
         },
         input: row.result ? null : {
@@ -402,7 +412,9 @@ export function bindings(source: Sources, providers: Providers) {
         },
       };
     }),
-    bind("tv_shadow_sync", syncTvShadow, turn => {
+    bind("tv_shadow_sync", syncTvShadow, (turn, jobs) => {
+      const cases = tvShadow(db, jobs);
+      const entries = series(db, jobs.writeFence(db));
       const settings = providers.getSettings(), { tv } = settings;
       if (!tv.sonarrUrl.trim() || !tv.sonarrApiKey.trim()) throw new Error("Configure the server Sonarr connection for TV observation");
       const supplied = providers.tvShadowServices, redact = tvRedaction(settings);
@@ -420,13 +432,13 @@ export function bindings(source: Sources, providers: Providers) {
           }),
           inventory: provider(turn, (observation: TvShadowInput["observation"]) => observedFiles(observation, tv.pathMappings)),
           capture: (observation, inventory, prior) => turn.transaction(() => {
-            const entry = prior ?? source.tv.upsertEntry(observation.entry);
+            const entry = prior ?? entries.upsertEntry(observation.entry);
             const input = tvShadowInput(observation, entry, inventory, settings.movies.qualityPolicy);
-            const { caseId, created } = source.tvShadow.capture(input);
+            const { caseId, created } = cases.capture(input);
             if (created) {
-              const job = source.createJob({ type: "tv_shadow_evaluate", payload: { caseId },
+              const job = jobs.createJob({ type: "tv_shadow_evaluate", payload: { caseId },
                 idempotencyKey: "tv-shadow:" + caseId, maxAttempts: 3 });
-              source.tvShadow.attachJob(caseId, job.id);
+              cases.attachJob(caseId, job.id);
             }
             return { created, entry };
           }),
@@ -434,12 +446,13 @@ export function bindings(source: Sources, providers: Providers) {
         input: { maxCases: tv.maxCasesPerSync },
       };
     }),
-    bind("tv_shadow_evaluate", evaluateTvShadow, turn => {
+    bind("tv_shadow_evaluate", evaluateTvShadow, (turn, jobs) => {
+      const cases = tvShadow(db, jobs);
       const jobId = turn.job.id, caseId = caseIdOf(turn.job.payload_json, "TV");
-      const row = source.tvShadow.get(caseId);
+      const row = cases.get(caseId);
       if (!row || row.jobId !== jobId) throw new Error("Unknown TV audit case execution");
       const settings = providers.getSettings(), supplied = providers.tvShadowServices;
-      const probe = supplied ? methods(supplied, "probe").probe : probeVideo;
+      const probe = supplied ? supplied.probe.bind(supplied) : probeVideo;
       const { files, policy, observation, entry, episodeIds } = row.input;
       const redact = tvRedaction(settings);
       return {
@@ -451,7 +464,7 @@ export function bindings(source: Sources, providers: Providers) {
           probe: provider(turn, (index: number) => probeAt(files, index, probe)),
           inspect: provider(turn, (input: Parameters<TVShadowServices["inspect"]>[0]) => (supplied ?? createTvDecider(settings, providers.modelProvider)).inspect(input)),
           finish: result => turn.transaction(() => {
-            source.tvShadow.finish(caseId, jobId, tvShadowResultSchema.parse(redact(result)));
+            cases.finish(caseId, jobId, tvShadowResultSchema.parse(redact(result)));
           }),
         },
         input: row.result ? null : {

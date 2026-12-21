@@ -1,3 +1,4 @@
+import { forBookAdmission, forQueueBookSelection } from "./inputs";
 import { queueBookSelection } from "../../src/media/book-selection";
 import {model} from "./model";
 import * as service from "../../src/library/service";
@@ -10,7 +11,7 @@ import {openDatabase} from "../../src/db";
 import {inspectMetainfo} from "../../src/media/metainfo";
 import {torrentCacheKeyFor} from "../../src/media/torrent-cache";
 import type {TorrentRef} from "../../src/media/torrent-client";
-import {BooksRepo} from "../../src/repo";
+import { testStores } from "./stores";
 import {defaultSettings} from "@podible/application/settings";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import {MockBookTorrentClient} from "../mocks/book-torrents";
@@ -32,10 +33,10 @@ export function threeVolumes(audio?: readonly Buffer[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(),"transfer-group-")));
   const file = join(root,"app.sqlite");
   let db = openDatabase(file);
-  let repo = new BooksRepo(db);
+  let repo = testStores(db);
   const settings = defaultSettings({libraryRoot:root});
-  repo.ensureSettings();
-  repo.updateSettings(settings);
+  repo.settings.ensureSettings();
+  repo.settings.updateSettings(settings);
   const client = new BatchClient(join(root,".podible","downloads"));
   const reader = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
   const book = repo.catalog.createBook({title:"Three volumes",author:"An Author"});
@@ -50,12 +51,12 @@ export function threeVolumes(audio?: readonly Buffer[]) {
     return {...source,title,torrentBytes};
   });
   const hashes = parts.map(part => part.infoHash);
-  const job = (i:number) => repo.listReleaseDownloadJobs(repo.bookReleases.byInfoHash(hashes[i]!)!.id)[0]!;
-  const op = (i:number) => repo.operations.get(repo.getJobExecution(job(i).id)!.run_id)!;
+  const job = (i:number) => repo.jobs.listReleaseDownloadJobs(repo.bookReleases.byInfoHash(hashes[i]!)!.id)[0]!;
+  const op = (i:number) => repo.operations.get(repo.jobs.getJobExecution(job(i).id)!.run_id)!;
   let review:ReturnType<typeof model>|undefined;
-  const tick = () => operationDispatcher({repo,getSettings:()=>settings,bookTorrentClient:client,modelProvider:review?.provider,
+  const tick = () => operationDispatcher({db: repo.db,getSettings:()=>settings,bookTorrentClient:client,modelProvider:review?.provider,
     downloadNetworkAvailable:async () => true,onLog(){}})();
-  const queue = (indices:number[]) => queueBookSelection(repo,{bookId:book.id,mediaType:"ebook",
+  const queue = (indices:number[]) => queueBookSelection(forQueueBookSelection(repo),{bookId:book.id,mediaType:"ebook",
     parts:indices.map(i=>({...parts[i]!,guid:parts[i]!.providerGuid,mediaType:"ebook"}))});
   let single:number|undefined;
   return {queue,root,settings,client,hashes,op,job,tick,book,reader,parts,
@@ -70,11 +71,11 @@ export function threeVolumes(audio?: readonly Buffer[]) {
     },
     renew() {
       repo.catalog.recordRequest(book.id,reader.id);
-      return service.admitBookFormats(repo,book.id,["ebook"]).jobId;
+      return service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]).jobId;
     },
     async automatic(count=3) {
       settings.agents.apiKey="fixture";
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const selected = parts.slice(0,count);
       review = model([
         {primaryQuery:"Three volumes An Author",alternateQuery:null},
@@ -87,7 +88,7 @@ export function threeVolumes(audio?: readonly Buffer[]) {
           sizeBytes:100,seeders:10-i,leechers:0,raw:{}})),failures:[],
       });
       try {
-        const {jobId}=service.admitBookFormats(repo,book.id,["ebook"]);
+        const {jobId}=service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]);
         expect(await tick()).toBe(true);
         expect(op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
         return jobId;
@@ -99,7 +100,7 @@ export function threeVolumes(audio?: readonly Buffer[]) {
       expect(op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
       return jobId;
     },
-    reopen() {db.close();db=openDatabase(file);repo=new BooksRepo(db);},
+    reopen() {db.close();db=openDatabase(file);repo=testStores(db);},
     complete(i:number) {
       const record = client.records.get(hashes[i]!)!;
       const bytes = payload(i);

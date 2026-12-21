@@ -1,10 +1,11 @@
+import { forRehearsal, forStateRead } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { advanceRehearsal, prepareRehearsal, rehearsalStatus } from "../../src/media/library-rehearsal";
 
 async function fixture(mode: "radarr" | "sonarr" = "radarr", amount = 1) {
@@ -14,13 +15,13 @@ async function fixture(mode: "radarr" | "sonarr" = "radarr", amount = 1) {
   await mkdir(destination);
   const db = new Database(path.join(root,"app.sqlite"));
   initializeApplication(db);
-  const repo = new BooksRepo(db), settings = repo.getSettings();
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
   settings.storageRoot = destination;
   settings.movies.shadow.radarrUrl = "https://migration.invalid/radarr";
   settings.movies.shadow.radarrApiKey = "fixture-private";
   settings.tv.sonarrUrl = "https://migration.invalid/sonarr";
   settings.tv.sonarrApiKey = "fixture-private";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const files = Array.from({length:amount},(_, i) => ({
     id:i+1, movieId:11, seriesId:11, relativePath:`${i+1}.mkv`, size:3,
   }));
@@ -37,7 +38,7 @@ async function fixture(mode: "radarr" | "sonarr" = "radarr", amount = 1) {
     return Response.json(files);
   }, {preconnect:fetch.preconnect}) as typeof fetch;
   return { repo, settings, title, destination, legacy, root, calls, files, db,
-    plan: (overrides: Partial<{sourceRoot: string; catalogId: number}> = {}) => prepareRehearsal(repo,settings,
+    plan: (overrides: Partial<{sourceRoot: string; catalogId: number}> = {}) => prepareRehearsal(forRehearsal(repo),settings,
       {source:mode,sourceId:11,catalogId:12,sourceRoot:legacy,...overrides}, {fetcher}),
     async [Symbol.asyncDispose]() { db.close(); await rm(root,{recursive:true,force:true}); },
   };
@@ -53,7 +54,7 @@ test("staging and rollback preserve the original and an existing cross-seed hard
   expect(JSON.stringify(plan)).not.toContain(f.root);
   const folder = path.join(f.destination,".podible-migration",plan.id), staged = path.join(folder,"1.mkv");
   await expect(lstat(folder)).rejects.toMatchObject({code:"ENOENT"});
-  const stage = () => advanceRehearsal(f.repo,{id:plan.id,action:"stage"});
+  const stage = () => advanceRehearsal(forRehearsal(f.repo),{id:plan.id,action:"stage"});
   expect(stage().rehearsal).toMatchObject({phase:"staged",processed:1,issue:null});
   expect(stage().rehearsal?.phase).toBe("staged");
   const expected = await lstat(original);
@@ -61,28 +62,28 @@ test("staging and rollback preserve the original and an existing cross-seed hard
   const backup = path.join(folder,"retained","1.mkv");
   // Simulate the Arr path disappearing before rollback. The original torrent link still exists.
   await rename(original,path.join(f.title,"old.mkv"));
-  expect(advanceRehearsal(f.repo,{id:plan.id,action:"roll-back"}).rehearsal?.phase).toBe("rolled-back");
+  expect(advanceRehearsal(forRehearsal(f.repo),{id:plan.id,action:"roll-back"}).rehearsal?.phase).toBe("rolled-back");
   await expect(lstat(staged)).rejects.toMatchObject({code:"ENOENT"});
   expect((await lstat(backup)).ino).toBe(expected.ino);
   expect(await readFile(crossSeed,"utf8")).toBe("abc");
-  expect(f.repo.listRecentJobs(10)).toEqual([]);
+  expect(f.repo.jobs.listRecentJobs(10)).toEqual([]);
 });
 
 test("TV rehearsal resumes a partial manifest from a reopened DB and stops on a replaced source", async () => {
   await using f = await fixture("sonarr",9);
   const id = (await f.plan()).rehearsal!.id;
-  const first = advanceRehearsal(f.repo,{id,action:"stage"}).rehearsal;
+  const first = advanceRehearsal(forRehearsal(f.repo),{id,action:"stage"}).rehearsal;
   expect(first).toMatchObject({phase:"staging",processed:8,issue:null});
   await rename(path.join(f.title,"9.mkv"),path.join(f.title,"original-9.mkv"));
   await writeFile(path.join(f.title,"9.mkv"),"xyz");
   using reopened = new Database(f.db.filename);
-  const restarted = new BooksRepo(reopened);
-  expect(rehearsalStatus(restarted).rehearsal?.processed).toBe(8);
-  const changed = advanceRehearsal(restarted,{id,action:"stage"}).rehearsal;
+  const restarted = testStores(reopened);
+  expect(rehearsalStatus(forStateRead(restarted)).rehearsal?.processed).toBe(8);
+  const changed = advanceRehearsal(forRehearsal(restarted),{id,action:"stage"}).rehearsal;
   expect(changed).toMatchObject({phase:"staging",processed:8});
   expect(changed?.issue).toContain("changed since");
-  expect(advanceRehearsal(restarted,{id,action:"roll-back"}).rehearsal?.phase).toBe("rolling-back");
-  expect(advanceRehearsal(restarted,{id,action:"roll-back"}).rehearsal?.phase).toBe("rolled-back");
+  expect(advanceRehearsal(forRehearsal(restarted),{id,action:"roll-back"}).rehearsal?.phase).toBe("rolling-back");
+  expect(advanceRehearsal(forRehearsal(restarted),{id,action:"roll-back"}).rehearsal?.phase).toBe("rolled-back");
   expect(await readFile(path.join(f.title,"9.mkv"),"utf8")).toBe("xyz");
 });
 
@@ -94,5 +95,5 @@ test("rejects catalog mismatch, overlapping roots and source symlinks without sa
   await rename(original,path.join(f.title,"real.mkv"));
   await symlink(path.join(f.title,"real.mkv"),original);
   await expect(f.plan()).rejects.toThrow("regular file");
-  expect(rehearsalStatus(f.repo)).toEqual({rehearsal:null});
+  expect(rehearsalStatus(forStateRead(f.repo))).toEqual({rehearsal:null});
 });

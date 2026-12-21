@@ -1,6 +1,6 @@
 import type { Transition } from "../db/operations";
 import { feedDecisions } from "../media/feed-decisions";
-import type { BaseTurn, HandlerKind, Turn } from "./binding";
+import type { BaseTurn, HandlerKind, Turn } from "./turn";
 import { z } from "zod";
 
 const cooldown = z.object({

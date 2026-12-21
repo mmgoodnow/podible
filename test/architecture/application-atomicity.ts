@@ -5,7 +5,7 @@ import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION } from "../../src/library/hydration";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { album, albumClients, itemIds, offer } from "../fixtures/album";
 import { fixture } from "../fixtures/pressure";
 import { dispatchUntil } from "./upgrade";
@@ -28,7 +28,7 @@ export async function commitAtomically() {
   const disc = albumClients(f.root);
   const services = { itemServices: disc.services };
   const request = () => rpc<{ requestId: string; jobId: number }>(
-    createPodibleFetchHandler(f.repo, Date.now(), null, services), "items.request", album);
+    createPodibleFetchHandler(f.repo.db, Date.now(), null, services), "items.request", album);
   const rows = (query: string): unknown[][] => f.db.query(query).values();
   const empty = (...tables: string[]) => {
     for (const table of tables) expect(rows("SELECT * FROM " + table)).toEqual([]);
@@ -53,14 +53,14 @@ export async function commitAtomically() {
   expect(disc.registrations).toEqual([]);
   const { requestId, jobId } = (await request()).result!;
   await f.reopen();
-  const run = f.repo.getJobExecution(jobId)!.run_id;
+  const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
   const acquisition = f.db.query<{ id: string }, [number]>(
     "SELECT acquisition_id AS id FROM jobs WHERE id=? AND acquisition_id IS NOT NULL").get(jobId)!.id;
   expect(rows("SELECT id,user_id,item_id FROM lifecycle_demands ORDER BY item_id"))
     .toEqual(itemIds.map(id => [requestId, f.user.id, id]));
   expect(rows("SELECT job_id,run_id FROM job_executions")).toEqual([[jobId, run]]);
   expect(rows("SELECT event FROM lifecycle_events WHERE event LIKE 'admission:%'")).toHaveLength(1);
-  const finish = () => dispatchUntil(f, services, () => f.repo.getJobStatus(jobId) === "succeeded");
+  const finish = () => dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(jobId) === "succeeded");
 
   f.db.exec(`CREATE TEMP TRIGGER interrupt_binding AFTER INSERT ON lifecycle_source_pairs
     WHEN EXISTS (SELECT 1 FROM lifecycle_transfers WHERE id=NEW.transfer_id AND registration_id IS NOT NULL)
@@ -105,7 +105,7 @@ export async function commitAtomically() {
   await finish();
   await f.reopen();
   expect(f.repo.operations.get(run)?.status).toBe("done");
-  expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(jobId)).toBe("succeeded");
   expect(publications()).toEqual(itemIds.map(id => [id, version, "active"]));
   expect(receipts()).toEqual(itemIds.map(id => [id, version]));
   empty("lifecycle_publication_intents");
@@ -121,11 +121,11 @@ export async function preserveEdits() {
   f.repo.identity.createSession(f.user.id, hashSessionToken("atomicity"), null, "browser");
   f.settings.auth.plex.ownerToken = "test-owner-token";
   f.settings.libraryRoot = join(f.root, "library");
-  f.repo.updateSettings(f.settings);
-  const handler = createPodibleFetchHandler(f.repo, Date.now());
+  f.repo.settings.updateSettings(f.settings);
+  const handler = createPodibleFetchHandler(f.repo.db, Date.now());
   using db = openDatabase(f.db.filename);
-  const other = new BooksRepo(db);
-  const editor = createPodibleFetchHandler(other, Date.now());
+  const other = testStores(db);
+  const editor = createPodibleFetchHandler(other.db, Date.now());
   const book = other.catalog.createBook({ title: "Concurrency", author: "Reader" });
   const key = "/works/OL123W";
   const fetching = Promise.withResolvers<void>();
@@ -164,7 +164,7 @@ export async function preserveEdits() {
   });
   const selecting = handler(request);
   const hydrating = rpc(handler, "library.rehydrate", { bookId: book.id });
-  const settings = other.getSettings();
+  const settings = other.settings.ensureSettings();
   settings.auth.plex.productName = "Concurrent editor";
   settings.feed.title = "Another feed";
   const series = [{ name: "Manual sequence", key: null, position: "3" }];
@@ -189,7 +189,7 @@ export async function preserveEdits() {
   expect(hydration.result).toEqual({ attempted: 1, updatedBookIds: [book.id] });
   await f.reopen();
   settings.auth.plex.machineId = "home";
-  expect(f.repo.getSettings()).toEqual(settings);
+  expect(f.repo.settings.ensureSettings()).toEqual(settings);
   expect(f.repo.catalog.getBook(book.id)).toMatchObject({
     identifiers: { isbn: "123", openlibrary: key }, language: "fra", series, wordCount: 456,
     publishedAt: "1995-01-01T00:00:00.000Z", description: "Provider description",

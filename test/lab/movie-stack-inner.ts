@@ -1,10 +1,11 @@
+import { forStateTransaction } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { startFixturePeer } from "./fixture-peer";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { createPodibleFetchHandler } from "../../src/http";
 import { testWorker } from "../fixtures/native-worker";
 import { RtorrentAdapter } from "../../src/media/rtorrent-client";
@@ -174,8 +175,8 @@ const sectionId = String(
 );
 const db = new Database(`${root}/app.sqlite`);
 initializeApplication(db);
-const repo = new BooksRepo(db);
-const settings = repo.ensureSettings();
+const repo = testStores(db);
+const settings = repo.settings.ensureSettings();
 settings.movies = {
   ...settings.movies,
   managedRoot: root,
@@ -189,7 +190,7 @@ settings.torznab = [
     apiKey: key,
   },
 ];
-repo.updateSettings(settings);
+repo.settings.updateSettings(settings);
 const probeHashes = new Set([
   createHash("sha256").update(lowerBytes).digest("hex"),
   createHash("sha256").update(higherBytes).digest("hex"),
@@ -209,7 +210,7 @@ const services: MovieServices = {
     },
   },
   search: (target, query) =>
-    searchMovieReleases(repo, settings, target,
+    searchMovieReleases(forStateTransaction(repo), settings, target,
       query ?? `${target.title} ${target.year}${upgrade ? " Upgrade" : ""}`),
   decider: {
     select: async ({ offers, policy, current }) => {
@@ -367,8 +368,8 @@ repo.identity.createSession(
   "browser",
 );
 const runtime = await testWorker({
-    repo,
-    getSettings: () => repo.getSettings(),
+    db: repo.db,
+    getSettings: () => repo.settings.ensureSettings(),
     movieServices: services,
     onLog() {},
   });
@@ -382,7 +383,7 @@ const interval = setInterval(async () => {
     pumping = false;
   }
 }, 50);
-const handler = createPodibleFetchHandler(repo, Date.now(), null, {
+const handler = createPodibleFetchHandler(repo.db, Date.now(), null, {
   movieServices: services,
 });
 const app = Bun.serve({

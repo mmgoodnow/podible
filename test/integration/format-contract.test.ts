@@ -3,12 +3,12 @@ import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { libraryFormats } from "@podible/application/formats";
 import { stewardshipBindingFromSettings } from "../../src/media/stewardship-binding";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 test("every registered format survives feed ingestion and lookup with overlapping provider IDs", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const { releaseInbox } = new BooksRepo(db);
+  const { releaseInbox } = testStores(db);
   const now = new Date().toISOString();
   for (const mediaType of libraryFormats) {
     const feed = releaseInbox.ensureFeed("fixture:" + mediaType, "fixture", mediaType, now);
@@ -27,7 +27,7 @@ test("every registered format survives feed ingestion and lookup with overlappin
 test("screen torrent ownership never falls back to another root", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const settings = new BooksRepo(db).ensureSettings();
+  const settings = testStores(db).settings.ensureSettings();
   settings.movies.managedRoot = "/film";
   settings.tv.managedRoot = "/series";
   const client = "transmission:" + crypto.randomUUID();

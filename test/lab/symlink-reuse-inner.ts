@@ -1,3 +1,7 @@
+import {
+  forBookViewEntries, forMovieAdmission, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
+  forStateWrite,
+} from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 /** Real application reuse execution on a non-CoW Linux filesystem; no external services. */
@@ -9,7 +13,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { prepareTransmission, managedTransmission, managedBookTransmission } from "../../src/media/managed-transmission";
 import { adoptBookContent, reconcileBookView } from "../../src/library/book-storage";
@@ -24,9 +28,9 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 assert.equal(process.platform, "linux", "Run inside the isolated Linux lab with /tmp on tmpfs");
 const base = await fs.mkdtemp("/tmp/podible-symlink-reuse-"), root = path.join(base, "media"), engine = path.join(base, "engine");
 const db = new Database(path.join(base, "app.sqlite")); initializeApplication(db);
-const repo = new BooksRepo(db), settings = repo.ensureSettings();
+const repo = testStores(db), settings = repo.settings.ensureSettings();
 const bookMedia = process.argv.includes("--audio") ? "audio" : process.argv.includes("--ebook") ? "ebook" : null;
-settings.movies.managedRoot = root; settings.libraryRoot = root; repo.updateSettings(settings);
+settings.movies.managedRoot = root; settings.libraryRoot = root; repo.settings.updateSettings(settings);
 const data = Buffer.alloc(2 * 1024 ** 2 + 217, 43), pieceLength = 16384, pieces: Buffer[] = [];
 for (let offset = 0; offset < data.length; offset += pieceLength)
   pieces.push(createHash("sha1").update(data.subarray(offset, offset + pieceLength)).digest());
@@ -74,15 +78,15 @@ try {
     repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, sourceReleaseId: release.id, kind: "single",
       mime: bookMedia === "audio" ? "audio/mp4" : "application/epub+zip", totalSize: data.length,
       files: [{ path: canonical, size: data.length, start: 0, end: data.length, durationMs: 1000 }] });
-    await reconcileBookView(repo, root);
+    await reconcileBookView(forBookViewEntries(repo), root);
     const before = JSON.stringify(repo.assets.listManifestationsByBook(book.id));
     scope = { media: bookMedia, targetId: book.id }; associationId = release.id;
     assertSelection = () => assert.equal(JSON.stringify(repo.assets.listManifestationsByBook(book.id)), before);
   } else {
-    await prepareVideoStorage(repo, path.join(root, "objects"));
+    await prepareVideoStorage(forStateWrite(repo), path.join(root, "objects"));
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "symlink", username: "symlink", isAdmin: true });
     const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
     canonical = path.join(root, "objects", relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, data, { mode: 0o444 });
@@ -95,15 +99,15 @@ try {
   await assert.rejects(fs.copyFile(canonical, path.join(base, "clone-probe"), constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE));
   const primary = { key: "primary", title: "Fixture", provider: "First", sizeBytes: data.length, seeders: 1,
     url: "https://fixture.invalid/private", infoHash: null, attributes: {} };
-  rememberSelectedCopies(repo, scope, associationId, primary, [{ ...primary, key: "other", provider: "Other", infoHash: metadata.infoHash }]);
-  const [receipt] = queueSelectedCrossSeeds(repo, scope, associationId, primary.key);
-  const context = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: {
+  rememberSelectedCopies(forRememberSelectedCopies(repo), scope, associationId, primary, [{ ...primary, key: "other", provider: "Other", infoHash: metadata.infoHash }]);
+  const [receipt] = queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(repo), scope, associationId, primary.key);
+  const context = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), crossSeedAdapters: {
     client: () => client, fetchMetainfo: async () => bytes, pollMs: 100, maxPolls: 500,
   } };
   runtime = await testWorker(context);
   await runtime.reconcile();
-  await until(async () => ["succeeded", "failed"].includes(repo.getJob(receipt!.jobId)?.status ?? ""), "Reuse did not finish");
-  assert.equal(repo.getJob(receipt!.jobId)?.error, null);
+  await until(async () => ["succeeded", "failed"].includes(repo.jobs.getJob(receipt!.jobId)?.status ?? ""), "Reuse did not finish");
+  assert.equal(repo.jobs.getJob(receipt!.jobId)?.error, null);
   assert.equal(repo.crossSeed.receipt(receipt!.command.operationId)?.outcome?.kind, "seeding");
   const ref = { clientId: client.id, nativeId: metadata.infoHash };
   const linked = (await client.files(ref))[0]!.path;

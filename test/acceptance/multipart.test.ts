@@ -1,3 +1,4 @@
+import { forBookAdmission, forPreferredAudioManifestationsForBooks, forTvAdmission } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
@@ -15,7 +16,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
 
 function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, completed:number[]) {
-  const downloads = f.repo.listDownloads(owner);
+  const downloads = f.repo.downloads.listDownloads(owner);
   expect(f.db.query("SELECT id,type FROM jobs WHERE type IN ('acquire','download')").values()).toEqual([[owner,"acquire"]]);
   expect(downloads.map(row=>row.info_hash)).toEqual(f.hashes);
   expect(downloads.map(row=>JSON.parse(f.repo.transfers.byId(row.registration_id!)!.observation_json!).complete))
@@ -26,9 +27,9 @@ function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, complet
     else expect(output).toBeNull();
   }
   if (completed.length === f.hashes.length) {
-    expect(f.repo.getJob(owner)).toMatchObject({type:"acquire",status:"succeeded"});
+    expect(f.repo.jobs.getJob(owner)).toMatchObject({type:"acquire",status:"succeeded"});
   } else {
-    const run = f.repo.getJobExecution(owner)!.run_id;
+    const run = f.repo.jobs.getJobExecution(owner)!.run_id;
     expect(f.repo.operations.get(run)).toMatchObject({stage:"observe-transfer",status:"waiting"});
   }
 }
@@ -42,7 +43,7 @@ test("the reader hears each part once in edition order after the middle transfer
   });
   using f = threeVolumes(audio);
   f.settings.agents.apiKey = "fixture";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const search = spyOn(service,"runSearchBatch").mockResolvedValue({
     results:f.parts.map(({torrentBytes,...part},i)=>({...part,guid:part.providerGuid,
       title:"Three volumes An Author English "+part.title+" MP3",mediaType:"audio" as const,
@@ -53,15 +54,15 @@ test("the reader hears each part once in edition order after the middle transfer
     {selections:[{parts:[0,1,2]}],confidence:1,reason:"Three volumes of the same recording"},
     ...audio.map(()=>({selectedIndices:[0],confidence:1,reason:"Single MP3"})),
   ]);
-  const tick = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,
+  const tick = () => operationDispatcher({db: f.repo.db,getSettings:()=>f.settings,
     bookTorrentClient:f.client,modelProvider:review.provider,downloadNetworkAvailable:async()=>true,onLog(){}})();
   try {
-    const owner = service.admitBookFormats(f.repo,f.book.id,["audio"]).jobId;
+    const owner = service.admitBookFormats(forBookAdmission(f.repo),f.book.id,["audio"]).jobId;
     expect(await tick()).toBe(true);
     f.reopen();
     const completed:number[] = [];
     for (const i of [2,0,1]) {
-      expect(preferredAudioManifestationsForBooks(f.repo)).toHaveLength(0);
+      expect(preferredAudioManifestationsForBooks(forPreferredAudioManifestationsForBooks(f.repo))).toHaveLength(0);
       f.complete(i);
       expect(f.signal(i)).toBe(1);
       expect(await tick()).toBe(true);
@@ -69,12 +70,12 @@ test("the reader hears each part once in edition order after the middle transfer
       completed.push(i);
       expectProgress(f,owner,completed);
     }
-    const available = preferredAudioManifestationsForBooks(f.repo);
+    const available = preferredAudioManifestationsForBooks(forPreferredAudioManifestationsForBooks(f.repo));
     expect(available).toHaveLength(1);
     const {manifestation,containers} = available[0]!;
     expect(containers).toHaveLength(3);
     f.repo.identity.createSession(f.reader.id,hashSessionToken("fixture"),new Date(Date.now()+60000).toISOString());
-    const handle = createPodibleFetchHandler(f.repo,Date.now());
+    const handle = createPodibleFetchHandler(f.repo.db,Date.now());
     const listen = (range?:string) => handle(new Request("http://localhost/stream/m/"+manifestation.id+".mp3",
       {headers:{cookie:"podible_session=fixture",...range ? {range} : {}}}));
     const stream = await listen();
@@ -104,7 +105,7 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
   const tv = fixtureServices(root);
   f.settings.tv = {...f.settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
   f.settings.agents.apiKey = "fixture";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const entry = catalog();
   entry.episodes = Array.from({length:10},(_,i)=>({
     key:"tvdb:"+(201+i),title:"Episode "+(i+1),airDate:"2019-01-01",runtimeMinutes:24,
@@ -122,7 +123,7 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
       title:"Three volumes An Author English "+part.title+" PDF",mediaType:"ebook" as const,
       sizeBytes:100,seeders:10-i,leechers:0,raw:{}})),failures:[],
   });
-  const tick = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,
+  const tick = () => operationDispatcher({db: f.repo.db,getSettings:()=>f.settings,
     tvServices:tv.services,bookTorrentClient:f.client,modelProvider:review.provider,
     downloadNetworkAvailable:async()=>true,onLog(){}})();
   const drain = async () => {
@@ -130,7 +131,7 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     throw new Error("Unexpected repeated dispatch");
   };
   try {
-    const owner = service.admitBookFormats(f.repo,f.book.id,["ebook"]).jobId;
+    const owner = service.admitBookFormats(forBookAdmission(f.repo),f.book.id,["ebook"]).jobId;
     const submitted:string[] = [];
     f.client.beforeAdd = hash => {
       submitted.push(hash);
@@ -142,14 +143,14 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     const snapshot = f.client.records.get(f.hashes[1]!)!.snapshot;
     const expected = snapshot.location;
     snapshot.location = {...expected,relativePath:"unrelated"};
-    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(owner)!.run_id]);
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.jobs.getJobExecution(owner)!.run_id]);
     await expect(tick()).rejects.toThrow("Interrupted registration changed identity or layout");
     expect(submitted).toEqual(f.hashes.slice(0,2));
     snapshot.location = expected;
     f.reopen();
-    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(owner)!.run_id]);
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.jobs.getJobExecution(owner)!.run_id]);
     const request = f.repo.tv.request(f.reader.id,entry,defaultVideoQualityPolicy,keys);
-    const batches = queueTvSeasons(f.repo,request.requestId);
+    const batches = queueTvSeasons(forTvAdmission(f.repo),request.requestId);
     expect(batches).toHaveLength(1);
     await drain();
     expect(f.client.adds).toEqual(f.hashes);

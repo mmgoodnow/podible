@@ -4,12 +4,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-command-transaction-"));
   const filename = path.join(root, "app.sqlite"), db = openDatabase(filename);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
 
 
   const writer = new Database(filename);
@@ -20,10 +20,10 @@ async function fixture() {
 for (const nested of [false, true]) test(`cancel/retry reserve the WAL writer before reading job state${nested ? " inside an outer repo transaction" : ""}`, async () => {
   const f = await fixture();
   try {
-    const job = f.repo.createJob({ type: "metadata_hydration" });
-    const original = f.repo.getJob.bind(f.repo);
+    const job = f.repo.jobs.createJob({ type: "metadata_hydration" });
+    const original = f.repo.jobs.getJob.bind(f.repo.jobs);
     let armed = false, blocked = 0;
-    f.repo.getJob = id => {
+    f.repo.jobs.getJob = id => {
       const result = original(id);
       if (armed) {
         armed = false;
@@ -36,47 +36,47 @@ for (const nested of [false, true]) test(`cancel/retry reserve the WAL writer be
       }
       return result;
     };
-    const execute = (action: () => unknown) => nested ? f.repo.transaction(action) : action();
+    const execute = (action: () => unknown) => nested ? f.repo.jobs.transaction(action) : action();
     armed = true;
-    execute(() => f.repo.markJobCancelled(job.id, "fixture cancellation"));
+    execute(() => f.repo.jobs.markJobCancelled(job.id, "fixture cancellation"));
     expect(blocked).toBe(1);
-    expect(f.repo.getJobStatus(job.id) === "cancelled").toBe(true);
+    expect(f.repo.jobs.getJobStatus(job.id) === "cancelled").toBe(true);
     armed = true;
-    execute(() => f.repo.retryJob(job.id));
+    execute(() => f.repo.jobs.retryJob(job.id));
     expect(blocked).toBe(2);
-    expect(f.repo.jobExecutionGeneration(job.id)).toBe(1);
-    expect(f.repo.pendingJobs().some(command => command.id === job.id)).toBe(true);
-    expect(f.repo.getJsonState("competing-worker")).toBeNull();
+    expect(f.repo.jobs.jobExecutionGeneration(job.id)).toBe(1);
+    expect(f.repo.jobs.pendingJobs().some(command => command.id === job.id)).toBe(true);
+    expect(f.repo.settings.getJsonState("competing-worker")).toBeNull();
     f.writer.query("INSERT INTO app_state(key,value_json,updated_at) VALUES('after-commit','true','fixture')").run();
-    expect(f.repo.getJsonState<boolean>("after-commit")).toBe(true);
+    expect(f.repo.settings.getJsonState<boolean>("after-commit")).toBe(true);
   } finally { await f.close(); }
 });
 
 test("immediate command transactions retain beforeWrite fencing and nested rollback semantics", async () => {
   const f = await fixture();
   try {
-    const job = f.repo.createJob({ type: "metadata_hydration" });
-    const before = f.repo.pendingJobs();
-    expect(() => f.repo.transaction(() => {
-      f.repo.markJobCancelled(job.id);
-      f.repo.retryJob(job.id);
+    const job = f.repo.jobs.createJob({ type: "metadata_hydration" });
+    const before = f.repo.jobs.pendingJobs();
+    expect(() => f.repo.jobs.transaction(() => {
+      f.repo.jobs.markJobCancelled(job.id);
+      f.repo.jobs.retryJob(job.id);
       throw new Error("rollback outer operation");
     })).toThrow("rollback outer operation");
-    expect(f.repo.jobExecutionGeneration(job.id)).toBe(0);
-    expect(f.repo.pendingJobs()).toEqual(before);
-    f.repo.transaction(() => {
-      expect(() => f.repo.transaction(() => {
-        f.repo.markJobCancelled(job.id);
+    expect(f.repo.jobs.jobExecutionGeneration(job.id)).toBe(0);
+    expect(f.repo.jobs.pendingJobs()).toEqual(before);
+    f.repo.jobs.transaction(() => {
+      expect(() => f.repo.jobs.transaction(() => {
+        f.repo.jobs.markJobCancelled(job.id);
         throw new Error("rollback savepoint");
       })).toThrow("rollback savepoint");
-      expect(f.repo.getJobStatus(job.id) === "cancelled").toBe(false);
-      f.repo.setJsonState("outer-continues", true);
+      expect(f.repo.jobs.getJobStatus(job.id) === "cancelled").toBe(false);
+      f.repo.settings.setJsonState("outer-continues", true);
     });
-    expect(f.repo.getJsonState<boolean>("outer-continues")).toBe(true);
-    const fenced = new BooksRepo(f.db, () => { throw new Error("execution ownership lost"); });
-    expect(() => fenced.markJobCancelled(job.id)).toThrow("execution ownership lost");
-    expect(f.repo.pendingJobs()).toEqual(before);
+    expect(f.repo.settings.getJsonState<boolean>("outer-continues")).toBe(true);
+    const fenced = testStores(f.db, () => { throw new Error("execution ownership lost"); });
+    expect(() => fenced.jobs.markJobCancelled(job.id)).toThrow("execution ownership lost");
+    expect(f.repo.jobs.pendingJobs()).toEqual(before);
     f.writer.query("INSERT INTO app_state(key,value_json,updated_at) VALUES('after-fence','true','fixture')").run();
-    expect(f.repo.getJsonState<boolean>("after-fence")).toBe(true);
+    expect(f.repo.settings.getJsonState<boolean>("after-fence")).toBe(true);
   } finally { await f.close(); }
 });

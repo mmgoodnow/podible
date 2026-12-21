@@ -1,33 +1,47 @@
+import type { JobStore } from "../../db/job-store";
+import type { Database } from "bun:sqlite";
+import { settings } from "../persistence/accounts";
+import { readHomeRecent } from "../persistence/queries";
+import { crossSeed } from "../persistence/transfers";
+import { movies, tv } from "../persistence/video";
 import { defaultSettings } from "@podible/application/settings";
 import * as operations from "../../application/catalog";
-import type { JobStore } from "../../db/job-store";
-import type { SettingsStore } from "../../db/settings-store";
-import type { CrossSeedRepo } from "../../media/cross-seed-state";
 import { homeDiscovery, homeDiscoverySchema } from "../../media/home-discovery";
-import type { HomeRecentInput, readHomeRecent } from "../../media/home-recent";
-import type { MovieRepo } from "../../movies/repo";
 import { movieCatalog } from "../../movies/runtime";
 import { catalogRouter } from "../../rpc/catalog-router";
 import { configuredTvCatalog } from "../../tv/catalog";
-import type { TvRepo } from "../../tv/repo";
 import { prepareTvRequestProgress, tvRequestProgress } from "../../tv/request-progress";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers } from "../../tv/service";
 import { tvCatalogEntrySchema } from "../../tv/types";
 import { adminTorrentKey, readAdminTorrents, type AdminTransmissionReader } from "../admin-torrents";
 import { bind, type RpcServices } from "./binding";
 
-type Sources = Pick<SettingsStore, "readSettings"> & Pick<JobStore, "getJobStatuses"> & {
-  readHomeRecent(input: HomeRecentInput): ReturnType<typeof readHomeRecent>;
-  movies: Pick<MovieRepo, "movieByTmdb" | "availableCatalog">;
-  tv: Pick<TvRepo, "availableCatalog" | "publishedEpisodeIds" | "showRequests" | "entry" | "showAcquisitions"
-    | "showProgressEvents" | "showRequestedEpisodeIds" | "requestDownloadObservations" | "publishingEpisodeIds" | "requestHistory">;
-  crossSeed: Pick<CrossSeedRepo, "showRegistrations">;
-};
-
 // Never pass raw torrent locators, offer URLs or client diagnostics to the operation.
 const label = (value: string | null) => value?.replace(/(?:https?:\/\/|magnet:\?)[^\s]+/gi, "").trim().slice(0, 350) || null;
 
-async function visibleShow(source: Sources, userId: number, entryId: number, transmission?: AdminTransmissionReader | null) {
+function showProgress(db: Database, jobs: JobStore) {
+  const config = settings(db);
+  const shows = tv(db);
+  const seeds = crossSeed(db);
+  return {
+    readSettings: config.readSettings.bind(config),
+    getJobStatuses: jobs.getJobStatuses.bind(jobs),
+    crossSeed: { showRegistrations: seeds.showRegistrations.bind(seeds) },
+    tv: {
+      publishedEpisodeIds: shows.publishedEpisodeIds.bind(shows),
+      showRequests: shows.showRequests.bind(shows),
+      entry: shows.entry.bind(shows),
+      showAcquisitions: shows.showAcquisitions.bind(shows),
+      showProgressEvents: shows.showProgressEvents.bind(shows),
+      showRequestedEpisodeIds: shows.showRequestedEpisodeIds.bind(shows),
+      requestDownloadObservations: shows.requestDownloadObservations.bind(shows),
+      publishingEpisodeIds: shows.publishingEpisodeIds.bind(shows),
+      requestHistory: shows.requestHistory.bind(shows),
+    },
+  };
+}
+
+async function visibleShow(source: ReturnType<typeof showProgress>, userId: number, entryId: number, transmission?: AdminTransmissionReader | null) {
   const { tv } = source;
   const available = new Set(tv.publishedEpisodeIds(entryId));
   const requests = tv.showRequests(entryId, userId);
@@ -70,19 +84,24 @@ async function visibleShow(source: Sources, userId: number, entryId: number, tra
   };
 }
 
-export function bindings(source: Sources, { movieServices }: RpcServices, transmission?: AdminTransmissionReader | null) {
+export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"], transmission?: AdminTransmissionReader | null) {
+  const film = movies(db);
+  const shows = tv(db);
+  const config = settings(db);
+  const recent = readHomeRecent(db);
+  const progress = showProgress(db, jobs);
   const { routes } = catalogRouter;
   return [
     bind(routes.recent, operations.recentCatalog, ({ userId }) => ({
-      recent: limit => source.readHomeRecent({ limit, userId }),
+      recent: limit => recent({ limit, userId }),
     })),
     bind(routes.discovery, operations.discoverCatalog, () => ({
-      trending: async () => homeDiscoverySchema.parse(await homeDiscovery.get(source.readSettings()?.movies.tmdbAccessToken)),
+      trending: async () => homeDiscoverySchema.parse(await homeDiscovery.get(config.readSettings()?.movies.tmdbAccessToken)),
     })),
     bind(routes.backdrop, operations.catalogBackdrop, (_, { kind, tmdbId }) => kind === "movie" ? {
-      saved: () => source.movies.movieByTmdb(tmdbId)?.backdropUrl ?? null,
+      saved: () => film.movieByTmdb(tmdbId)?.backdropUrl ?? null,
       lookup: async () => {
-        const settings = source.readSettings() ?? defaultSettings();
+        const settings = config.readSettings() ?? defaultSettings();
         const { tmdbAccessToken, seerr } = settings.movies;
         if (!movieServices && !tmdbAccessToken && !(seerr.url && seerr.apiKey)) return null;
         const movie = await (movieServices?.catalog ?? movieCatalog(settings)).get(tmdbId);
@@ -91,17 +110,17 @@ export function bindings(source: Sources, { movieServices }: RpcServices, transm
     } : {
       saved: () => null,
       lookup: async () => {
-        const settings = source.readSettings();
+        const settings = config.readSettings();
         if (!settings?.movies.tmdbAccessToken) return null;
         return { tmdbId, backdropUrl: await configuredTvCatalog(settings).backdrop?.(tmdbId) ?? null };
       },
     }),
     bind(routes.available, operations.availableCatalog, () => ({
-      movies: (query, limit) => source.movies.availableCatalog(query, limit),
-      tv: (query, limit) => source.tv.availableCatalog(query, limit),
+      movies: (query, limit) => film.availableCatalog(query, limit),
+      tv: (query, limit) => shows.availableCatalog(query, limit),
     })),
     bind(routes.tvEntry, operations.catalogTvEntry, ({ userId }) => ({
-      visibleShow: entryId => visibleShow(source, userId, entryId, transmission),
+      visibleShow: entryId => visibleShow(progress, userId, entryId, transmission),
     })),
   ];
 }

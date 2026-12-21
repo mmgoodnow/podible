@@ -15,7 +15,7 @@ import { z } from "zod";
 test("tRPC HTTP responses never cache account, settings, batches, errors or rejected mutations", async () => {
   const data = await createBookSpaData();
   try {
-    const handler = createPodibleFetchHandler(data.repo, Date.now());
+    const handler = createPodibleFetchHandler(data.repo.db, Date.now());
     const get = (procedure: string, token: string | null, input: unknown = {}) => handler(new Request(
       `http://localhost/api/trpc/${procedure}?input=${encodeURIComponent(JSON.stringify(input))}`,
       { headers: token ? { cookie: `podible_session=${token}` } : {} },
@@ -66,7 +66,7 @@ test("opaque tRPC cover URLs immediately change version after cover selection wh
     await writeFile(oldPath, "first-cover");
     data.repo.catalog.updateBookMetadata(data.book.id, { coverPath: oldPath });
     data.db.query("UPDATE books SET updated_at=? WHERE id=?").run("2026-01-01T00:00:00.000Z", data.book.id);
-    const handler = createPodibleFetchHandler(data.repo, Date.now());
+    const handler = createPodibleFetchHandler(data.repo.db, Date.now());
     const request = (url: string, headers: Record<string, string> = {}) => handler(new Request(new URL(url, "http://localhost").href, {
       headers: { cookie: "podible_session=book-spa-reader", ...headers },
     }));
@@ -116,7 +116,7 @@ test("opaque tRPC cover URLs immediately change version after cover selection wh
 test("book client fake adds paused, guards ownership, and reuses the same managed files", async () => {
   const data = await createBookSpaData();
   try {
-    const client = new FakeBookTorrentClient(data.repo.getSettings().libraryRoot);
+    const client = new FakeBookTorrentClient(data.repo.settings.ensureSettings().libraryRoot);
     const metainfo = bookTorrentMetainfo("part.mp3");
     const hash = infoHashFromTorrentBytes(metainfo);
     const location = { rootId: "books", relativePath: hash };
@@ -151,11 +151,11 @@ test("typed book RPC creates ordered manual editions through the private client 
     torrents,
   });
   try {
-    const settings = data.repo.getSettings();
+    const settings = data.repo.settings.ensureSettings();
     settings.agents.apiKey = "";
     settings.torznab = [{ name: "fixture", baseUrl: torznab.baseUrl }];
     settings.rtorrent.url = "http://127.0.0.1:1/legacy-must-not-be-used";
-    data.repo.updateSettings(settings);
+    data.repo.settings.updateSettings(settings);
     const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot, {
       contents: { [hashes[0]!]: { "b.mp3": b }, [hashes[1]!]: { "a.mp3": a } },
       completeAfterPolls: 1,
@@ -175,14 +175,14 @@ test("typed book RPC creates ordered manual editions through the private client 
     };
     const result = await client.library.createManifestationFromSearch(selection);
     expect(result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 2 });
-    expect(data.repo.getJob(result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: data.book.id });
+    expect(data.repo.jobs.getJob(result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: data.book.id });
     expect(await client.library.createManifestationFromSearch(selection)).toEqual({ ...result, idempotent: true });
     expect(add).not.toHaveBeenCalled();
     expect(inspect).not.toHaveBeenCalled();
     expect(bookTorrentClient.resumes).toEqual([]);
 
     const tick = operationDispatcher({
-      repo: data.repo, getSettings: () => data.repo.getSettings(), bookTorrentClient,
+      db: data.repo.db, getSettings: () => data.repo.settings.ensureSettings(), bookTorrentClient,
       downloadNetworkAvailable: async () => true,
     });
     for (let turn = 0; turn < 10 && bookTorrentClient.adds.length < 2; turn++) {
@@ -199,35 +199,35 @@ test("typed book RPC creates ordered manual editions through the private client 
       expect(data.repo.bookTorrents.get(hashes[index]!)).toMatchObject({
         book_id: data.book.id, releaseIds: [release.id], client_id: bookTorrentClient.id,
       });
-      const writers = data.repo.listReleaseDownloadJobs(release.id);
+      const writers = data.repo.jobs.listReleaseDownloadJobs(release.id);
       expect(writers).toHaveLength(1);
       expect(writers[0]!.id).toBe(result.jobId);
-      expect(data.repo.acquisitionParts.source(writers[0]!,release.id)).toMatchObject({
+      expect(data.repo.jobs.acquisitionParts.source(writers[0]!,release.id)).toMatchObject({
         manifestationId: edition.id, sequenceInManifestation: index,
       });
     }
     expect(await client.library.createManifestationFromSearch(selection)).toEqual({ ...result, idempotent: true });
-    const firstWriter = data.repo.listReleaseDownloadJobs(releases[0]!.id)[0]!;
-    for (let turn = 0; turn < 12 && data.repo.getJob(firstWriter.id)?.status !== "succeeded"; turn++) {
+    const firstWriter = data.repo.jobs.listReleaseDownloadJobs(releases[0]!.id)[0]!;
+    for (let turn = 0; turn < 12 && data.repo.jobs.getJob(firstWriter.id)?.status !== "succeeded"; turn++) {
       if (bookTorrentClient.resumes.includes(hashes[0]!)) data.repo.operations.signalTransfers("torrent:" + hashes[0]);
       expect(await tick()).toBe(true);
     }
-    expect(data.repo.getJob(firstWriter.id)?.status).toBe("succeeded");
+    expect(data.repo.jobs.getJob(firstWriter.id)?.status).toBe("succeeded");
     expect(data.repo.assets.listAssetsByManifestation(edition.id)[0]?.source_release_id).toBe(releases[0]!.id);
     const subset = await client.library.createManifestationFromSearch({
       ...selection, indexes: [indexes[0]!], manifestation: { label: null, editionNote: null },
     });
     expect(subset.parts).toBe(1);
     if (subset.jobId !== result.jobId) {
-      for (let turn = 0; turn < 10 && data.repo.getJob(subset.jobId)?.status !== "succeeded"; turn++) {
+      for (let turn = 0; turn < 10 && data.repo.jobs.getJob(subset.jobId)?.status !== "succeeded"; turn++) {
         if (!await tick()) break;
       }
-      expect(data.repo.getJob(subset.jobId)?.status).toBe("succeeded");
+      expect(data.repo.jobs.getJob(subset.jobId)?.status).toBe("succeeded");
     } else {
       expect(subset.idempotent).toBe(true);
     }
     expect(data.repo.bookReleases.byInfoHash(hashes[0]!)?.id).toBe(releases[0]!.id);
-    expect(data.repo.listReleaseDownloadJobs(releases[0]!.id)).toHaveLength(1);
+    expect(data.repo.jobs.listReleaseDownloadJobs(releases[0]!.id)).toHaveLength(1);
     expect(data.repo.assets.listManifestationsByBook(data.book.id)).toHaveLength(editions.length);
     expect(add).toHaveBeenCalledTimes(2);
     expect(torznab.searches).toHaveLength(1);
@@ -284,7 +284,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
     });
     expect(report.action).toBe("wrong_file_review_queued");
     expect(data.repo.assets.listAssetsByBook(data.book.id)).toHaveLength(4);
-    const payload = JSON.parse(data.repo.getJob(report.jobId)!.payload_json!);
+    const payload = JSON.parse(data.repo.jobs.getJob(report.jobId)!.payload_json!);
     expect(payload.rejectedManifestationId).toBe(data.manifestations[1]!.id);
     const queued = await client.library.requestTranscription({
       bookId: data.book.id,
@@ -293,7 +293,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
     });
     expect(queued.status).toBe("pending");
     const jobPayload = JSON.parse(
-      data.repo.getJob(queued.jobId!)!.payload_json!,
+      data.repo.jobs.getJob(queued.jobId!)!.payload_json!,
     );
     expect(jobPayload.manifestationId).toBe(data.manifestations[1]!.id);
     const acquire = await client.library.acquire({
@@ -313,7 +313,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
 test("SPA routes replace classic without catching auth, RPC, media, or missing assets", async () => {
   const data = await createBookSpaData();
   try {
-    const handler = createPodibleFetchHandler(data.repo, Date.now());
+    const handler = createPodibleFetchHandler(data.repo.db, Date.now());
     const request = (pathname: string) =>
       handler(
         new Request(`http://localhost${pathname}`, {
@@ -413,9 +413,9 @@ test("manifestation diagnostics preserve the admin tree and bound curation debug
 test("a sleeping acquisition exposes its next attempt instead of looking stuck or offering duplicate work", async () => {
   const data = await createBookSpaData();
   try {
-    const job = data.repo.createJob({ type: "acquire", bookId: data.book.id });
+    const job = data.repo.jobs.createJob({ type: "acquire", bookId: data.book.id });
     const nextRunAt = new Date(Date.now() + 60_000).toISOString();
-    setJob(data.repo, job.id, {status: "queued", attempt_count: 1, next_run_at: nextRunAt});
+    setJob(data.repo.jobs, job.id, {status: "queued", attempt_count: 1, next_run_at: nextRunAt});
     const client = appRouter.createCaller(rpcContext(data.repo, "book-spa-reader"));
     const activity = await client.book.activity({ bookId: data.book.id });
     expect(activity.activeAcquisition).toBe(true);
@@ -424,7 +424,7 @@ test("a sleeping acquisition exposes its next attempt instead of looking stuck o
     expect(activity.jobs[0]?.message).toContain(
       "No need to start another acquisition",
     );
-    for (let i = 0; i < 13; i++) data.repo.createJob({ type: "import", bookId: data.book.id });
+    for (let i = 0; i < 13; i++) data.repo.jobs.createJob({ type: "import", bookId: data.book.id });
     const busyActivity = await client.book.activity({ bookId: data.book.id });
     expect(busyActivity.jobs).toHaveLength(12);
     expect(busyActivity.jobs.some((entry) => entry.state === "scheduled")).toBe(false);

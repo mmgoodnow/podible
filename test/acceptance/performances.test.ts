@@ -9,13 +9,13 @@ test("two languages and performances stay independently playable without substit
   const f = await fixture(prompt => prompt.includes("**narrated**")
     ? matching(prompt,"narrated",[copies[0]!]) : matching(prompt,"dramatized",[copies[3]!]), {copies});
   try {
-    const settings = f.repo.getSettings();
+    const settings = f.repo.settings.ensureSettings();
     const to = addressFor(f.reader);
     settings.notifications.delivery = "live";
     Object.assign(settings.notifications.email, {
       host:"smtp.example.test", from:"podible@example.test", recipients:f.reader.id+"="+to,
     });
-    f.repo.updateSettings(settings);
+    f.repo.settings.updateSettings(settings);
     const reading = {...f.params,edition:"narrated" as const,language:"en",narrator:"Jane Reader"};
     const drama = {...f.params,edition:"dramatized" as const,language:"es"};
     const request = (input:typeof reading | typeof drama) => f.caller.book.requestAudioEdition(input);

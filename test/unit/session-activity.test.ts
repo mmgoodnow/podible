@@ -1,3 +1,4 @@
+import { forHttpSession } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { Hono } from "hono";
@@ -6,17 +7,17 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { createRequestContextMiddleware, requireAuthenticatedRequest, type HttpEnv } from "../../src/http/middleware";
 
 function fixture(db = new Database(":memory:")) {
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "activity-test", username: "reader", isAdmin: false });
   const token = "activity-test-session";
   const session = repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
   const app = new Hono<HttpEnv>();
-  app.use("*", createRequestContextMiddleware(repo));
+  app.use("*", createRequestContextMiddleware(forHttpSession(repo)));
   app.get("/", requireAuthenticatedRequest, (c) => c.json({ ok: true }));
   return {
     db, repo, session,

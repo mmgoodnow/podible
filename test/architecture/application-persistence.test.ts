@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { JobStore } from "../../src/db/job-store";
+import { identity as openIdentity } from "../../src/runtime/persistence/accounts";
+import { itemJobs, startJobs } from "../../src/runtime/persistence/jobs";
 import { OperationStore } from "../../src/db/operations";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { seerrInstance } from "../../src/movies/seerr";
@@ -89,20 +91,20 @@ test("A3.2 let another writer commit while the worker waits outside its transact
   const f = await movieLibrary();
   try {
     const { db, repo } = f;
-    const settings = repo.getSettings();
+    const settings = repo.settings.ensureSettings();
     using peer = openDatabase(db.filename);
     peer.exec("PRAGMA busy_timeout=0");
-    const writer = new JobStore(peer, () => {});
+    const writer = startJobs(peer);
     settings.movies.seerr.url = url;
     settings.retention.minimumFreeBytes = Number.MAX_SAFE_INTEGER;
-    repo.updateSettings(settings);
+    repo.settings.updateSettings(settings);
     const writes = traceCursorWrites(db, peer);
     function compete(jobId: number, phase: string) {
       expect(db.inTransaction).toBe(false);
       expect(writer.getJobStatus(jobId)).toBe("running");
       const job = writer.createJob({ type: "metadata_hydration", idempotencyKey: phase,
         nextRunAt: new Date(Date.now() + 60_000).toISOString() });
-      expect(repo.getJobStatus(job.id)).toBe("queued");
+      expect(repo.jobs.getJobStatus(job.id)).toBe("queued");
     }
 
     const movie = f.enqueue("initial").job_id!;
@@ -118,14 +120,14 @@ test("A3.2 let another writer commit while the worker waits outside its transact
       },
     })(), () => compete(movie, "disk"))).toBe(true);
     expect(disks).toEqual(["known"]);
-    expect(repo.operations.get(repo.getJobExecution(movie)!.run_id)).toMatchObject({ status: "waiting", lease: null });
+    expect(repo.operations.get(repo.jobs.getJobExecution(movie)!.run_id)).toMatchObject({ status: "waiting", lease: null });
     expect(f.fixture.stats.searches).toBe(0);
 
-    const sync = repo.createJob({ type: "movie_dual_write_sync" });
+    const sync = repo.jobs.createJob({ type: "movie_dual_write_sync" });
     const { source, calls } = createFixtureSeerrSource([baseline]);
     db.exec("PRAGMA busy_timeout=0");
     using invocation = observeSync();
-    using scope = spyOn(repo, "forExecution");
+    using scope = spyOn(JobStore.prototype, "guarded");
     expect(await whileWaiting(pause => operationDispatcher({ ...f.context, seerrSource: {
       ...source, async changes(since) {
         expect(db.inTransaction).toBe(false);
@@ -135,10 +137,13 @@ test("A3.2 let another writer commit while the worker waits outside its transact
       },
     } })(), () => {
       compete(sync.id, "provider");
-      const reader = repo.forExecution(scope.mock.calls[0]![0]);
+      expect(scope.mock.results).toHaveLength(1);
+      const reader = scope.mock.results[0]!.value;
+      if (!(reader instanceof JobStore)) throw Error("Missing live worker scope");
+      const identity = openIdentity(db, reader.writeFence(db));
       const commands = invocation.commands();
       peer.transaction(() => {
-        expect(reader.identity.getUserById(f.user.id)?.id).toBe(f.user.id);
+        expect(identity.getUserById(f.user.id)?.id).toBe(f.user.id);
         expect(reader.jobExecutionGeneration(sync.id)).toBe(0);
         expect(commands.feed()?.cursor).toBe(baseline.createdAt);
       }).immediate();
@@ -163,18 +168,18 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
     const f = await movieLibrary();
     try {
       const { db, repo } = f;
-      const settings = repo.getSettings();
+      const settings = repo.settings.ensureSettings();
       using peer = openDatabase(db.filename);
       peer.exec("PRAGMA busy_timeout=0");
-      const writer = new JobStore(peer, () => {});
+      const writer = startJobs(peer);
       const operations = new OperationStore(peer, () => {});
       settings.movies.seerr.url = url;
-      repo.updateSettings(settings);
-      const job = repo.createJob({ type: "movie_dual_write_sync" });
-      const id = repo.getJobExecution(job.id)!.run_id;
+      repo.settings.updateSettings(settings);
+      const job = repo.jobs.createJob({ type: "movie_dual_write_sync" });
+      const id = repo.jobs.getJobExecution(job.id)!.run_id;
       const { source, calls } = createFixtureSeerrSource([baseline]);
       using invocation = observeSync();
-      using scope = spyOn(repo, "forExecution");
+      using scope = spyOn(JobStore.prototype, "guarded");
       const run = whileWaiting(pause => operationDispatcher({ ...f.context, seerrSource: {
         ...source, async changes(since) {
           const page = await source.changes(since);
@@ -187,10 +192,11 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
         // Identity and item writers do not belong to sync. Scope independent
         // handles with the very same live lease and generation check.
         expect(scope.mock.calls).toHaveLength(1);
-        const scoped = repo.forExecution(scope.mock.calls[0]![0]);
+        const scoped = scope.mock.results[0]!.value;
+        if (!(scoped instanceof JobStore)) throw Error("Missing live worker scope");
         const saved = scoped.transaction.bind(scoped);
-        const { identity } = scoped;
-        const items = scoped.itemJobs.store;
+        const identity = openIdentity(db, scoped.writeFence(db));
+        const items = itemJobs(db, scoped).store;
         const approved = seerrRequest(2);
         const handles = [
           sync.advance.bind(sync, through),
@@ -210,7 +216,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
           for (const write of handles) write();
           expect(repo.movieSeerr.feed(instance)?.cursor).toBe(through);
           expect(sync.imported(approved.id)).toBe(true);
-          expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);
+          expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
           expect(repo.itemJobs.store.item("stale:item").claims).toBe(1);
           expect(repo.identity.listUsers()).toHaveLength(2);
           throw Error("rollback live handles");
@@ -238,11 +244,11 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
           expect(operations.get(id)).toEqual(claim);
         }
         for (const write of handles) expect(write).toThrow(LostLease);
-        repo.transaction(() => {
+        repo.jobs.transaction(() => {
           for (const write of handles) expect(write).toThrow(LostLease);
-          repo.setJsonState("peer", fault);
+          repo.settings.setJsonState("peer", fault);
         });
-        expect(repo.getJsonState<string>("peer")).toBe(fault);
+        expect(repo.settings.getJsonState<string>("peer")).toBe(fault);
         expect(() => saved(() => { throw Error("Stale transaction body ran"); })).toThrow(LostLease);
         expect(() => repo.operations.checkpoint(claim, { stale: true })).toThrow(LostLease);
         expect(repo.operations.renew(claim, 90_000)).toBe(false);

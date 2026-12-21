@@ -2,7 +2,7 @@ import { workerInvoker } from "../../src/worker/invoker";
 import { appendFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { testWorker } from "./native-worker";
 import { createFixtureMovieServices } from "./movie-services";
 import { createFixtureSeerrSource, seerrRequest } from "./seerr";
@@ -11,7 +11,7 @@ const [root, stopAt = ""] = process.argv.slice(2);
 const db = new Database(`${root}/app.sqlite`);
 initializeApplication(db);
 db.exec("CREATE TABLE IF NOT EXISTS fixture_seerr_calls (kind TEXT)");
-const repo = new BooksRepo(db);
+const repo = testStores(db);
 const fixture = createFixtureMovieServices(root);
 fixture.addOffer("process-canary", 1920);
 const feed = createFixtureSeerrSource([seerrRequest(100), seerrRequest(101)]);
@@ -49,15 +49,15 @@ if (stopAt === "seerr:import:101") {
   };
 }
 const runtime = await testWorker({
-    repo,
-    getSettings: () => repo.getSettings(),
+    db: repo.db,
+    getSettings: () => repo.settings.ensureSettings(),
     movieServices: fixture.services,
     seerrSource: feed.source,
     onLog() {},
   }, {
     leaseMs: 250,
   });
-while (repo.listExecutionJobs().some((job) => job.status !== "cancelled")) {
+while (repo.jobs.listExecutionJobs().some((job) => job.status !== "cancelled")) {
   if (!paused) await runtime.reconcile();
   await Bun.sleep(20);
 }

@@ -2,7 +2,7 @@ import { drive, fulfill, remainingDemand, type Program } from "@podible/engine/a
 import type { Claim, OperationStore, Transition } from "../db/operations";
 import { jobPolicy } from "../job-types";
 import type { Intent } from "./acquisition-types";
-import type { AcquisitionKind, BaseTurn, Turn } from "./binding";
+import type { AcquisitionKind, BaseTurn, Turn } from "./turn";
 import { reconcileRegistration } from "./settle-add";
 import { acquisitionTurn, acquisitionJournal } from "./transfer-wait";
 

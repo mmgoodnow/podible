@@ -1,3 +1,4 @@
+import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
@@ -16,7 +17,7 @@ test("first availability and a separate 4K request notify once, upgrades and dry
     repo.movies.request(muted.id,movie,policy);
     repo.movies.request(owner.id,movie,policy);
     const publish = async (targetId:number, height:number, upgrade=false) => {
-      const {acquisition} = queueMovieAcquisition(repo, targetId, upgrade ? "upgrade" : "initial");
+      const {acquisition} = queueMovieAcquisition(forMovieAdmission(repo), targetId, upgrade ? "upgrade" : "initial");
       const versionId = repo.movies.recordVersion(acquisition.id,{ identityVerified:true,cut:"theatrical",source:"web",
         width:height*16/9,height,videoCodec:"h264",dynamicRange:"sdr",audioLanguages:["en"],proper:false },[await f.file()]);
       const input = {repo:repo.movies,roots:f.roots,library:verified,targetId,versionId};

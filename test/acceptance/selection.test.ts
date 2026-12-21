@@ -1,7 +1,8 @@
+import { forBookAdmission, forTvAdmission } from "../fixtures/inputs";
 import {expect,test,spyOn} from "bun:test";
 import {join} from "node:path";
 import {openDatabase} from "../../src/db";
-import {BooksRepo} from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import {defaultVideoQualityPolicy} from "@podible/video/quality";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import * as service from "../../src/library/service";
@@ -33,7 +34,7 @@ test("invented primary releases cannot download and bad optional copies never ve
     const tv=fixtureServices(root);
     f.settings.tv={...f.settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
     f.settings.agents.apiKey="fixture";
-    f.repo.updateSettings(f.settings);
+    f.repo.settings.updateSettings(f.settings);
     const entry=catalog(),keys=[entry.episodes[0]!.key];
     const real=tv.addRelease("real",keys);
     const bad={...real,key:"not-listed",infoHash:"0".repeat(40)};
@@ -42,8 +43,8 @@ test("invented primary releases cannot download and bad optional copies never ve
       offer:invented?bad:real,reason:"fixture",matchingOffers:[bad],
     })});
     const request=f.repo.tv.request(f.reader.id,entry,defaultVideoQualityPolicy,keys);
-    queueTvSeasons(f.repo,request.requestId);
-    const tick=operationDispatcher({repo:f.repo,getSettings:()=>f.settings,tvServices:tv.services});
+    queueTvSeasons(forTvAdmission(f.repo),request.requestId);
+    const tick=operationDispatcher({db: f.repo.db,getSettings:()=>f.settings,tvServices:tv.services});
     if (invented) await expect(tick()).rejects.toThrow("unknown release");
     else await tick();
     expect(tv.stats.snatches).toBe(invented?0:1);
@@ -51,15 +52,15 @@ test("invented primary releases cannot download and bad optional copies never ve
 
     using book=threeVolumes();
     book.settings.agents.apiKey="fixture";
-    book.repo.updateSettings(book.settings);
+    book.repo.settings.updateSettings(book.settings);
     const search=spyOn(service,"runSearchBatch").mockResolvedValue({results:book.parts.map(({torrentBytes,...part})=>({
       ...part,guid:part.providerGuid,title:"Three volumes An Author English "+part.title+" PDF",mediaType:"ebook" as const,
       sizeBytes:100,seeders:1,leechers:0,raw:{}})),failures:[]});
     try {
       const review=model([{primaryQuery:"Three volumes An Author",alternateQuery:null},
         {selections:[{parts:[invented?99:0],matchingIndexes:[[98]]}],confidence:1,reason:"fixture"}]);
-      service.admitBookFormats(book.repo,book.book.id,["ebook"]);
-      const run=operationDispatcher({repo:book.repo,getSettings:()=>book.settings,bookTorrentClient:book.client,modelProvider:review.provider,onLog(){}});
+      service.admitBookFormats(forBookAdmission(book.repo),book.book.id,["ebook"]);
+      const run=operationDispatcher({db: book.repo.db,getSettings:()=>book.settings,bookTorrentClient:book.client,modelProvider:review.provider,onLog(){}});
       expect(await run()).toBe(true);
       expect(review.calls).toHaveLength(2);
       const expected = invented ? [] : [book.hashes[0]!];
@@ -77,9 +78,9 @@ test("automatic alternatives stop at three across restart while manual selection
       const {services,stats}=s.fixture;
       const choices=["alpha","bravo","gamma","delta"].map(key=>s.fixture.addOffer(key,1920));
       for(const offer of choices) offer.sizeBytes=null;
-      const settings=s.repo.getSettings();
+      const settings=s.repo.settings.ensureSettings();
       settings.movies.maximumReleaseBytes=10;
-      s.repo.updateSettings(settings);
+      s.repo.settings.updateSettings(settings);
       const row=s.enqueue("initial",3);
       if(fixed) s.repo.movies.decision(row.id,{manualOffer:choices[0]});
       const fetched:string[]=[];
@@ -94,9 +95,9 @@ test("automatic alternatives stop at three across restart while manual selection
       else {
         await expect(tick()).rejects.toThrow("interrupted after ranking");
         using db=openDatabase(join(s.root,"app.sqlite"));
-        const repo=new BooksRepo(db);
-        db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.getJobExecution(row.job_id!)!.run_id]);
-        await operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings()})();
+        const repo=testStores(db);
+        db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.jobs.getJobExecution(row.job_id!)!.run_id]);
+        await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings()})();
       }
       expect(fetched).toEqual(fixed?["alpha"]:["alpha","bravo","bravo","gamma"]);
       expect(stats.snatches).toBe(0);

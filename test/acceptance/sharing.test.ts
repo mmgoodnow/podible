@@ -2,7 +2,7 @@ import { rpcContext, type RpcOptions } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import type { BooksRepo } from "../../src/repo";
+import type { TestStores } from "../fixtures/stores";
 import { moviesRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
 import { bookWebRouter } from "../../src/rpc/book-web-router";
@@ -16,19 +16,19 @@ import { addressFor, drainDeliveries } from "../fixtures/notifications";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { promises as fs } from "node:fs";
 
-function viewers(repo:BooksRepo) {
+function viewers(repo:TestStores) {
   const users=["alice","bob"].map(name=>repo.identity.upsertUser({provider:"local",providerUserId:name,username:name}));
-  const settings=repo.getSettings();
+  const settings=repo.settings.ensureSettings();
   settings.notifications.delivery="live";
   settings.notifications.email={...settings.notifications.email,host:"smtp.example.test",from:"podible@example.test",
     recipients:users.map(u=>u.id+"="+addressFor(u)).join("\n")};
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const callers=users.map(user=>{
     const key=hashSessionToken(user.username);
     repo.identity.createSession(user.id,key,null,"browser");
     return (options?: RpcOptions) => rpcContext(repo, user.username, options);
   });
-  return {requests:[...callers,callers[0]!],async verify(store:BooksRepo){
+  return {requests:[...callers,callers[0]!],async verify(store:TestStores){
     const {emails}=await drainDeliveries(store,2);
     expect(emails.flatMap(e=>e.to).sort()).toEqual(users.map(addressFor).sort());
   }};
@@ -44,7 +44,7 @@ test("two readers and a simultaneous repeat share one recording and receive one 
     await f.observing(result[0]!.jobId!);
     await f.complete("reading");
     await f.until(async()=> (await f.status("narrated")).status==="ready");
-    await f.until(()=>f.repo.getJobStatus(result[0]!.jobId!)==="succeeded");
+    await f.until(()=>f.repo.jobs.getJobStatus(result[0]!.jobId!)==="succeeded");
     expect(f.torrentClient.adds).toHaveLength(1);
     expect(f.repo.catalog.claims(f.repo.catalog.getBook(f.book.id)!)).toHaveLength(2);
     await verify(f.repo);
@@ -87,7 +87,7 @@ for (const media of ["movie","tv"] as const) test(media+" viewers share a downlo
   const root=join(f.root,"tv");
   f.settings.tv.managedRoot=root;
   f.settings.tv.plexViewPath="/fixture/tv";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const {requests,verify}=viewers(f.repo);
   const tv=fixtureServices(root),movie=createFixtureMovieServices(f.settings.movies.managedRoot);
   const catalog = fixtureTvCatalog();
@@ -97,10 +97,10 @@ for (const media of ["movie","tv"] as const) test(media+" viewers share a downlo
     : (await ctx({ providers: { tv: catalog } }).execute(tvRouter.routes.request, {tmdbId:70,seasonNumbers:[1]})).request.requestId));
   expect(new Set(ids).size).toBe(2);
   expect(ids[0]).toBe(ids[2]);
-  const jobs=f.repo.listJobsByType(media==="movie"?"movie_acquire":"tv_acquire");
+  const jobs=f.repo.jobs.listJobsByType(media==="movie"?"movie_acquire":"tv_acquire");
   expect(jobs).toHaveLength(1);
   const job=jobs[0]!.id;
-  const run=f.repo.getJobExecution(job)!.run_id;
+  const run=f.repo.jobs.getJobExecution(job)!.run_id;
   const tick=async()=>{
     f.repo.operations.signalTransfers("torrent:"+hash);
     f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
@@ -123,7 +123,7 @@ for (const media of ["movie","tv"] as const) test(media+" viewers share a downlo
   expect(before).toHaveLength(1);
   await f.reopen();
   await tick();
-  expect(f.repo.getJobStatus(job)).toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(job)).toBe("succeeded");
   expect(selected()).toEqual(before);
   expect(media==="movie"?movie.stats.snatches:tv.sourceAdds).toBe(1);
   await verify(f.repo);

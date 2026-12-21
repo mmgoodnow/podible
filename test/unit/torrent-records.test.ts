@@ -1,3 +1,4 @@
+import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
@@ -7,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { archivedWorker, bridge, historicalFixture } from "../fixtures/application";
 import { openDatabase } from "../../src/db";
 import { journalDigest } from "@podible/lifecycle/registration";
-import { BooksRepo } from "../../src/repo";
+import { storesForJobs, testStores, type TestStores } from "../fixtures/stores";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -18,8 +19,8 @@ const rootToken = "22222222-2222-4222-8222-222222222222";
 
 function fixture() {
   const db = openDatabase(":memory:");
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const book = repo.catalog.createBook({ title: "Consolidation", author: "Fixture" });
   const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Consolidation", mediaType: "audio",
     infoHash: hash, url: "https://fixture.invalid", status: "downloading" });
@@ -58,21 +59,21 @@ test("historical layouts restore both download modes and roll back on a changed 
   }
   bridge(file);
   using db = openDatabase(file);
-  const {bookTorrents} = new BooksRepo(db);
+  const {bookTorrents} = testStores(db);
   expect(bookTorrents.members(bookTorrents.get(hash)!)).toEqual(files);
   expect(bookTorrents.layout(bookTorrents.get(managed)!)).toBe("canonical");
   expect(db.query(count).values(key,members)).toEqual([[0]]);
 });
 
-function screenAcquisitions(repo: BooksRepo) {
+function screenAcquisitions(repo: TestStores) {
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "torrent-fixture", username: "fixture", isAdmin: false });
   const movie = repo.movies.request(user.id, { tmdbId: 1, title: "Movie", originalTitle: "Movie", year: 2026,
     overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultVideoQualityPolicy);
   const tv = repo.tv.request(user.id, { key: "tvdb:1", tvdbId: 1, tmdbId: null, title: "TV", aliases: [], year: 2026,
     anime: false, source: "fixture", relations: [], episodes: [{ key: "tvdb:10", title: "Episode", airDate: null,
       runtimeMinutes: null, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null, source: "fixture" }] }] }, {}, ["tvdb:10"]);
-  return { movie: queueMovieAcquisition(repo, movie.targetId, "initial").acquisition,
-    tv: queueTvAcquisition(repo, tv.requestId, "initial").acquisition };
+  return { movie: queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition,
+    tv: queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial").acquisition };
 }
 
 test("book facade writes only the common identity and association, preserving pinned roots on replay", () => {
@@ -137,7 +138,7 @@ test("retired tombstones and execution fencing protect every shared/domain bindi
   const f = fixture();
   try {
     const acq = screenAcquisitions(f.repo), ref = { clientId, infoHash: hash };
-    f.repo.transaction(() => f.repo.registrations.admit(ref,randomUUID()));
+    f.repo.jobs.transaction(() => f.repo.registrations.admit(ref,randomUUID()));
     const key = journalDigest([clientId,hash]);
     const admission = f.db.query<{ value_json: string }, [string]>("SELECT value_json FROM lifecycle_admissions WHERE key=?");
     const before = { ...JSON.parse(admission.get(key)!.value_json), users: [], retired: true };
@@ -146,7 +147,7 @@ test("retired tombstones and execution fencing protect every shared/domain bindi
     expect(() => f.repo.movies.bindDownload(acq.movie.id,{ clientId, nativeId: hash },{ rootId: "movies", relativePath: hash },"offer")).toThrow(/retir/i);
     expect(() => f.repo.tv.bindDownload(acq.tv.id,{ clientId, nativeId: hash },{ rootId: "tv", relativePath: hash },"offer")).toThrow(/retir/i);
     expect(JSON.parse(admission.get(key)!.value_json)).toEqual(before);
-    const fenced = f.repo.forExecution(() => { throw new Error("stale execution"); });
+    const fenced = storesForJobs(f.repo.db, f.repo.jobs.guarded(() => { throw new Error("stale execution"); }));
     expect(() => fenced.bookTorrents.reserve({ ...f.reserve, infoHash: "b".repeat(40) })).toThrow("stale execution");
     expect(() => fenced.movies.bindDownload(acq.movie.id,{ clientId, nativeId: "b".repeat(40) },{ rootId: "movies", relativePath: hash },"offer")).toThrow("stale execution");
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 0 });

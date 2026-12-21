@@ -1,35 +1,34 @@
-import { feedStatus, releases, syncFeeds } from "../../application/indexer-feeds";
+import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
-import type { SettingsStore } from "../../db/settings-store";
+import { settings } from "../persistence/accounts";
+import { releaseInbox } from "../persistence/transfers";
+import { feedStatus, releases, syncFeeds } from "../../application/indexer-feeds";
 import { readFeedGapDiagnostics } from "../../media/feed-gap";
-import type { ReleaseInboxRepo } from "../../media/release-inbox";
 import { indexerFeedsRouter } from "../../rpc/indexer-feeds-router";
-import { bind, type RpcServices } from "./binding";
+import { bind } from "./binding";
 
-type Sources = Pick<JobStore, "latestJobByType" | "createJob"> & Pick<SettingsStore, "readSettings"> & {
-  releaseInbox: Pick<ReleaseInboxRepo, "releaseFeedPage" | "feeds">;
-};
-
-export function bindings(sources: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const config = settings(db);
+  const inbox = releaseInbox(db);
   const routes = indexerFeedsRouter.routes;
   function configured() {
-    const settings = sources.readSettings();
+    const settings = config.readSettings();
     return Boolean(settings?.prowlarr.url || settings?.torznab.length);
   }
   function latest(type: "indexer_feed_sync" | "movie_feed_match" | "book_feed_match") {
-    const job = sources.latestJobByType(type);
+    const job = jobs.latestJobByType(type);
     return job ? { id: job.id, status: job.status, hasError: Boolean(job.error) } : null;
   }
   return [
     bind(routes.releases, releases, () => ({
-      page: input => sources.releaseInbox.releaseFeedPage(input),
+      page: input => inbox.releaseFeedPage(input),
     })),
     bind(routes.status, feedStatus, () => ({
       configured,
       latestSync: () => latest("indexer_feed_sync"),
       latestMovieMatch: () => latest("movie_feed_match"),
       latestBookMatch: () => latest("book_feed_match"),
-      feeds: () => sources.releaseInbox.feeds().map(f => ({
+      feeds: () => inbox.feeds().map(f => ({
         id: f.id, provider: f.provider, mediaType: f.media_type,
         lastPolledAt: f.last_polled_at, lastSuccessAt: f.last_success_at, error: f.last_error,
         retryAt: f.retry_at, gapSince: f.gap_since, gapNote: f.gap_note,
@@ -39,7 +38,7 @@ export function bindings(sources: Sources, _services: RpcServices) {
     bind(routes.sync, syncFeeds, () => ({
       configured,
       enqueueSync: (idempotencyKey, maxAttempts) =>
-        sources.createJob({ type: "indexer_feed_sync", idempotencyKey, maxAttempts }).id,
+        jobs.createJob({ type: "indexer_feed_sync", idempotencyKey, maxAttempts }).id,
     })),
   ];
 }

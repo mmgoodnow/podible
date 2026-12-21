@@ -1,3 +1,6 @@
+import {
+  forAllowRecovery, forEnsurePresentIntent, forMovieAdmission, forRetentionService, forStateWrite,
+} from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -7,7 +10,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
@@ -28,23 +31,23 @@ const facts = { identityVerified: true, cut: "theatrical", source: "web" as cons
 async function fixture({ untracked = false, multipart = false }: { untracked?: boolean; multipart?: boolean } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-service-")));
   const db = openDatabase(":memory:");
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "retention", username: "retention", isAdmin: true });
-  const settings = repo.getSettings();
+  const settings = repo.settings.ensureSettings();
   settings.movies.managedRoot = path.join(root, "movies");
   settings.movies.plexUrl = "https://plex.invalid";
   settings.movies.plexToken = "private-plex-token";
   settings.movies.plexSectionId = "4";
   settings.movies.plexViewPath = "/server/movies";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const contentRoot = path.join(settings.movies.managedRoot, "objects");
-  await prepareVideoStorage(repo, contentRoot);
+  await prepareVideoStorage(forStateWrite(repo), contentRoot);
   const requested = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
   if (untracked) {
     db.query("DELETE FROM retention_events WHERE namespace='movie-target' AND resource_id=?").run(String(requested.targetId));
     db.query("DELETE FROM retention_resources WHERE namespace='movie-target' AND resource_id=?").run(String(requested.targetId));
   }
-  const acquisition = queueMovieAcquisition(repo, requested.targetId, "initial").acquisition;
+  const acquisition = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial").acquisition;
   const fileId = randomUUID();
   const relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
   const objectPath = path.join(contentRoot, relativePath);
@@ -64,7 +67,7 @@ async function fixture({ untracked = false, multipart = false }: { untracked?: b
   const key = { namespace: "movie-target", id: String(requested.targetId) };
   const adapters: RetentionServiceAdapters = { transmission: null };
   return { db, repo, root, contentRoot, settings, user, requested, acquisition, fileId, relativePath, objectPath, versionId, key, adapters,
-    service: () => new RetentionService(repo, adapters),
+    service: () => new RetentionService(forRetentionService(repo), adapters),
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
@@ -120,7 +123,7 @@ describe("retention service owned presence and intent", () => {
     expect(intentOnly.displayState).toBe("eviction-intent-only");
     expect(intentOnly.observation.presence).toBe("present");
     expect(intentOnly.desiredRecovery.action).toBe("none");
-    expect(allowRecovery(f.repo, f.key)).toBe(false);
+    expect(allowRecovery(forAllowRecovery(f.repo), f.key)).toBe(false);
     await fs.unlink(f.objectPath);
     const absent = await f.service().audit(f.key);
     expect(absent.displayState).toBe("intentional-absence");
@@ -132,7 +135,7 @@ describe("retention service owned presence and intent", () => {
     const requested = await f.service().audit(f.key);
     expect(requested.displayState).toBe("missing");
     expect(requested.desiredRecovery.action).toBe("recover");
-    expect(allowRecovery(f.repo, f.key)).toBe(true);
+    expect(allowRecovery(forAllowRecovery(f.repo), f.key)).toBe(true);
     expect(f.repo.retention.events(f.key).map((event) => event.action)).toEqual(["requested", "evicted", "requested"]);
     f.repo.movies.request(f.user.id, movie, defaultVideoQualityPolicy);
     expect(f.repo.retention.get(f.key)!.revision).toBe(3);
@@ -140,10 +143,10 @@ describe("retention service owned presence and intent", () => {
 
   test("intent helper participates in parent rollback and missing intent never allows recovery", async () => {
     await using f = await fixture({ untracked: true });
-    expect(allowRecovery(f.repo, f.key)).toBe(false);
-    expect(() => f.repo.transaction(() => {
-      ensurePresentIntent(f.repo, f.key, "Atomic explicit request");
-      f.repo.createJob({ type: "reconcile" });
+    expect(allowRecovery(forAllowRecovery(f.repo), f.key)).toBe(false);
+    expect(() => f.repo.jobs.transaction(() => {
+      ensurePresentIntent(forEnsurePresentIntent(f.repo), f.key, "Atomic explicit request");
+      f.repo.jobs.createJob({ type: "reconcile" });
       throw new Error("Outbox transaction failed");
     })).toThrow("Outbox transaction failed");
     expect(f.repo.retention.get(f.key)).toBeNull();
@@ -152,7 +155,7 @@ describe("retention service owned presence and intent", () => {
 
   test("missing marker, replacement marker, and symlinked root are errors, not missing content", async () => {
     await using f = await fixture();
-    ensurePresentIntent(f.repo, f.key, "Requested");
+    ensurePresentIntent(forEnsurePresentIntent(f.repo), f.key, "Requested");
     const marker = path.join(f.contentRoot, ".podible-content.json");
     const original = await fs.readFile(marker);
     await fs.unlink(marker);
@@ -297,7 +300,7 @@ describe("retention service conservative storage evidence", () => {
 
   test("hardlinks entirely within the canonical candidate set do not prove surviving allocation", async () => {
     await using f = await fixture();
-    const acquisition = queueMovieAcquisition(f.repo, f.requested.targetId, "initial").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(f.repo), f.requested.targetId, "initial").acquisition;
     const fileId = randomUUID();
     const relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
     const objectPath = path.join(f.contentRoot, relativePath);

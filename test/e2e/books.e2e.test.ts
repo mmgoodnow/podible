@@ -1,3 +1,4 @@
+import { forRegisterBookDownload } from "../fixtures/inputs";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,7 @@ import JSZip from "jszip";
 
 import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "@podible/application/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
@@ -69,7 +70,7 @@ async function eventually<T>(fn: () => T | Promise<T>, predicate: (value: T) => 
   }
 }
 
-function createBrowserSessionCookie(repo: BooksRepo, username = "admin", isAdmin = true): string {
+function createBrowserSessionCookie(repo: TestStores, username = "admin", isAdmin = true): string {
   const user = repo.identity.upsertUser({
     provider: "plex",
     providerUserId: `plex-${username}`,
@@ -157,7 +158,7 @@ describe("books e2e", () => {
 
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const settings = defaultSettings({
       auth: { mode: "plex" },
       torznab: [
@@ -171,15 +172,15 @@ describe("books e2e", () => {
       polling: { rtorrentMs: 50 }
     });
     settings.retention.minimumFreeBytes = 1024 ** 2;
-    repo.updateSettings(settings);
+    repo.settings.updateSettings(settings);
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now(), null, { bookTorrentClient });
     const adminCookie = createBrowserSessionCookie(repo);
 
     let stopWorker = false;
     const context = {
-      repo,
-      getSettings: () => repo.getSettings(),
+      db: repo.db,
+      getSettings: () => repo.settings.ensureSettings(),
       bookTorrentClient,
       bookFeedMatcher: async () => [],
       downloadNetworkAvailable: async () => true,
@@ -235,7 +236,7 @@ describe("books e2e", () => {
       expect(snatchEbook.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
       expect(snatchEbook.result.jobId).not.toBe(snatchAudio.result.jobId);
       for (const { result } of [snatchAudio, snatchEbook]) {
-        expect(repo.getJob(result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+        expect(repo.jobs.getJob(result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
       }
       expect(bookTorrentClient.adds).toEqual([]);
       expect(bookTorrentClient.resumes).toEqual([]);
@@ -310,7 +311,7 @@ describe("books e2e", () => {
       expect(feedXml.includes(`/stream/m/${manifestation!.id}.`)).toBe(true);
 
       const book2 = repo.catalog.createBook({ title: "Dune 2", author: "Frank Herbert" });
-      await registerBookDownload(repo,repo.getSettings(),book2.id,reconcileTorrent,{bookTorrentClient},binding=>binding,"ebook");
+      await registerBookDownload(forRegisterBookDownload(repo),repo.settings.ensureSettings(),book2.id,reconcileTorrent,{bookTorrentClient},binding=>binding,"ebook");
       await bookTorrentClient.resume({clientId:bookTorrentClient.id,nativeId:reconcileHash});
       const completed=repo.bookReleases.create({
         bookId: book2.id,

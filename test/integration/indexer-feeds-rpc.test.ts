@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { indexerFailure } from "@podible/application/providers";
@@ -12,13 +12,13 @@ import { makeReleaseFeedFixture, stamp } from "../fixtures/release-feed";
 test("RSS controls and coverage are admin-only and never expose feed credentials or payloads", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.prowlarr = {
     url: "https://prowlarr.invalid",
     apiKey: "private-key",
   };
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   for (const name of ["admin", "reader"]) {
     const u = repo.identity.upsertUser({
       provider: "local",
@@ -35,7 +35,7 @@ test("RSS controls and coverage are admin-only and never expose feed credentials
     indexerFailure("Fixture", 429, Date.now() + 60_000),
     now,
   );
-  const handler = createPodibleFetchHandler(repo, Date.now());
+  const handler = createPodibleFetchHandler(repo.db, Date.now());
   async function rpc(method: string, token: string, params: unknown = {}) {
     const r = await handler(
       new Request("http://localhost/rpc", {
@@ -86,8 +86,8 @@ test("RSS controls and coverage are admin-only and never expose feed credentials
 test("release feed reads are admin-only and expose only safe display fields and linked titles", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const handler = createPodibleFetchHandler(repo, Date.now());
+  const repo = testStores(db);
+  const handler = createPodibleFetchHandler(repo.db, Date.now());
   for (const name of ["admin", "reader"]) {
     const user = repo.identity.upsertUser({
       provider: "local", providerUserId: name, username: name, isAdmin: name === "admin",
@@ -133,7 +133,7 @@ test("release feed reads are admin-only and expose only safe display fields and 
   ], now);
   const book = repo.catalog.createBook({ title: "Fixture Book", author: "Author" });
   for (const revision of ["v1", "v2"]) {
-    const job = repo.createJob({ type: "acquire", payload: { secret: "private-job-payload", considerUpgrade: true } });
+    const job = repo.jobs.createJob({ type: "acquire", payload: { secret: "private-job-payload", considerUpgrade: true } });
     repo.releaseInbox.consider(routed!, "book:audio", book.id, revision, job.id, "private-matcher-note");
   }
 
@@ -166,7 +166,7 @@ test("release feed reads are admin-only and expose only safe display fields and 
 test("live feed counts registered seeds and rejects another operation's registration", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const feed = makeReleaseFeedFixture(repo);
   const first = feed.recordSeed(feed.first, ["fixture-file"], stamp);
   feed.recordSeed(feed.second, ["fixture-file", "fixture-file"], stamp);
@@ -185,7 +185,7 @@ test("live feed counts registered seeds and rejects another operation's registra
 test("picked-only feed seeks past skips, links the titles and counts completed cross-seeds per file", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const { book, first, second, pending, picked, ignored, recordSeed } = makeReleaseFeedFixture(repo);
   recordSeed(first, ["file-one"], stamp);
   recordSeed(second, ["file-one", "file-two"], stamp);
@@ -212,7 +212,7 @@ test("picked-only feed seeks past skips, links the titles and counts completed c
 test("release feed keysets seek across providers by inbox ID without duplicating concurrent arrivals", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const inbox = repo.releaseInbox;
   const now = "2026-11-14T20:00:00.000Z";
   const add = (guid: string, mediaType: IndexerMedia, feedId = mediaType as string) => {

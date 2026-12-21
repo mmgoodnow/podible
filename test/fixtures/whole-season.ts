@@ -1,3 +1,4 @@
+import { forStateWrite, forTvAdmission, forTvRetentionService } from "./inputs";
 import { admittedJob } from "./jobs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect } from "bun:test";
@@ -6,7 +7,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
@@ -28,15 +29,15 @@ export const integrationTimeoutMs = jobWaitMs + 10_000;
 export async function fixture(options: { identicalMembers?: boolean; multi?: boolean; crossSeasonFile?: boolean } = {}, shared?: Pick<Awaited<ReturnType<typeof import("./pressure").fixture>>,"root"|"db"|"repo"|"settings">) {
   const root = shared?.root ?? await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-retention-")));
   const db = shared?.db ?? openDatabase(path.join(root, "app.sqlite"));
-  const repo = shared?.repo ?? new BooksRepo(db), settings = shared?.settings ?? repo.ensureSettings();
+  const repo = shared?.repo ?? testStores(db), settings = shared?.settings ?? repo.settings.ensureSettings();
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv"; settings.tv.plexSectionId = "3";
-  settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.updateSettings(settings);
-  const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
+  settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.settings.updateSettings(settings);
+  const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(forStateWrite(repo), roots.contentRoot);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-retention", username: "admin", isAdmin: true });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, options.multi || options.crossSeasonFile ? 4 : 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });
-  const acquisition = admittedJob(repo, queueTvAcquisition(repo, request.requestId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial"), { status: "succeeded" }).acquisition;
   const seedDir = path.join(settings.tv.managedRoot, "downloads", "season-pack"); await fs.mkdir(seedDir, { recursive: true });
   const files: { id: string; relativePath: string; sizeBytes: number; probe: Record<string, unknown>; episodeIds: number[];
     canonical: string; seed: string; name: string; bytes: Buffer<ArrayBuffer> }[] = [];
@@ -95,9 +96,9 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
         leftUntilDone: engine.complete ? 0 : 1, secondsSeeding: engine.seconds, error: 0, status: 6 }] };
     } } },
   };
-  const service = () => new TvRetentionService(repo, adapters);
+  const service = () => new TvRetentionService(forTvRetentionService(repo), adapters);
   let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
-  const start = async () => runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), tvRetentionAdapters: adapters,
+  const start = async () => runtime = await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), tvRetentionAdapters: adapters,
     onLog: (message) => { logs.push(message); } });
   const stop = async () => { await runtime?.stop(); runtime = undefined; };
   const queue = async (operationId = randomUUID()) => {
@@ -110,10 +111,10 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
     const deadline = performance.now() + jobWaitMs;
     for (;;) {
       await runtime.reconcile();
-      const job = repo.getJob(jobId);
+      const job = repo.jobs.getJob(jobId);
       if (job?.status === expected) return;
       if (!job || job.status === "succeeded" || job.status === "failed" || job.status === "cancelled" || performance.now() >= deadline) {
-        const runId = repo.getJobExecution(jobId)?.run_id;
+        const runId = repo.jobs.getJobExecution(jobId)?.run_id;
         const run = runId ? repo.operations.get(runId) : undefined;
         throw new Error(`TV retention job ${jobId}: expected ${expected}, got ${job?.status ?? "missing"}; ` +
           `error=${job?.error ?? "none"}; operation=${run?.status ?? "missing"}`);

@@ -1,19 +1,20 @@
+import { forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelRequest, type ModelResponse } from "@openai/agents-core";
 import { agentUsagePrometheus, estimateAgentUsageUsd, meterAgentProvider, meterWhisperTranscription, recordAgentUsage, withAgentUsageAccounting } from "../../src/agent-usage";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { decideFeedRoutes } from "../../src/media/decisions";
 import { defaultSettings } from "@podible/application/settings";
 
 test("current TV routing default stays separate from persisted historical Decisions outcomes", () => {
   using db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const historical = { tv_feed: { accepted: 36, escalated: 537, low_no_match_confidence: 392 } };
-  repo.setJsonState("acquisition-decisions:v1", historical);
-  withAgentUsageAccounting(repo, () => recordAgentUsage("tv-feed", "responses", "gpt-6-luna", 10, { input: 100 }));
-  const metrics = agentUsagePrometheus(new BooksRepo(db));
+  repo.settings.setJsonState("acquisition-decisions:v1", historical);
+  withAgentUsageAccounting(forStateTransaction(repo), () => recordAgentUsage("tv-feed", "responses", "gpt-6-luna", 10, { input: 100 }));
+  const metrics = agentUsagePrometheus(forStateRead(testStores(db)));
   expect(metrics).toContain('# TYPE podible_agent_feed_routing_default_info gauge\n');
   expect(metrics).toContain('podible_agent_feed_routing_default_info{question="tv_feed",policy="responses_only"} 1\n');
   expect(metrics).not.toContain('policy="decisions_then_responses"');
@@ -22,16 +23,16 @@ test("current TV routing default stays separate from persisted historical Decisi
   expect(metrics).toContain('podible_agent_model_calls_total{workflow="tv-feed",api="responses",model="gpt-6-luna"} 1\n');
   expect(metrics).toContain('podible_agent_model_calls_total{workflow="tv-feed",api="decisions",model="gpt-6-luna"} 0\n');
   expect(metrics).toContain("excludes direct Responses. Escalated means fallback, not acquisition failure.");
-  expect(repo.getJsonState<typeof historical>("acquisition-decisions:v1")).toEqual(historical);
+  expect(repo.settings.getJsonState<typeof historical>("acquisition-decisions:v1")).toEqual(historical);
 });
 
 test("records feed escalation causes rather than just the fallback count", async () => {
   using db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const settings = defaultSettings({ agents: { apiKey: "fixture" } });
   const answer = (i: number, choice: string, confidence: number) => ({ name: `release_${i}`, type: "choice", choice, confidence });
   const targets = [{ title: "Fixture show" }], offers = Array.from({ length: 8 }, (_, i) => ({ title: `candidate ${i}` }));
-  await withAgentUsageAccounting(repo, async () => {
+  await withAgentUsageAccounting(forStateTransaction(repo), async () => {
     const route = (transport: Parameters<typeof decideFeedRoutes>[1]) =>
       decideFeedRoutes(settings, transport, { targets, offers }, "tv_feed", "Identify matching shows.");
     expect(await route(async () => Response.json({ model: "gpt-6-luna", answers: [
@@ -41,7 +42,7 @@ test("records feed escalation causes rather than just the fallback count", async
     expect(await route(async () => new Response(null, { status: 429 }))).toEqual(offers.map(() => null));
     expect(await route(async () => Response.json({ answers: [] }))).toEqual(offers.map(() => null));
   });
-  const metrics = agentUsagePrometheus(repo);
+  const metrics = agentUsagePrometheus(forStateRead(repo));
   for (const [reason, count] of Object.entries({ match: 1, no_match: 1, low_match_confidence: 1, low_no_match_confidence: 1,
     review: 1, refusal: 1, invalid_answer: 2, http: 8, invalid_response: 8 }))
     expect(metrics).toContain(`podible_agent_feed_decisions_total{question="tv_feed",reason="${reason}"} ${count}\n`);
@@ -76,10 +77,10 @@ test("prices Responses and Decisions separately without double-counting cached t
 
 test("prices Whisper by reported processed audio duration and tracks unknown costs separately", async () => {
   using db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const label = '{workflow="transcription",api="audio-transcriptions",model="whisper-1"}';
-  expect(agentUsagePrometheus(repo)).toContain(`podible_agent_transcribed_audio_seconds_total${label} 0\n`);
-  await withAgentUsageAccounting(repo, async () => {
+  expect(agentUsagePrometheus(forStateRead(repo))).toContain(`podible_agent_transcribed_audio_seconds_total${label} 0\n`);
+  await withAgentUsageAccounting(forStateTransaction(repo), async () => {
     const result = { duration: 90.5, text: "SECRET_TRANSCRIPT" };
     expect(await meterWhisperTranscription(async () => result)).toBe(result);
     await meterWhisperTranscription(async () => ({ duration: 29.5 }));
@@ -88,7 +89,7 @@ test("prices Whisper by reported processed audio duration and tracks unknown cos
     recordAgentUsage("chapter-curation", "responses", "gpt-6-luna", 200, { input: 100 });
     recordAgentUsage("chapter-judge", "responses", "gpt-6-luna", 200, { input: 100 });
   });
-  const metrics = agentUsagePrometheus(new BooksRepo(db));
+  const metrics = agentUsagePrometheus(forStateRead(testStores(db)));
   expect(metrics).toContain(`podible_agent_model_calls_total${label} 4\n`);
   expect(metrics).toContain(`podible_agent_usage_missing_total${label} 2\n`);
   expect(metrics).toContain(`podible_agent_transcribed_audio_seconds_total${label} 120\n`);
@@ -100,9 +101,9 @@ test("prices Whisper by reported processed audio duration and tracks unknown cos
 
 test("persists each observed model turn, keeps failures separate, and exports no response data", async () => {
   using db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const label = '{workflow="book-selection",api="responses",model="gpt-6-luna"}';
-  expect(agentUsagePrometheus(repo)).toContain(`podible_agent_model_calls_total${label} 0\n`);
+  expect(agentUsagePrometheus(forStateRead(repo))).toContain(`podible_agent_model_calls_total${label} 0\n`);
   let calls = 0;
   const provider = meterAgentProvider({ getModel: () => ({
     async getResponse(): Promise<ModelResponse> {
@@ -112,7 +113,7 @@ test("persists each observed model turn, keeps failures separate, and exports no
     },
     async *getStreamedResponse() { throw new Error("not used"); },
   }) }, "book-selection");
-  await withAgentUsageAccounting(repo, async () => {
+  await withAgentUsageAccounting(forStateTransaction(repo), async () => {
     const model = await provider.getModel("gpt-6-luna");
     const request = {} as ModelRequest;
     expect((await model.getResponse(request)).responseId).toBe("SECRET_RESPONSE");
@@ -120,7 +121,7 @@ test("persists each observed model turn, keeps failures separate, and exports no
     await expect(model.getResponse(request)).rejects.toThrow("SECRET_ERROR");
     recordAgentUsage("tv", "responses", "SECRET_MODEL", 50, { input: 100 });
   });
-  const metrics = agentUsagePrometheus(new BooksRepo(db));
+  const metrics = agentUsagePrometheus(forStateRead(testStores(db)));
   expect(metrics).toContain(`podible_agent_model_calls_total${label} 3\n`);
   expect(metrics).toContain(`podible_agent_usage_missing_total${label} 1\n`);
   expect(metrics).toContain(`podible_agent_cached_input_tokens_total${label} 40000\n`);

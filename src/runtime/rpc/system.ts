@@ -1,18 +1,18 @@
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../../db/job-store";
+import { getHealthSummary } from "../persistence/queries";
 import { health, server } from "../../application/system";
 import { systemRouter } from "../../rpc/system-router";
-import { bindPrivate, type RpcServices } from "./binding";
+import { bindPrivate } from "./binding";
 
-type Sources = {
-  getHealthSummary(): { jobs: Record<string, number>; releases: Record<string, number>; queueSize: number };
-};
-
-export function bindings(sources: Sources, { startTime }: RpcServices) {
+export function bindings(db: Database, jobs: JobStore, startTime: number) {
+  const summary = getHealthSummary(db, jobs);
   const routes = systemRouter.routes;
   return [
     bindPrivate(routes.health, health, ({ isAdmin }) => ({
       dependencies: isAdmin ? {
         readCounts() {
-          const { jobs, releases, queueSize } = sources.getHealthSummary();
+          const { jobs, releases, queueSize } = summary();
           return { jobs: { ...jobs }, releases: { ...releases }, queueSize };
         },
       } : {},

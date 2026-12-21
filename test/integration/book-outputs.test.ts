@@ -1,3 +1,4 @@
+import { forBookPartWriters } from "../fixtures/inputs";
 import { InventoryStore, ReleaseStore } from "@podible/lifecycle/store";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { bookPartWriters } from "../../src/library/book-parts";
@@ -8,10 +9,10 @@ import type { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { reviewProducer } from "../../src/db/lifecycle/book-attempts";
 import { assignDestination } from "../../src/db/lifecycle/writer-destinations";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 function fixture(db: Database) {
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Book",author:"Author"}).id;
   const release = (hash: string) => repo.bookReleases.create({
     bookId, provider:"fixture", title:"Book", mediaType:"ebook", url:"fixture",
@@ -19,7 +20,7 @@ function fixture(db: Database) {
   }).id;
   const releaseId = release("a");
   const job = (source = releaseId) =>
-    repo.createJob({type:"import",bookId,releaseId:source}).id;
+    repo.jobs.createJob({type:"import",bookId,releaseId:source}).id;
   const manifestationId = repo.assets.addManifestation({bookId,kind:"ebook"}).id;
   const input = (path: string) => ({
     bookId, sourceReleaseId:releaseId, manifestationId, kind:"single" as const, mime:"application/pdf",
@@ -39,7 +40,7 @@ test("book outputs: only recorded producers survive restart regardless of import
   const unknown = [add("manual"),add("missing","import:9999"),add("wrong","import:"+other),
     add("noncanonical","import:0"+newer)];
   // Historical state only: the old job already finished with a committed file.
-  const run = repo.getJobExecution(direct)!.run_id;
+  const run = repo.jobs.getJobExecution(direct)!.run_id;
   const oldRun = run.replace(":import:",":download:");
   db.run("UPDATE operations SET id=?,kind='download',status='done' WHERE id=?",[oldRun,run]);
   db.run("UPDATE job_executions SET run_id=? WHERE job_id=?",[oldRun,direct]);
@@ -48,7 +49,7 @@ test("book outputs: only recorded producers survive restart regardless of import
   db.run("UPDATE assets SET import_key=NULL");
   db.run("UPDATE assets SET import_key=? WHERE id=?",["import:"+parent,unknown[0]!]);
   initializeApplication(db);
-  expect(repo.getJob(direct)).toMatchObject({type:"download",status:"succeeded"});
+  expect(repo.jobs.getJob(direct)).toMatchObject({type:"download",status:"succeeded"});
   expect(db.query("SELECT c.job_id,a.id FROM assets a JOIN lifecycle_contributions c ON c.id=a.contribution_id ORDER BY c.job_id").values())
     .toEqual([[child,first],[direct,second]]);
   for (const [producer,asset] of [[child,first],[direct,second]] as const) {
@@ -87,15 +88,15 @@ test("removing a transfer preserves its contribution but revokes permission to w
   const {repo,job,input} = fixture(db);
   const producerJobId = job();
   const asset = repo.assets.addAsset({...input("file"),producerJobId});
-  const writer = repo.getJob(producerJobId)!;
-  const grant = repo.acquisitionParts.destination(writer)!;
+  const writer = repo.jobs.getJob(producerJobId)!;
+  const grant = repo.jobs.acquisitionParts.destination(writer)!;
   db.exec("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('old','client','hash')");
   db.run("UPDATE lifecycle_contributions SET transfer_id='old' WHERE id=?", [grant.contributionId]);
   db.run("DELETE FROM lifecycle_transfers WHERE id='old'");
   initializeApplication(db);
   expect(repo.assets.producerForAsset(asset.id)).toBe(producerJobId);
   expect(repo.assets.findAssetByProducer(producerJobId)?.id).toBe(asset.id);
-  expect(repo.acquisitionParts.destination(writer)).toBeNull();
+  expect(repo.jobs.acquisitionParts.destination(writer)).toBeNull();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -137,7 +138,7 @@ test("inline downloads follow slot custody, not the original registration offer"
     .toEqual([0,1,2].map(position=>[position,writer,writer]));
   const slots = f.db.query<{offer:string;acquisition_id:string;transfer_id:string},[]>(
     "SELECT offer,acquisition_id,transfer_id FROM lifecycle_choice_parts JOIN lifecycle_release_sources USING(release_id)").all();
-  f.repo.transaction(()=>{
+  f.repo.jobs.transaction(()=>{
     const releases = new ReleaseStore(f.db);
     const inventory = new InventoryStore(f.db);
     for (const slot of slots) {
@@ -148,11 +149,11 @@ test("inline downloads follow slot custody, not the original registration offer"
     }
   });
   f.db.run("UPDATE lifecycle_transfers SET offer_key=CASE WHEN native_id=? THEN '' ELSE 'prior-offer' END",[f.hashes[0]!]);
-  const rows = f.repo.listDownloads();
+  const rows = f.repo.downloads.listDownloads();
   expect(rows.filter(row => row.current)).toHaveLength(3);
-  const other = f.repo.createJob({type:"import",bookId:f.book.id,releaseId:rows[0]!.release_id!});
+  const other = f.repo.jobs.createJob({type:"import",bookId:f.book.id,releaseId:rows[0]!.release_id!});
   expect(f.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0",[other.id]).changes).toBe(1);
-  expect(f.repo.getDownload(undefined,rows[0]!.contribution_id)?.current).toBe(false);
+  expect(f.repo.downloads.getDownload(undefined,rows[0]!.contribution_id)?.current).toBe(false);
 });
 
 test("partial and final batches seal only outstanding volumes before import", async () => {
@@ -187,7 +188,7 @@ test("partial and final batches seal only outstanding volumes before import", as
   expect(seal.mock.calls.map(call=>call[3].ref.nativeId)).toEqual(order);
   expect(reads.map(row => row.hash).sort()).toEqual(order.slice(1).flatMap(hash => [hash,hash]).sort());
   for (const read of reads) expect(read.sealed).toEqual(order);
-  expect(f.repo.getJobStatus(writer)).toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(writer)).toBe("succeeded");
 });
 
 test("inspection replay without in-memory receipts revalidates each source through sealing", async () => {
@@ -205,7 +206,7 @@ test("inspection replay without in-memory receipts revalidates each source throu
   await f.tick();
   expect(seal.mock.calls.map(call=>call[3].ref.nativeId)).toEqual([...f.hashes,...f.hashes]);
   expect(files).toHaveBeenCalledTimes(4);
-  expect(f.repo.getJobStatus(writer)).toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(writer)).toBe("succeeded");
 });
 
 test("a registration replaced after the partial snapshot cannot supply import files", async () => {
@@ -227,35 +228,35 @@ test("one acquisition publishes distinct ordered releases across restarts withou
   const bookId = f.book.id;
   const writer = await f.start();
   f.reopen();
-  const candidateId = f.repo.acquisitionParts.destination(f.job(0))!.manifestationId!;
+  const candidateId = f.repo.jobs.acquisitionParts.destination(f.job(0))!.manifestationId!;
   const offers = f.db.query<{offer:string},[]>("SELECT offer FROM lifecycle_choice_parts ORDER BY position").all().map(row=>row.offer);
   expect(offers).toHaveLength(3);
-  const publication = () => bookPartWriters(f.repo,{bookId,candidateId,parts:offers.length},
+  const publication = () => bookPartWriters(forBookPartWriters(f.repo),{bookId,candidateId,parts:offers.length},
     f.repo.assets.listAssetsByManifestation(candidateId));
-  const downloads = f.repo.listDownloads();
+  const downloads = f.repo.downloads.listDownloads();
   const sources = f.parts.map(part=>f.repo.bookReleases.byInfoHash(part.infoHash)!.id);
   expect(downloads.map(row=>row.release_id)).toEqual(sources);
   for (const [position,part] of f.parts.entries()) {
     const offer = offers[position]!;
-    const grant = f.repo.acquisitionParts.destination(f.repo.getJob(writer)!,position)!;
+    const grant = f.repo.jobs.acquisitionParts.destination(f.repo.jobs.getJob(writer)!,position)!;
     expect(downloads[position]).toMatchObject({job_id:writer,job_type:"acquire",part:position,current:true,
       contribution_id:grant.contributionId,registration_id:f.repo.bookTorrents.get(part.infoHash)!.registrationId});
-    expect(f.repo.getDownload(undefined,grant.contributionId)).toEqual(downloads[position]!);
+    expect(f.repo.downloads.getDownload(undefined,grant.contributionId)).toEqual(downloads[position]!);
     if (position) {
-      expect(f.repo.getDownload(writer)).toBeNull();
-      expect(f.repo.retryDownload(writer)).toBeNull();
+      expect(f.repo.downloads.getDownload(writer)).toBeNull();
+      expect(f.repo.downloads.retryDownload(writer)).toBeNull();
     }
     if (position === 2) {
-      const run = f.repo.getJobExecution(writer)!.run_id;
+      const run = f.repo.jobs.getJobExecution(writer)!.run_id;
       const stage = f.repo.operations.get(run)!.stage;
       f.db.run("UPDATE operations SET status='failed',failure='stopped' WHERE id=?",[run]);
-      expect(f.repo.getDownload(writer,grant.contributionId)).toMatchObject({
+      expect(f.repo.downloads.getDownload(writer,grant.contributionId)).toMatchObject({
         stage,job_status:"failed",release_status:"downloading"});
       f.db.run("UPDATE lifecycle_choice_parts SET offer='wrong' WHERE position=2");
-      expect(f.repo.retryDownload(writer,grant.contributionId)).toBeNull();
-      expect(f.repo.getJob(writer)?.status).toBe("failed");
+      expect(f.repo.downloads.retryDownload(writer,grant.contributionId)).toBeNull();
+      expect(f.repo.jobs.getJob(writer)?.status).toBe("failed");
       f.db.run("UPDATE lifecycle_choice_parts SET offer=? WHERE position=2",[offer]);
-      expect(f.repo.retryDownload(writer,grant.contributionId)).toMatchObject({id:writer,status:"queued"});
+      expect(f.repo.downloads.retryDownload(writer,grant.contributionId)).toMatchObject({id:writer,status:"queued"});
     }
     expect(publication().kind).toBe("mismatch");
     if (position) expect(() => f.repo.assets.addAsset({bookId,sourceReleaseId:sources[0]!,
@@ -275,7 +276,7 @@ test("one acquisition publishes distinct ordered releases across restarts withou
   }
   expect(f.db.query("SELECT type FROM jobs WHERE type IN ('acquire','import','download')").values()).toEqual([["acquire"]]);
   expect(publication()).toMatchObject({kind:"mapped",choice:{publisher:{acquisition:"discovery:"+writer}}});
-  const review = f.repo.createJob({type:"import",bookId,releaseId:sources[1]!});
+  const review = f.repo.jobs.createJob({type:"import",bookId,releaseId:sources[1]!});
   const middle = f.repo.assets.findAssetByProducer(writer,1)!;
   expect(reviewProducer(f.db,review.id,[middle.id])).toBe(writer);
   expect(reviewProducer(f.db,review.id,[f.repo.assets.findAssetByProducer(writer,0)!.id])).toBeUndefined();

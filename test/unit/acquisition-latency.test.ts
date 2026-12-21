@@ -1,7 +1,8 @@
+import { forRecordPublicationLatency, forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { acquisitionLatencyPrometheus, measurePublicationPhase, publicationPhasePrometheus,
   recordPublicationLatency, recordPublicationPhase, recordViewLatency, savedCompletionTime } from "../../src/media/acquisition-latency";
 
@@ -19,12 +20,12 @@ test("publication diagnostics time failed calls without swallowing the error", a
 test("publication latency is persisted once and reused torrents do not count as new downloads", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const readyAt = "2026-11-10T03:02:00.000Z";
   // The workflow reads its existing durable available event when replaying.
   const event = "tv-published:1:2";
-  const time = repo.readAcquisitionEventTime.bind(repo);
-  repo.readAcquisitionEventTime = (media, key, stage) => media === "tv"
+  const time = repo.acquisitionLatency.readAcquisitionEventTime;
+  repo.acquisitionLatency.readAcquisitionEventTime = (media, key, stage) => media === "tv"
     ? stage === "available" && key === event ? readyAt : stage === "publishing" && key === "publish" ? "2026-11-10T03:01:50.000Z" : null
     : time(media, key, stage);
   const input = {
@@ -32,11 +33,11 @@ test("publication latency is persisted once and reused torrents do not count as 
     completeAt: "2026-11-10T03:01:00.000Z", publishingEvent: "publish",
     publicationEvent: event,
   };
-  recordPublicationLatency(repo, input);
-  recordPublicationLatency(repo, input);
-  recordPublicationLatency(repo, { ...input, acquisitionId: 2, completeAt: "2026-11-09T03:01:00.000Z" });
-  recordViewLatency(repo, "tv", 24);
-  const exposition = acquisitionLatencyPrometheus(new BooksRepo(db));
+  recordPublicationLatency(forRecordPublicationLatency(repo), input);
+  recordPublicationLatency(forRecordPublicationLatency(repo), input);
+  recordPublicationLatency(forRecordPublicationLatency(repo), { ...input, acquisitionId: 2, completeAt: "2026-11-09T03:01:00.000Z" });
+  recordViewLatency(forStateTransaction(repo), "tv", 24);
+  const exposition = acquisitionLatencyPrometheus(forStateRead(testStores(db)));
   const metric = "podible_acquisition_latency_seconds";
   expect(exposition).toContain(`${metric}_count{media="tv",phase="complete_to_ready"} 1\n`);
   expect(exposition).toContain(`${metric}_sum{media="tv",phase="complete_to_publish"} 50\n`);

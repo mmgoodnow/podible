@@ -1,3 +1,4 @@
+import { forTvAdmission } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
@@ -49,7 +50,7 @@ test("a completed torrent with a short file or substituted path cannot publish i
     const root = join(series.root,"tv");
     const tv = fixtureServices(root);
     series.settings.tv = {...series.settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
-    series.repo.updateSettings(series.settings);
+    series.repo.settings.updateSettings(series.settings);
     const entry = catalog(), keys = entry.episodes.slice(0,2).map(e=>e.key);
     tv.addPack("season",keys);
     const files = tv.services.client.files.bind(tv.services.client);
@@ -60,8 +61,8 @@ test("a completed torrent with a short file or substituted path cannot publish i
       return members;
     };
     const request = series.repo.tv.request(series.reader.id,entry,defaultVideoQualityPolicy,keys);
-    queueTvSeasons(series.repo,request.requestId);
-    const tick = operationDispatcher({repo:series.repo,getSettings:()=>series.settings,tvServices:tv.services});
+    queueTvSeasons(forTvAdmission(series.repo),request.requestId);
+    const tick = operationDispatcher({db: series.repo.db,getSettings:()=>series.settings,tvServices:tv.services});
     await expect(tick()).rejects.toThrow("declared canonical regular object");
     expect(changed).toBe(true);
     expect(series.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
@@ -77,7 +78,7 @@ test("a completed torrent with a short file or substituted path cannot publish i
       if (!damaged) { await damage(await fs.realpath(list[0]!.path)); damaged = true; }
       return list;
     };
-    const acquire = operationDispatcher({repo:music.repo,getSettings:()=>music.settings,itemServices:disc.services});
+    const acquire = operationDispatcher({db: music.repo.db,getSettings:()=>music.settings,itemServices:disc.services});
     await expect(acquire()).rejects.toThrow("declared canonical regular object");
     expect(damaged).toBe(true);
     expect(disc.published.size).toBe(0);

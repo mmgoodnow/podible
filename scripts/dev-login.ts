@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { ensureConfigDir } from "../src/config";
 import { createSessionToken, hashSessionToken } from "../src/auth";
 import { openDatabase } from "../src/db";
-import { BooksRepo } from "../src/repo";
+import { identity, settings } from "../src/runtime/persistence/accounts";
+import { startJobs } from "../src/runtime/persistence/jobs";
 import type { AuthProvider } from "../src/app-types";
 
 function usage(): never {
@@ -84,15 +85,17 @@ await ensureConfigDir();
 
 const { booksDbPath } = await import("../src/config");
 const db = openDatabase(booksDbPath);
-const repo = new BooksRepo(db);
 
 try {
-  repo.ensureSettings();
+  // Refuse to modify an installation the service cannot start.
+  startJobs(db);
+  settings(db).ensureSettings();
+  const users = identity(db);
   const provider = "local" as AuthProvider;
   const providerUserId = stableLocalProviderUserId(options.user);
-  const existing = repo.identity.listUsers(provider).find((user) => user.provider_user_id === providerUserId) ?? null;
+  const existing = users.listUsers(provider).find((user) => user.provider_user_id === providerUserId) ?? null;
   const username = slugify(options.user) || "dev-user";
-  const user = repo.identity.upsertUser({
+  const user = users.upsertUser({
     provider,
     providerUserId,
     username,
@@ -101,7 +104,7 @@ try {
   });
 
   const token = createSessionToken();
-  const session = repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
+  const session = users.createSession(user.id, hashSessionToken(token), null, "browser");
   const loginUrl = `${options.origin}/`;
 
   console.log(`Dev login created for ${options.user}`);

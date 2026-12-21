@@ -1,13 +1,13 @@
 import { openDatabase } from "../../src/db";
 import { spyOn } from "bun:test";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import * as openLibrary from "../../src/library/openlibrary";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { bootBackgroundWorker } from "../../src/runtime/worker-bootstrap";
 import { workerData } from "node:worker_threads";
 
 using db = openDatabase(workerData.databasePath);
-const fixture = new BooksRepo(db);
+const fixture = testStores(db);
 if (!fixture.catalog.findBookByTitleAuthor("Worker", "Fixture"))
   fixture.catalog.createBook({ title: "Worker", author: "Fixture" });
 
@@ -23,14 +23,14 @@ db.exec(`CREATE TRIGGER IF NOT EXISTS fixture_hydrated AFTER UPDATE OF descripti
   END`);
 using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
   const id = currentEffects()!.jobId;
-  const payload = JSON.parse(fixture.getJob(id)!.payload_json ?? "{}");
-  const generation = fixture.jobExecutionGeneration(id);
-  if (payload.op === "crash" && !fixture.getJsonState(`crashed:${id}`)) {
-    fixture.setJsonState(`checkpoint:${id}`, true);
-    fixture.setJsonState(`crashed:${id}`, true);
+  const payload = JSON.parse(fixture.jobs.getJob(id)!.payload_json ?? "{}");
+  const generation = fixture.jobs.jobExecutionGeneration(id);
+  if (payload.op === "crash" && !fixture.settings.getJsonState(`crashed:${id}`)) {
+    fixture.settings.setJsonState(`checkpoint:${id}`, true);
+    fixture.settings.setJsonState(`crashed:${id}`, true);
     process.exit(7);
   }
-  fixture.setJsonState(`entered:${id}`, true);
+  fixture.settings.setJsonState(`entered:${id}`, true);
   if (payload.op === "cpu" || payload.op === "lock") {
     const work = () => {
       const end = Date.now() + Number(payload.ms ?? 1000);

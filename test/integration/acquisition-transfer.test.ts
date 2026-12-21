@@ -1,3 +1,7 @@
+import {
+  forBookDownloadClient, forMovieAdmission, forQueueBookSelection, forReadBookTransfers,
+  forTransferReads,
+} from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -9,7 +13,7 @@ import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { type canWatchTransfer, readBookTransfers, readTransfer, transferSamples } from "../../src/runtime/acquisition-transfer";
 import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contracts";
 import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
@@ -42,9 +46,9 @@ test("one book writer reports distinct registrations and drops a sample if any p
   using f = threeVolumes();
   const {repo,client,parts} = f;
   const bookId = f.book.id;
-  const {jobId:writer} = queueBookSelection(repo,{bookId,mediaType:"ebook",
+  const {jobId:writer} = queueBookSelection(forQueueBookSelection(repo),{bookId,mediaType:"ebook",
     parts:parts.map(part=>({...part,guid:part.providerGuid,mediaType:"ebook"}))});
-  expect(repo.readBookActivity(bookId)).toMatchObject({activeDownload:false,activeAcquisition:true});
+  expect(repo.jobs.readBookActivity(bookId)).toMatchObject({activeDownload:false,activeAcquisition:true});
   expect(await f.tick()).toBe(true);
   expect(f.op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
   for (const [position,part] of parts.entries()) {
@@ -52,11 +56,11 @@ test("one book writer reports distinct registrations and drops a sample if any p
     Object.assign(client.records.get(part.infoHash)!.snapshot,{state:"downloading",bytesDone:5,
       sizeBytes:10*(position+1),downloadBytesPerSecond:1});
   }
-  expect(repo.readBookActivity(bookId)).toMatchObject({activeDownload:true,activeAcquisition:true});
-  const sample = () => readTransfer(repo,{media:"book",id:bookId},null,client);
+  expect(repo.jobs.readBookActivity(bookId)).toMatchObject({activeDownload:true,activeAcquisition:true});
+  const sample = () => readTransfer(forTransferReads(repo),{media:"book",id:bookId},null,client);
   expect(await sample()).toEqual({bytesDone:15,sizeBytes:60,bytesPerSecond:3,etaSeconds:25});
   const book = repo.catalog.getBook(bookId)!;
-  const progress = await enrichLibraryBookProgress(book, id => readBookTransfers(repo, id, () => bookDownloadClient(repo, client)));
+  const progress = await enrichLibraryBookProgress(book, id => readBookTransfers(forReadBookTransfers(repo), id, () => bookDownloadClient(forBookDownloadClient(repo), client)));
   expect(progress.fullPseudoProgress).toBe(18.75);
   const ops = await rpcContext(repo, rpcToken(repo, "admin"), {
     bookTorrentClient: client, providers: { "admin-web": { transmission: null } },
@@ -77,18 +81,18 @@ test("one book writer reports distinct registrations and drops a sample if any p
 test("movie transfer samples stay scoped to an owned active download, dedupe subscribers, and stop on revocation", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db), root = await realpath(await mkdtemp(join(tmpdir(), "podible-transfer-")));
+  const repo = testStores(db), root = await realpath(await mkdtemp(join(tmpdir(), "podible-transfer-")));
   const abort = new AbortController();
   try {
     const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "transfer-owner", username: "Owner" });
     const other = repo.identity.upsertUser({ provider: "local", providerUserId: "transfer-other", username: "Other", isAdmin: true });
     repo.identity.createSession(owner.id, hashSessionToken("transfer-owner"), null, "app");
     repo.identity.createSession(other.id, hashSessionToken("transfer-other"), null, "app");
-    const settings = repo.ensureSettings();
+    const settings = repo.settings.ensureSettings();
     settings.movies.managedRoot = root;
-    repo.updateSettings(settings);
+    repo.settings.updateSettings(settings);
     const request = repo.movies.request(owner.id, fixtureMovie, defaultVideoQualityPolicy);
-    const batch = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+    const batch = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     const clientId = "transmission:11111111-1111-4111-8111-111111111111", hash = "a".repeat(40);
     const directory = join(root, "downloads", "actual");
     await mkdir(directory, { recursive: true });
@@ -105,7 +109,7 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
       return { torrents: [{ hashString: hash, labels: ["Podible Movies"], downloadDir: directory, status: 4,
         leftUntilDone: 100 - done, sizeWhenDone: 100, rateDownload: done ? 2 : 0, error: 0, errorString: "not public" }] };
     } } };
-    const handler = createPodibleFetchHandler(repo, Date.now(), null, { acquisitionTransmission: reader });
+    const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { acquisitionTransmission: reader });
     const url = `http://fixture.invalid/api/trpc/acquisition.transfer?${new URLSearchParams({ input: JSON.stringify(scope) })}`;
     for (const [token, error] of [[null, "UNAUTHORIZED"], ["transfer-other", "FORBIDDEN"]] as const) {
       const response = await handler(new Request(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} }));
@@ -113,8 +117,9 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
     }
     expect(calls).toBe(0);
     const alive = () => !!repo.identity.getSessionByTokenHash(hashSessionToken("transfer-owner"));
-    const stream = transferSamples(repo, scope, alive, abort.signal, reader);
-    const second = transferSamples(repo, scope, alive, abort.signal, reader);
+    const reads = forTransferReads(repo);
+    const stream = transferSamples(reads, scope, alive, abort.signal, reader);
+    const second = transferSamples(reads, scope, alive, abort.signal, reader);
     const zero = { sample: { bytesDone: 0, sizeBytes: 100, bytesPerSecond: 0, etaSeconds: null } };
     expect((await stream.next()).value).toEqual(zero);
     expect((await second.next()).value).toEqual(zero);
@@ -123,10 +128,10 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
     const next = await Promise.all([stream.next(), Bun.sleep(transferIntervalMs + 25)]);
     expect(next[0].value).toEqual({ sample: { bytesDone: 62, sizeBytes: 100, bytesPerSecond: 2, etaSeconds: 19 } });
     expect(calls).toBe(2);
-    repo.markJobCancelled(batch.job_id!, "fixture stopped");
-    expect(await readTransfer(repo, scope, reader)).toBeNull();
+    repo.jobs.markJobCancelled(batch.job_id!, "fixture stopped");
+    expect(await readTransfer(forTransferReads(repo), scope, reader)).toBeNull();
     expect(calls).toBe(2);
-    repo.transaction(() => { db.query("DELETE FROM sessions WHERE token_hash=?").run(hashSessionToken("transfer-owner")); });
+    repo.jobs.transaction(() => { db.query("DELETE FROM sessions WHERE token_hash=?").run(hashSessionToken("transfer-owner")); });
     expect((await second.next()).done).toBe(true);
   } finally { abort.abort(); await rm(root, { recursive: true, force: true }); }
 }, 16_000);

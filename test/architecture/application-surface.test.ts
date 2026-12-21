@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 import { z } from "zod";
 import { openDatabase } from "../../src/db";
 import { JOB_TYPES } from "../../src/job-types";
-import { BooksRepo } from "../../src/repo";
 import { handleRpcMethod } from "../../src/rpc";
 import { createRpcDispatcher } from "../../src/runtime/rpc/dispatch";
 import { appRouter } from "../../src/trpc";
@@ -29,7 +28,7 @@ function expand(protocol: string, groups: Record<string, string[]>) {
 // Scope at 520b5ff3, not proof of the implementation behind these entry points.
 test("Application scope preserves RPC access, tRPC procedures and durable jobs", async () => {
   const db = openDatabase(":memory:");
-  const forRequest = createRpcDispatcher(new BooksRepo(db), { startTime: Date.now() });
+  const forRequest = createRpcDispatcher(db, { startTime: Date.now() });
   db.close(); // Public help should not need a store.
   const response = await handleRpcMethod("help", {}, forRequest(new Request("http://localhost/rpc/help")));
   const payload = await response.json();

@@ -34,7 +34,7 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "owner", username: "owner", isAdmin: false });
   const work = await services.families[0]!.resolve(album.catalogId);
   const { jobId, requestId } = repo.itemJobs.request(user.id, album.family, work);
-  const { id } = itemCommand.parse(JSON.parse(repo.getJob(jobId!)!.payload_json!));
+  const { id } = itemCommand.parse(JSON.parse(repo.jobs.getJob(jobId!)!.payload_json!));
   const version = "version:" + id;
   const demand = { workId, action: "initial", items: itemIds.map(itemId => ({
     ...tracks.find(track => track.id === itemId)!, active: null, wanted: true, files: [],
@@ -79,7 +79,7 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
   expect(f.db.query("SELECT item_id, version_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values())
     .toEqual(itemIds.map(item => [item, version]));
 
-  const jobs = repo.listJobsByType("torrent_reuse");
+  const jobs = repo.jobs.listJobsByType("torrent_reuse");
   expect(jobs).toHaveLength(1);
   const job = jobs[0]!;
   const { operationId } = seedJobPayload.parse(JSON.parse(job.payload_json!));

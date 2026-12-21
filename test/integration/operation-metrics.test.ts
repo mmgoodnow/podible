@@ -5,18 +5,18 @@ import { once } from "node:events";
 import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 test("oldest queue age starts at eligibility, including due waits and expired leases", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const now = Date.now();
   const age = () => repo.operations.queueAgeSeconds(now);
   expect(age()).toBe(0);
   function add(status: string, due: number) {
-    const job = repo.createJob({ type: "metadata_hydration" });
-    const id = repo.getJobExecution(job.id)!.run_id;
+    const job = repo.jobs.createJob({ type: "metadata_hydration" });
+    const id = repo.jobs.getJobExecution(job.id)!.run_id;
     db.query("UPDATE operations SET status=?, due_ms=?, lease=? WHERE id=?")
       .run(status, now + due, status === "running" ? "owner" : null, id);
     return id;
@@ -39,13 +39,13 @@ test("oldest queue age starts at eligibility, including due waits and expired le
 test("authenticated metrics see background stalls through late settlement without identity labels", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "test", username: "Admin", isAdmin: true });
   repo.identity.createSession(admin.id, hashSessionToken("test-token"), null, "app");
-  repo.createJob({ type: "metadata_hydration", payload: { secret: "private-payload" } });
+  repo.jobs.createJob({ type: "metadata_hydration", payload: { secret: "private-payload" } });
   db.query("UPDATE operations SET due_ms=?").run(Date.now() - 5000);
-  const handler = createPodibleFetchHandler(repo, Date.now());
+  const handler = createPodibleFetchHandler(repo.db, Date.now());
   async function scrape() {
     const response = await handler(new Request("http://fixture.invalid/metrics", { headers: { Authorization: "Bearer test-token" } }));
     expect(response.status).toBe(200);

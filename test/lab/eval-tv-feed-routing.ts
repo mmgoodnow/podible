@@ -1,9 +1,10 @@
+import { forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { eligibleFeedSeason, tvSeasonPackHint } from "@podible/tv/episodes";
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, estimateAgentUsageUsd, withAgentUsageAccounting } from "../../src/agent-usage";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { identityByItem, matchUnidentified, feedEvidence } from "../../src/media/feed-identity";
 import { createTvFeedMatcher, seriesIdentity, type TvFeedRoutingPolicy } from "../../src/tv/feed-agent";
@@ -69,7 +70,7 @@ export async function replayPair(fixture: PairedTvCase, mode: PairMode,
 async function replay(fixture: TvFeedCase | PairedTvCase, policy: TvFeedRoutingPolicy, apiKey: string, pair?: PairMode) {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const gateScores: { choice: string; confidence: number | null; probability: number | null }[] = [];
   const transport = async (url: string, init: RequestInit) => {
     const response = await fetch(url, init);
@@ -87,12 +88,12 @@ async function replay(fixture: TvFeedCase | PairedTvCase, policy: TvFeedRoutingP
   const matcher = (mode: "acquire" | "reuse" | "joint") =>
     createTvFeedMatcher(defaultSettings({ agents: { apiKey } }), undefined, mode, transport, policy);
   const started = performance.now();
-  const score = await withAgentUsageAccounting(repo, async () => {
+  const score = await withAgentUsageAccounting(forStateTransaction(repo), async () => {
     if ("reuseExpected" in fixture && pair) return replayPair(fixture, pair, matcher);
     return scoreRoutes(fixture, await matcher(fixture.mode)(fixture.input));
   });
   const ms = Math.round(performance.now() - started);
-  const metrics = agentUsagePrometheus(repo).split("\n");
+  const metrics = agentUsagePrometheus(forStateRead(repo)).split("\n");
   const count = (name: string, api: string) => metrics.filter(line => line.startsWith(`podible_agent_${name}{`)
     && line.includes(`workflow="tv-feed",api="${api}"`)).reduce((n, line) => n + Number(line.split(" ").at(-1)), 0);
   const usage = Object.fromEntries((["decisions", "responses"] as const).map(api => {

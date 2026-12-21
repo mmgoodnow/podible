@@ -1,9 +1,10 @@
+import { forSettingsRead, forStateWrite, forTorrentRetirement } from "./inputs";
 import { application } from "./application";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "./stores";
 import { stewardshipBinding, type StewardshipConnection } from "../../src/media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
 import { recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
@@ -18,11 +19,11 @@ export const retirementFixtureHash = "a".repeat(40);
 export async function retirementFixture(options: { offerKey?: string; frozenSeedSeconds?: number; testBook?: boolean; converted?: boolean; freshEvidence?:boolean } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-retirement-")));
   const db = application(path.join(root, "domain.sqlite"), options.converted ? "converted" : "fresh");
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings(); settings.libraryRoot = root; repo.settings.updateSettings(settings);
   const admin = options.testBook ? repo.identity.upsertUser({ provider: "local", providerUserId: "test", username: "Fixture", isAdmin: true }) : null;
   const book = repo.catalog.createBook({ title: "Deleted source owner", author: "Fixture", addedByUserId: admin?.id ?? null });
-  if (admin) repo.transaction(() => repo.testRequests.mark("book", book.id, book.id, admin.id));
+  if (admin) repo.jobs.transaction(() => repo.testRequests.mark("book", book.id, book.id, admin.id));
   const downloadRoot = path.join(root, ".podible", "downloads"), directory = path.join(downloadRoot, retirementFixtureHash);
   const token = randomUUID(); await fs.mkdir(directory, { recursive: true });
   await fs.writeFile(path.join(downloadRoot, ".podible-content.json"), JSON.stringify({ id: token }));
@@ -30,7 +31,7 @@ export async function retirementFixture(options: { offerKey?: string; frozenSeed
   const retainedFile = path.join(directory, "keep.m4b"); await fs.writeFile(retainedFile, "seed data must survive");
   repo.bookTorrents.reserve({ offerKey: options.offerKey, infoHash: retirementFixtureHash, bookId: book.id, clientId: retirementFixtureClient, rootPath: downloadRoot, rootToken: token });
   if (!admin) db.query("DELETE FROM books WHERE id=?").run(book.id);
-  const binding = stewardshipBinding(repo, "books", { ...repo.bookTorrents.get(retirementFixtureHash)! }, retirementFixtureClient)!;
+  const binding = stewardshipBinding(forSettingsRead(repo), "books", { ...repo.bookTorrents.get(retirementFixtureHash)! }, retirementFixtureClient)!;
   let now = Date.parse("2026-11-04T12:00:00Z");
   const stats = () => [0, 1].map((index) => ({ id: index + 1, announce: `https://tracker${index}.invalid/${retirementFixtureSecret}/announce`,
     isBackup: index === 1, hasAnnounced: true, lastAnnounceSucceeded: false, lastAnnounceTimedOut: false,
@@ -41,7 +42,7 @@ export async function retirementFixture(options: { offerKey?: string; frozenSeed
   for (let index = 0; !options.freshEvidence && index < 3; index++) {
     if (index) now += 15 * 60_000;
     record.trackerStats = stats(); record.secondsSeeding = options.frozenSeedSeconds ?? MINIMUM_SEED_SECONDS + index * 900;
-    recordRetirementEvidence(repo, { bindingKey: binding.key, bindingDigest: binding.bindingDigest,
+    recordRetirementEvidence(forStateWrite(repo), { bindingKey: binding.key, bindingDigest: binding.bindingDigest,
       observedAt: new Date(now).toISOString(), ownershipVerified: true, complete: true, actualSeedSeconds: record.secondsSeeding, trackerStats: record.trackerStats });
   }
   const controller = new AbortController();
@@ -64,12 +65,12 @@ export async function retirementFixture(options: { offerKey?: string; frozenSeed
     },
   };
   const adapters = { daemon, now: () => now, readIdentityDigest: () => identities.identityDigest };
-  const service = new TorrentRetirement(repo, adapters);
-  const job = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+  const service = new TorrentRetirement(forTorrentRetirement(repo), adapters);
+  const job = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
   // Isolated service fault tests need a real claim, but scheduler tests must
   // leave the initial job unclaimed. Rebind that same claim after reopening.
   let claim: ReturnType<typeof claimMaintenance> | undefined;
-  function bind(owner: BooksRepo) {
+  function bind(owner: TestStores) {
     claim ??= claimMaintenance(repo, job.id, controller.signal);
     const { activeLocks, active, key } = claim(owner);
     return { activeLocks, ctx: { active, key } };
@@ -84,9 +85,9 @@ export async function retirementFixture(options: { offerKey?: string; frozenSeed
   return { root, db, repo, binding, retainedFile, daemon, connection, adapters, service, job: { id: job.id }, locator,
     get ctx() { return domain().ctx; },
     get activeLocks() { return domain().activeLocks; },
-    rebind: (owner: BooksRepo) => bind(owner).ctx,
+    rebind: (owner: TestStores) => bind(owner).ctx,
     sweep: (source: "books" | "screen", owner = { db, repo }) =>
-      retirementSweep(owner, source, adapters, owner.repo.getJobStatus(job.id) === "queued" ? job.id : undefined),
+      retirementSweep(owner, source, adapters, owner.repo.jobs.getJobStatus(job.id) === "queued" ? job.id : undefined),
     ref: { clientId: retirementFixtureClient, infoHash: retirementFixtureHash },
     readCount: () => reads, removeCount: () => removes, now: () => now, record: () => record,
     loseAck: () => { loseAck = true; }, rejectBeforeEffect: () => { rejectBeforeEffect = true; },

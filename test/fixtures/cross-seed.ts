@@ -1,3 +1,4 @@
+import { forMovieAdmission, forQueueCrossSeed, forStateWrite } from "./inputs";
 import { setJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
@@ -8,7 +9,7 @@ import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
@@ -21,20 +22,20 @@ import { materializeReuseLayout } from "../../src/media/reuse-layout";
 export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", cancelAcquisitionJob = false, descriptor?: Uint8Array) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-cross-seed-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  settings.movies.managedRoot = root; repo.updateSettings(settings);
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
+  settings.movies.managedRoot = root; repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-  const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
-  await prepareVideoStorage(repo, path.join(root, "objects"));
+  const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
+  await prepareVideoStorage(forStateWrite(repo), path.join(root, "objects"));
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
   const canonical = path.join(root, "objects", relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, original, { mode: 0o444 });
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
   publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
   repo.movies.finishAcquisition(acquisition.id);
-  if (cancelAcquisitionJob) repo.markJobCancelled(acquisition.job_id!);
-  else setJob(repo, acquisition.job_id!, { status: "succeeded" });
+  if (cancelAcquisitionJob) repo.jobs.markJobCancelled(acquisition.job_id!);
+  else setJob(repo.jobs, acquisition.job_id!, { status: "succeeded" });
   const files = [{ path: "Pack/renamed.mkv", bytes: Buffer.from(desired) }, ...(sidecar ? [{ path: "Pack/tracker.nfo", bytes: Buffer.from(sidecar) }] : [])];
   const data = Buffer.concat(files.map(file => file.bytes)), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());
@@ -62,25 +63,25 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
   // Native clone correctness/unsupported behavior is covered by reuse-layout tests.
   const materialize = materializeReuseLayout;
   const adapters: CrossSeedAdapters = { client: () => client, fetchMetainfo: async () => metainfo, materialize, pollMs: 1, maxPolls: 20 };
-  const ctx: WorkerHost = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: adapters };
+  const ctx: WorkerHost = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), crossSeedAdapters: adapters };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope, releaseId,
     policy: { minimumReuseRatio: 0.4, maximumExtraBytes: 8 } });
   return { root, db, repo, ctx, command, canonical, metadata, version, adapters, metainfo,
     counts: () => ({ adds, resumes, stops }), cleanup: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-export async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCrossSeed(f.repo, f.command), allowFailure = false) {
+export async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command), allowFailure = false) {
   if (allowFailure) f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(receipt.jobId);
   const runtime = await testWorker(f.ctx);
   try {
     await runtime.reconcile();
     const end = Date.now() + 10_000;
-    while (!["succeeded", "failed"].includes(f.repo.getJob(receipt.jobId)?.status ?? "")) {
+    while (!["succeeded", "failed"].includes(f.repo.jobs.getJob(receipt.jobId)?.status ?? "")) {
       if (Date.now() > end) throw new Error("Reuse runtime timed out"); await Bun.sleep(10);
     }
     if (!allowFailure) {
-      expect(f.repo.getJob(receipt.jobId)?.error).toBeNull();
-      expect(f.repo.getJob(receipt.jobId)?.status).toBe("succeeded");
+      expect(f.repo.jobs.getJob(receipt.jobId)?.error).toBeNull();
+      expect(f.repo.jobs.getJob(receipt.jobId)?.status).toBe("succeeded");
     }
     return f.repo.crossSeed.receipt(f.command.operationId)!;
   } finally { await runtime.stop(); }

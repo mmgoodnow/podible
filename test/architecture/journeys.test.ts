@@ -1,3 +1,4 @@
+import { forQueueAudioEditionRequest, forQueueCrossSeed, forTvAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { dispatchUntil, prepareUpgrade } from "./upgrade";
 import * as discovery from "../../src/worker/provider-step";
@@ -103,7 +104,7 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
     disc.state.seedSeconds = minimum-1;
     const tick = operationDispatcher({...f.context,...services});
     repo.operations.signalTransfers();
-    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.getJobExecution(jobId!)!.run_id]);
+    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.jobs.getJobExecution(jobId!)!.run_id]);
     expect(await tick()).toBe(true);
     expect(disc.rpc.reads).toEqual([nativeId]);
     expect(disc.rpc.sends).toEqual([]);
@@ -116,7 +117,7 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
     retire.mockClear();
     read.mockClear();
     disc.state.seedSeconds = minimum;
-    await dispatchUntil(f,services,()=>repo.getJobStatus(jobId!)==="succeeded");
+    await dispatchUntil(f,services,()=>repo.jobs.getJobStatus(jobId!)==="succeeded");
     const binding = retire.mock.calls[0]![1];
     expect(read.mock.calls[0]![0]).toBe(binding);
     expect(remove).toHaveBeenCalledTimes(1);
@@ -171,13 +172,13 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
 
 function expectBookWriter(f:Host, writer:number, hashes:string[]) {
   expect(f.db.query("SELECT id FROM jobs WHERE type IN ('download','import')").all()).toEqual([]);
-  const job = f.repo.getJob(writer)!;
+  const job = f.repo.jobs.getJob(writer)!;
   expect(job.type).toBe("acquire");
   for (const [part,hash] of hashes.entries()) {
     const release = f.repo.bookReleases.byInfoHash(hash)!;
-    const grant = f.repo.acquisitionParts.source(job,release.id)!;
+    const grant = f.repo.jobs.acquisitionParts.source(job,release.id)!;
     expect(grant).toMatchObject({part,infoHash:hash,sequenceInManifestation:0});
-    expect(f.repo.acquisitionParts.get("book:"+grant.manifestationId)).toBeNull();
+    expect(f.repo.jobs.acquisitionParts.get("book:"+grant.manifestationId)).toBeNull();
     const output = f.repo.assets.findAssetByProducer(writer,part);
     if (part === hashes.length-1)
       expect(output).toMatchObject({source_release_id:release.id,manifestation_id:grant.manifestationId});
@@ -254,7 +255,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     return {results:listings,failures:[]};
   }) : undefined;
   const services: Partial<WorkerHost> = ports;
-  const writer = family === "book" ? f.repo.listJobsByType("acquire")[0]!.id : null;
+  const writer = family === "book" ? f.repo.jobs.listJobsByType("acquire")[0]!.id : null;
   const client = journeyClient(services);
   // A checkpoint constructed only for restoration is not evidence of selection.
   // Attribute only rows actually written by save, across both database reopens.
@@ -422,7 +423,7 @@ async function requestAgain(f: Host, family: typeof journeys[number]["family"], 
   switch (family) {
     case "book": {
       const bookId = Number(items[0]!.split(":")[1]);
-      expect(queueAudioEditionRequest(repo, bookId, "narrated", userId).status).toBe("ready");
+      expect(queueAudioEditionRequest(forQueueAudioEditionRequest(repo), bookId, "narrated", userId).status).toBe("ready");
       break;
     }
     case "movie": {
@@ -433,9 +434,9 @@ async function requestAgain(f: Host, family: typeof journeys[number]["family"], 
     }
     case "TV pack": {
       const entry = repo.tv.entries()[0]!;
-      const request = repo.tv.requestSeasons(userId, entry, repo.getSettings().movies.qualityPolicy, [1]);
+      const request = repo.tv.requestSeasons(userId, entry, repo.settings.ensureSettings().movies.qualityPolicy, [1]);
       expect(repo.tv.missingEpisodes(request.requestId)).toEqual([]);
-      expect(queueTvSeasons(repo, request.requestId)).toEqual([]);
+      expect(queueTvSeasons(forTvAdmission(repo), request.requestId)).toEqual([]);
       break;
     }
     case "synthetic album":
@@ -509,7 +510,7 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   expect(identity.nativeId).toBe(nativeId);
   const recovered = registrations.flatMap(r => r.status === "fulfilled" && r.value.existing ? [r.value.ref] : []);
   expect(recovered).toContainEqual(identity);
-  const binding = f.repo.reuseTorrent(identity);
+  const binding = f.repo.reuse.reuseTorrent(identity);
   expect(binding?.id).toBeGreaterThan(0);
   expect(JSON.parse(binding!.location_json)).toMatchObject({rootId:expect.any(String),relativePath:expect.any(String)});
   const snapshots = await Promise.allSettled(download.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
@@ -540,7 +541,7 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
 
   const before = inventory(f);
   if (family === "book") {
-    const jobs = f.repo.listJobsByType("acquire");
+    const jobs = f.repo.jobs.listJobsByType("acquire");
     expect(jobs).toHaveLength(1);
     expectBookWriter(f,jobs[0]!.id,[nativeId]);
   }
@@ -584,7 +585,7 @@ async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number
   const [releaseId] = f.repo.releaseInbox.ingest("mirror",[{ mediaType:media, provider:"Mirror", guid:"copy",
     title:"Mirror", url:"https://fixture.invalid/copy", infoHash, sizeBytes:data.length, seeders:1, leechers:0, raw:{} }],now);
   const operationId = crypto.randomUUID();
-  const { jobId } = queueCrossSeed(f.repo,{ operationId, scope:{ media,targetId }, releaseId });
+  const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo),{ operationId, scope:{ media,targetId }, releaseId });
   let location: DownloadLocation | undefined, running = false, damaged = false;
   const paths = () => names.map(name => join(downloadRoot,location!.relativePath,"Mirror",name));
   const forbidden = async () => { throw Error("Unexpected repair or removal"); };
@@ -634,7 +635,7 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
       WHERE status='active' AND item_id=?`).get(item)!;
     return resolve(upgraded.root,row.path);
   });
-  await dispatchUntil(f,services,() => f.repo.getJobStatus(job) === "succeeded" &&
+  await dispatchUntil(f,services,() => f.repo.jobs.getJobStatus(job) === "succeeded" &&
     published().every((path,i) => readFileSync(path).equals(replacement[i]!)));
   const files = published();
   const before = inventory(f);
@@ -650,7 +651,7 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
       damage() { upgraded.records!.get(transfer.id)!.integrityError = "piece-mismatch"; } };
   })();
   const client: Pick<TorrentClient,"ensureAdded"> = seed.client;
-  expect(f.repo.getJob(seed.jobId)!.type).toBe("torrent_reuse");
+  expect(f.repo.jobs.getJob(seed.jobId)!.type).toBe("torrent_reuse");
   const executing = new AsyncLocalStorage<string>();
   const invoke = workerInvoker.invoke;
   const hashes: string[] = [];
@@ -686,7 +687,7 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
     expect(ref.nativeId).toBe(seed.infoHash);
     throw Error("Lost seed reply");
   };
-  const run = () => dispatchUntil(f,seed.services,() => f.repo.getJobStatus(seed.jobId) === "succeeded");
+  const run = () => dispatchUntil(f,seed.services,() => f.repo.jobs.getJobStatus(seed.jobId) === "succeeded");
   // Transmission fast-add requires source mtimes older than the registration second.
   const latest = Math.max(...files.map(path => statSync(path).mtimeMs));
   await Bun.sleep(Math.max(0,Math.ceil(latest / 1000) * 1000 + 1000 - Date.now()));
@@ -737,12 +738,12 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   await f.reopen();
   using checks = spyOn(monitorOperations, "processOptimisticCrossSeeds");
   const monitor = async () => {
-    const maintenance = f.repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+    const maintenance = f.repo.jobs.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
     await tickJob({ ...f.context, ...seed.services, stewardshipAdapters: {
       connection: null, retirement: { daemon: null },
       optimistic: "operationId" in seed ? { client: () => seed.client } : {},
     } }, maintenance.id);
-    expect(f.repo.getJobStatus(maintenance.id)).toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(maintenance.id)).toBe("succeeded");
   };
   const status = () => f.repo.crossSeed.optimisticRegistration(String(intent[0]![0]))?.status;
   await monitor();
@@ -805,7 +806,7 @@ for (const { family } of journeys) test(family + ": resume a partial upgrade acr
   expect(inventory(f)).toEqual(pending);
   observe.mockClear();
   bytes = 0;
-  await dispatchUntil(f,services,() => f.repo.getJobStatus(job) === "succeeded" &&
+  await dispatchUntil(f,services,() => f.repo.jobs.getJobStatus(job) === "succeeded" &&
     inventory(f).files.every(row => !before.files.some(old => old[1] === row[1])));
   await f.reopen();
   expect(progress()).toBeNull();
@@ -850,7 +851,7 @@ for (const { family } of journeys) test(family + ": keep the original through in
   });
   const run = () => dispatchUntil(f,services,() => {
     const { files } = inventory(f);
-    return f.repo.getJobStatus(job) === "succeeded" && files.length === items.length &&
+    return f.repo.jobs.getJobStatus(job) === "succeeded" && files.length === items.length &&
       files.every(row => !before.files.some(old => old[1] === row[1]));
   });
   await expect(run()).rejects.toBeInstanceOf(LostLease);

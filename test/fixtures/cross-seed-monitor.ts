@@ -1,3 +1,4 @@
+import { forStateWrite } from "./inputs";
 import { seedJob, setJob } from "../fixtures/jobs";
 import { expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { planContentReuse } from "../../src/media/reuse-plan";
 import { reuseDigest } from "@podible/application/reuse-digest";
@@ -19,11 +20,11 @@ import { testWorker } from "../fixtures/native-worker";
 export async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic") {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "optimistic-monitor-")));
   const app = path.join(root, "app.sqlite");
-  let db = openDatabase(app); let repo = new BooksRepo(db);
-  const settings = repo.ensureSettings(); settings.movies.managedRoot = root; repo.updateSettings(settings);
+  let db = openDatabase(app); let repo = testStores(db);
+  const settings = repo.settings.ensureSettings(); settings.movies.managedRoot = root; repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "monitor", username: "monitor", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-  await prepareVideoStorage(repo, path.join(root, "objects"));
+  await prepareVideoStorage(forStateWrite(repo), path.join(root, "objects"));
   const source = path.join(root, "objects", "source.mkv"), bytes = Buffer.from("synthetic media");
   await fs.writeFile(source, bytes, { mode: 0o444 });
   const owned = await captureReuseRoot({ rootPath: path.join(root, "objects"), markerName: ".podible-content.json" });
@@ -52,11 +53,11 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
   }
   const location = { rootId: "movies", relativePath: path.relative(path.join(root, "downloads"), await fs.realpath(layout.dataPath)) };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope: { media: "movie", targetId: request.targetId }, releaseId: 1 });
-  const job = seedJob(repo, { type: "torrent_reuse", status: "succeeded", payload: { operationId: command.operationId } });
+  const job = seedJob(repo.jobs, { type: "torrent_reuse", status: "succeeded", payload: { operationId: command.operationId } });
   const ref = { clientId, nativeId: hash };
   const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: new Date().toISOString() };
   repo.crossSeed.saveReceipt(receipt);
-  const record = repo.reserveReuseTorrent(ref, location, "fixture", command.scope, command.operationId);
+  const record = repo.reuse.reserveReuseTorrent(ref, location, "fixture", command.scope, command.operationId);
   db.transaction(() => {
     new InventoryStore(db).claim({ id: "managed:source", path: "source.mkv", sizeBytes: bytes.length });
     db.exec("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES('source','{}','now')");
@@ -82,26 +83,26 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
   let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   let inFlightJobId = 0;
   const collect = async () => {
-    const pending = inFlightJobId && repo.getJobExecution(inFlightJobId)!.run_id;
+    const pending = inFlightJobId && repo.jobs.getJobExecution(inFlightJobId)!.run_id;
     const before = pending ? repo.operations.get(pending) : null;
-    runtime ??= await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {},
+    runtime ??= await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {},
       stewardshipAdapters: { connection: null, retirement: { daemon: null }, optimistic: { client: () => client } },
     });
-    const next = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 }); await runtime.reconcile();
+    const next = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 }); await runtime.reconcile();
     const end = Date.now() + 5000;
-    while (!["succeeded", "failed"].includes(repo.getJobStatus(next.id) ?? "")) {
+    while (!["succeeded", "failed"].includes(repo.jobs.getJobStatus(next.id) ?? "")) {
       if (Date.now() > end) throw new Error("Monitor runtime timed out"); await Bun.sleep(10);
     }
     if (pending) expect(repo.operations.get(pending)).toEqual(before);
-    expect(repo.getJob(next.id)?.error).toBeNull(); expect(repo.getJobStatus(next.id)).toBe("succeeded");
+    expect(repo.jobs.getJob(next.id)?.error).toBeNull(); expect(repo.jobs.getJobStatus(next.id)).toBe("succeeded");
   };
   return { root, source, bytes, command, ref, location, plan, job, record, client, collect,
     get repo() { return repo; }, get db() { return db; }, counts: () => ({ removals, stops }),
     tracker: () => { tracker = true; }, loseAck: () => { lostAck = true; },
     inFlight: () => {
       inFlightJobId = job.id;
-      setJob(repo,job.id,{status:"queued",attempt_count:0,next_run_at:new Date(Date.now()+3600000).toISOString()});
+      setJob(repo.jobs,job.id,{status:"queued",attempt_count:0,next_run_at:new Date(Date.now()+3600000).toISOString()});
     },
-    restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = new BooksRepo(db); },
+    restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = testStores(db); },
     close: async () => { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }

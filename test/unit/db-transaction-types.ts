@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
-import type { BooksRepo } from "../../src/repo";
+import type { TestStores } from "../fixtures/stores";
 import type { MovieRepo } from "../../src/movies/repo";
 import type { TvRepo } from "../../src/tv/repo";
 import { immediateTransaction } from "../../src/db-transaction";
 
-export function synchronousTransactionTypes(db: Database, books: BooksRepo, movies: MovieRepo, tv: TvRepo) {
+export function synchronousTransactionTypes(db: Database, books: TestStores, movies: MovieRepo, tv: TvRepo) {
   const result: number = immediateTransaction(db, () => {}, () => 1);
   void result;
   // @ts-expect-error Async callbacks cannot run inside a synchronous SQLite transaction.
@@ -14,7 +14,7 @@ export function synchronousTransactionTypes(db: Database, books: BooksRepo, movi
   // @ts-expect-error Custom thenable results are asynchronous too.
   immediateTransaction(db, () => {}, () => ({ then(resolve: (value: number) => void) { resolve(1); } }));
   // @ts-expect-error Repository wrappers preserve the synchronous callback contract.
-  books.transaction(async () => 1);
+  books.jobs.transaction(async () => 1);
   // @ts-expect-error Repository wrappers preserve the synchronous callback contract.
   movies.transaction(async () => 1);
   // @ts-expect-error Repository wrappers preserve the synchronous callback contract.

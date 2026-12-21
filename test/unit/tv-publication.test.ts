@@ -1,3 +1,4 @@
+import { forStateWrite, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -6,7 +7,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { adoptContentFile } from "../../src/media/content-store";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -30,15 +31,15 @@ const catalog: TvCatalogEntry = {
 async function setup() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-publication-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-publication", username: "viewer", isAdmin: false });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map((ep) => ep.key));
   const roots = tvRoots(root, "/data/views/plex/tv");
-  await prepareVideoStorage(repo, roots.contentRoot);
+  await prepareVideoStorage(forStateWrite(repo), roots.contentRoot);
   const sourceRoot = path.join(root, "downloads");
   await fs.mkdir(sourceRoot);
   const makeVersion = async (coverage: number[][]) => {
-    const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
+    const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial").acquisition;
     const files = [];
     for (const episodeIds of coverage) {
       const fileId = randomUUID();

@@ -1,9 +1,12 @@
+import {
+  forMovieAdmission, forSettingsRead, forStewardshipBindingPage, forTorrentStewardship, forTvAdmission,
+} from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { TorrentStewardship, stewardshipBinding, stewardshipBindingPage } from "../../src/media/torrent-stewardship";
 import { readStewardshipTitles, type StewardshipTitleInput } from "../../src/media/stewardship-titles";
 import { readStewardshipInventory } from "../../src/media/stewardship-inventory";
@@ -12,12 +15,12 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
 const clientId = "transmission:11111111-1111-4111-8111-111111111111";
 function fixture() {
-  const db = openDatabase(":memory:"); const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  settings.libraryRoot = "/fixture/books"; settings.movies.managedRoot = "/fixture/movies"; settings.tv.managedRoot = "/fixture/tv"; repo.updateSettings(settings);
+  const db = openDatabase(":memory:"); const repo = testStores(db), settings = repo.settings.ensureSettings();
+  settings.libraryRoot = "/fixture/books"; settings.movies.managedRoot = "/fixture/movies"; settings.tv.managedRoot = "/fixture/tv"; repo.settings.updateSettings(settings);
   const calls: StewardshipTitleInput[] = [];
   Object.assign(repo, { readStewardshipTitles(input: StewardshipTitleInput) { calls.push(input); return readStewardshipTitles(db, input); },
     readStewardshipInventory(input: Parameters<typeof readStewardshipInventory>[1]) { return readStewardshipInventory(db, input); } });
-  const service = new TorrentStewardship(repo, { connection: { clientId, async get() { throw new Error("Status must never collect"); } } });
+  const service = new TorrentStewardship(forTorrentStewardship(repo), { connection: { clientId, async get() { throw new Error("Status must never collect"); } } });
   return { db, repo, settings, service, calls };
 }
 
@@ -35,11 +38,11 @@ test("combined raw pagination crosses producers once without duplicate or skippe
     expect(pages[1]!.items.filter(item => item.media === "books")).toHaveLength(2);
     const keys = pages.flatMap(page => page.items.map(item => item.key));
     expect(new Set(keys).size).toBe(58);
-    expect(keys).toEqual([...stewardshipBindingPage(f.repo, "books", 0, 50, clientId).bindings,
-      ...stewardshipBindingPage(f.repo, "screen", 0, 50, clientId).bindings].map(binding => binding.key));
+    expect(keys).toEqual([...stewardshipBindingPage(forStewardshipBindingPage(f.repo), "books", 0, 50, clientId).bindings,
+      ...stewardshipBindingPage(forStewardshipBindingPage(f.repo), "screen", 0, 50, clientId).bindings].map(binding => binding.key));
     expect(pages[0]!.items.every(item => item.label === "Actual book title")).toBe(true);
-    const direct = stewardshipBinding(f.repo, "books", { ...f.repo.bookTorrents.get("1".padStart(40, "0"))! }, clientId)!;
-    expect(stewardshipBindingPage(f.repo, "books", 0, 1, clientId).bindings[0]!.bindingDigest).toBe(direct.bindingDigest);
+    const direct = stewardshipBinding(forSettingsRead(f.repo), "books", { ...f.repo.bookTorrents.get("1".padStart(40, "0"))! }, clientId)!;
+    expect(stewardshipBindingPage(forStewardshipBindingPage(f.repo), "books", 0, 1, clientId).bindings[0]!.bindingDigest).toBe(direct.bindingDigest);
     expect(f.calls[0]!.books).toEqual([book.id]);
     expect(f.calls.every(input => input.books.length + input.screen.length <= 50)).toBe(true);
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
@@ -53,10 +56,10 @@ test("title projection uses one bounded catalog read", () => {
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "titles", username: "Reader", isAdmin: true });
     const book = f.repo.catalog.createBook({ title: "A named book", author: "Author" });
     const movie = f.repo.movies.request(user.id, { ...fixtureMovie, title: "A named movie" }, f.settings.movies.qualityPolicy);
-    const a = queueMovieAcquisition(f.repo, movie.targetId, "initial").acquisition;
+    const a = queueMovieAcquisition(forMovieAdmission(f.repo), movie.targetId, "initial").acquisition;
     const movieTorrent = f.repo.movies.bindDownload(a.id, { clientId, nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "movie" }, "fixture");
     const tv = f.repo.tv.requestSeasons(user.id, { ...fixtureTvEntry(), title: "A named series" }, f.settings.movies.qualityPolicy, [1]);
-    const b = queueTvAcquisition(f.repo, tv.requestId, "initial").acquisition;
+    const b = queueTvAcquisition(forTvAdmission(f.repo), tv.requestId, "initial").acquisition;
     const tvTorrent = f.repo.tv.bindDownload(b.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "tv", relativePath: "tv" }, "fixture");
     const queries = spyOn(f.db, "query");
     try {
@@ -84,13 +87,13 @@ test("adding a consumer invalidates observation identity without duplicating the
       repo.bookTorrents.attach(infoHash,item.id);
     };
     const snapshot = () => {
-      const binding = stewardshipBinding(repo,"books",repo.bookTorrents.get(infoHash)!,clientId)!;
-      expect(stewardshipBindingPage(repo,"books",0,25,clientId).bindings).toEqual([binding]);
+      const binding = stewardshipBinding(forSettingsRead(repo),"books",repo.bookTorrents.get(infoHash)!,clientId)!;
+      expect(stewardshipBindingPage(forStewardshipBindingPage(repo),"books",0,25,clientId).bindings).toEqual([binding]);
       const attention = readStewardshipInventory(db, {source:"all",offset:0,limit:25,attention:{
         clientId,now:new Date().toISOString(),libraryRoot:settings.libraryRoot,movieRoot:null,tvRoot:null,
       }});
       expect(attention.total).toBe(1);
-      expect(stewardshipBinding(repo,"books",attention.rows[0]!.row,clientId)).toEqual(binding);
+      expect(stewardshipBinding(forSettingsRead(repo),"books",attention.rows[0]!.row,clientId)).toEqual(binding);
       return binding;
     };
     attach("audio");

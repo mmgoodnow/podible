@@ -1,3 +1,4 @@
+import { forBookAdmission } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { join } from "node:path";
 import { openDatabase } from "../../src/db";
 import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -21,10 +22,10 @@ test("returning demand resumes an externally paused book after withdrawal and el
     {selections:[{parts:[0]}],confidence:1,reason:"Complete audiobook"}]);
   const client = new MockBookTorrentClient(join(root, ".podible", "downloads"));
   let db = openDatabase(path);
-  const tick = () => operationDispatcher({ repo: new BooksRepo(db), getSettings: () => settings,
+  const tick = () => operationDispatcher({ db, getSettings: () => settings,
     modelProvider:reviewer.provider, bookTorrentClient: client, downloadNetworkAvailable: async () => true })();
   try {
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const book = repo.catalog.createBook({ title: "Fixture", author: "Author" });
     const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "one", username: "one" });
     repo.catalog.recordRequest(book.id, reader.id);
@@ -34,8 +35,8 @@ test("returning demand resumes an externally paused book after withdrawal and el
       ...offer, guid:offer.providerGuid, title:"Fixture Author English Audiobook MP3", mediaType:"audio",
       seeders:10, leechers:0, sizeBytes:100, infoHash:null, raw:{},
     }], failures:[]});
-    const {jobId} = service.admitBookFormats(repo,book.id,["audio"]);
-    const id = repo.getJobExecution(jobId)!.run_id;
+    const {jobId} = service.admitBookFormats(forBookAdmission(repo),book.id,["audio"]);
+    const id = repo.jobs.getJobExecution(jobId)!.run_id;
     expect(await tick()).toBe(true);
     const hash = repo.bookReleases.forBook(book.id)[0]!.info_hash;
     const snapshot = client.records.get(hash)!.snapshot;
@@ -47,11 +48,11 @@ test("returning demand resumes an externally paused book after withdrawal and el
 
     snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();
     db = openDatabase(path);
-    const restarted = new BooksRepo(db);
+    const restarted = testStores(db);
     restarted.catalog.recordRequest(book.id, reader.id);
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
     expect(await tick()).toBe(true);
-    expect(restarted.listJobsByType("acquire").map(job=>job.id)).toEqual([jobId]);
+    expect(restarted.jobs.listJobsByType("acquire").map(job=>job.id)).toEqual([jobId]);
     expect(client.resumes).toEqual([hash, hash]);
     expect(snapshot.state).toBe("downloading");
     expect(restarted.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
@@ -67,7 +68,7 @@ test("returning demand resumes an externally paused book after withdrawal and el
     expect(saved()).toMatchObject({ lastBytes: 0, progressedAt: start, awaitingStart: true });
     expect(client.adds).toEqual([hash]);
     expect(search).toHaveBeenCalledTimes(1);
-    expect(restarted.listJobsByType("download")).toHaveLength(0);
+    expect(restarted.jobs.listJobsByType("download")).toHaveLength(0);
   } finally {
     db.close();
     rmSync(root, { recursive: true, force: true });

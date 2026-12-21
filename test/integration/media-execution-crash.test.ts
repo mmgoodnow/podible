@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, test } from "bun:test";
 import { application } from "../fixtures/application";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3, startBookTorrentFixture } from "../mocks/book-torrent";
@@ -58,8 +58,8 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
     const file = path.join(root,"domain.sqlite");
     const db = application(file,layout);
     db.exec("PRAGMA busy_timeout=5000");
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         torznab: [{ name: "mock", baseUrl: torznab.baseUrl }],
         rtorrent: { transport: "http-xmlrpc", url: "http://127.0.0.1:1/legacy-must-not-be-used", username: "", password: "" },
@@ -69,7 +69,7 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
       })
     );
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const acquire = repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
+    const acquire = repo.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
     const launch = (stop: string) =>
       Bun.spawn([process.execPath, "run", "test/fixtures/media-execution-process.ts", root, stop], {
         cwd: path.resolve(import.meta.dir, "../.."),
@@ -92,21 +92,21 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
           const asset = repo.assets.listAssetsByBook(book.id)[0]!;
           expect(repo.assets.producerForAsset(asset.id)).toBe(acquire.id);
         }
-        repo.markJobCancelled(acquire.id, "User cancelled");
+        repo.jobs.markJobCancelled(acquire.id, "User cancelled");
         await writeFile(`${root}/resume`, "yes");
         first.kill("SIGCONT");
         const exit = await Promise.race([first.exited, Bun.sleep(5_000).then(() => -1)]);
-        if (exit === -1) throw new Error(JSON.stringify({ jobs: repo.listRecentJobs(100),
+        if (exit === -1) throw new Error(JSON.stringify({ jobs: repo.jobs.listRecentJobs(100),
           log: await readFile(`${root}/worker.log`, "utf8").catch(() => "") }));
         expect(exit).toBe(0);
-        expect(repo.getJob(acquire.id)?.status).toBe("cancelled");
+        expect(repo.jobs.getJob(acquire.id)?.status).toBe("cancelled");
         if (boundary !== "asset-publication") {
           expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
           expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
           expect(bookTorrentClient.adds).toHaveLength(0);
         }
         if (mode === "cancel") return;
-        repo.retryJob(acquire.id);
+        repo.jobs.retryJob(acquire.id);
       }
       // Takeover boundaries suspend the first worker at the checkpoint itself.
       if (mode !== "takeover") first.kill("SIGKILL");
@@ -147,12 +147,12 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
       expect(assets.map(asset => asset.sequence_in_manifestation)).toEqual([0, 1]);
       expect(assets.map(asset => repo.bookReleases.get(asset.source_release_id!)!.info_hash)).toEqual(hashes);
       expect(assets.map(asset => repo.assets.producerForAsset(asset.id))).toEqual([acquire.id, acquire.id]);
-      expect(repo.listDownloads().map(({ job_id, part, info_hash }) => ({ job_id, part, info_hash })))
+      expect(repo.downloads.listDownloads().map(({ job_id, part, info_hash }) => ({ job_id, part, info_hash })))
         .toEqual(hashes.map((info_hash, part) => ({ job_id: acquire.id, part, info_hash })));
-      expect(repo.listRecentJobs(100)).toEqual([
+      expect(repo.jobs.listRecentJobs(100)).toEqual([
         expect.objectContaining({ id: acquire.id, type: "acquire", status: "succeeded" })
       ]);
-      expect(repo.bookReservations(book.id,["audio"])).toEqual([]);
+      expect(repo.jobs.bookReservations(book.id,["audio"])).toEqual([]);
       expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all()).toEqual([]);
       expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
       const events = (await readFile(`${root}/events`, "utf8")).split("\n");

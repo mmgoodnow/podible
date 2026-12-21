@@ -1,13 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
+import { BookCatalog } from "../../src/library/book-catalog";
 import { createBookSpaData } from "../fixtures/book-spa-data";
 
 test("Library bootstrap returns one authenticated actor and the exact first page without exposing credentials", async () => {
   const f = await createBookSpaData();
   try {
     f.repo.catalog.updateBookMetadata(f.book.id, { coverPath: `${f.root}/cover.jpg` });
-    const handler = createPodibleFetchHandler(f.repo, Date.now(), null);
+    const handler = createPodibleFetchHandler(f.repo.db, Date.now(), null);
     const read = async (method: string, token: string | null, input = {}) => {
       const response = await handler(new Request(`http://localhost/api/trpc/${method}?input=${encodeURIComponent(JSON.stringify(input))}`, {
         headers: token ? { cookie: `podible_session=${token}` } : {},
@@ -51,8 +52,8 @@ test("Library bootstrap returns one authenticated actor and the exact first page
 test("missing, expired or revoked actors cannot bootstrap or execute Library reads; input remains bounded", async () => {
   const f = await createBookSpaData();
   try {
-    const handler = createPodibleFetchHandler(f.repo, Date.now(), null);
-    const books = spyOn(f.repo.catalog, "listBooks");
+    using books = spyOn(BookCatalog.prototype, "listBooks");
+    const handler = createPodibleFetchHandler(f.repo.db, Date.now(), null);
     const read = (token: string | null, params = {}) => handler(new Request(
       `http://localhost/api/trpc/library.bootstrap?input=${encodeURIComponent(JSON.stringify(params))}`,
       { headers: token ? { cookie: `podible_session=${token}` } : {} },
@@ -72,6 +73,7 @@ test("missing, expired or revoked actors cannot bootstrap or execute Library rea
     for (const input of [{ limit: 0 }, { limit: 201 }, { cursor: 1 }, { includeSecrets: true }])
       expect((await read("book-spa-admin", input)).status).toBe(400);
     expect(books).not.toHaveBeenCalled();
-    books.mockRestore();
+    expect((await read("book-spa-admin", { limit: 1 })).status).toBe(200);
+    expect(books).toHaveBeenCalledTimes(1);
   } finally { await f.close(); }
 });

@@ -1,3 +1,4 @@
+import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -6,7 +7,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
@@ -15,14 +16,14 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 test("shared local catalog is user-safe, published-only, bounded and independent of providers", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db), settings = repo.ensureSettings();
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
   const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "catalog-owner", username: "Private owner", isAdmin: false });
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "catalog-reader", username: "Reader", isAdmin: false });
   repo.identity.createSession(reader.id, hashSessionToken("catalog-reader"), null, "browser");
   const addMovie = (tmdbId: number, title: string, publish: boolean) => {
     const requested = repo.movies.request(owner.id, { ...fixtureMovie, tmdbId, title }, settings.movies.qualityPolicy);
     if (publish) {
-      const acquisition = admittedJob(repo, queueMovieAcquisition(repo, requested.targetId, "initial"), { status: "succeeded" }).acquisition;
+      const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial"), { status: "succeeded" }).acquisition;
       const fileId = randomUUID();
       const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
       publishFixtureMovie(repo.movies, requested.targetId, version, 0);
@@ -36,7 +37,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   const backdropUrl = "https://image.tmdb.org/t/p/w1280/wide.jpg";
   const tv = repo.tv.requestSeasons(owner.id, { ...fixtureTvEntry(), posterUrl, backdropUrl }, settings.movies.qualityPolicy, [1]);
   repo.tv.upsertEntry({ ...fixtureTvEntry(), posterUrl });
-  const acquisition = admittedJob(repo, queueTvAcquisition(repo, tv.requestId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial"), { status: "succeeded" }).acquisition;
   const fileId = randomUUID();
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [tv.episodeIds[0]!] }]);
   repo.tv.stagePublication(tv.targetId, version, 0);
@@ -44,7 +45,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   repo.tv.clearPublication(tv.targetId, version);
   repo.tv.finishAcquisition(acquisition.id);
   repo.tv.requestSeasons(owner.id, { ...fixtureTvEntry(), key: "tvdb:800", tvdbId: 800, tmdbId: 80, title: "Private pending TV" }, settings.movies.qualityPolicy, [2]);
-  const handle = createPodibleFetchHandler(repo, Date.now());
+  const handle = createPodibleFetchHandler(repo.db, Date.now());
   async function rpc(method: string, params = {}, signedIn = true) {
     return (await (await handle(new Request("http://localhost/rpc", { method: "POST", headers: {
       "content-type": "application/json", ...(signedIn ? { cookie: "podible_session=catalog-reader" } : {}),

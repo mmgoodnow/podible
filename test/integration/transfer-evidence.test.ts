@@ -1,3 +1,4 @@
+import { forQueueBookSelection, forRegisterBookDownload, forRegistration } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { bookContentRoot } from "../../src/library/book-storage";
 import { queueBookSelection } from "../../src/media/book-selection";
@@ -13,13 +14,13 @@ test("a second listing for a live book writer cannot join a moved client registr
   const {provider,torrentBytes,infoHash} = f.parts[0]!;
   const alias = {provider,providerGuid:"alias",url:"https://fixture.invalid/alias"};
   f.repo.registrationCache.put({...alias,infoHash,torrentBytes,key:torrentCacheKeyFor(alias)});
-  const {jobId} = queueBookSelection(f.repo,{bookId:f.book.id,mediaType:"ebook",
+  const {jobId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId:f.book.id,mediaType:"ebook",
     parts:[{...alias,guid:alias.providerGuid,title:"Another listing",mediaType:"ebook"}]});
   const {snapshot} = f.client.records.get(infoHash)!;
   snapshot.location = {...snapshot.location,relativePath:"moved"};
   using add = spyOn(f.client,"ensureAdded");
   await expect(f.tick()).rejects.toThrow("changed identity or layout");
-  expect(f.repo.getJobStatus(jobId)).not.toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(jobId)).not.toBe("succeeded");
   expect(f.repo.bookReleases.forHash(infoHash)).toHaveLength(1);
   expect(add).not.toHaveBeenCalled();
 });
@@ -32,7 +33,7 @@ test("a manifest-only join observes the exact writer and cannot recreate it", as
   const {ref,location} = f.client.records.get(infoHash)!.snapshot;
   using add = spyOn(f.client,"ensureAdded");
   const picks:number[] = [];
-  const join = (boundId=registrationId,verify?:()=>Promise<boolean>) => registerLibraryDownload(f.repo,{
+  const join = (boundId=registrationId,verify?:()=>Promise<boolean>) => registerLibraryDownload(forRegistration(f.repo),{
     client:f.client,join:{downloadId:registrationId,ref,completed:verify && {
       accepts:row => row.complete,verifyFiles:verify,record() { throw Error("Unexpected observation write"); },
     }},intent:{location},
@@ -40,7 +41,7 @@ test("a manifest-only join observes the exact writer and cannot recreate it", as
     layout:{rootId:location.rootId,downloadRoot:root_path,contentRoot:bookContentRoot(f.root),owner:"Podible Books"},
     acquisitionId:f.book.id,offerKey:"join",assertActive(){},blocked:()=>false,
     records:{
-      torrent:(clientId,nativeId) => f.repo.reuseTorrent({clientId,nativeId}),
+      torrent:(clientId,nativeId) => f.repo.reuse.reuseTorrent({clientId,nativeId}),
       bindDownload:() => boundId,
     },
     recordPick(_,__,id) { expect(f.db.inTransaction).toBe(true); picks.push(id); },
@@ -69,7 +70,7 @@ test.each(["piece-mismatch","storage"] as const)("a shared reservation rejects %
   else snapshot.integrityError = fault;
   using add = spyOn(f.client,"ensureAdded");
   let bound = false;
-  await expect(registerBookDownload(f.repo,f.settings,f.book.id,torrentBytes,{bookTorrentClient:f.client},
+  await expect(registerBookDownload(forRegisterBookDownload(f.repo),f.settings,f.book.id,torrentBytes,{bookTorrentClient:f.client},
     () => { bound = true; },"ebook")).rejects.toThrow(fault === "storage" ? "storage error" : "Unverified registration files");
   expect(bound).toBe(false);
   expect(add).not.toHaveBeenCalled();
@@ -80,7 +81,7 @@ test("replacing the original admission during a lost-reply read fences settlemen
   const {torrentBytes,infoHash} = f.parts[0]!;
   const key = {clientId:f.client.id,infoHash};
   let binds = 0;
-  const submit = () => registerBookDownload(f.repo,f.settings,f.book.id,torrentBytes,
+  const submit = () => registerBookDownload(forRegisterBookDownload(f.repo),f.settings,f.book.id,torrentBytes,
     {bookTorrentClient:f.client},() => ++binds,"ebook");
   f.client.failAddReplyOnce = true;
   await expect(submit()).rejects.toThrow("Lost add acknowledgment");
@@ -90,7 +91,7 @@ test("replacing the original admission during a lost-reply read fences settlemen
   const inspect = f.client.inspect.bind(f.client);
   using read = spyOn(f.client,"inspect").mockImplementationOnce(async ref => {
     const row = await inspect(ref);
-    f.repo.transaction(() => {
+    f.repo.jobs.transaction(() => {
       journal.release(key,old.token);
       journal.admit(key,old.operationId);
     });

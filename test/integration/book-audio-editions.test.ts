@@ -1,3 +1,4 @@
+import { forBuildManifestationChapters, forCrossSeedOffer, forReadSelection } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { streamAudioManifestation } from "../../src/library/media";
@@ -20,7 +21,7 @@ test("requesting the same performance resumes its lost add without a second sear
     };
     const {jobId} = await f.queue("narrated");
     f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?",[jobId!]);
-    await f.until(()=>f.repo.getJobStatus(jobId!)==="failed");
+    await f.until(()=>f.repo.jobs.getJobStatus(jobId!)==="failed");
     expect(sends).toBe(1);
     const searches = f.prompts.length;
     expect((await f.queue("narrated")).jobId).toBe(jobId);
@@ -47,7 +48,7 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     f.repo.assets.setManifestationPreference(current.manifestationId, 7);
     expect(f.repo.assets.pruneEmptyManifestationIfUnreferenced(current.manifestationId)).toBe(false);
     const hold = bookManualSelectionKey(f.book.id, "audio");
-    f.repo.setJsonState(hold, { selectedAt: "manual fixture" });
+    f.repo.settings.setJsonState(hold, { selectedAt: "manual fixture" });
 
     const [drama, repeat] = await Promise.all([f.queue("dramatized"), f.queue("dramatized")]);
     expect(repeat.jobId).toBe(drama.jobId);
@@ -67,14 +68,14 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     expect(f.repo.assets.getManifestationWithContainers(staged.id)).toBeNull();
     const stream = new Request(`http://localhost/stream/m/${staged.id}.mp3`, { headers: { range: "bytes=0-31" } });
     const pending = f.repo.assets.listAssetsByManifestation(staged.id).map(asset => ({asset,files:f.repo.assets.getAssetFiles(asset.id)}));
-    expect((await streamAudioManifestation(stream, f.repo, staged, pending)).status).toBe(404);
+    expect((await streamAudioManifestation(stream, forBuildManifestationChapters(f.repo), staged, pending)).status).toBe(404);
 
     await f.complete("drama1");
     await f.published("dramatized",drama.jobId!);
     expect(f.db.query("SELECT key FROM app_state WHERE key GLOB 'book-audio-edition*'").all()).toEqual([]);
-    expect(f.repo.discoveryDecision(drama.jobId!)).toMatchObject({ candidate: { id: staged.id, count: 2, ready: true } });
-    expect(f.repo.discoveryDecision(drama.jobId!)).not.toHaveProperty("candidate.parts");
-    expect(f.repo.acquisitionParts.requestedParts(drama.jobId!, staged.id)).toEqual({
+    expect(f.repo.jobs.discoveryDecision(drama.jobId!)).toMatchObject({ candidate: { id: staged.id, count: 2, ready: true } });
+    expect(f.repo.jobs.discoveryDecision(drama.jobId!)).not.toHaveProperty("candidate.parts");
+    expect(f.repo.jobs.acquisitionParts.requestedParts(drama.jobId!, staged.id)).toEqual({
       0:{writer:drama.jobId!,releaseId:f.repo.bookReleases.byInfoHash(infoHashFromTorrentBytes(f.torrents.drama1!))!.id},
       1:{writer:drama.jobId!,releaseId:f.repo.bookReleases.byInfoHash(infoHashFromTorrentBytes(f.torrents.drama2!))!.id},
     });
@@ -82,10 +83,10 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     expect(playback.audio).toEqual(current);
     expect(playback.audioOptions.map((row) => row.manifestationId)).toEqual([current.manifestationId, staged.id]);
     expect(f.repo.assets.getManifestation(current.manifestationId)?.preferred_score).toBe(7);
-    expect(f.repo.getJsonState<{ selectedAt: string }>(hold)).toEqual({ selectedAt: "manual fixture" });
+    expect(f.repo.settings.getJsonState<{ selectedAt: string }>(hold)).toEqual({ selectedAt: "manual fixture" });
     expect(f.repo.assets.listAssetsByManifestation(staged.id).map((asset) => asset.sequence_in_manifestation)).toEqual([0, 1]);
     const ready = f.repo.assets.getManifestationWithContainers(staged.id)!;
-    const range = await streamAudioManifestation(stream, f.repo, ready.manifestation, ready.containers);
+    const range = await streamAudioManifestation(stream, forBuildManifestationChapters(f.repo), ready.manifestation, ready.containers);
     expect(range.status).toBe(206);
     expect((await range.arrayBuffer()).byteLength).toBe(32);
     expect(await f.queue("dramatized")).toMatchObject({ status: "ready", manifestationId: staged.id, jobId: drama.jobId });
@@ -122,17 +123,17 @@ test.each(["intact","missing"])("requested audio verifies the first file when th
           ["discovery:"+request.jobId,1,2], ["discovery:"+request.jobId,1,2],
         ]);
     } else {
-      const run = f.repo.getJobExecution(request.jobId!)!.run_id;
+      const run = f.repo.jobs.getJobExecution(request.jobId!)!.run_id;
       await f.until(async () => {
         expect((await f.playback()).audioOptions).toEqual([]);
         f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready' AND failures>0",[run]);
         return (await f.status("dramatized")).status === "failed";
       });
-      expect(f.repo.getJobStatus(request.jobId!)).toBe("failed");
+      expect(f.repo.jobs.getJobStatus(request.jobId!)).toBe("failed");
       expect((await f.playback()).audioOptions).toEqual([]);
     }
     expect(f.torrentClient.adds).toHaveLength(2);
-    expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+    expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(1);
   } finally { await f.close(); }
 }, 15_000);
 
@@ -149,7 +150,7 @@ test("explicit performance keeps only the matched part's reuse evidence and disp
     expect(f.repo.selections.keys("audio",part(0).id)).toEqual([]);
     const keys = f.repo.selections.keys("audio",part(1).id);
     expect(keys).toHaveLength(1);
-    const group = readSelection(f.repo, scope, part(1).id, keys[0]!);
+    const group = readSelection(forReadSelection(f.repo), scope, part(1).id, keys[0]!);
     expect(group.selected.title).toBe(releases[1]!.title);
     expect(group.copies.map(copy => copy.offer.title)).toEqual([copies[0]!]);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
@@ -161,9 +162,9 @@ test("explicit performance keeps only the matched part's reuse evidence and disp
     const receipts = f.repo.crossSeed.receipts();
     expect(receipts).toHaveLength(1);
     expect(receipts[0]!.command).toMatchObject({ scope, selectionCopyId: group.copies[0]!.id });
-    expect(crossSeedOffer(f.repo, receipts[0]!.command).title).toBe(copies[0]!);
-    expect(f.repo.listJobsByType("download")).toEqual([]);
-    expect(f.repo.listDownloads().map(row=>[row.job_id,row.part,row.release_id])).toEqual([
+    expect(crossSeedOffer(forCrossSeedOffer(f.repo), receipts[0]!.command).title).toBe(copies[0]!);
+    expect(f.repo.jobs.listJobsByType("download")).toEqual([]);
+    expect(f.repo.downloads.listDownloads().map(row=>[row.job_id,row.part,row.release_id])).toEqual([
       [request.jobId!,0,part(0).id],[request.jobId!,1,part(1).id],
     ]);
     expect(f.prompts[0]).not.toContain("Do not return matching copies");
@@ -178,11 +179,11 @@ test("only the fixed authenticated edition request is accepted; uncertain or mis
     await expect(f.caller.book.requestAudioEdition({ bookId: 99999, edition: "dramatized" })).rejects.toMatchObject({ code: "NOT_FOUND" });
     const extra = { ...f.params, edition: "dramatized" as const, url: "https://untrusted.invalid", preferredScore: 1000 };
     await expect(f.caller.book.requestAudioEdition(extra)).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    const settings = f.repo.getSettings();
-    f.repo.updateSettings({ ...settings, agents: { ...settings.agents, apiKey: "" } });
+    const settings = f.repo.settings.ensureSettings();
+    f.repo.settings.updateSettings({ ...settings, agents: { ...settings.agents, apiKey: "" } });
     expect((await f.caller.book.audioEditionRequests(f.params)).enabled).toBe(false);
     await expect(f.queue("dramatized")).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    f.repo.updateSettings(settings);
+    f.repo.settings.updateSettings(settings);
 
     const first = await f.queue("dramatized");
     await f.until(async () => (await f.status("dramatized")).status === "no_match");
@@ -207,7 +208,7 @@ test("a provider alias for an existing torrent cannot reparent it or mark a new 
     await f.until(async () => (await f.status("narrated")).status === "failed");
     expect(f.repo.bookReleases.forBook(f.book.id).map((row) => row.id)).toEqual([release.id]);
     expect(f.torrentClient.adds).toEqual([]);
-    expect(f.repo.listJobsByType("download")).toEqual([]);
+    expect(f.repo.jobs.listJobsByType("download")).toEqual([]);
   } finally { await f.close(); }
 }, 15_000);
 
@@ -218,11 +219,11 @@ test("targeted import failure does not fall back to another performance or publi
     await f.observing(request.jobId!);
     await f.complete("reading");
     await f.until(async () => (await f.status("narrated")).status === "failed");
-    expect(f.repo.listJobsByType("download")).toEqual([]);
+    expect(f.repo.jobs.listJobsByType("download")).toEqual([]);
     expect(f.repo.activityReads.decisions([request.jobId!]).get(request.jobId!)?.[0]).toMatchObject({outcome:"stop",reason:"invalid-files"});
     expect(f.repo.bookReleases.forBook(f.book.id).map(row => row.status)).toEqual(["failed"]);
-    expect(f.repo.listJobsByType("import")).toEqual([]);
-    expect(f.repo.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
+    expect(f.repo.jobs.listJobsByType("import")).toEqual([]);
+    expect(f.repo.jobs.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
     expect((await f.playback()).audioOptions).toEqual([]);
   } finally { await f.close(); }
 }, 15_000);
@@ -235,14 +236,14 @@ test("targeted download failure cannot enqueue generic recovery or leak private 
     await f.observing(request.jobId!);
     await f.complete("reading");
     await f.until(() => {
-      const op = f.repo.operations.get(f.repo.getJobExecution(request.jobId!)!.run_id);
+      const op = f.repo.operations.get(f.repo.jobs.getJobExecution(request.jobId!)!.run_id);
       return op?.status === "waiting" && !!JSON.parse(op.state_json!).members?.[0]?.saved?.reconsiderAt;
     });
     expect(f.repo.selections.keys("audio",f.repo.bookReleases.forBook(f.book.id)[0]!.id)).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
     expect(f.torrentClient.adds).toHaveLength(1);
-    expect(f.repo.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
-    expect(f.repo.listJobsByType("import")).toEqual([]);
+    expect(f.repo.jobs.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
+    expect(f.repo.jobs.listJobsByType("import")).toEqual([]);
     const response = JSON.stringify(await f.caller.book.audioEditionRequests(f.params));
     expect(response).not.toMatch(/private tracker|never-expose|\.torrent/);
     expect((await f.playback()).audioOptions).toEqual([]);

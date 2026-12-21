@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { BackgroundWorker } from "../../src/runtime/background-worker";
 import { createPodibleFetchHandler } from "../../src/http";
 import { album,tracks,offer } from "../fixtures/album";
@@ -16,15 +16,15 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
   const root=await realpath(await mkdtemp(join(tmpdir(),"composition-")));
   const databasePath=join(root,"app.sqlite");
   const db=openDatabase(databasePath);
-  const repo=new BooksRepo(db);
-  repo.ensureSettings();
+  const repo=testStores(db);
+  repo.settings.ensureSettings();
   const user=repo.identity.upsertUser({provider:"local",providerUserId:"listener",username:"listener",isAdmin:false});
   repo.identity.createSession(user.id,hashSessionToken("listener"),null,"browser");
   const worker=new BackgroundWorker({databasePath,entrypoint:new URL("../fixtures/ordered-worker.ts",import.meta.url)});
   const itemServices=orderedAlbum(root);
   using catalog=spyOn(itemServices.families[0]!,"catalog");
   const server=Bun.serve({hostname:"127.0.0.1",port:0,
-    fetch:createPodibleFetchHandler(repo,Date.now(),null,{itemServices})});
+    fetch:createPodibleFetchHandler(repo.db,Date.now(),null,{itemServices})});
   const published=join(root,"published.json");
   const until=async(check:()=>boolean)=>{
     const deadline=Date.now()+10000;
@@ -41,7 +41,7 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
     });
     const {result:{jobId:id}}=z.object({result:z.object({jobId:z.number().int().positive()})}).parse(await response.json());
     expect(catalog).toHaveBeenCalledWith(album.catalogId,expect.objectContaining({items:tracks}));
-    await until(()=>repo.getJob(id)!.attempt_count>0 && repo.getJobStatus(id)==="queued");
+    await until(()=>repo.jobs.getJob(id)!.attempt_count>0 && repo.jobs.getJobStatus(id)==="queued");
     expect(await Bun.file(join(root,"daemon.json")).exists()).toBe(true);
     expect(await Bun.file(published).exists()).toBe(false);
     expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
@@ -56,7 +56,7 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
     expect(restarted.threadId).not.toBe(initial.threadId);
     expect(await Bun.file(published).exists()).toBe(false);
     await writeFile(join(root,"complete.cue"),"");
-    await until(()=>repo.getJobStatus(id)==="succeeded");
+    await until(()=>repo.jobs.getJobStatus(id)==="succeeded");
     expect(await Bun.file(published).json()).toEqual(tracks.map(track=>({itemId:track.id,
       files:[{id:proof!.id,path,sizeBytes:4096}]})));
     expect(db.query("SELECT count(*),count(DISTINCT version_id) FROM lifecycle_publications WHERE status='active'").values()).toEqual([[2,1]]);

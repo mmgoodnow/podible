@@ -1,3 +1,4 @@
+import { forBookAdmission, forQueueBookSelection } from "../fixtures/inputs";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { expect, spyOn, test } from "bun:test";
 import { Usage, type ModelProvider } from "@openai/agents-core";
@@ -12,7 +13,7 @@ import * as service from "../../src/library/service";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import * as registration from "../../src/worker/book-registration";
 import { tickJob } from "../fixtures/native-worker";
@@ -30,11 +31,11 @@ async function interruptedAdd(outcome: string) {
     const root = await realpath(await mkdtemp(join(tmpdir(), "book-add-settlement-")));
     const file = join(root, "app.sqlite");
     let db = openDatabase(file);
-    let repo = new BooksRepo(db);
+    let repo = testStores(db);
     function reopen() {
       db.close();
       db = openDatabase(file);
-      repo = new BooksRepo(db);
+      repo = testStores(db);
     }
     const search = spyOn(service, "runSearchBatch");
     const offline = spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network request"));
@@ -43,8 +44,8 @@ async function interruptedAdd(outcome: string) {
     try {
       const settings = defaultSettings({ libraryRoot: root });
       settings.agents.apiKey = "fake";
-      repo.ensureSettings();
-      repo.updateSettings(settings);
+      repo.settings.ensureSettings();
+      repo.settings.updateSettings(settings);
       const book = repo.catalog.createBook({ title: "A complete book", author: "Author" });
       const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
       repo.catalog.recordRequest(book.id, reader.id);
@@ -72,10 +73,10 @@ async function interruptedAdd(outcome: string) {
         }, async *getStreamedResponse() { throw new Error("Unexpected streaming"); },
       }) };
       const client = new MockBookTorrentClient(join(root, ".podible", "downloads"), "transmission:" + randomUUID());
-      const run = (job: number) => repo.getJobExecution(job)!.run_id;
+      const run = (job: number) => repo.jobs.getJobExecution(job)!.run_id;
       let onLog = (_message:string) => {};
       async function turn(job: number) {
-        expect(await tickJob({repo,getSettings:()=>settings,modelProvider,bookTorrentClient:client,
+        expect(await tickJob({db: repo.db,getSettings:()=>settings,modelProvider,bookTorrentClient:client,
           downloadNetworkAvailable:async()=>true,onLog},job)).toBe(true);
       }
       const first = offers[0]!.infoHash, second = offers[1]!.infoHash, backup = offers[3]!.infoHash;
@@ -86,7 +87,7 @@ async function interruptedAdd(outcome: string) {
         submissions.push(hash);
         if (hash === second && submissions.filter(item => item === second).length === 1) client.failAddReplyOnce = true;
       };
-      const parent = service.admitBookFormats(repo, book.id, ["ebook"]).jobId;
+      const parent = service.admitBookFormats(forBookAdmission(repo), book.id, ["ebook"]).jobId;
       if (withdrawal) db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [parent]);
       await expect(turn(parent)).rejects.toThrow("Lost add acknowledgment");
       expect(client.adds).toEqual(single ? [second] : [first, second]);
@@ -96,21 +97,21 @@ async function interruptedAdd(outcome: string) {
       reopen();
 
       if (withdrawal) {
-        expect(repo.getJobStatus(parent)).toBe("failed");
-        const other = queueBookSelection(repo, { bookId: book.id, mediaType: "ebook", parts: [offers[3]!] });
+        expect(repo.jobs.getJobStatus(parent)).toBe("failed");
+        const other = queueBookSelection(forQueueBookSelection(repo), { bookId: book.id, mediaType: "ebook", parts: [offers[3]!] });
         await turn(other.jobId);
         expect(repo.operations.get(run(other.jobId))).toMatchObject({status:"waiting",stage:"observe-transfer"});
-        expect(() => repo.retryJob(parent)).toThrow(/already owns/);
-        expect(repo.getJobStatus(parent)).toBe("failed");
+        expect(() => repo.jobs.retryJob(parent)).toThrow(/already owns/);
+        expect(repo.jobs.getJobStatus(parent)).toBe("failed");
         expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
         reopen();
         repo.catalog.recordRequest(book.id, reader.id);
-        expect(service.admitBookFormats(repo, book.id, ["ebook"]).jobId).toBe(other.jobId);
+        expect(service.admitBookFormats(forBookAdmission(repo), book.id, ["ebook"]).jobId).toBe(other.jobId);
         await turn(parent);
         reopen();
-        expect(repo.listJobsByType("acquire").map(job => job.id).sort()).toEqual([parent, other.jobId].sort());
+        expect(repo.jobs.listJobsByType("acquire").map(job => job.id).sort()).toEqual([parent, other.jobId].sort());
         expect(repo.operations.get(run(other.jobId))).toMatchObject({status:"waiting",stage:"observe-transfer"});
-        expect(repo.getJobStatus(parent)).toBe("cancelled");
+        expect(repo.jobs.getJobStatus(parent)).toBe("cancelled");
         const settled = repo.bookReleases.byInfoHash(second)!;
         expect(settled).toMatchObject({status:"cancelled",error:null});
         expect(bindings()).toEqual([settled.id]);
@@ -120,21 +121,21 @@ async function interruptedAdd(outcome: string) {
         return;
       }
 
-      const writer = () => repo.getJob(parent)!;
+      const writer = () => repo.jobs.getJob(parent)!;
       const release = (hash:string) => repo.bookReleases.byInfoHash(hash)!;
-      const source = (hash:string) => repo.acquisitionParts.source(writer(),release(hash).id)!;
-      const choice = () => repo.acquisitionParts.get("book:"+source(first).manifestationId)!;
+      const source = (hash:string) => repo.jobs.acquisitionParts.source(writer(),release(hash).id)!;
+      const choice = () => repo.jobs.acquisitionParts.get("book:"+source(first).manifestationId)!;
       function assertBound(count:number) {
-        expect(repo.listJobsByType("download")).toEqual([]);
-        expect(repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
+        expect(repo.jobs.listJobsByType("download")).toEqual([]);
+        expect(repo.jobs.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
         const slots = choice().slots;
         for (const [i,offer] of offers.slice(0,count).entries()) {
           const id = release(offer.infoHash).id;
           expect(slots[i]).toMatchObject({writer:parent,release:"book:"+id});
           expect(source(offer.infoHash)).toMatchObject({releaseId:id,part:i,sequenceInManifestation:i});
-          expect(repo.listReleaseDownloadJobs(id).map(job=>job.id)).toEqual([parent]);
+          expect(repo.jobs.listReleaseDownloadJobs(id).map(job=>job.id)).toEqual([parent]);
         }
-        expect(repo.bookReservations(book.id,["ebook"]).map(row=>row.job)).toEqual([parent]);
+        expect(repo.jobs.bookReservations(book.id,["ebook"]).map(row=>row.job)).toEqual([parent]);
       }
       async function retryParent() {
         db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run(parent)]);
@@ -144,17 +145,17 @@ async function interruptedAdd(outcome: string) {
         await retryParent();
         reopen();
         expect(repo.operations.get(run(parent))).toMatchObject({status:"waiting",stage:"observe-transfer"});
-        expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(parent);
+        expect(service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]).jobId).toBe(parent);
         await turn(parent);
         const id = release(second).id;
-        expect(() => repo.authorizeDownload(parent,id+100)).toThrow("Invalid download authorization");
-        repo.authorizeDownload(parent,id);
+        expect(() => repo.jobs.authorizeDownload(parent,id+100)).toThrow("Invalid download authorization");
+        repo.jobs.authorizeDownload(parent,id);
         reopen();
         expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
         reopen();
         await turn(parent);
-        expect(repo.getJobStatus(parent)).toBe(single ? "queued" : "cancelled");
-        expect(repo.bookReservations(book.id,["ebook"]).map(row=>row.job)).toEqual(single ? [parent] : []);
+        expect(repo.jobs.getJobStatus(parent)).toBe(single ? "queued" : "cancelled");
+        expect(repo.jobs.bookReservations(book.id,["ebook"]).map(row=>row.job)).toEqual(single ? [parent] : []);
         if (!single) expect(release(first).status).toBe("cancelled");
         expect(submissions).toEqual(single ? [second] : [first,second,offers[2]!.infoHash]);
         expect(users()).toEqual([]);
@@ -175,7 +176,7 @@ async function interruptedAdd(outcome: string) {
             UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE choice_id=new.choice_id AND position=0;
           END`);
         await expect(retryParent()).rejects.toThrow("Incomplete ordered choice ownership");
-        expect(repo.getJobStatus(parent)).toBe("queued");
+        expect(repo.jobs.getJobStatus(parent)).toBe("queued");
         expect(client.adds).toEqual([first,second,offers[2]!.infoHash]);
         expect(db.query("SELECT count(*) AS n FROM lifecycle_contributions WHERE job_id=?").get(parent)).toEqual({n:3});
         reopen();
@@ -239,7 +240,7 @@ async function interruptedAdd(outcome: string) {
           await writeFile(input, "%PDF-1.4".padEnd(100, " "));
           const path = await adoptBookContent(root, input);
           repo.operations.checkpoint(claim, JSON.parse(claim.state_json!).attachment, "inspect");
-          repo.transaction(() => {
+          repo.jobs.transaction(() => {
             repo.bookReleases.setStatus(firstId, "imported");
             repo.assets.addAsset({bookId:book.id, manifestationId:grant.manifestationId!,
               sequenceInManifestation:grant.sequenceInManifestation!, sourceReleaseId:firstId,
@@ -250,11 +251,11 @@ async function interruptedAdd(outcome: string) {
         }
         repo.operations.advance(claim, () => ({ to:"retry", reason:"temporary outage", at:Date.now(), limit:1 }));
         reopen();
-        expect(repo.getJobStatus(parent)).toBe("failed");
+        expect(repo.jobs.getJobStatus(parent)).toBe("failed");
         assertBound(3);
         const output = repo.assets.findAssetByProducer(parent,grant.part);
         if (committed) expect(output?.source_release_id).toBe(firstId);
-        expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(parent);
+        expect(service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]).jobId).toBe(parent);
         reopen();
         expect(repo.operations.get(run(parent))).toMatchObject({status:"ready",stage:committed?"inspect":"observe-transfer"});
         if (!committed) await turn(parent);
@@ -292,7 +293,7 @@ async function interruptedAdd(outcome: string) {
           return inspect(ref);
         };
         await expect(turn(parent)).rejects.toThrow("Missing acquisition output");
-        expect(repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
+        expect(repo.jobs.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
         expect(release(first).status).not.toBe("failed");
         expect(submissions).not.toContain(backup);
         return;
@@ -317,7 +318,7 @@ async function interruptedAdd(outcome: string) {
           expect(release).not.toBeNull();
           expect(release!).toMatchObject({status:"cancelled",error:null});
           expect(ids).toEqual([release!.id]);
-          expect(repo.listReleaseDownloadJobs(release!.id)).toEqual([]);
+          expect(repo.jobs.listReleaseDownloadJobs(release!.id)).toEqual([]);
         }
         return ids;
       }
@@ -339,12 +340,12 @@ async function interruptedAdd(outcome: string) {
       expect(observations).toEqual([outcome !== "absent"]);
       reopen();
       expect(assertSettled()).toEqual(observedBindings);
-      expect(repo.listJobsByType("acquire").map(job=>job.id)).toEqual([parent]);
-      expect(repo.listJobsByType("download")).toEqual([]);
+      expect(repo.jobs.listJobsByType("acquire").map(job=>job.id)).toEqual([parent]);
+      expect(repo.jobs.listJobsByType("download")).toEqual([]);
       expect(repo.operations.get(run(parent))).toMatchObject({status:"waiting",stage:"observe-transfer"});
       expect(source(backup).releaseId).toBe(release(backup).id);
-      expect(() => repo.authorizeDownload(parent,release(first).id)).toThrow("Invalid download authorization");
-      expect(repo.activeBookDownloads(book.id).map(row=>row.info_hash)).toEqual([backup]);
+      expect(() => repo.jobs.authorizeDownload(parent,release(first).id)).toThrow("Invalid download authorization");
+      expect(repo.jobs.activeBookDownloads(book.id).map(row=>row.info_hash)).toEqual([backup]);
       expect(client.adds).toEqual([first, second, backup]);
       expect(submissions).toEqual(client.adds);
       expect(client.resumes).toEqual([backup]);

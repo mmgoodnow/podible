@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
 import { testWorker } from "../fixtures/native-worker";
@@ -19,14 +19,14 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
   );
   const db = new Database(path.join(root, "app.sqlite"));
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.movies = {
     ...settings.movies,
     managedRoot: root,
     plexViewPath: "/data/view",
   };
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const fixture = createFixtureMovieServices(root);
   fixture.addOffer("rpc-fixture", 1280);
   const users = ["one", "two"].map((username) => {
@@ -39,7 +39,7 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
     repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
     return user;
   });
-  const handler = createPodibleFetchHandler(repo, Date.now(), null, {
+  const handler = createPodibleFetchHandler(repo.db, Date.now(), null, {
     movieServices: fixture.services,
   });
   async function rpc(method: string, params: unknown, token = "one") {
@@ -57,8 +57,8 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
     ).json()) as any;
   }
   const runtime = await testWorker({
-      repo,
-      getSettings: () => repo.getSettings(),
+      db: repo.db,
+      getSettings: () => repo.settings.ensureSettings(),
       movieServices: fixture.services,
       onLog() {},
     });
@@ -106,7 +106,7 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
       ).error.code,
     ).toBe(-32602);
     await rpc("requests.withdraw", { requestId: first.result.request.id });
-    expect(repo.getJob(first.result.request.job.id)?.status).toBe("queued");
+    expect(repo.jobs.getJob(first.result.request.job.id)?.status).toBe("queued");
     await runtime.reconcile();
     const deadline = Date.now() + 5000;
     let view: any;

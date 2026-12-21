@@ -7,16 +7,16 @@ import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { LostLease } from "../../src/runtime/lease";
 import { libraryTask, loseLibraryReply } from "../fixtures/library-worker";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 test("cover resumes from generated artifact without another paid request", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "podible-cover-execution-"));
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
+  const repo = testStores(db);
+  repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: root });
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
-  const job = repo.createJob({ type: "cover_generation", bookId: book.id });
+  const job = repo.jobs.createJob({ type: "cover_generation", bookId: book.id });
   let requests = 0;
   const deps = {
     generateImage: async () => { requests++; return Buffer.from("image"); },
@@ -27,11 +27,11 @@ test("cover resumes from generated artifact without another paid request", async
       async watermark() { throw new Error("interruption"); },
     } })).rejects.toThrow("interruption");
     expect(repo.catalog.getBookRow(book.id)?.cover_path).toBeNull();
-    expect(repo.getJob(job.id)?.status).toBe("queued");
+    expect(repo.jobs.getJob(job.id)?.status).toBe("queued");
     await libraryTask(db, repo, job, { coverDeps: deps });
     expect(requests).toBe(1);
     expect(await readFile(repo.catalog.getBookRow(book.id)!.cover_path!, "utf8")).toBe("image");
-    expect(repo.getJob(job.id)?.status).toBe("succeeded");
+    expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });
@@ -42,10 +42,10 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
   const root = await mkdtemp(path.join(tmpdir(), "podible-cover-fence-"));
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
+  const repo = testStores(db);
+  repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: root });
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
-  const job = repo.createJob({ type: "cover_generation", bookId: book.id });
+  const job = repo.jobs.createJob({ type: "cover_generation", bookId: book.id });
   try {
     await libraryTask(db, repo, job, { coverDeps: {
       generateImage: async () => {
@@ -56,15 +56,15 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
     } });
     expect(repo.catalog.getBookRow(book.id)?.cover_path).toBe("/user/cover.jpg");
     const cancelledBook = repo.catalog.createBook({ title: "Cancelled", author: "Author" });
-    const cancelledJob = repo.createJob({ type: "cover_generation", bookId: cancelledBook.id });
+    const cancelledJob = repo.jobs.createJob({ type: "cover_generation", bookId: cancelledBook.id });
     await expect(libraryTask(db, repo, cancelledJob, { coverDeps: {
       generateImage: async () => {
-        repo.markJobCancelled(cancelledJob.id);
+        repo.jobs.markJobCancelled(cancelledJob.id);
         return Buffer.from("image");
       },
       watermark: async (bytes) => Buffer.from(bytes),
     } })).rejects.toThrow(LostLease);
-    expect(repo.getJob(cancelledJob.id)?.status).toBe("cancelled");
+    expect(repo.jobs.getJob(cancelledJob.id)?.status).toBe("cancelled");
     expect(repo.catalog.getBookRow(cancelledBook.id)?.cover_path).toBeNull();
   } finally {
     db.close();
@@ -75,10 +75,10 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
 test("metadata retry skips books already hydrated in SQLite", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL123W" } });
-  const job = repo.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.createJob({ type: "metadata_hydration" });
   const originalFetch = globalThis.fetch;
   let requests = 0;
   globalThis.fetch = (async (input: unknown) => {
@@ -104,24 +104,24 @@ test("metadata retry skips books already hydrated in SQLite", async () => {
 test("reconciliation retry after handoff does not duplicate its import handoff", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const release = repo.bookReleases.create({
     bookId: book.id, mediaType: "ebook", provider: "fixture", title: "Book",
     url: "https://unused.invalid", infoHash: "c".repeat(40), status: "downloaded",
   });
-  const job = repo.createJob({ type: "reconcile" });
+  const job = repo.jobs.createJob({ type: "reconcile" });
   try {
     await loseLibraryReply(db, repo, job);
-    expect(repo.listJobsByType("import")).toHaveLength(1);
+    expect(repo.jobs.listJobsByType("import")).toHaveLength(1);
     await loseLibraryReply(db, repo, job);
-    const imports = repo.listJobsByType("import");
+    const imports = repo.jobs.listJobsByType("import");
     expect(imports).toHaveLength(1);
     expect(imports[0]?.release_id).toBe(release.id);
-    repo.markJobCancelled(imports[0]!.id);
+    repo.jobs.markJobCancelled(imports[0]!.id);
     repo.bookReleases.setStatus(release.id, "imported");
     await libraryTask(db, repo, job);
-    expect(repo.listJobsByType("import")).toHaveLength(1);
+    expect(repo.jobs.listJobsByType("import")).toHaveLength(1);
   } finally {
     db.close();
   }
@@ -130,11 +130,11 @@ test("reconciliation retry after handoff does not duplicate its import handoff",
 test("one missing metadata result does not prevent later books from hydrating", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const missing = repo.catalog.createBook({ title: "Missing", author: "Author" });
   const found = repo.catalog.createBook({ title: "Found", author: "Author" });
   repo.catalog.updateBookMetadata(found.id, { identifiers: { openlibrary: "/works/OL123W" } });
-  const job = repo.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.createJob({ type: "metadata_hydration" });
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
     const url = new URL(String(input));

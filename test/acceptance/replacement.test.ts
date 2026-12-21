@@ -1,3 +1,4 @@
+import { forJobCreation, forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -27,21 +28,21 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     const copy=copies()[0]!;
     expect(copy.label).toContain("1080p");
     const file=()=>repo.screenIssues.create(user.id,{subject,copyKey:copy.key,category:"wrong-content",description:"Wrong ending"},
-      id=>queueScreenIssueDiagnosis(repo,id));
+      id=>queueScreenIssueDiagnosis(forJobCreation(repo),id));
     const report=file()!;
     expect(await tick()).toBe(true);
     expect(repo.screenIssues.diagnosisInput(report.id)).toMatchObject({saved:{focus:"identity-unverified"}});
-    expect(repo.latestJobByType("screen_issue_diagnosis")?.status).toBe("succeeded");
+    expect(repo.jobs.latestJobByType("screen_issue_diagnosis")?.status).toBe("succeeded");
     expect(selected()).toBe(original);
     expect(repo.releaseHealth.evidence(source.id)).toBeNull();
-    expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);
+    expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
     const second=fixture.addOffer("replacement",1920);
     expect(assessVideoUpgrade(defaultVideoQualityPolicy,{...fixtureFacts(),width:null,height:null},fixtureFacts(1920)).upgrade).toBe(false);
     s.enqueue("upgrade");
     await tick();
     expect(fixture.stats.snatches).toBe(1);
     const command={reportId:randomUUID(),sourceTorrentId:source.id,reason:"Wrong ending confirmed by operator"};
-    reportConfirmedReleaseNuke(repo,command,admin.id);
+    reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(repo),command,admin.id);
     await tick();
     repo.operations.signalTransfers("torrent:"+second.infoHash);
     await tick();
@@ -51,7 +52,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     expect(copies()[0]?.key).not.toBe(copy.key);
     expect(file()).toBeNull();
     expect(repo.screenIssues.inbox({limit:10}).reports[0]?.copy).toEqual(copy);
-    expect(reportConfirmedReleaseNuke(repo,command,admin.id).idempotent).toBe(true);
+    expect(reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(repo),command,admin.id).idempotent).toBe(true);
     expect(selected()).toBe(repaired);
     expect(repo.releaseHealth.currentMovieNuke(targetId)).toBeNull();
   } finally {await s.close();}
@@ -90,7 +91,7 @@ test("concurrent upgrades join one publication and a manual choice cannot displa
     const previous=incumbent();
     expect(previous.active_version_id).toBeGreaterThan(0);
     const better=fixture.addOffer("better",1920);
-    const upgrade=queueMovieAcquisition(repo,targetId,"upgrade").acquisition;
+    const upgrade=queueMovieAcquisition(forMovieAdmission(repo),targetId,"upgrade").acquisition;
     await tick();
     const tie=fixture.addOffer("tie",1920);
     const verify=fixture.services.library.verify;
@@ -98,8 +99,8 @@ test("concurrent upgrades join one publication and a manual choice cannot displa
     fixture.services.library.verify=async (...args)=>{
       raced=true;
       expect(incumbent()).toEqual(previous);
-      const joined=queueMovieAcquisition(repo,targetId,"upgrade");
-      const manual=queueMovieAcquisition(repo,targetId,"recovery",tie);
+      const joined=queueMovieAcquisition(forMovieAdmission(repo),targetId,"upgrade");
+      const manual=queueMovieAcquisition(forMovieAdmission(repo),targetId,"recovery",tie);
       for (const row of [joined,manual]) {
         expect(row.shared).toBe(true);
         expect(row.acquisition.id).toBe(upgrade.id);
@@ -114,7 +115,7 @@ test("concurrent upgrades join one publication and a manual choice cannot displa
     expect(winner.revision).toBe(previous.revision+1);
     expect(repo.movies.downloads(targetId,upgrade.id).map(row=>row.native_id)).toEqual([better.infoHash!]);
     fixture.services.library.verify=verify;
-    queueMovieAcquisition(repo,targetId,"upgrade");
+    queueMovieAcquisition(forMovieAdmission(repo),targetId,"upgrade");
     await tick();
     expect(incumbent()).toEqual(winner);
     expect(fixture.stats.snatches).toBe(2);

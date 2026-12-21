@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BooksRepo } from "../../src/repo";
+import type { TestStores } from "./stores";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 
 export const stamp = "2026-11-14T20:00:00.000Z";
@@ -14,7 +14,7 @@ export function seedReceipt(book: number, releaseId: number) {
   return { command, commandHash: crossSeedCommandHash(command), jobId: 1, createdAt: stamp };
 }
 
-export function makeReleaseFeedFixture(repo: BooksRepo) {
+export function makeReleaseFeedFixture(repo: TestStores) {
   const book = repo.catalog.createBook({ title: "Picked Fixture Book", author: "Fixture Author" }).id;
   const feedId = "autobrr:release-feed-ordinals";
   repo.releaseInbox.ensureFeed(feedId, "Fixture Indexer", "audio", stamp);
@@ -27,7 +27,7 @@ export function makeReleaseFeedFixture(repo: BooksRepo) {
     if (at) {
       const ref = { clientId: "transmission:release-feed", nativeId: releaseId.toString(16).padStart(40, "0") };
       const location = { rootId: "books", relativePath: ref.nativeId };
-      const torrent = repo.reserveReuseTorrent(ref, location, "feed:" + releaseId, scope, operationId);
+      const torrent = repo.reuse.reserveReuseTorrent(ref, location, "feed:" + releaseId, scope, operationId);
       repo.crossSeed.recordOutcome(receipt, { kind: "seeding", reason: "Fixture seed", at, torrentId: torrent.id }, sourceIds);
     }
     return receipt;

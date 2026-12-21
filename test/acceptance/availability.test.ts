@@ -1,3 +1,7 @@
+import {
+  forGetBookTranscriptStatus, forMovieAdmission, forReconcileBookStorage, forStateRead,
+  forTranscriptReads, forTvAdmission,
+} from "../fixtures/inputs";
 import { expect, test,spyOn } from "bun:test";
 import { promises as fs } from "node:fs";
 import { threeVolumes } from "../fixtures/three-volumes";
@@ -26,16 +30,16 @@ test("the same reader URL keeps paid work through a move but never serves it for
   const {id}=repo.assets.addManifestation({bookId:book.id,kind:"audio"});
   const asset=repo.assets.addAsset({bookId:book.id,manifestationId:id,kind:"single",mime:"audio/mp4",totalSize:8,durationMs:1000,
     files:[{path:source,size:8,start:0,end:7,durationMs:1000}]});
-  const {currentFingerprint}=await getBookTranscriptStatus(repo,book.id,{apiKeyConfigured:true,manifestationId:id});
+  const {currentFingerprint}=await getBookTranscriptStatus(forGetBookTranscriptStatus(repo),book.id,{apiKeyConfigured:true,manifestationId:id});
   expect(currentFingerprint).toBeTruthy();
   await fs.writeFile(transcript,JSON.stringify({text:"original transcript",words:[]}));
   repo.chapters.saveTranscript({manifestationId:id,source:"whisper_transcript",status:"succeeded",algorithmVersion:"fixture",
     fingerprint:currentFingerprint!,transcriptPath:transcript});
   repo.identity.createSession(f.reader.id,hashSessionToken("reader"),new Date(Date.now()+60000).toISOString());
-  const read=()=>createPodibleFetchHandler(f.repo,Date.now())(new Request("http://localhost/transcripts/m/"+id+".json",
+  const read=()=>createPodibleFetchHandler(f.repo.db,Date.now())(new Request("http://localhost/transcripts/m/"+id+".json",
     {headers:{cookie:"podible_session=reader"}}));
   expect((await read()).status).toBe(200);
-  expect((await reconcileBookStorage(repo,f.root)).adopted).toBe(1);
+  expect((await reconcileBookStorage(forReconcileBookStorage(repo),f.root)).adopted).toBe(1);
   f.reopen();
   expect(await (await read()).json()).toMatchObject({text:"original transcript"});
   const file=f.repo.assets.getAssetFiles(asset.id)[0]!;
@@ -44,8 +48,8 @@ test("the same reader URL keeps paid work through a move but never serves it for
   await fs.writeFile(other,"replaced");
   await fs.rename(other,file.path);
   expect((await read()).status).toBe(404);
-  expect(await loadStoredManifestationTranscriptPayload(f.repo,id)).toBeNull();
-  expect(f.repo.listJobsByType("chapter_analysis")).toHaveLength(0);
+  expect(await loadStoredManifestationTranscriptPayload(forTranscriptReads(f.repo),id)).toBeNull();
+  expect(f.repo.jobs.listJobsByType("chapter_analysis")).toHaveLength(0);
   expect(await fs.readFile(transcript,"utf8")).toContain("original transcript");
 });
 
@@ -124,15 +128,15 @@ test("Plex finding the old path cannot publish a new copy before or after restar
         f.db.run("UPDATE operations SET due_ms=0 WHERE status='ready'");
         await tick();
       }
-      expect(reads,JSON.stringify(f.repo.listJobsByType("movie_acquire").map(job=>[job.status,job.error]))).toBe(before+1);
+      expect(reads,JSON.stringify(f.repo.jobs.listJobsByType("movie_acquire").map(job=>[job.status,job.error]))).toBe(before+1);
     };
     hashes.push(addOffer("original",1280).infoHash!);
-    queueMovieAcquisition(f.repo,targetId,"initial");
+    queueMovieAcquisition(forMovieAdmission(f.repo),targetId,"initial");
     await nextRead();
     const old=active();
     expect(old).toBeTruthy();
     hashes.push(addOffer("upgrade",1920).infoHash!);
-    queueMovieAcquisition(f.repo,targetId,"upgrade");
+    queueMovieAcquisition(forMovieAdmission(f.repo),targetId,"upgrade");
     await nextRead();
     const staged=f.repo.movies.publications()[0]!.version_id;
     expect(expected).not.toEqual(visible);
@@ -154,18 +158,18 @@ test("movie and episode batch latency include Plex verification and survive rest
   const root=join(f.root,"tv");
   f.settings.tv.managedRoot=root;
   f.settings.tv.plexViewPath="/fixture/tv";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const movie=createFixtureMovieServices(f.settings.movies.managedRoot);
   const tv=fixtureServices(root);
   const show=catalog(),keys=show.episodes.slice(0,3).map(e=>e.key);
   const film=f.repo.movies.request(f.user.id,fixtureMovie,defaultVideoQualityPolicy);
   const season=f.repo.tv.request(f.user.id,show,defaultVideoQualityPolicy,keys);
   const hashes=[movie.addOffer("film",1920),tv.addPack("episodes",keys)].map(o=>o.infoHash!);
-  queueMovieAcquisition(f.repo,film.targetId,"initial");
-  queueTvSeasons(f.repo,season.requestId);
+  queueMovieAcquisition(forMovieAdmission(f.repo),film.targetId,"initial");
+  queueTvSeasons(forTvAdmission(f.repo),season.requestId);
   const metric=(media:string,stat:string,phase="complete_to_ready")=>{
     const prefix='podible_acquisition_latency_seconds_'+stat+'{media="'+media+'",phase="'+phase+'"} ';
-    return Number(acquisitionLatencyPrometheus(f.repo).split("\n").find(line=>line.startsWith(prefix))?.slice(prefix.length));
+    return Number(acquisitionLatencyPrometheus(forStateRead(f.repo)).split("\n").find(line=>line.startsWith(prefix))?.slice(prefix.length));
   };
   const samples=new Map<string,number>();
   for(const [media,services] of [["movie",movie.services],["tv",tv.services]] as const){

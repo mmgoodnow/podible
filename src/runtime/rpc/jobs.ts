@@ -1,14 +1,12 @@
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../../db/job-store";
+import { catalog } from "../persistence/books";
 import type { JobRow } from "../../app-types";
 import { getJob, listJobs, retryJob } from "../../application/jobs";
-import type { JobStore } from "../../db/job-store";
 import type { BookCatalog } from "../../library/book-catalog";
 import { parseMethodResult } from "../../rpc/framework";
 import { jobsRouter } from "../../rpc/jobs-router";
-import { bindPrivate, type RpcServices } from "./binding";
-
-type Sources = Pick<JobStore, "listJobsByType" | "getJob" | "getJobStatus" | "retryJob"> & {
-  catalog: Pick<BookCatalog, "getBookRow">;
-};
+import { bindPrivate } from "./binding";
 
 // Historical download jobs are stored but not part of the RPC job vocabulary.
 export function jobResult(row: JobRow) {
@@ -18,13 +16,13 @@ export function jobResult(row: JobRow) {
 }
 
 // The wire contract includes payload_json. Sorting and enriching a job never needs its payload.
-function jobPage(catalog: Sources["catalog"]) {
+function jobPage(getBookRow: BookCatalog["getBookRow"]) {
   const rows = new Map<number, JobRow>();
   return {
     select(row: JobRow) {
       const { id, book_id } = row;
       rows.set(id, row);
-      return { id, title: book_id === null ? null : () => catalog.getBookRow(book_id)?.title ?? null };
+      return { id, title: book_id === null ? null : () => getBookRow(book_id)?.title ?? null };
     },
     present(job: { id: number; book_title?: string | null }) {
       return { ...jobResult(rows.get(job.id)!), ...job };
@@ -32,24 +30,26 @@ function jobPage(catalog: Sources["catalog"]) {
   };
 }
 
-export function bindings(source: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const books = catalog(db, jobs);
+  const getBookRow = books.getBookRow.bind(books);
   const { routes } = jobsRouter;
   return [
     bindPrivate(routes.list, listJobs, (_, input) => {
-      const page = jobPage(source.catalog);
+      const page = jobPage(getBookRow);
       return {
         input,
-        dependencies: { byType: kind => source.listJobsByType(kind).map(page.select) },
+        dependencies: { byType: kind => jobs.listJobsByType(kind).map(page.select) },
         present: jobs => ({ jobs: jobs.map(page.present) }),
       };
     }),
     bindPrivate(routes.get, getJob, (_, { jobId }) => {
-      const page = jobPage(source.catalog);
+      const page = jobPage(getBookRow);
       return {
         input: { jobId },
         dependencies: {
           selected() {
-            const row = source.getJob(jobId);
+            const row = jobs.getJob(jobId);
             return row && page.select(row);
           },
         },
@@ -61,8 +61,8 @@ export function bindings(source: Sources, _services: RpcServices) {
       return {
         input: { jobId },
         dependencies: {
-          status: () => source.getJobStatus(jobId),
-          retry() { job = source.retryJob(jobId); },
+          status: () => jobs.getJobStatus(jobId),
+          retry() { job = jobs.retryJob(jobId); },
         },
         present: () => ({ job: jobResult(job) }),
       };

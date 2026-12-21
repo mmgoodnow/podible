@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { type Database } from "bun:sqlite";
 import { openDatabase } from "../../src/db";
 import { requests } from "../../src/db/lifecycle/demand";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { videoTarget } from "../fixtures/current-inventory";
 
 const work = {
@@ -12,7 +12,7 @@ const work = {
 
 test("exact submission shares a writer, not ownership, and retries do not add demand events", () => {
   using db = openDatabase(":memory:");
-  const jobs = new BooksRepo(db).itemJobs;
+  const jobs = testStores(db).itemJobs;
   const first = jobs.request(1,"album",work);
   expect(first.jobId).not.toBeNull();
   expect(jobs.request(1,"album",{...work,items:[...work.items].reverse()})).toEqual(first);
@@ -40,7 +40,7 @@ function snapshot(db:Database) {
 
 test("admission requires the authenticated owner and complete persisted membership", () => {
   using db = openDatabase(":memory:");
-  const jobs = new BooksRepo(db).itemJobs;
+  const jobs = testStores(db).itemJobs;
   const before = snapshot(db);
   db.exec(`CREATE TRIGGER change_owner AFTER INSERT ON lifecycle_requests
     BEGIN UPDATE lifecycle_requests SET user_id=2 WHERE id=NEW.id; END`);
@@ -55,7 +55,7 @@ test("admission requires the authenticated owner and complete persisted membersh
 
 test("failed job admission rolls back the new claim, events and reservation", () => {
   using db = openDatabase(":memory:");
-  const jobs = new BooksRepo(db).itemJobs;
+  const jobs = testStores(db).itemJobs;
   db.exec(`CREATE TRIGGER fail_writer BEFORE INSERT ON jobs WHEN NEW.type='item_lifecycle'
     AND EXISTS(SELECT 1 FROM lifecycle_acquisitions) AND EXISTS(SELECT 1 FROM lifecycle_requests)
     BEGIN SELECT RAISE(ABORT,'writer rejected'); END`);

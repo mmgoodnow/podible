@@ -1,4 +1,5 @@
-import { expect } from "bun:test";
+import { forJobCreation } from "../fixtures/inputs";
+import { expect, setSystemTime } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,7 +21,7 @@ export async function libraryJobs(sweep: Sweep) {
   const storage = { catalog: { listAllBooks: fn }, assets: methods("listAssetsByBook", "getAssetFiles", "relocateAssetFile") };
   const logs: string[] = [];
   host.onLog = message => logs.push(message);
-  const hydration = repo.createJob({ type: "metadata_hydration", payload: { targetVersion: CURRENT_OPENLIBRARY_METADATA_VERSION } });
+  const hydration = repo.jobs.createJob({ type: "metadata_hydration", payload: { targetVersion: CURRENT_OPENLIBRARY_METADATA_VERSION } });
   await sweep.run(f, {
     kind: "metadata_hydration", id: hydration.id, operation: processMetadataHydrationJob,
     grants: methods("active", "onLog", "stale"), input: hydration.id,
@@ -30,7 +31,7 @@ export async function libraryJobs(sweep: Sweep) {
 
   const { title, author, id: bookId } = repo.catalog.createBook({ title: "Novel", author: "Writer" });
   await sweep.run(f, {
-    kind: "reconcile", id: repo.createJob({ type: "reconcile" }).id, operation: processReconcileJob,
+    kind: "reconcile", id: repo.jobs.createJob({ type: "reconcile" }).id, operation: processReconcileJob,
     grants: { libraryRoot, active: fn, storage, downloadedWithoutAssets: fn },
     inspect(d, check) {
       if (!("storage" in d)) throw Error("Missing adoption rights");
@@ -38,7 +39,7 @@ export async function libraryJobs(sweep: Sweep) {
     },
   });
   await sweep.run(f, {
-    kind: "full_library_refresh", id: repo.createJob({ type: "full_library_refresh" }).id,
+    kind: "full_library_refresh", id: repo.jobs.createJob({ type: "full_library_refresh" }).id,
     operation: processFullLibraryRefreshJob,
     grants: { scan: { libraryRoot, storage, ...methods("active", "tracked", "discover") }, coverCandidates: fn },
     inspect(d, check, hostile) {
@@ -48,7 +49,7 @@ export async function libraryJobs(sweep: Sweep) {
       if (hostile) expect(() => existing.setCover(join(f.root, "foreign"))).toThrow("Cover outside scanned book");
     },
   });
-  const cover = repo.latestJobByType("cover_generation")!;
+  const cover = repo.jobs.latestJobByType("cover_generation")!;
   expect(cover.book_id).toBe(bookId);
   const calls: string[] = [];
   host.coverDeps = {
@@ -87,14 +88,14 @@ export async function libraryJobs(sweep: Sweep) {
   writeFileSync(path, "audio");
   repo.assets.addAsset({ bookId, manifestationId, kind: "single", mime: "audio/mpeg", totalSize: 5,
     files: [{ path, size: 5, start: 0, end: 4, durationMs: 60_000 }] });
-  const chapter = repo.createJob({ type: "chapter_analysis", bookId, payload: { manifestationId } });
+  const chapter = repo.jobs.createJob({ type: "chapter_analysis", bookId, payload: { manifestationId } });
   const audio = repo.assets.getManifestationWithContainers(manifestationId)!;
   await sweep.run(f, {
     kind: "chapter_analysis", id: chapter.id, operation: advanceChapters,
     grants: { stage: "identify", inputs: fn, assertOperationActive: fn }, status: "ready", stage: "transcribe",
     inspect(d, check) { check(d.inputs(), { audio, text: null }, "chapter assets"); },
   });
-  const cursor = repo.operations.get(repo.getJobExecution(chapter.id)!.run_id!)!.state_json!;
+  const cursor = repo.operations.get(repo.jobs.getJobExecution(chapter.id)!.run_id!)!.state_json!;
   expect(JSON.parse(cursor)).toEqual({
     v: 1, fingerprint: await computeManifestationFingerprint(audio.containers), ebook: null, transcript: null, decisions: {},
   });
@@ -107,16 +108,22 @@ export async function diagnosis(sweep: Sweep) {
   repo.movies.request(user.id, fixtureMovie, f.settings.movies.qualityPolicy);
   const report = repo.screenIssues.create(user.id, {
     subject: { media: "movie", tmdbId: fixtureMovie.tmdbId }, category: "playback", description: "Playback stopped",
-  }, id => queueScreenIssueDiagnosis(repo, id))!;
+  }, id => queueScreenIssueDiagnosis(forJobCreation(repo), id))!;
   const evidence = { scope: "movie", category: "playback", filedFinding: "no-publication-recorded", currentFinding: "no-publication-recorded" };
   const seen: unknown[] = [];
   f.host.assessScreenIssue = async (...args) => { seen.push(args); return { focus: "publication-gap" }; };
   await sweep.run(f, {
-    kind: "screen_issue_diagnosis", id: repo.latestJobByType("screen_issue_diagnosis")!.id,
+    kind: "screen_issue_diagnosis", id: repo.jobs.latestJobByType("screen_issue_diagnosis")!.id,
     operation: processScreenIssueDiagnosisJob, grants: methods("readInput", "assertActive", "assess", "save"),
     inspect(d, check) {
-      check(Reflect.apply(d.readInput, { reportId: report.id + 1 }, [report.id + 1]),
-        repo.screenIssues.diagnosisInput(report.id), "pinned issue");
+      // Both independent reads stamp checkedAt. Compare the complete records at one instant.
+      setSystemTime(new Date());
+      try {
+        check(Reflect.apply(d.readInput, { reportId: report.id + 1 }, [report.id + 1]),
+          repo.screenIssues.diagnosisInput(report.id), "pinned issue");
+      } finally {
+        setSystemTime();
+      }
     },
   });
   expect(seen).toEqual([[evidence]]);

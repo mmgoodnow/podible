@@ -1,3 +1,4 @@
+import { forMovieAdmission, forRequestTvSelection, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
@@ -8,7 +9,7 @@ import { clearMovie } from "../../src/db/lifecycle/publications";
 import { createPodibleFetchHandler } from "../../src/http";
 import { publishMovieVersion } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { publishTvVersion, tvRoots, tvViewEntries } from "../../src/tv/publication";
@@ -23,7 +24,7 @@ test("notification destinations are admin-only and survive a legacy settings upd
     const admin = f.user("admin", true), user = f.user("user");
     configureDelivery(f.repo, [user]);
     for (const account of [admin, user]) f.repo.identity.createSession(account.id, hashSessionToken(`notify-${account.username}`), null, "browser");
-    const handler = createPodibleFetchHandler(f.repo, Date.now(), null);
+    const handler = createPodibleFetchHandler(f.repo.db, Date.now(), null);
     const rpc = async (method: string, params: object, username: string) => {
       const response = await handler(new Request("http://localhost/rpc", { method: "POST",
         headers: { "Content-Type": "application/json", Cookie: `podible_session=notify-${username}` },
@@ -40,7 +41,7 @@ test("notification destinations are admin-only and survive a legacy settings upd
     const invalid = { ...saved, notifications: { ...saved.notifications,
       email: { ...saved.notifications.email, recipients: "1=a@example.test\n1=b@example.test" } } };
     expect((await rpc("settings.update", { settings: invalid }, "admin")).error?.code).toBe(-32602);
-    expect(f.repo.getSettings().notifications).toEqual(saved.notifications);
+    expect(f.repo.settings.ensureSettings().notifications).toEqual(saved.notifications);
   } finally { await f.close(); }
 });
 
@@ -52,7 +53,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     const withdrawn = f.user("withdrawn"), imported = f.user("imported");
     configureDelivery(repo, [owner, watcher, stranger, withdrawn, imported]);
     for (const user of [owner, watcher, stranger]) repo.identity.createSession(user.id, hashSessionToken(`notify-${user.username}`), null, "browser");
-    const handler = createPodibleFetchHandler(repo, Date.now(), null);
+    const handler = createPodibleFetchHandler(repo.db, Date.now(), null);
     const rpc = async (method: string, params: object, username?: string) => {
       const response = await handler(new Request("http://localhost/rpc", { method: "POST",
         headers: { "Content-Type": "application/json", ...(username ? { Cookie: `podible_session=notify-${username}` } : {}) },
@@ -76,7 +77,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     expect((await rpc("setWatch", { ...title, enabled: true, userId: stranger.id }, "watcher")).error?.code).toBe(-32602);
     expect(repo.movies.requests(watcher.id)).toEqual([]);
 
-    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     const versionId = repo.movies.recordVersion(acquisition.id, { identityVerified: true, cut: "theatrical", source: "web",
       width: 1920, height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false }, [await f.file()]);
     const input = { repo: repo.movies, roots: f.roots, library: verified, targetId: request.targetId, versionId };
@@ -100,7 +101,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     await publishMovieVersion(input);
     const reopened = openDatabase(f.database);
     try {
-      const { emails, pushes } = await drainDeliveries(new BooksRepo(reopened), 3);
+      const { emails, pushes } = await drainDeliveries(testStores(reopened), 3);
       expect(emails.map(email => email.to[0]).sort()).toEqual([addressFor(owner), addressFor(watcher)].sort());
       for (const email of emails) {
         expect(email.subject).toContain(movie.title);
@@ -115,7 +116,7 @@ test("movie publication atomically queues email and Pushover once, including a w
 
     // An explicit new watch after losing availability is not a replay of the first delivery.
     const { revision } = repo.movies.target(request.targetId)!;
-    expect(repo.transaction(() => clearMovie(db, request.targetId, revision)).changes).toBe(1);
+    expect(repo.jobs.transaction(() => clearMovie(db, request.targetId, revision)).changes).toBe(1);
     expect(repo.notifications.setWatch(watcher.id, title, true)).toBe("watching");
     await publishMovieVersion(input);
     const { emails } = await drainDeliveries(repo, 3);
@@ -141,8 +142,8 @@ test("an individual native special notifies only its owner after exact Plex veri
       refs: [{ provider: "tvdb", id: "7010", source: "verified-catalog" }],
       numbering: [{ ...first.numbering[0]!, episode: 2 }] });
     fixture.setEntry(entry);
-    const one = await requestTvSelection(repo, fixture.catalog, owner.id, { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] });
-    const two = await requestTvSelection(repo, fixture.catalog, other.id, { tmdbId: 70, specialEpisodeKeys: ["tvdb:7010"] });
+    const one = await requestTvSelection(forRequestTvSelection(repo), fixture.catalog, owner.id, { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] });
+    const two = await requestTvSelection(forRequestTvSelection(repo), fixture.catalog, other.id, { tmdbId: 70, specialEpisodeKeys: ["tvdb:7010"] });
     expect(repo.tv.requestById(one.requestId)?.request_key).toBe('native-seasons:70:[]:["tvdb:7000"]');
     expect(repo.tv.requestedEpisodes(one.requestId).map(ep => ep.key)).toEqual(["tvdb:7000"]);
     expect(two.targetId).toBe(one.targetId);
@@ -196,7 +197,7 @@ test("TV notices match exact episode membership, keep remaining watches, and nev
     const three = repo.tv.requestNativeSelection(laterOwner.id, show, policy, [2], [], [later]);
     const roots = tvRoots(f.root, "/plex/tv");
     const prepare = async (request: typeof one) => {
-      const acquisition = queueTvAcquisition(repo, request.requestId, "initial", request.episodeIds).acquisition;
+      const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds).acquisition;
       const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...await f.file(), episodeIds: request.episodeIds }]);
       repo.tv.finishAcquisition(acquisition.id);
       return { repo: repo.tv, roots, targetId: request.targetId, versionId, library: verified };
@@ -236,7 +237,7 @@ test("a TV publication batches notice and watch statements across recipients and
     repo.tv.requestNativeSelection(later.id, show, policy, [2], [], [future]);
     for (const watcher of watchers) expect(repo.notifications.setWatch(watcher.id, title, true)).toBe("watching");
 
-    const acquisition = queueTvAcquisition(repo, request.requestId, "initial", request.episodeIds).acquisition;
+    const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds).acquisition;
     const files = await Promise.all(request.episodeIds.map(async id => ({ ...await f.file(), episodeIds: [id] })));
     const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files);
     const query = spyOn(f.db, "query");
@@ -261,7 +262,7 @@ test("a TV publication batches notice and watch statements across recipients and
     expect(specialEmails.flatMap(email => email.to).sort()).toEqual([owner, ...watchers].map(addressFor).sort());
     expect(regularEmails.flatMap(email => email.to).sort()).toEqual([owner, otherOwner, ...watchers].map(addressFor).sort());
     expect(pushes.map(push => push.get("message"))).toEqual([`${show.title}: S00E01: Episode 0, S01E01: Episode 1`]);
-    repo.transaction(() => repo.notifications.tvPublished(request.targetId, revision, request.episodeIds));
+    repo.jobs.transaction(() => repo.notifications.tvPublished(request.targetId, revision, request.episodeIds));
     expect(pendingDeliveries(f.db)).toEqual([]);
   } finally { await f.close(); }
 });

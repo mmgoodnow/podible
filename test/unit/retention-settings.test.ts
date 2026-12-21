@@ -1,16 +1,16 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { appSettingsSchema } from "../../src/rpc/schemas";
 import { defaultSettings, parseSettings } from "@podible/application/settings";
 
 test("retention observation never initializes absent settings", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const before = db.query("SELECT total_changes() AS n").get();
-  expect(repo.readSettings()).toBeNull();
+  expect(repo.settings.readSettings()).toBeNull();
   expect(db.query("SELECT total_changes() AS n").get()).toEqual(before);
 });
 
@@ -20,10 +20,10 @@ test("legacy configuration gains conservative retention defaults without a write
   const { retention: _, ...legacy } = defaultSettings({ agents: { apiKey: "fixture-secret" } });
   const raw = JSON.stringify(legacy);
   db.query("INSERT INTO settings(id,value_json) VALUES(1,?)").run(raw);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const before = db.query("SELECT total_changes() AS n").get();
-  expect(repo.readSettings()?.retention).toEqual({ minimumFreeBytes: 20 * 1024 ** 3 });
-  expect(repo.readSettings()?.agents.apiKey).toBe("fixture-secret");
+  expect(repo.settings.readSettings()?.retention).toEqual({ minimumFreeBytes: 20 * 1024 ** 3 });
+  expect(repo.settings.readSettings()?.agents.apiKey).toBe("fixture-secret");
   expect(db.query("SELECT value_json FROM settings WHERE id=1").get()).toEqual({ value_json: raw });
   expect(db.query("SELECT total_changes() AS n").get()).toEqual(before);
 });

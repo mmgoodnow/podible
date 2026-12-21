@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { appendFileSync, writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { BooksRepo } from "../../../src/repo";
+import type { TestStores } from "../stores";
 
 // Only synthetic call IDs go here. The trace survives SIGKILL independently
 // of both workers, like the external provider's record of a paid request.
@@ -28,8 +28,8 @@ export function initParts(db: Database) {
 
 // One owner per run. Siblings persist independently; the parent must drain
 // every in-flight write before surrendering its lease on failure.
-export function parts(db: Database, repo: BooksRepo, jobId: number, guard: () => void) {
-  const id = repo.getJobExecution(jobId)!.run_id;
+export function parts(db: Database, repo: TestStores, jobId: number, guard: () => void) {
+  const id = repo.jobs.getJobExecution(jobId)!.run_id;
   return {
     async map<T, U>(
       kind: "probe" | "adopt" | "boundary",
@@ -55,7 +55,7 @@ export function parts(db: Database, repo: BooksRepo, jobId: number, guard: () =>
               .get(id, kind, index);
             if (saved) return schema.parse(JSON.parse(saved.value));
             const value = schema.parse(await work(item));
-            repo.transaction(() => {
+            repo.jobs.transaction(() => {
               guard();
               db.run("INSERT INTO pilot_parts VALUES(?,?,?,?)", [id, kind, index, JSON.stringify(value)]);
             });

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import path from "node:path";
 import { initializeApplication } from "../../../src/db";
-import { BooksRepo } from "../../../src/repo";
+import { testStores } from "../stores";
 import { defaultSettings } from "@podible/application/settings";
 import { lab } from "./lab";
 import { packServices, createPackJob } from "./pack";
@@ -17,17 +17,17 @@ const run = lab(root, fault);
 const db = new Database(path.join(root, "app.sqlite"));
 db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
 initializeApplication(db);
-const repo = new BooksRepo(db);
+const repo = testStores(db);
 const services = packServices(run);
 const settings = defaultSettings();
 settings.agents.apiKey = "fixture-no-network";
 settings.tv.managedRoot = root;
 settings.tv.plexViewPath = path.join(root, "views", "plex", "tv");
-if (!repo.getJsonState<number>("pilot-job")) repo.updateSettings(settings);
-const ctx = { repo, getSettings: () => repo.getSettings(), tvServices: services, onLog() {} };
+if (!repo.settings.getJsonState<number>("pilot-job")) repo.settings.updateSettings(settings);
+const ctx = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), tvServices: services, onLog() {} };
 // A loaded CI runner can deschedule the child for longer than 450 ms.
 const leaseMs = 2500;
-const previous = repo.getJsonState<number>("pilot-job");
+const previous = repo.settings.getJsonState<number>("pilot-job");
 let tick: () => Promise<unknown>;
 {
   const { operationDispatcher } = await import("../../../src/worker/operation-dispatcher");
@@ -35,17 +35,17 @@ let tick: () => Promise<unknown>;
   if (previous) repo.operations.signalTransfers();
   tick = async () => {
     const advanced = await next();
-    const id = repo.getJobExecution(jobId)!.run_id;
+    const id = repo.jobs.getJobExecution(jobId)!.run_id;
     if (repo.operations.get(id)?.status === "waiting") await run.checkpoint("transfer");
     return advanced;
   };
 }
 const jobId = previous ?? (kind === "tv" ? createPackJob(repo) : createChapterJob(repo, root)).id;
-repo.setJsonState("pilot-job", jobId);
+repo.settings.setJsonState("pilot-job", jobId);
 run.trace("ready");
 for (;;) {
   const advanced = await tick();
-  const job = repo.getJob(jobId)!;
+  const job = repo.jobs.getJob(jobId)!;
   if (job.status === "succeeded") break;
   if (job.status === "cancelled" || job.status === "failed") throw new Error("Worker failed: " + job.error);
   if (!advanced) await Bun.sleep(10);

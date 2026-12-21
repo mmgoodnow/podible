@@ -1,3 +1,4 @@
+import { forMovieAdmission, forStateWrite } from "./inputs";
 import { admittedJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
@@ -7,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -18,21 +19,21 @@ import { fixtureTvEntry } from "./tv-catalog";
 const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recovery-spa-")));
 const db = new Database(":memory:");
 initializeApplication(db);
-const repo = new BooksRepo(db);
-const settings = repo.ensureSettings();
+const repo = testStores(db);
+const settings = repo.settings.ensureSettings();
 settings.movies.managedRoot = path.join(root, "movies");
 settings.movies.plexViewPath = "/fixture/movies";
 settings.tv.managedRoot = path.join(root, "unavailable-tv-mount");
-repo.updateSettings(settings);
+repo.settings.updateSettings(settings);
 const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "recovery-admin", username: "Recovery admin", isAdmin: true });
 const member = repo.identity.upsertUser({ provider: "local", providerUserId: "recovery-reader", username: "Recovery reader", isAdmin: false });
 repo.identity.createSession(admin.id, hashSessionToken("recovery-admin"), null, "browser");
 repo.identity.createSession(member.id, hashSessionToken("recovery-reader"), null, "browser");
 const contentRoot = path.join(settings.movies.managedRoot, "objects");
-await prepareVideoStorage(repo, contentRoot);
+await prepareVideoStorage(forStateWrite(repo), contentRoot);
 const roots = { contentRoot, viewRoot: path.join(settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: settings.movies.plexViewPath };
 const requested = repo.movies.request(member.id, { ...fixtureMovie, title: "Repairable movie" }, settings.movies.qualityPolicy);
-const acquisition = admittedJob(repo, queueMovieAcquisition(repo, requested.targetId, "initial"), { status: "succeeded" }).acquisition;
+const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial"), { status: "succeeded" }).acquisition;
 const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
 const canonical = path.join(contentRoot, relativePath);
 await fs.mkdir(path.dirname(canonical), { recursive: true });
@@ -42,11 +43,11 @@ const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id,
 publishFixtureMovie(repo.movies, requested.targetId, version, 0);
 repo.movies.finishAcquisition(acquisition.id);
 const healthy = repo.movies.request(member.id, { ...fixtureMovie, tmdbId: 102, title: "Healthy owned movie" }, settings.movies.qualityPolicy);
-const oldAcquisition = admittedJob(repo, queueMovieAcquisition(repo, healthy.targetId, "initial"), { status: "succeeded" }).acquisition;
+const oldAcquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), healthy.targetId, "initial"), { status: "succeeded" }).acquisition;
 const oldId = randomUUID();
 repo.movies.recordVersion(oldAcquisition.id, fixtureFacts(), [{ id: oldId, relativePath: `files/${oldId.slice(0, 2)}/${oldId}.mkv`, sizeBytes: 1, probe: {} }]);
 repo.movies.finishAcquisition(oldAcquisition.id);
-const healthyAcquisition = admittedJob(repo, queueMovieAcquisition(repo, healthy.targetId, "initial"), { status: "succeeded" }).acquisition;
+const healthyAcquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), healthy.targetId, "initial"), { status: "succeeded" }).acquisition;
 const healthyId = randomUUID(), healthyRelative = `files/${healthyId.slice(0, 2)}/${healthyId}.mkv`;
 const healthyCanonical = path.join(contentRoot, healthyRelative);
 await fs.mkdir(path.dirname(healthyCanonical), { recursive: true });
@@ -63,7 +64,7 @@ for (let index = 0; index < 19; index++) repo.movies.request(member.id, {
   ...fixtureMovie, tmdbId: 200 + index, title: index === 0 ? "Initial pending movie" : `Pending movie ${index}`,
 }, settings.movies.qualityPolicy);
 repo.tv.requestSeasons(member.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
-const handler = createPodibleFetchHandler(repo, Date.now());
+const handler = createPodibleFetchHandler(repo.db, Date.now());
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
   if (new URL(request.url).pathname === "/__fixture/stewardship")
     return Response.json({ receipts: db.query("SELECT key FROM app_state WHERE key LIKE 'torrent-stewardship:v1:collection:%'").all().length });

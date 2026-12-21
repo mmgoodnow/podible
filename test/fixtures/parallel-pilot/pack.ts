@@ -1,3 +1,4 @@
+import { forTvAdmission } from "../inputs";
 import { admittedJob } from "../jobs";
 import { queueTvAcquisition } from "../../../src/tv/acquisition-input";
 import bencode from "bencode";
@@ -7,7 +8,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import type { JobRow } from "../../../src/app-types";
-import type { BooksRepo } from "../../../src/repo";
+import type { TestStores } from "../stores";
 import { inspectMetainfo } from "../../../src/media/metainfo";
 import { finalizeCanonicalDownloadFile, sealCanonicalDownload } from "../../../src/media/canonical-download";
 import { torrentLocation } from "@podible/lifecycle/registration";
@@ -45,7 +46,7 @@ const entry: TvCatalogEntry = {
     numbering: [{ scheme: "tvdb:aired", season: 1, episode: i + 1, absolute: i + 1, source: "fixture" }],
   })),
 };
-export function createPackJob(repo: BooksRepo) {
+export function createPackJob(repo: TestStores) {
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "pilot", username: "pilot", isAdmin: false });
   const request = repo.tv.request(
     user.id,
@@ -53,8 +54,8 @@ export function createPackJob(repo: BooksRepo) {
     defaultVideoQualityPolicy,
     entry.episodes.slice(0, 8).map((e) => e.key),
   );
-  const { acquisition } = admittedJob(repo, queueTvAcquisition(repo, request.requestId, "initial"), { maxAttempts: 1 });
-  return repo.getJob(acquisition.job_id!)!;
+  const { acquisition } = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial"), { maxAttempts: 1 });
+  return repo.jobs.getJob(acquisition.job_id!)!;
 }
 export function packServices(lab: Lab): TvServices {
   const { root, trace } = lab;

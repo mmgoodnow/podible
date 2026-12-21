@@ -1,3 +1,6 @@
+import {
+  forMovieAdmission, forMovieRequestView, forStateWrite, forTorrentCache, forTvAdmission,
+} from "../fixtures/inputs";
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -16,7 +19,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { explainFailure } from "../../src/job-outcome";
 import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
@@ -43,11 +46,11 @@ async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "admin-web-")));
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const lifecycle = new Map<string, JobLifecycle>();
   const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "private-provider-user-id", username: "admin", displayName: "Administrator", isAdmin: true });
   const token = rpcToken(repo, user.id);
-  const settings = repo.getSettings();
+  const settings = repo.settings.ensureSettings();
   settings.retention.minimumFreeBytes = 0;
   settings.auth.plex.ownerToken = ownerToken;
   settings.auth.plex.machineId = "server-a";
@@ -56,8 +59,8 @@ async function fixture() {
   settings.movies.managedRoot = path.join(root, "movies");
   settings.tv.managedRoot = path.join(root, "missing-tv-mount");
   await fs.mkdir(settings.libraryRoot);
-  repo.updateSettings(settings);
-  await prepareVideoStorage(repo, path.join(settings.movies.managedRoot, "objects"));
+  repo.settings.updateSettings(settings);
+  await prepareVideoStorage(forStateWrite(repo), path.join(settings.movies.managedRoot, "objects"));
   let now = NOW;
   let fetches = 0;
   let fetcher: (input: typeof settings) => Promise<PlexServerDevice[]> = async () => [server(), server("server-b", { owned: false, sourceTitle: "Shared owner" })];
@@ -67,15 +70,15 @@ async function fixture() {
   };
   const ctx = (options: RpcOptions = {}, store = repo) => rpcContext(store, token, { startTime: NOW, providers, ...options });
   const setLifecycle = (jobId: number, patch: Partial<JobLifecycle>) => {
-    const key = repo.getJobExecution(jobId)?.run_id ?? `fixture:${jobId}`;
+    const key = repo.jobs.getJobExecution(jobId)?.run_id ?? `fixture:${jobId}`;
     const value = { status: "queued" as const, error: null, attempt_count: 0, next_run_at: null, updated_at: new Date(now).toISOString(), ...lifecycle.get(key), ...patch };
     lifecycle.set(key, value);
-    setJob(repo, jobId, value);
+    setJob(repo.jobs, jobId, value);
   };
-  const job = (input: Parameters<BooksRepo["createJob"]>[0], patch: Partial<JobLifecycle> = {}) => {
-    const row = repo.createJob(input); setLifecycle(row.id, patch); return repo.getJob(row.id)!;
+  const job = (input: Parameters<TestStores["jobs"]["createJob"]>[0], patch: Partial<JobLifecycle> = {}) => {
+    const row = repo.jobs.createJob(input); setLifecycle(row.id, patch); return repo.jobs.getJob(row.id)!;
   };
-  const cache = (ageMs = 0, token = ownerToken, devices = [server()]) => repo.setJsonState("plex_server_devices", {
+  const cache = (ageMs = 0, token = ownerToken, devices = [server()]) => repo.settings.setJsonState("plex_server_devices", {
     ownerTokenHash: createHash("sha256").update(token).digest("hex"), fetchedAtMs: now - ageMs, servers: devices,
   });
   return { root, db, repo, settings, user, ctx, router, providers, job, setLifecycle, cache, lifecycle,
@@ -88,7 +91,7 @@ async function activeAudio(f: Fixture, bookId: number) {
   const client = new MockBookTorrentClient(path.join(f.settings.libraryRoot, ".podible", "downloads"));
   const part = { provider: "Fixture", title: "Fixture audiobook", url: "https://provider.invalid/audio" };
   const bytes = silentMp3();
-  await getOrFetchCachedTorrentBytes(f.repo, part, { fetchBytes: async () => bookTorrentMetainfo("audio.mp3", bytes) });
+  await getOrFetchCachedTorrentBytes(forTorrentCache(f.repo), part, { fetchBytes: async () => bookTorrentMetainfo("audio.mp3", bytes) });
   const { jobId, release } = await manualSnatch(f.repo, f.settings, { ...part, bookId, mediaType: "audio" },
     { bookTorrentClient: client });
   return { jobId, client, bytes, hash: release.info_hash };
@@ -96,7 +99,7 @@ async function activeAudio(f: Fixture, bookId: number) {
 function movieAcquisition(f: Fixture, n: number, status: JobLifecycle["status"] = "running") {
   const requested = f.repo.movies.request(f.user.id, { tmdbId: n, title: `Movie ${n}`, originalTitle: `Movie ${n}`, year: 2024,
     overview: "", originalLanguage: "en", imdbId: null, posterUrl: null }, defaultVideoQualityPolicy);
-  const { acquisition } = queueMovieAcquisition(f.repo, requested.targetId, "initial");
+  const { acquisition } = queueMovieAcquisition(forMovieAdmission(f.repo), requested.targetId, "initial");
   f.setLifecycle(acquisition.job_id!, { status });
   return { ...requested, acquisition };
 }
@@ -146,7 +149,7 @@ describe("admin web authorization and metadata", () => {
       await expect(rpcContext(f.repo, reader, { providers: f.providers }).execute(method, input)).rejects.toMatchObject({ code: -32003 });
     }
     expect(f.fetches()).toBe(0);
-    expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
+    expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     expect(f.router.routes.users.readOnly).toBe(true);
     expect(f.router.routes.migrationPlan.readOnly).toBe(true);
     expect(f.router.routes.plexServers.readOnly).toBe(true);
@@ -193,7 +196,7 @@ describe("Plex discovery and exact selection", () => {
     expect(JSON.stringify(result)).not.toContain(providerKey);
     expect(JSON.stringify(result)).not.toContain(ownerToken);
     expect(JSON.stringify(result)).not.toContain("https://");
-    const cached = JSON.stringify(f.repo.getJsonState("plex_server_devices"));
+    const cached = JSON.stringify(f.repo.settings.getJsonState("plex_server_devices"));
     expect(cached).not.toContain("private-server-credential");
     expect(cached).not.toContain("accessToken");
   });
@@ -206,7 +209,7 @@ describe("Plex discovery and exact selection", () => {
     expect(result.source).toBe("stale-cache");
     expect(result.error).toContain("discovery failed");
     expect(result.servers).toHaveLength(1);
-    const settings = f.repo.getSettings(); settings.auth.plex.ownerToken = "rotated-owner"; f.repo.updateSettings(settings);
+    const settings = f.repo.settings.ensureSettings(); settings.auth.plex.ownerToken = "rotated-owner"; f.repo.settings.updateSettings(settings);
     result = await f.ctx().execute(f.router.routes.plexServers, {});
     expect(result.source).toBe("unavailable");
     expect(result.servers).toEqual([]);
@@ -216,12 +219,12 @@ describe("Plex discovery and exact selection", () => {
 
   test("absent token performs no lookup; token expiry is metadata, not an exposed credential", async () => {
     await using f = await fixture();
-    let settings = f.repo.getSettings(); settings.auth.plex.ownerToken = ""; f.repo.updateSettings(settings);
+    let settings = f.repo.settings.ensureSettings(); settings.auth.plex.ownerToken = ""; f.repo.settings.updateSettings(settings);
     expect(await f.ctx().execute(f.router.routes.plexServers, {})).toMatchObject({ source: "not-configured", ownerTokenConfigured: false, ownerTokenExpired: null });
     expect(f.fetches()).toBe(0);
-    settings = f.repo.getSettings();
+    settings = f.repo.settings.ensureSettings();
     settings.auth.plex.ownerToken = `e30.${Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url")}.signature`;
-    f.repo.updateSettings(settings);
+    f.repo.settings.updateSettings(settings);
     expect((await f.ctx().execute(f.router.routes.plexServers, {})).ownerTokenExpired).toBe(true);
   });
 
@@ -231,7 +234,7 @@ describe("Plex discovery and exact selection", () => {
     f.setFetcher(async () => [server(), server("client-only", { provides: ["player"] })]);
     for (const machineId of ["cache-only", "client-only", "unknown", "server-a ", secretUrl])
       await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId })).rejects.toMatchObject({ code: -32602 });
-    expect(f.repo.getSettings().auth.plex.machineId).toBe("server-a");
+    expect(f.repo.settings.ensureSettings().auth.plex.machineId).toBe("server-a");
     await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-a", settings: {} })).rejects.toMatchObject({ code: -32602 });
     f.setFetcher(async () => [server(), server()]);
     await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-a" })).rejects.toMatchObject({ code: -32602 });
@@ -240,12 +243,12 @@ describe("Plex discovery and exact selection", () => {
   test("selection preserves unrelated concurrent settings edits and returns only selected ID", async () => {
     await using f = await fixture();
     f.setFetcher(async () => {
-      const current = f.repo.getSettings(); current.feed.title = "Concurrent title";
-      current.movies.plexToken = "shared-movie-plex-credential"; f.repo.updateSettings(current);
+      const current = f.repo.settings.ensureSettings(); current.feed.title = "Concurrent title";
+      current.movies.plexToken = "shared-movie-plex-credential"; f.repo.settings.updateSettings(current);
       return [server("server-b", { owned: false, sourceTitle: "Shared account" })];
     });
     expect(await f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-b" })).toEqual({ selectedMachineId: "server-b" });
-    const settings = f.repo.getSettings();
+    const settings = f.repo.settings.ensureSettings();
     expect(settings.feed.title).toBe("Concurrent title");
     expect(settings.movies.plexToken).toBe("shared-movie-plex-credential");
     expect(settings.auth.plex.ownerToken).toBe(ownerToken);
@@ -256,26 +259,26 @@ describe("Plex discovery and exact selection", () => {
   test("owner rotation and a failed atomic cache write cannot commit a stale or partial selection", async () => {
     await using f = await fixture();
     f.setFetcher(async () => {
-      const settings = f.repo.getSettings(); settings.auth.plex.ownerToken = "rotated-owner"; f.repo.updateSettings(settings);
+      const settings = f.repo.settings.ensureSettings(); settings.auth.plex.ownerToken = "rotated-owner"; f.repo.settings.updateSettings(settings);
       return [server("server-b")];
     });
     await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-b" })).rejects.toMatchObject({ code: -32000 });
-    expect(f.repo.getSettings().auth.plex.machineId).toBe("server-a");
-    expect(f.repo.getJsonState("plex_server_devices")).toBeNull();
+    expect(f.repo.settings.ensureSettings().auth.plex.machineId).toBe("server-a");
+    expect(f.repo.settings.getJsonState("plex_server_devices")).toBeNull();
     f.setFetcher(async () => [server("server-b")]);
     f.db.exec(`CREATE TRIGGER block_plex_cache BEFORE INSERT ON app_state WHEN NEW.key='plex_server_devices'
       BEGIN SELECT RAISE(ABORT, 'cache unavailable'); END`);
     await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-b" })).rejects.toThrow("cache unavailable");
-    expect(f.repo.getSettings().auth.plex.machineId).toBe("server-a");
+    expect(f.repo.settings.ensureSettings().auth.plex.machineId).toBe("server-a");
   });
 });
 
 describe("operational facts from the execution authority", () => {
   test("deferred TV season disagreement stays visible by show even after a healthy sync", async () => {
     await using f = await fixture();
-    const settings = f.repo.getSettings(); settings.movies.seerr.url = "http://seerr:5055"; f.repo.updateSettings(settings);
+    const settings = f.repo.settings.ensureSettings(); settings.movies.seerr.url = "http://seerr:5055"; f.repo.settings.updateSettings(settings);
     const key = tvSeerrMappingKey(seerrInstance(settings.movies.seerr.url));
-    f.repo.setJsonState(key, [{ requestId: 734, title: "Tom and Jerry", tmdbId: 340782, tvdbId: 72860,
+    f.repo.settings.setJsonState(key, [{ requestId: 734, title: "Tom and Jerry", tmdbId: 340782, tvdbId: 72860,
       approvedSeasons: [1, 2, 3], catalogSeasons: [0, 1940, 1950, 1960], reason: `Internal evidence ${secretUrl}`,
       firstSeenAt: new Date(NOW).toISOString(), lastAttemptAt: new Date(NOW).toISOString() }]);
     f.job({ type: "tv_sync" }, { status: "succeeded" });
@@ -287,7 +290,7 @@ describe("operational facts from the execution authority", () => {
     expect(issue!.detail).toContain("Other requests can continue");
     expect(JSON.stringify(result)).not.toContain(secretUrl);
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
-    f.repo.setJsonState(key, []);
+    f.repo.settings.setJsonState(key, []);
     expect((await f.ctx().execute(f.router.routes.ops, {})).incidents.some(item => item.code === "tv-season-mapping")).toBe(false);
   });
   test("TV sync season-numbering failures explain the cause without exposing raw diagnostics", async () => {
@@ -361,7 +364,7 @@ describe("operational facts from the execution authority", () => {
     await fs.mkdir(path.dirname(filename), { recursive: true });
     await fs.writeFile(filename, bytes);
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
-    const run = f.repo.getJobExecution(jobId)!.run_id;
+    const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
     const views: AdminWebOps[] = [];
     const files = client.files.bind(client);
     client.files = async ref => {
@@ -369,7 +372,7 @@ describe("operational facts from the execution authority", () => {
         views.push(await f.ctx({ bookTorrentClient: client }).execute(f.router.routes.ops, {}));
       return files(ref);
     };
-    const tick = operationDispatcher({ repo: f.repo, getSettings: () => f.settings, bookTorrentClient: client });
+    const tick = operationDispatcher({ db: f.repo.db, getSettings: () => f.settings, bookTorrentClient: client });
     expect(f.repo.operations.signalTransfers()).toBe(1);
     await tick();
     expect(views.length).toBeGreaterThan(0);
@@ -387,7 +390,7 @@ describe("operational facts from the execution authority", () => {
     const request = f.repo.movies.request(second.id, f.repo.movies.movie(first.movieId)!, defaultVideoQualityPolicy);
     expect(request.targetId).toBe(first.targetId);
     for (const id of [first.requestId, request.requestId])
-      expect(movieRequestView(f.repo, id)).toMatchObject({ state: "running", stage: "downloading" });
+      expect(movieRequestView(forMovieRequestView(f.repo), id)).toMatchObject({ state: "running", stage: "downloading" });
     expect((await f.ctx().execute(f.router.routes.ops, {})).activeAcquisitions[0]?.stage).toBe("downloading");
   });
 
@@ -397,7 +400,7 @@ describe("operational facts from the execution authority", () => {
     f.repo.movies.decision(blocked.acquisition.id, { selection: { offerKey: null } });
     f.repo.movies.event(blocked.targetId, blocked.acquisition.id, "capacity", "blocked", "Not enough space");
     f.repo.movies.finishAcquisition(blocked.acquisition.id);
-    expect(movieRequestView(f.repo, blocked.requestId)).toMatchObject({ state: "blocked", stage: "blocked", download: null });
+    expect(movieRequestView(forMovieRequestView(f.repo), blocked.requestId)).toMatchObject({ state: "blocked", stage: "blocked", download: null });
     expect((await f.ctx().execute(f.router.routes.ops, {})).summary.waiting).toBe(0);
   });
 
@@ -460,13 +463,13 @@ describe("operational facts from the execution authority", () => {
       liveTorrent(old.hash, old.directory, { error: 1, errorString: "tracker error" }),
       liveTorrent(selected.hash, selected.directory),
     ]);
-    expect(movieRequestView(f.repo, movie.requestId).download?.bytesDone).toBe(40);
+    expect(movieRequestView(forMovieRequestView(f.repo), movie.requestId).download?.bytesDone).toBe(40);
     const result = await inventory.read();
     expect(inventory.calls[0]?.args.ids).toEqual([selected.hash]);
     expect(result.downloads.map(row => row.torrentId)).toEqual([selected.id]);
     expect(result.incidents).toEqual([]);
     f.repo.movies.decision(movie.acquisition.id, { transfer: { downloadId: 999999 } });
-    expect(movieRequestView(f.repo, movie.requestId).download).toBeNull();
+    expect(movieRequestView(forMovieRequestView(f.repo), movie.requestId).download).toBeNull();
     expect((await inventory.read()).downloads).toEqual([]);
     expect(inventory.calls).toHaveLength(1);
   });
@@ -573,7 +576,7 @@ describe("operational facts from the execution authority", () => {
       const request = f.repo.tv.request(f.user.id, { key: `tvdb:${n}`, tvdbId: n, tmdbId: null, title: `Series ${n}`, aliases: [], year: 2020, anime: false,
         episodes: [{ key: `tvdb:${n}01`, title: "Episode", airDate: date, runtimeMinutes: 30,
           numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null }] }], relations: [] }, {}, [`tvdb:${n}01`]);
-      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial");
+      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial");
       f.setLifecycle(acquisition.job_id!, { status: n === 301 ? "running" : "succeeded" });
       if (n === 301) currentEntryId = request.entryId;
       if (n === 302) f.repo.tv.finishAcquisition(acquisition.id);
@@ -597,7 +600,7 @@ describe("operational facts from the execution authority", () => {
     const request = f.repo.tv.request(f.user.id, input, {}, input.episodes.map(ep => ep.key));
     const members = f.repo.tv.requestedEpisodes(request.requestId);
     const batches = members.map(ep => {
-      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial", [ep.id]);
+      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial", [ep.id]);
       f.setLifecycle(acquisition.job_id!, { status: "queued", next_run_at: new Date(NOW + 30000).toISOString() });
       return acquisition;
     });
@@ -631,7 +634,7 @@ describe("operational facts from the execution authority", () => {
         numbering: [{ scheme: "tvdb:aired", season: 1, episode, absolute: null }] }));
       const request = f.repo.tv.request(owner ? f.user.id : foreign.id, { key: `tvdb:${number}`, tvdbId: number, tmdbId: null,
         title: `Activity TV ${number}`, aliases: [], year: 2020, anime: false, episodes, relations: [] }, {}, episodes.map(episode => episode.key));
-      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial");
+      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial");
       f.setLifecycle(acquisition.job_id!, { status: "running" });
       if (published) {
         const fileId = randomUUID();
@@ -672,7 +675,7 @@ describe("operational facts from the execution authority", () => {
       }));
       const request = f.repo.tv.request(f.user.id, { key: `tvdb:${n}`, tvdbId: n, tmdbId: null,
         title: `Activity TV ${n}`, aliases: [], year: 2020, anime: false, episodes, relations: [] }, {}, episodes.map(ep => ep.key));
-      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial", request.episodeIds);
+      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial", request.episodeIds);
       f.setLifecycle(acquisition.job_id!, { status: "running" });
     };
     const measure = async () => {
@@ -702,7 +705,7 @@ describe("operational facts from the execution authority", () => {
   test("pending cancellation cannot masquerade as active acquisition or a future automatic wake", async () => {
     await using f = await fixture();
     const job = f.job({ type: "acquire" }, { next_run_at: new Date(NOW + 60_000).toISOString(), error: "Old retry error" });
-    f.repo.markJobCancelled(job.id, "Operator cancelled");
+    f.repo.jobs.markJobCancelled(job.id, "Operator cancelled");
     const result = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(result.diagnostics.recentJobs.find(item => item.id === job.id)).toMatchObject({
       status: "cancelled", recovery: "cancelled", error: null, nextWakeAt: null,
@@ -715,7 +718,7 @@ describe("operational facts from the execution authority", () => {
   test("pressure on a shared volume produces one actionable warning, not an alert per format", async () => {
     await using f = await fixture();
     f.settings.retention.minimumFreeBytes = Number.MAX_SAFE_INTEGER;
-    f.repo.updateSettings(f.settings);
+    f.repo.settings.updateSettings(f.settings);
     const warnings = (await f.ctx().execute(f.router.routes.ops, {})).incidents.filter(i => i.code === "storage-capacity");
     expect(warnings).toHaveLength(1);
     expect(warnings[0]!.detail).toContain("books, movies");
@@ -739,8 +742,8 @@ describe("operational facts from the execution authority", () => {
     for (let n = 0; n < 35; n++) f.job({ type: n % 2 ? "tv_feed_match" : "indexer_feed_sync" }, { status: "succeeded", error: null });
     f.job({ type: "tv_shadow_sync" }, { status: "failed", error: `Error ${secretUrl} ${ownerToken}` });
     let reads = 0;
-    const original = f.repo.listRecentJobs.bind(f.repo);
-    f.repo.listRecentJobs = (limit) => { reads++; return original(limit); };
+    const original = f.repo.jobs.listRecentJobs.bind(f.repo.jobs);
+    f.repo.jobs.listRecentJobs = (limit) => { reads++; return original(limit); };
     expect((await f.ctx().execute(f.router.routes.ops, {})).diagnostics.recentJobs).toEqual([]);
     expect(reads).toBe(0);
     const result = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
@@ -781,7 +784,7 @@ describe("operational facts from the execution authority", () => {
       { next_run_at: new Date(NOW + 60_000).toISOString() });
     let result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ title: book.title, stage: "Finding audiobook editions" });
-    const runId = f.repo.getJobExecution(job.id)!.run_id;
+    const runId = f.repo.jobs.getJobExecution(job.id)!.run_id;
     f.db.query("UPDATE operations SET status='waiting',stage='wait-provider',state_json=? WHERE id=?").run(JSON.stringify({v:1,book:book.id}),runId);
     result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ stage: "Waiting for providers before retrying the audiobook search.",
@@ -791,13 +794,13 @@ describe("operational facts from the execution authority", () => {
   test("journal failure is explicitly unknown and read methods never initialize missing settings", async () => {
     await using f = await fixture();
     f.job({ type: "acquire" });
-    const original = f.repo.listActivityJobs;
-    f.repo.listActivityJobs = () => { throw new Error(secretUrl); };
+    const original = f.repo.jobs.listActivityJobs;
+    f.repo.jobs.listActivityJobs = () => { throw new Error(secretUrl); };
     const result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.incidents).toContainEqual(expect.objectContaining({ code: "execution-state-unknown", recovery: "unknown" }));
     expect(result.diagnostics.warnings.join(" ")).toContain("incomplete");
     expect(JSON.stringify(result)).not.toContain(providerKey);
-    f.repo.listActivityJobs = original;
+    f.repo.jobs.listActivityJobs = original;
     f.db.exec("DELETE FROM settings");
     const before = f.db.query("SELECT total_changes() AS n").get();
     await f.ctx().execute(f.router.routes.users, {});
@@ -815,8 +818,8 @@ describe("bounded transactional full-library refresh", () => {
     expect(new Set(results.map((result) => result.jobId)).size).toBe(1);
     expect(results.filter((result) => !result.shared)).toHaveLength(1);
     const first = results[0]!.jobId;
-    expect(f.repo.getJob(first)!.max_attempts).toBe(2);
-    expect(f.repo.pendingJobs()).toHaveLength(1);
+    expect(f.repo.jobs.getJob(first)!.max_attempts).toBe(2);
+    expect(f.repo.jobs.pendingJobs()).toHaveLength(1);
     f.setLifecycle(first, { status: "succeeded" });
     const next = await f.ctx().execute(f.router.routes.refresh, {});
     expect(next.shared).toBe(false);
@@ -826,7 +829,7 @@ describe("bounded transactional full-library refresh", () => {
   test("a retry already persisted in the outbox is shared rather than creating duplicate work", async () => {
     await using f = await fixture();
     const job = f.job({ type: "full_library_refresh" }, { status: "failed", error: "Failed refresh" });
-    f.repo.retryJob(job.id);
+    f.repo.jobs.retryJob(job.id);
     expect(await f.ctx().execute(f.router.routes.refresh, {})).toEqual({ jobId: job.id, shared: true });
     const ops = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(ops.diagnostics.recentJobs.find((item) => item.id === job.id)?.recovery).toBe("queued");
@@ -836,9 +839,9 @@ describe("bounded transactional full-library refresh", () => {
     await using f = await fixture();
     f.db.exec("CREATE TRIGGER block_enqueue BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END");
     await expect(f.ctx().execute(f.router.routes.refresh, {})).rejects.toThrow("outbox unavailable");
-    expect(f.repo.listJobsByType("full_library_refresh")).toEqual([]);
-    expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
-    const fenced = new BooksRepo(f.db, () => { throw new Error("stale execution"); });
+    expect(f.repo.jobs.listJobsByType("full_library_refresh")).toEqual([]);
+    expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
+    const fenced = testStores(f.db, () => { throw new Error("stale execution"); });
     await expect(f.ctx({}, fenced).execute(f.router.routes.refresh, {})).rejects.toThrow("stale execution");
   });
 });
@@ -879,5 +882,5 @@ test("Activity retries only the failed copy dispatch, never the original import 
   expect(await read()).toEqual([]);
   expect(store.get(id)).toMatchObject({ stage: "enqueue", status: "ready", failures: 0, failure: null });
   expect(store.get(other)?.status).toBe("failed");
-  expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
+  expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
 });

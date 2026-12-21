@@ -1,3 +1,4 @@
+import { forCanWatchTransfer, forTransferReads } from "../fixtures/inputs";
 import { expect, test, setSystemTime, spyOn } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -9,14 +10,16 @@ import { threeVolumes } from "../fixtures/three-volumes";
 test("live multipart progress shares reads, distinguishes missing values and stops with the viewer",async()=>{
   using f=threeVolumes();
   await f.start();
-  expect(f.repo.readBookActivity(f.book.id)).toMatchObject({activeAcquisition:true,activeDownload:true});
+  expect(f.repo.jobs.readBookActivity(f.book.id)).toMatchObject({activeAcquisition:true,activeDownload:true});
   const scope = {media:"book" as const,id:f.book.id};
-  const visible=()=>canWatchTransfer(f.repo,f.reader.id,scope);
+  const authorization = forCanWatchTransfer(f.repo);
+  const reads = forTransferReads(f.repo);
+  const visible=()=>canWatchTransfer(authorization,f.reader.id,scope);
   expect(visible()).toBe(true);
-  expect(canWatchTransfer(f.repo,f.reader.id+1,scope)).toBe(false);
+  expect(canWatchTransfer(authorization,f.reader.id+1,scope)).toBe(false);
   const inspect=spyOn(f.client,"inspect");
   const controller=new AbortController();
-  const stream=()=>transferSamples(f.repo,scope,visible,controller.signal,undefined,f.client,async()=>{
+  const stream=()=>transferSamples(reads,scope,visible,controller.signal,undefined,f.client,async()=>{
     setSystemTime(new Date(Date.now()+transferIntervalMs));
   });
   const first=stream(),second=stream();

@@ -1,3 +1,4 @@
+import { forCreateCoverRoutes, forHttpSession } from "../fixtures/inputs";
 import { describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -8,7 +9,7 @@ import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
 import { createCoverRoutes } from "../../src/http/asset-routes";
 import { createRequestContextMiddleware, type HttpEnv } from "../../src/http/middleware";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 const version = "2026-01-01T00:00:00.000Z";
 
@@ -16,7 +17,7 @@ async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "podible-cover-cache-"));
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "covers", username: "covers", isAdmin: false });
   repo.identity.createSession(user.id, hashSessionToken("cover-cache-session"), null, "browser");
   const book = repo.catalog.createBook({ title: "Cached cover", author: "Fixture", addedByUserId: user.id });
@@ -25,8 +26,8 @@ async function fixture() {
   repo.catalog.updateBookMetadata(book.id, { coverPath });
   db.query("UPDATE books SET updated_at=? WHERE id=?").run(version, book.id);
   const app = new Hono<HttpEnv>();
-  app.use("*", createRequestContextMiddleware(repo));
-  app.route("/covers", createCoverRoutes(repo));
+  app.use("*", createRequestContextMiddleware(forHttpSession(repo)));
+  app.route("/covers", createCoverRoutes(forCreateCoverRoutes(repo)));
   const coverUrl = `/covers/${book.id}.jpg`;
   const currentUrl = `${coverUrl}?v=${encodeURIComponent(version)}`;
   return { root, db, repo, book, coverPath, coverUrl, currentUrl,

@@ -1,3 +1,4 @@
+import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -15,7 +16,7 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.launch>>) {
   const data = await createBookSpaData();
   const { repo, admin, reader, db } = data;
-  const policy = repo.getSettings().movies.qualityPolicy;
+  const policy = repo.settings.ensureSettings().movies.qualityPolicy;
   const art = "https://artworks.thetvdb.com/banners/";
   const movieTitles = ["The Last Coast", "A Room in Winter", "After the Rain", "The Quiet Atlas", "A Very Long Movie Title About Finding Our Way Back Home", "Night Orchard"];
   for (const [index, title] of movieTitles.entries()) {
@@ -23,7 +24,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
       ...fixtureMovie, tmdbId: 500 + index, title, year: 2020 + index,
       posterUrl: index === 3 ? null : `${art}${index === 4 ? "broken" : index}.svg`,
     }, policy);
-    const acquisition = queueMovieAcquisition(repo, requested.targetId, "initial").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial").acquisition;
     const id = randomUUID();
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {} }]);
     publishFixtureMovie(repo.movies, requested.targetId, version, 0);
@@ -43,7 +44,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
       ...entry, key: `tvdb:${800 + index}`, tvdbId: 800 + index, tmdbId: 800 + index, title,
       posterUrl: `${art}${index + 7}.svg`,
     }, policy, [1]);
-    const acquisition = queueTvAcquisition(repo, requested.requestId, "initial").acquisition;
+    const acquisition = queueTvAcquisition(forTvAdmission(repo), requested.requestId, "initial").acquisition;
     const id = randomUUID();
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
     repo.tv.stagePublication(requested.targetId, version, 0);
@@ -54,7 +55,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
   }
   repo.tv.requestSeasons(reader.id, { ...fixtureTvEntry(), key: "tvdb:900", tvdbId: 900, tmdbId: 900, title: "The Next Chapter" }, policy, [2]);
   repo.tv.requestSeasons(admin.id, { ...fixtureTvEntry(), key: "tvdb:901", tvdbId: 901, tmdbId: 901, title: "Private unreleased TV" }, policy, [2]);
-  const handler = createPodibleFetchHandler(repo, Date.now());
+  const handler = createPodibleFetchHandler(repo.db, Date.now());
   const fixture = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
   const origin = fixture.url.origin;
   const context = await browser.newContext({ viewport: { width: 1440, height: 1100 }, reducedMotion: "reduce" });

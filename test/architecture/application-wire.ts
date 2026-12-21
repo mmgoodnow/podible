@@ -9,7 +9,7 @@ import { ApplicationError } from "../../src/application/error";
 import { createSessionToken, hashSessionToken, SESSION_COOKIE_NAME } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { rpcInvoker } from "../../src/runtime/rpc/invoker";
 import surface from "./application-surface.json";
 
@@ -228,7 +228,7 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
   return calls;
 }
 
-function identity(repo: BooksRepo, username: string, isAdmin: boolean) {
+function identity(repo: TestStores, username: string, isAdmin: boolean) {
   const user = repo.identity.upsertUser({
     provider: "local", providerUserId: username, username, displayName: username, isAdmin,
   });
@@ -266,8 +266,8 @@ export function applicationWire(dependencies?: Parameters<typeof createPodibleFe
     rmSync(root, { recursive: true, force: true });
   }
   try {
-    const repo = new BooksRepo(db);
-    repo.updateSettings(defaultSettings({ storageRoot: root, auth: { appRedirectURIs: [redirectUri] },
+    const repo = testStores(db);
+    repo.settings.updateSettings(defaultSettings({ storageRoot: root, auth: { appRedirectURIs: [redirectUri] },
       agents: { apiKey: "stored-private-key" } }));
     const user = identity(repo, "reader", false);
     const admin = identity(repo, "librarian", true);
@@ -277,7 +277,7 @@ export function applicationWire(dependencies?: Parameters<typeof createPodibleFe
     const attempt = repo.identity.createAppLoginAttempt({ id: "fixture", redirectUri, state: "fixture", expiresAt });
     repo.identity.createAuthCode({ codeHash: hashSessionToken(code), userId: user.id, attemptId: attempt.id, expiresAt });
     const startTime = Date.now();
-    const fetch = createPodibleFetchHandler(repo, startTime, null, dependencies);
+    const fetch = createPodibleFetchHandler(repo.db, startTime, null, dependencies);
     const calls = wireCalls(bookId, root, code);
     function request(call: WireCall, signal?: AbortSignal) {
       const actor = call.auth === "public" ? null : call.auth === "user" ? user : admin;

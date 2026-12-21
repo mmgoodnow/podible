@@ -4,19 +4,16 @@ import { DestinationPending, PublicationDemandChanged } from "@podible/engine/ac
 import { isJobStage, isMachineJob, type JobName } from "../job-types";
 import { currentEffects, StepDeadlineError } from "../runtime/execution-effects";
 import type { JobRow } from "../app-types";
-import type { JobStore } from "../db/job-store";
-import type { OperationStore, Transition } from "../db/operations";
+import type { Database } from "bun:sqlite";
+import type { Transition } from "../db/operations";
+import { operations } from "../runtime/persistence/jobs";
+import { workerJobs } from "./job-connection";
 import type { Admission } from "./operation-admission";
 import { consumeAdmission } from "./operation-admission";
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { jobOperationInput, operationId } from "../db/operation-jobs";
 import { LostLease } from "../runtime/lease";
 import { storagePressure } from "../media/download-capacity";
-
-type Owner = Pick<JobStore, "getJob" | "getJobExecution" | "jobExecutionGeneration">
-  & Parameters<typeof consumeAdmission>[0] & {
-    operations: Pick<OperationStore, "get" | "renew" | "advance">;
-  };
 
 function failureCode(kind: JobName, error: unknown) {
   if (error instanceof StepDeadlineError) return "operation-stalled";
@@ -46,11 +43,12 @@ export function consumeSelection(admission: Admission, kind: JobName, job: JobRo
   effects.check();
 }
 
-export function holdJobLease(repo: Owner, admission: Admission) {
-  const reserved = consumeAdmission(repo, admission);
+export function holdJobLease(db: Database, admission: Admission) {
+  const jobs = workerJobs(db);
+  const reserved = consumeAdmission(jobs, admission);
   const { claim, kind } = admission;
   const { jobId, generation } = jobOperationInput.parse(JSON.parse(claim.input_json));
-  const ops = repo.operations;
+  const ops = operations(db);
   if (claim.kind !== kind || admission.jobId !== jobId || claim.id !== operationId(kind, jobId, generation))
     throw new Error("Invalid operation job link");
   const controller = new AbortController();
@@ -59,17 +57,17 @@ export function holdJobLease(repo: Owner, admission: Admission) {
   // handler's signal: an aborted writer can still be performing external I/O.
   function assertOwned() {
     const current = ops.get(claim.id);
-    const link = repo.getJobExecution(jobId);
+    const link = jobs.getJobExecution(jobId);
     if (!reserved() || controller.signal.aborted || current?.status !== "running" ||
         current.kind !== kind || current.input_json !== claim.input_json || current.lease !== claim.lease || current.due_ms <= Date.now() ||
-        repo.jobExecutionGeneration(jobId) !== generation || link?.run_id !== claim.id || link.owner_token !== null)
+        jobs.jobExecutionGeneration(jobId) !== generation || link?.run_id !== claim.id || link.owner_token !== null)
       throw lost;
   }
   assertOwned();
   const current = ops.get(claim.id)!;
   if (current.stage !== claim.stage || current.state_json !== claim.state_json || !isJobStage(kind, claim.stage))
     throw new Error("Invalid operation stage");
-  const job = repo.getJob(jobId);
+  const job = jobs.getJob(jobId);
   if (!job || job.type !== claim.kind || !["queued", "running"].includes(job.status))
     throw new Error("Job is not runnable");
   const leaseMs = claim.due_ms - claim.updated_ms;

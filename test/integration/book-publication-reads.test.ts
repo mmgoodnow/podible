@@ -1,14 +1,18 @@
+import {
+  forChapterInputs, forChapterQueue, forCurrentBookQualityBaseline,
+  forPreferredAudioManifestationsForBooks,
+} from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { openDatabase } from "../../src/db";
 import { chapterInputs, queueChapterAnalysisForBook, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { preferredAudioManifestationsForBooks } from "../../src/library/media";
 import { currentBookQualityBaseline } from "../../src/library/quality-state";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { buildLibraryPlayback } from "../../src/application/playback";
 
 function fixture(db: Database) {
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const { id: bookId } = repo.catalog.createBook({ title: "Atlas", author: "Author" });
   const edition = (preferredScore: number, kind: "ebook" | "audio" = "audio") =>
     repo.assets.addManifestation({ bookId, kind, preferredScore }).id;
@@ -54,11 +58,11 @@ test("all default readers follow a saved publication, not the highest score or a
   expect(playback().audio?.manifestationId).toBe(selected);
   expect(playback().audioOptions.map(a => a.manifestationId)).toEqual([other, selected]);
   expect(playback().ebook?.assetId).toBe(epub);
-  expect(currentBookQualityBaseline(repo, bookId, "audio")?.id).toBe(selected);
-  expect(currentBookQualityBaseline(repo, bookId, "ebook")?.id).toBe(text);
-  expect(preferredAudioManifestationsForBooks(repo)[0]?.containers.map(c => c.asset.id)).toEqual([first, second]);
-  const job = await queueChapterAnalysisForBook(repo, bookId);
-  expect(chapterInputs(repo, job!)?.text?.asset.id).toBe(epub);
+  expect(currentBookQualityBaseline(forCurrentBookQualityBaseline(repo), bookId, "audio")?.id).toBe(selected);
+  expect(currentBookQualityBaseline(forCurrentBookQualityBaseline(repo), bookId, "ebook")?.id).toBe(text);
+  expect(preferredAudioManifestationsForBooks(forPreferredAudioManifestationsForBooks(repo))[0]?.containers.map(c => c.asset.id)).toEqual([first, second]);
+  const job = await queueChapterAnalysisForBook(forChapterQueue(repo), bookId);
+  expect(chapterInputs(forChapterInputs(repo), job!)?.text?.asset.id).toBe(epub);
   const activity = () => repo.activityReads.bookJobs([job!.id]).get(job!.id);
   expect(activity()).toMatchObject({ audio_ready: 1, ebook_ready: 1 });
   db.exec("UPDATE lifecycle_publications SET status='staged'");
@@ -66,13 +70,13 @@ test("all default readers follow a saved publication, not the highest score or a
   expect(repo.transferMetrics.publishedCounts()).toMatchObject({ books: 0, ebooks: 0, audiobooks: 0 });
   expect(playback()).toMatchObject({ audio: null, ebook: null });
   expect(repo.catalog.getBook(bookId)?.status).not.toBe("imported");
-  expect(preferredAudioManifestationsForBooks(repo)).toEqual([]);
-  expect(currentBookQualityBaseline(repo, bookId, "audio")).toBeNull();
-  expect(await queueChapterAnalysisForBook(repo, bookId)).toBeNull();
-  const explicit = await queueChapterAnalysisForManifestation(repo, bookId, other);
-  expect(chapterInputs(repo, explicit!)?.audio.manifestation.id).toBe(other);
-  expect(chapterInputs(repo, explicit!)?.text).toBeNull();
-  expect(await queueChapterAnalysisForManifestation(repo, bookId, pending)).toBeNull();
+  expect(preferredAudioManifestationsForBooks(forPreferredAudioManifestationsForBooks(repo))).toEqual([]);
+  expect(currentBookQualityBaseline(forCurrentBookQualityBaseline(repo), bookId, "audio")).toBeNull();
+  expect(await queueChapterAnalysisForBook(forChapterQueue(repo), bookId)).toBeNull();
+  const explicit = await queueChapterAnalysisForManifestation(forChapterQueue(repo), bookId, other);
+  expect(chapterInputs(forChapterInputs(repo), explicit!)?.audio.manifestation.id).toBe(other);
+  expect(chapterInputs(forChapterInputs(repo), explicit!)?.text).toBeNull();
+  expect(await queueChapterAnalysisForManifestation(forChapterQueue(repo), bookId, pending)).toBeNull();
 });
 
 test("playback rejects missing parts, unsupported ebooks and damaged version links", async () => {
@@ -93,14 +97,14 @@ test("playback rejects missing parts, unsupported ebooks and damaged version lin
   expect(repo.catalog.getBook(bookId)?.audioStatus).not.toBe("imported");
   expect(playback().audio).toBeNull();
   expect(playback().audioOptions.map(a => a.manifestationId)).toEqual([selected]);
-  expect(await queueChapterAnalysisForBook(repo, bookId)).toBeNull();
+  expect(await queueChapterAnalysisForBook(forChapterQueue(repo), bookId)).toBeNull();
   repo.assets.addAsset({ bookId, manifestationId: partial, sequenceInManifestation: 1, kind: "single",
     mime: "audio/mpeg", totalSize: 10, durationMs: 50,
     files: [{ path: "restored", start: 0, end: 9, size: 10, durationMs: 50 }] });
   repo.assets.setManifestationPreference(partial, 10);
   expect(playback().audio?.manifestationId).toBe(partial);
   expect(playback().audio).toMatchObject({ durationMs: 100, sizeBytes: 20 });
-  expect(currentBookQualityBaseline(repo, bookId, "audio")?.facts).toMatchObject({
+  expect(currentBookQualityBaseline(forCurrentBookQualityBaseline(repo), bookId, "audio")?.facts).toMatchObject({
     assets: [{ sizeBytes: 10 }, { sizeBytes: 10 }],
   });
   expect(repo.assets.getManifestationWithContainers(partial)?.containers).toHaveLength(2);

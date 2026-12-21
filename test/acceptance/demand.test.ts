@@ -1,7 +1,8 @@
+import { forRequestTvSelection, forScreenWithdrawal } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { requesterCount } from "@podible/engine/demand";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { SeerrTvRequest } from "../../src/tv/upstream";
@@ -15,28 +16,28 @@ import { pendingDeliveries, addressFor } from "../fixtures/notifications";
 test("last withdrawal leaves a running download to finish silently across restart", async () => {
   const s = await movieLibrary();
   try {
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     settings.notifications.delivery = "live";
     settings.notifications.email = {...settings.notifications.email,host:"smtp.example.test",
       from:"podible@example.test",recipients:s.user.id+"="+addressFor(s.user)};
-    s.repo.updateSettings(settings);
+    s.repo.settings.updateSettings(settings);
     const offer = s.fixture.addOffer("in-progress",1920,true);
     const {client} = s.fixture.services;
     s.enqueue();
     expect(await operationDispatcher(s.context)()).toBe(true);
     const ref = s.fixture.downloads.get(offer.infoHash!)!.ref;
     expect((await client.inspect(ref)).state).toBe("downloading");
-    withdrawMediaRequest(s.repo,"movies",s.request.requestId);
+    withdrawMediaRequest(forScreenWithdrawal(s.repo),"movies",s.request.requestId);
     using db = openDatabase(join(s.root,"app.sqlite"));
-    const repo = new BooksRepo(db);
-    const step = operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings()});
+    const repo = testStores(db);
+    const step = operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings()});
     expect(await step()).toBe(true);
     expect((await client.inspect(ref)).state).toBe("downloading");
     s.fixture.addOffer("in-progress",1920,false);
     expect((await client.inspect(ref)).state).toBe("seeding");
     const file = (await client.files(ref))[0]!.path;
     repo.operations.signalTransfers();
-    repo.createJob({type:"movie_reconcile"});
+    repo.jobs.createJob({type:"movie_reconcile"});
     expect(await step()).toBe(true);
     expect((await stat(file)).size).toBeGreaterThan(0);
     expect(repo.movies.torrent(ref.clientId,ref.nativeId)).not.toBeNull();
@@ -49,24 +50,24 @@ test("last withdrawal leaves a running download to finish silently across restar
 test("Direct and synced seasons survive a partial sync and either withdrawal counts the viewer once", async () => {
   for (const remove of ["direct","seerr"]) {
     using db = openDatabase(":memory:");
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
     settings.movies.seerr = {url:"https://fixture.invalid",apiKey:"fixture",pollIntervalMinutes:1};
-    repo.updateSettings(settings);
+    repo.settings.updateSettings(settings);
     const user = repo.identity.upsertUser({provider:"plex",providerUserId:"42",username:"viewer"});
     const fixture = fixtureTvCatalog();
     const entry = fixture.entry();
     // Keep the work upcoming so the real dispatcher only needs the sync adapter.
     for (const episode of entry.episodes) episode.airDate = "2099-01-01";
     fixture.setEntry(entry);
-    const direct = await requestTvSelection(repo,fixture.catalog,user.id,{tmdbId:70,seasonNumbers:[1]});
+    const direct = await requestTvSelection(forRequestTvSelection(repo),fixture.catalog,user.id,{tmdbId:70,seasonNumbers:[1]});
     const date = new Date().toISOString();
     const source = (id:number):SeerrTvRequest => ({
       id,type:"tv",status:2,is4k:false,createdAt:date,updatedAt:date,
       media:{tmdbId:70,tvdbId:700},requestedBy:{id:7,plexId:42},seasons:[{seasonNumber:1,status:2}],
     });
     let outage = true;
-    const tick = operationDispatcher({repo,getSettings:()=>repo.getSettings(),onLog(){},tvSyncServices:{
+    const tick = operationDispatcher({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){},tvSyncServices:{
       source:{latest:async()=>null,changes:async()=>({requests:[source(1),source(2)],through:date}),
         request:async id=>source(id)},
       catalog:{async resolveSeerr(request) {
@@ -75,18 +76,18 @@ test("Direct and synced seasons survive a partial sync and either withdrawal cou
       }},
       async enrich(){throw new Error("Unexpected enrichment");},
     }});
-    const job = repo.createJob({type:"tv_sync",payload:{backfillRequestIds:[1,2]},maxAttempts:2});
+    const job = repo.jobs.createJob({type:"tv_sync",payload:{backfillRequestIds:[1,2]},maxAttempts:2});
     await expect(tick()).rejects.toThrow("Catalog interrupted");
     const claims = () => repo.tv.episodeClaims(direct.targetId,direct.episodeIds);
     expect(claims().map(c => c.source).sort()).toEqual(["direct","seerr"]);
     expect(requesterCount(claims())).toBe(1);
     expect(repo.tv.activeRequestCount(direct.targetId)).toBe(1);
-    withdrawMediaRequest(repo,"tv",claims().find(c => c.source === remove)!.requestId!);
+    withdrawMediaRequest(forScreenWithdrawal(repo),"tv",claims().find(c => c.source === remove)!.requestId!);
     expect(claims().map(c => c.source)).toEqual([remove === "direct" ? "seerr" : "direct"]);
     outage = false;
-    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.getJobExecution(job.id)!.run_id]);
+    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.jobs.getJobExecution(job.id)!.run_id]);
     expect(await tick()).toBe(true);
-    expect(repo.getJobStatus(job.id)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
     expect(claims()).toHaveLength(2);
     expect(requesterCount(claims())).toBe(1);
     for (const id of direct.episodeIds) expect(repo.tv.episodeClaims(direct.targetId,[id])).toEqual(claims());

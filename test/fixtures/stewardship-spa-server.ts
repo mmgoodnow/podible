@@ -1,3 +1,4 @@
+import { forMovieAdmission, forTorrentStewardship, forTvAdmission } from "./inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { admittedJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -6,7 +7,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { prepareTransmission } from "../../src/media/managed-transmission";
@@ -18,9 +19,9 @@ import { backfillStewardshipStatusIndex } from "../../src/media/stewardship-stat
 if (!process.env.CONFIG_DIR) throw new Error("Fixture needs an isolated CONFIG_DIR");
 const root = await fs.realpath(process.env.CONFIG_DIR), identity = prepareTransmission(path.join(root, "transmission"));
 const clientId = `transmission:${identity.id}`, db = new Database(":memory:"); initializeApplication(db);
-const repo = new BooksRepo(db);
-const settings = repo.ensureSettings(); settings.libraryRoot = path.join(root, "library");
-settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv"); repo.updateSettings(settings);
+const repo = testStores(db);
+const settings = repo.settings.ensureSettings(); settings.libraryRoot = path.join(root, "library");
+settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv"); repo.settings.updateSettings(settings);
 const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "steward-admin", username: "Librarian", isAdmin: true });
 const member = repo.identity.upsertUser({ provider: "local", providerUserId: "steward-member", username: "Reader", isAdmin: false });
 repo.identity.createSession(admin.id, hashSessionToken("steward-admin"), null, "browser");
@@ -42,21 +43,21 @@ for (const [index, title] of bookTitles.entries()) {
   rows.push(daemonRow(hash, directory, "Books", title === "The Fifth Season" ? { status: 0, leftUntilDone: 123 } : title === "The Unseen Archive" ? { trackerStats: [], secondsSeeding: null } : {}));
 }
 const movie = repo.movies.request(member.id, { ...fixtureMovie, title: "Coast at Dusk" }, settings.movies.qualityPolicy);
-const movieAcquisition = admittedJob(repo, queueMovieAcquisition(repo, movie.targetId, "initial"), { status: "succeeded" }).acquisition;
+const movieAcquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial"), { status: "succeeded" }).acquisition;
 repo.movies.bindDownload(movieAcquisition.id, { clientId, nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "movie" }, "fixture");
 const movieDirectory = path.join(settings.movies.managedRoot, "downloads", "movie"); await fs.mkdir(movieDirectory, { recursive: true });
 rows.push(daemonRow("a".repeat(40), movieDirectory, "Movies", { error: 3 }));
 const tv = repo.tv.requestSeasons(member.id, { ...fixtureTvEntry(), title: "Northern Lights" }, settings.movies.qualityPolicy, [1]);
-const tvAcquisition = admittedJob(repo, queueTvAcquisition(repo, tv.requestId, "initial"), { status: "succeeded" }).acquisition;
+const tvAcquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial"), { status: "succeeded" }).acquisition;
 repo.tv.bindDownload(tvAcquisition.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "tv", relativePath: "tv" }, "fixture");
 const tvDirectory = path.join(settings.tv.managedRoot, "downloads", "tv"); await fs.mkdir(tvDirectory, { recursive: true });
 rows.push(daemonRow("b".repeat(40), tvDirectory, "TV"));
 const connection: StewardshipConnection = { clientId, async get(ids) { return { torrents: rows.filter(row => ids.includes(String(row.hashString))) }; } };
-const service = new TorrentStewardship(repo, { connection, now: () => now });
+const service = new TorrentStewardship(forTorrentStewardship(repo), { connection, now: () => now });
 await service.collect({ operationId: randomUUID() }); await service.collect({ operationId: randomUUID() });
 const stale = service.status({ limit: 50 }).items.find(item => item.label === "Old saved report")!;
-const saved = repo.getJsonState<{ latest: Record<string, unknown>; history: unknown[] }>(`torrent-stewardship:v1:observation:${stale.key}`)!;
-saved.latest.observedAt = new Date(now - 2 * 3600_000).toISOString(); repo.setJsonState(`torrent-stewardship:v1:observation:${stale.key}`, saved);
+const saved = repo.settings.getJsonState<{ latest: Record<string, unknown>; history: unknown[] }>(`torrent-stewardship:v1:observation:${stale.key}`)!;
+saved.latest.observedAt = new Date(now - 2 * 3600_000).toISOString(); repo.settings.setJsonState(`torrent-stewardship:v1:observation:${stale.key}`, saved);
 backfillStewardshipStatusIndex(db);
 const calls: string[] = [], originalFetch = globalThis.fetch;
 globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -66,7 +67,7 @@ globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init
   if (request.method !== "torrent-get") throw new Error("Fixture forbids torrent controls");
   return Response.json({ result: "success", arguments: { torrents: rows.filter(row => request.arguments.ids.includes(row.hashString)) }, tag: request.tag });
 }, { preconnect: originalFetch.preconnect });
-const handler = createPodibleFetchHandler(repo, Date.now());
+const handler = createPodibleFetchHandler(repo.db, Date.now());
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
   if (new URL(request.url).pathname === "/__fixture/state") return Response.json({ calls, receipts: db.query("SELECT key FROM app_state WHERE key LIKE 'torrent-stewardship:v1:collection:%'").all().length });
   if (new URL(request.url).pathname === "/__fixture/all-healthy" && request.method === "POST") {
@@ -75,7 +76,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
       const value = JSON.parse(row.value_json);
       Object.assign(value.latest, { observedAt: new Date(now).toISOString(), ownership: "verified-private-binding", state: "seeding",
         daemonError: "none", trackerState: "healthy", actualSeedSeconds: 86400, seedProtection: "protected", seedCounterRegressed: false });
-      repo.setJsonState(row.key, value);
+      repo.settings.setJsonState(row.key, value);
     }
     backfillStewardshipStatusIndex(db);
     return Response.json({ updated: histories.length });

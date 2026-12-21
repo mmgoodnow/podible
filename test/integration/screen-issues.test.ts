@@ -1,3 +1,4 @@
+import { forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -9,7 +10,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { MAX_SCREEN_ISSUE_DESCRIPTION, screenIssueInboxPageSchema, screenIssuePageSchema, screenIssueSchema } from "../../src/issues/contracts";
 import type { Assess } from "../../src/issues/diagnosis";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import type { TvCatalogEntry, TvRequestResult } from "../../src/tv/types";
 import { testWorker, tickJob } from "../fixtures/native-worker";
@@ -22,8 +23,8 @@ const tvState = ["lifecycle_requests", "lifecycle_request_items", "tv_request_ke
 const report = (subject: Record<string, unknown> = movie, description = "Playback stops at 0:42.") =>
   ({ subject, description, category: "playback" });
 const trpcData = async (response: Response) => ((await response.json()) as { result: { data: unknown } }).result.data;
-const diagnosisJobs = (repo: BooksRepo) => repo.listJobsByType("screen_issue_diagnosis");
-const startRuntime = (repo: BooksRepo) => testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} });
+const diagnosisJobs = (repo: TestStores) => repo.jobs.listJobsByType("screen_issue_diagnosis");
+const startRuntime = (repo: TestStores) => testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {} });
 async function runUntil(runtime: Awaited<ReturnType<typeof startRuntime>>, condition: () => boolean) {
   const deadline = Date.now() + 5000;
   while (!condition()) {
@@ -35,7 +36,7 @@ async function runUntil(runtime: Awaited<ReturnType<typeof startRuntime>>, condi
 
 function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequestResult) {
   const { targetId, requestId, episodeIds } = request;
-  const { acquisition } = queueTvAcquisition(s.repo, requestId, "initial", episodeIds);
+  const { acquisition } = queueTvAcquisition(forTvAdmission(s.repo), requestId, "initial", episodeIds);
   const claim = s.repo.operations.claim("tv_acquire", { leaseMs: 30_000, concurrency: 1 })!;
   const files = episodeIds.map(episode => ({
     id: "file-" + episode, relativePath: "private/" + episode + ".mkv", sizeBytes: 5, probe: {}, episodeIds: [episode],
@@ -43,7 +44,7 @@ function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequest
   const version = s.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files);
   s.repo.tv.finishAcquisition(acquisition.id);
   s.repo.operations.advance(claim, () => ({ to: "done" }));
-  return (episode: number) => s.repo.transaction(() => {
+  return (episode: number) => s.repo.jobs.transaction(() => {
     const revision = s.repo.tv.target(targetId)!.revision;
     s.repo.tv.stagePublication(targetId,version,revision,[episode]);
     s.repo.tv.promotePublication(targetId,version,revision, {verified:["tv:"+targetId+":"+episode]});
@@ -55,14 +56,14 @@ async function setup() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-screen-issues-"));
   const file = path.join(root, "app.sqlite");
   const db = openDatabase(file);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = (name: string, isAdmin = false) => {
     const row = repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
     repo.identity.createSession(row.id, hashSessionToken(name), null, "browser");
     return row.id;
   };
   const one = user("one"), two = user("two"), admin = user("admin", true);
-  const handle = createPodibleFetchHandler(repo, Date.now());
+  const handle = createPodibleFetchHandler(repo.db, Date.now());
   const headers = (token: string | null): Record<string, string> => token ? { cookie: `podible_session=${token}` } : {};
   const trpc = (method: string, params: unknown = {}, token: string | null = "one", write = false, origin?: string) =>
     handle(new Request(`http://localhost/api/trpc/issues.${method}${write ? "" : `?input=${encodeURIComponent(JSON.stringify(params))}`}`, {
@@ -131,7 +132,7 @@ test("authenticated transport, ownership, bounded text and safe durable readback
     expect((await s.rpc("inbox", {}, "admin")).result).toEqual({ reports: [{ ...saved, assessment: null }], nextBeforeId: null });
 
     using reopened = openDatabase(s.file);
-    const reader = createPodibleFetchHandler(new BooksRepo(reopened), Date.now());
+    const reader = createPodibleFetchHandler(reopened, Date.now());
     const read = await reader(new Request("http://localhost/api/trpc/issues.listMine?input=%7B%7D", { headers: { cookie: "podible_session=one" } }));
     expect(read.status).toBe(200);
     expect(read.headers.get("cache-control")).toBe("no-store");
@@ -178,18 +179,18 @@ test("report, job and enqueue command commit atomically; a missing agent does no
     expect((await s.trpc("create", report(), "one", true)).status).toBe(500);
     expect(s.db.query("SELECT id FROM screen_issues").all()).toEqual([]);
     expect(diagnosisJobs(s.repo)).toEqual([]);
-    expect(s.repo.listExecutionJobs().every(job => s.repo.getJobExecution(job.id) !== null)).toBe(true);
+    expect(s.repo.jobs.listExecutionJobs().every(job => s.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     s.db.exec("DROP TRIGGER reject_issue_enqueue");
 
     const saved = screenIssueSchema.parse((await s.rpc("create", report())).result);
     const [job] = diagnosisJobs(s.repo);
     expect(job).toMatchObject({ status: "queued", payload_json: JSON.stringify({ reportId: saved.id }) });
-    expect(s.repo.pendingJobs()).toMatchObject([{ id: job!.id }]);
+    expect(s.repo.jobs.pendingJobs()).toMatchObject([{ id: job!.id }]);
     expect((await s.rpc("diagnose", { reportId: saved.id }, "admin")).result).toEqual({ status: "job", jobId: job!.id });
-    expect(s.repo.pendingJobs()).toHaveLength(1);
+    expect(s.repo.jobs.pendingJobs()).toHaveLength(1);
     runtime = await startRuntime(s.repo);
-    await runUntil(runtime, () => s.repo.getJob(job!.id)?.status === "failed");
-    expect(s.repo.getJob(job!.id)).toMatchObject({ error: "screen_issue_diagnosis-failed", attempt_count: 1 });
+    await runUntil(runtime, () => s.repo.jobs.getJob(job!.id)?.status === "failed");
+    expect(s.repo.jobs.getJob(job!.id)).toMatchObject({ error: "screen_issue_diagnosis-failed", attempt_count: 1 });
     expect((await s.rpc("inbox", {}, "admin")).result).toEqual({ reports: [{ ...saved, assessment: null }], nextBeforeId: null });
     expect((await s.rpc("listMine")).result).toEqual({ reports: [saved], nextBeforeId: null });
 
@@ -199,15 +200,15 @@ test("report, job and enqueue command commit atomically; a missing agent does no
       modelCalls++;
       return reject ? Response.json({ error: { message: "private-provider-detail" } }, { status: 500 }) : modelResponse("publication-gap");
     }) as typeof fetch;
-    s.repo.updateSettings(defaultSettings({ agents: { apiKey: "fake-worker-key" } }));
-    s.repo.retryJob(job!.id);
-    await runUntil(runtime, () => s.repo.getJob(job!.id)?.status === "failed");
-    expect(s.repo.getJob(job!.id)).toMatchObject({ status: "failed" });
-    expect(JSON.stringify(s.repo.getJob(job!.id))).not.toContain("private-provider-detail");
+    s.repo.settings.updateSettings(defaultSettings({ agents: { apiKey: "fake-worker-key" } }));
+    s.repo.jobs.retryJob(job!.id);
+    await runUntil(runtime, () => s.repo.jobs.getJob(job!.id)?.status === "failed");
+    expect(s.repo.jobs.getJob(job!.id)).toMatchObject({ status: "failed" });
+    expect(JSON.stringify(s.repo.jobs.getJob(job!.id))).not.toContain("private-provider-detail");
     expect(modelCalls).toBe(1);
     reject = false;
-    s.repo.retryJob(job!.id);
-    await runUntil(runtime, () => s.repo.getJob(job!.id)?.status === "succeeded");
+    s.repo.jobs.retryJob(job!.id);
+    await runUntil(runtime, () => s.repo.jobs.getJob(job!.id)?.status === "succeeded");
     expect(modelCalls).toBe(2);
     expect(diagnosisJobs(s.repo)).toHaveLength(1);
     expect(s.repo.screenIssues.inbox({ limit: 20 }).reports[0]?.assessment).toMatchObject({ focus: "publication-gap", suggestedCheck: "preview-recovery" });
@@ -240,7 +241,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
       active--;
       return modelResponse("playback-unverified");
     }) as typeof fetch;
-    s.repo.updateSettings(defaultSettings({ agents: { apiKey: "fake-worker-key" } }));
+    s.repo.settings.updateSettings(defaultSettings({ agents: { apiKey: "fake-worker-key" } }));
     const show = s.repo.tv.upsertEntry(showCatalog(70));
     const [other, episode] = show.episodes;
     const own = s.repo.tv.requestEpisodes(s.one, show.id, {}, [other!.id, episode!.id]);
@@ -260,12 +261,12 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     expect(inputs).toEqual([]);
 
     reopened = openDatabase(s.file);
-    const repo = new BooksRepo(reopened);
+    const repo = testStores(reopened);
     const ids = diagnosisJobs(repo).map(job => job.id);
     expect(ids).toHaveLength(2);
-    expect(repo.pendingJobs()).toHaveLength(2);
+    expect(repo.jobs.pendingJobs()).toHaveLength(2);
     runtime = await startRuntime(repo);
-    await runUntil(runtime, () => ids.every(id => repo.getJob(id)?.status === "succeeded"));
+    await runUntil(runtime, () => ids.every(id => repo.jobs.getJob(id)?.status === "succeeded"));
     expect(inputs).toHaveLength(2);
     expect(peak).toBe(1);
     expect(inputs).toContainEqual(evidence);
@@ -273,10 +274,10 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     const diagnosis = (await s.rpc("diagnose", { reportId: saved.id }, "admin")).result;
     expect(diagnosis).toMatchObject({ status: "assessed", assessment: { evidence, focus: "playback-unverified", suggestedCheck: "check-plex-playback" } });
     expect(snapshot()).toEqual(before);
-    expect(s.repo.listJobsByType("tv_acquire").map(job => job.status)).toEqual(["succeeded"]);
+    expect(s.repo.jobs.listJobsByType("tv_acquire").map(job => job.status)).toEqual(["succeeded"]);
     expect((await s.rpc("listMine")).result).toEqual({ reports: [otherReport, saved], nextBeforeId: null });
 
-    const reader = createPodibleFetchHandler(repo, Date.now());
+    const reader = createPodibleFetchHandler(repo.db, Date.now());
     const read = await reader(new Request(`http://localhost/api/trpc/issues.inbox?input=${encodeURIComponent(JSON.stringify({ beforeId: otherReport.id, limit: 1 }))}`,
       { headers: { cookie: "podible_session=admin" } }));
     expect(read.status).toBe(200);
@@ -293,14 +294,14 @@ test("untrusted agent output and provider errors leave the movie report intact a
     s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
     const saved = screenIssueSchema.parse((await s.rpc("create", report())).result);
     const jobId = diagnosisJobs(s.repo)[0]!.id;
-    const run = (assessScreenIssue: Assess) => tickJob({ repo: s.repo, getSettings: () => s.repo.getSettings(), assessScreenIssue }, jobId);
+    const run = (assessScreenIssue: Assess) => tickJob({ db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), assessScreenIssue }, jobId);
     const fail = async (assess: Assess) => {
       let calls = 0;
       await expect(run(evidence => { calls++; return assess(evidence); })).rejects.toThrow("Screen issue diagnosis failed");
       expect(calls).toBe(1);
-      expect(s.repo.getJob(jobId)).toMatchObject({ status: "failed", error: "screen_issue_diagnosis-failed" });
+      expect(s.repo.jobs.getJob(jobId)).toMatchObject({ status: "failed", error: "screen_issue_diagnosis-failed" });
       expect((await s.rpc("inbox", {}, "admin")).result).toEqual({ reports: [{ ...saved, assessment: null }], nextBeforeId: null });
-      s.repo.retryJob(jobId);
+      s.repo.jobs.retryJob(jobId);
     };
     for (const candidate of [{ focus: "delete-files" }, { focus: "playback-unverified" },
       { focus: "publication-gap", command: "recovery.recover" }]) {
@@ -313,7 +314,7 @@ test("untrusted agent output and provider errors leave the movie report intact a
       return { focus: "publication-gap" };
     });
     expect(inputs).toEqual([{ scope: "movie", category: "playback", filedFinding: "no-publication-recorded", currentFinding: "no-publication-recorded" }]);
-    expect(s.repo.getJob(jobId)?.status).toBe("succeeded");
+    expect(s.repo.jobs.getJob(jobId)?.status).toBe("succeeded");
     expect((await s.rpc("diagnose", { reportId: saved.id }, "admin")).result)
       .toMatchObject({ status: "assessed", assessment: { focus: "publication-gap", suggestedCheck: "preview-recovery" } });
   } finally { await s.close(); }

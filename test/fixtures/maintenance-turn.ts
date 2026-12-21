@@ -1,12 +1,12 @@
 import { expect, spyOn } from "bun:test";
 import { workerInvoker } from "../../src/worker/invoker";
-import type { BooksRepo } from "../../src/repo";
+import type { TestStores } from "./stores";
 import type { RetentionAdapters } from "../../src/media/retention-policy";
 import type { TvRetentionAdapters } from "../../src/media/tv-retention";
 import { tickJob } from "./native-worker";
 
 // Measure the actual handler (not the scheduler's lease and completion writes).
-export async function runCleanup(repo: BooksRepo, jobId: number, retentionAdapters: RetentionAdapters,
+export async function runCleanup(repo: TestStores, jobId: number, retentionAdapters: RetentionAdapters,
   tvRetentionAdapters?: TvRetentionAdapters, observe?: { before(): void; after(): void }) {
   const invoke = workerInvoker.invoke;
   let result: unknown, observed: Promise<void> | undefined;
@@ -21,9 +21,9 @@ export async function runCleanup(repo: BooksRepo, jobId: number, retentionAdapte
     }, () => {});
     return dispatched;
   });
-  await tickJob({ repo, getSettings: () => repo.getSettings(), retentionAdapters, tvRetentionAdapters }, jobId);
+  await tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), retentionAdapters, tvRetentionAdapters }, jobId);
   await observed;
   expect(result).toBe("done");
-  expect(repo.getJobStatus(jobId)).toBe("succeeded");
+  expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
   return result;
 }

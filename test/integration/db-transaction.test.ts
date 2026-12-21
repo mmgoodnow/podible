@@ -1,3 +1,4 @@
+import { forRegistration } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -5,9 +6,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
-import { MovieRepo } from "../../src/movies/repo";
-import { TvRepo } from "../../src/tv/repo";
+import { testStores } from "../fixtures/stores";
+import { startJobs } from "../../src/runtime/persistence/jobs";
+import { movies, tv } from "../../src/runtime/persistence/video";
 import bencode from "bencode";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { commitRegistration } from "../../src/media/transfer-manager";
@@ -24,7 +25,7 @@ for (const domain of ["books", "movies", "tv"] as const) test(`${domain} transac
   const f = await fixture(); let guards = 0;
   try {
     const guard = () => { guards++; };
-    const repo = domain === "books" ? new BooksRepo(f.db, guard) : domain === "movies" ? new MovieRepo(f.db, guard) : new TvRepo(f.db, guard);
+    const repo = domain === "books" ? startJobs(f.db, guard) : domain === "movies" ? movies(f.db, guard) : tv(f.db, guard);
     repo.transaction(() => {
       f.db.query("SELECT count(*) FROM app_state").get();
       expect(() => f.writer.query("INSERT INTO app_state VALUES('competitor','true','fixture')").run()).toThrow("database is locked");
@@ -48,11 +49,11 @@ test("registration uses IMMEDIATE for admission and binding but releases SQL own
     const metainfo = bencode.encode({ info: { name: "sample", length: 1, "piece length": 16384, pieces: Buffer.alloc(20) } });
     const identity = { clientId: `transmission:${randomUUID()}`, nativeId: inspectMetainfo(metainfo).infoHash };
     const phases: string[] = [];
-    const repo = new BooksRepo(f.db, () => {
+    const repo = testStores(f.db, () => {
       if (!f.db.inTransaction) return;
       expect(() => f.writer.query("INSERT INTO app_state VALUES('competitor','true','fixture')").run()).toThrow("database is locked");
     });
-    await commitRegistration(repo, {
+    await commitRegistration(forRegistration(repo), {
       identity, operationId: randomUUID(), prior: "fresh", mode: "download",
       location: { rootId: "tv", relativePath: "sample" }, metainfo: () => metainfo,
       assertActive() {},

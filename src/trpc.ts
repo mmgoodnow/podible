@@ -9,7 +9,7 @@ import { bookWebRouter } from "./rpc/book-web-router";
 import { openLibraryRouter } from "./rpc/openlibrary-router";
 import { importRouter } from "./rpc/import-router";
 import { RpcError } from "./rpc/shared";
-import type { RpcContext } from "./runtime/rpc/dispatch";
+import type { RpcContext } from "./http/rpc-context";
 import { moviesRouter, movieRequestsRouter } from "./rpc/movies-router";
 import { issuesRouter } from "./rpc/issues-router";
 import { movieShadowRouter } from "./rpc/movie-shadow-router";

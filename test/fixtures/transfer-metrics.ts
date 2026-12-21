@@ -1,13 +1,13 @@
-import type { BooksRepo } from "../../src/repo";
+import type { TestStores } from "./stores";
 import type { MetricRecord } from "../../src/media/transfer-metrics";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
 /** Synthetic persisted observations for UI acceptance, not a claim of daemon verification. */
-export function seedTransferMetricsFixture(repo: BooksRepo, feed: { book: number; first: number; second: number }, downloadBookId: number) {
+export function seedTransferMetricsFixture(repo: TestStores, feed: { book: number; first: number; second: number }, downloadBookId: number) {
   const bookId = feed.book;
-  const content = path.join(repo.getSettings().libraryRoot, ".podible", "content");
+  const content = path.join(repo.settings.ensureSettings().libraryRoot, ".podible", "content");
   fs.mkdirSync(content, { recursive: true });
   for (const [kind, size, extension, mime] of [["ebook", 1024, "epub", "application/epub+zip"], ["audio", 2048, "m4b", "audio/mp4"]] as const) {
     const file = path.join(content, `inventory-fixture.${extension}`);

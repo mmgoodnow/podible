@@ -1,3 +1,7 @@
+import {
+  forEnsurePresentIntent, forRecoveryService, forRequestTvSelection, forScreenWithdrawal,
+  forTvAdmission,
+} from "../fixtures/inputs";
 import { expect, test, setSystemTime } from "bun:test";
 import { join } from "node:path";
 import { requestTvSelection, withdrawTvRequest } from "../../src/tv/service";
@@ -19,12 +23,12 @@ test("the first feed after an air date fills only the requested aired episode af
   const root = join(f.root,"tv");
   f.settings.tv.managedRoot=root;
   f.settings.tv.plexViewPath="/fixture/tv";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const tv=fixtureServices(root);
   const {catalog}=fixtureTvCatalog();
   try {
     setSystemTime(new Date("2098-12-31T23:00:00Z"));
-    const request=await requestTvSelection(f.repo,catalog,f.user.id,{tmdbId:70,seasonNumbers:[2]});
+    const request=await requestTvSelection(forRequestTvSelection(f.repo),catalog,f.user.id,{tmdbId:70,seasonNumbers:[2]});
     expect(f.repo.tv.acquisitions(request.targetId)).toHaveLength(0);
     expect(f.repo.tv.requestedEpisodes(request.requestId).map(e=>e.key)).toEqual(["tvdb:7004"]);
     await f.reopen();
@@ -37,14 +41,14 @@ test("the first feed after an air date fills only the requested aired episode af
     const now=new Date().toISOString();
     f.repo.releaseInbox.ensureFeed("feed",pack.provider,"tv",now);
     const releaseIds=f.repo.releaseInbox.ingest("feed",[incoming],now);
-    const job=f.repo.createJob({type:"tv_feed_match",payload:{releaseIds}});
+    const job=f.repo.jobs.createJob({type:"tv_feed_match",payload:{releaseIds}});
     const tick=operationDispatcher({...f.context,tvServices:tv.services,
       tvFeedMatcher:async()=>[{targetId:request.targetId,releaseIndexes:[0],reason:"Premiere"}]});
     for(let i=0;i<24&&!f.repo.tv.activeEpisodes(request.targetId).length;i++){
       f.db.run("UPDATE operations SET due_ms=0 WHERE status='ready'");
       await tick();
     }
-    expect(f.repo.getJobStatus(job.id),f.repo.getJob(job.id)?.error??"").toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(job.id),f.repo.jobs.getJob(job.id)?.error??"").toBe("succeeded");
     expect(tv.sourceAdds).toBe(1);
     expect(tv.selections.map(s=>s.keys)).toEqual([["tvdb:7004"]]);
     expect(f.repo.tv.activeEpisodes(request.targetId).map(e=>e.episode_id)).toEqual(request.episodeIds);
@@ -57,7 +61,7 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   const root = join(f.root,"tv");
   f.settings.tv.managedRoot=root;
   f.settings.tv.plexViewPath="/fixture/tv";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const tv=fixtureServices(root);
   const entry=catalog();
   entry.episodes[3]!.airDate="2019-01-01";
@@ -65,8 +69,8 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   const bob=f.repo.identity.upsertUser({provider:"local",providerUserId:"bob",username:"bob",isAdmin:false});
   function request(viewer:number,episodes:string[]) {
     const result=f.repo.tv.request(viewer,entry,defaultVideoQualityPolicy,episodes);
-    ensurePresentIntent(f.repo,{namespace:"tv-target",id:String(result.targetId)},"Viewer requested episodes");
-    queueTvSeasons(f.repo,result.requestId);
+    ensurePresentIntent(forEnsurePresentIntent(f.repo),{namespace:"tv-target",id:String(result.targetId)},"Viewer requested episodes");
+    queueTvSeasons(forTvAdmission(f.repo),result.requestId);
     return result;
   }
   const alice=request(f.user.id,keys.slice(0,3));
@@ -97,7 +101,7 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   await run(4);
   expect(added.sort()).toEqual(releases.map(r=>r.infoHash!).sort());
   expect(f.repo.tv.missingEpisodes(second!.requestId)).toEqual([]);
-  withdrawTvRequest(f.repo,alice.requestId);
+  withdrawTvRequest(forScreenWithdrawal(f.repo),alice.requestId);
   const roots=tvRoots(root,f.settings.tv.plexViewPath);
   const files=tvViewEntries(f.repo.tv,roots);
   expect(files).toHaveLength(3);
@@ -108,7 +112,7 @@ test("overlap during the first add fills gaps once and keeps the shared double e
 
   await unlink(double.contentPath);
   const key={namespace:"tv-target" as const,id:String(alice.targetId)};
-  const repair=new RecoveryService(f.repo);
+  const repair=new RecoveryService(forRecoveryService(f.repo));
   const before=repair.preview({targets:[key]}).resources[0]!;
   expect(before.action,JSON.stringify(before.reasons)).toBe("queue-acquisition");
   const recovered=repair.recover({operationId:randomUUID(),targets:[{key,expectedRevision:before.revision,action:"queue-acquisition"}]});

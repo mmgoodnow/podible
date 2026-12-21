@@ -1,10 +1,13 @@
+import { JobStore } from "../../src/db/job-store";
+import { settings as settingsStore } from "../../src/runtime/persistence/accounts";
+import { forStartCrossSeedBackfill } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { mkdtempDisposableSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import {
   currentEffects, effectCheckpoint, effectPhase, executionDiagnostics, StepDeadlineError,
 } from "../../src/runtime/execution-effects";
@@ -19,32 +22,34 @@ import { createOperationRuntime } from "../../src/worker/operation-runtime";
 
 function setup(db: Database) {
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
-  return { repo, getSettings: () => repo.getSettings(), activeLocks: new Set<string>() };
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
+  return { repo, ctx: { db, getSettings: () => repo.settings.ensureSettings(), activeLocks: new Set<string>() } };
 }
 
 test.each(["resolve", "reject"])("idle abort fences late %s and renews until the writer exits", async settlement => {
   using db = new Database(":memory:");
-  const ctx = setup(db);
-  const { repo, activeLocks } = ctx;
+  const { repo, ctx } = setup(db);
+  const { activeLocks } = ctx;
   using temp = mkdtempDisposableSync(join(tmpdir(), "idle-abort-"));
-  const settings = repo.getSettings();
+  const settings = repo.settings.ensureSettings();
   settings.tv.managedRoot = realpathSync(temp.path);
   settings.tv.plexViewPath = "/data/views/plex/tv";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer" });
   repo.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
   const { services } = fixtureServices(settings.tv.managedRoot);
-  const job = repo.createJob({ type: "tv_reconcile", maxAttempts: 2 });
-  const id = repo.getJobExecution(job.id)!.run_id;
+  const job = repo.jobs.createJob({ type: "tv_reconcile", maxAttempts: 2 });
+  const id = repo.jobs.getJobExecution(job.id)!.run_id;
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   let settled = false;
   let refused: unknown;
-  using scope = spyOn(repo, "forExecution");
+  using scope = spyOn(JobStore.prototype, "guarded");
   services.library.scan = async () => {
-    const writer = repo.forExecution(scope.mock.calls[0]![0]);
+    const scoped = scope.mock.results[0]!.value;
+    if (!(scoped instanceof JobStore)) throw Error("Missing scoped writer");
+    const writer = settingsStore(db, scoped.writeFence(db));
     entered.resolve();
     await release.promise;
     try { writer.setJsonState("too-late", true); } catch (error) { refused = error; }
@@ -64,14 +69,14 @@ test.each(["resolve", "reject"])("idle abort fences late %s and renews until the
     expect(current).toMatchObject({ status: "running", lease: initial.lease, failures: 0 });
     expect(current.due_ms).toBeGreaterThan(initial.due_ms);
     // Independent admission cannot rely on this dispatcher's in-memory locks.
-    expect(createAdmission(new BooksRepo(db), new Set())()).toBeNull();
+    expect(createAdmission(db, new Set())()).toBeNull();
   } finally {
     release.resolve();
     await pending;
   }
   expect(await pending).toBeInstanceOf(StepDeadlineError);
   expect(refused).toBeInstanceOf(StepDeadlineError);
-  expect(repo.getJsonState("too-late")).toBeNull();
+  expect(repo.settings.getJsonState("too-late")).toBeNull();
   expect(activeLocks.size).toBe(0);
   expect(executionDiagnostics()).toEqual([]);
   expect(repo.operations.get(id)).toMatchObject({ status: "ready", failures: 1, failure: "operation-stalled", lease: null });
@@ -80,9 +85,9 @@ test.each(["resolve", "reject"])("idle abort fences late %s and renews until the
 
 test("phases, checkpoints and durable receipts extend the inactivity budget across multiple deadlines", async () => {
   using db = new Database(":memory:");
-  const ctx = setup(db);
-  const job = ctx.repo.createJob({ type: "indexer_feed_sync" });
-  const id = ctx.repo.getJobExecution(job.id)!.run_id;
+  const { repo, ctx } = setup(db);
+  const job = repo.jobs.createJob({ type: "indexer_feed_sync" });
+  const id = repo.jobs.getJobExecution(job.id)!.run_id;
   const sources = ["first", "second"].map(name => ({ name, baseUrl: "https://" + name + ".invalid/api", apiKey: "fixture" }));
   let pages = 0;
   const tick = operationDispatcher({ ...ctx, async indexerFeedSources() {
@@ -96,33 +101,33 @@ test("phases, checkpoints and durable receipts extend the inactivity budget acro
     await Bun.sleep(70);
     expect(currentEffects()?.signal.aborted).toBe(false);
     if (++pages === 2) {
-      const saved = JSON.parse(ctx.repo.operations.get(id)!.state_json!);
+      const saved = JSON.parse(repo.operations.get(id)!.state_json!);
       expect(Object.values(saved.feeds)).toEqual(["committed"]);
     }
     return { results: [], count: 0, total: 0, offset: 0 };
   } } }, { stallMs: 120 });
   expect(await tick()).toBe(true);
   expect(pages).toBe(2);
-  expect(ctx.repo.getJobStatus(job.id)).toBe("succeeded");
+  expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
 });
 
 test("polling scoped reads cannot hide a stalled handler or run its deferred commit", async () => {
   using db = new Database(":memory:");
-  const ctx = setup(db);
-  const { repo } = ctx;
+  const { repo, ctx } = setup(db);
   const book = repo.catalog.createBook({ title: "Poll", author: "Fixture" });
   const edition = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   repo.assets.addAsset({ bookId: book.id, manifestationId: edition.id, kind: "single", mime: "audio/mp4",
     totalSize: 8, files: [{ path: "/fixture/poll", size: 8, start: 0, end: 8, durationMs: 1000 }] });
   const requestId = crypto.randomUUID();
-  const { jobId } = startCrossSeedBackfill(repo, { requestId });
+  const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
   expect(await operationDispatcher(ctx)()).toBe(true);
-  const id = repo.getJobExecution(jobId)!.run_id;
+  const id = repo.jobs.getJobExecution(jobId)!.run_id;
   expect(repo.operations.get(id)!.stage).toBe("providers");
-  using scope = spyOn(repo, "forExecution");
+  using scope = spyOn(JobStore.prototype, "guarded");
   const reads: number[] = [];
   const tick = operationDispatcher(ctx, { stallMs: 100, backfill: { async sources() {
-    const scoped = repo.forExecution(scope.mock.calls[0]![0]);
+    const scoped = scope.mock.results[0]!.value;
+    if (!(scoped instanceof JobStore)) throw Error("Missing scoped reader");
     for (let i = 0; i < 5; i++) {
       await Bun.sleep(35);
       reads.push(scoped.getJob(jobId)!.id);
@@ -131,18 +136,17 @@ test("polling scoped reads cannot hide a stalled handler or run its deferred com
   } } });
   await expect(tick()).rejects.toThrow(StepDeadlineError);
   expect(reads).toEqual(Array(5).fill(jobId));
-  expect(repo.getJsonState(key(requestId))).toMatchObject({ status: "running", jobId });
+  expect(repo.settings.getJsonState(key(requestId))).toMatchObject({ status: "running", jobId });
   expect(repo.operations.get(id)?.failure).toBe("operation-stalled");
 });
 
 test("a late continuation cannot beat an overdue timer, but a timely scoped handoff still commits", async () => {
   using db = new Database(":memory:");
-  const ctx = setup(db);
-  const { repo } = ctx;
+  const { repo, ctx } = setup(db);
   const requestId = crypto.randomUUID();
-  const { jobId } = startCrossSeedBackfill(repo, { requestId });
+  const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
   expect(await operationDispatcher(ctx)()).toBe(true);
-  const id = repo.getJobExecution(jobId)!.run_id;
+  const id = repo.jobs.getJobExecution(jobId)!.run_id;
   for (const overdue of [true, false]) {
     if (!overdue)
       expect(db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready' AND failure='operation-stalled'", [id]).changes).toBe(1);
@@ -153,19 +157,19 @@ test("a late continuation cannot beat an overdue timer, but a timely scoped hand
     if (overdue) Bun.sleepSync(25);
     if (overdue) await expect(pending).rejects.toThrow(StepDeadlineError);
     else expect(await pending).toBe(true);
-    expect(repo.getJsonState(key(requestId))).toMatchObject({ jobId, status: overdue ? "running" : "completed" });
+    expect(repo.settings.getJsonState(key(requestId))).toMatchObject({ jobId, status: overdue ? "running" : "completed" });
     expect(repo.operations.get(id)?.status).toBe(overdue ? "ready" : "done");
   }
 });
 
 test("cooperative abort waits for cleanup, keeps the runtime reservation and respects subsequent cancellation", async () => {
   using db = new Database(":memory:");
-  const ctx = setup(db);
-  const job = ctx.repo.createJob({ type: "metadata_hydration" });
-  const id = ctx.repo.getJobExecution(job.id)!.run_id;
+  const { repo, ctx } = setup(db);
+  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  const id = repo.jobs.getJobExecution(job.id)!.run_id;
   const cleanup = Promise.withResolvers<void>();
   const aborted = Promise.withResolvers<unknown>();
-  ctx.repo.catalog.createBook({ title: "Abort", author: "Fixture" });
+  repo.catalog.createBook({ title: "Abort", author: "Fixture" });
   using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
     const signal = currentEffects()!.signal;
     signal.addEventListener("abort", () => aborted.resolve(signal.reason), { once: true });
@@ -179,7 +183,7 @@ test("cooperative abort waits for cleanup, keeps the runtime reservation and res
   const stopping = runtime.stop().then(() => { stopped = true; });
   try {
     expect(await aborted.promise).toBeInstanceOf(StepDeadlineError);
-    ctx.repo.markJobCancelled(job.id);
+    repo.jobs.markJobCancelled(job.id);
     await Bun.sleep(0);
     expect(runtime.diagnostics().reservations).toBe(1);
     expect(ctx.activeLocks.has("job:" + job.id)).toBe(true);
@@ -188,27 +192,27 @@ test("cooperative abort waits for cleanup, keeps the runtime reservation and res
     cleanup.resolve();
     await stopping;
   }
-  expect(ctx.repo.operations.get(id)).toMatchObject({ status: "cancelled", failures: 0 });
+  expect(repo.operations.get(id)).toMatchObject({ status: "cancelled", failures: 0 });
   expect(ctx.activeLocks.size).toBe(0);
 });
 
 test("a late disk probe cannot park or launch an acquisition after its deadline", async () => {
   using db = new Database(":memory:");
-  const ctx = setup(db);
-  const bookId = ctx.repo.catalog.createBook({ title: "Fixture", author: "Test" }).id;
-  const job = ctx.repo.createJob({ type: "acquire", bookId, payload: { bookId }, maxAttempts: 1 });
-  const id = ctx.repo.getJobExecution(job.id)!.run_id;
+  const { repo, ctx } = setup(db);
+  const bookId = repo.catalog.createBook({ title: "Fixture", author: "Test" }).id;
+  const job = repo.jobs.createJob({ type: "acquire", bookId, payload: { bookId }, maxAttempts: 1 });
+  const id = repo.jobs.getJobExecution(job.id)!.run_id;
   let fenced = false;
   const tick = operationDispatcher({ ...ctx, onLog() {} }, { stallMs: 35, leaseMs: 240,
     async observeDisk() {
       const signal = currentEffects()!.signal;
       await Bun.sleep(340);
-      fenced = signal.aborted && createAdmission(new BooksRepo(db), new Set())() === null;
+      fenced = signal.aborted && createAdmission(db, new Set())() === null;
       return { state: "known", availableBytes: 0, totalBytes: 100, device: "test", filesystem: "test",
         observedAt: new Date().toISOString(), reason: "test" };
     },
   });
   await expect(tick()).rejects.toThrow(StepDeadlineError);
   expect(fenced).toBe(true);
-  expect(ctx.repo.operations.get(id)).toMatchObject({ status: "failed", failure: "operation-stalled", failures: 1 });
+  expect(repo.operations.get(id)).toMatchObject({ status: "failed", failure: "operation-stalled", failures: 1 });
 });

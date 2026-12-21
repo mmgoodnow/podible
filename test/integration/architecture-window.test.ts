@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { measureWindow } from "../../scripts/architecture-window";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 const start = "2026-12-01T00:00:00.000Z", end = "2026-12-08T00:00:00.000Z";
 
@@ -32,7 +32,7 @@ test("soak counters use deltas, pending is not rejection and the end is exclusiv
   expect(f.read().reuse.yield).toBeNull();
   {
     using db = new Database(f.b);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const bookId = repo.catalog.createBook({title:"private",author:"private"}).id;
     const release = repo.bookReleases.create({bookId,provider:"fixture",title:"private",mediaType:"audio",
       infoHash:"a".repeat(40),url:"https://fixture.invalid",status:"imported"});

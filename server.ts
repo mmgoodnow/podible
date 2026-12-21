@@ -8,7 +8,7 @@ import { linkedFamilies } from "./src/media/formats";
 import { bindCatalogs } from "./src/runtime/family-host";
 import { decodePlexTokenExpiry, pingPlexOwnerToken } from "./src/plex";
 import { renewPlexOwnerToken } from "./src/plex-owner";
-import { BooksRepo } from "./src/repo";
+import { settings } from "./src/runtime/persistence/accounts";
 import { BackgroundWorker } from "./src/runtime/background-worker";
 import { AcquisitionEvents, acquisitionEventsPath, acquisitionTransferPath } from "./src/runtime/acquisition-events";
 import { readAutobrrConfig, reconcileAutobrrWebhook, refreshAutobrrDownloadOrigins, type AutobrrConfig } from "./src/media/autobrr";
@@ -65,16 +65,32 @@ export async function startServer(frontend?: HTMLBundle) {
   try {
     await background.start();
     if (stopping) throw new Error("Server stopped during background startup");
-    const repo = new BooksRepo(db);
-    bindProbeCache(repo);
-    repo.ensureSettings();
-    const current = repo.getSettings();
+    let autobrr: AutobrrConfig | undefined;
+    try {
+      autobrr = readAutobrrConfig(process.env) ?? undefined;
+    } catch (error) {
+      console.warn("[autobrr] " + (error as Error).message + "; RSS remains enabled");
+    }
+    const fetchHandler = createPodibleFetchHandler(db, startTime, undefined, {
+      autobrr, acquisitionEvents, itemServices: bindCatalogs(linkedFamilies),
+    });
+    const config = settings(db);
+    const current = config.ensureSettings();
+    const getSettings = config.ensureSettings.bind(config);
+    const getJsonState = config.getJsonState.bind(config);
+    const setJsonState = config.setJsonState.bind(config);
+    bindProbeCache({ getJsonState, setJsonState });
+    const owner = {
+      getSettings, getJsonState, setJsonState,
+      transaction: config.transaction.bind(config),
+      updateSettings: config.updateSettings.bind(config),
+    };
 
     let lastLegacyPing = 0;
     async function maintainPlexOwnerToken(): Promise<void> {
       const signal = AbortSignal.any([plexLifetime.signal, AbortSignal.timeout(15_000)]);
       try {
-        const settings = repo.getSettings();
+        const settings = getSettings();
         const token = settings.auth.plex.ownerToken;
         if (!token) return;
         if (decodePlexTokenExpiry(token).expSeconds === null) {
@@ -84,7 +100,7 @@ export async function startServer(frontend?: HTMLBundle) {
           if (!ok && !plexLifetime.signal.aborted) console.warn("[plex] legacy owner token check failed");
           return;
         }
-        const result = await renewPlexOwnerToken(repo, signal);
+        const result = await renewPlexOwnerToken(owner, signal);
         if (result === "renewed") console.log("[plex] owner token renewed");
         if (result === "relink-needed") console.warn("[plex] owner token has no renewal key; sign in again as the Plex owner");
       } catch {
@@ -94,13 +110,6 @@ export async function startServer(frontend?: HTMLBundle) {
     void maintainPlexOwnerToken();
     plexRenewalTimer = setInterval(() => void maintainPlexOwnerToken(), 60 * 60_000);
 
-    let autobrr: AutobrrConfig | undefined;
-    try {
-      autobrr = readAutobrrConfig(process.env) ?? undefined;
-    } catch (error) {
-      console.warn("[autobrr] " + (error as Error).message + "; RSS remains enabled");
-    }
-    const fetchHandler = createPodibleFetchHandler(repo, startTime, undefined, { autobrr, acquisitionEvents, itemServices:bindCatalogs(linkedFamilies) });
     server = Bun.serve({
       port,
       idleTimeout: 60,
@@ -146,7 +155,7 @@ export async function startServer(frontend?: HTMLBundle) {
         try {
           await Promise.all([
             reconcileAutobrrWebhook(config, fetch, autobrrLifetime.signal),
-            refreshAutobrrDownloadOrigins(config, repo.getSettings().prowlarr, fetch, autobrrLifetime.signal),
+            refreshAutobrrDownloadOrigins(config, getSettings().prowlarr, fetch, autobrrLifetime.signal),
           ]);
           status = "Release webhook registered";
           delay = 5 * 60_000;
@@ -197,6 +206,8 @@ export async function startServer(frontend?: HTMLBundle) {
     process.off("SIGTERM", onSignal);
     await server?.stop();
     await background.stop();
+    acquisitionEvents.close();
+    bindProbeCache();
     db.close();
     throw error;
   }

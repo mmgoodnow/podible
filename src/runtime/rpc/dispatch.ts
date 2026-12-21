@@ -1,6 +1,11 @@
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../../db/job-store";
+import { identity } from "../persistence/accounts";
+import { startJobs } from "../persistence/jobs";
 import { currentProfile } from "../../application/profile";
 import type { SessionWithUserRow } from "../../app-types";
 import { resolveSessionFromRequest } from "../../auth";
+import type { RpcDispatcher } from "../../http/rpc-context";
 import { jsonMethods, webBookMethods } from "../../rpc/contracts";
 import {
   parseMethodParams, parseMethodResult, validMutationOrigin, type RpcMethodDefinition,
@@ -21,7 +26,7 @@ import { bindings as imports } from "./import";
 import { bindings as indexerFeeds } from "./indexer-feeds";
 import { bindings as issues } from "./issues";
 import { bindings as items } from "./items";
-import { bindings as jobs } from "./jobs";
+import { bindings as jobRoutes } from "./jobs";
 import { bindings as library } from "./library";
 import { bindings as movieDualWrite } from "./movie-dual-write";
 import { bindings as movieShadow } from "./movie-shadow";
@@ -40,43 +45,53 @@ import { bindings as tv } from "./tv";
 import { bindings as tvRetention } from "./tv-retention";
 import { bindings as tvShadow } from "./tv-shadow";
 
-const standard = [
-  agent, bookWeb, crossSeed, downloads, imports, indexerFeeds, issues, items, jobs, library,
-  movieDualWrite, movieShadow, movies, notifications, openlibrary, recovery, search, settings,
-  system, transferMetrics, tvShadow,
-];
-
-// Only server composition satisfies all of the adapter inputs.
-// No operation can request capabilities by key or import this assembly.
-type ProviderBindings = {
-  "admin-web": typeof adminWeb;
-  "catalog": typeof catalog;
-  "retention": typeof retention;
-  "stewardship": typeof stewardship;
-  "torrent-retirement": typeof torrentRetirement;
-  "tv": typeof tv;
-  "tv-retention": typeof tvRetention;
+export type RpcProviders = {
+  "admin-web"?: Parameters<typeof adminWeb>[3];
+  catalog?: Parameters<typeof catalog>[3];
+  retention?: Parameters<typeof retention>[2];
+  stewardship?: Parameters<typeof stewardship>[2];
+  "torrent-retirement"?: Parameters<typeof torrentRetirement>[2];
+  tv?: Parameters<typeof tv>[2];
+  "tv-retention"?: Parameters<typeof tvRetention>[2];
 };
-export type RpcProviders = { [K in keyof ProviderBindings]?: Parameters<ProviderBindings[K]>[2] };
-type Factory = typeof standard[number] | ProviderBindings[keyof ProviderBindings] | typeof auth | typeof bindStreams;
-type Sources = [Factory] extends [(source: infer S, ...args: any[]) => unknown] ? S : never;
 
 const help = Object.freeze(Object.keys(jsonMethods).sort().map(name => {
   const { auth, readOnly, summary } = jsonMethods[name];
   return Object.freeze({ name, auth, readOnly, description: summary });
 }));
 
-function registry(source: Sources, services: RpcServices, providers: RpcProviders) {
+function registry(db: Database, jobs: JobStore, services: RpcServices, providers: RpcProviders) {
+  const { bookTorrentClient, itemServices, movieServices, startTime } = services;
   const bindings = [
-    ...auth(source, services, help),
-    ...standard.flatMap(factory => factory(source, services)),
-    ...adminWeb(source, services, providers["admin-web"]),
-    ...catalog(source, services, providers.catalog),
-    ...retention(source, services, providers.retention),
-    ...stewardship(source, services, providers.stewardship),
-    ...torrentRetirement(source, services, providers["torrent-retirement"]),
-    ...tv(source, services, providers.tv),
-    ...tvRetention(source, services, providers["tv-retention"]),
+    ...auth(db, jobs, help),
+    ...agent(db, jobs),
+    ...bookWeb(db, jobs),
+    ...crossSeed(db, jobs, movieServices),
+    ...downloads(db, jobs, bookTorrentClient),
+    ...imports(db, jobs),
+    ...indexerFeeds(db, jobs),
+    ...issues(db, jobs),
+    ...items(db, jobs, itemServices),
+    ...jobRoutes(db, jobs),
+    ...library(db, jobs, bookTorrentClient),
+    ...movieDualWrite(db, jobs),
+    ...movieShadow(db, jobs),
+    ...movies(db, jobs, movieServices),
+    ...notifications(db, jobs),
+    ...openlibrary(db, jobs),
+    ...recovery(db, jobs, itemServices),
+    ...search(db, jobs),
+    ...settings(db, jobs),
+    ...system(db, jobs, startTime),
+    ...transferMetrics(db, jobs),
+    ...tvShadow(db, jobs),
+    ...adminWeb(db, jobs, bookTorrentClient, providers["admin-web"]),
+    ...catalog(db, jobs, movieServices, providers.catalog),
+    ...retention(db, jobs, providers.retention),
+    ...stewardship(db, jobs, providers.stewardship),
+    ...torrentRetirement(db, jobs, providers["torrent-retirement"]),
+    ...tv(db, jobs, providers.tv),
+    ...tvRetention(db, jobs, providers["tv-retention"]),
   ];
   const byMethod = new Map<RpcMethodDefinition, Binding>();
   for (const binding of bindings) {
@@ -120,12 +135,15 @@ function actorFor(request: Request, session: SessionWithUserRow | null): Dispatc
   };
 }
 
-export function createRpcDispatcher(source: Sources, services: RpcServices, providers: RpcProviders = {}) {
-  const entries = registry(source, services, providers);
-  const streams = bindStreams(source, services);
-  const identity = source.identity;
+// HTTP shares its already-started job lifecycle. Standalone RPC starts one here.
+export function createRpcDispatcher(db: Database, services: RpcServices, providers: RpcProviders = {},
+  jobs = startJobs(db)): RpcDispatcher {
+  const entries = registry(db, jobs, services, providers);
+  const streams = bindStreams(db, jobs, services.acquisitionEvents, services.acquisitionTransmission, services.bookTorrentClient);
+  const accounts = identity(db);
+  const findSession = accounts.getSessionByTokenHash.bind(accounts);
   return function forRequest(request: Request) {
-    const authenticate = () => resolveSessionFromRequest(request, hash => identity.getSessionByTokenHash(hash));
+    const authenticate = () => resolveSessionFromRequest(request, findSession);
 
     async function execute<P, R>(
       method: RpcMethodDefinition<P, R>, params: Record<string, unknown>, path?: string,
@@ -159,6 +177,3 @@ export function createRpcDispatcher(source: Sources, services: RpcServices, prov
     });
   };
 }
-
-export type RpcDispatcher = ReturnType<typeof createRpcDispatcher>;
-export type RpcContext = ReturnType<RpcDispatcher>;

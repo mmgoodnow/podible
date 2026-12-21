@@ -1,3 +1,4 @@
+import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -14,7 +15,7 @@ import path from "node:path";
 import os from "node:os";
 import { initializeApplication } from "../../src/db";
 import { application } from "../fixtures/application";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { initializeManagedContent } from "../../src/media/library-view";
 import {
   movieViewEntries,
@@ -29,7 +30,7 @@ test.each(["fresh", "converted"] as const)("movie publication checks only the st
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "movie-profiles-")));
   try {
     using db = application(path.join(root, "app.sqlite"), storage);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const movies = repo.movies;
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "profiles", username: "tester", isAdmin: false });
     const initial = movies.request(user.id, fixtureMovie, policy);
@@ -37,7 +38,7 @@ test.each(["fresh", "converted"] as const)("movie publication checks only the st
     await initializeManagedContent(roots.contentRoot);
     const files = ["first.mkv", "second.mp4"].map(relativePath => ({ id: relativePath, relativePath, sizeBytes: 5, probe: {} }));
     for (const file of files) await writeFile(path.join(roots.contentRoot, file.relativePath), "movie");
-    const start = (targetId: number) => queueMovieAcquisition(repo, targetId, "initial").acquisition;
+    const start = (targetId: number) => queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
     const source = start(initial.targetId);
     const versionId = movies.recordVersion(source.id, fixtureFacts(), files);
     await publishMovieVersion({ repo: movies, roots, targetId: initial.targetId, versionId,
@@ -89,7 +90,7 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
   );
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "publication",
@@ -114,7 +115,7 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
   };
   await initializeManagedContent(roots.contentRoot);
   const version = async (n: number, width: number) => {
-    const acquisition = queueMovieAcquisition(repo, requested.targetId, n === 1 ? "initial" : "upgrade").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, n === 1 ? "initial" : "upgrade").acquisition;
     await mkdir(`${roots.contentRoot}/object-${n}`);
     await writeFile(`${roots.contentRoot}/object-${n}/movie.mkv`, `movie ${n}`);
     const id = repo.movies.recordVersion(

@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 
@@ -14,13 +14,13 @@ test("a stalled download survives outages and aliases, then finishes or yields t
       const first = s.fixture.addOffer("original",1920,true);
       const {services,stats} = s.fixture;
       const job = s.enqueue().job_id!;
-      const run = s.repo.getJobExecution(job)!.run_id;
+      const run = s.repo.jobs.getJobExecution(job)!.run_id;
       let online = true;
       const turn = async () => {
         using db = openDatabase(join(s.root,"app.sqlite"));
-        const repo = new BooksRepo(db);
+        const repo = testStores(db);
         db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
-        expect(await operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings(),
+        expect(await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings(),
           downloadNetworkAvailable:async()=>online})()).toBe(true);
         expect(repo.operations.get(run)?.failures).toBe(0);
       };
@@ -74,7 +74,7 @@ test("full storage before and after torrent admission preserves the same selecte
   try {
     const only = s.fixture.addOffer("only",1920);
     const acquisition = s.enqueue();
-    const run = s.repo.getJobExecution(acquisition.job_id!)!.run_id;
+    const run = s.repo.jobs.getJobExecution(acquisition.job_id!)!.run_id;
     const {client} = s.fixture.services;
     const add = client.ensureAdded;
     let calls = 0;
@@ -85,9 +85,9 @@ test("full storage before and after torrent admission preserves the same selecte
     };
     const turn = async () => {
       using db = openDatabase(join(s.root,"app.sqlite"));
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
-      expect(await operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings()})()).toBe(true);
+      expect(await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings()})()).toBe(true);
       expect(repo.operations.get(run)?.failures).toBe(0);
       expect(db.query("SELECT * FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
     };
@@ -116,7 +116,7 @@ test("a missed wake during a move survives storage pressure, verification and wo
   try {
     const offer = s.fixture.addOffer("only",1920);
     const acquisition = s.enqueue();
-    const run = s.repo.getJobExecution(acquisition.job_id!)!.run_id;
+    const run = s.repo.jobs.getJobExecution(acquisition.job_id!)!.run_id;
     const {client} = s.fixture.services;
     expect(await operationDispatcher(s.context)()).toBe(true);
     const ref = s.fixture.downloads.get(offer.infoHash!)!.ref;
@@ -133,9 +133,9 @@ test("a missed wake during a move survives storage pressure, verification and wo
     const turn = async () => {
       // No event is sent. Only the timer can resume the worker.
       using db = openDatabase(join(s.root,"app.sqlite"));
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
-      expect(await operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings(),
+      expect(await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings(),
         downloadNetworkAvailable:async()=>true})()).toBe(true);
       return repo.operations.get(run)!;
     };

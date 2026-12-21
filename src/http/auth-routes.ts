@@ -3,7 +3,7 @@ import { Hono, type Context } from "hono";
 import { buildSessionCookie, clearSessionCookie } from "../auth";
 import { sanitizeRedirectPath } from "./common";
 import { getCurrentSession, type HttpEnv } from "./middleware";
-import type { bindBrowserLogin, bindAppLogin, bindLogout } from "./support";
+import type { AuthorizeApp, BrowserLogin } from "./login-contract";
 
 function plexResultRedirect(c: Context<HttpEnv>, result: { ok: boolean; redirectTo: string | null; error?: string | null }): Response {
   const query = new URLSearchParams({ ok: result.ok ? "1" : "0", redirectTo: sanitizeRedirectPath(result.redirectTo) ?? "/" });
@@ -11,7 +11,7 @@ function plexResultRedirect(c: Context<HttpEnv>, result: { ok: boolean; redirect
   return c.redirect(`/login/plex/result?${query}`, 303);
 }
 
-export function createLoginRoutes(login: ReturnType<typeof bindBrowserLogin>): Hono<HttpEnv> {
+export function createLoginRoutes(login: BrowserLogin): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -55,7 +55,7 @@ export function createLoginRoutes(login: ReturnType<typeof bindBrowserLogin>): H
   return app;
 }
 
-export function createLogoutRoutes(revoke: ReturnType<typeof bindLogout>): Hono<HttpEnv> {
+export function createLogoutRoutes(revoke: (sessionId: number) => void): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.post("/", (c) => {
     const currentSession = getCurrentSession(c);
@@ -70,7 +70,7 @@ export function createLogoutRoutes(revoke: ReturnType<typeof bindLogout>): Hono<
   return app;
 }
 
-export function createAppAuthRoutes(authorize: ReturnType<typeof bindAppLogin>): Hono<HttpEnv> {
+export function createAppAuthRoutes(authorize: AuthorizeApp): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -81,7 +81,7 @@ export function createAppAuthRoutes(authorize: ReturnType<typeof bindAppLogin>):
   return app;
 }
 
-function handleAppLogin(authorize: ReturnType<typeof bindAppLogin>, c: Context<HttpEnv>, isComplete: boolean): Response {
+function handleAppLogin(authorize: AuthorizeApp, c: Context<HttpEnv>, isComplete: boolean): Response {
   const result = authorize(c.req.param("attemptId"), getCurrentSession(c)?.user_id, isComplete);
   if (!result) {
     return c.redirect(`/login?error=${encodeURIComponent("This app sign-in attempt is missing or has expired.")}`, 303);

@@ -17,7 +17,7 @@ async function published(f: Host) {
   const work = await disc.services.families[0]!.resolve(album.catalogId);
   const request = () => f.repo.itemJobs.request(f.user.id, album.family, work);
   const { jobId } = request();
-  await dispatchUntil(f, services, () => f.repo.getJobStatus(jobId!) === "succeeded");
+  await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(jobId!) === "succeeded");
   const version = [...disc.published.keys()][0]!;
   for (const { id } of work.items) f.repo.itemJobs.store.accessed(id, version);
   f.adapters.now = () => Date.now() + 91 * day * 1000;
@@ -35,11 +35,11 @@ test("a new link during allocation proof blocks registered removal before reserv
     fs.linkSync(file.canonicalPath, link);
     return file.allocatedBytes;
   };
-  const job = f.repo.createJob({ type: "retention_cleanup", maxAttempts: 1 });
-  const run = () => dispatchUntil(f, services, () => f.repo.getJobStatus(job.id) === "succeeded");
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup", maxAttempts: 1 });
+  const run = () => dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(job.id) === "succeeded");
   await expect(run()).rejects.toThrow("Retention object changed after preview");
   expect(f.db.query("SELECT id FROM lifecycle_evictions").all()).toEqual([]);
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   await run();
   expect(fs.statSync(link).ino).toBe(fs.statSync(canonical).ino);
   expect(fs.readFileSync(canonical)).toEqual(fs.readFileSync(seed));
@@ -54,7 +54,7 @@ test("worker schedules registered-only cleanup, low space: " + low, async () => 
   if (!low) f.setAvailable(Number.MAX_SAFE_INTEGER);
   using editions = spyOn(BookRemovalInventory.prototype, "editions");
   using versions = spyOn(RetentionRepo.prototype, "publishedVersions");
-  const jobs = () => f.repo.listJobsByType("retention_cleanup");
+  const jobs = () => f.repo.jobs.listJobsByType("retention_cleanup");
   const deadline = Date.now() + 5000;
   let completed = 0;
   await runWorker({ ...f.context, ...services, shouldStop: () => Date.now() > deadline ||
@@ -73,17 +73,17 @@ test("registered shared file survives interrupted pressure and renewed demand: "
   const bytes = fs.readFileSync(canonical);
   const inode = fs.statSync(canonical).ino;
   const registrations = [...disc.registrations];
-  const job = f.repo.createJob({ type: "retention_cleanup", maxAttempts: 1 });
-  const run = () => dispatchUntil(f, services, () => f.repo.getJobStatus(job.id) === "succeeded");
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup", maxAttempts: 1 });
+  const run = () => dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(job.id) === "succeeded");
   f.adapters.afterCheckpoint = step => { if (step === "file-staged") throw Error("power loss"); };
   await expect(run()).rejects.toThrow("power loss");
   expect(fs.existsSync(canonical)).toBe(false);
   await f.reopen();
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   const renewal = request().jobId!;
   using discovery = spyOn(services.itemServices, "discover");
   delete f.adapters.afterCheckpoint;
-  const id = (jobId: number) => f.repo.getJobExecution(jobId)!.run_id;
+  const id = (jobId: number) => f.repo.jobs.getJobExecution(jobId)!.run_id;
   const later = first === "renewal" ? job.id : renewal;
   f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, id(later)]);
   const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable: async () => true });
@@ -92,9 +92,9 @@ test("registered shared file survives interrupted pressure and renewed demand: "
   if (first === "renewal") {
     expect(f.repo.operations.get(id(renewal))?.status).toBe("waiting");
     expect(fs.existsSync(canonical)).toBe(false);
-  } else expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
-  await dispatchUntil(f, services, () => f.repo.getJobStatus(job.id) === "succeeded" &&
-    f.repo.getJobStatus(renewal) === "succeeded");
+  } else expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
+  await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(job.id) === "succeeded" &&
+    f.repo.jobs.getJobStatus(renewal) === "succeeded");
   await f.reopen();
   expect(fs.existsSync(canonical)).toBe(true);
   expect(fs.statSync(canonical).ino).toBe(inode);

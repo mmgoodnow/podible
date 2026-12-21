@@ -1,3 +1,4 @@
+import { forBookAdmission, forQueueBookSelection } from "../fixtures/inputs";
 import { expect, spyOn } from "bun:test";
 import bencode from "bencode";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -90,9 +91,9 @@ async function acquire(sweep: Sweep, fixed: boolean) {
   const foreign = foreignRelease(f);
   using search = spyOn(service, "runSearchBatch").mockResolvedValue({ results: [part], failures: [] });
   const { jobId: id } = fixed
-    ? queueBookSelection(repo, { bookId, mediaType: media, parts: [part] })
-    : service.admitBookFormats(repo, bookId, [media]);
-  const { fixedSelection } = JSON.parse(repo.getJob(id)!.payload_json!);
+    ? queueBookSelection(forQueueBookSelection(repo), { bookId, mediaType: media, parts: [part] })
+    : service.admitBookFormats(forBookAdmission(repo), bookId, [media]);
+  const { fixedSelection } = JSON.parse(repo.jobs.getJob(id)!.payload_json!);
   const request = {
     id, book_id: bookId, media, payload: {
       bookId, media: [media], ...(fixed && { fixedSelection, oneShot: true, requireResult: true }),
@@ -100,7 +101,7 @@ async function acquire(sweep: Sweep, fixed: boolean) {
   };
   const grants = {
     ...methods("active", "book", "log", "transaction", "settle", "release", "history", "register", "failPart"),
-    progress, releaseHealth: { isOfferBlocked: fn }, generation: repo.jobExecutionGeneration(id),
+    progress, releaseHealth: { isOfferBlocked: fn }, generation: repo.jobs.jobExecutionGeneration(id),
     requiresDemand: !fixed, customModel: !fixed, editionPreference: "",
     files: { ...publisher, ...managed, blocked: fn, upgrade: fn, freshReview: fixed },
     ...(fixed ? { fixed: fn } : {
@@ -151,10 +152,10 @@ async function acquire(sweep: Sweep, fixed: boolean) {
   expect(client.adds).toEqual([infoHash]);
   const release = repo.bookReleases.byInfoHash(infoHash)!;
   const binding = repo.bookTorrents.get(infoHash)!;
-  const writer = repo.acquisitionParts.source(repo.getJob(id)!, release.id)!;
+  const writer = repo.jobs.acquisitionParts.source(repo.jobs.getJob(id)!, release.id)!;
   expect(binding).toMatchObject({ book_id: bookId, releaseIds: [release.id] });
   expect(writer).toMatchObject({ infoHash, part: 0 });
-  const execution = repo.operations.get(repo.getJobExecution(id)!.run_id!)!;
+  const execution = repo.operations.get(repo.jobs.getJobExecution(id)!.run_id!)!;
   const { rankingId, approved } = JSON.parse(execution.state_json!).attachment.selection;
   const { row, keyDigest } = approved.submitted[0].cache;
   const { registrationId, transferId, root_token: rootToken } = binding;
@@ -195,7 +196,7 @@ async function acquire(sweep: Sweep, fixed: boolean) {
       },
     }, "transfer identity");
   });
-  expect(repo.getJobStatus(id)).toBe("succeeded");
+  expect(repo.jobs.getJobStatus(id)).toBe("succeeded");
   expect(repo.bookReleases.get(release.id)!.status).toBe("imported");
   expect(repo.assets.findAssetByProducer(id, 0)!.source_release_id).toBe(release.id);
   expect(repo.bookReleases.get(foreign.id)).toEqual(foreign);
@@ -208,8 +209,8 @@ async function withdraw(check: Inspect) {
   const { repo, host } = f;
   const { client, part, infoHash, bookId, reader } = offer(f, false);
   using search = spyOn(service, "runSearchBatch").mockResolvedValue({ results: [part], failures: [] });
-  const { jobId: id } = service.admitBookFormats(repo, bookId, [media]);
-  const run = repo.getJobExecution(id)!.run_id!;
+  const { jobId: id } = service.admitBookFormats(forBookAdmission(repo), bookId, [media]);
+  const run = repo.jobs.getJobExecution(id)!.run_id!;
   const identity = { clientId: client.id, infoHash };
   using add = spyOn(client, "ensureAdded");
   client.failAddReplyOnce = true;
@@ -258,7 +259,7 @@ async function publish(sweep: Sweep, local: boolean) {
     url: local ? basePath : "https://fixture.invalid/" + secret, reason: local ? "manual" : "initial",
   });
   const payload = local ? { ...proof, localKey } : { basePath };
-  const { id } = repo.createJob({
+  const { id } = repo.jobs.createJob({
     type: "import", bookId, releaseId: release.id, payload: { ...payload, infoHash },
   });
   await sweep.run(f, {
@@ -297,7 +298,7 @@ async function publish(sweep: Sweep, local: boolean) {
   expect(readFileSync(repo.assets.getAssetFiles(asset.id)[0]!.path)).toEqual(pdf);
   expect(repo.bookReleases.get(release.id)!.status).toBe("imported");
   expect(repo.bookReleases.get(foreign.id)).toEqual(foreign);
-  expect(repo.listJobsByType("acquire")).toEqual([]);
+  expect(repo.jobs.listJobsByType("acquire")).toEqual([]);
 }
 
 export async function bookJobs(sweep: ReturnType<typeof workerSweep>) {

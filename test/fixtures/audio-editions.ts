@@ -8,7 +8,7 @@ import type { AudioEdition } from "../../src/library/audio-editions";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { DOWNLOAD_STALL_MS } from "../../src/media/download-lifecycle";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { appRouter } from "../../src/trpc";
 import { testWorker } from "../fixtures/native-worker";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -35,8 +35,8 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
   const audioBytes = audio.stdout;
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "book-audio-editions-")));
   const db = openDatabase(path.join(root, "domain.sqlite"));
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.libraryRoot = path.join(root, "library");
   settings.polling.rtorrentMs = 500;
   settings.agents.apiKey = "never-expose-fixture-key";
@@ -46,7 +46,7 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
     bookTorrentMetainfo(id === options.badImport ? "readme.txt" : name, audioBytes)]));
   const torznab = startMockTorznab({ results: offers.map(({ id, title }) => ({ title, torrentId: id, size: audioBytes.length })), torrents });
   settings.torznab = [{ name: "fixture", baseUrl: torznab.baseUrl, apiKey: "never-expose-indexer-key" }];
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const prompts: string[] = [];
   const modelProvider: ModelProvider = { getModel: () => ({
     async getResponse(request: ModelRequest) {
@@ -62,11 +62,11 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
   const book = repo.catalog.createBook({ title: "Piranesi", author: "Susanna Clarke" });
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "edition-reader", username: "edition-reader", isAdmin: false });
   repo.identity.createSession(reader.id, hashSessionToken("edition-reader"), null, "browser");
-  const context = { repo, startTime: Date.now(), bookTorrentClient: torrentClient };
+  const context = { db, bookTorrentClient: torrentClient };
   const caller = appRouter.createCaller(rpcContext(repo, "edition-reader", { bookTorrentClient: torrentClient }));
   const anonymous = appRouter.createCaller(rpcContext(repo, undefined, { bookTorrentClient: torrentClient }));
   const logs: string[] = [];
-  const runtime = await testWorker({ ...context, getSettings: () => repo.getSettings(), modelProvider, onLog: (line) => logs.push(line),
+  const runtime = await testWorker({ ...context, getSettings: () => repo.settings.ensureSettings(), modelProvider, onLog: (line) => logs.push(line),
     crossSeedAdapters: { client: () => torrentClient, fetchMetainfo: async offer => torrents[offers.find(o => o.title === offer.title)!.id]! } });
 
   async function complete(id: string) {
@@ -99,14 +99,14 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
     }
   }
   async function observing(jobId:number) {
-    const run = repo.getJobExecution(jobId)!.run_id;
+    const run = repo.jobs.getJobExecution(jobId)!.run_id;
     await until(() => {
       const operation = repo.operations.get(run);
       return operation?.status === "waiting" && operation.stage === "observe-transfer";
     });
   }
   async function published(edition:AudioEdition, jobId:number) {
-    await until(async () => repo.getJobStatus(jobId) === "succeeded" && (await status(edition)).status === "ready");
+    await until(async () => repo.jobs.getJobStatus(jobId) === "succeeded" && (await status(edition)).status === "ready");
   }
   const params = { bookId: book.id };
   const status = async (edition: AudioEdition) => (await caller.book.audioEditionRequests(params)).requests.find((entry) => entry.edition === edition)!;

@@ -1,3 +1,7 @@
+import {
+  forBookViewEntries, forInspectRetentionCandidate, forMovieAdmission, forQueueMovieEviction,
+  forStateWrite,
+} from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import { bookViewEntries } from "../../src/library/book-storage";
@@ -8,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
-import { BooksRepo } from "../../src/repo";
+import type { TestStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -32,7 +36,7 @@ import { clientId, fixture, addEdition } from "../fixtures/pressure";
 
 test("ambiguous cleanup policies fail before choosing or executing a removal", async () => {
   await using f = await fixture();
-  const job = f.repo.createJob({ type: "retention_cleanup", payload: {} });
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup", payload: {} });
   const execute = eviction.executeFileEviction;
   const unexpected = () => { throw Error("Cleanup started"); };
   using ambiguous = spyOn(eviction, "executeFileEviction").mockImplementation((journal, input) => execute(journal, input, { sources: [
@@ -47,18 +51,18 @@ test.each([false,true])("book pressure survives restart with returning demand: %
   await using f = await fixture();
   const {book,item,version,file,link} = await addEdition(f);
   const tick = () => operationDispatcher({...f.context,retentionAdapters:f.adapters})();
-  const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
   f.adapters.afterCheckpoint = name=>{if(name==="file-staged") throw new Error("interrupted");};
   await expect(tick()).rejects.toThrow("interrupted");
   await f.reopen();
   expect(f.repo.retention.journal.selection(item)).toBeNull();
-  expect(bookViewEntries(f.repo,f.settings.libraryRoot)).toHaveLength(0);
+  expect(bookViewEntries(forBookViewEntries(f.repo),f.settings.libraryRoot)).toHaveLength(0);
   expect(()=>f.repo.catalog.deleteBook(book.id)).toThrow("cleanup");
   if (returning) f.repo.catalog.recordRequest(book.id,f.user.id);
   delete f.adapters.afterCheckpoint;
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   await tick();
-  expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
+  expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   expect(f.repo.retention.journal.selection(item)?.version).toBe(returning?version:undefined);
   expect(await Bun.file(file).exists()).toBe(returning);
   expect(await Bun.file(link).exists()).toBe(returning);
@@ -82,13 +86,13 @@ test("a returning request cannot restore a version that changed movie identity",
   await using f = await fixture();
   const first = await f.add(1), other = await f.add(2);
   const targetId = first.requested.targetId;
-  const queued = await queueMovieEviction(f.repo,{targetId,expectedRevision:1,reason:"Check restore"},f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo),{targetId,expectedRevision:1,reason:"Check restore"},f.adapters);
   f.repo.movies.request(f.user.id,first.movie,defaultVideoQualityPolicy);
   f.db.run("UPDATE movie_version_keys SET movie_id=? WHERE id=?",
     [f.repo.movies.target(other.requested.targetId)!.movie_id,first.versionId]);
   const revision = f.repo.movies.target(targetId)!.revision;
   const {plan} = f.repo.retention.eviction(queued.evictionId)!;
-  expect(() => f.repo.transaction(() => f.repo.retention.removals.finish(plan.id,{
+  expect(() => f.repo.jobs.transaction(() => f.repo.retention.removals.finish(plan.id,{
     outcome:"superseded",present:[first.fileId],absent:[],restore:files => f.repo.retention.restoreMovie(plan,files),
   }))).toThrow("Incomplete publication links");
   expect(f.repo.movies.target(targetId)).toMatchObject({revision,active_version_id:null});
@@ -99,10 +103,10 @@ test("a returning request cannot restore a version that changed movie identity",
 test("movie cleanup protects the view while a library rebuild is queued", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
-  const rebuild = f.repo.createJob({ type: "movie_reconcile" });
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
+  const rebuild = f.repo.jobs.createJob({ type: "movie_reconcile" });
   expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/library/);
-  setJob(f.repo, rebuild.id, { status: "succeeded" });
+  setJob(f.repo.jobs, rebuild.id, { status: "succeeded" });
   f.repo.retention.assertEviction(queued.evictionId);
 });
 
@@ -117,20 +121,20 @@ test("movie preview checks current claims instead of counting past searches", as
       WHERE id > ${movie.acquisition.id};
     INSERT INTO lifecycle_acquisition_items(acquisition_id,item_id)
       SELECT 'movie:' || id,'movie:' || target_id FROM movie_attempt_keys WHERE id > ${movie.acquisition.id}`);
-  expect((await inspectRetentionCandidate(f.repo, targetId, f.adapters)).candidate.eligible).toBe(true);
+  expect((await inspectRetentionCandidate(forInspectRetentionCandidate(f.repo), targetId, f.adapters)).candidate.eligible).toBe(true);
   new AttemptStore(f.db).start({ id: "independent", reason: "repair",
     createdAt: new Date().toISOString(), itemIds: ["movie:" + targetId] });
-  expect((await inspectRetentionCandidate(f.repo, targetId, f.adapters)).candidate.blockers).toContain("active-acquisitions");
+  expect((await inspectRetentionCandidate(forInspectRetentionCandidate(f.repo), targetId, f.adapters)).candidate.blockers).toContain("active-acquisitions");
 });
 
 for (const conflict of ["retry", "unlinked", "item"] as const) test(`movie cleanup rechecks acquisition ownership: ${conflict}`, async () => {
   await using f = await fixture();
   const movie = await f.add(1);
   const targetId = movie.requested.targetId;
-  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
   f.repo.retention.assertEviction(queued.evictionId);
   const job = movie.acquisition.job_id!;
-  if (conflict === "retry") setJob(f.repo, job, { status: "queued" });
+  if (conflict === "retry") setJob(f.repo.jobs, job, { status: "queued" });
   if (conflict === "unlinked") f.db.run("DELETE FROM job_executions WHERE job_id=?", [job]);
   if (conflict === "item") new AttemptStore(f.db).start({ id: "independent", reason: "repair",
     createdAt: new Date().toISOString(), itemIds: ["movie:" + targetId] });
@@ -141,14 +145,14 @@ for (const conflict of ["retry", "unlinked", "item"] as const) test(`movie clean
 for (const late of [false, true]) test(`movie cleanup protects an unprojected version (late=${late})`, async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
-  const queued = late && await queueMovieEviction(f.repo, {
+  expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(true);
+  const queued = late && await queueMovieEviction(forQueueMovieEviction(f.repo), {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Shared file test",
   }, f.adapters);
   publishSharedVersion(f.db, movie.fileId);
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   if (queued) expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/shared/);
-  else expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
+  else expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(false);
   expect((await fs.stat(movie.canonical)).size).toBe(5000);
 });
 
@@ -157,7 +161,7 @@ test("movie eviction without compatibility views rejects an unmapped active vers
   const movie = await f.add(1), targetId = movie.requested.targetId;
   expect(f.db.query(`SELECT name FROM sqlite_schema
     WHERE name IN ('movie_targets','tv_targets','tv_active_episodes')`).all()).toEqual([]);
-  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Check selection" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId, expectedRevision: 1, reason: "Check selection" }, f.adapters);
   f.repo.retention.assertEviction(queued.evictionId);
   const item = "movie:" + targetId;
   f.db.run("INSERT INTO lifecycle_versions(id,created_at) VALUES('movie:999',datetime('now'))");
@@ -171,7 +175,7 @@ test("movie eviction without compatibility views rejects an unmapped active vers
 test("a movie claim without a catalog policy key still blocks deletion of the selected version", async () => {
   await using f = await fixture();
   const movie = await f.add(1), targetId = movie.requested.targetId;
-  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Check reuse" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId, expectedRevision: 1, reason: "Check reuse" }, f.adapters);
   f.db.run(`INSERT INTO lifecycle_items(id,work_id,format,policy_key)
     SELECT 'movie:999',work_id,format,'other' FROM lifecycle_items WHERE id=?`, ["movie:" + targetId]);
   const version = "movie:" + movie.versionId;
@@ -187,7 +191,7 @@ test("a movie claim without a catalog policy key still blocks deletion of the se
 test("movie retention fingerprints scoped file metadata during inspection", async () => {
   await using f = await fixture();
   const movie = await f.add(1), other = await f.add(2);
-  const inspect = (id: string) => inspectRetentionCandidate(f.repo, movie.requested.targetId, {
+  const inspect = (id: string) => inspectRetentionCandidate(forInspectRetentionCandidate(f.repo), movie.requested.targetId, {
     ...f.adapters, watchHistory: async input => {
       f.db.run("UPDATE managed_content_file_keys SET probe_json='{\"changed\":true}' WHERE id=?", [id]);
       return f.adapters.watchHistory!(input);
@@ -202,7 +206,7 @@ test("movie retention fingerprints scoped file metadata during inspection", asyn
 for (const missing of ["key", "inventory", "membership"]) test(`movie retention blocks a missing multipart ${missing}`, async () => {
   await using f = await fixture();
   const movie = await f.add(1, 1, 180, 2);
-  const inspect = () => inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
+  const inspect = () => inspectRetentionCandidate(forInspectRetentionCandidate(f.repo), movie.requested.targetId, f.adapters);
   expect((await inspect()).candidate.eligible).toBe(true);
   f.db.exec("PRAGMA foreign_keys=OFF");
   if (missing === "key") f.db.run("DELETE FROM managed_content_file_keys WHERE id=?", [movie.fileId]);
@@ -216,7 +220,7 @@ for (const missing of ["key", "inventory", "membership"]) test(`movie retention 
 test("retention protects a movie used by an additional seed", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
+  expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(true);
   const extra = new TorrentRecordsRepo(f.db).reserve({ clientId, nativeId: "f".repeat(40) },
     { rootId: "movies", relativePath: "extra" }, "extra");
   f.db.transaction(() => {
@@ -224,7 +228,7 @@ test("retention protects a movie used by an additional seed", async () => {
       [{key:movie.fileId,id:"managed:" + movie.fileId,mayArriveLater:true}]);
   })();
   expect(f.db.query("SELECT file_id FROM lifecycle_seed_consumers").values()).toEqual([[movie.fileId]]);
-  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
+  expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(false);
 });
 
 test("unrelated file references do not exhaust the budget; a new consumer still blocks removal", async () => {
@@ -233,15 +237,15 @@ test("unrelated file references do not exhaust the budget; a new consumer still 
   f.db.exec(`CREATE TABLE extra_consumer(file_id TEXT);
     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5100)
       INSERT INTO extra_consumer SELECT 'other-' || i FROM n`);
-  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
+  expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(true);
   f.db.run("INSERT INTO extra_consumer VALUES(?)", [movie.fileId]);
-  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
+  expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(false);
 });
 
 test("retention preview is dry-run and healthy pressure loops do no candidate or provider work", async () => {
   await using f = await fixture();
   const movie = await f.add(1), before = f.db.query("SELECT total_changes() AS n").get();
-  const preview = await previewRetention(f.repo, f.adapters);
+  const preview = await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters);
   expect(retentionPreviewSchema.parse(preview)).toEqual(preview);
   expect(preview.candidates[0]).toMatchObject({ eligible: true, targetId: movie.requested.targetId });
   expect(preview.candidates[0]!.reclaimableBytes).toBe((await fs.stat(movie.canonical)).blocks * 512);
@@ -249,7 +253,7 @@ test("retention preview is dry-run and healthy pressure loops do no candidate or
   expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
   f.setAvailable(DEFAULT_RETENTION_POLICY.minimumFreeBytes + 1);
-  const job = f.repo.createJob({ type: "retention_cleanup", payload: {} });
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup", payload: {} });
   const calls = f.watchCalls, rpc = f.rpcCalls.length;
   let changes: unknown;
   await runCleanup(f.repo, job.id, f.adapters, undefined, {
@@ -264,12 +268,12 @@ test("retention preview is dry-run and healthy pressure loops do no candidate or
 test.each(["movie", "tv"])("shared disk chooses only the less popular %s and leaves the other format alone", async winner => {
   await using f = await fixture();
   const movie = await f.add(1, 2, 120);
-  const settings = f.repo.getSettings();
+  const settings = f.repo.settings.ensureSettings();
   settings.tv.managedRoot = path.join(f.root, "tv");
   settings.tv.plexViewPath = "/fixture/tv";
   settings.tv.plexSectionId = "3";
-  f.repo.updateSettings(settings);
-  await prepareVideoStorage(f.repo, path.join(settings.tv.managedRoot, "objects"));
+  f.repo.settings.updateSettings(settings);
+  await prepareVideoStorage(forStateWrite(f.repo), path.join(settings.tv.managedRoot, "objects"));
   const scope = pressureSeason(f.repo, f.user, 7);
   const audit = spyOn(TvRetentionService.prototype, "audit").mockResolvedValue({
     season: scope, eligible: true, planReclaimableBytes: 8192, revision: "b".repeat(64),
@@ -278,7 +282,7 @@ test.each(["movie", "tv"])("shared disk chooses only the less popular %s and lea
   } as unknown as TvRetentionAudit);
   const evict = spyOn(TvRetentionService.prototype, "evict").mockResolvedValue({ status: "queued", evictionId: randomUUID(), jobId: 99, blockers: [] });
   try {
-    const job = f.repo.createJob({ type: "retention_cleanup" });
+    const job = f.repo.jobs.createJob({ type: "retention_cleanup" });
     await runCleanup(f.repo, job.id, f.adapters, { observeDisk: f.adapters.observeDisk });
     expect(audit).toHaveBeenCalledTimes(1);
     expect(evict).toHaveBeenCalledTimes(winner === "tv" ? 1 : 0);
@@ -293,8 +297,8 @@ test.each(["movie", "tv"])("shared disk chooses only the less popular %s and lea
 test("pressure leaves test requests to their seed-time retirement policy", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  f.repo.transaction(() => f.repo.testRequests.mark("movie", movie.requested.targetId, movie.requested.requestId, f.user.id));
-  const job = f.repo.createJob({ type: "retention_cleanup" });
+  f.repo.jobs.transaction(() => f.repo.testRequests.mark("movie", movie.requested.targetId, movie.requested.requestId, f.user.id));
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup" });
   await runCleanup(f.repo, job.id, f.adapters);
   expect(f.repo.retention.evictions(job.id)).toEqual([]);
   expect(f.repo.retention.get(movie.key)?.desiredPresence).toBe("present");
@@ -303,7 +307,7 @@ test("pressure leaves test requests to their seed-time retirement policy", async
 test("eviction intent, selection retirement and outbox roll back together on enqueue failure", async () => {
   await using f = await fixture(); const movie = await f.add(1);
   f.db.exec("CREATE TRIGGER reject_retention_job BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'fixture outbox unavailable'); END");
-  await expect(queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("outbox unavailable");
+  await expect(queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("outbox unavailable");
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", revision: 1 });
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
   expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_evictions").get()).toEqual({ n: 0 });
@@ -314,7 +318,7 @@ test("pressure ranks inspected low-watch/old-watch targets, preserves seeds and 
   await using f = await fixture();
   const popular = await f.add(1, 8, 300), newer = await f.add(2, 1, 90), oldest = await f.add(3, 1, 300);
   f.adapters.afterCheckpoint = async (name) => { if (name === "file-unlinked") f.setAvailable(DEFAULT_RETENTION_POLICY.minimumFreeBytes + 123); };
-  const job = f.repo.createJob({ type: "retention_cleanup", payload: {} });
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup", payload: {} });
   await runCleanup(f.repo, job.id, f.adapters);
   const plans = f.repo.retention.evictions(job.id);
   expect(plans).toHaveLength(1); expect(plans[0]!.plan.targetId).toBe(oldest.requested.targetId);
@@ -340,17 +344,17 @@ test.each(["fresh", "untracked", "unwatched", "unknown-watch", "active-playback"
   if (kind === "unknown-allocation") f.adapters.reclaimableAllocation = async () => null;
   if (kind === "seed-unverified") f.torrents.clear();
   if (kind === "hardlink") await fs.link(movie.canonical, path.join(f.root, "foreign-link.mkv"));
-  if (kind === "active-acquisition") queueMovieAcquisition(f.repo, movie.requested.targetId, "upgrade");
-  const inspected = await inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
+  if (kind === "active-acquisition") queueMovieAcquisition(forMovieAdmission(f.repo), movie.requested.targetId, "upgrade");
+  const inspected = await inspectRetentionCandidate(forInspectRetentionCandidate(f.repo), movie.requested.targetId, f.adapters);
   expect(inspected.candidate.eligible).toBe(false);
-  await expect(queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("blocked");
+  await expect(queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("blocked");
   expect((await fs.stat(movie.canonical)).size).toBe(5000);
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
 });
 
 test.each(["re-request", "replacement", "sharing", "playback"])("fresh %s after intent retirement fences execution without claiming missing bytes", async (kind) => {
   await using f = await fixture(); const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters);
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "evicted", actualPresence: "unknown" });
   f.adapters.afterCheckpoint = async (name) => {
     if (name !== "view-retired") return;
@@ -373,7 +377,7 @@ test.each(["re-request", "replacement", "sharing", "playback"])("fresh %s after 
 
 test.each(["staging-created", "staging-initialized", "view-retired", "file-staged", "file-unlinked"])("SQLite worker restart recovers eviction after %s without deleting seed storage or replaying intent", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1, 1, 180, 2);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Crash acceptance" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Crash acceptance" }, f.adapters);
   f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId);
   let once = true;
   f.adapters.afterCheckpoint = async (name) => {
@@ -385,14 +389,14 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
   let runtime = await start();
   const until = async (status: "failed" | "succeeded") => {
     const deadline = Date.now() + 8000;
-    while (f.repo.getJob(queued.jobId)?.status !== status && Date.now() < deadline) { await runtime.reconcile(); await Bun.sleep(10); }
-    expect(f.repo.getJob(queued.jobId)?.status).toBe(status);
+    while (f.repo.jobs.getJob(queued.jobId)?.status !== status && Date.now() < deadline) { await runtime.reconcile(); await Bun.sleep(10); }
+    expect(f.repo.jobs.getJob(queued.jobId)?.status).toBe(status);
   };
   try {
     await until("failed");
-    expect(f.repo.listActivityJobs().some(job => job.status === "failed")).toBe(true);
+    expect(f.repo.jobs.listActivityJobs().some(job => job.status === "failed")).toBe(true);
     expect(f.repo.retention.get(movie.key)!.actualPresence).not.toBe("missing");
-    const runId = f.repo.getJobExecution(queued.jobId)!.run_id;
+    const runId = f.repo.jobs.getJobExecution(queued.jobId)!.run_id;
     const receipts = f.repo.operations.get(runId)?.state_json;
     expect(receipts).toBeTruthy();
     if (checkpoint.startsWith("staging-")) {
@@ -400,14 +404,14 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
       expect((await fs.readdir(f.contentRoot)).some((name) => name.startsWith(".podible-retention-init-"))).toBe(true);
     }
     await runtime.stop(); await f.reopen();
-    f.repo.retryJob(queued.jobId); runtime = await start(); await runtime.reconcile();
+    f.repo.jobs.retryJob(queued.jobId); runtime = await start(); await runtime.reconcile();
     await until("succeeded");
     expect(f.repo.retention.eviction(queued.evictionId)!.finishedAt).not.toBeNull();
     expect(f.repo.retention.evictions(queued.jobId)).toHaveLength(1);
     expect(f.repo.retention.events(movie.key).filter((event) => event.action === "evicted")).toHaveLength(1);
     expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "evicted", actualPresence: "missing" });
     for (const file of movie.files) await expect(fs.lstat(file.canonical)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(f.repo.getJobStatus(queued.jobId)).toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(queued.jobId)).toBe("succeeded");
     expect((await fs.stat(movie.seed)).size).toBe(5000);
     expect(f.repo.movies.version(movie.versionId)).not.toBeNull();
   } finally { await runtime.stop(); }
@@ -418,7 +422,7 @@ test("a stale cleanup cannot outlive newer shared demand across restart", async 
   const movie = await f.add(1);
   const targetId = movie.requested.targetId;
   const now = Date.now(), day = 86_400_000;
-  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Interrupted cleanup" },
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId, expectedRevision: 1, reason: "Interrupted cleanup" },
     { ...f.adapters, now: () => now - 45 * day });
   requestSharedItem(f.db, "movie:" + targetId, new Date(now - 40 * day).toISOString());
   await f.reopen();
@@ -433,13 +437,13 @@ test("fresh shared demand protects a movie before cleanup", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
   requestSharedItem(f.db, "movie:" + movie.requested.targetId);
-  const preview = await inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
+  const preview = await inspectRetentionCandidate(forInspectRetentionCandidate(f.repo), movie.requested.targetId, f.adapters);
   expect(preview.candidate.blockers).toContain("fresh-or-unknown-request");
 });
 
 for (const source of ["movie request", "shared demand"]) test.each(["file-staged", "file-unlinked"])(`new demand at %s restores proven bytes or preserves honest missing recovery (${source})`, async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand race" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand race" }, f.adapters);
   f.adapters.afterCheckpoint = async (name) => {
     if (name !== checkpoint) return;
     if (source === "shared demand") requestSharedItem(f.db, "movie:" + movie.requested.targetId);
@@ -460,7 +464,7 @@ for (const source of ["movie request", "shared demand"]) test.each(["file-staged
 
 test.each(["before-start", "between-proofs"])("new demand %s restores selection without deleting still-canonical members", async (boundary) => {
   await using f = await fixture(); const movie = await f.add(1, 1, 180, 2);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Proof demand race" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Proof demand race" }, f.adapters);
   if (boundary === "before-start") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
   let requested = false;
   const checkpoint = OperationStore.prototype.checkpoint;
@@ -483,8 +487,8 @@ test.each(["before-start", "between-proofs"])("new demand %s restores selection 
 
 test("cleanup without durable execution cannot commit eviction intent", async () => {
   await using f = await fixture(); const movie = await f.add(1);
-  const job = f.repo.createJob({ type: "retention_cleanup", payload: {} }), before = f.db.query("SELECT total_changes() AS n").get();
-  const binding = bindings(f.repo, { getSettings: () => f.repo.getSettings(), retentionAdapters: f.adapters })
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup", payload: {} }), before = f.db.query("SELECT total_changes() AS n").get();
+  const binding = bindings(f.repo.db, { getSettings: () => f.repo.settings.ensureSettings(), retentionAdapters: f.adapters })
     .find(binding => binding.kind === "retention_cleanup")!;
   expect(() => Reflect.apply(binding.select, undefined, [{ kind: job.type, jobId: job.id }, { job }]))
     .toThrow("Missing worker selection");
@@ -495,7 +499,7 @@ test("cleanup without durable execution cannot commit eviction intent", async ()
 
 test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-superseded"])("SQLite restart settles newer demand after %s", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand restart" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand restart" }, f.adapters);
   f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId);
   let interrupted = false;
   f.adapters.afterCheckpoint = async (name) => {
@@ -508,15 +512,15 @@ test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-super
   let runtime = await start();
   const until = async (status: "failed" | "succeeded") => {
     const deadline = Date.now() + 8000;
-    while (f.repo.getJob(queued.jobId)?.status !== status && Date.now() < deadline) { await runtime.reconcile(); await Bun.sleep(10); }
-    expect(f.repo.getJob(queued.jobId)?.status).toBe(status);
+    while (f.repo.jobs.getJob(queued.jobId)?.status !== status && Date.now() < deadline) { await runtime.reconcile(); await Bun.sleep(10); }
+    expect(f.repo.jobs.getJob(queued.jobId)?.status).toBe(status);
   };
   try {
     await until("failed");
-    expect(f.repo.getJob(queued.jobId)!.error).toBe("retention_cleanup-failed");
+    expect(f.repo.jobs.getJob(queued.jobId)!.error).toBe("retention_cleanup-failed");
     await runtime.stop(); await f.reopen();
     f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
-    f.repo.retryJob(queued.jobId); runtime = await start(); await until("succeeded");
+    f.repo.jobs.retryJob(queued.jobId); runtime = await start(); await until("succeeded");
     const present = checkpoint !== "file-unlinked";
     expect(f.repo.retention.eviction(queued.evictionId)!.result).toMatchObject({ outcome: "superseded" });
     expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", actualPresence: present ? "present" : "missing" });
@@ -538,7 +542,7 @@ test.each(["original", "same-size replacement"])("movie view repair after demand
   const link = path.join(f.roots.viewRoot, entry.relativePath);
   const target = await fs.readlink(link);
   const original = await fs.readFile(movie.canonical);
-  const { evictionId, jobId } = await queueMovieEviction(f.repo, {
+  const { evictionId, jobId } = await queueMovieEviction(forQueueMovieEviction(f.repo), {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Interrupted view repair",
   }, f.adapters);
   f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
@@ -551,7 +555,7 @@ test.each(["original", "same-size replacement"])("movie view repair after demand
   await expect(tick()).rejects.toBe(interruption);
   await f.reopen();
   delete f.adapters.afterCheckpoint;
-  expect(f.repo.getJobStatus(jobId)).toBe("failed");
+  expect(f.repo.jobs.getJobStatus(jobId)).toBe("failed");
   expect(f.repo.retention.eviction(evictionId)!.result).toMatchObject({
     outcome: "superseded", selectionRestored: true, present: [movie.fileId],
   });
@@ -562,10 +566,10 @@ test.each(["original", "same-size replacement"])("movie view repair after demand
     await fs.rename(movie.canonical, movie.canonical + ".original");
     await fs.writeFile(movie.canonical, foreign, { flag: "wx" });
   }
-  f.repo.retryJob(jobId);
+  f.repo.jobs.retryJob(jobId);
   if (kind === "original") {
     expect(await tick()).toBe(true);
-    expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(jobId)).toBe("succeeded");
     expect(await fs.readlink(link)).toBe(target);
   } else {
     const [retry] = await Promise.allSettled([tick()]);
@@ -574,7 +578,7 @@ test.each(["original", "same-size replacement"])("movie view repair after demand
       throw error;
     });
     expect(await fs.readFile(movie.canonical)).toEqual(foreign);
-    expect({ retry: retry.status, job: f.repo.getJobStatus(jobId), link: repaired })
+    expect({ retry: retry.status, job: f.repo.jobs.getJobStatus(jobId), link: repaired })
       .toEqual({ retry: "rejected", job: "failed", link: null });
   }
   expect(await fs.readFile(movie.seed)).toEqual(original);
@@ -582,7 +586,7 @@ test.each(["original", "same-size replacement"])("movie view repair after demand
 
 test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job restart resumes its existing plan after %s", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
-  const job = f.repo.createJob({ type: "retention_cleanup", payload: {}, maxAttempts: 1 });
+  const job = f.repo.jobs.createJob({ type: "retention_cleanup", payload: {}, maxAttempts: 1 });
   let interrupted = false;
   f.adapters.afterCheckpoint = async (name) => {
     if (name !== "intent-committed") expect(f.context.activeLocks?.has("*")).toBe(true);
@@ -593,16 +597,16 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
   let runtime = await start();
   const until = async (status: "failed" | "succeeded") => {
     const deadline = Date.now() + 8000;
-    while (f.repo.getJob(job.id)?.status !== status && Date.now() < deadline) { await runtime.reconcile(); await Bun.sleep(10); }
-    expect(f.repo.getJob(job.id)?.status).toBe(status);
+    while (f.repo.jobs.getJob(job.id)?.status !== status && Date.now() < deadline) { await runtime.reconcile(); await Bun.sleep(10); }
+    expect(f.repo.jobs.getJob(job.id)?.status).toBe(status);
   };
   try {
     await until("failed");
-    expect(f.repo.getJob(job.id)!.error).toBe("retention_cleanup-failed");
+    expect(f.repo.jobs.getJob(job.id)!.error).toBe("retention_cleanup-failed");
     const plan = f.repo.retention.evictions(job.id)[0]!;
     expect(plan).toBeDefined();
     await runtime.stop(); await f.reopen();
-    f.repo.retryJob(job.id); runtime = await start(); await until("succeeded");
+    f.repo.jobs.retryJob(job.id); runtime = await start(); await until("succeeded");
     expect(f.repo.retention.evictions(job.id)).toHaveLength(1);
     expect(f.repo.retention.eviction(plan.id)!.finishedAt).not.toBeNull();
     expect(f.repo.retention.events(movie.key).filter((event) => event.action === "evicted")).toHaveLength(1);
@@ -622,7 +626,7 @@ test("pressure stops on an unknown or changed device and measures once across a 
   await using f = await fixture();
   const movie = await f.add(1);
   const other = await f.add(2,3);
-  const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
   const observe = f.adapters.observeDisk!;
   let staged = false, removed = 0, changed = false, final = false;
   f.adapters.afterCheckpoint = async name => {
@@ -639,8 +643,8 @@ test("pressure stops on an unknown or changed device and measures once across a 
   const tick = () => operationDispatcher({...f.context,retentionAdapters:f.adapters})();
   const retry = async () => {
     await f.reopen();
-    expect(f.repo.getJobStatus(job.id)).toBe("failed");
-    f.repo.retryJob(job.id);
+    expect(f.repo.jobs.getJobStatus(job.id)).toBe("failed");
+    f.repo.jobs.retryJob(job.id);
   };
   await expect(tick()).rejects.toThrow("Cannot measure free space");
   expect(staged).toBe(true);
@@ -658,7 +662,7 @@ test("pressure stops on an unknown or changed device and measures once across a 
   await retry();
   final = true;
   expect(await tick()).toBe(true);
-  expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   expect(removed).toBe(1);
   const plans = f.repo.retention.evictions(job.id);
   expect(plans).toHaveLength(1);
@@ -670,7 +674,7 @@ test("pressure stops on an unknown or changed device and measures once across a 
 test.each(["canonical", "staged"])("movie eviction rejects a %s file reappearing during final disk observation", async kind => {
   await using f = await fixture();
   const movie = await f.add(1);
-  const { evictionId, jobId } = await queueMovieEviction(f.repo, {
+  const { evictionId, jobId } = await queueMovieEviction(forQueueMovieEviction(f.repo), {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Final absence check",
   }, f.adapters);
   const staged = path.join(f.contentRoot, ".podible-retention", `${evictionId}-${movie.fileId}.mkv`);
@@ -704,10 +708,10 @@ test.each(["canonical", "staged"])("movie eviction rejects a %s file reappearing
 test("movie eviction cannot publish staging after lease loss at staging-initialized", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  const { evictionId, jobId } = await queueMovieEviction(f.repo, {
+  const { evictionId, jobId } = await queueMovieEviction(forQueueMovieEviction(f.repo), {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Staging lease fence",
   }, f.adapters);
-  const runId = f.repo.getJobExecution(jobId)!.run_id;
+  const runId = f.repo.jobs.getJobExecution(jobId)!.run_id;
   f.adapters.afterCheckpoint = async name => {
     if (name === "staging-initialized") f.repo.operations.cancel(runId);
   };
@@ -720,14 +724,14 @@ test("movie eviction cannot publish staging after lease loss at staging-initiali
 
 test.each(["bytes", "inode", "hardlink", "proof", "missing-proof", "mount", "seed"])("staged %s corruption is blocked without unlink or false completion", async (kind) => {
   await using f = await fixture(); const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Corruption fence" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Corruption fence" }, f.adapters);
   f.adapters.afterCheckpoint = async (name) => { if (name === "file-staged") throw new Error("staged fixture interrupted"); };
   await expect(runCleanup(f.repo, queued.jobId, f.adapters)).rejects.toThrow("staged fixture interrupted");
   const staged = path.join(f.contentRoot, ".podible-retention", `${queued.evictionId}-${movie.fileId}.mkv`);
   if (kind === "bytes") await fs.writeFile(staged, Buffer.alloc(5000, 99));
   if (kind === "inode") { const original = await fs.readFile(staged); await fs.rename(staged, `${staged}.original`); await fs.writeFile(staged, original); }
   if (kind === "hardlink") await fs.link(staged, path.join(f.root, "foreign-link.mkv"));
-  const id = f.repo.getJobExecution(queued.jobId)!.run_id;
+  const id = f.repo.jobs.getJobExecution(queued.jobId)!.run_id;
   const state = JSON.parse(f.repo.operations.get(id)!.state_json!);
   const proof = `retention:${queued.evictionId}:proof:${movie.fileId}`;
   expect(state.proofs[proof]).toBeDefined();
@@ -747,7 +751,7 @@ test.each(["bytes", "inode", "hardlink", "proof", "missing-proof", "mount", "see
 test("supersession never overwrites a new canonical file or restores corrupted staging", async () => {
   for (const kind of ["canonical", "staged"]) {
     await using f = await fixture(); const movie = await f.add(1);
-    const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Restore conflict" }, f.adapters);
+    const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Restore conflict" }, f.adapters);
     const staged = path.join(f.contentRoot, ".podible-retention", `${queued.evictionId}-${movie.fileId}.mkv`);
     f.adapters.afterCheckpoint = async (name) => {
       if (name !== "file-staged") return;
@@ -765,7 +769,7 @@ test("supersession never overwrites a new canonical file or restores corrupted s
 test.each(["staged replacement", "owner swap", "lost lease"])("movie supersession stops after file-restored-linked: %s", async kind => {
   await using f = await fixture();
   const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, {
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Recovery ownership",
   }, f.adapters);
   const directory = path.join(f.contentRoot, ".podible-retention");
@@ -787,7 +791,7 @@ test.each(["staged replacement", "owner swap", "lost lease"])("movie supersessio
       await fs.writeFile(marker + ".new", otherOwner, { flag: "wx" });
       await fs.rename(marker + ".new", marker);
     } else {
-      f.repo.operations.cancel(f.repo.getJobExecution(queued.jobId)!.run_id);
+      f.repo.operations.cancel(f.repo.jobs.getJobExecution(queued.jobId)!.run_id);
     }
     injected = true;
   };
@@ -813,7 +817,7 @@ test.each(["staged replacement", "owner swap", "lost lease"])("movie supersessio
 
 test.each(["unmarked", "wrong-owner", "symlink"])("foreign %s staging is never adopted or removed", async (kind) => {
   await using f = await fixture(); const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Staging ownership" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Staging ownership" }, f.adapters);
   const staging = path.join(f.contentRoot, ".podible-retention");
   if (kind === "symlink") await fs.symlink(f.root, staging);
   else {
@@ -828,7 +832,7 @@ test.each(["unmarked", "wrong-owner", "symlink"])("foreign %s staging is never a
 
 test.each([1, 2, 3, 4])("request immediately before filesystem fence %d prevents stale destructive intent", async (boundary) => {
   await using f = await fixture(); const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Writer fence" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Writer fence" }, f.adapters);
   const original = RetentionRepo.prototype.withEvictionFence;
   let calls = 0;
   const fence = spyOn(RetentionRepo.prototype, "withEvictionFence").mockImplementation(function <T>(this: RetentionRepo, id: string, effect: () => T): T {
@@ -851,7 +855,7 @@ test.each([1, 2, 3, 4])("request immediately before filesystem fence %d prevents
 
 test("playback starting during final seed hashing is re-observed before unlink", async () => {
   await using f = await fixture(); const movie = await f.add(1);
-  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Playback freshness" }, f.adapters);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Playback freshness" }, f.adapters);
   let staged = false;
   f.adapters.afterCheckpoint = async (name) => { if (name === "file-staged") staged = true; };
   const original = RetentionService.prototype.seedEvidence;
@@ -874,21 +878,21 @@ for (const checkpoint of ["file-staged", "file-unlinked"]) {
     await using f = await fixture();
     const movie = await f.add(1);
     const files = [{ ...movie, bytes: await fs.readFile(movie.seed) }];
-    const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Restart test" }, f.adapters);
+    const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Restart test" }, f.adapters);
     const id = queued.jobId!;
     f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(id);
-    const tick = (repo: BooksRepo) => operationDispatcher({ repo, getSettings: () => repo.getSettings(),
+    const tick = (repo: TestStores) => operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(),
       retentionAdapters: f.adapters })();
     f.adapters.afterCheckpoint = async name => { if (name === checkpoint) throw new Error("interrupted"); };
     await expect(tick(f.repo)).rejects.toThrow("interrupted");
-    expect(f.repo.getJob(id)?.status).toBe("failed");
+    expect(f.repo.jobs.getJob(id)?.status).toBe("failed");
     await f.reopen();
     const repo = f.repo;
     delete f.adapters.afterCheckpoint;
-    repo.retryJob(id);
-    expect(() => repo.markJobCancelled(id)).toThrow("Maintenance");
+    repo.jobs.retryJob(id);
+    expect(() => repo.jobs.markJobCancelled(id)).toThrow("Maintenance");
     await tick(repo);
-    expect(repo.getJob(id)?.status).toBe("succeeded");
+    expect(repo.jobs.getJob(id)?.status).toBe("succeeded");
     for (const file of files) {
       expect(await Bun.file(file.canonical).exists()).toBe(false);
       expect(await fs.readFile(file.seed)).toEqual(file.bytes);

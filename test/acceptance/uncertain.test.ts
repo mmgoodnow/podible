@@ -1,8 +1,9 @@
+import { forTvAdmission } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
@@ -14,14 +15,14 @@ test("a lost movie or season add waits for the original folder across restarts",
     try {
       const root = join(s.root,"tv");
       const tv = fixtureServices(root);
-      const settings = s.repo.getSettings();
+      const settings = s.repo.settings.ensureSettings();
       settings.tv = {...settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
-      s.repo.updateSettings(settings);
+      s.repo.settings.updateSettings(settings);
       const keys = ["tvdb:201","tvdb:202"];
       const offer = kind === "movie" ? s.fixture.addOffer("film",1280) : tv.addPack("season",keys);
       const job = kind === "movie" ? s.enqueue("initial",4).job_id! :
-        queueTvSeasons(s.repo,s.repo.tv.request(s.user.id,catalog(),defaultVideoQualityPolicy,keys).requestId)[0]!.acquisition.job_id!;
-      const run = s.repo.getJobExecution(job)!.run_id;
+        queueTvSeasons(forTvAdmission(s.repo),s.repo.tv.request(s.user.id,catalog(),defaultVideoQualityPolicy,keys).requestId)[0]!.acquisition.job_id!;
+      const run = s.repo.jobs.getJobExecution(job)!.run_id;
       const {services,stats} = kind === "movie" ? s.fixture : tv;
       const {client} = services;
       const {ensureAdded,inspect} = client;
@@ -33,9 +34,9 @@ test("a lost movie or season add waits for the original folder across restarts",
       };
       const tick = async () => {
         using db = openDatabase(join(s.root,"app.sqlite"));
-        const repo = new BooksRepo(db);
+        const repo = testStores(db);
         db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
-        return await operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings(),tvServices:tv.services})();
+        return await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings(),tvServices:tv.services})();
       };
       await expect(tick()).rejects.toThrow("Lost add reply");
       const searches = stats.searches;
@@ -49,11 +50,11 @@ test("a lost movie or season add waits for the original folder across restarts",
       expect(observed).toEqual([offer.infoHash!]);
       expect(adds).toBe(1);
       client.inspect = inspect;
-      for (let i=0;i<10 && s.repo.getJobStatus(job)!=="succeeded";i++) {
+      for (let i=0;i<10 && s.repo.jobs.getJobStatus(job)!=="succeeded";i++) {
         s.repo.operations.signalTransfers();
         expect(await tick()).toBe(true);
       }
-      expect(s.repo.getJobStatus(job)).toBe("succeeded");
+      expect(s.repo.jobs.getJobStatus(job)).toBe("succeeded");
       expect(stats.searches).toBe(searches);
       expect(adds).toBe(1);
     } finally { await s.close(); }

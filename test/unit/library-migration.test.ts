@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { videoTarget, videoAttempt } from "../fixtures/current-inventory";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { fixtureFacts } from "../fixtures/movie-services";
@@ -118,7 +118,7 @@ test("coverage selects the real TMDB and unscoped TVDB IDs and counts distinct a
     INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES (1,'ep','{}','');
     INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES (1,1);
   `);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   videoTarget(db,"movie",1,1,"policy");
   videoAttempt(db,"movie",1,1);
   const film = repo.movies.recordVersion(1,fixtureFacts(),[{id:"film",relativePath:"film.mkv",sizeBytes:99,probe:{}}]);

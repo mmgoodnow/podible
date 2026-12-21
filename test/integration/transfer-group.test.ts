@@ -34,7 +34,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     if (scenario==="manual") expect(f.queue([0])).toMatchObject({idempotent:true,jobId:writer});
     if (scenario==="manual" || scenario==="withdrawn") expect(f.withdraw()).toBe(true);
     if (scenario==="exhausted") {
-      expect(f.repo.retryJob(writer)).toMatchObject({id:writer,status:"queued"});
+      expect(f.repo.jobs.retryJob(writer)).toMatchObject({id:writer,status:"queued"});
     } else f.expireBackoff(0);
     expect(await f.tick()).toBe(true);
     f.reopen();
@@ -42,7 +42,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
       expect(visible()).toBeUndefined();
       expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
     } else {
-      expect(f.repo.getJobStatus(writer)).toBe("succeeded");
+      expect(f.repo.jobs.getJobStatus(writer)).toBe("succeeded");
       expect(visible()).toBe(id);
       expect(f.repo.assets.reviews.get("book:"+id,"upgrade")).toMatchObject({status:"active"});
       expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE status='active'").values())
@@ -56,7 +56,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
 test.each(["redirect","duplicate"])("a job payload cannot %s a recorded destination", async mode => {
   using f = fixture();
   const {jobId} = await f.one(0,"manual");
-  const grant = f.repo.acquisitionParts.destination(f.job(0))!;
+  const grant = f.repo.jobs.acquisitionParts.destination(f.job(0))!;
   const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
   expect(f.db.run(`UPDATE jobs SET payload_json=json_set(payload_json,
     '$.manifestationId',?,'$.sequenceInManifestation',?) WHERE id=?`,
@@ -89,7 +89,7 @@ test.each(["redirect","missing assignment","reassigned during commit"])("a singl
   await expect(f.tick()).rejects.toThrow(failure==="reassigned during commit" ? "destination" : "Book source changed");
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
   if (failure === "reassigned during commit") {
-    expect(f.repo.acquisitionParts.destination(f.job(0))!.manifestationId).not.toBe(other.id);
+    expect(f.repo.jobs.acquisitionParts.destination(f.job(0))!.manifestationId).not.toBe(other.id);
     f.db.exec("DROP TRIGGER move_destination");
   }
   expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
@@ -124,7 +124,7 @@ test("one dispatcher turn observes three transfers and routes completed siblings
   const files = f.repo.assets.editions(f.book.id).ebook!.containers;
   expect(files.map(asset=>asset.id)).toEqual([0,1,2].map(i=>f.repo.assets.findAssetByProducer(writer,i)!.id));
   expect(files[1]!.id).toBe(middle.id);
-  expect(f.repo.getJobStatus(writer)).toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(writer)).toBe("succeeded");
   expect(f.client.adds).toEqual(f.hashes);
   expect(f.client.resumes).toEqual(f.hashes);
 });

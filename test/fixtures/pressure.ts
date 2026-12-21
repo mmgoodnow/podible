@@ -1,3 +1,4 @@
+import { forBookViewEntries, forMovieAdmission, forStateWrite } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { LostLease } from "../../src/runtime/lease";
@@ -11,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "./stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -27,16 +28,16 @@ export async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-execution-")));
   const databasePath = path.join(root, "app.sqlite");
   let db = openDatabase(databasePath);
-  let repo = new BooksRepo(db);
-  const settings = repo.getSettings();
+  let repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.movies.managedRoot = path.join(root, "movies");
   settings.movies.plexViewPath = "/fixture/movies";
   settings.movies.plexUrl = "https://plex.invalid";
   settings.movies.plexToken = "private-plex-secret";
   settings.movies.plexSectionId = "4";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const contentRoot = path.join(settings.movies.managedRoot, "objects");
-  await prepareVideoStorage(repo, contentRoot);
+  await prepareVideoStorage(forStateWrite(repo), contentRoot);
   const roots = { contentRoot, viewRoot: path.join(settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: settings.movies.plexViewPath };
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "retention-test", username: "viewer", isAdmin: true });
   const watches = new Map<number, { state: "watched" | "unwatched" | "unknown"; coverage: "global-all-users" | "unknown";
@@ -53,12 +54,12 @@ export async function fixture() {
       return { torrents: (args!.ids as string[]).map((hash) => torrents.get(hash)).filter(Boolean) };
     } } },
   };
-  const context: WorkerHost = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {} };
+  const context: WorkerHost = { get db() { return repo.db; }, getSettings: () => repo.settings.ensureSettings(), onLog() {} };
   const add = async (number: number, playCount = 1, viewedDaysAgo = 180, parts = 1) => {
     const movie = { tmdbId: number, title: `Owned movie ${number}`, originalTitle: `Owned movie ${number}`, year: 2020,
       overview: "Fixture", originalLanguage: "en", posterUrl: null, imdbId: null };
     const requested = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
-    const acquisition = queueMovieAcquisition(repo, requested.targetId, "initial").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial").acquisition;
     const files = [];
     for (let index = 0; index < parts; index++) {
       const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(contentRoot, relativePath);
@@ -70,7 +71,7 @@ export async function fixture() {
     const versionId = repo.movies.recordVersion(acquisition.id, facts,
       files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
     publishFixtureMovie(repo.movies, requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
-    setJob(repo, acquisition.job_id!, { status: "succeeded" });
+    setJob(repo.jobs, acquisition.job_id!, { status: "succeeded" });
     const key = { namespace: "movie-target", id: String(requested.targetId) };
     const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
     db.query("UPDATE retention_events SET created_at=? WHERE namespace=? AND resource_id=?").run(old, key.namespace, key.id);
@@ -95,7 +96,7 @@ export async function fixture() {
   return { root, roots, contentRoot, settings, user, context, adapters, add, watches, torrents, rpcCalls,
     get repo() { return repo; }, get db() { return db; }, get watchCalls() { return watchCalls; },
     setAvailable(value: number) { available = value; },
-    async reopen() { db.close(); db = openDatabase(databasePath); repo = new BooksRepo(db); },
+    async reopen() { db.close(); db = openDatabase(databasePath); repo = testStores(db); },
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
@@ -104,7 +105,7 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
   const {repo,settings} = f;
   const root = settings.libraryRoot = path.join(volume,"books");
   await fs.mkdir(root);
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const book = repo.catalog.createBook({title:"A volume",author:"An author",addedByUserId:f.user.id});
   const edition = repo.assets.addManifestation({bookId:book.id,kind:"ebook"});
   const source = path.join(volume,"import.epub");
@@ -113,8 +114,8 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
   await fs.unlink(source);
   repo.assets.addAsset({bookId:book.id,kind:"single",mime:"application/epub+zip",totalSize:5000,
     manifestationId:edition.id,files:[{path:file,size:5000,start:0,end:4999,durationMs:0,title:null}]});
-  await reconcileBookView(repo,root);
-  const link = path.join(root,bookViewEntries(repo,root)[0]!.relativePath);
+  await reconcileBookView(forBookViewEntries(repo),root);
+  const link = path.join(root,bookViewEntries(forBookViewEntries(repo),root)[0]!.relativePath);
   const item = "ebook:"+book.id, version = "book:"+edition.id;
   new LifecycleStore(f.db).accessed(item,version);
   f.adapters.now = ()=>Date.now()+91*86400000;
@@ -122,9 +123,9 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
 }
 
 // Domain-level retirement fault injection only. Job tests use the real dispatcher.
-export function claimMaintenance(repo: BooksRepo, jobId: number, signal?: AbortSignal) {
-  const job = repo.getJob(jobId)!;
-  const id = repo.getJobExecution(jobId)!.run_id;
+export function claimMaintenance(repo: TestStores, jobId: number, signal?: AbortSignal) {
+  const job = repo.jobs.getJob(jobId)!;
+  const id = repo.jobs.getJobExecution(jobId)!.run_id;
   if (job.type === "download" || jobPolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
   const claim = repo.operations.claim(job.type, { id, leaseMs: 60000, concurrency: 1 });
   if (!claim || claim.stage !== jobPolicy[job.type].stage) throw new Error("Maintenance claim unavailable");
@@ -134,7 +135,7 @@ export function claimMaintenance(repo: BooksRepo, jobId: number, signal?: AbortS
       if (expected !== jobId || !activeLocks.has("*")) throw Error("Missing global maintenance ownership");
       signal?.throwIfAborted();
       const row = owner.operations.get(id);
-      if (!row || row.lease !== claim.lease || row.due_ms <= Date.now() || owner.getJobExecution(jobId)?.run_id !== id)
+      if (!row || row.lease !== claim.lease || row.due_ms <= Date.now() || owner.jobs.getJobExecution(jobId)?.run_id !== id)
         throw new LostLease();
     };
     active(jobId);

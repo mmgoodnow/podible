@@ -1,26 +1,22 @@
-import type { AppSettings } from "@podible/application/settings-schema";
+import type { Database } from "bun:sqlite";
+import { settings } from "../../runtime/persistence/accounts";
+import { screenIssues } from "../../runtime/persistence/video";
 import { createScreenIssueAssessor, type Assess } from "../../issues/diagnosis";
 import { diagnosisPayload, processScreenIssueDiagnosisJob } from "../../issues/diagnosis-job";
-import type { ScreenIssuesRepo } from "../../issues/repo";
-import { bind, methods, provider } from "../binding";
+import { bind, provider } from "../binding";
 
-type Sources = {
-  screenIssues: Pick<ScreenIssuesRepo, "diagnosisInput" | "saveAssessment">;
-  readSettings(): AppSettings | null;
-};
-
-export function bindings(source: Sources, providers: { assessScreenIssue?: Assess }) {
+export function bindings(db: Database, providers: { assessScreenIssue?: Assess }) {
   return [
-    bind("screen_issue_diagnosis", processScreenIssueDiagnosisJob, turn => {
+    bind("screen_issue_diagnosis", processScreenIssueDiagnosisJob, (turn, jobs) => {
       const { reportId } = diagnosisPayload(turn.job.payload_json);
-      const issues = source.screenIssues;
-      const { diagnosisInput } = methods(issues, "diagnosisInput");
-      const agents = source.readSettings()?.agents;
+      const guard = jobs.writeFence(db);
+      const issues = screenIssues(db, guard);
+      const agents = settings(db, guard).readSettings()?.agents;
       const assess = providers.assessScreenIssue ?? (agents?.apiKey.trim()
         ? createScreenIssueAssessor({ apiKey: agents.apiKey, timeoutMs: agents.timeoutMs }) : undefined);
       return {
         dependencies: {
-          readInput: () => diagnosisInput(reportId),
+          readInput: () => issues.diagnosisInput(reportId),
           assertActive: turn.active,
           assess: assess && provider(turn, assess),
           // saveAssessment enters the scoped writer transaction itself.

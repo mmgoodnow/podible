@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BookReleases } from "../../src/library/book-releases";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "Atlas",
   mediaType: "ebook" as const, infoHash: "A".repeat(40), url: "fixture" };
@@ -10,10 +10,10 @@ const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "At
 test("reimports link to the original book acquisition", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
   const release = repo.bookReleases.create({...offer, bookId});
-  const imported = repo.createJob({ type:"import", releaseId:release.id,bookId });
+  const imported = repo.jobs.createJob({ type:"import", releaseId:release.id,bookId });
   expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([
     [imported.id,"book:" + release.id],
   ]);
@@ -23,7 +23,7 @@ test("reimports link to the original book acquisition", () => {
 test("failed releases project shared progress and preserve the offer key", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const bookId = new BooksRepo(db).catalog.createBook({title:"Atlas",author:"Author"}).id;
+  const bookId = testStores(db).catalog.createBook({title:"Atlas",author:"Author"}).id;
   const releases = new BookReleases(db, () => {});
   const created = releases.create({...offer, bookId});
   releases.setStatus(created.id, "failed", "unavailable");
@@ -48,7 +48,7 @@ test("failed releases project shared progress and preserve the offer key", () =>
 test("offer, shared attempt and progress use one guarded transaction", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const book = new BooksRepo(db).catalog.createBook({ title: "Atlas", author: "Author" });
+  const book = testStores(db).catalog.createBook({ title: "Atlas", author: "Author" });
   const input = { ...offer, bookId: book.id };
   let owned = true;
   const releases = new BookReleases(db, () => {

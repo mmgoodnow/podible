@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
+import { queueMovieAcquisition } from "../../src/movies/service";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
+import { fixtureMovie } from "../fixtures/movie-services";
+import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { AcquisitionEvents } from "../../src/runtime/acquisition-events";
 import { plexPublicationChanged, watchPlexCompletions } from "../../src/runtime/plex-completion";
@@ -78,18 +84,32 @@ test("native publications share one stream; reconnect wakes all but a timeline u
   const closed = Promise.withResolvers<void>();
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.movies.plexUrl = "http://plex";
   settings.movies.plexToken = "fixture";
   const ops = repo.operations;
-  for (const [id, source] of [["stale","plex:16"], ["movie","plex:15"], ["tv","plex:16"], ["pack","plex:16"]] as const) {
-    ops.enqueue(id, "fixture", "start", {});
-    const claim = ops.claim("fixture", {id, concurrency:1, leaseMs:30_000})!;
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "1", username: "viewer", isAdmin: false });
+  const movie = repo.movies.request(user.id, fixtureMovie, policy);
+  const entry = fixtureTvEntry();
+  for (const episode of entry.episodes) episode.airDate = "2020-01-01";
+  const tv = repo.tv.request(user.id, entry, policy, entry.episodes.slice(1).map(ep => ep.key));
+  const [stale, episode, ...pack] = tv.episodeIds;
+  const admit = (items: number[]) => queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial", items).acquisition;
+  const runs: string[] = [];
+  for (const acquisition of [
+    admit([stale!]), queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition,
+    admit([episode!]), admit(pack),
+  ]) {
+    const job = repo.jobs.getJob(acquisition.job_id!)!;
+    const id = repo.jobs.getJobExecution(job.id)!.run_id!;
+    runs.push(id);
+    const source = job.type === "movie_acquire" ? "plex:15" : "plex:16";
+    const claim = ops.claim(job.type, {id, concurrency:1, leaseMs:30_000})!;
     ops.advance(claim, () => ({to:"waiting", stage:"verify-publication", deadline:Date.now()+60_000, state:{source}}));
+    if (id === runs[0]) repo.jobs.markJobCancelled(job.id);
   }
-  ops.cancel("stale");
-  const runtime = createOperationRuntime({repo, getSettings:() => settings, onLog:() => closed.resolve()}, undefined,
+  const runtime = createOperationRuntime({db: repo.db, getSettings:() => settings, onLog:() => closed.resolve()}, undefined,
     (async (_url: URL) => {
       streams++;
       return new Response(events, { headers: { "Content-Type": "text/event-stream" } });
@@ -97,6 +117,6 @@ test("native publications share one stream; reconnect wakes all but a timeline u
   try {
     await closed.promise;
     expect(streams).toBe(1);
-    expect(["stale","movie","tv","pack"].map(id => ops.get(id)!.wake_seq)).toEqual([0,1,2,2]);
+    expect(runs.map(id => ops.get(id)!.wake_seq)).toEqual([0,1,2,2]);
   } finally { await runtime.stop(); }
 });

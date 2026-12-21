@@ -8,7 +8,7 @@ import { initializeApplication, openDatabase } from "../../src/db";
 import type { ItemServices } from "../../src/media/item-family";
 import { itemCommand, type Selection } from "@podible/application/item-command";
 import { historicalWriter } from "../fixtures/jobs";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { publicationSnapshot } from "../../src/worker/publish-versions";
 import { incumbents } from "../../src/worker/selection";
 import { albumClients } from "../fixtures/album";
@@ -29,7 +29,7 @@ const sources = parts.map(({release,transfer},i) => ({
 }));
 const stage = {acquisitionId,versionId,items,transferId:"transfer:z",releaseId:"release:z",sources};
 const writer = 1;
-function snapshot({itemJobs,acquisitionParts}:BooksRepo, id:string = acquisitionId, owner = writer) {
+function snapshot({itemJobs, jobs: { acquisitionParts }}:TestStores, id:string = acquisitionId, owner = writer) {
   const {store} = itemJobs;
   return publicationSnapshot({
     itemJobs:{versionFiles:itemJobs.versionFiles.bind(itemJobs),store:{versionSources:store.versionSources.bind(store)}},
@@ -38,17 +38,17 @@ function snapshot({itemJobs,acquisitionParts}:BooksRepo, id:string = acquisition
 }
 
 function stageChoice(db:Database, coverage = items) {
-  const repo = new BooksRepo(db);
-  repo.transaction(() => {
+  const repo = testStores(db);
+  repo.jobs.transaction(() => {
     linkPublisher(db);
     recordChoice(repo,acquisitionId,coverage);
   });
 }
 
-function recordChoice(repo:BooksRepo, acquisitionId:string, coverage = items) {
+function recordChoice(repo:TestStores, acquisitionId:string, coverage = items) {
   const versionId = "version:"+acquisitionId;
   const id = "choice:1:0";
-  const choice = repo.acquisitionParts!;
+  const choice = repo.jobs.acquisitionParts!;
   choice.start({id,owner:writer,offers:parts.map(p => p.release.id)});
   parts.forEach(({release,transfer},position) => choice.bind({
     id,writer,position,offer:release.id,release:release.id,transfer:transfer.id,
@@ -59,7 +59,7 @@ function recordChoice(repo:BooksRepo, acquisitionId:string, coverage = items) {
 
 function fixture(through = 1, tracks = ["track"]) {
   const db = openDatabase(":memory:");
-  const store = new BooksRepo(db).itemJobs.store;
+  const store = testStores(db).itemJobs.store;
   store.request({id:"request",userId:1,workId:"album",family:"album",
     items:tracks.map(id => ({id,format:"audio",policyKey:"standard"}))});
   store.begin({id:acquisitionId,reason:"initial",itemIds:tracks});
@@ -83,14 +83,14 @@ for (const timing of ["before","after"] as const) test("changed incumbent "+timi
   if (timing==="before") replace();
   initializeApplication(db);
   if (timing==="after") replace();
-  const store = new BooksRepo(db).itemJobs.store;
+  const store = testStores(db).itemJobs.store;
   expect(()=>store.activate(versionId,["track"])).toThrow("Selection changed during publication");
   expect(store.item("track")).toMatchObject({active:"other",staged:versionId});
 });
 
 test("a checkpoint cannot combine an attached release with another transfer from the same search", () => {
   using db = fixture();
-  const jobs = new BooksRepo(db).itemJobs;
+  const jobs = testStores(db).itemJobs;
   const crossed = {...parts[0]!, transfer:parts[1]!.transfer};
   expect(() => jobs.assertSelection(acquisitionId,crossed)).toThrow("Mismatched selection checkpoint");
   expect(() => jobs.assertPartPrefix(acquisitionId,[crossed],0)).toThrow("Mismatched selection checkpoint");
@@ -98,7 +98,7 @@ test("a checkpoint cannot combine an attached release with another transfer from
 
 test("restart never restores missing source pairs from event history", () => {
   using db = fixture();
-  const jobs = new BooksRepo(db).itemJobs;
+  const jobs = testStores(db).itemJobs;
   expect(db.run("DELETE FROM lifecycle_source_pairs WHERE transfer_id=?", [parts[1]!.transfer.id]).changes).toBe(1);
   const first = parts[0]!;
   const witness = JSON.stringify([acquisitionId,first.transfer.id,first.release.id]);
@@ -116,7 +116,7 @@ test("restart never restores missing source pairs from event history", () => {
 
 test("pending registration authenticates exactly the attached prefix without another decision", () => {
   using db = fixture(0);
-  const jobs = new BooksRepo(db).itemJobs;
+  const jobs = testStores(db).itemJobs;
   jobs.assertPartPrefix(acquisitionId,parts,0);
   for (const through of [-1,1,2,0.5])
     expect(() => jobs.assertPartPrefix(acquisitionId,parts,through)).toThrow("Mismatched selection checkpoint");
@@ -129,7 +129,7 @@ test("pending registration authenticates exactly the attached prefix without ano
 
 test.each([0,1])("an attached alternative cannot donate its release to part %i", index => {
   using db = fixture();
-  const store = new BooksRepo(db).itemJobs.store;
+  const store = testStores(db).itemJobs.store;
   const other = {acquisitionId,release:{id:"release:c",provider:"test",externalId:"c"},
     transfer:{id:"transfer:c",clientId:"test",nativeId:"c"}};
   store.attach(other);
@@ -146,7 +146,7 @@ test.each([0,1])("an attached alternative cannot donate its release to part %i",
 
 test("staging requires a complete disjoint file partition and rolls back all contributors on failure", () => {
   using db = fixture();
-  const store = new BooksRepo(db).itemJobs.store;
+  const store = testStores(db).itemJobs.store;
   const [first,second] = sources;
   for (const invalid of [[],[second!,first!],[first!],[first!,{...second!,fileIds:["a","z1"]}],
     [first!,{...second!,fileIds:["extra"]}],[first!,{...second!,releaseId:first!.releaseId}]])
@@ -164,7 +164,7 @@ test("staging requires a complete disjoint file partition and rolls back all con
 
 test("singleton checkpoints keep the original source object and seal", () => {
   using db = fixture(0);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   expect(db.query("SELECT 1 FROM lifecycle_events WHERE event='source-pair'").get()).toBeNull();
   repo.itemJobs.store.stage({...stage,sources:undefined});
   expect(() => snapshot(repo)).toThrow("Publication changed");
@@ -185,22 +185,22 @@ test("lost pairing evidence after staging blocks multipart recovery and activati
 type Publisher = Partial<Pick<ItemServices,"submitted"|"publish"|"retract"|"verify">>;
 
 function stagedJob(db:Database, multipart = true) {
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const {jobId,requestId} = repo.itemJobs.request(1,"album",{
     workId:"album",items:[{id:"track",format:"audio",policyKey:"standard"}],
   });
   expect(jobId).toBe(writer);
-  const command = itemCommand.parse(JSON.parse(repo.getJob(writer)!.payload_json!));
+  const command = itemCommand.parse(JSON.parse(repo.jobs.getJob(writer)!.payload_json!));
   const acquisitionId = command.id, versionId = "version:"+acquisitionId;
   const {store} = repo.itemJobs;
-  repo.transaction(()=>{
+  repo.jobs.transaction(()=>{
     for (const part of multipart ? parts : parts.slice(0,1)) store.attach({acquisitionId,...part});
     if (multipart) recordChoice(repo,acquisitionId);
     else store.stage({...stage,acquisitionId,versionId,sources:undefined});
   });
   const {seal,coverage} = snapshot(repo,acquisitionId);
   const baseline = incumbents(repo.itemJobs.scope(command,"reconcile"));
-  const runId = repo.getJobExecution(writer)!.run_id;
+  const runId = repo.jobs.getJobExecution(writer)!.run_id;
   // Seed the persisted checkpoint from before interruption, never a running claim.
   function checkpoint(sealed:boolean) {
     const receipt = sealed ? {v:4,versionId,baseline,seal} : {v:2,versionId,baseline};
@@ -211,7 +211,7 @@ function stagedJob(db:Database, multipart = true) {
   return {repo,acquisitionId,versionId,requestId,coverage,checkpoint,runId};
 }
 
-async function resume(repo:BooksRepo, publisher:Publisher) {
+async function resume(repo:TestStores, publisher:Publisher) {
   const root = mkdtempSync(join(tmpdir(),"multipart-"));
   try {
     const {services} = albumClients(root);
@@ -220,7 +220,7 @@ async function resume(repo:BooksRepo, publisher:Publisher) {
       workId:"album",items:[{id:"track",format:"audio",policyKey:"standard"}],
     })}));
     const unexpected = async ():Promise<never>=>{ throw Error("Unexpected publisher request"); };
-    return await tickJob({repo,getSettings:()=>repo.getSettings(),itemServices:{
+    return await tickJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),itemServices:{
       ...services,families,submitted:unexpected,publish:unexpected,verify:unexpected,retract:unexpected,...publisher,
     }},writer);
   } finally { rmSync(root,{recursive:true,force:true}); }
@@ -285,7 +285,7 @@ test("restart verifies ordered files against both pinned origins without resubmi
   const {acquisitionId,versionId,requestId,runId} = stagedJob(db);
   using reopened = Database.deserialize(db.serialize());
   reopened.exec("PRAGMA foreign_keys=ON");
-  const fresh = new BooksRepo(reopened);
+  const fresh = testStores(reopened);
   const jobs = fresh.itemJobs;
   expect(snapshot(fresh,acquisitionId).sources.map(part => part.source.key)).toEqual(["release:z","release:a"]);
   expect(jobs.registrationFiles("transfer:z").map(f => f.id).sort()).toEqual(["z1","z2"]);
@@ -305,7 +305,7 @@ test("restart verifies ordered files against both pinned origins without resubmi
   reopened.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready'",[runId]);
   await resume(fresh,publisher);
   expect(verified).toBe(2);
-  expect(fresh.getJob(writer)?.status).toBe("succeeded");
+  expect(fresh.jobs.getJob(writer)?.status).toBe("succeeded");
   expect(jobs.store.item("track").active).toBe(versionId);
   expect(reopened.query("SELECT publisher_id FROM lifecycle_publications WHERE item_id='track'").values())
     .toEqual([[acquisitionId]]);
@@ -332,7 +332,7 @@ test.each([
 ].map(entry => typeof entry === "string" ? [entry,entry] as const : [entry.name,entry.sql] as const))(
   "an incomplete selection cannot grant reuse or retirement: %s", (_,sql) => {
   using db = fixture();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const jobs = repo.itemJobs;
   stageChoice(db);
   jobs.store.activate(versionId,["track"]);
@@ -356,7 +356,7 @@ test("a different second transfer identity cannot inherit an earlier publication
 test.each(["before submit","on resume","during verification"])("a defective second part blocks activation %s", async phase => {
   using db = openDatabase(":memory:");
   const {repo} = stagedJob(db);
-  const block = () => repo.setJsonState("release-health:torrent:1", {
+  const block = () => repo.settings.setJsonState("release-health:torrent:1", {
     version:1,status:"confirmed-nuked",source:{id:1,clientId:"test",nativeId:"a",offerKey:""},
     reports:[{reportId:crypto.randomUUID(),reportedByUserId:1,reason:"Damaged",reportedAt:new Date().toISOString()}],
   });
@@ -380,7 +380,7 @@ test.each([
   "UPDATE lifecycle_version_origins SET transfer_id='transfer:z'",
 ])("broken second-part provenance cannot downgrade to a singleton: %s", damage => {
     using db = fixture();
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     stageChoice(db);
     const sql = damage+" WHERE part=1";
     if (damage.startsWith("UPDATE")) damageOrigin(db,sql);
@@ -391,7 +391,7 @@ test.each([
 
 test("an attached alternative is not an origin and cannot supply an extra unbound part", () => {
   using db = fixture();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const store = repo.itemJobs.store;
   const alternative = {release:{id:"other",provider:"test",externalId:"other"},
     transfer:{id:"other",clientId:"test",nativeId:"other"}};
@@ -410,11 +410,11 @@ test("an attached alternative is not an origin and cannot supply an extra unboun
 test("a reported part blocks only reuse of items that use its files", () => {
   const tracks = ["track","other"];
   using db = fixture(1,tracks);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const store = repo.itemJobs.store;
   stageChoice(db,[{itemId:"track",files:[file("z2"),file("z1")]},{itemId:"other",files:[file("a")]}]);
   store.activate(versionId,tracks);
-  repo.setJsonState("release-health:torrent:1", {
+  repo.settings.setJsonState("release-health:torrent:1", {
     version:1,status:"confirmed-nuked",source:{id:1,clientId:"test",nativeId:"a",offerKey:""},
     reports:[{reportId:crypto.randomUUID(),reportedByUserId:1,reason:"Damaged",reportedAt:new Date().toISOString()}],
   });
@@ -426,7 +426,7 @@ test("a reported part blocks only reuse of items that use its files", () => {
 test("two tracks can share a file but cannot name different sources for it", () => {
   const tracks = ["track","other"];
   using db = fixture(1,tracks);
-  const store = new BooksRepo(db).itemJobs.store;
+  const store = testStores(db).itemJobs.store;
   stageChoice(db,[...items,{itemId:"other",files:[file("a"),file("z1")]}]);
   store.activate(versionId,tracks);
   expect(store.reuseFiles(tracks).get("other")).toHaveLength(2);
@@ -436,12 +436,12 @@ test("two tracks can share a file but cannot name different sources for it", () 
   expect(()=>store.reuseFiles(tracks)).toThrow("Missing active files or origins");
   expect(()=>store.versionSources(versionId,acquisitionId)).toThrow("Unrelated staged source");
   store.withdraw("request",1);
-  expect(new BooksRepo(db).itemJobs.retirement.candidates("album")).toEqual([]);
+  expect(testStores(db).itemJobs.retirement.candidates("album")).toEqual([]);
 });
 
 test("a truncated file list cannot inherit an intact seal from surviving parts", () => {
   using db = fixture();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   stageChoice(db);
   db.run("DELETE FROM lifecycle_version_files WHERE file_id='z1'");
   expect(() => repo.itemJobs.store.versionSources(versionId,acquisitionId)).toThrow("staged source");
@@ -449,7 +449,7 @@ test("a truncated file list cannot inherit an intact seal from surviving parts",
 
 test("a multipart writer cannot claim a second item with no matching files even with a renewed reservation", () => {
   using db = fixture();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const store = repo.itemJobs.store;
   stageChoice(db);
   store.request({id:"another",userId:1,workId:"album",family:"album",

@@ -4,7 +4,7 @@ import { initializeApplication } from "../../src/db";
 import { indexerFailure } from "@podible/application/providers";
 import type { SearchResult } from "../../src/media/indexer-gateway";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
-import { BooksRepo } from "../../src/repo";
+import { storesForJobs, testStores } from "../fixtures/stores";
 
 const source = {
   name: "Fixture",
@@ -33,7 +33,7 @@ const release: SearchResult<"movie"> = {
 function setup() {
   const db = new Database(":memory:");
   initializeApplication(db);
-  return { db, repo: new BooksRepo(db) };
+  return { db, repo: testStores(db) };
 }
 
 test("feed and release identities survive credential/health changes without conflating providers or media", () => {
@@ -172,7 +172,7 @@ test("considerations are revision-scoped, transactional, and respect execution f
     const inbox = repo.releaseInbox;
     inbox.ensureFeed("one", "Fixture", "movie", now);
     const [id] = inbox.ingest("one", [release], now);
-    const job = repo.createJob({
+    const job = repo.jobs.createJob({
       type: "movie_feed_match",
       payload: { releaseIds: [id] },
     });
@@ -197,12 +197,12 @@ test("considerations are revision-scoped, transactional, and respect execution f
         "same causal dispatch",
       ),
     ).toThrow();
-    const nextSource = repo.createJob({
+    const nextSource = repo.jobs.createJob({
       type: "movie_feed_match",
       payload: { releaseIds: [id] },
     });
     expect(() =>
-      repo.transaction(() => {
+      repo.jobs.transaction(() => {
         inbox.consider(
           id!,
           "movie",
@@ -221,9 +221,9 @@ test("considerations are revision-scoped, transactional, and respect execution f
       inbox.consideredForDispatch(id!, "movie", 7, nextSource.id),
     ).toBeNull();
     expect(inbox.feed("one")!.head_key).toBeNull();
-    const fenced = repo.forExecution(() => {
+    const fenced = storesForJobs(repo.db, repo.jobs.guarded(() => {
       throw new Error("stale execution");
-    });
+    }));
     expect(() => fenced.releaseInbox.ingest("one", [release], now)).toThrow(
       "stale execution",
     );

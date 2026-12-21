@@ -1,3 +1,4 @@
+import { forBuildManifestationChapters, forTranscriptReads } from "../fixtures/inputs";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -18,13 +19,13 @@ import {
 } from "../../src/library/media";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
 import { selectPreferredEpubAsset } from "../../src/library/chapter-analysis";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import type { AssetRow, ManifestationRow } from "../../src/app-types";
 
-function setupRepo(): { db: Database; repo: BooksRepo } {
+function setupRepo(): { db: Database; repo: TestStores } {
   const db = new Database(":memory:");
   initializeApplication(db);
-  return { db, repo: new BooksRepo(db) };
+  return { db, repo: testStores(db) };
 }
 
 async function runCommand(command: string, args: string[]): Promise<void> {
@@ -323,7 +324,7 @@ describe("manifestation media", () => {
 
       const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
-      const chapters = await buildManifestationChapters(repo, target!.manifestation, target!.containers);
+      const chapters = await buildManifestationChapters(forBuildManifestationChapters(repo), target!.manifestation, target!.containers);
 
       expect(chapters?.chapters).toEqual([
         { startTime: 0, title: "Part One" },
@@ -354,7 +355,7 @@ describe("manifestation media", () => {
 
       const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
-      const chapters = await buildManifestationChapters(repo, target!.manifestation, target!.containers);
+      const chapters = await buildManifestationChapters(forBuildManifestationChapters(repo), target!.manifestation, target!.containers);
 
       expect(chapters?.chapters).toEqual([
         { startTime: 0, title: "Intro & Dedication" },
@@ -403,7 +404,7 @@ describe("manifestation media", () => {
       });
 
       const target = repo.assets.getManifestationWithContainers(audioManifestation.id);
-      const chapters = await buildManifestationChapters(repo, target!.manifestation, target!.containers);
+      const chapters = await buildManifestationChapters(forBuildManifestationChapters(repo), target!.manifestation, target!.containers);
 
       expect(chapters?.chapters).toEqual([
         { startTime: 0, title: "Opening credits" },
@@ -451,7 +452,7 @@ describe("manifestation media", () => {
 
       const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
-      const response = await streamAudioManifestation(new Request("http://localhost/stream"), repo, target!.manifestation, target!.containers);
+      const response = await streamAudioManifestation(new Request("http://localhost/stream"), forBuildManifestationChapters(repo), target!.manifestation, target!.containers);
       const text = new TextDecoder().decode(await response.arrayBuffer());
 
       expect(response.status).toBe(206);
@@ -517,7 +518,7 @@ describe("manifestation media", () => {
 
       const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
-      const response = await streamAudioManifestation(new Request("http://localhost/stream/m/1.m4a"), repo, target!.manifestation, target!.containers);
+      const response = await streamAudioManifestation(new Request("http://localhost/stream/m/1.m4a"), forBuildManifestationChapters(repo), target!.manifestation, target!.containers);
       const bytes = new Uint8Array(await response.arrayBuffer());
       const typeBox = new TextDecoder().decode(bytes.slice(4, 8));
 
@@ -539,14 +540,14 @@ describe("manifestation media", () => {
         const { asset, files } = target!.containers[0]!;
         const direct = await streamAudioAsset(new Request("http://localhost/stream", {
           headers: { Range: `bytes=${bytes.length - 32}-` },
-        }), repo, asset, files);
+        }), forTranscriptReads(repo), asset, files);
         expect(direct.status).toBe(206);
         expect(new Uint8Array(await direct.arrayBuffer())).toEqual(bytes.slice(-32));
       }
 
       const rangeResponse = await streamAudioManifestation(
         new Request("http://localhost/stream/m/1.m4a", { headers: { Range: "bytes=0-15" } }),
-        repo,
+        forBuildManifestationChapters(repo),
         target!.manifestation,
         target!.containers
       );

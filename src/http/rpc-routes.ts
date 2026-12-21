@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 
 import { handleRpcMethod, handleRpcRequest } from "../rpc";
-import type { RpcDispatcher } from "../runtime/rpc/dispatch";
+import type { RpcDispatcher } from "./rpc-context";
 import { setLogSuffix, type HttpEnv } from "./middleware";
 
 export function createRpcRoutes(forRequest: RpcDispatcher): Hono<HttpEnv> {

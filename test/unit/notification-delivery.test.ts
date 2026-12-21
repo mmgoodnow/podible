@@ -3,13 +3,13 @@ import { expect, mock, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { deliverNextNotification } from "../../src/notifications/delivery";
 import { smtpTransport, type SendSmtp } from "../../src/notifications/smtp";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings, parseSettings } from "@podible/application/settings";
 
 function fixture() {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
   const outbox = repo.notifications.delivery;
   const live = defaultSettings({ notifications: {
@@ -18,7 +18,7 @@ function fixture() {
     pushover: { enabled: true, lifecycleEnabled: true, apiToken: "fake", userKey: "owner" },
   } });
   let time = Date.parse("2026-01-01T00:00:00Z");
-  const enqueue = (id: number, email = true) => repo.transaction(() => {
+  const enqueue = (id: number, email = true) => repo.jobs.transaction(() => {
     outbox.enqueue(`movie:1:${id}`, { title: "Owner", message: "Ready" }, email ? [
       { id: `notice-${id}`, userId: user.id, title: "Movie", episode: null },
     ] : [], new Date(time).toISOString());
@@ -49,17 +49,17 @@ test("dry-run events and legacy recovery push settings never dispatch lifecycle 
   const f = fixture();
   try {
     const fetcher = mock(async () => { throw new Error("unexpected provider call"); });
-    f.repo.updateSettings({ ...f.live, notifications: { ...f.live.notifications, delivery: "dry-run" } });
+    f.repo.settings.updateSettings({ ...f.live, notifications: { ...f.live.notifications, delivery: "dry-run" } });
     f.enqueue(1);
     expect(f.states("event")).toEqual([{ mode: "dry-run" }]);
     expect(f.states("pending")).toEqual([]);
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(1); // Replaying the dry-run event after enabling live must not send it.
     expect(await deliverNextNotification(f.outbox, { fetcher, now: f.now })).toBeNull();
 
     const legacy = { notifications: { delivery: "live", pushover: { enabled: true, apiToken: "fake", userKey: "owner" } } };
-    f.repo.updateSettings(parseSettings(JSON.stringify(legacy)));
-    expect(f.repo.getSettings().notifications.pushover.lifecycleEnabled).toBe(false);
+    f.repo.settings.updateSettings(parseSettings(JSON.stringify(legacy)));
+    expect(f.repo.settings.ensureSettings().notifications.pushover.lifecycleEnabled).toBe(false);
     f.enqueue(2);
     expect(await deliverNextNotification(f.outbox, { fetcher, now: f.now })).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
@@ -70,7 +70,7 @@ test("email retries explicit temporary SMTP rejection with identical content, th
   const f = fixture();
   try {
     f.live.notifications.pushover.lifecycleEnabled = false;
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(1);
     const requests: Parameters<SendSmtp>[1][] = [];
     const smtp: SendSmtp = async (target, message) => {
@@ -98,7 +98,7 @@ test("neither email nor push resends after an interrupted delivery", async () =>
   const f = fixture();
   try {
     f.live.notifications.pushover.lifecycleEnabled = false;
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(1);
     const first = f.outbox.claim(f.now())!;
     expect(first.delivery.channel).toBe("email");
@@ -109,7 +109,7 @@ test("neither email nor push resends after an interrupted delivery", async () =>
     expect(f.states("done")).toContainEqual({ channel: "email", state: "unknown", attempts: 1, reason: "retry_window_closed" });
 
     f.live.notifications.pushover.lifecycleEnabled = true;
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(2, false);
     const push = f.outbox.claim(f.now())!;
     expect(push.delivery.channel).toBe("pushover");
@@ -123,7 +123,7 @@ test("email never retries a lost DATA reply", async () => {
   const f = fixture();
   try {
     f.live.notifications.pushover.lifecycleEnabled = false;
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(1);
     const smtp = mock(async () => { throw Object.assign(new Error("SMTP connection closed"), { code: "ECONNECTION", command: "DATA" }); });
     const tick = () => deliverNextNotification(f.outbox, { smtp, now: f.now });
@@ -138,7 +138,7 @@ test("email never retries a lost DATA reply", async () => {
 test("Pushover retries explicit rate limits but not an unconfirmed send", async () => {
   const f = fixture();
   try {
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(1, false);
     let calls = 0;
     const fetcher = async () => ++calls === 1
@@ -160,17 +160,17 @@ test("delivery checks current configuration, never retargets queued notices, and
   const f = fixture();
   try {
     f.live.notifications.pushover.lifecycleEnabled = false;
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(1);
     const smtp = mock(async () => { throw new Error("unexpected provider call"); });
     const tick = () => deliverNextNotification(f.outbox, { smtp, now: f.now });
     f.live.notifications.email.recipients = `${f.user.id}=new@example.test`;
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     expect(await tick()).toEqual({ state: "skipped", reason: "destination_changed" });
     f.enqueue(2);
-    f.repo.updateSettings({ ...f.live, notifications: { ...f.live.notifications, delivery: "dry-run" } });
+    f.repo.settings.updateSettings({ ...f.live, notifications: { ...f.live.notifications, delivery: "dry-run" } });
     expect(await tick()).toEqual({ state: "skipped", reason: "dry_run" });
-    f.repo.updateSettings(f.live);
+    f.repo.settings.updateSettings(f.live);
     f.enqueue(3);
     f.advance(12 * 60 * 60_000);
     expect(await tick()).toBeNull();

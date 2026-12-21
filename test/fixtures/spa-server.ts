@@ -1,3 +1,4 @@
+import { forMovieAdmission, forTorrentCache, forTvAdmission } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { seedJob, admittedJob } from "./jobs";
 import { manualSnatch } from "./snatch";
@@ -7,7 +8,7 @@ import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { Database } from "bun:sqlite";
 import { buildSessionCookie, createSessionToken, hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { createPodibleFetchHandler } from "../../src/http";
 import { AcquisitionEvents, acquisitionEventsPath, acquisitionTransferPath } from "../../src/runtime/acquisition-events";
 import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
@@ -37,15 +38,15 @@ const root = await fs.realpath(
 );
 const db = new Database(process.env.OPS_SCALE_FIXTURE ? path.join(root, "podible.sqlite") : ":memory:");
 initializeApplication(db);
-const repo = new BooksRepo(db);
-repo.ensureSettings();
-const settings = repo.getSettings();
+const repo = testStores(db);
+repo.settings.ensureSettings();
+const settings = repo.settings.ensureSettings();
 settings.movies = {
   ...settings.movies,
   managedRoot: root,
   plexViewPath: "/data/view",
 };
-repo.updateSettings(settings);
+repo.settings.updateSettings(settings);
 if (process.env.ADMIN_FIXTURE) {
   // Exercise a healthy-disk preview independently of the CI runner's free space.
   settings.retention.minimumFreeBytes = 0;
@@ -60,12 +61,12 @@ if (process.env.ADMIN_FIXTURE) {
   settings.movies.shadow.radarrApiKey = "admin-fixture-provider-secret";
   await fs.mkdir(settings.libraryRoot);
   await fs.mkdir(path.join(settings.movies.managedRoot,"objects"),{recursive:true});
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const servers = [
     { machineId: "fixture-mendel", name: "Mendel", product: "Plex Media Server", owned: true, sourceTitle: null },
     { machineId: "fixture-cyprus", name: "Cyprus", product: "Plex Media Server", owned: false, sourceTitle: "Fixture owner" },
   ];
-  repo.setJsonState("plex_server_devices", {
+  repo.settings.setJsonState("plex_server_devices", {
     ownerTokenHash: createHash("sha256").update(settings.auth.plex.ownerToken).digest("hex"),
     fetchedAtMs: Date.now(), servers: servers.map((server) => ({ ...server, accessToken: "admin-fixture-server-secret" })),
   });
@@ -92,10 +93,10 @@ if (process.env.ADMIN_FIXTURE) {
   const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "admin-browser-reader", username: "Fixture reader", displayName: "Actual Reader", isAdmin: false });
   repo.identity.createSession(viewer.id, hashSessionToken("admin-reader-fixture"), null, "browser");
   const activeBook = repo.catalog.createBook({ title: "Fixture Active Book", author: "Operational author" });
-  repo.createJob({ type: "acquire", bookId: activeBook.id, payload: { media: ["audio"] }, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
+  repo.jobs.createJob({ type: "acquire", bookId: activeBook.id, payload: { media: ["audio"] }, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
   const downloadBook = repo.catalog.createBook({ title: "Fixture Active Download", author: "Operational author" });
   const part = { provider: "Fixture provider", title: "Fixture audiobook", url: "https://provider.invalid/private-torrent" };
-  await getOrFetchCachedTorrentBytes(repo, part, { fetchBytes: async () => bookTorrentMetainfo("fixture.mp3") });
+  await getOrFetchCachedTorrentBytes(forTorrentCache(repo), part, { fetchBytes: async () => bookTorrentMetainfo("fixture.mp3") });
   const { release } = await manualSnatch(repo, settings, { ...part, bookId: downloadBook.id, mediaType: "audio" },
     { bookTorrentClient: new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads")) });
   const dispatch = "dispatch-selected-copies";
@@ -104,13 +105,13 @@ if (process.env.ADMIN_FIXTURE) {
   const claim = repo.operations.claim(dispatch, { leaseMs: 30000, concurrency: 1 })!;
   repo.operations.advance(claim, () => ({ to: "retry", at: Date.now(), reason: "reuse-enqueue-failed", limit: 1 }));
   const failedBook = repo.catalog.createBook({ title: "Fixture Import Failure", author: "Operational author" });
-  const failed = seedJob(repo, { type: "import", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
+  const failed = seedJob(repo.jobs, { type: "import", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
   db.query("UPDATE operations SET failure=?,failures=1 WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run("Invalid import from https://provider.invalid/?token=admin-fixture-provider-secret", failed.id);
   const delayedBook = repo.catalog.createBook({ title: "Fixture Automatic Retry", author: "Operational author" });
-  const delayed = repo.createJob({ type: "acquire", bookId: delayedBook.id, nextRunAt: new Date(Date.now() + 300_000).toISOString(), payload: { media: ["audio"] } });
+  const delayed = repo.jobs.createJob({ type: "acquire", bookId: delayedBook.id, nextRunAt: new Date(Date.now() + 300_000).toISOString(), payload: { media: ["audio"] } });
   db.query("UPDATE operations SET failure=?,failures=1 WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run("HTTP 429 cooldown from https://provider.invalid/?token=admin-fixture-provider-secret", delayed.id);
   const waiting = repo.movies.request(viewer.id, { ...fixtureMovie, tmdbId: 202, title: "Fixture Waiting For Offers" }, settings.movies.qualityPolicy);
-  const acquisition = admittedJob(repo, queueMovieAcquisition(repo, waiting.targetId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), waiting.targetId, "initial"), { status: "succeeded" }).acquisition;
   repo.movies.event(waiting.targetId, acquisition.id, "admin-browser-waiting", "waiting", "No suitable release yet; monitoring feed offers automatically");
   repo.movies.finishAcquisition(acquisition.id);
   repo.releaseInbox.ensureFeed("admin-fixture-feed", "Fixture provider", "movie", new Date().toISOString());
@@ -130,13 +131,13 @@ if (process.env.ADMIN_FIXTURE) {
   feed.recordSeed(feed.second, ["fixture-file"], "2026-11-14T20:02:00.000Z");
   const reuse = feed.recordSeed(feed.pending, []);
   repo.crossSeed.recordOutcome(reuse, { kind: "skipped", reason: "Fixture reuse skipped", at: new Date().toISOString() }, []);
-  const upgrade = seedJob(repo, { type: "acquire", bookId: feed.book, status: "succeeded", payload: { considerUpgrade: true } });
+  const upgrade = seedJob(repo.jobs, { type: "acquire", bookId: feed.book, status: "succeeded", payload: { considerUpgrade: true } });
   repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", upgrade.id, "Fixture upgrade candidate");
   repo.releaseInbox.ensureFeed("admin-fixture-gap", "History provider", "movie", new Date().toISOString());
   repo.releaseInbox.succeed("admin-fixture-gap", "fixture-head", "Earlier history could not be verified", new Date().toISOString());
   seedTransferMetricsFixture(repo, feed, downloadBook.id);
-  settings.movies.seerr.url = "http://seerr:5055"; repo.updateSettings(settings);
-  repo.setJsonState(tvSeerrMappingKey(seerrInstance(settings.movies.seerr.url)), [{ requestId: 734,
+  settings.movies.seerr.url = "http://seerr:5055"; repo.settings.updateSettings(settings);
+  repo.settings.setJsonState(tvSeerrMappingKey(seerrInstance(settings.movies.seerr.url)), [{ requestId: 734,
     title: "Tom and Jerry", tmdbId: 340782, tvdbId: 72860, approvedSeasons: [1, 2, 3], catalogSeasons: [0, 1940, 1950, 1960],
     reason: "Synthetic unresolved provider mapping", firstSeenAt: new Date().toISOString(), lastAttemptAt: new Date().toISOString() }]);
 }
@@ -144,7 +145,7 @@ if (process.env.SHADOW_FIXTURE) {
   settings.prowlarr={url:"https://fixture-prowlarr.invalid",apiKey:"fixture-private-key"};
   settings.movies.shadow.enabled = true;
   settings.movies.shadow.radarrUrl = "http://radarr:7878";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const now=new Date().toISOString();
   repo.releaseInbox.ensureFeed("rss-fixture","Fixture indexer","movie",now);
   repo.releaseInbox.succeed("rss-fixture","head","Earlier releases are outside the available feed history.",now);
@@ -160,9 +161,9 @@ if (process.env.TV_FIXTURE) {
   settings.tv = { ...settings.tv, sonarrUrl: "https://fixture-sonarr.invalid/sonarr", sonarrApiKey: "tv-fixture-sonarr-private",
     managedRoot: path.join(root, "tv-managed"), plexSectionId: "19", plexViewPath: "/fixture/plex/tv",
     pathMappings: [{ remoteRoot: "/tv-fixture", localRoot: root }] };
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const now = new Date().toISOString(), instance = seerrInstance(settings.movies.seerr.url);
-  repo.setJsonState(tvSeerrFeedKey(instance), { baselineId: 726, cursor: now });
+  repo.settings.setJsonState(tvSeerrFeedKey(instance), { baselineId: 726, cursor: now });
   const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-fixture-viewer", username: "TV viewer", isAdmin: false });
   repo.identity.createSession(owner.id, hashSessionToken("tv-reader-fixture"), null, "browser");
   const catalog: TvCatalogEntry = {
@@ -180,7 +181,7 @@ if (process.env.TV_FIXTURE) {
       episodes: catalog.episodes.map((episode, index) => ({ ...episode, key: `tvdb:${2001 + index}`, airDate: "2020-01-01",
         numbering: [{ scheme: "tvdb:aired", season: index + 1, episode: 1, absolute: null, source: "fixture:aired" }] })) };
     const withGaps = repo.tv.request(owner.id, missingCatalog, settings.movies.qualityPolicy, missingCatalog.episodes.map(ep => ep.key));
-    const batch = queueTvAcquisition(repo, withGaps.requestId, "initial", [withGaps.episodeIds[0]!]).acquisition;
+    const batch = queueTvAcquisition(forTvAdmission(repo), withGaps.requestId, "initial", [withGaps.episodeIds[0]!]).acquisition;
     const ref = { clientId: "transmission:11111111-1111-4111-8111-111111111111", nativeId: "a".repeat(40) };
     const location = { rootId: "tv", relativePath: "fixture-download" };
     const directory = path.join(settings.tv.managedRoot, "downloads", location.relativePath);
@@ -199,7 +200,7 @@ if (process.env.TV_FIXTURE) {
       message: null, observedAt: new Date().toISOString() });
     advanceTvFixture = gib => { downloadedGiB = gib; };
   }
-  const acquisition = admittedJob(repo, queueTvAcquisition(repo, native.requestId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), native.requestId, "initial"), { status: "succeeded" }).acquisition;
   const probe = { format: { duration: "1440" }, streams: [
     { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, color_transfer: "bt709" },
     { codec_type: "audio", tags: { language: "jpn" } },
@@ -223,7 +224,7 @@ if (process.env.TV_FIXTURE) {
     sonarr: { outcome: "blocked" as const, messages: ["Fixture Sonarr import blocked"] } };
   const captured = repo.tvShadow.capture(tvShadowInputSchema.parse({ observation, entry: repo.tv.entry(native.entryId)!, episodeIds: [native.episodeIds[1]!],
     policy: settings.movies.qualityPolicy, ...await observedFiles(observation, settings.tv.pathMappings) }));
-  const auditJob = seedJob(repo, { type: "tv_shadow_evaluate", payload: { caseId: captured.caseId }, status: "succeeded", idempotencyKey: "tv-browser-audit" });
+  const auditJob = seedJob(repo.jobs, { type: "tv_shadow_evaluate", payload: { caseId: captured.caseId }, status: "succeeded", idempotencyKey: "tv-browser-audit" });
   repo.tvShadow.attachJob(captured.caseId, auditJob.id);
   repo.tvShadow.finish(captured.caseId, auditJob.id, { decision: "import", reason: "Fixture independent episode and probe evidence agrees",
     files: [{ index: 0, name: "tv-audit.mkv", episodeIds: [native.episodeIds[1]!], facts,
@@ -235,8 +236,8 @@ let acquisitionEvents = new AcquisitionEvents();
 // These fixtures assert queued receipts. testWorker starts its own dispatch timer.
 const queueOnly = process.env.TV_FIXTURE || process.env.ADMIN_FIXTURE || process.env.AUTH_FIXTURE;
 const runtime = queueOnly ? null : await testWorker({
-    repo,
-    getSettings: () => repo.getSettings(),
+    db: repo.db,
+    getSettings: () => repo.settings.ensureSettings(),
     movieServices: fixture.services,
     movieShadowServices: { observe: async () => [], inspect: fixture.services.decider.inspect, probe: fixture.services.probe },
     indexerFeedSources: async () => [],
@@ -262,7 +263,7 @@ for (const [title, author] of [
   ["The Odyssey", "Homer"],
 ])
   repo.catalog.createBook({ title: title!, author: author! });
-const createHandler = () => createPodibleFetchHandler(repo, Date.now(), null, {
+const createHandler = () => createPodibleFetchHandler(repo.db, Date.now(), null, {
   movieServices: fixture.services,
   acquisitionEvents,
   acquisitionTransmission,

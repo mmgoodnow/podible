@@ -1,20 +1,20 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { storesForJobs, testStores } from "../fixtures/stores";
 
 test("cancellation fences chapter and transcript writes even when the store was obtained before cancellation", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Fixture", author: "Example" });
   const edition = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   const input = { manifestationId: edition.id, status: "succeeded" as const,
     algorithmVersion: "1", fingerprint: "saved", source: "fixture" };
   let cancelled = false;
-  const store = repo.forExecution(() => {
+  const store = storesForJobs(repo.db, repo.jobs.guarded(() => {
     if (cancelled) throw new Error("cancelled");
-  }).chapters;
+  })).chapters;
   store.saveTranscript(input);
   store.saveAnalysis(input);
   cancelled = true;
@@ -24,7 +24,7 @@ test("cancellation fences chapter and transcript writes even when the store was 
   expect(repo.chapters.analysis(edition.id)?.fingerprint).toBe("saved");
   expect(repo.chapters.transcript(edition.id)?.fingerprint).toBe("saved");
 
-  expect(() => repo.transaction(() => {
+  expect(() => repo.jobs.transaction(() => {
     repo.chapters.saveTranscript(late);
     repo.chapters.saveAnalysis(late);
     throw new Error("rollback");

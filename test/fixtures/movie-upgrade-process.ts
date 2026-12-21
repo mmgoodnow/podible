@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createPodibleFetchHandler } from "../../src/http";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { createFixtureMovieServices, fixtureFacts } from "./movie-services";
 
 export const upgradeServerViewRoot = "/fixture-plex/movies";
@@ -31,7 +31,7 @@ export function checkpointFile(root: string, name: string) {
 
 async function main(root: string) {
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const fixture = createFixtureMovieServices(root,"transmission:00000000-0000-4000-8000-000000000001");
   const offers = [
     fixture.addOffer("original", 1280),
@@ -149,7 +149,7 @@ async function main(root: string) {
     verifications.push({ accepted, paths });
     save();
     if (process.argv[3] === "sqlite") {
-      const job = repo.latestJobByType("movie_acquire");
+      const job = repo.jobs.latestJobByType("movie_acquire");
       if (job) await onCheckpoint(job.id, "plex-check");
     }
     return accepted;
@@ -161,7 +161,7 @@ async function main(root: string) {
   };
   const onCheckpoint = async (jobId: number, name: string) => {
     save();
-    const job = repo.getJob(jobId);
+    const job = repo.jobs.getJob(jobId);
     if (job?.type !== "movie_acquire" || !control().pauseAt.includes(name)) return;
     const { acquisitionId } = JSON.parse(job.payload_json!);
     if (repo.movies.acquisition(acquisitionId)?.reason !== "upgrade") return;
@@ -172,7 +172,7 @@ async function main(root: string) {
   };
   async function sqlite() {
     const { operationDispatcher } = await import("../../src/worker/operation-dispatcher");
-    const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), movieServices: fixture.services },
+    const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: fixture.services },
       { leaseMs: 500 });
     return {
       async reconcile() {
@@ -184,7 +184,7 @@ async function main(root: string) {
     };
   }
   const runtime = await sqlite();
-  const handler = createPodibleFetchHandler(repo, Date.now(), null, {
+  const handler = createPodibleFetchHandler(repo.db, Date.now(), null, {
     movieServices: fixture.services,
   });
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });

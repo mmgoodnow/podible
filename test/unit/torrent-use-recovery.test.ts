@@ -1,9 +1,10 @@
+import { forRegistration } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { downloadAddId, withRegistrationLock } from "../../src/media/torrent-use";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { commitRegistration } from "../../src/media/transfer-manager";
@@ -12,12 +13,12 @@ import { withExecutionEffects } from "../../src/runtime/execution-effects";
 function fixture() {
   const db = new Database(":memory:"); initializeApplication(db);
   const metainfo = bencode.encode({ info: { name: "sample", length: 1, "piece length": 16384, pieces: Buffer.alloc(20) } });
-  const repo = new BooksRepo(db), ref = { clientId: `transmission:${randomUUID()}`, infoHash: inspectMetainfo(metainfo).infoHash };
+  const repo = testStores(db), ref = { clientId: `transmission:${randomUUID()}`, infoHash: inspectMetainfo(metainfo).infoHash };
   const scope = { jobId: 1, runId: randomUUID(), stepName: "add", signal: new AbortController().signal };
   const users = () => repo.registrations.state(ref).users;
   const identity = { clientId: ref.clientId, nativeId: ref.infoHash };
-  function register(store: BooksRepo, sibling: number, add?: () => Promise<never>) {
-    return commitRegistration(store, {
+  function register(store: TestStores, sibling: number, add?: () => Promise<never>) {
+    return commitRegistration(forRegistration(store), {
       identity, operationId: downloadAddId(ref, "TV", sibling, "sample"),
       mode: "download", location: { rootId: "tv", relativePath: "sample" }, metainfo: () => metainfo,
       prior: add ? "fresh" : identity, requirePriorHold: true,
@@ -32,7 +33,7 @@ test("durable retries and a new repository instance reconcile the original admis
   const f = fixture();
   try {
     for (let index = 0; index < 130; index++) {
-      await expect(withExecutionEffects(f.scope, () => f.register(new BooksRepo(f.db), 1, async () => {
+      await expect(withExecutionEffects(f.scope, () => f.register(testStores(f.db), 1, async () => {
         throw new Error("uncertain engine acknowledgement");
       }))).rejects.toThrow("uncertain engine acknowledgement");
       expect(f.users()).toHaveLength(1);
@@ -47,17 +48,17 @@ test("an add can reconcile across checkpoints; a rolled-back binding or another 
   try {
     const begin = () => {
       const id = downloadAddId(f.ref, "TV", 17, "acquisition-17-1");
-      const token = f.repo.transaction(() => f.repo.registrations.admit(f.ref,id));
-      return () => f.repo.transaction(() => f.repo.registrations.release(f.ref,token));
+      const token = f.repo.jobs.transaction(() => f.repo.registrations.admit(f.ref,id));
+      return () => f.repo.jobs.transaction(() => f.repo.registrations.release(f.ref,token));
     };
     await withExecutionEffects(f.scope, begin);
     await withExecutionEffects({ ...f.scope, runId: randomUUID() }, () => begin()());
     expect(f.users()).toHaveLength(1);
     await withExecutionEffects({ ...f.scope, stepName: "adding" }, () => {
       const acknowledge = begin();
-      expect(() => f.repo.transaction(() => { acknowledge(); throw new Error("rollback"); })).toThrow("rollback");
+      expect(() => f.repo.jobs.transaction(() => { acknowledge(); throw new Error("rollback"); })).toThrow("rollback");
       expect(f.users()).toHaveLength(1);
-      f.repo.transaction(acknowledge);
+      f.repo.jobs.transaction(acknowledge);
     });
     expect(f.users()).toEqual([]);
   } finally { f.db.close(); }

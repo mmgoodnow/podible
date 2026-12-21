@@ -17,9 +17,9 @@ const torznab = startMockTorznab({
   ],
   torrents: { piranesi: torrent },
 });
-const settings = data.repo.getSettings();
+const settings = data.repo.settings.ensureSettings();
 settings.torznab = [{ name: "fixture", baseUrl: torznab.baseUrl }];
-data.repo.updateSettings(settings);
+data.repo.settings.updateSettings(settings);
 const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot);
 const originalFetch = globalThis.fetch;
 const picture = Buffer.from(
@@ -90,7 +90,7 @@ globalThis.fetch = Object.assign(
   },
   { preconnect: originalFetch.preconnect },
 );
-const handler = createPodibleFetchHandler(data.repo, Date.now(), null, { bookTorrentClient });
+const handler = createPodibleFetchHandler(data.repo.db, Date.now(), null, { bookTorrentClient });
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
 console.log(
   `BOOK_FIXTURE=${JSON.stringify({ url: server.url.href, bookId: data.book.id, failedBookId: data.failedBook.id, manifestationIds: data.manifestations.map((item) => item.id), importPath: data.audioPath })}`,
@@ -108,10 +108,10 @@ if (requestedImport) {
   const jobId = Number(requestedImport);
   assert.ok(Number.isSafeInteger(jobId) && jobId > 0);
   const { repo } = data;
-  const job = repo.getJob(jobId);
+  const job = repo.jobs.getJob(jobId);
   assert.ok(job?.type === "import" && job.book_id === data.book.id && job.status === "queued");
   assert.ok(job.release_id && repo.bookReleases.get(job.release_id)?.provider === "manual");
-  const execution = repo.getJobExecution(jobId);
+  const execution = repo.jobs.getJobExecution(jobId);
   assert.ok(execution);
   // Review and edition requests are also queued by this browser journey.
   // Schedule them later for this one admission, leaving live leases alone.
@@ -122,11 +122,11 @@ if (requestedImport) {
   ).all(execution.run_id, deferred);
   try {
     for (const row of siblings) db.run("UPDATE operations SET due_ms=? WHERE id=?", [deferred, row.id]);
-    await tickJob({ repo, getSettings: () => repo.getSettings(), bookTorrentClient }, jobId);
+    await tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), bookTorrentClient }, jobId);
   } finally {
     for (const row of siblings)
       db.run("UPDATE operations SET due_ms=? WHERE id=? AND due_ms=?", [row.due_ms, row.id, deferred]);
   }
-  assert.equal(repo.getJobStatus(jobId), "succeeded");
+  assert.equal(repo.jobs.getJobStatus(jobId), "succeeded");
   assert.equal(repo.bookReleases.get(job.release_id)?.status, "imported");
 }

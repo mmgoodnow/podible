@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { readHomeRecent } from "../../src/media/home-recent";
 import { publishRailMovie, publishRailTv } from "../fixtures/home-rails-data";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -9,7 +9,7 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
 test("recent rails use real publication dates, bounded SQL and no private pending data or writes", () => {
   using db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db); repo.ensureSettings();
+  const repo = testStores(db); repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "rails", username: "Reader", isAdmin: false });
   const newest = publishRailMovie(repo, db, user.id, 400, "Newly published", "2026-11-02T00:00:00Z");
   publishRailMovie(repo, db, user.id, 401, "Higher ID but older", "2025-01-01T00:00:00Z");
@@ -43,7 +43,7 @@ test("recent rails use real publication dates, bounded SQL and no private pendin
 });
 
 test("aired rail requires recent real dates and exact healthy selected episode coverage", () => {
-  using db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db); repo.ensureSettings();
+  using db = new Database(":memory:"); initializeApplication(db); const repo = testStores(db); repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-rails", username: "Reader", isAdmin: false });
   const selected = publishRailTv(repo, db, user.id, 800, "Recent selected episode", "2026-10-30T00:00:00Z", "2026-11-01");
   publishRailTv(repo, db, user.id, 801, "Future", "2026-10-30T00:00:00Z", "2099-01-01");
@@ -60,10 +60,10 @@ test("aired rail requires recent real dates and exact healthy selected episode c
 
 test("upcoming rail shows only the viewer's dated, unfulfilled requests in the next two weeks", () => {
   using db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db); repo.ensureSettings();
+  const repo = testStores(db); repo.settings.ensureSettings();
   const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "Viewer", isAdmin: false });
   const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "Other", isAdmin: false });
-  const policy = repo.getSettings().movies.qualityPolicy;
+  const policy = repo.settings.ensureSettings().movies.qualityPolicy;
   const movie = { ...fixtureMovie, releaseDate: "2026-11-06" };
   repo.movies.request(viewer.id, { ...movie, tmdbId: 101, title: "Upcoming movie" }, policy);
   repo.movies.request(other.id, { ...movie, tmdbId: 102, title: "Private movie" }, policy);

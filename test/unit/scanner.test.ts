@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite";
 import JSZip from "jszip";
 
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { scanBooks } from "../fixtures/library-worker";
 
 async function createMinimalEpub(filePath: string, text: string): Promise<void> {
@@ -80,7 +80,7 @@ describe("library scanner metadata hydration", () => {
 
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     try {
       const result = await scanBooks(db, repo, tmpRoot);
@@ -137,7 +137,7 @@ describe("library scanner metadata hydration", () => {
 
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     try {
       const result = await scanBooks(db, repo, tmpRoot);
@@ -183,7 +183,7 @@ describe("library scanner metadata hydration", () => {
 
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     try {
       const result = await scanBooks(db, repo, tmpRoot);

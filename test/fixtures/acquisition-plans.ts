@@ -1,6 +1,7 @@
 import { tickJob, type WorkerHost } from "./native-worker";
 import { spyOn } from "bun:test";
 import { OperationStore } from "../../src/db/operations";
+import { operations, startJobs } from "../../src/runtime/persistence/jobs";
 import type { JobRow } from "../../src/app-types";
 
 export function acquireMovie(ctx: WorkerHost, job: JobRow, movieServices: NonNullable<WorkerHost["movieServices"]>) {
@@ -13,13 +14,13 @@ export function acquireTv(ctx: WorkerHost, job: JobRow, tvServices: NonNullable<
 // Simulate prompt daemon notifications, not an alternative worker implementation.
 async function runScreen(ctx: WorkerHost, job: JobRow, kind: "movie_acquire" | "tv_acquire") {
   if (job.type !== kind) throw Error("Wrong screen job");
-  const ops = ctx.repo.operations;
-  const id = ctx.repo.getJobExecution(job.id)!.run_id;
+  const ops = operations(ctx.db);
+  const id = startJobs(ctx.db).getJobExecution(job.id)!.run_id;
   for (let turn = 0; turn < 50; turn++) {
     const row = ops.get(id)!;
     if (row.status === "waiting") ops.wake(id);
     if (row.status === "ready" && row.due_ms > Date.now())
-      ops["db"].run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready'", [id]);
+      ctx.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready'", [id]);
     await tickJob(ctx, job.id);
     const state = ops.get(id)!;
     if (state.status === "done") return "done" as const;
@@ -35,17 +36,17 @@ export async function processAcquireJob(ctx: WorkerHost, job: JobRow, interrupt?
 export async function processImportJob(ctx: WorkerHost, job: JobRow, interrupt?: "before-completion") {
   await runWriter(ctx,job,"import",interrupt);
   if (interrupt) return;
-  if (ctx.repo.getJobStatus(job.id) !== "succeeded") throw Error("Import did not complete");
+  if (startJobs(ctx.db).getJobStatus(job.id) !== "succeeded") throw Error("Import did not complete");
   return "done" as const;
 }
 async function runWriter(ctx:WorkerHost, job:JobRow, kind:"acquire"|"import", interrupt?:"before-completion") {
-  const id = ctx.repo.getJobExecution(job.id)?.run_id;
+  const id = startJobs(ctx.db).getJobExecution(job.id)?.run_id;
   if (!id || job.type !== kind) throw new Error("Expected a runnable acquisition");
   if (!interrupt) return tickJob(ctx, job.id);
   // Inject a lost acknowledgement inside the real fenced advance. Changing
   // status in SQL afterwards is too late: transitionWriter would already
   // have released the reservation that the redelivered writer needs.
-  const db = ctx.repo.operations["db"];
+  const db = ctx.db;
   const advance = OperationStore.prototype.advance;
   let interrupted = false;
   using fault = spyOn(OperationStore.prototype, "advance").mockImplementation(function(this: OperationStore, owner, apply) {
@@ -59,5 +60,5 @@ async function runWriter(ctx:WorkerHost, job:JobRow, kind:"acquire"|"import", in
     });
   });
   await tickJob(ctx, job.id);
-  if (!interrupted || ctx.repo.operations.get(id)?.status !== "ready") throw Error("Missing redelivery");
+  if (!interrupted || operations(db).get(id)?.status !== "ready") throw Error("Missing redelivery");
 }

@@ -18,7 +18,7 @@ export async function requestSync(sweep: Sweep) {
   using f = fixture();
   const { repo, host, settings } = f;
   Object.assign(settings.movies.seerr, { url: "https://seerr.invalid", apiKey: secret });
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const instance = seerrInstance(settings.movies.seerr.url);
   const polls: string[] = [];
   host.tvSyncServices = {
@@ -29,7 +29,7 @@ export async function requestSync(sweep: Sweep) {
     catalog: { resolveSeerr: unexpected }, enrich: unexpected,
   };
   await sweep.run(f, {
-    kind: "tv_sync", id: repo.createJob({ type: "tv_sync", payload: {} }).id, operation: syncTvRequests, input: {},
+    kind: "tv_sync", id: repo.jobs.createJob({ type: "tv_sync", payload: {} }).id, operation: syncTvRequests, input: {},
     grants: {
       log: fn, artwork: undefined, native: methods("requests", "cursor", "resolve", "assertCurrent", "extend", "advance"),
       bridge: { ...methods("feed", "latestId", "start", "request", "clear", "defer", "resolveSeerr", "priorEpisodes", "enrich", "admitApproved"),
@@ -42,13 +42,13 @@ export async function requestSync(sweep: Sweep) {
     },
   });
   expect(polls).toHaveLength(1);
-  expect(repo.getJsonState<object>(tvSeerrFeedKey(instance))).toEqual({ baselineId: 0, cursor: polls[0] });
+  expect(repo.settings.getJsonState<object>(tvSeerrFeedKey(instance))).toEqual({ baselineId: 0, cursor: polls[0] });
 
   const { source, calls } = createFixtureSeerrSource([seerrRequest(41)]);
   host.seerrSource = source;
   const payload = { backfillRequestIds: [41] };
   await sweep.run(f, {
-    kind: "movie_dual_write_sync", id: repo.createJob({ type: "movie_dual_write_sync", payload }).id,
+    kind: "movie_dual_write_sync", id: repo.jobs.createJob({ type: "movie_dual_write_sync", payload }).id,
     operation: syncSeerrRequests, input: payload, grants: methods("feed", "latest", "start", "imported", "movie", "admitApproved", "request"),
     inspect(d, check, hostile) {
       check(d.feed(), null, "movie feed");
@@ -59,7 +59,7 @@ export async function requestSync(sweep: Sweep) {
   expect(calls.movies).toEqual([fixtureMovie.tmdbId]);
   expect(repo.movieSeerr.origin(instance, 41)).toBeTruthy();
   expect(repo.movieSeerr.origin(instance, 42)).toBeFalsy();
-  expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);
+  expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
 }
 
 export async function shadows(sweep: Sweep) {
@@ -73,7 +73,7 @@ export async function shadows(sweep: Sweep) {
   const pathMappings = [{ remoteRoot: "/downloads", localRoot }];
   Object.assign(movies.shadow, { enabled: true, pathMappings });
   Object.assign(tv, { sonarrUrl: "https://sonarr.invalid", sonarrApiKey: secret, pathMappings });
-  repo.updateSettings(f.settings);
+  repo.settings.updateSettings(f.settings);
   const seen: string[] = [];
   const observation = { releaseTitle: "Fixture", sourcePaths: ["/downloads"], observedAt: new Date().toISOString() };
   const upstream = { outcome: "blocked" as const, messages: ["upstream-only"] };
@@ -93,7 +93,7 @@ export async function shadows(sweep: Sweep) {
   const evaluate = methods("unchanged", "probe", "inspect", "finish");
   const common = { policy: movies.qualityPolicy, releaseTitle: observation.releaseTitle, files: [{ name, sizeBytes: 7 }] };
   await sweep.run(f, {
-    kind: "movie_shadow_sync", id: repo.createJob({ type: "movie_shadow_sync" }).id, operation: syncMovieShadow,
+    kind: "movie_shadow_sync", id: repo.jobs.createJob({ type: "movie_shadow_sync" }).id, operation: syncMovieShadow,
     grants: sync, input: { maxCases: movies.shadow.maxCasesPerSync },
   });
   const film = repo.movieShadow.get(1)!;
@@ -113,7 +113,7 @@ export async function shadows(sweep: Sweep) {
     probe, inspect: unexpected,
   };
   await sweep.run(f, {
-    kind: "tv_shadow_sync", id: repo.createJob({ type: "tv_shadow_sync" }).id, operation: syncTvShadow,
+    kind: "tv_shadow_sync", id: repo.jobs.createJob({ type: "tv_shadow_sync" }).id, operation: syncTvShadow,
     grants: sync, input: { maxCases: tv.maxCasesPerSync },
   });
   const episode = repo.tvShadow.get(1)!;

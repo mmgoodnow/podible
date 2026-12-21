@@ -1,11 +1,12 @@
+import type { JobStore } from "../../db/job-store";
+import type { Database } from "bun:sqlite";
+import { notifications as watches } from "../persistence/accounts";
 import { setWatch, watchStatus } from "../../application/notifications";
-import type { NotificationsRepo } from "../../notifications/repo";
 import { notificationsRouter } from "../../rpc/notifications-router";
-import { bind, type RpcServices } from "./binding";
+import { bind } from "./binding";
 
-type Sources = { notifications: Pick<NotificationsRepo, "watchStatus" | "setWatch"> };
-
-export function bindings({ notifications }: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const notifications = watches(db, jobs.writeFence(db));
   const { routes } = notificationsRouter;
   return [
     bind(routes.watchStatus, watchStatus, ({ userId }) => ({

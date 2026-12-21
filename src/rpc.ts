@@ -1,6 +1,6 @@
 import { jsonMethods } from "./rpc/contracts";
 import { RpcError, parseRequest, type RpcDispatchOptions, type RpcFailure, type RpcId, type RpcSuccess } from "./rpc/shared";
-import type { RpcContext } from "./runtime/rpc/dispatch";
+import type { RpcContext } from "./http/rpc-context";
 
 function response(payload: RpcSuccess | RpcFailure): Response {
   return new Response(JSON.stringify(payload, null, 2), {

@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, promises as fs } from "node:fs";
 import { openDatabase } from "../../src/db";
 import { bookOutput } from "../../src/db/lifecycle/book-outputs";
 import { Usage, type ModelProvider } from "@openai/agents-core";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { testWorker } from "./native-worker";
 import { connectBookTorrentFixture } from "../mocks/book-torrent";
 
@@ -10,7 +10,7 @@ const [root, boundary = ""] = process.argv.slice(2);
 if (!root) throw new Error("Missing fixture root");
 const db = openDatabase(`${root}/domain.sqlite`);
 db.exec("PRAGMA busy_timeout=5000");
-const repo = new BooksRepo(db);
+const repo = testStores(db);
 async function checkpoint(name: string) {
   appendFileSync(`${root}/events`, `${name}\n`);
   // Stop synchronously at the file read. A signal from the parent can
@@ -145,8 +145,8 @@ OperationStore.prototype.checkpoint = function(claim, state, stage) {
   observeCommitted();
 };
 const runtime = await testWorker({
-    repo,
-    getSettings: () => repo.getSettings(),
+    db: repo.db,
+    getSettings: () => repo.settings.ensureSettings(),
     modelProvider,
     bookTorrentClient,
     onLog: (message) => appendFileSync(`${root}/worker.log`, `${message}\n`)
@@ -154,7 +154,7 @@ const runtime = await testWorker({
 const deadline = Date.now() + 12_000;
 while (Date.now() < deadline) {
   await runtime.reconcile();
-  const jobs = repo.listRecentJobs(100);
+  const jobs = repo.jobs.listRecentJobs(100);
   const [job] = jobs;
   if (jobs.length === 1 && job?.type === "acquire" && (job.status === "succeeded" || job.status === "cancelled")) {
     await runtime.stop();
@@ -163,7 +163,7 @@ while (Date.now() < deadline) {
   }
   await Bun.sleep(30);
 }
-console.error(JSON.stringify(repo.listRecentJobs(100)));
+console.error(JSON.stringify(repo.jobs.listRecentJobs(100)));
 await runtime.stop();
 db.close();
 process.exit(1);

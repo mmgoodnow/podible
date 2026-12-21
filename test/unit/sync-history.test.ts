@@ -1,15 +1,15 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import type { JobType } from "../../src/app-types";
 
 function fixture(db: Database) {
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   function schedule(key: string, type: JobType = "tv_sync", payload?: object, status = "done") {
-    const { id } = repo.createJob({ type, payload, idempotencyKey: key });
-    const run = repo.getJobExecution(id)!.run_id;
+    const { id } = repo.jobs.createJob({ type, payload, idempotencyKey: key });
+    const run = repo.jobs.getJobExecution(id)!.run_id;
     const claim = repo.operations.claim(type, { id: run, concurrency: 1, leaseMs: 10000 })!;
     repo.operations.advance(claim, () => status === "done" ? { to: "done" }
       : { to: "retry", reason: "fixture", limit: 1, at: Date.now() });
@@ -29,29 +29,29 @@ test("expire only old, successful, payload-free native syncs in bounded pages", 
     schedule("tv-shadow:99", "tv_shadow_evaluate"),
     schedule("tv-native:52"),
   ];
-  const retry = repo.createJob({ type: "tv_sync", idempotencyKey: "tv-native:55" });
-  repo.markJobCancelled(retry.id);
-  repo.retryJob(retry.id);
+  const retry = repo.jobs.createJob({ type: "tv_sync", idempotencyKey: "tv-native:55" });
+  repo.jobs.markJobCancelled(retry.id);
+  repo.jobs.retryJob(retry.id);
   const claim = repo.operations.claim("tv_sync", {
-    id: repo.getJobExecution(retry.id)!.run_id, concurrency: 1, leaseMs: 10000,
+    id: repo.jobs.getJobExecution(retry.id)!.run_id, concurrency: 1, leaseMs: 10000,
   })!;
   repo.operations.advance(claim, () => ({ to: "done" }));
-  expect(repo.jobExecutionGeneration(retry.id)).toBe(1);
+  expect(repo.jobs.jobExecutionGeneration(retry.id)).toBe(1);
   const cutoff = Date.now() + 100;
   db.query("UPDATE operations SET updated_ms=? WHERE id=?").run(cutoff, keep.at(-1)!.run);
-  const active = repo.createJob({ type: "tv_sync", idempotencyKey: "tv-native:53" });
+  const active = repo.jobs.createJob({ type: "tv_sync", idempotencyKey: "tv-native:53" });
   expect(repo.operations.pruneSyncHistory(cutoff)).toBe(20);
   expect(repo.operations.pruneSyncHistory(cutoff)).toBe(2);
   expect(repo.operations.pruneSyncHistory(cutoff)).toBe(0);
   for (const { id, run } of syncs) {
-    expect(repo.getJob(id)).toBeNull();
-    expect(repo.getJobExecution(id)).toBeNull();
+    expect(repo.jobs.getJob(id)).toBeNull();
+    expect(repo.jobs.getJobExecution(id)).toBeNull();
     expect(repo.operations.get(run)).toBeNull();
   }
-  const fresh = new BooksRepo(db);
-  expect(fresh.getJobStatus(retry.id)).toBe("succeeded");
-  expect(fresh.getJobStatus(active.id)).toBe("queued");
-  expect(keep.map(job => fresh.getJobStatus(job.id))).toEqual(["succeeded","succeeded","failed","succeeded","succeeded"]);
+  const fresh = testStores(db);
+  expect(fresh.jobs.getJobStatus(retry.id)).toBe("succeeded");
+  expect(fresh.jobs.getJobStatus(active.id)).toBe("queued");
+  expect(keep.map(job => fresh.jobs.getJobStatus(job.id))).toEqual(["succeeded","succeeded","failed","succeeded","succeeded"]);
 });
 
 test("a domain reference blocks the entire sync cleanup transaction", () => {
@@ -62,7 +62,7 @@ test("a domain reference blocks the entire sync cleanup transaction", () => {
   db.exec("CREATE TABLE retained(job_id INTEGER REFERENCES jobs(id))");
   db.query("INSERT INTO retained VALUES (?)").run(b.id);
   expect(() => repo.operations.pruneSyncHistory(Date.now() + 100)).toThrow("FOREIGN KEY");
-  expect(repo.getJobStatus(a.id)).toBe("succeeded");
-  expect(repo.getJobStatus(b.id)).toBe("succeeded");
+  expect(repo.jobs.getJobStatus(a.id)).toBe("succeeded");
+  expect(repo.jobs.getJobStatus(b.id)).toBe("succeeded");
   expect(db.query("PRAGMA foreign_key_check").get()).toBeNull();
 });

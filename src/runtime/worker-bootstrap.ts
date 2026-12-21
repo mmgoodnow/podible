@@ -5,7 +5,10 @@ import { handoffFence } from "./handoff";
 import { createOperationRuntime } from "../worker/operation-runtime";
 import { isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
 import { openDatabase } from "../db";
-import { BooksRepo } from "../repo";
+import type { Database } from "bun:sqlite";
+import { workerJobs } from "../worker/job-connection";
+import { settings } from "./persistence/accounts";
+import { assets, catalog, chapters } from "./persistence/books";
 import { runWorker } from "../worker";
 import { downloadNetworkProbe } from "../worker/download-network";
 import { queueStaleMetadataHydration } from "../worker/metadata-hydration";
@@ -16,18 +19,31 @@ import { transmissionCompletionDirectory } from "../media/managed-transmission";
 import { linkedFamilies } from "../media/formats";
 import { bindItemServices } from "./family-host";
 
-type StartupStores = Parameters<typeof watermarkLegacyGeneratedCovers>[0]
-  & Parameters<typeof queueStaleMetadataHydration>[0] & Parameters<typeof queuePendingCurationJobs>[0];
-
-async function startupMaintenance(repo: StartupStores, stopping: () => boolean) {
-  const watermarks = await watermarkLegacyGeneratedCovers(repo);
+async function startupMaintenance(db: Database, stopping: () => boolean) {
+  const jobs = workerJobs(db);
+  const books = catalog(db, jobs);
+  const watermarks = await watermarkLegacyGeneratedCovers({ catalog: {
+    listAllBooks: books.listAllBooks.bind(books),
+    getBookRow: books.getBookRow.bind(books),
+    updateBookMetadata: books.updateBookMetadata.bind(books),
+  } });
   if (watermarks.updated || watermarks.failed)
     console.log(`[cover-generation] legacy watermarks updated=${watermarks.updated} failed=${watermarks.failed}`);
   if (stopping()) return;
-  const hydration = queueStaleMetadataHydration(repo);
+  const hydration = queueStaleMetadataHydration({
+    catalog: { listBooksWithStaleOpenLibraryMetadata: books.listBooksWithStaleOpenLibraryMetadata.bind(books) },
+    listJobsByType: jobs.listJobsByType.bind(jobs),
+    createJob: jobs.createJob.bind(jobs),
+  });
   if (hydration) console.log(`[metadata-hydration] job=${hydration.id} status=${hydration.status}`);
   if (stopping()) return;
-  const count = await queuePendingCurationJobs(repo);
+  const files = assets(db, jobs), analysis = chapters(db);
+  const count = await queuePendingCurationJobs({
+    assets: { editions: files.editions.bind(files) },
+    chapters: { booksNeedingCuration: analysis.booksNeedingCuration.bind(analysis) },
+    findQueuedOrRunningJobByManifestation: jobs.findQueuedOrRunningJobByManifestation.bind(jobs),
+    createJob: jobs.createJob.bind(jobs),
+  });
   if (count) console.log(`[chapter-analysis] queued curation for ${count} already-transcribed book(s)`);
 }
 
@@ -53,15 +69,16 @@ export async function bootBackgroundWorker(options: {
   let acquisitionUpdate: ReturnType<typeof setTimeout> | undefined;
   try {
     db = openDatabase(data.databasePath);
-    const repo = new BooksRepo(db);
-    bindProbeCache(repo);
-    repo.ensureSettings();
+    workerJobs(db);
+    const config = settings(db);
+    bindProbeCache({ getJsonState: config.getJsonState.bind(config), setJsonState: config.setJsonState.bind(config) });
+    config.ensureSettings();
     const context = {
-      repo,
+      db,
       itemServices: bindItemServices(options.families ?? linkedFamilies),
       recentWorkMatches: new RecentWorkMatches(),
       getSettings() {
-        const settings = repo.readSettings();
+        const settings = config.readSettings();
         if (!settings) throw Error("Worker settings are unavailable");
         return settings;
       },
@@ -93,7 +110,7 @@ export async function bootBackgroundWorker(options: {
     loopOwnsRuntime = true;
     const loop = runWorker(context, { runtime, draining: () => draining });
     maintenance = options.startupMaintenance === false ? Promise.resolve()
-      : startupMaintenance(repo, () => stopping).catch(error => { console.error("[background] startup maintenance failed", error); });
+      : startupMaintenance(db, () => stopping).catch(error => { console.error("[background] startup maintenance failed", error); });
     void maintenance.then(() => { startupFinished = true; });
     await loop;
   } catch (error) {

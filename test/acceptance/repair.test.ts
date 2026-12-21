@@ -1,3 +1,4 @@
+import { forMovieRequestView, forRecoveryService } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -19,12 +20,12 @@ test("repair rebuilds a view without downloading and only invalidates on confirm
     await tick();
     repo.operations.signalTransfers("torrent:"+offer.infoHash);
     await tick();
-    const ready=()=>movieRequestView(repo,request.requestId).available;
+    const ready=()=>movieRequestView(forMovieRequestView(repo),request.requestId).available;
     expect(ready()).toBe(true);
-    const roots=movieRoots(s.root,repo.getSettings().movies.plexViewPath);
+    const roots=movieRoots(s.root,repo.settings.ensureSettings().movies.plexViewPath);
     const entry=movieViewEntries(repo.movies,roots)[0]!;
     const link=join(roots.viewRoot,entry.relativePath);
-    const recovery=new RecoveryService(repo);
+    const recovery=new RecoveryService(forRecoveryService(repo));
     const key={namespace:"movie-target" as const,id:String(request.targetId)};
     const preview=()=>recovery.preview({targets:[key]}).resources[0]!;
     const command=(action:"repair-view"|"queue-acquisition")=>({operationId:randomUUID(),targets:[{key,action,expectedRevision:preview().revision}]});
@@ -33,11 +34,11 @@ test("repair rebuilds a view without downloading and only invalidates on confirm
     await fs.rename(roots.contentRoot,roots.contentRoot+".offline");
     expect(preview()).toMatchObject({mount:{state:"unavailable"},canonical:{state:"unknown"}});
     expect(recovery.recover(restore).results[0]!.status).toBe("blocked");
-    expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);
+    expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
     await fs.rename(roots.contentRoot+".offline",roots.contentRoot);
     expect(recovery.recover(command("repair-view")).results[0]!.status).toBe("repaired");
     expect(await fs.realpath(link)).toBe(entry.contentPath);
-    expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);
+    expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
     await fs.unlink(entry.contentPath);
     expect(preview().canonical.state).toBe("missing");
     const replace=command("queue-acquisition");
@@ -45,7 +46,7 @@ test("repair rebuilds a view without downloading and only invalidates on confirm
     expect(result.results[0]!.status).toBe("queued");
     expect(ready()).toBe(false);
     expect(recovery.recover(replace)).toEqual(result);
-    expect(repo.listJobsByType("movie_acquire")).toHaveLength(2);
+    expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(2);
     expect(fixture.stats).toMatchObject({snatches:1,removals:0,rechecks:0});
   } finally {await s.close();}
 });

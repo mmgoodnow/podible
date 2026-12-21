@@ -11,7 +11,7 @@ import {
   movieRequestViewSchema,
   type MovieRequestView,
 } from "../../src/movies/contracts";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { fixtureMovie } from "../fixtures/movie-services";
 import {
   checkpointFile,
@@ -197,7 +197,7 @@ async function setup(mode: Mode) {
     expect(await fs.readFile(old.canonical)).toEqual(old.bytes);
     expect((await links()).find(link => link.file === old.file)).toEqual(old);
   };
-  const retained = async (repo: BooksRepo, targetId: number, keys: string[]) => {
+  const retained = async (repo: TestStores, targetId: number, keys: string[]) => {
     const persisted = await state();
     expect(persisted.stats.removals).toBe(0);
     for (const key of keys) {
@@ -292,7 +292,7 @@ for (const mode of modes) {
           if (previous) s.convert();
           expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
             .toEqual([["initial","finished"],["upgrade","open"]]);
-          const repo = new BooksRepo(s.db);
+          const repo = testStores(s.db);
           const id = repo.movies.target(request.targetId)!.active_version_id!;
           expect(path.join(s.root, "objects", repo.movies.version(id)!.files[0]!.relativePath)).toBe(old.canonical);
           expect(s.execution(upgrade.job!.id)).toBe(run);
@@ -323,9 +323,9 @@ for (const mode of modes) {
         await s.crash();
         // Inspect the restored worker's output only after a second offline conversion.
         if (rollback) s.convert();
-        const repo = new BooksRepo(s.db);
-        expect(repo.getJobExecution(upgrade.job!.id)?.run_id).toBe(run);
-        expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
+        const repo = testStores(s.db);
+        expect(repo.jobs.getJobExecution(upgrade.job!.id)?.run_id).toBe(run);
+        expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
         expect(await Bun.file(path.join(s.root, "execution.sqlite")).exists()).toBe(false);
         const better = repo.movies.target(request.targetId)!.active_version_id!;
         expect(better).not.toBe(oldId);

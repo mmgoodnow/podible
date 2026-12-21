@@ -1,3 +1,4 @@
+import { forRecoveryService } from "../fixtures/inputs";
 import * as activation from "@podible/engine/activation";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { expect, spyOn, test } from "bun:test";
@@ -23,7 +24,7 @@ for (const kind of ["book","registered"] as const) test(kind+": approved shared 
   const journey = disc ?? await bookJourney(f);
   const services = disc?.disc.services;
   const key = {namespace:"item",id:journey.items[0]!} as const;
-  const service = ()=>new RecoveryService(f.repo,services);
+  const service = ()=>new RecoveryService(forRecoveryService(f.repo),services);
   const preview = ()=>service().preview({targets:[key]}).resources[0]!;
   const active = ()=>f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values().flat();
   expect(active()).toEqual([...journey.items].sort());
@@ -66,7 +67,7 @@ for (const kind of ["book","registered"] as const) test(kind+": approved shared 
     const bookId = Number(key.id.split(":")[1]);
     expect(f.repo.assets.editions(bookId).options).toEqual([]);
     expect(f.repo.assets.listAssetsByBook(bookId)).toEqual([]);
-    expect(f.repo.discoveryDecision(result.results[0]!.jobIds[0]!)).toMatchObject({edition:"narrated",bookId});
+    expect(f.repo.jobs.discoveryDecision(result.results[0]!.jobIds[0]!)).toMatchObject({edition:"narrated",bookId});
   }
   await f.reopen();
   expect(service().recover(renewed)).toEqual(result);

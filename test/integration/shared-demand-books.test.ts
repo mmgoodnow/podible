@@ -1,3 +1,4 @@
+import { forBookDemand, forQueueBookSelection } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import { expect, test } from "bun:test";
@@ -10,7 +11,7 @@ import { queueBookSelection } from "../../src/media/book-selection";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookDemand } from "../../src/worker/book-demand";
@@ -19,7 +20,7 @@ import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torren
 function fixture(db: Database) {
   initializeApplication(db);
   expect(db.query("SELECT type FROM sqlite_schema WHERE name='book_requests'").get()).toBeNull();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
   return { repo, reader };
 }
@@ -30,12 +31,12 @@ test("last withdrawal stops discovery without losing the book, even across offli
   const {id,reader,requestId} = previousBook(file,"withdraw");
   bridge(file);
   using db = openDatabase(file);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const check = () => {
     const book = repo.catalog.getBook(id)!;
     expect(book.title).toBe("Atlas");
     expect(repo.catalog.claims(book)).toEqual([]);
-    for (const media of ["ebook","audio"] as const) expect(bookDemand(repo, book, media, true)).toBeFalsy();
+    for (const media of ["ebook","audio"] as const) expect(bookDemand(forBookDemand(repo), book, media, true)).toBeFalsy();
     expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(false);
   };
   check();
@@ -56,12 +57,12 @@ test("evicting audio suppresses only audio until a repeat request, without losin
   const claims = repo.catalog.claims(book);
   const key = {namespace:"item",id:"audio:"+id};
   repo.retention.evict(key,{expectedRevision:0,reason:"Storage pressure"});
-  const reopened = new BooksRepo(db);
-  expect(bookDemand(reopened,book,"audio",true)).toBeFalsy();
-  expect(bookDemand(reopened,book,"ebook",true)).toBeTruthy();
+  const reopened = testStores(db);
+  expect(bookDemand(forBookDemand(reopened),book,"audio",true)).toBeFalsy();
+  expect(bookDemand(forBookDemand(reopened),book,"ebook",true)).toBeTruthy();
   expect(reopened.catalog.claims(book)).toEqual(claims);
   reopened.catalog.recordRequest(id,reader.id);
-  expect(bookDemand(reopened,book,"audio",true)).toBeTruthy();
+  expect(bookDemand(forBookDemand(reopened),book,"audio",true)).toBeTruthy();
   expect(reopened.catalog.claims(book)).toEqual(claims);
   expect(reopened.retention.events(key).map(event=>event.action)).toEqual(["evicted","requested"]);
 });
@@ -150,10 +151,10 @@ test("withdrawal resumes a failed multipart writer once to settle all sources", 
   expect(f.repo.operations.advance(claim,()=>({to:"retry",at:Date.now(),limit:1,reason:"offline"}))).toBe("failed");
   f.reopen();
   expect(f.withdraw()).toBe(true);
-  expect(f.repo.getJobStatus(writer)).toBe("queued");
+  expect(f.repo.jobs.getJobStatus(writer)).toBe("queued");
   f.reopen();
   expect(await f.tick()).toBe(true);
-  expect(f.repo.getJobStatus(writer)).toBe("cancelled");
+  expect(f.repo.jobs.getJobStatus(writer)).toBe("cancelled");
   expect(f.repo.bookReleases.forBook(f.book.id).map(r=>r.status)).toEqual(["cancelled","cancelled","cancelled"]);
   expect(f.client.adds).toEqual(f.hashes);
   expect(f.client.controls).toEqual([]);
@@ -170,7 +171,7 @@ test("withdrawal wakes only the last reader's transfer writer, not other observe
   const observer = repo.itemJobs.request(other.id, "album", {
     workId: "album:observer", items: [{ id: "album:observer:track", format: "audio", policyKey: "standard" }],
   });
-  const id = repo.getJobExecution(observer.jobId!)!.run_id;
+  const id = repo.jobs.getJobExecution(observer.jobId!)!.run_id;
   const claim = repo.operations.claim("item_lifecycle",{id,concurrency:1,leaseMs:30_000})!;
   repo.operations.advance(claim,()=>({to:"waiting",stage:"observe-transfer",
     deadline:Date.now()+60_000,state:JSON.parse(owner().state_json!)}));
@@ -182,9 +183,9 @@ test("withdrawal wakes only the last reader's transfer writer, not other observe
   expect(owner().wake_seq).toBe(before.wake_seq + 1);
   expect(owner().due_ms).toBeLessThanOrEqual(Date.now());
   expect(unrelated()).toEqual(untouched);
-  expect(repo.getJobStatus(writer)).toBe("queued");
+  expect(repo.jobs.getJobStatus(writer)).toBe("queued");
   repo.catalog.recordRequest(bookId,reader.id);
-  expect(repo.operations.get(repo.getJobExecution(writer)!.run_id)?.due_ms).toBeLessThanOrEqual(Date.now());
+  expect(repo.operations.get(repo.jobs.getJobExecution(writer)!.run_id)?.due_ms).toBeLessThanOrEqual(Date.now());
   expect(unrelated()).toEqual(untouched);
 });
 
@@ -196,9 +197,9 @@ test("a requested book keeps both format claims through download and ebook impor
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-books-")));
   try {
     const settings = defaultSettings({ libraryRoot: root, agents: { apiKey: "" }, polling: { rtorrentMs: 500 } });
-    repo.ensureSettings();
+    repo.settings.ensureSettings();
     configureDelivery(repo,[reader]);
-    repo.updateSettings({...settings,notifications:repo.getSettings().notifications});
+    repo.settings.updateSettings({...settings,notifications:repo.settings.ensureSettings().notifications});
     const contents = "%PDF-1.4\nThe Atlas";
     const torrentBytes = bookTorrentMetainfo("atlas.pdf", contents);
     const { infoHash } = inspectMetainfo(torrentBytes);
@@ -207,8 +208,8 @@ test("a requested book keeps both format claims through download and ebook impor
     const bookTorrentClient = new FakeBookTorrentClient(root, {
       contents: { [infoHash]: { "atlas.pdf": contents } }, completeAfterPolls: 1,
     });
-    const ctx = { repo, getSettings: () => settings, bookTorrentClient, onLog() {} };
-    const {jobId} = queueBookSelection(repo,{bookId:book.id,mediaType:"ebook",
+    const ctx = { db: repo.db, getSettings: () => settings, bookTorrentClient, onLog() {} };
+    const {jobId} = queueBookSelection(forQueueBookSelection(repo),{bookId:book.id,mediaType:"ebook",
       parts:[{...offer,guid:offer.providerGuid,mediaType:"ebook",title:"The Atlas PDF"}]});
     expect(bookTorrentClient.resumes).toEqual([]);
     await drainDeliveries(repo,0);
@@ -216,11 +217,11 @@ test("a requested book keeps both format claims through download and ebook impor
     expect(await tick()).toBe(true);
     expect(repo.operations.signalTransfers("torrent:"+infoHash)).toBe(1);
     expect(await tick()).toBe(true);
-    expect(repo.getJobStatus(jobId)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
     expect((await drainDeliveries(repo,2)).emails).toEqual([{to:[addressFor(reader)],
       subject:"Available in Podible: The Atlas (ebook)",text:"The Atlas (ebook) is now available in Podible."}]);
     expect(bookTorrentClient.resumes).toEqual([infoHash]);
-    expect(repo.listJobsByType("import")).toHaveLength(0);
+    expect(repo.jobs.listJobsByType("import")).toHaveLength(0);
 
     expect(bookTorrentClient.adds).toEqual([infoHash]);
     expect(db.query(`SELECT t.native_id,f.size_bytes FROM lifecycle_transfer_files x

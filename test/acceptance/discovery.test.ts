@@ -1,3 +1,4 @@
+import { forCrossSeedOffer, forMovieAdmission } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { defaultSettings } from "@podible/application/settings";
 import { searchInventory } from "../../src/media/indexer-discovery";
@@ -81,14 +82,14 @@ test("a second acquisition joining during the last stall check keeps the origina
         const {targetId} = repo.movies.request(s.user.id,fixtureMovie,{
           ...policy,minimumPreferenceGain:policy.minimumPreferenceGain+1,
         });
-        const other = queueMovieAcquisition(repo,targetId,"initial").acquisition;
+        const other = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial").acquisition;
         repo.movies.bindDownload(other.id,ref,original.location,first.key);
         joined = true;
       }
       return seen;
     };
     original.polls += 600;
-    const run = repo.getJobExecution(acquisition.job_id!)!.run_id;
+    const run = repo.jobs.getJobExecution(acquisition.job_id!)!.run_id;
     s.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(run);
     await tick();
     expect(joined).toBe(true);
@@ -114,9 +115,9 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
       ...policy, minimumPreferenceGain:policy.minimumPreferenceGain + 1,
     });
     expect(second.targetId).not.toBe(s.request.targetId);
-    const local = queueMovieAcquisition(repo, second.targetId, "initial").acquisition;
+    const local = queueMovieAcquisition(forMovieAdmission(repo), second.targetId, "initial").acquisition;
     await tick();
-    expect(repo.getJobStatus(local.job_id!)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(local.job_id!)).toBe("succeeded");
     expect(repo.movies.target(second.targetId)?.active_version_id).toBe(version);
     expect(stats).toMatchObject({searches:1,snatches:1});
     const better = fixture.addOffer("better",1920);
@@ -129,13 +130,13 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     await tick();
     repo.operations.signalTransfers("torrent:"+better.infoHash);
     await tick();
-    expect(repo.getJobStatus(upgrade.job_id!)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(upgrade.job_id!)).toBe("succeeded");
     expect(repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(version!);
     expect(repo.movies.target(second.targetId)?.active_version_id).toBe(version);
     expect(stats).toMatchObject({searches:2,snatches:2});
     const [receipt] = repo.crossSeed.receipts();
     expect(receipt?.origin).toBe("acquisition-search");
-    expect(crossSeedOffer(repo,receipt!.command)).toMatchObject(copy);
+    expect(crossSeedOffer(forCrossSeedOffer(repo),receipt!.command)).toMatchObject(copy);
     await tick();
     expect(repo.crossSeed.receipt(receipt!.command.operationId)?.outcome?.kind).toBe("skipped");
     expect(stats).toMatchObject({searches:2,snatches:2});

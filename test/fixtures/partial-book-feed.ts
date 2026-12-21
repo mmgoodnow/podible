@@ -4,27 +4,23 @@ import { importReleaseFromPath, prepareBookImport } from "../../src/library/impo
 import { bookManualSelectionKey, finalizeBookUpgrade } from "../../src/library/quality-state";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import type { TorrentClient } from "../../src/media/torrent-client";
-import type { BooksRepo } from "../../src/repo";
-import { methods } from "../../src/worker/binding";
+import type { TestStores } from "./stores";
+import { forBookDownloadClient, forFinalizeBookUpgrade } from "./inputs";
 import { bookImportStages, importRelease } from "../../src/worker/imports";
 import { publication } from "./book-publication";
 
 // Construct the pre-existing partial edition between two real acquisition
 // attempts. Only the already registered first part can publish here.
-export async function publishFirstPart(repo: BooksRepo, client: TorrentClient, job: JobRow, release: ReleaseRow) {
-  const payload = repo.acquisitionParts.source(job, release.id);
+export async function publishFirstPart(repo: TestStores, client: TorrentClient, job: JobRow, release: ReleaseRow) {
+  const payload = repo.jobs.acquisitionParts.source(job, release.id);
   if (job.type !== "acquire" || job.book_id !== release.book_id || payload?.part !== 0 || !payload.manifestationId)
     throw Error("Expected a multipart acquisition");
-  const root = repo.getSettings().libraryRoot;
+  const root = repo.settings.ensureSettings().libraryRoot;
   const active = () => {
-    if (repo.getJobStatus(job.id) !== "queued" || repo.acquisitionParts.source(job, release.id)?.part !== 0)
+    if (repo.jobs.getJobStatus(job.id) !== "queued" || repo.jobs.acquisitionParts.source(job, release.id)?.part !== 0)
       throw Error("First part no longer belongs to the interrupted writer");
   };
-  const bookReleases = methods(repo.bookReleases, "get");
-  const download = bookDownloadClient({
-    bookReleases, bookTorrents: methods(repo.bookTorrents, "get", "members"),
-    releaseHealth: methods(repo.releaseHealth, "assertEligible"),
-  }, client, release.id);
+  const download = bookDownloadClient(forBookDownloadClient(repo), client, release.id);
   const writer = publication(repo, release, root);
   const asset = () => repo.assets.findAssetByProducer(job.id, 0);
   writer.publishedAsset = asset;
@@ -46,16 +42,11 @@ export async function publishFirstPart(repo: BooksRepo, client: TorrentClient, j
     },
     imported: id => id === release.id && repo.bookReleases.get(id)?.status === "imported",
     finish: id => finalizeBookUpgrade({
-      ...methods(repo, "transaction", "getJob"), bookReleases, catalog: writer.catalog,
-      acquisitionParts: methods(repo.acquisitionParts, "destination", "source", "localOutput", "proof"),
+      ...forFinalizeBookUpgrade(repo),
+      catalog: writer.catalog,
       getJsonState<T>(requested: string) {
         if (requested !== key) throw Error("Wrong edition choice");
-        return repo.getJsonState<T>(key);
-      },
-      assets: {
-        ...methods(repo.assets, "getAssetFiles", "listAssetsByManifestation", "producerForAsset", "editionPublisher",
-          "editions", "getManifestation", "isManifestationBlocked", "stageSelection", "settleSelection"),
-        reviews: methods(repo.assets.reviews, "get", "finish"),
+        return repo.settings.getJsonState<T>(key);
       },
     }, async () => { throw Error("Incomplete editions must not be reviewed"); }, id, active),
   }, {id: job.id, type: job.type});

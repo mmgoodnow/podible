@@ -1,3 +1,4 @@
+import { forBookSearch, forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { runSearchBatch } from "../../src/library/service";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -7,7 +8,7 @@ import { initializeApplication } from "../../src/db";
 import { selectSearchCandidates } from "../../src/library/agents";
 import { decideBookRelease } from "../../src/media/decisions";
 import type { TorznabResult } from "../../src/media/indexer-gateway";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";
@@ -173,7 +174,7 @@ const singletonAnswer = { ...answer, confidence: 0.98, probabilities: [{ value: 
 
 function searchFixture(db: Database) {
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const input = { query: "Dune Frank Herbert", media: "ebook" as const, book, results: [offer] };
   return { repo, book, input };
@@ -201,13 +202,13 @@ test("eligible singleton uses Decisions first and meters estimated usage without
   using db = new Database(":memory:");
   const { repo, input } = searchFixture(db);
   const responses = responsesProvider({});
-  const selected = await withAgentUsageAccounting(repo, () => selectSearchCandidates(settings, input, {
-    repo, modelProvider: responses.provider, preferSearchAgent: true, freshAcquisitionDecisions: mock(wire([singletonAnswer])),
+  const selected = await withAgentUsageAccounting(forStateTransaction(repo), () => selectSearchCandidates(settings, input, {
+    repo: forBookSearch(repo), modelProvider: responses.provider, preferSearchAgent: true, freshAcquisitionDecisions: mock(wire([singletonAnswer])),
   }));
   expect(selected.mode).toBe("agent");
   expect(selected.selections).toEqual([{ parts: [offer], manifestation: { label: null, editionNote: null, language: null } }]);
   expect(responses.turns()).toBe(0);
-  expect(agentUsagePrometheus(repo)).toContain('podible_agent_model_calls_total{workflow="book-selection",api="decisions",model="gpt-6-luna"} 1');
+  expect(agentUsagePrometheus(forStateRead(repo))).toContain('podible_agent_model_calls_total{workflow="book-selection",api="decisions",model="gpt-6-luna"} 1');
 });
 
 test.each([
@@ -221,7 +222,7 @@ test.each([
   const { repo, input } = searchFixture(db);
   const responses = responsesProvider({ selections: [{ parts: [0], manifestation: { label: "Tool result" } }], confidence: 0.8 }, true);
   const selected = await selectSearchCandidates(settings, input, {
-    repo, modelProvider: responses.provider, freshAcquisitionDecisions: { ...options, fetch: async () => response() },
+    repo: forBookSearch(repo), modelProvider: responses.provider, freshAcquisitionDecisions: { ...options, fetch: async () => response() },
   });
   expect(selected.selections[0]?.manifestation.label).toBe("Tool result");
   expect(responses.turns()).toBe(2);
@@ -232,7 +233,7 @@ test("opt-in leaves deterministic and Responses behavior intact outside the coho
   const { repo, book, input } = searchFixture(db);
   let calls = 0;
   const responses = responsesProvider({ selections: [{ parts: [0], matchingIndexes: [[1]] }], confidence: 0.9 });
-  const runtime = { repo, modelProvider: responses.provider, freshAcquisitionDecisions: { ...options, fetch: async () => {
+  const runtime = { repo: forBookSearch(repo), modelProvider: responses.provider, freshAcquisitionDecisions: { ...options, fetch: async () => {
     calls++;
     return Response.json(wire([singletonAnswer]));
   } } };
@@ -260,7 +261,7 @@ test("opt-in leaves deterministic and Responses behavior intact outside the coho
 test("the worker reaches Decisions for a complete fresh ebook search even with an audio preference", async () => {
   using db = new Database(":memory:");
   const { repo, book } = searchFixture(db);
-  const job = repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["ebook"] } });
+  const job = repo.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["ebook"] } });
   let decisionCalls = 0;
   const mockFetch = async (request: string | URL | Request, init?: RequestInit) => {
     const url = new URL(request instanceof Request ? request.url : String(request));
@@ -279,11 +280,11 @@ test("the worker reaches Decisions for a complete fresh ebook search even with a
   const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(mockFetch, { preconnect: fetch.preconnect }));
   try {
     const tick = operationDispatcher({
-      repo, getSettings: () => ({ ...settings, torznab: [{ name: "fixture", baseUrl: "https://fixture.invalid", apiKey: "indexer-mock" }] }),
+      db: repo.db, getSettings: () => ({ ...settings, torznab: [{ name: "fixture", baseUrl: "https://fixture.invalid", apiKey: "indexer-mock" }] }),
       onLog() {},
     });
     await expect(tick()).rejects.toThrow("stop before snatch");
-    const op = repo.operations.get(repo.getJobExecution(job.id)!.run_id)!;
+    const op = repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)!;
     expect(op.failures).toBe(1);
     expect(db.query("SELECT json_extract(plan_json, '$.context.review.reason') FROM lifecycle_rankings").values())
       .toEqual([["Decisions matched the only eligible ebook offer"]]);

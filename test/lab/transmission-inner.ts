@@ -1,10 +1,11 @@
+import { forBookDownloadClient, forBookViewEntries, forReconcileBookStorage } from "../fixtures/inputs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { dispatchSelection, manualSnatch } from "../fixtures/snatch";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -154,7 +155,7 @@ try {
   }
   {
     using rotationDb = openDatabase(":memory:");
-    const rotationRepo = new BooksRepo(rotationDb);
+    const rotationRepo = testStores(rotationDb);
     const primary = "http://127.0.0.1:18080/new/announce";
     const backup = "http://127.0.0.2:18080/new/announce";
     const donor = rewriteTorrentAnnounces(metainfo, { primary, tiers: [[primary], [backup]] });
@@ -229,10 +230,10 @@ try {
   );
   torrentFiles.set("/torrent/book", bookTorrent);
   using bookDb = openDatabase(":memory:");
-  const bookRepo = new BooksRepo(bookDb);
-  const settings = bookRepo.ensureSettings();
+  const bookRepo = testStores(bookDb);
+  const settings = bookRepo.settings.ensureSettings();
   settings.libraryRoot = libraryRoot;
-  bookRepo.updateSettings(settings);
+  bookRepo.settings.updateSettings(settings);
   const book = bookRepo.catalog.createBook({
     title: "Transmission fixture",
     author: "Synthetic",
@@ -255,12 +256,12 @@ try {
     selection,
     { bookTorrentClient: bookClient },
   );
-  const downloadClient = bookDownloadClient(bookRepo, bookClient);
+  const downloadClient = bookDownloadClient(forBookDownloadClient(bookRepo), bookClient);
   const bookDeadline = Date.now() + 90_000;
   const dispatch = operationDispatcher({
-    repo: bookRepo, getSettings: () => settings, bookTorrentClient: bookClient,
+    db: bookRepo.db, getSettings: () => settings, bookTorrentClient: bookClient,
   });
-  while (bookRepo.getJob(snatch.jobId)!.status !== "succeeded") {
+  while (bookRepo.jobs.getJob(snatch.jobId)!.status !== "succeeded") {
     if (Date.now() > bookDeadline)
       throw new Error("Book webseed transfer and import timed out");
     if (!await dispatch()) {
@@ -271,7 +272,7 @@ try {
   }
   if (!(await downloadClient.inspect(snatch.release.info_hash)).complete)
     throw new Error("Book job finished without a complete transfer");
-  if (bookRepo.listJobsByType("import").length) throw new Error("Unexpected separate import job");
+  if (bookRepo.jobs.listJobsByType("import").length) throw new Error("Unexpected separate import job");
   const asset = bookRepo.assets.listAssetsByBook(book.id)[0]!;
   const imported = bookRepo.assets.getAssetFiles(asset.id)[0]!;
   const bookSource = (
@@ -291,12 +292,12 @@ try {
     );
   if ((await fs.lstat(imported.path)).isSymbolicLink() || !imported.path.includes("/.podible/content/"))
     throw new Error("Book DB must reference canonical content, not a symlink view");
-  const view = bookViewEntries(bookRepo, libraryRoot)[0]!;
+  const view = bookViewEntries(forBookViewEntries(bookRepo), libraryRoot)[0]!;
   const viewPath = path.join(libraryRoot, view.relativePath);
   if (!(await fs.lstat(viewPath)).isSymbolicLink() || !(await fs.readFile(viewPath)).equals(bookBytes))
     throw new Error("Book view was not a readable symlink to canonical content");
   await fs.unlink(viewPath);
-  await reconcileBookStorage(bookRepo, libraryRoot);
+  await reconcileBookStorage(forReconcileBookStorage(bookRepo), libraryRoot);
   if (!(await fs.readFile(viewPath)).equals(bookBytes)) throw new Error("Book view did not repair itself");
   await stop();
   prepareTransmission(directory);
@@ -308,7 +309,7 @@ try {
   if (
     !(
       await bookDownloadClient(
-        bookRepo,
+        forBookDownloadClient(bookRepo),
         restartedBookClient,
       ).inspect(snatch.release.info_hash)
     ).complete

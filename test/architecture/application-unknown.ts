@@ -1,3 +1,4 @@
+import { forScreenWithdrawal, forTvAdmission } from "../fixtures/inputs";
 import { expect } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { bindItemServices } from "../../src/runtime/family-host";
 import { LostLease } from "../../src/runtime/lease";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { album, albumIntegrations, day, itemIds, offer, tracks, workId } from "../fixtures/album";
@@ -25,14 +26,14 @@ function fixture() {
   const disc = albumIntegrations(root);
   function open() {
     const db = openDatabase(join(root, "app.sqlite"));
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const services = {
       movieServices: movie.services,
       tvServices: tv.services,
       itemServices: bindItemServices(linkFamilies(disc.clients, disc.policy))!,
     };
-    const handler = createPodibleFetchHandler(repo, Date.now(), null, services);
-    const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), ...services,
+    const handler = createPodibleFetchHandler(repo.db, Date.now(), null, services);
+    const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), ...services,
       downloadNetworkAvailable: async () => true, stewardshipAdapters: { retirement: { daemon: null } } });
     async function rpc<T>(method: string, params: object, user = "first") {
       const response = await handler(new Request("http://localhost/rpc", {
@@ -43,17 +44,17 @@ function fixture() {
       if (body.error) throw Error(body.error.message);
       return body.result;
     }
-    const operation = (job: number) => repo.operations.get(repo.getJobExecution(job)!.run_id)!;
+    const operation = (job: number) => repo.operations.get(repo.jobs.getJobExecution(job)!.run_id)!;
     function due(job: number) {
       expect(db.run("UPDATE operations SET due_ms=0 WHERE id=?", [operation(job).id]).changes).toBe(1);
     }
     return { db, repo, rpc, tick, operation, due, retirement: services.itemServices.retirement };
   }
   let app = open();
-  const settings = app.repo.ensureSettings();
+  const settings = app.repo.settings.ensureSettings();
   settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/data/views/plex/movies" };
   settings.tv = { ...settings.tv, managedRoot: root, plexViewPath: "/data/views/plex/tv" };
-  app.repo.updateSettings(settings);
+  app.repo.settings.updateSettings(settings);
   const users = ["first", "second"].map(username => {
     const user = app.repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: false });
     app.repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
@@ -98,9 +99,9 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   const { client } = services;
   const { ensureAdded, inspect } = client;
   const identity = { clientId: client.id, infoHash: original.infoHash! };
-  const settings = f.app.repo.getSettings();
+  const settings = f.app.repo.settings.ensureSettings();
   settings[media].maximumReleaseBytes = original.sizeBytes!;
-  f.app.repo.updateSettings(settings);
+  f.app.repo.settings.updateSettings(settings);
   async function request(index: number) {
     if (media === "movies") {
       const user = index ? "second" : "first";
@@ -117,11 +118,11 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
       };
     }
     const { repo } = f.app;
-    const { requestId } = repo.tv.request(f.users[index]!, catalog(), repo.getSettings().movies.qualityPolicy, keys);
+    const { requestId } = repo.tv.request(f.users[index]!, catalog(), repo.settings.ensureSettings().movies.qualityPolicy, keys);
     return {
-      job: queueTvAcquisition(repo, requestId).acquisition.job_id!,
+      job: queueTvAcquisition(forTvAdmission(repo), requestId).acquisition.job_id!,
       available: () => f.app.repo.tv.missingEpisodes(requestId).length === 0,
-      withdraw: () => withdrawMediaRequest(f.app.repo, "tv", requestId),
+      withdraw: () => withdrawMediaRequest(forScreenWithdrawal(f.app.repo), "tv", requestId),
     };
   }
   const { job, available, withdraw } = await request(0);
@@ -149,7 +150,7 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   (media === "movies" ? f.movie : f.tv).clearOffers();
   const smaller = listing("small");
   settings[media].maximumReleaseBytes = outcome === "eligible" ? null : smaller.sizeBytes!;
-  f.app.repo.updateSettings(settings);
+  f.app.repo.settings.updateSettings(settings);
   const joined = await request(1);
   expect(joined.job).toBe(job);
   const reads: string[] = [];
@@ -177,11 +178,11 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   if (ambiguous) {
     if (media === "tv") {
       // Only size policy is mutable. A different root cannot inspect the old pin.
-      f.app.repo.updateSettings({ ...settings, tv: { ...settings.tv, managedRoot: join(settings.tv.managedRoot, "other") } });
+      f.app.repo.settings.updateSettings({ ...settings, tv: { ...settings.tv, managedRoot: join(settings.tv.managedRoot, "other") } });
       await expect(f.app.tick()).rejects.toThrow("TV configuration or request changed");
       expect(reads).toEqual([]);
       expect(holds()).toEqual(prior);
-      f.app.repo.updateSettings(settings);
+      f.app.repo.settings.updateSettings(settings);
       f.app.due(job);
     }
     await expect(f.app.tick()).rejects.toThrow(media === "tv" ? "Client unavailable" : "Interrupted registration changed identity or layout");

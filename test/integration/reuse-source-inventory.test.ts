@@ -1,3 +1,4 @@
+import { forCrossSeedPlan, forMovieAdmission, forStateWrite, forTvAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { damageOrigin } from "../fixtures/origin-damage";
@@ -9,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { application } from "../fixtures/application";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { crossSeedPlan } from "../../src/media/cross-seed";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
@@ -23,8 +24,8 @@ import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 async function fixture(options: { sealed?: boolean; published?: boolean; journal?: boolean; oldTorrents?: number; oldProofs?: number } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "reuse-source-inventory-")));
   const db = application(path.join(root, "app.sqlite"), options.journal ? "converted" : "fresh");
-  const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  settings.tv.managedRoot = root; repo.updateSettings(settings);
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
+  settings.tv.managedRoot = root; repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "inventory", username: "inventory", isAdmin: true });
   const entry: TvCatalogEntry = { key: "tvdb:123", tvdbId: 123, tmdbId: 456, title: "Complete Pack", aliases: [],
     year: 2020, anime: false, source: "fixture", relations: [], episodes: [1, 2, 3].map(i => ({
@@ -32,9 +33,9 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: i, absolute: i, source: "fixture" }],
     })) };
   const requested = repo.tv.request(user.id, entry, settings.movies.qualityPolicy, entry.episodes.map(ep => ep.key));
-  const acquisition = queueTvAcquisition(repo, requested.requestId, "initial").acquisition;
+  const acquisition = queueTvAcquisition(forTvAdmission(repo), requested.requestId, "initial").acquisition;
   const contentRoot = path.join(root, "objects"), downloadRoot = path.join(root, "downloads"), sourceRoot = path.join(downloadRoot, "pack");
-  await prepareVideoStorage(repo, contentRoot); await fs.mkdir(sourceRoot, { recursive: true });
+  await prepareVideoStorage(forStateWrite(repo), contentRoot); await fs.mkdir(sourceRoot, { recursive: true });
   const payloads = [Buffer.from("AAAA"), Buffer.from("BBBBB"), Buffer.from("CCCCCC")];
   const data = Buffer.concat(payloads), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());
@@ -68,7 +69,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   if (options.journal) {
     using journal = new Database(path.join(root,"execution.sqlite"));
     journal.exec("CREATE TABLE workflow_runs(id TEXT,workflow TEXT,input TEXT); CREATE TABLE workflow_steps(run_id TEXT,name TEXT,status TEXT,output TEXT)");
-    const run = repo.getJobExecution(acquisition.job_id!)!.run_id;
+    const run = repo.jobs.getJobExecution(acquisition.job_id!)!.run_id;
     journal.query("INSERT INTO workflow_runs VALUES(?,?,?)").run(run, "media-tv_acquire-v1", JSON.stringify({jobId:acquisition.job_id}));
     journal.query("INSERT INTO workflow_steps VALUES(?,?,'completed',?)").run(run,"tv:attempt:999:source-evidence",JSON.stringify(source));
   }
@@ -87,7 +88,7 @@ test("complete canonical pack with only one published episode supplies all membe
     expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toHaveLength(1);
     expect(f.repo.crossSeed.files(f.scope, [4, 5, 6])).toHaveLength(1);
     expect(await f.inventory()).toHaveLength(3);
-    const plan = await crossSeedPlan(f.repo, f.repo.getSettings(), f.command, f.metainfo);
+    const plan = await crossSeedPlan(forCrossSeedPlan(f.repo), f.repo.settings.ensureSettings(), f.command, f.metainfo);
     expect(plan.summary.likelyReuseBytes).toBe(15);
     expect(plan.sources).toHaveLength(3);
     expect(plan.status).toBe("verification-required");
@@ -156,7 +157,7 @@ test("legacy finalized members remain reusable after their reservation moves to 
     const sources = await f.inventory();
     expect(sources).toHaveLength(3);
     expect(sources.some(source => source.id === file.id)).toBe(true);
-    const plan = await crossSeedPlan(f.repo, f.repo.getSettings(), f.command, f.metainfo);
+    const plan = await crossSeedPlan(forCrossSeedPlan(f.repo), f.repo.settings.ensureSettings(), f.command, f.metainfo);
     expect(plan.summary.likelyReuseBytes).toBe(15);
     expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toHaveLength(1);
   } finally { await f.close(); }
@@ -165,11 +166,11 @@ test("legacy finalized members remain reusable after their reservation moves to 
 test("published movie WEB quality is not parsed as a torrent file proof", async () => {
   const f = await fixture();
   try {
-    const settings = f.repo.getSettings();
+    const settings = f.repo.settings.ensureSettings();
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "movie-inventory", username: "movie", isAdmin: true });
     const { targetId } = f.repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const scope = { media: "movie" as const, targetId };
-    const acquisition = queueMovieAcquisition(f.repo, targetId, "initial").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(f.repo), targetId, "initial").acquisition;
     const sourceRoot = path.join(f.downloadRoot, "movie");
     await fs.mkdir(sourceRoot);
     const metainfo = bencode.decode(f.metainfo) as { info: { name: string } };

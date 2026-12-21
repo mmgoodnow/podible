@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { currentEffects, StepDeadlineError } from "../../src/runtime/execution-effects";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
@@ -14,7 +14,7 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
     const {repo,fixture,context,db} = s;
     fixture.addOffer("timeout",1280);
     const movie = s.enqueue("initial",2).job_id!;
-    const id = repo.getJobExecution(movie)!.run_id;
+    const id = repo.jobs.getJobExecution(movie)!.run_id;
     const client = fixture.services.client;
     const add = client.ensureAdded;
     let calls = 0;
@@ -30,8 +30,8 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
     const tick = operationDispatcher(context,{leaseMs:1000,stallMs:2000});
     const pending = tick().catch(error => error);
     using other = openDatabase(path.join(s.root,"app.sqlite"));
-    const second = new BooksRepo(other);
-    const resume = operationDispatcher({...context,repo:second,activeLocks:new Set()});
+    const second = testStores(other);
+    const resume = operationDispatcher({...context,db: second.db,activeLocks:new Set()});
     const timeout = setTimeout(() => deadline.reject(new Error("Blocked add did not time out")), 8000);
     try {
       const reason = await Promise.race([deadline.promise,pending.then(result => {throw result;})]);
@@ -68,7 +68,7 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
     const books = Array.from({length:5},(_,i) => {
       const bookId = repo.catalog.createBook({title:"Volume "+i,author:"Example"}).id;
       // Bad identity must hit the retry limit, but only once storage recovers.
-      return repo.createJob({type:"acquire",bookId,payload:{bookId:bookId+1},maxAttempts:2});
+      return repo.jobs.createJob({type:"acquire",bookId,payload:{bookId:bookId+1},maxAttempts:2});
     });
     const probe = Promise.withResolvers<void>();
     const admit = operationDispatcher(context,{async observeDisk(){
@@ -77,7 +77,7 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
     }});
     const runs = books.map(() => admit().catch(error => error));
     try {
-      expect(books.filter(job => repo.getJobStatus(job.id)==="running")).toHaveLength(4);
+      expect(books.filter(job => repo.jobs.getJobStatus(job.id)==="running")).toHaveLength(4);
       expect(await runs[4]).toBe(false);
     } finally {
       probe.resolve();
@@ -85,7 +85,7 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
     }
     expect(await admit()).toBe(true);
     for (const job of books) {
-      const run = repo.getJobExecution(job.id)!.run_id;
+      const run = repo.jobs.getJobExecution(job.id)!.run_id;
       expect(repo.operations.get(run)).toMatchObject({status:"waiting",failures:0});
       db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
       await expect(resume()).rejects.toThrow("Book request changed");
@@ -97,7 +97,7 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
     fixture.setPlexVerified(true);
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
     expect(await resume()).toBe(true);
-    expect(repo.getJobStatus(movie)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(movie)).toBe("succeeded");
     expect(repo.movies.downloads(s.request.targetId)).toHaveLength(1);
     expect(await resume()).toBe(false);
   } finally {

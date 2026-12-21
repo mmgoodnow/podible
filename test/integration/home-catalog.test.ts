@@ -13,9 +13,9 @@ test("typed HTTP catalog rails share publications, not private requests, and rej
     const { repo, db, admin } = data;
     publishRailMovie(repo, db, admin.id, 900, "A shared movie", "2026-10-01T00:00:00Z");
     publishRailTv(repo, db, admin.id, 901, "A shared series", "2026-10-02T00:00:00Z", "2026-10-02");
-    repo.movies.request(admin.id, { ...fixtureMovie, tmdbId: 902, title: "Private pending movie" }, repo.getSettings().movies.qualityPolicy);
-    repo.tv.requestSeasons(admin.id, { ...fixtureTvEntry(), key: "tvdb:903", tmdbId: 903, tvdbId: 903, title: "Private pending TV" }, repo.getSettings().movies.qualityPolicy, [2]);
-    const handle = createPodibleFetchHandler(repo, Date.now());
+    repo.movies.request(admin.id, { ...fixtureMovie, tmdbId: 902, title: "Private pending movie" }, repo.settings.ensureSettings().movies.qualityPolicy);
+    repo.tv.requestSeasons(admin.id, { ...fixtureTvEntry(), key: "tvdb:903", tmdbId: 903, tvdbId: 903, title: "Private pending TV" }, repo.settings.ensureSettings().movies.qualityPolicy, [2]);
+    const handle = createPodibleFetchHandler(repo.db, Date.now());
     const client = createTRPCClient<AppRouter>({ links: [httpLink({ url: "http://localhost/api/trpc", headers: { cookie: "podible_session=book-spa-reader" },
       fetch: async (url, init) => { const r = await handle(new Request(String(url), init)); return { ok: r.ok, status: r.status, headers: r.headers, json: () => r.json() }; } })] });
     const before = db.query("SELECT total_changes() AS n").get();
@@ -46,8 +46,8 @@ test("typed discovery reuses configured credentials and sanitizes a partial remo
       : Response.json({ results: [{ id: 904, name: "Public discovery series", poster_path: "/public.jpg" }] });
   }, { preconnect: fetch.preconnect }));
   try {
-    const settings = data.repo.getSettings(); settings.movies.tmdbAccessToken = "home-integration-secret"; data.repo.updateSettings(settings);
-    const handle = createPodibleFetchHandler(data.repo, Date.now());
+    const settings = data.repo.settings.ensureSettings(); settings.movies.tmdbAccessToken = "home-integration-secret"; data.repo.settings.updateSettings(settings);
+    const handle = createPodibleFetchHandler(data.repo.db, Date.now());
     const client = createTRPCClient<AppRouter>({ links: [httpLink({ url: "http://localhost/api/trpc", headers: { cookie: "podible_session=book-spa-reader" },
       fetch: async (url, init) => { const r = await handle(new Request(String(url), init)); return { ok: r.ok, status: r.status, headers: r.headers, json: () => r.json() }; } })] });
     const result = await client.catalog.discovery.query({});
@@ -70,10 +70,10 @@ test("native backdrop RPC resolves an older title without changing the library o
       backdrop_path: "/wide.jpg", external_ids: { tvdb_id: 777 }, seasons: [] });
   }, { preconnect: fetch.preconnect }));
   try {
-    const settings = data.repo.getSettings();
+    const settings = data.repo.settings.ensureSettings();
     settings.movies.tmdbAccessToken = "backdrop-fixture";
-    data.repo.updateSettings(settings);
-    const handle = createPodibleFetchHandler(data.repo, Date.now());
+    data.repo.settings.updateSettings(settings);
+    const handle = createPodibleFetchHandler(data.repo.db, Date.now());
     const before = data.db.query("SELECT total_changes() AS n").get();
     const response = await handle(new Request("http://localhost/rpc", { method: "POST",
       headers: { cookie: "podible_session=book-spa-reader", "content-type": "application/json" },

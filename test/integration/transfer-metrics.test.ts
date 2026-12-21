@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import type { TransferMetricsAdapters } from "../../src/media/transfer-metrics-collect";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
@@ -14,14 +14,14 @@ import { metricsId, observeTransfers } from "../../src/worker/metrics-operation"
 
 async function sample(f: Awaited<ReturnType<typeof fixture>>, transferMetricsAdapters: TransferMetricsAdapters = f.adapters) {
   f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='waiting'", [metricsId]);
-  expect(await observeTransfers({ repo: f.repo, transferMetricsAdapters })).toBe(true);
+  expect(await observeTransfers({ db: f.repo.db, transferMetricsAdapters })).toBe(true);
 }
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "transfer-metrics-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings(); settings.movies.managedRoot = root; settings.libraryRoot = path.join(root, "library"); repo.updateSettings(settings);
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings(); settings.movies.managedRoot = root; settings.libraryRoot = path.join(root, "library"); repo.settings.updateSettings(settings);
   const clientId = `transmission:${randomUUID()}`;
   let now = Date.parse("2026-11-05T12:00:00Z"), calls = 0;
   const rows: Record<string, unknown>[] = [];
@@ -42,10 +42,10 @@ async function fixture() {
     if (crossSeed) {
       const operationId = randomUUID();
       const command = crossSeedCommandSchema.parse({ operationId, scope, releaseId: 1 });
-      const job = repo.createJob({ type: "torrent_reuse" });
+      const job = repo.jobs.createJob({ type: "torrent_reuse" });
       const receipt = { command, jobId: job.id, commandHash: crossSeedCommandHash(command), createdAt: new Date(now).toISOString() };
       repo.crossSeed.saveReceipt(receipt);
-      record = repo.reserveReuseTorrent(ref, location, `offer-${n}`, scope, operationId);
+      record = repo.reuse.reserveReuseTorrent(ref, location, `offer-${n}`, scope, operationId);
       repo.crossSeed.saveReceipt({ ...receipt,
         outcome: { kind: "seeding", reason: "registered", at: new Date(now).toISOString(), torrentId: record.id, infoHash: hash,
           reusedBytes: 96, downloadedBytes: 4, totalBytes: 100, accountingVersion: 1, sidecarDownloadBytes: 2, contentRepairBytes: 2, contentFileCount: 1 } });
@@ -71,11 +71,11 @@ test("an unregistered format or mismatched storage root cannot acquire a reuse r
     const ref = { clientId: f.adapters.connection.clientId, nativeId: "a".repeat(40) }, operationId = randomUUID();
     expect(crossSeedCommandSchema.safeParse({ operationId, scope: { media: "music", targetId: 1 }, releaseId: 1 }).success).toBe(false);
     const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
-    const job = f.repo.createJob({ type: "torrent_reuse" });
+    const job = f.repo.jobs.createJob({ type: "torrent_reuse" });
     f.repo.crossSeed.saveReceipt({ command, jobId: job.id, commandHash: crossSeedCommandHash(command), createdAt: job.created_at });
-    expect(() => f.repo.reserveReuseTorrent(ref, { rootId: "tv", relativePath: "reuse/data" }, "fixture",
+    expect(() => f.repo.reuse.reserveReuseTorrent(ref, { rootId: "tv", relativePath: "reuse/data" }, "fixture",
       { media: "movie", targetId: 1 }, operationId)).toThrow("another media root");
-    expect(f.repo.reuseTorrent(ref)).toBeFalsy();
+    expect(f.repo.reuse.reuseTorrent(ref)).toBeFalsy();
     expect(f.repo.crossSeed.registrationOwner(ref)).toBeFalsy();
   } finally { await f.close(); }
 });
@@ -184,7 +184,7 @@ test("one durable clock drains old work, honors exclusive maintenance and coales
   const f = await fixture();
   try {
     await f.add(1);
-    const ctx = { repo: f.repo, transferMetricsAdapters: f.adapters, activeLocks: new Set(["*"]) };
+    const ctx = { db: f.repo.db, transferMetricsAdapters: f.adapters, activeLocks: new Set(["*"]) };
     expect(await observeTransfers(ctx)).toBe(false);
     ctx.activeLocks.clear();
     expect(await observeTransfers(ctx)).toBe(true);
@@ -193,19 +193,19 @@ test("one durable clock drains old work, honors exclusive maintenance and coales
     expect(f.repo.operations.get(metricsId)).toMatchObject({ status: "waiting", lease: null });
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
     f.db.query("UPDATE operations SET status='running', lease='dead', due_ms=0 WHERE id=?").run(metricsId);
-    expect(await observeTransfers({ ...ctx, repo: new BooksRepo(f.db) })).toBe(true);
+    expect(await observeTransfers({ ...ctx, db: f.db })).toBe(true);
     expect(f.calls()).toBe(2);
-    expect(f.repo.listJobsByType("torrent_metrics_collect")).toHaveLength(0);
+    expect(f.repo.jobs.listJobsByType("torrent_metrics_collect")).toHaveLength(0);
   } finally { await f.close(); }
 });
 
 test("native cancellation immediately releases the periodic transfer clock", async () => {
   const f = await fixture();
   try {
-    const ctx = { repo: f.repo, transferMetricsAdapters: f.adapters };
-    const old = f.repo.createJob({ type: "torrent_metrics_collect" });
-    f.repo.markJobCancelled(old.id);
-    expect(f.repo.getJobStatus(old.id)).toBe("cancelled");
+    const ctx = { db: f.repo.db, transferMetricsAdapters: f.adapters };
+    const old = f.repo.jobs.createJob({ type: "torrent_metrics_collect" });
+    f.repo.jobs.markJobCancelled(old.id);
+    expect(f.repo.jobs.getJobStatus(old.id)).toBe("cancelled");
     expect(await observeTransfers(ctx)).toBe(true);
     expect(f.repo.operations.get(metricsId)).not.toBeNull();
   } finally { await f.close(); }
@@ -216,7 +216,7 @@ test("revoking a lease during client I/O prevents stale counter writes", async (
   try {
     const { record } = await f.add(1);
     const { connection } = f.adapters;
-    const ctx = { repo: f.repo, transferMetricsAdapters: { ...f.adapters, connection: {
+    const ctx = { db: f.repo.db, transferMetricsAdapters: { ...f.adapters, connection: {
       ...connection, get: async (...args: Parameters<typeof connection.get>) => {
         f.repo.operations.cancel(metricsId);
         return connection.get(...args);
@@ -232,7 +232,7 @@ test("sample and deadline commit together, with retry after a failed commit", as
   const f = await fixture();
   try {
     await f.add(1);
-    const ctx = { repo: f.repo, transferMetricsAdapters: f.adapters };
+    const ctx = { db: f.repo.db, transferMetricsAdapters: f.adapters };
     f.db.exec(`CREATE TRIGGER block_finish BEFORE UPDATE ON operations WHEN NEW.status='waiting'
       BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
     await expect(observeTransfers(ctx)).rejects.toThrow("interrupted");
@@ -254,7 +254,7 @@ test("historical transfer samples and collection time survive application restar
   db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES('transfer-metrics:collection',?,?)",
     [JSON.stringify({ at, since: at, unavailableReason: null }), at]);
   initializeApplication(db);
-  const status = new BooksRepo(db).transferMetrics.status({ hours: 24 }, Date.parse(at));
+  const status = testStores(db).transferMetrics.status({ hours: 24 }, Date.parse(at));
   expect(status.trackingSince).toBe(at);
   expect(status.history).toMatchObject([{ at, seedingTorrents: 1, uploadedBytes: 1000, reusedBytes: 96 }]);
 });
@@ -263,18 +263,18 @@ test("metrics collection executes durably without torrent controls and survives 
   const f = await fixture();
   try {
     await f.add(1);
-    const job = f.repo.createJob({ type: "torrent_metrics_collect" });
+    const job = f.repo.jobs.createJob({ type: "torrent_metrics_collect" });
     const { testWorker } = await import("../fixtures/native-worker");
-    const runtime = await testWorker({ repo: f.repo, getSettings: () => f.repo.getSettings(), transferMetricsAdapters: f.adapters });
+    const runtime = await testWorker({ db: f.repo.db, getSettings: () => f.repo.settings.ensureSettings(), transferMetricsAdapters: f.adapters });
     try {
       await runtime.reconcile(); const end = Date.now() + 5000;
-      while (!["succeeded", "failed"].includes(f.repo.getJob(job.id)!.status)) {
+      while (!["succeeded", "failed"].includes(f.repo.jobs.getJob(job.id)!.status)) {
         if (Date.now() > end) throw new Error("Metrics execution timed out"); await Bun.sleep(10);
       }
-      expect(f.repo.getJob(job.id)).toMatchObject({ status: "succeeded", error: null });
+      expect(f.repo.jobs.getJob(job.id)).toMatchObject({ status: "succeeded", error: null });
     } finally { await runtime.stop(); }
     using reopened = openDatabase(f.db.filename);
-    expect(new BooksRepo(reopened).transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
+    expect(testStores(reopened).transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
   } finally { await f.close(); }
 });
 

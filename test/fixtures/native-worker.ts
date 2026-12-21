@@ -1,18 +1,18 @@
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import type { BooksRepo } from "../../src/repo";
+import { operations, startJobs } from "../../src/runtime/persistence/jobs";
 
-export type WorkerHost = Parameters<typeof operationDispatcher>[0] & { repo: BooksRepo };
+export type WorkerHost = Parameters<typeof operationDispatcher>[0];
 
 // Single-turn fixtures must not mistake another job's successful tick for
 // their own. Admission claims synchronously, before yielding to the operation.
 export async function tickJob(host: WorkerHost, jobId: number, options?: Parameters<typeof operationDispatcher>[1]) {
-  const { repo } = host;
-  const id = repo.getJobExecution(jobId)?.run_id;
+  const ops = operations(host.db);
+  const id = startJobs(host.db).getJobExecution(jobId)?.run_id;
   if (!id) throw Error("Missing execution for job " + jobId);
-  const before = repo.operations.get(id)!;
+  const before = ops.get(id)!;
   const pending = operationDispatcher(host, options)();
-  const admitted = repo.operations.get(id)!;
+  const admitted = ops.get(id)!;
   const ran = await pending;
   if (!ran || !admitted.lease || admitted.lease === before.lease)
     throw Error("Expected scheduler to admit " + id + " (" + before.status + " at " + before.stage + ")");
@@ -26,6 +26,7 @@ type Options = NonNullable<Parameters<typeof createOperationRuntime>[3]> & {
 };
 
 export async function testWorker(context: WorkerHost, options: Options = {}) {
+  const ops = operations(context.db);
   const runtime = createOperationRuntime(context, options.torrentCompletionDirectory, options.plexEventFetcher, {
     // The host's free space isn't the test library's storage budget.
     observeDisk: async () => ({
@@ -35,8 +36,8 @@ export async function testWorker(context: WorkerHost, options: Options = {}) {
     ...options,
   });
   const interval = setInterval(() => {
-    if (!options.torrentCompletionDirectory && options.signalTransfers !== false) context.repo.operations.signalTransfers();
-    context.repo.operations["db"].exec("UPDATE operations SET due_ms=0 WHERE status='ready' AND failures>0");
+    if (!options.torrentCompletionDirectory && options.signalTransfers !== false) ops.signalTransfers();
+    context.db.exec("UPDATE operations SET due_ms=0 WHERE status='ready' AND failures>0");
     void runtime.reconcile();
   }, 10);
   return {

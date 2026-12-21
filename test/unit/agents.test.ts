@@ -1,3 +1,4 @@
+import { forBookSearch } from "../fixtures/inputs";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
@@ -6,7 +7,7 @@ import { Usage } from "@openai/agents-core";
 
 import { selectManualImportPaths, selectSearchCandidates } from "../../src/library/agents";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings, parseSettings } from "@podible/application/settings";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import type { TorznabResult } from "../../src/media/indexer-gateway";
@@ -351,7 +352,7 @@ describe("agent decisions", () => {
   test("search agent inspect tool can inspect torrent file list before selecting", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const torrentUrl = "https://example.com/twilight-saga.torrent";
     const torrentBytes = makeMultiFileTorrentBytes("Twilight Saga", [
@@ -427,7 +428,7 @@ describe("agent decisions", () => {
           ],
           book: { id: 1, title: "Twilight", author: "Stephenie Meyer" },
         },
-        { repo, modelProvider: fakeProvider }
+        { repo: forBookSearch(repo), modelProvider: fakeProvider }
       );
 
       expect(decision.mode).toBe("agent");
@@ -446,7 +447,7 @@ describe("agent decisions", () => {
   test("book inspection failures never send credential-bearing errors to the model", async () => {
     using db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const url = "https://indexer.invalid/download?apikey=fixture-book-secret";
     const originalFetch = globalThis.fetch;
     let fetches = 0;
@@ -464,7 +465,7 @@ describe("agent decisions", () => {
         book: { id: 1, title: "Twilight", author: "Stephenie Meyer" },
         results: [{ title: "Twilight Stephenie Meyer MP3", provider: "fixture", mediaType: "audio",
           url, guid: "fixture", infoHash: null, sizeBytes: 1000, seeders: 1, leechers: 0, raw: {} }],
-      }, { repo, modelProvider: fake });
+      }, { repo: forBookSearch(repo), modelProvider: fake });
       expect(decision.mode).toBe("agent");
       expect(fetches).toBe(1);
       expect(fake.requests).toHaveLength(2);
@@ -477,7 +478,7 @@ describe("agent decisions", () => {
     for (const media of ["audio", "ebook"] as const) {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       const wrongTag = media === "audio" ? "EPUB" : "MP3";
       const correctFile = media === "audio" ? "Foundation.m4b" : "Foundation.epub";
       const candidates: TorznabResult[] = ["decoy", "complete", "rejected"].map((name) => ({
@@ -514,10 +515,10 @@ describe("agent decisions", () => {
           rejectedGuids: ["rejected"], forceAgent: media === "audio",
           book: { id: 1, title: "Foundation", author: "Isaac Asimov" },
         };
-        const fallback = await selectSearchCandidates(defaultSettings(), { ...input, forceAgent: false }, { repo });
+        const fallback = await selectSearchCandidates(defaultSettings(), { ...input, forceAgent: false }, { repo: forBookSearch(repo) });
         expect(fallback.mode).toBe("deterministic");
         expect(fallback.selections).toEqual([]);
-        const decision = await selectSearchCandidates(settings, input, { repo, modelProvider: fakeProvider });
+        const decision = await selectSearchCandidates(settings, input, { repo: forBookSearch(repo), modelProvider: fakeProvider });
         expect(decision.mode).toBe("agent");
         expect(decision.selections[0].parts).toEqual([candidates[1]]);
         expect(fakeProvider.requests).toHaveLength(2);
@@ -568,7 +569,7 @@ describe("agent decisions", () => {
   test("failed GUID and URL may identify new content, but unknown and explicitly failed hashes stay excluded", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const book = repo.catalog.createBook({ title: "Foundation", author: "Isaac Asimov" });
     const url = "https://example.invalid/mutable.torrent";
     const failed = repo.bookReleases.create({
@@ -592,7 +593,7 @@ describe("agent decisions", () => {
         query: "Foundation Isaac Asimov", media: "audio", results: candidates, forceAgent: true,
         book: { id: book.id, title: book.title, author: book.author },
         rejectedUrls: [url], rejectedGuids: ["mutable"], rejectedInfoHashes: ["a".repeat(40), "c".repeat(40)],
-      }, { repo, modelProvider: fakeProvider });
+      }, { repo: forBookSearch(repo), modelProvider: fakeProvider });
       expect(decision.selections[0].parts).toEqual([candidates[2]]);
       const prompt = JSON.stringify(fakeProvider.requests[0].input);
       expect(prompt).toContain(candidates[2].title);

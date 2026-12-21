@@ -1,3 +1,4 @@
+import { forBookSearch, forRegisterBookDownload, forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
@@ -18,7 +19,7 @@ import { selectManualImportPaths, selectSearchCandidates } from "../../src/libra
 import type { DecisionsTransport } from "../../src/media/decisions";
 import { createMovieDecider } from "../../src/movies/agents";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { createTvDecider } from "../../src/tv/agents";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
@@ -110,12 +111,12 @@ const noMetainfo = async () => { throw new Error("Unexpected torrent inspection"
 test("all six acquisition questions accept a screened local candidate without running Responses", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+  const repo = testStores(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const mock = decisions();
   const audioOffer = { ...offer, title: "Dune Frank Herbert Audiobook M4B", mediaType: "audio" as const, guid: "private-evidence", leechers: 0, raw: {} };
-  await withAgentUsageAccounting(repo, async () => {
+  await withAgentUsageAccounting(forStateTransaction(repo), async () => {
     const searched = await selectSearchCandidates(settings, { media: "audio", book, query: "Dune Frank Herbert", results: [audioOffer] }, {
-      repo, modelProvider: noResponses, preferSearchAgent: true, freshAcquisitionDecisions: { fetch: mock.fetcher, minConfidence: 0.95, minMargin: 0.5 },
+      repo: forBookSearch(repo), modelProvider: noResponses, preferSearchAgent: true, freshAcquisitionDecisions: { fetch: mock.fetcher, minConfidence: 0.95, minMargin: 0.5 },
     });
     expect(searched.selections[0]?.parts).toEqual([audioOffer]);
     const bookFile = { sourcePath: "/private-evidence/Dune Frank Herbert.m4b", relativePath: "Dune Frank Herbert.m4b", ext: ".m4b",
@@ -132,7 +133,7 @@ test("all six acquisition questions accept a screened local candidate without ru
     expect((await tv.inspect(tvImport)).files[0]).toMatchObject({ fileIndex: 7, episodeIds: [episode.id], facts: { identityVerified: true } });
   });
   expect(mock.questions).toEqual(["book_release", "book_import", "movie_release", "movie_import", "tv_release", "tv_import"]);
-  const metrics = agentUsagePrometheus(repo);
+  const metrics = agentUsagePrometheus(forStateRead(repo));
   for (const question of mock.questions) expect(metrics).toContain(`podible_agent_acquisition_decisions_total{question="${question}",outcome="accepted"} 1`);
   expect(metrics).toMatch(/podible_agent_model_call_seconds_total\{workflow="tv",api="decisions"/);
   expect(metrics).not.toContain("private-evidence");
@@ -141,13 +142,13 @@ test("all six acquisition questions accept a screened local candidate without ru
 test("abstention escalates to real local tool execution in each new review path", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const mock = decisions(["abstain", "abstain", "abstain", "abstain", "abstain"]);
   const book = { id: 4, title: "Dune", author: "Frank Herbert" };
   const bookFiles = [{ sourcePath: "/private-evidence/Dune Frank Herbert.epub", relativePath: "Dune Frank Herbert.epub", ext: ".epub",
     size: 123, mtimeMs: 0, supportedAudio: false, supportedEbook: true }];
   const bookAgent = responses("listImportFiles", { offset: 0, limit: 1 }, { selectedIndices: [], confidence: 0.8, reason: "Do not import" });
-  await withAgentUsageAccounting(repo, async () => {
+  await withAgentUsageAccounting(forStateTransaction(repo), async () => {
     expect((await selectManualImportPaths(settings, { mediaType: "ebook", book, files: bookFiles },
       { modelProvider: bookAgent.provider, freshImportDecisions: mock.fetcher })).selectedPaths).toEqual([]);
     const movieSelector = responses("listReleases", { offset: 0, limit: 1 }, { index: null, facts: fixtureFacts(), reason: "No eligible release" });
@@ -160,7 +161,7 @@ test("abstention escalates to real local tool execution in each new review path"
     expect((await createTvDecider(settings, tvVerifier.provider, undefined, noMetainfo, mock.fetcher).inspect(tvImport)).files).toEqual([]);
   });
   expect(mock.questions).toEqual(["book_import", "movie_release", "movie_import", "tv_release", "tv_import"]);
-  for (const question of mock.questions) expect(agentUsagePrometheus(repo)).toContain(`podible_agent_acquisition_decisions_total{question="${question}",outcome="escalated"} 1`);
+  for (const question of mock.questions) expect(agentUsagePrometheus(forStateRead(repo))).toContain(`podible_agent_acquisition_decisions_total{question="${question}",outcome="escalated"} 1`);
 });
 
 test("hard gates keep ambiguous or incompatible inputs out of the Decisions fast path", async () => {
@@ -225,7 +226,7 @@ test("the bounded video cohort accepts twelve screened choices, but not thirteen
 test.each([false, true])("managed review cannot publish by fallback or select an unowned file (invalid index: %s)", async invalid => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+  const repo = testStores(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "managed-review-")));
   const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"));
   const config = { ...settings, libraryRoot: root };
@@ -245,7 +246,7 @@ test.each([false, true])("managed review cannot publish by fallback or select an
   const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(request, { preconnect: fetch.preconnect }));
   try {
     const torrent = bencode.encode({ info: { name: "Dune Frank Herbert.pdf", length: 10, "piece length": 16384, pieces: Buffer.alloc(20) } });
-    const binding = await registerBookDownload(repo, config, book.id, torrent, { bookTorrentClient: client },binding=>binding,"audio");
+    const binding = await registerBookDownload(forRegisterBookDownload(repo), config, book.id, torrent, { bookTorrentClient: client },binding=>binding,"audio");
     const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert PDF",
       mediaType: "ebook", url: offer.url, infoHash: binding.info_hash, status: "downloaded" });
     repo.bookTorrents.attach(binding.info_hash, release.id);
@@ -255,9 +256,9 @@ test.each([false, true])("managed review cannot publish by fallback or select an
     await fs.writeFile(file, "%PDF-1.4\n%");
     const other = path.join(path.dirname(file), "unowned.pdf");
     await fs.writeFile(other, "%PDF-1.4\n%");
-    const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id,
+    const job = repo.jobs.createJob({ type: "import", bookId: book.id, releaseId: release.id,
       payload: { preferAgentFirst: true, basePath: other, selectedPaths: [other] } });
-    await expect(processImportJob({ repo, getSettings: () => config, bookTorrentClient: client, onLog() {} }, job))
+    await expect(processImportJob({ db: repo.db, getSettings: () => config, bookTorrentClient: client, onLog() {} }, job))
       .rejects.toThrow(invalid ? "out-of-range file index" : "did not confirm a safe file");
     expect(reviews).toBe(1);
     expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();

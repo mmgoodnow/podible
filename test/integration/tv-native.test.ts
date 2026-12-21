@@ -1,3 +1,4 @@
+import { forRequestTvSelection, forTvAdmission } from "../fixtures/inputs";
 import { rpcContext, type RpcOptions } from "../fixtures/rpc";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, spyOn, test } from "bun:test";
@@ -7,7 +8,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { appRouter } from "../../src/trpc";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { tvRouter } from "../../src/rpc/tv-router";
@@ -32,7 +33,7 @@ async function setup() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-tv-"));
   const file = path.join(root, "app.sqlite");
   const db = openDatabase(file);
-  const repo = new BooksRepo(db); repo.ensureSettings();
+  const repo = testStores(db); repo.settings.ensureSettings();
   for (const username of ["one", "two", "admin"]) {
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: username === "admin" });
     repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
@@ -49,12 +50,12 @@ async function setup() {
   const otherExecutions = () => db.query<{ job_id: number }, []>("SELECT job_id FROM job_executions")
     .all().filter(row => !refreshJobs.has(row.job_id));
   async function refresh(owner = repo) {
-    const job = owner.createJob({ type: "tv_sync", maxAttempts: 1 });
-    using resolved = spyOn(configuredTvCatalog(owner.getSettings()), "resolve").mockImplementation(id => fixture.catalog.resolve(id));
+    const job = owner.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+    using resolved = spyOn(configuredTvCatalog(owner.settings.ensureSettings()), "resolve").mockImplementation(id => fixture.catalog.resolve(id));
     const original = native.refreshNativeTvRequests;
     let result: ReturnType<typeof original> | undefined;
     using observed = spyOn(native, "refreshNativeTvRequests").mockImplementation((...args) => result = original(...args));
-    await dispatchSync(db, { repo: owner, getSettings: () => owner.getSettings(), onLog() {} }, job.id);
+    await dispatchSync(db, { db: owner.db, getSettings: () => owner.settings.ensureSettings(), onLog() {} }, job.id);
     refreshJobs.add(job.id);
     expect(observed).toHaveBeenCalledTimes(1);
     if (!result) throw new Error("Missing native refresh result");
@@ -144,9 +145,9 @@ test("request detail distinguishes stale speed from last reported bytes and excl
     const updated = (await s.call("myRequest", { requestId: request.requestId }) as any).request;
     expect(updated.progress.download).toEqual({ bytesDone: 1299, sizeBytes: 2000, bytesPerSecond: null, etaSeconds: null, lastReportedAt });
 
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     settings.tv.managedRoot = await fs.realpath(s.root);
-    s.repo.updateSettings(settings);
+    s.repo.settings.updateSettings(settings);
     const downloadDir = path.join(settings.tv.managedRoot, "downloads", "private-slot");
     await fs.mkdir(downloadDir, { recursive: true });
     let reads = 0, leftUntilDone = 600, secondLeft = 0, secondRate = 0, offline = false;
@@ -238,7 +239,7 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     await expect(show()).rejects.toMatchObject({ code: -32602 });
     const details = async () => (await s.call("details", { tmdbId: 70 }, "two")) as any;
     expect((await details()).seasons.find((season: any) => season.number === 2)).toEqual({ number: 2, available: 0, requested: true });
-    const a = queueTvAcquisition(s.repo, request.requestId, "initial").acquisition;
+    const a = queueTvAcquisition(forTvAdmission(s.repo), request.requestId, "initial").acquisition;
     const published = episodes.filter(ep => ["tvdb:7004", "tvdb:7001"].includes(ep.key));
     const files = published.map(ep => ({
       id: randomUUID(), relativePath: `files/${ep.id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [ep.id],
@@ -429,7 +430,7 @@ test("refresh follows a selected special by stable key without adding new specia
 test("legacy season-zero requests remain readable and cover their existing special episodes", async () => {
   const s = await setup();
   try {
-    const legacy = s.repo.tv.requestSeasons(s.repo.identity.getSessionByTokenHash(hashSessionToken("one"))!.user_id, s.fixture.entry(), s.repo.getSettings().movies.qualityPolicy, [0]);
+    const legacy = s.repo.tv.requestSeasons(s.repo.identity.getSessionByTokenHash(hashSessionToken("one"))!.user_id, s.fixture.entry(), s.repo.settings.ensureSettings().movies.qualityPolicy, [0]);
     expect(await s.call("myRequest", { requestId: legacy.requestId })).toMatchObject({ request: { seasonNumbers: [0], specialEpisodeKeys: [] } });
     await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] }, "two")).rejects.toThrow("already requested");
     await s.call("withdraw", { requestId: legacy.requestId });
@@ -461,7 +462,7 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     const acquisition = s.repo.tv.acquisitions(first.targetId).find((a) => a.request_id === first.requestId)!;
     s.repo.tv.decision(acquisition.id, { url: "https://private.invalid/?token=secret", otherRequest: second.requestId });
     s.repo.tv.event(first.targetId, acquisition.id, "private-native-event", "blocked", "Private diagnostic token=secret");
-    const handler = createPodibleFetchHandler(s.repo, Date.now(), null);
+    const handler = createPodibleFetchHandler(s.repo.db, Date.now(), null);
     async function rpc(method: string, params = {}, token = "one") {
       return (await (await handler(new Request("http://localhost/rpc", { method: "POST", headers: {
         cookie: `podible_session=${token}`, "Content-Type": "application/json",
@@ -478,9 +479,9 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     expect((await rpc("myRequest", { requestId: 99999 })).error.code).toBe(-32003);
     s.db.query("UPDATE lifecycle_requests SET created_at='2020-01-01T00:00:00.000Z' WHERE id='tv:' || ?").run(first.requestId);
     expect((await rpc("withdraw", { requestId: first.requestId })).result.request.withdrawn).toBe(true);
-    expect(s.repo.getJobStatus(first.acquisitions[0].jobId) === "cancelled").toBe(true);
+    expect(s.repo.jobs.getJobStatus(first.acquisitions[0].jobId) === "cancelled").toBe(true);
     expect(s.db.query("SELECT * FROM job_executions JOIN operations ON operations.id=run_id WHERE status='cancelled' AND job_id=?").all(first.acquisitions[0].jobId)).toHaveLength(1);
-    expect(s.repo.getJob(second.acquisitions[0].jobId)!.status).toBe("queued");
+    expect(s.repo.jobs.getJob(second.acquisitions[0].jobId)!.status).toBe("queued");
     expect(s.repo.tv.activeRequestCount(first.targetId)).toBe(1);
     expect(s.count("tv_episodes")).toBe(5);
     expect(s.repo.retention.get({ namespace: "tv-target", id: String(first.targetId) })?.desiredPresence).toBe("present");
@@ -505,7 +506,7 @@ test("native future-only season intent survives reopening, metadata expansion, a
       numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null, source: "verified-catalog" }] });
     entry.episodes[4]!.airDate = "2020-01-01";
     s.fixture.setEntry(entry);
-    const reopenedDb = openDatabase(s.file), reopened = new BooksRepo(reopenedDb);
+    const reopenedDb = openDatabase(s.file), reopened = testStores(reopenedDb);
     try {
       expect(nativeTvRequestScope(reopened.tv.requestById(first.requestId)!)).toEqual({ tmdbId: 70, seasonNumbers: [2] });
       expect(await s.refresh(reopened)).toEqual({ refreshed: 1, errors: [] });
@@ -584,7 +585,7 @@ test("native season scope is complete beyond fifty episodes and catalog reads oc
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: index + 1, absolute: null, source: "verified-catalog" }],
     }));
     s.fixture.setEntry(entry);
-    const result = await requestTvSelection(s.repo, { ...s.fixture.catalog, async resolve(tmdbId) {
+    const result = await requestTvSelection(forRequestTvSelection(s.repo), { ...s.fixture.catalog, async resolve(tmdbId) {
       expect(s.db.inTransaction).toBe(false); return s.fixture.catalog.resolve(tmdbId);
     } }, s.repo.identity.getSessionByTokenHash(hashSessionToken("one"))!.user_id, { tmdbId: 70, seasonNumbers: [1] });
     expect(s.repo.tv.requestedEpisodes(result.requestId)).toHaveLength(64);
@@ -630,9 +631,9 @@ test("normal tv_sync refreshes native season intent without Seerr and checkpoint
       numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null, source: "verified-catalog" }] });
     s.fixture.setEntry(entry);
     const sync = async (tvSyncServices?: TvSyncServices) => {
-      const job = s.repo.createJob({ type: "tv_sync", maxAttempts: 1 });
-      using catalog = spyOn(configuredTvCatalog(s.repo.getSettings()), "resolve").mockImplementation(id => s.fixture.catalog.resolve(id));
-      await dispatchSync(s.db, { repo: s.repo, getSettings: () => s.repo.getSettings(), tvSyncServices, onLog() {} }, job.id);
+      const job = s.repo.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+      using catalog = spyOn(configuredTvCatalog(s.repo.settings.ensureSettings()), "resolve").mockImplementation(id => s.fixture.catalog.resolve(id));
+      await dispatchSync(s.db, { db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), tvSyncServices, onLog() {} }, job.id);
     };
     const bridge = new Proxy({} as TvSyncServices, { get() { throw new Error("Seerr bridge must not be touched"); } });
     await sync(bridge);
@@ -640,12 +641,12 @@ test("normal tv_sync refreshes native season intent without Seerr and checkpoint
     const resolved = s.fixture.calls.resolve;
     await sync(bridge);
     expect(s.fixture.calls.resolve).toBeGreaterThan(resolved); expect(s.repo.tv.requests()).toHaveLength(1);
-    expect(s.repo.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
     expect(s.repo.tv.origins()).toEqual([]);
     expect(s.db.query("SELECT * FROM app_state WHERE key LIKE 'tv-seerr-feed:%'").all()).toEqual([]);
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     settings.movies.seerr.url = "https://seerr.invalid"; settings.movies.seerr.apiKey = "movie-bridge-key";
-    s.repo.updateSettings(settings);
+    s.repo.settings.updateSettings(settings);
     // A movie-only Seerr configuration must not activate an unconfigured TV bridge.
     await sync();
     expect(s.db.query("SELECT * FROM app_state WHERE key LIKE 'tv-seerr-feed:%'").all()).toEqual([]);
@@ -657,21 +658,21 @@ test("native metadata intake logs unavailable mapping and fences configuration c
   try {
     const first = (await s.call("request", { tmdbId: 70, seasonNumbers: [2] }) as any).request;
     const logs: string[] = [];
-    const ctx = { repo: s.repo, getSettings: () => s.repo.getSettings(), onLog: (line: string) => { logs.push(line); } };
+    const ctx = { db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), onLog: (line: string) => { logs.push(line); } };
     const sync = async (resolve: TvCatalog["resolve"]) => {
-      const job = s.repo.createJob({ type: "tv_sync", maxAttempts: 1 });
-      using catalog = spyOn(configuredTvCatalog(s.repo.getSettings()), "resolve").mockImplementation(resolve);
+      const job = s.repo.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+      using catalog = spyOn(configuredTvCatalog(s.repo.settings.ensureSettings()), "resolve").mockImplementation(resolve);
       await dispatchSync(s.db, ctx, job.id);
     };
     await sync(async () => { throw new TvCatalogError("SkyHook unavailable; retry later"); });
     expect(logs[0]).toContain(`request=${first.requestId} metadata unavailable: SkyHook unavailable`);
     expect(s.repo.tv.requestedEpisodes(first.requestId)).toHaveLength(1);
     await expect(sync(async tmdbId => {
-      const settings = s.repo.getSettings(); settings.movies.tmdbAccessToken = "rotated"; s.repo.updateSettings(settings);
+      const settings = s.repo.settings.ensureSettings(); settings.movies.tmdbAccessToken = "rotated"; s.repo.settings.updateSettings(settings);
       return s.fixture.catalog.resolve(tmdbId);
     })).rejects.toThrow("configuration changed");
     expect(s.repo.tv.requestedEpisodes(first.requestId)).toHaveLength(1);
-    expect(s.repo.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
   } finally { await s.close(); }
 });
 
@@ -679,7 +680,7 @@ test("real application tRPC wiring exposes USER TV discovery and own-request rea
   const s = await setup();
   try {
     const first = (await s.call("request", { tmdbId: 70, seasonNumbers: [2] }) as any).request;
-    const handler = createPodibleFetchHandler(s.repo, Date.now(), null);
+    const handler = createPodibleFetchHandler(s.repo.db, Date.now(), null);
     const query = (name: string, input: unknown, token = "one") => handler(new Request(
       `http://localhost/api/trpc/tv.${name}?input=${encodeURIComponent(JSON.stringify(input))}`,
       { headers: { cookie: `podible_session=${token}` } },
@@ -701,23 +702,23 @@ test("normal scheduler refreshes active native seasons without Sonarr or Seerr, 
   let worker: Promise<void> | undefined;
   try {
     const first = (await s.call("request", { tmdbId: 70, seasonNumbers: [2] }) as any).request;
-    const settings = s.repo.getSettings(); settings.movies.tmdbAccessToken = "shared-fixture-token"; s.repo.updateSettings(settings);
+    const settings = s.repo.settings.ensureSettings(); settings.movies.tmdbAccessToken = "shared-fixture-token"; s.repo.settings.updateSettings(settings);
     const entry = s.fixture.entry();
     entry.episodes.push({ key: "tvdb:7005", title: "New episode", airDate: "2099-02-01", runtimeMinutes: 24,
       numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null, source: "verified-catalog" }] });
     s.fixture.setEntry(entry);
     using catalog = spyOn(configuredTvCatalog(settings), "resolve").mockImplementation(id => s.fixture.catalog.resolve(id));
-    worker = runWorker({ repo: s.repo, getSettings: () => s.repo.getSettings(), shouldStop: () => stop, onLog() {} });
+    worker = runWorker({ db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), shouldStop: () => stop, onLog() {} });
     const deadline = Date.now() + 5000;
-    while (s.repo.listJobsByType("tv_sync")[0]?.status !== "succeeded") {
+    while (s.repo.jobs.listJobsByType("tv_sync")[0]?.status !== "succeeded") {
       if (Date.now() > deadline) throw new Error("Native metadata scheduling timed out");
       await Bun.sleep(20);
     }
     await Bun.sleep(220);
-    expect(s.repo.listJobsByType("tv_sync")).toHaveLength(1);
-    expect(s.repo.listJobsByType("tv_shadow_sync")).toEqual([]);
-    expect(s.repo.listJobsByType("movie_dual_write_sync")).toEqual([]);
-    expect(s.repo.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.repo.jobs.listJobsByType("tv_sync")).toHaveLength(1);
+    expect(s.repo.jobs.listJobsByType("tv_shadow_sync")).toEqual([]);
+    expect(s.repo.jobs.listJobsByType("movie_dual_write_sync")).toEqual([]);
+    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
     expect(s.repo.tv.requestedEpisodes(first.requestId).map((ep) => ep.key)).toEqual(["tvdb:7004", "tvdb:7005"]);
     expect(s.fixture.calls.search).toBe(0); expect(s.fixture.calls.resolve).toBe(2);
   } finally { stop = true; await worker; await s.close(); }
@@ -729,13 +730,13 @@ test.each(["withdrawn", "unconfigured"] as const)("normal scheduler skips %s nat
   let worker: Promise<void> | undefined;
   try {
     const first = (await s.call("request", { tmdbId: 70, seasonNumbers: [2] }) as any).request;
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     settings.tv.sonarrUrl = "https://sonarr.invalid"; settings.tv.sonarrApiKey = "fixture";
     settings.movies.tmdbAccessToken = condition === "withdrawn" ? "shared-fixture-token" : "";
-    s.repo.updateSettings(settings);
+    s.repo.settings.updateSettings(settings);
     if (condition === "withdrawn") await s.call("withdraw", { requestId: first.requestId });
     let observed = 0;
-    worker = runWorker({ repo: s.repo, getSettings: () => s.repo.getSettings(), shouldStop: () => stop, onLog() {},
+    worker = runWorker({ db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), shouldStop: () => stop, onLog() {},
       tvShadowServices: {
         async observe() { observed++; return []; },
         async inspect() { throw new Error("No cases to evaluate"); },
@@ -743,13 +744,13 @@ test.each(["withdrawn", "unconfigured"] as const)("normal scheduler skips %s nat
       },
     });
     const deadline = Date.now() + 5000;
-    while (s.repo.listJobsByType("tv_shadow_sync")[0]?.status !== "succeeded") {
+    while (s.repo.jobs.listJobsByType("tv_shadow_sync")[0]?.status !== "succeeded") {
       if (Date.now() > deadline) throw new Error("TV shadow scheduling timed out");
       await Bun.sleep(20);
     }
     await Bun.sleep(120);
-    expect(s.repo.listJobsByType("tv_sync")).toEqual([]);
-    expect(s.repo.listJobsByType("tv_shadow_sync")).toHaveLength(1);
+    expect(s.repo.jobs.listJobsByType("tv_sync")).toEqual([]);
+    expect(s.repo.jobs.listJobsByType("tv_shadow_sync")).toHaveLength(1);
     expect(observed).toBe(1);
     expect(s.fixture.calls.resolve).toBe(1);
   } finally { stop = true; await worker; await s.close(); }

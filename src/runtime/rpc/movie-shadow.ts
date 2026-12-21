@@ -1,25 +1,21 @@
-import { defaultSettings } from "@podible/application/settings";
-import type { AppSettings } from "@podible/application/settings-schema";
-import { movieShadowStatus, getMovieShadowCase, listMovieShadowCases, retryMovieShadow, reviewMovieShadow, syncMovieShadow } from "../../application/movie-shadow";
+import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
+import { settings } from "../persistence/accounts";
+import { movieShadow } from "../persistence/video";
+import { defaultSettings } from "@podible/application/settings";
+import { movieShadowStatus, getMovieShadowCase, listMovieShadowCases, retryMovieShadow, reviewMovieShadow, syncMovieShadow } from "../../application/movie-shadow";
 import { failureMessage } from "../../job-outcome";
-import type { MovieShadowRepo } from "../../movies/shadow-repo";
 import { movieShadowRouter } from "../../rpc/movie-shadow-router";
-import { bind, type RpcServices } from "./binding";
+import { bind } from "./binding";
 
-type Sources = Pick<JobStore, "createJob" | "retryJob" | "latestJobByType"> & {
-  getSettings(): AppSettings;
-  readSettings(): AppSettings | null;
-  movieShadow: Pick<MovieShadowRepo, "get" | "list" | "review">;
-};
-
-export function bindings(source: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const config = settings(db, jobs.writeFence(db));
+  const cases = movieShadow(db, jobs);
   const { routes } = movieShadowRouter;
-  const cases = source.movieShadow;
   return [
     bind(routes.status, movieShadowStatus, () => ({
       configuration: () => {
-        const s = (source.readSettings() ?? defaultSettings()).movies.shadow;
+        const s = (config.readSettings() ?? defaultSettings()).movies.shadow;
         return {
           enabled: s.enabled, radarrUrl: s.radarrUrl, keyConfigured: Boolean(s.radarrApiKey),
           pollIntervalMinutes: s.pollIntervalMinutes, lookbackDays: s.lookbackDays, maxCasesPerSync: s.maxCasesPerSync,
@@ -27,7 +23,7 @@ export function bindings(source: Sources, _services: RpcServices) {
         };
       },
       latestSync: () => {
-        const job = source.latestJobByType("movie_shadow_sync");
+        const job = jobs.latestJobByType("movie_shadow_sync");
         return job && { jobId: job.id, status: job.status, error: failureMessage(job), createdAt: job.created_at };
       },
     })),
@@ -36,14 +32,14 @@ export function bindings(source: Sources, _services: RpcServices) {
     })),
     bind(routes.get, getMovieShadowCase, () => ({ readCase: id => cases.get(id) })),
     bind(routes.sync, syncMovieShadow, () => ({
-      enabled: () => source.getSettings().movies.shadow.enabled,
-      enqueueSync: idempotencyKey => source.createJob({ type: "movie_shadow_sync", idempotencyKey, maxAttempts: 3 }).id,
+      enabled: () => config.ensureSettings().movies.shadow.enabled,
+      enqueueSync: idempotencyKey => jobs.createJob({ type: "movie_shadow_sync", idempotencyKey, maxAttempts: 3 }).id,
     })),
     bind(routes.retry, retryMovieShadow, (_, { caseId }) => ({
       caseExecution: () => {
         const row = cases.get(caseId);
         const jobId = row?.jobId;
-        return jobId ? { status: row.status, retry: () => source.retryJob(jobId).id } : null;
+        return jobId ? { status: row.status, retry: () => jobs.retryJob(jobId).id } : null;
       },
     })),
     bind(routes.review, reviewMovieShadow, ({ userId }, { caseId }) => ({

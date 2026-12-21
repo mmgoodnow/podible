@@ -1,3 +1,7 @@
+import { downloadBindings } from "./book-inputs";
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../../db/job-store";
+import { downloads } from "../persistence/books";
 import type { DownloadView, JobRow } from "../../app-types";
 import { getDownload, listDownloads, retryDownload } from "../../application/downloads";
 import { bookDownloadClient } from "../../media/book-torrents";
@@ -6,21 +10,17 @@ import { downloadRpcViewSchema } from "../../rpc/schemas";
 import { bind, bindPrivate, type RpcServices } from "./binding";
 import { jobResult } from "./jobs";
 
-type Sources = Parameters<typeof bookDownloadClient>[0] & {
-  listDownloads(): DownloadView[];
-  getDownload(jobId?: number, contributionId?: number): DownloadView | null;
-  retryDownload(jobId?: number, contributionId?: number): JobRow | null;
-};
-
 const downloadRow = downloadRpcViewSchema.omit({ fullPseudoProgress: true, downloadProgress: true });
 
-export function bindings(source: Sources, { bookTorrentClient }: RpcServices) {
+export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcServices["bookTorrentClient"]) {
+  const source = downloads(db, jobs);
+  const inspection = downloadBindings(db);
   const { routes } = downloadsRouter;
   function project(download: DownloadView) {
     const row = downloadRow.parse(download);
     const { info_hash, release_id } = row;
     const inspect = row.current && info_hash ? async () => {
-      const client = bookDownloadClient(source, bookTorrentClient, release_id);
+      const client = bookDownloadClient(inspection, bookTorrentClient, release_id);
       const { bytesDone, sizeBytes, downloadBytesPerSecond, seedOnly } = await client.inspect(info_hash);
       return { bytesDone, sizeBytes, downloadBytesPerSecond, seedOnly };
     } : null;

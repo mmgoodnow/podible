@@ -1,10 +1,11 @@
+import { forMovieAdmission } from "./inputs";
 import { admittedJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { defaultSettings } from "@podible/application/settings";
 import { application } from "./application";
 import { createFixtureMovieServices, fixtureMovie } from "./movie-services";
@@ -15,14 +16,14 @@ export async function movieLibrary(requestedPolicy = policy, store: "converted" 
   );
   const file = path.join(root, "app.sqlite");
   const db = application(file, store);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const settings = defaultSettings();
   settings.movies = {
     ...settings.movies,
     managedRoot: root,
     plexViewPath: "/data/views/plex/movies",
   };
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "movie",
@@ -32,13 +33,13 @@ export async function movieLibrary(requestedPolicy = policy, store: "converted" 
   const request = repo.movies.request(user.id, fixtureMovie, requestedPolicy);
   const fixture = createFixtureMovieServices(root);
   const context = {
-    repo,
-    getSettings: () => repo.getSettings(),
+    db: repo.db,
+    getSettings: () => repo.settings.ensureSettings(),
     onLog: () => {},
     movieServices: fixture.services,
   };
   const enqueue = (reason: "initial" | "upgrade" = "initial", maxAttempts = 1) =>
-    admittedJob(repo, queueMovieAcquisition(repo, request.targetId, reason), { maxAttempts }).acquisition;
+    admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), request.targetId, reason), { maxAttempts }).acquisition;
   return {
     root,
     db,

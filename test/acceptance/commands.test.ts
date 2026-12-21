@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { mkdtemp,rm } from "node:fs/promises";
 import { application } from "../fixtures/application";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { hashSessionToken } from "../../src/auth";
 import { moviesRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
@@ -29,11 +29,11 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
     const path=join(root,"store.sqlite");
     let db=application(path,layout);
     try {
-      let repo=new BooksRepo(db);
-      const settings=repo.getSettings();
+      let repo=testStores(db);
+      const settings=repo.settings.ensureSettings();
       settings.movies.managedRoot=join(root,"movies");
       settings.tv.managedRoot=join(root,"tv");
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const key=hashSessionToken("reader");
       const user=repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader",isAdmin:false});
       repo.identity.createSession(user.id,key);
@@ -44,7 +44,7 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
       const restart=()=>{
         db.close();
         db=openDatabase(path);
-        repo=new BooksRepo(db);
+        repo=testStores(db);
       };
       const snapshot=()=>["lifecycle_requests","lifecycle_request_items","lifecycle_acquisitions","jobs","job_executions","operations"]
         .map(table=>db.query("SELECT count(*) FROM "+table).values()[0]![0]);

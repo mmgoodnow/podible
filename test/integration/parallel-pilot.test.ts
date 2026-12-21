@@ -1,10 +1,11 @@
+import { forTranscriptReads } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, realpath, readFile, rm, utimes } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
 
 type Engine = "sqlite";
@@ -74,10 +75,10 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
   try {
     await execute(fault);
     using db = new Database(path.join(root, "app.sqlite"));
-    const repo = new BooksRepo(db);
-    const jobId = repo.getJsonState<number>("pilot-job")!;
-    const runId = repo.getJobExecution(jobId)!.run_id;
-    const job = repo.getJob(jobId)!;
+    const repo = testStores(db);
+    const jobId = repo.settings.getJsonState<number>("pilot-job")!;
+    const runId = repo.jobs.getJobExecution(jobId)!.run_id;
+    const job = repo.jobs.getJob(jobId)!;
     const { manifestationId, acquisitionId } = JSON.parse(job.payload_json!);
     const before = events();
     const waiting = payload(db, engine, root, runId);
@@ -105,7 +106,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         if (changeMember === "owner") db.exec("UPDATE lifecycle_transfers SET ownership_tag='other' WHERE registration_id IS NOT NULL");
         else await utimes(path.join(root, member[0]!), 1, 1);
         await execute("resume");
-        expect(repo.getJobStatus(jobId)).toBe("failed");
+        expect(repo.jobs.getJobStatus(jobId)).toBe("failed");
         expect(repo.tv.activeEpisodes(target)).toHaveLength(0);
         expect(repo.tv.versionSources(target)).toHaveLength(0);
         expect(events()).not.toContain("verify");
@@ -123,12 +124,12 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     const start = performance.now();
     await execute("resume");
     const recovery = Math.round(performance.now() - start);
-    expect(repo.getJobStatus(jobId)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
     if (engine === "sqlite") {
       expect(repo.operations.get(runId)?.state_json).toBeNull();
-      expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
+      expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     }
-    expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);
+    expect(repo.jobs.getJobExecution(jobId)?.run_id).toBe(runId);
     const after = events();
     if (tv) {
       const target = repo.tv.acquisition(acquisitionId)!.target_id;
@@ -153,7 +154,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         Array.from({ length: 9 }, (_, i) => "probe:" + i),
       );
     } else {
-      const transcript = await loadStoredManifestationTranscriptPayload(repo, manifestationId);
+      const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), manifestationId);
       expect(transcript?.words.map((word) => word.token)).toEqual(Array.from({ length: 6 }, (_, i) => "word" + i));
       const analysis = repo.chapters.analysis(manifestationId)!;
       expect(analysis.status).toBe("succeeded");

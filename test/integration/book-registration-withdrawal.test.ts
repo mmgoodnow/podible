@@ -1,18 +1,18 @@
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 function fixture(db: Database) {
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const reader = (name: string) =>
     repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name }).id;
   const first = reader("first"), second = reader("second");
   const bookId = repo.catalog.createBook({ title: "Pinned", author: "Author", addedByUserId: first }).id;
   function start(book = bookId, oneShot = false, media: "audio" | "ebook" = "audio", rejectedGuid?: string) {
-    const job = repo.createJob({ type: "acquire", bookId: book,
+    const job = repo.jobs.createJob({ type: "acquire", bookId: book,
       payload: { bookId: book, media: [media], oneShot, ...(rejectedGuid && { rejectedGuids: [rejectedGuid] }) } });
-    const id = repo.getJobExecution(job.id)!.run_id;
+    const id = repo.jobs.getJobExecution(job.id)!.run_id;
     const claim = repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!;
     const pin = (digit: string) => ({
       rankingId: digit.repeat(64), approved: { position: 0, assessment: null },
@@ -43,14 +43,14 @@ for (const layout of ["fresh", "restart"]) {
     if (layout === "restart") {
       initializeApplication(db);
     }
-    const current = new BooksRepo(db);
+    const current = testStores(db);
     const snapshot = () => owners.map(owner => current.operations.get(owner.id)!);
     const failed = snapshot();
     expect(current.catalog.withdrawRequest(bookId, first)).toBe(true);
     expect(snapshot()).toEqual(failed);
-    expect(() => current.transaction(() => {
+    expect(() => current.jobs.transaction(() => {
       current.catalog.withdrawRequest(bookId, second);
-      for (const owner of owners) expect(current.getJobStatus(owner.job.id)).toBe("queued");
+      for (const owner of owners) expect(current.jobs.getJobStatus(owner.job.id)).toBe("queued");
       throw new Error("rollback withdrawal");
     })).toThrow("rollback withdrawal");
     expect(snapshot()).toEqual(failed);
@@ -59,7 +59,7 @@ for (const layout of ["fresh", "restart"]) {
     expect(ready).toMatchObject(failed.map(({state_json}) => ({ status: "ready", stage: "settle-add", state_json })));
     expect(current.catalog.withdrawRequest(bookId, second)).toBe(false);
     expect(snapshot()).toEqual(ready);
-    expect(current.listJobsByType("acquire").map(job => job.id).sort()).toEqual(owners.map(owner => owner.job.id).sort());
+    expect(current.jobs.listJobsByType("acquire").map(job => job.id).sort()).toEqual(owners.map(owner => owner.job.id).sort());
     for (const {id,state_json,input_json} of failed)
       expect(current.operations.claim("acquire", { id, concurrency: 2, leaseMs: 30_000 }))
         .toMatchObject({ id, state_json, input_json });
@@ -97,18 +97,18 @@ test("withdrawal settles cooling adds and cancels provider waits without touchin
       j.created_at AS updated_at,NULL AS error,1 AS attempt_count,NULL AS failure_json
     FROM jobs j JOIN job_executions e ON e.job_id=j.id WHERE j.id=?`, [archived.job.id]);
   db.run("DELETE FROM operations WHERE id=?", [archived.id]);
-  const current = new BooksRepo(db);
+  const current = testStores(db);
   const operations = () => db.query<{id:string},[string,string]>(
     "SELECT * FROM operations WHERE id NOT IN (?,?) ORDER BY id").all(delayed.id,cooldown.id);
   const before = operations();
   const withdrawn = Date.now();
   expect(current.catalog.withdrawRequest(bookId, first)).toBe(true);
-  const reviews = current.listJobsByType("torrent_stewardship_collect");
+  const reviews = current.jobs.listJobsByType("torrent_stewardship_collect");
   expect(reviews).toHaveLength(1);
   const review = reviews[0]!;
   const {operationId} = JSON.parse(review.payload_json!);
-  expect(current.jobDedupeKey(review.id)).toBe(`retirement:${operationId}:book:${bookId}`);
-  const run = current.getJobExecution(review.id)!.run_id;
+  expect(current.jobs.jobDedupeKey(review.id)).toBe(`retirement:${operationId}:book:${bookId}`);
+  const run = current.jobs.getJobExecution(review.id)!.run_id;
   const wake = current.operations.get(run)!;
   expect(wake).toMatchObject({kind:review.type,stage:"maintain",status:"ready",lease:null});
   expect(JSON.parse(wake.input_json)).toMatchObject({jobId:review.id});
@@ -119,8 +119,8 @@ test("withdrawal settles cooling adds and cancels provider waits without touchin
   expect(after.filter(row=>row.id!==run)).toEqual(before);
   expect(current.operations.get(delayed.id)).toMatchObject({stage:"settle-add",status:"ready"});
   expect(current.operations.get(cooldown.id)?.status).toBe("cancelled");
-  expect(current.getJobStatus(archived.job.id)).toBe("failed");
-  expect(current.getJobExecution(archived.job.id)?.run_id).toBe(archived.id);
+  expect(current.jobs.getJobStatus(archived.job.id)).toBe("failed");
+  expect(current.jobs.getJobExecution(archived.job.id)?.run_id).toBe(archived.id);
 });
 
 test("last withdrawal before retry exhaustion hands off to settlement exactly once", () => {
@@ -135,7 +135,7 @@ test("last withdrawal before retry exhaustion hands off to settlement exactly on
   expect(current.stage).toBe("settle-add");
   expect(JSON.parse(current.state_json!)).toEqual(owner.state);
   expect(repo.operations.advance(current,() => ({to:"retry",limit:1,at:Date.now(),reason:"offline"}))).toBe("failed");
-  expect(repo.bookReservations(bookId,["ebook","audio"])).toEqual([]);
+  expect(repo.jobs.bookReservations(bookId,["ebook","audio"])).toEqual([]);
   expect(repo.operations.get(owner.id)).toMatchObject({status:"failed",stage:"settle-add",state_json:current.state_json});
 });
 
@@ -145,8 +145,8 @@ test("raw cancellation cannot discard an unsettled book registration", () => {
   const owner = start();
   repo.operations.checkpoint(owner.claim, owner.state, "register");
   const before = repo.operations.get(owner.id);
-  expect(() => repo.markJobCancelled(owner.job.id)).toThrow("Unsettled book registration");
+  expect(() => repo.jobs.markJobCancelled(owner.job.id)).toThrow("Unsettled book registration");
   expect(repo.operations.get(owner.id)).toEqual(before);
   repo.operations.checkpoint(owner.claim, { v: 1, book: owner.state.book }, "select");
-  expect(repo.markJobCancelled(owner.job.id).status).toBe("cancelled");
+  expect(repo.jobs.markJobCancelled(owner.job.id).status).toBe("cancelled");
 });

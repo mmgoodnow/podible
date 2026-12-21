@@ -1,3 +1,4 @@
+import { forRegisterBookDownload, forTorrentCache } from "../fixtures/inputs";
 import { rpcContext } from "../fixtures/rpc";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { model } from "../fixtures/model";
@@ -22,7 +23,7 @@ import { initializeApplication } from "../../src/db";
 import { hashSessionToken } from "../../src/auth";
 import { CHAPTER_ANALYSIS_ALGORITHM_VERSION } from "../../src/library/chapter-analysis";
 import { handleRpcMethod, handleRpcRequest } from "../../src/rpc";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { testWorker } from "../fixtures/native-worker";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -31,7 +32,7 @@ import { startMockTorznab } from "../mocks/torznab";
 
 type RpcCallerAuth = "none" | "user" | "admin";
 
-function createRpcSession(repo: BooksRepo, role: Exclude<RpcCallerAuth, "none">) {
+function createRpcSession(repo: TestStores, role: Exclude<RpcCallerAuth, "none">) {
   const user = repo.identity.upsertUser({
     provider: "plex",
     providerUserId: role,
@@ -44,7 +45,7 @@ function createRpcSession(repo: BooksRepo, role: Exclude<RpcCallerAuth, "none">)
   return { token, userId: session.user_id };
 }
 
-function makeRpcContext(repo: BooksRepo, request: Request, auth: RpcCallerAuth = "admin", bookTorrentClient?: TorrentClient) {
+function makeRpcContext(repo: TestStores, request: Request, auth: RpcCallerAuth = "admin", bookTorrentClient?: TorrentClient) {
   const token = auth === "none" ? undefined : createRpcSession(repo, auth).token;
   return rpcContext(repo, token, { request, startTime: Date.now() - 1000, bookTorrentClient });
 }
@@ -55,7 +56,7 @@ function makeTorrentBytes(name: string): Uint8Array {
   } });
 }
 
-async function callRpc(repo: BooksRepo, body: string | object, auth: RpcCallerAuth = "admin", bookTorrentClient?: TorrentClient) {
+async function callRpc(repo: TestStores, body: string | object, auth: RpcCallerAuth = "admin", bookTorrentClient?: TorrentClient) {
   const request = new Request("http://localhost/rpc", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -108,8 +109,8 @@ describe("json-rpc handler", () => {
   test("dispatches representative methods", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
 
     const settings = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -147,7 +148,7 @@ describe("json-rpc handler", () => {
     expect(acquire.result.rejectedUrls).toEqual(["https://example.com/bad.torrent"]);
     expect(acquire.result.rejectedGuids).toEqual([]);
     expect(acquire.result.rejectedInfoHashes).toEqual([]);
-    const acquireJob = repo.getJob(acquire.result.jobId);
+    const acquireJob = repo.jobs.getJob(acquire.result.jobId);
     expect(acquireJob?.type).toBe("acquire");
     expect(acquireJob?.book_id).toBe(book.id);
     expect(JSON.parse(acquireJob?.payload_json ?? "{}").media).toEqual(["audio"]);
@@ -157,8 +158,8 @@ describe("json-rpc handler", () => {
     expect(JSON.parse(acquireJob?.payload_json ?? "{}").rejectedGuids).toEqual([]);
     expect(JSON.parse(acquireJob?.payload_json ?? "{}").rejectedInfoHashes).toEqual([]);
 
-    const queued = repo.createJob({ type: "full_library_refresh" });
-    const chapter = repo.createJob({ type: "chapter_analysis", bookId: book.id, payload: { assetId: 1, ebookAssetId: 2 } });
+    const queued = repo.jobs.createJob({ type: "full_library_refresh" });
+    const chapter = repo.jobs.createJob({ type: "chapter_analysis", bookId: book.id, payload: { assetId: 1, ebookAssetId: 2 } });
     const jobs = await callRpc(repo, {
       jsonrpc: "2.0",
       id: 3,
@@ -185,8 +186,8 @@ describe("json-rpc handler", () => {
   test("jobs.list serializes internal metadata hydration jobs", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const job = repo.createJob({ type: "metadata_hydration" });
+    const repo = testStores(db);
+    const job = repo.jobs.createJob({ type: "metadata_hydration" });
 
     const response = await callRpc(
       repo,
@@ -202,8 +203,8 @@ describe("json-rpc handler", () => {
   test("library.inProgress returns LibraryBook-shaped rows and filters terminal books", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
 
     const wanted = repo.catalog.createBook({ title: "Wanted Book", author: "Author" });
 
@@ -351,8 +352,8 @@ describe("json-rpc handler", () => {
   test("library.inProgress includes error books when active recovery jobs exist", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
 
     const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
     repo.bookReleases.create({
@@ -385,7 +386,7 @@ describe("json-rpc handler", () => {
     });
     expect(result.result.items).toEqual([]);
 
-    const recoveryJob = repo.createJob({
+    const recoveryJob = repo.jobs.createJob({
       type: "acquire",
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] },
@@ -403,7 +404,7 @@ describe("json-rpc handler", () => {
 
     // This unit test supplies the journal projection; real engine transitions
     // are covered by job-api-authority.test.ts.
-    setJob(repo, recoveryJob.id, {
+    setJob(repo.jobs, recoveryJob.id, {
         status: "succeeded" as const, error: null, attempt_count: 1,
         next_run_at: null, updated_at: recoveryJob.updated_at,
       });
@@ -422,9 +423,9 @@ describe("json-rpc handler", () => {
   test("admin.wipeDatabase is unavailable to every role and preserves database state and files", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const baselineSettings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const baselineSettings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...baselineSettings,
       feed: { ...baselineSettings.feed, title: "Books Test Feed" },
     });
@@ -508,8 +509,8 @@ describe("json-rpc handler", () => {
       algorithmVersion: "test",
       fingerprint: "tfp",
     });
-    repo.createJob({ type: "acquire", bookId: book.id });
-    repo.setJsonState("probe_cache_v1", [{ file: assetPath, mtimeMs: 123, data: null, error: "boom" }]);
+    repo.jobs.createJob({ type: "acquire", bookId: book.id });
+    repo.settings.setJsonState("probe_cache_v1", [{ file: assetPath, mtimeMs: 123, data: null, error: "boom" }]);
 
     const callers = (["admin", "user", "none"] as const).map((role) => {
       const request = new Request("http://localhost/rpc", {
@@ -544,17 +545,17 @@ describe("json-rpc handler", () => {
   test("jobs.retry records a retry consumed by the worker and rejects non-retryable jobs", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
 
-    const failed = repo.createJob({ type: "metadata_hydration", maxAttempts: 1 });
+    const failed = repo.jobs.createJob({ type: "metadata_hydration", maxAttempts: 1 });
     repo.catalog.createBook({ title: "Retry", author: "Fixture" });
     using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata")
       .mockRejectedValueOnce(new Error("temporary failure")).mockResolvedValue({});
-    const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} });
+    const runtime = await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {} });
     const until = async (status: string) => {
       const deadline = Date.now() + 4_000;
-      while (repo.getJob(failed.id)?.status !== status) {
+      while (repo.jobs.getJob(failed.id)?.status !== status) {
         if (Date.now() > deadline) throw new Error(`Timed out waiting for ${status}`);
         await runtime.reconcile();
         await Bun.sleep(10);
@@ -569,11 +570,11 @@ describe("json-rpc handler", () => {
         params: { jobId: failed.id },
       });
       expect(retried.result.job.id).toBe(failed.id);
-      expect(repo.pendingJobs()).toMatchObject([{ id: failed.id }]);
+      expect(repo.jobs.pendingJobs()).toMatchObject([{ id: failed.id }]);
       await until("succeeded");
       expect(lookup).toHaveBeenCalledTimes(2);
 
-      const queued = repo.createJob({ type: "acquire", status: "queued" });
+      const queued = repo.jobs.createJob({ type: "acquire", status: "queued" });
       const notRetryable = await callRpc(repo, {
         jsonrpc: "2.0",
         id: 2,
@@ -591,8 +592,8 @@ describe("json-rpc handler", () => {
   test("help lists rpc methods with readOnly flags", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
 
     const result = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -616,7 +617,7 @@ describe("json-rpc handler", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
 
       const root = await mkdtemp(path.join(os.tmpdir(), "books-report-issue-"));
       const badPath = path.join(root, "download");
@@ -626,7 +627,7 @@ describe("json-rpc handler", () => {
       await mkdir(libraryPath, { recursive: true });
       const importedPath = path.join(libraryPath, "wrong.mp3");
       await writeFile(importedPath, Buffer.from("wrong import link target"));
-      repo.updateSettings(
+      repo.settings.updateSettings(
         defaultSettings({
           auth: { mode: "plex" },
           libraryRoot: libraryPath,
@@ -734,7 +735,7 @@ describe("json-rpc handler", () => {
       expect(repo.assets.getAsset(asset.id)).not.toBeNull();
       expect(await Bun.file(importedPath).exists()).toBe(true);
 
-      const reviewJob = repo.getJob(result.result.jobId);
+      const reviewJob = repo.jobs.getJob(result.result.jobId);
       expect(reviewJob?.type).toBe("import");
       expect(reviewJob?.release_id).toBe(release.id);
       const payload = JSON.parse(reviewJob?.payload_json ?? "{}");
@@ -753,8 +754,8 @@ describe("json-rpc handler", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      repo.updateSettings(
+      const repo = testStores(db);
+      repo.settings.updateSettings(
         defaultSettings({
           auth: { mode: "plex" },
           rtorrent: {
@@ -841,7 +842,7 @@ describe("json-rpc handler", () => {
       expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
       expect(await Bun.file(importedPath).exists()).toBe(true);
 
-      const reviewJob = repo.getJob(result.result.jobId);
+      const reviewJob = repo.jobs.getJob(result.result.jobId);
       expect(reviewJob?.type).toBe("import");
       expect(reviewJob?.release_id).toBe(importedRelease.id);
       const payload = JSON.parse(reviewJob?.payload_json ?? "{}");
@@ -856,8 +857,8 @@ describe("json-rpc handler", () => {
   test("library.reportImportIssue scopes reports to a manifestation when provided", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(defaultSettings({ auth: { mode: "plex" } }));
+    const repo = testStores(db);
+    repo.settings.updateSettings(defaultSettings({ auth: { mode: "plex" } }));
 
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const release = repo.bookReleases.create({
@@ -912,7 +913,7 @@ describe("json-rpc handler", () => {
     expect(repo.assets.getAsset(oldAsset.id)).not.toBeNull();
     expect(repo.assets.getAsset(newAsset.id)).not.toBeNull();
 
-    const reviewJob = repo.getJob(result.result.jobId);
+    const reviewJob = repo.jobs.getJob(result.result.jobId);
     const payload = JSON.parse(reviewJob?.payload_json ?? "{}");
     expect(payload.rejectedSourcePaths).toEqual(["/raw/red-new.m4b"]);
     expect(payload.rejectedManifestationId).toBe(newManifestation.id);
@@ -924,8 +925,8 @@ describe("json-rpc handler", () => {
   test("library.requestTranscription targets the requested audio manifestation", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         agents: {
@@ -974,7 +975,7 @@ describe("json-rpc handler", () => {
     );
 
     expect(result.result.status).toBe("pending");
-    const jobs = repo.listJobsByType("chapter_analysis");
+    const jobs = repo.jobs.listJobsByType("chapter_analysis");
     expect(jobs.length).toBe(1);
     expect(JSON.parse(jobs[0]!.payload_json ?? "{}").manifestationId).toBe(alternate.id);
     expect(JSON.parse(jobs[0]!.payload_json ?? "{}").manifestationId).not.toBe(preferred.id);
@@ -1002,9 +1003,9 @@ describe("json-rpc handler", () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "podible-force-transcription-"));
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     try {
-      repo.updateSettings(
+      repo.settings.updateSettings(
         defaultSettings({
           auth: { mode: "plex" },
           agents: {
@@ -1069,7 +1070,7 @@ describe("json-rpc handler", () => {
         "user"
       );
       expect(idempotent.result.status).toBe("current");
-      expect(repo.listJobsByType("chapter_analysis")).toHaveLength(0);
+      expect(repo.jobs.listJobsByType("chapter_analysis")).toHaveLength(0);
 
       const forced = await callRpc(
         repo,
@@ -1086,7 +1087,7 @@ describe("json-rpc handler", () => {
         "user"
       );
       expect(forced.result.status).toBe("pending");
-      const jobs = repo.listJobsByType("chapter_analysis");
+      const jobs = repo.jobs.listJobsByType("chapter_analysis");
       expect(jobs).toHaveLength(1);
       expect(JSON.parse(jobs[0]!.payload_json ?? "{}").manifestationId).toBe(manifestation.id);
     } finally {
@@ -1098,7 +1099,7 @@ describe("json-rpc handler", () => {
   test("returns parse error for malformed json", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const result = await callRpc(repo, "{");
     expect(result.error.code).toBe(-32700);
@@ -1108,7 +1109,7 @@ describe("json-rpc handler", () => {
   test("rejects batch requests", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const result = await callRpc(repo, [
       {
@@ -1125,7 +1126,7 @@ describe("json-rpc handler", () => {
   test("returns method not found", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const result = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -1140,7 +1141,7 @@ describe("json-rpc handler", () => {
   test("returns invalid params", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const result = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -1155,7 +1156,7 @@ describe("json-rpc handler", () => {
   test("requires valid params for library.acquire", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const missingBook = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -1187,8 +1188,8 @@ describe("json-rpc handler", () => {
     });
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         torznab: [{ name: "mock", baseUrl: torznab.baseUrl }],
@@ -1237,8 +1238,8 @@ describe("json-rpc handler", () => {
     });
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         torznab: [{ name: "mock", baseUrl: torznab.baseUrl }],
@@ -1281,10 +1282,10 @@ describe("json-rpc handler", () => {
     );
 
     expect(created.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
-    expect(repo.getJob(created.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+    expect(repo.jobs.getJob(created.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
     expect(client.adds).toEqual([]);
     expect(client.resumes).toEqual([]);
-    const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), bookTorrentClient: client,
+    const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), bookTorrentClient: client,
       downloadNetworkAvailable: async () => true });
     for (let turn = 0; turn < 10 && !client.adds.length; turn++) {
       expect(await tick()).toBe(true);
@@ -1299,10 +1300,10 @@ describe("json-rpc handler", () => {
     const releases = repo.bookReleases.forBook(book.id);
     expect(releases).toHaveLength(1);
     expect(client.adds).toEqual([releases[0]!.info_hash]);
-    const writers = repo.listReleaseDownloadJobs(releases[0]!.id);
+    const writers = repo.jobs.listReleaseDownloadJobs(releases[0]!.id);
     expect(writers).toHaveLength(1);
     expect(writers[0]!.id).toBe(created.result.jobId);
-    expect(repo.acquisitionParts.source(writers[0]!,releases[0]!.id)).toMatchObject({
+    expect(repo.jobs.acquisitionParts.source(writers[0]!,releases[0]!.id)).toMatchObject({
       manifestationId: manifestation.id, sequenceInManifestation: 0,
     });
 
@@ -1314,7 +1315,7 @@ describe("json-rpc handler", () => {
   test("requires openLibraryKey for library.create", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const result = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -1329,7 +1330,7 @@ describe("json-rpc handler", () => {
   test("maps domain errors to -32000", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const result = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -1381,7 +1382,7 @@ describe("json-rpc handler", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       const second = repo.catalog.createBook({ title: "Harry Potter and the Chamber of Secrets", author: "J. K. Rowling" });
       const first = repo.catalog.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
       repo.catalog.updateBookMetadata(second.id, { series: [{ key: "OL326110L", name: "Harry Potter", position: "2" }] });
@@ -1453,7 +1454,7 @@ describe("json-rpc handler", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       const wool = repo.catalog.createBook({ title: "Wool", author: "Hugh Howey" });
       repo.catalog.updateBookMetadata(wool.id, {
         identifiers: { openlibrary: "/works/OL16800608W" },
@@ -1511,7 +1512,7 @@ describe("json-rpc handler", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       const book = repo.catalog.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
       repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL82563W" } });
 
@@ -1538,7 +1539,7 @@ describe("json-rpc handler", () => {
   test("only administrators can delete a shared book; withdrawal affects the caller only", async () => {
     using db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const caller = createRpcSession(repo, "user");
     const other = createRpcSession(repo, "admin");
     const book = repo.catalog.createBook({ title: "Shared", author: "Test", addedByUserId: other.userId });
@@ -1554,7 +1555,7 @@ describe("json-rpc handler", () => {
   test("library.delete removes library records and durably queues view cleanup without unlinking stored files", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-delete-"));
     const assetPath = path.join(root, "book.mp3");
@@ -1609,19 +1610,19 @@ describe("json-rpc handler", () => {
     expect(repo.bookReleases.forBook(book.id)).toEqual([]);
     expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
 
-    expect(JSON.parse(repo.latestJobByType("reconcile")!.payload_json!)).toEqual({ bookViewOnly: true });
+    expect(JSON.parse(repo.jobs.latestJobByType("reconcile")!.payload_json!)).toEqual({ bookViewOnly: true });
     expect(await Bun.file(assetPath).text()).toBe("test-audio");
     expect(await Bun.file(coverPath).exists()).toBe(true);
 
     db.close();
   });
 
-  async function audioDownload(repo: BooksRepo, bookId: number, client: MockBookTorrentClient) {
+  async function audioDownload(repo: TestStores, bookId: number, client: MockBookTorrentClient) {
     const part = { provider: "test", title: "Audio fixture", url: "https://example.com/audio.torrent" };
-    await getOrFetchCachedTorrentBytes(repo, part, {
+    await getOrFetchCachedTorrentBytes(forTorrentCache(repo), part, {
       fetchBytes: async () => bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)),
     });
-    const result = await manualSnatch(repo, repo.getSettings(), { ...part, bookId, mediaType: "audio" },
+    const result = await manualSnatch(repo, repo.settings.ensureSettings(), { ...part, bookId, mediaType: "audio" },
       { bookTorrentClient: client });
     Object.assign(client.records.get(result.release.info_hash)!.snapshot,
       { state: "downloading", bytesDone: 500, downloadBytesPerSecond: 100 });
@@ -1632,10 +1633,10 @@ describe("json-rpc handler", () => {
     await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
     using db=new Database(":memory:");
     initializeApplication(db);
-    const repo=new BooksRepo(db);
+    const repo=testStores(db);
     const libraryRoot=await realpath(root.path);
     const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
-    repo.updateSettings(defaultSettings({libraryRoot}));
+    repo.settings.updateSettings(defaultSettings({libraryRoot}));
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const { jobId } = await audioDownload(repo, book.id, client);
 
@@ -1657,15 +1658,15 @@ describe("json-rpc handler", () => {
     await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
     using db=new Database(":memory:");
     initializeApplication(db);
-    const repo=new BooksRepo(db);
+    const repo=testStores(db);
     const libraryRoot=await realpath(root.path);
     const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
-    repo.updateSettings(defaultSettings({libraryRoot}));
+    repo.settings.updateSettings(defaultSettings({libraryRoot}));
     const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
     if (owned) {
       await audioDownload(repo, book.id, client);
     } else {
-      const binding = await registerBookDownload(repo, repo.getSettings(), book.id,
+      const binding = await registerBookDownload(forRegisterBookDownload(repo), repo.settings.ensureSettings(), book.id,
         bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)), { bookTorrentClient: client }, binding => binding, "audio");
       Object.assign(client.records.get(binding.info_hash)!.snapshot,
         { state: "downloading", bytesDone: 500, downloadBytesPerSecond: 100 });
@@ -1736,9 +1737,9 @@ describe("json-rpc handler", () => {
   test("import.manual admits the release and writer atomically and never substitutes changed files", async () => {
     using db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     await using root = await mkdtempDisposable(path.join(os.tmpdir(),"manual-pin-"));
-    repo.updateSettings(defaultSettings({libraryRoot:path.join(root.path,"library"),agents:{apiKey:"fixture"}}));
+    repo.settings.updateSettings(defaultSettings({libraryRoot:path.join(root.path,"library"),agents:{apiKey:"fixture"}}));
     const book = repo.catalog.createBook({title:"Pinned",author:"Reader"});
     const file = path.join(root.path,"book.pdf");
     await writeFile(file,"original");
@@ -1748,17 +1749,17 @@ describe("json-rpc handler", () => {
       BEGIN SELECT RAISE(ABORT,'admission interrupted'); END`);
     expect((await queue()).error).toBeDefined();
     expect(repo.bookReleases.forBook(book.id)).toEqual([]);
-    expect(repo.listJobsByType("import")).toEqual([]);
+    expect(repo.jobs.listJobsByType("import")).toEqual([]);
     db.exec("DROP TRIGGER stop_local");
     const {jobId} = (await queue()).result;
     const review = model([]);
     await rm(file);
     await writeFile(file,"modified");
     await writeFile(path.join(root.path,"better.epub"),"other");
-    await expect(processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){},modelProvider:review.provider},
-      repo.getJob(jobId)!)).rejects.toThrow("Selected local book files changed");
+    await expect(processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){},modelProvider:review.provider},
+      repo.jobs.getJob(jobId)!)).rejects.toThrow("Selected local book files changed");
     expect(review.calls).toEqual([]);
-    expect(repo.listJobsByType("acquire")).toEqual([]);
+    expect(repo.jobs.listJobsByType("acquire")).toEqual([]);
     expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
   });
 
@@ -1767,24 +1768,24 @@ describe("json-rpc handler", () => {
     const database = path.join(root.path,"app.sqlite");
     const db = new Database(database);
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(defaultSettings({libraryRoot:path.join(root.path,"library")}));
+    const repo = testStores(db);
+    repo.settings.updateSettings(defaultSettings({libraryRoot:path.join(root.path,"library")}));
     const book = repo.catalog.createBook({title:"Volumes",author:"Reader"});
     const files = ["z.m4b","a.m4b"].map(name=>path.join(root.path,name));
     for (const file of files) await writeFile(file,"fixture");
     const {jobId,release} = (await callRpc(repo,{jsonrpc:"2.0",id:1,method:"import.manual",
       params:{bookId:book.id,mediaType:"audio",path:root.path,selectedPaths:files}})).result;
-    const context = (repo:BooksRepo) => ({repo,getSettings:()=>repo.getSettings(),onLog(){}});
-    await processImportJob(context(repo),repo.getJob(jobId)!,"before-completion");
+    const context = (repo:TestStores) => ({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}});
+    await processImportJob(context(repo),repo.jobs.getJob(jobId)!,"before-completion");
     const asset = repo.assets.findAssetByProducer(jobId)!;
     expect(asset.kind).toBe("multi");
     expect(repo.assets.getAssetFiles(asset.id).map(file=>file.source_path)).toEqual(files);
     db.close();
     for (const file of files) await rm(file);
     using reopened = new Database(database);
-    const resumed = new BooksRepo(reopened);
-    await processImportJob(context(resumed),resumed.getJob(jobId)!);
-    expect(resumed.getJobStatus(jobId)).toBe("succeeded");
+    const resumed = testStores(reopened);
+    await processImportJob(context(resumed),resumed.jobs.getJob(jobId)!);
+    expect(resumed.jobs.getJobStatus(jobId)).toBe("succeeded");
     expect(resumed.bookReleases.get(release.id)?.status).toBe("imported");
     expect(resumed.assets.listAssetsByBook(book.id).map(row=>row.id)).toEqual([asset.id]);
     expect(resumed.assets.editions(book.id).audio?.manifestation.id).toBe(asset.manifestation_id!);
@@ -1793,7 +1794,7 @@ describe("json-rpc handler", () => {
   test("import.manual queues folder repair without rejecting a committed import", async () => {
     using db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-repair-"));
     try {
       const libraryRoot = path.join(root, "library");
@@ -1801,7 +1802,7 @@ describe("json-rpc handler", () => {
       await writeFile(path.join(libraryRoot, "Author"), "do not replace");
       const source = path.join(root, "fixture.pdf");
       await writeFile(source, "%PDF-1.4\nfixture");
-      repo.updateSettings(defaultSettings({ libraryRoot, auth: { mode: "plex" } }));
+      repo.settings.updateSettings(defaultSettings({ libraryRoot, auth: { mode: "plex" } }));
       const book = repo.catalog.createBook({ title: "Fixture", author: "Author" });
       const result = await callRpc(repo, {
         jsonrpc: "2.0", id: 1, method: "import.manual",
@@ -1809,12 +1810,12 @@ describe("json-rpc handler", () => {
       });
       const {release,jobId} = result.result;
       expect(release.status).toBe("downloaded");
-      expect(repo.listJobsByType("import").map(job=>job.id)).toEqual([jobId]);
-      await processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){}},repo.getJob(jobId)!);
+      expect(repo.jobs.listJobsByType("import").map(job=>job.id)).toEqual([jobId]);
+      await processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}},repo.jobs.getJob(jobId)!);
       expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
       expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
-      expect(repo.getJobStatus(jobId)).toBe("succeeded");
-      expect(repo.listJobsByType("reconcile").map(row => JSON.parse(row.payload_json!)))
+      expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
+      expect(repo.jobs.listJobsByType("reconcile").map(row => JSON.parse(row.payload_json!)))
         .toEqual([{ bookViewOnly: true }]);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -1824,7 +1825,7 @@ describe("json-rpc handler", () => {
   test("import.manual creates a release and imports local file", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-import-"));
     const sourceDir = path.join(root, "source");
@@ -1834,7 +1835,7 @@ describe("json-rpc handler", () => {
     const sourceFile = path.join(sourceDir, "twilight.epub");
     await createMinimalEpub(sourceFile);
 
-    repo.updateSettings(
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         libraryRoot,
@@ -1856,9 +1857,9 @@ describe("json-rpc handler", () => {
     expect(result.result.release.book_id).toBe(book.id);
     expect(result.result.release.status).toBe("downloaded");
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
-    const job = repo.getJob(result.result.jobId)!;
+    const job = repo.jobs.getJob(result.result.jobId)!;
     expect(job).toMatchObject({type:"import",book_id:book.id,release_id:result.result.release.id,status:"queued"});
-    await processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){}},job);
+    await processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}},job);
     expect(repo.bookReleases.get(job.release_id!)?.status).toBe("imported");
     expect(repo.assets.findAssetByProducer(job.id)?.id).toBeGreaterThan(0);
 
@@ -1875,8 +1876,8 @@ describe("json-rpc handler", () => {
     using empty = Bun.serve({hostname:"127.0.0.1",port:0,fetch:() => new Response("<rss><channel/></rss>")});
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         torznab: [{name:"Empty",baseUrl:empty.url.origin}],
@@ -1903,7 +1904,7 @@ describe("json-rpc handler", () => {
   test("import.inspect lists files and import.manual supports selectedPaths", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-select-"));
     const sourceDir = path.join(root, "source");
@@ -1918,7 +1919,7 @@ describe("json-rpc handler", () => {
     await writeFile(part2, Buffer.from("pdf-part-2"));
     await writeFile(notes, Buffer.from("ignore-me"));
 
-    repo.updateSettings(
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         libraryRoot,
@@ -1950,9 +1951,9 @@ describe("json-rpc handler", () => {
       },
     });
 
-    const job = repo.getJob(imported.result.jobId)!;
+    const job = repo.jobs.getJob(imported.result.jobId)!;
     expect(JSON.parse(job.payload_json!).selectedPaths).toEqual([part2]);
-    await processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){}},job);
+    await processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}},job);
     expect(repo.bookReleases.get(imported.result.release.id)?.status).toBe("imported");
     const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets.length).toBe(1);
@@ -1968,7 +1969,7 @@ describe("json-rpc handler", () => {
   test("agent.import.plan returns deterministic selected paths", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-agent-import-plan-"));
     const sourceDir = path.join(root, "source");
@@ -1997,14 +1998,14 @@ describe("json-rpc handler", () => {
     const db = new Database(":memory:");
     try {
       initializeApplication(db);
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       const token = createRpcSession(repo, "admin").token;
       const update = async (storageRoot: string) =>
-        (await handleRpcMethod("settings.update", { settings: { ...repo.getSettings(), storageRoot } }, rpcContext(repo, token))).json() as Promise<any>;
+        (await handleRpcMethod("settings.update", { settings: { ...repo.settings.ensureSettings(), storageRoot } }, rpcContext(repo, token))).json() as Promise<any>;
       expect((await update("relative")).error.code).toBe(-32602);
       expect((await update("/")).error.code).toBe(-32602);
       expect((await update("/mnt/library/")).result.libraryRoot).toBe("/mnt/library/books");
-      const saved = repo.getSettings();
+      const saved = repo.settings.ensureSettings();
       expect(saved.storageRoot).toBe("/mnt/library");
       expect(saved.movies.managedRoot).toBe("/mnt/library/movies");
       expect(saved.movies.plexViewPath).toBe("/mnt/library/movies/views/plex/movies");
@@ -2012,7 +2013,7 @@ describe("json-rpc handler", () => {
       repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
       expect((await update("/mnt/other")).error.code).toBe(-32602);
       expect((await update("")).error.code).toBe(-32602);
-      expect(repo.getSettings()).toEqual(saved);
+      expect(repo.settings.ensureSettings()).toEqual(saved);
     } finally {
       db.close();
     }
@@ -2021,8 +2022,8 @@ describe("json-rpc handler", () => {
   test("blocks write methods in read-only rpc dispatch", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
     const request = new Request("http://localhost/rpc/settings/update");
     const response = await handleRpcMethod("settings.update", {}, makeRpcContext(repo, request), { readOnly: true });
     expect(response.status).toBe(200);
@@ -2034,8 +2035,8 @@ describe("json-rpc handler", () => {
   test("enforces public, user, and admin rpc auth levels", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
 
     const publicRequest = new Request("http://localhost/rpc/help");
     const publicResponse = await handleRpcMethod("help", {}, makeRpcContext(repo, publicRequest, "none"));
@@ -2062,9 +2063,9 @@ describe("json-rpc handler", () => {
   test("auth.beginAppLogin validates redirect URIs and auth.exchange returns an app session", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings(
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings(
       defaultSettings({
         ...settings,
         auth: {

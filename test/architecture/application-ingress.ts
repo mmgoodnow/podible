@@ -1,3 +1,4 @@
+import { forMovieAdmission } from "../fixtures/inputs";
 import { expect, spyOn, type Mock } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { readAutobrrConfig } from "../../src/media/autobrr";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { AcquisitionEvents, acquisitionEventsPath, acquisitionTransferPath } from "../../src/runtime/acquisition-events";
 import { runWorker } from "../../src/worker";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -28,15 +29,15 @@ const viewer = "podible_session=viewer";
 const forms = ["/activity/refresh", "/admin/refresh"];
 
 async function fixture(root: string, db: ReturnType<typeof openDatabase>) {
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.libraryRoot = join(root, "books");
   settings.movies.managedRoot = join(root, "movies");
   settings.auth.plex.ownerToken = "fixture-owner-token";
   const directory = join(settings.movies.managedRoot, "downloads", "film");
   await mkdir(settings.libraryRoot);
   await mkdir(directory, { recursive: true });
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   function session(name: string, isAdmin: boolean) {
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
     return repo.identity.createSession(user.id, hashSessionToken(name));
@@ -56,7 +57,7 @@ async function fixture(root: string, db: ReturnType<typeof openDatabase>) {
         leftUntilDone: 60, sizeWhenDone: 100, rateDownload: 2, error: 0, errorString: "" }] };
     },
   };
-  const serve = createPodibleFetchHandler(repo, Date.now(), null, {
+  const serve = createPodibleFetchHandler(repo.db, Date.now(), null, {
     autobrr: hook, acquisitionEvents: events, acquisitionTransmission: { clientId, rpc: transmission },
   });
   const post = (path: string, cookie = admin, headers = {}, body?: string) =>
@@ -76,7 +77,7 @@ async function fixture(root: string, db: ReturnType<typeof openDatabase>) {
   }
   function bindTransfer() {
     const request = repo.movies.request(owner.user_id, fixtureMovie, settings.movies.qualityPolicy);
-    const batch = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+    const batch = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     repo.movies.bindDownload(batch.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: "film" }, "selected");
     repo.movies.event(request.targetId, batch.id, "fixture:download", "downloading", "Fixture");
     return acquisitionTransferPath + "?" + new URLSearchParams({ input: JSON.stringify({ media: "movie", id: request.requestId }) });
@@ -130,10 +131,10 @@ async function traceActions({ repo, post, rpc, deliver }: Fixture, calls: string
   for (const form of forms) {
     const response = await post(form);
     expect(response.status).toBe(303);
-    const [job] = repo.listJobsByType("full_library_refresh");
+    const [job] = repo.jobs.listJobsByType("full_library_refresh");
     expect(decodeURIComponent(response.headers.get("location")!)).toBe("/ops?notice=Queued library refresh job " + job.id + ".");
   }
-  const [job] = repo.listJobsByType("full_library_refresh");
+  const [job] = repo.jobs.listJobsByType("full_library_refresh");
   const jobId = job.id;
   expect(job.max_attempts).toBe(2);
   expect(await rpc("library.refresh")).toEqual({ jsonrpc: "2.0", id: 1, result: { jobId } });
@@ -141,29 +142,29 @@ async function traceActions({ repo, post, rpc, deliver }: Fixture, calls: string
   const web = await post("/api/trpc/adminWeb.refresh", admin, { "Content-Type": "application/json" }, "{}");
   expect(await web.json()).toEqual({ result: { data: { jobId, shared: true } } });
   expect(refreshes.mock.results.map(result => result.value)).toEqual([false, true, true, true, true].map(shared => ({ jobId, shared })));
-  expect(repo.listJobsByType("full_library_refresh")).toHaveLength(1);
+  expect(repo.jobs.listJobsByType("full_library_refresh")).toHaveLength(1);
 
   expect(await rpc("adminWeb.selectPlexServer", { machineId: "first" })).toMatchObject({ result: { selectedMachineId: "first" } });
-  expect(repo.getSettings().auth.plex.machineId).toBe("first");
+  expect(repo.settings.ensureSettings().auth.plex.machineId).toBe("first");
   const select = await post("/admin/plex/select", admin, { "Content-Type": "application/x-www-form-urlencoded" }, "machineId=second");
   expect(select.status).toBe(303);
   expect(select.headers.get("location")).toContain("plex_notice=");
   expect(selections.mock.calls.map(([, id]) => id)).toEqual(["first", "second"]);
-  expect(repo.getSettings().auth.plex.machineId).toBe("second");
+  expect(repo.settings.ensureSettings().auth.plex.machineId).toBe("second");
 
   for (let i = 0; i < 2; i++) expect((await deliver(hook.authorization)).status).toBe(204);
   expect(receipts).toHaveBeenCalledTimes(2);
-  const matches = repo.listJobsByType("movie_feed_match");
+  const matches = repo.jobs.listJobsByType("movie_feed_match");
   expect(matches).toHaveLength(1);
   const { releaseIds } = JSON.parse(matches[0]!.payload_json!);
   expect(repo.releaseInbox.entries(releaseIds)).toMatchObject([{ result: { provider: "Fixture", url: download } }]);
   const deadline = performance.now() + 1800;
-  await runWorker({ repo, getSettings: () => repo.getSettings(), onLog() {}, movieFeedMatcher: async () => [],
-    shouldStop: () => performance.now() > deadline || [jobId, matches[0]!.id].every(id => repo.getJobStatus(id) === "succeeded") });
-  expect(repo.getJobStatus(jobId)).toBe("succeeded");
-  expect(repo.getJobStatus(matches[0]!.id)).toBe("succeeded");
+  await runWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {}, movieFeedMatcher: async () => [],
+    shouldStop: () => performance.now() > deadline || [jobId, matches[0]!.id].every(id => repo.jobs.getJobStatus(id) === "succeeded") });
+  expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
+  expect(repo.jobs.getJobStatus(matches[0]!.id)).toBe("succeeded");
   const renewed = await rpc("adminWeb.refresh");
-  const [next] = repo.listJobsByType("full_library_refresh");
+  const [next] = repo.jobs.listJobsByType("full_library_refresh");
   expect(next.id).not.toBe(jobId);
   expect(renewed).toMatchObject({ result: { jobId: next.id, shared: false } });
   expect(refreshes).toHaveBeenCalledTimes(6);
@@ -207,7 +208,7 @@ export async function rejectIngress() {
     expect((await f.deliver(hook.authorization, "https://tracker.invalid.forged.invalid/file")).status).toBe(204);
     expect(f.db.query("SELECT id FROM indexer_feeds").all()).toEqual([]);
     expect(f.db.query("SELECT id FROM release_inbox").all()).toEqual([]);
-    expect(f.repo.listRecentJobs()).toEqual([]);
+    expect(f.repo.jobs.listRecentJobs()).toEqual([]);
     expect(calls).toEqual([]);
   });
   for (const revoke of ["delete", "expire"]) await withServer(async (f, calls) => {
@@ -250,14 +251,14 @@ async function scheduled(replay: boolean) {
   const providers: string[] = [];
   async function boot(expected: number) {
     using db = openDatabase(path);
-    const repo = new BooksRepo(db);
-    const settings = repo.getSettings();
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
     const previous = ticks.mock.calls.length;
     const before = admissions.mock.calls.length;
     const deadline = performance.now() + 1500;
     const kinds = ["reconcile", "indexer_feed_sync"] as const;
-    const finished = () => kinds.every(kind => repo.listJobsByType(kind).filter(row => row.status === "succeeded").length >= expected);
-    await runWorker({ repo, getSettings: () => settings, onLog() {},
+    const finished = () => kinds.every(kind => repo.jobs.listJobsByType(kind).filter(row => row.status === "succeeded").length >= expected);
+    await runWorker({ db: repo.db, getSettings: () => settings, onLog() {},
       indexerFeedMediaSources: async media => { providers.push(media); return []; },
       shouldStop: () => performance.now() > deadline || (ticks.mock.calls.length > previous && finished()) });
     expect(ticks.mock.calls.length).toBeGreaterThan(previous);
@@ -265,18 +266,18 @@ async function scheduled(replay: boolean) {
     expect(admissions.mock.calls.slice(before).map(([job]) => job.type)).toEqual([...kinds]);
     expect(admissions.mock.results.slice(before).map(result => result.type)).toEqual(["return", "return"]);
     expect(finished()).toBe(true);
-    for (const kind of kinds) expect(repo.listJobsByType(kind)).toHaveLength(expected);
-    return kinds.map(kind => repo.listJobsByType(kind).map(job => [job.id, repo.getJobExecution(job.id)!.run_id]));
+    for (const kind of kinds) expect(repo.jobs.listJobsByType(kind)).toHaveLength(expected);
+    return kinds.map(kind => repo.jobs.listJobsByType(kind).map(job => [job.id, repo.jobs.getJobExecution(job.id)!.run_id]));
   }
   try {
     {
       using db = openDatabase(path);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
       settings.libraryRoot = join(root, "books");
       await mkdir(settings.libraryRoot);
       settings.torznab = [{ name: "Local", baseUrl: "https://indexer.invalid/api" }];
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       repo.catalog.createBook({ title: "Local", author: "Fixture" });
     }
     const first = await boot(1);

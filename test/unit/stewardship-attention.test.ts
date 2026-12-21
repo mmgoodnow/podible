@@ -1,7 +1,8 @@
+import { forSettingsRead, forStewardshipBindingPage, forTorrentStewardship } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { TorrentStewardship, stewardshipBinding, stewardshipBindingPage } from "../../src/media/torrent-stewardship";
 import { stewardshipHealth, type StewardshipObservation } from "../../src/media/torrent-stewardship-types";
 import { backfillStewardshipStatusIndex } from "../../src/media/stewardship-status-index";
@@ -18,16 +19,16 @@ function sample(bindingDigest: string, override: Partial<StewardshipObservation>
 }
 
 function fixture() {
-  const db = openDatabase(":memory:"); const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  settings.libraryRoot = "/fixture/books"; settings.movies.managedRoot = "/fixture/movies"; settings.tv.managedRoot = "/fixture/tv"; repo.updateSettings(settings);
-  const service = new TorrentStewardship(repo, { now: () => now, connection: { clientId, async get() { throw new Error("Read-only status must never contact daemon"); } } });
+  const db = openDatabase(":memory:"); const repo = testStores(db), settings = repo.settings.ensureSettings();
+  settings.libraryRoot = "/fixture/books"; settings.movies.managedRoot = "/fixture/movies"; settings.tv.managedRoot = "/fixture/tv"; repo.settings.updateSettings(settings);
+  const service = new TorrentStewardship(forTorrentStewardship(repo), { now: () => now, connection: { clientId, async get() { throw new Error("Read-only status must never contact daemon"); } } });
   function book(n: number, override: Partial<StewardshipObservation> = {}) {
     const book = repo.catalog.createBook({ title: `Real book ${n}`, author: "Author" }), hash = n.toString(16).padStart(40, "0");
     const row = repo.bookTorrents.reserve({ infoHash: hash, bookId: book.id, clientId, rootPath: "/fixture/books/.podible/downloads", rootToken: token });
-    const binding = stewardshipBinding(repo, "books", { ...row }, clientId)!;
+    const binding = stewardshipBinding(forSettingsRead(repo), "books", { ...row }, clientId)!;
     const observation = sample(binding.bindingDigest, override);
     const key = `torrent-stewardship:v1:observation:${binding.key}`;
-    repo.setJsonState(key, { latest: observation, history: [observation] });
+    repo.settings.setJsonState(key, { latest: observation, history: [observation] });
     return { hash, book, binding, key, observation };
   }
   return { db, repo, service, book };
@@ -53,7 +54,7 @@ test("SQL attention pagination reaches a problem beyond 25/50 healthy bindings a
     expect(second.items.map(item => item.media)).toEqual(["tv"]); expect(second.items[0]!.observation).toBeNull(); expect(second.nextOffset).toBeNull();
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
     expect(f.service.status({ view: "all", limit: 25 }).nextOffset).toBe(25);
-    expect(stewardshipBindingPage(f.repo, "books", 0, 50, clientId).bindings).toHaveLength(50);
+    expect(stewardshipBindingPage(forStewardshipBindingPage(f.repo), "books", 0, 50, clientId).bindings).toHaveLength(50);
     expect(f.service.status({ source: "books", view: "attention" }).summary?.attention).toBe(1);
   } finally { f.db.close(); }
 });
@@ -95,7 +96,7 @@ test("SQL filtering matches the shared JS classifier for freshness, future time,
       { actualSeedSeconds: null }, { seedProtection: "unknown" }, { seedCounterRegressed: true }];
     for (const override of cases) {
       const latest = { ...entry.observation, ...override };
-      f.repo.setJsonState(entry.key, { latest, history: [latest] }); backfillStewardshipStatusIndex(f.db);
+      f.repo.settings.setJsonState(entry.key, { latest, history: [latest] }); backfillStewardshipStatusIndex(f.db);
       const stale = now < Date.parse(latest.observedAt) || now - Date.parse(latest.observedAt) > 3600000;
       const expected = stewardshipHealth({ observation: latest, stale });
       const actual = f.service.status({ view: "attention" });
@@ -114,13 +115,13 @@ test("missing, invalid or changed projection/context is unknown, with no status 
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
     backfillStewardshipStatusIndex(f.db);
     expect(f.service.status({ view: "attention" }).items).toEqual([]);
-    const settings = f.repo.getSettings(); settings.libraryRoot = "/changed/books"; f.repo.updateSettings(settings);
+    const settings = f.repo.settings.ensureSettings(); settings.libraryRoot = "/changed/books"; f.repo.settings.updateSettings(settings);
     expect(f.service.status({ view: "attention" }).items[0]!.observation).toBeNull();
-    settings.libraryRoot = "/fixture/books"; f.repo.updateSettings(settings);
-    f.repo.setJsonState(stewardshipIndexKey("books", clientId, entry.hash), { version: 1, contextJson: "{}", bindingDigest: entry.binding.bindingDigest });
+    settings.libraryRoot = "/fixture/books"; f.repo.settings.updateSettings(settings);
+    f.repo.settings.setJsonState(stewardshipIndexKey("books", clientId, entry.hash), { version: 1, contextJson: "{}", bindingDigest: entry.binding.bindingDigest });
     expect(f.service.status({ view: "attention" }).items[0]!.observation).toBeNull();
     backfillStewardshipStatusIndex(f.db);
-    f.repo.setJsonState(entry.key, { latest: { ...entry.observation, bindingDigest: "0".repeat(64) }, history: [] });
+    f.repo.settings.setJsonState(entry.key, { latest: { ...entry.observation, bindingDigest: "0".repeat(64) }, history: [] });
     const changed = f.service.status({ view: "attention" });
     expect(changed.summary?.healthy).toBe(0); expect(changed.items[0]!.observation).toBeNull();
   } finally { f.db.close(); }
@@ -132,8 +133,8 @@ test("an index redirected to another healthy observation cannot hide the current
     const problem = f.book(1, { state: "paused-incomplete" }), healthy = f.book(2);
     backfillStewardshipStatusIndex(f.db);
     const ownKey = stewardshipIndexKey("books", clientId, problem.hash), otherKey = stewardshipIndexKey("books", clientId, healthy.hash);
-    const own = f.repo.getJsonState<Record<string, unknown>>(ownKey)!, other = f.repo.getJsonState<Record<string, unknown>>(otherKey)!;
-    f.repo.setJsonState(ownKey, { ...other, contextJson: own.contextJson });
+    const own = f.repo.settings.getJsonState<Record<string, unknown>>(ownKey)!, other = f.repo.settings.getJsonState<Record<string, unknown>>(otherKey)!;
+    f.repo.settings.setJsonState(ownKey, { ...other, contextJson: own.contextJson });
     const status = f.service.status({ view: "attention" });
     expect(status.summary).toMatchObject({ total: 2, healthy: 1, attention: 1 });
     expect(status.items.map(item => item.label)).toEqual(["Real book 1"]);

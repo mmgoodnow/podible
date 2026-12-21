@@ -1,3 +1,4 @@
+import { forStateWrite, forTorrentRetirement, forTvAdmission } from "./inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { promises as fs } from "node:fs";
 import { expect } from "bun:test";
@@ -6,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 import { prepareCanonicalDownload, sealCanonicalDownload } from "../../src/media/canonical-download";
 import { adoptContentFile } from "../../src/media/content-store";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -24,12 +25,12 @@ import { claimMaintenance } from "./pressure";
 export async function packFixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pack-retirement-")));
   const dbPath = path.join(root, "domain.sqlite"), db = openDatabase(dbPath);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/plex/tv";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const roots = tvRoots(root, settings.tv.plexViewPath);
-  await prepareVideoStorage(repo, roots.contentRoot);
+  await prepareVideoStorage(forStateWrite(repo), roots.contentRoot);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "pack-retirement", username: "viewer", isAdmin: false });
   const entry = { key: "tvdb:100", tvdbId: 100, tmdbId: 200, title: "Fixture", aliases: [], year: 2020, anime: false, relations: [],
     episodes: [301, 302].map((id, index) => ({ key: `tvdb:${id}`, title: `Episode ${index + 1}`, airDate: "2020-01-01", runtimeMinutes: 42,
@@ -50,7 +51,7 @@ export async function packFixture() {
     const metainfo = bencode.encode({ info: { name, files: payloads.map(file => ({ length: file.data.length, path: [file.name] })),
       "piece length": 16384, pieces: createHash("sha1").update(Buffer.concat(payloads.map(file => file.data))).digest() } });
     const manifest = inspectMetainfo(metainfo), ref = { clientId, nativeId: manifest.infoHash }, offerKey = `offer:${name}`;
-    const { acquisition } = queueTvAcquisition(repo, requestId, replacement ? "upgrade" : "initial");
+    const { acquisition } = queueTvAcquisition(forTvAdmission(repo), requestId, replacement ? "upgrade" : "initial");
     const expectedRevision = revision();
     if (replacement) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: expectedRevision, fingerprint: "a".repeat(64), episodeIds } });
     const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
@@ -117,13 +118,13 @@ export async function packFixture() {
       plexCalls++;
       return plexVerified;
     } } };
-  const job = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+  const job = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
   let owned: ReturnType<typeof claimMaintenance> | undefined;
   const context = (owner = repo) => (owned ??= claimMaintenance(owner, job.id))(owner);
   const locator = (index = 0) => ({ source: "screen" as const, clientId, infoHash: old[index]!.ref.nativeId,
     packNomination: { targetId, packVersionId: pack.versionId }, operationId: randomUUID() });
   const execute = (options: TorrentRetirementAdapters = {}, input = locator()) =>
-    new TorrentRetirement(repo, { ...adapters, ...options }).execute(context(), job, input);
+    new TorrentRetirement(forTorrentRetirement(repo), { ...adapters, ...options }).execute(context(), job, input);
   return { root, dbPath, db, repo, roots, old, pack, job, context, locator, execute, adapters, records, targetId, requestId, episodeIds, removes,
     plex: (verified: boolean) => { plexVerified = verified; }, plexCalls: () => plexCalls,
     restart: () => { session = `fixture-new-session-${randomUUID()}`; },

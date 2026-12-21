@@ -1,3 +1,4 @@
+import { forBuildManifestationChapters, forQueueBookSelection } from "./inputs";
 import { rpcContext, type RpcOptions } from "./rpc";
 import { expect, spyOn } from "bun:test";
 import { ProviderFailure } from "@podible/application/providers";
@@ -65,7 +66,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
     case "TV pack": {
       const root = settings.tv.managedRoot = join(f.root, "tv");
       settings.tv.plexViewPath = "/fixture/tv";
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const catalog = fixtureTvCatalog();
       const entry = catalog.entry();
       entry.episodes = entry.episodes.filter(ep => ["tvdb:7001","tvdb:7002"].includes(ep.key)).map(ep => ({ ...ep, airDate:"2020-01-01" }));
@@ -99,7 +100,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
     case "book": {
       settings.libraryRoot = join(f.root,"books");
       settings.agents.apiKey = "fixture";
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const bookId = repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke", addedByUserId:f.user.id }).id;
       const contents: Record<string, Record<string, Buffer>> = {};
       const now = new Date().toISOString();
@@ -123,7 +124,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
           { selections:[{parts:[0]}], confidence:1, reason:"New edition" },
         ] : [{ selections:[{ parts:[0] },{ parts:[1] }], confidence:1, reason:"Complete editions" }]),
           { selectedIndices:[0], confidence:1, reason:"Complete PDF" }]).provider };
-      repo.createJob({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:available(offers).flatMap(o => o.ids) } });
+      repo.jobs.createJob({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:available(offers).flatMap(o => o.ids) } });
       return { services, listings:offers.map(o=>o.offer), failed:offers[0]!.infoHash, alternate:offers[1]!.infoHash, items:["ebook:"+bookId],
         root:settings.libraryRoot, bytes:[offers[1]!.bytes] };
     }
@@ -157,7 +158,7 @@ async function recover(f: Host, job: number, services: Partial<WorkerHost>, item
     for (let turn = 0; turn < 40; turn++) {
       f.repo.operations.signalTransfers();
       f.db.run("UPDATE operations SET due_ms=0 WHERE status IN ('ready','waiting')");
-      if (f.repo.getJobStatus(job) === "succeeded" && active().length === items.length) return;
+      if (f.repo.jobs.getJobStatus(job) === "succeeded" && active().length === items.length) return;
       expect(await tick()).toBe(true);
     }
     throw new Error("Worker did not publish " + items.join(", "));
@@ -191,7 +192,7 @@ export async function bookJourney(f: Host) {
     f.settings.libraryRoot = join(f.root, "books");
     f.settings.agents.apiKey = "fixture";
     f.settings.torznab = [{ name:"fixture", baseUrl:indexer.baseUrl, apiKey:"fixture" }];
-    f.repo.updateSettings(f.settings);
+    f.repo.settings.updateSettings(f.settings);
     const client = new FakeBookTorrentClient(f.settings.libraryRoot, {
       contents:{ [nativeId]:{ [name]:bytes } }, completeAfterPolls:1,
     });
@@ -211,7 +212,7 @@ export async function bookJourney(f: Host) {
     expect(reading.status).toBe("ready");
     const ready = f.repo.assets.getManifestationWithContainers(reading.manifestationId!)!;
     const stream = await streamAudioManifestation(new Request("http://localhost/stream/m/" + reading.manifestationId + ".mp3",
-      { headers:{ range:"bytes=0-31" } }), f.repo, ready.manifestation, ready.containers);
+      { headers:{ range:"bytes=0-31" } }), forBuildManifestationChapters(f.repo), ready.manifestation, ready.containers);
     expect(stream.status).toBe(206);
     expect(Buffer.from(await stream.arrayBuffer())).toEqual(Buffer.from(bytes.subarray(0, 32)));
     return { nativeId, items };
@@ -226,8 +227,8 @@ function plexFile(root: string, section: string, serverPath: string) {
 
 export async function testBookJourney(f:Host,clientId:string) {
   f.settings.libraryRoot = join(f.root,"books");
-  f.repo.updateSettings(f.settings);
-  const bookId = f.repo.transaction(() => {
+  f.repo.settings.updateSettings(f.settings);
+  const bookId = f.repo.jobs.transaction(() => {
     const {id} = f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id});
     f.repo.testRequests.mark("book",id,id,f.user.id);
     return id;
@@ -239,7 +240,7 @@ export async function testBookJourney(f:Host,clientId:string) {
   f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
   const client = new FakeBookTorrentClient(f.settings.libraryRoot,{contents:{[nativeId]:{[name]:bytes}},completeAfterPolls:1});
   Object.assign(client,{id:clientId});
-  const {jobId} = queueBookSelection(f.repo,{bookId,mediaType:"ebook",
+  const {jobId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,mediaType:"ebook",
     parts:[{...source,guid:source.providerGuid,title:"Piranesi",mediaType:"ebook"}]});
   const items = ["ebook:"+bookId];
   expect(await recover(f,jobId,{bookTorrentClient:client},items,client)).toEqual([nativeId]);
@@ -254,7 +255,7 @@ export async function movieJourney(f: Host, testClientId?:string) {
   using scans = spyOn(movie.services.library, "scan");
   using verified = spyOn(movie.services.library, "verify");
   const { request } = await caller(f, services).execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
-  if (testClientId) f.repo.transaction(()=>f.repo.testRequests.mark("movie",request.targetId,request.id,f.user.id));
+  if (testClientId) f.repo.jobs.transaction(()=>f.repo.testRequests.mark("movie",request.targetId,request.id,f.user.id));
   const items = ["movie:" + request.targetId];
   expect(await recover(f, request.job!.id, services, items, movie.services.client)).toEqual([nativeId]);
   expect(scans).toHaveBeenCalledTimes(1);
@@ -270,7 +271,7 @@ export async function movieJourney(f: Host, testClientId?:string) {
 export async function tvJourney(f: Host, testClientId?:string) {
   const root = f.settings.tv.managedRoot = join(f.root, "tv");
   f.settings.tv.plexViewPath = "/fixture/tv";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const catalog = fixtureTvCatalog();
   const entry = catalog.entry();
   const keys = ["tvdb:7001", "tvdb:7002"];
@@ -282,7 +283,7 @@ export async function tvJourney(f: Host, testClientId?:string) {
   using scans = spyOn(tv.services.library, "scan");
   using verified = spyOn(tv.services.library, "verify");
   const { request } = await caller(f, { providers: { tv: catalog } }).execute(routes.request, { tmdbId:70, seasonNumbers:[1] });
-  if (testClientId) f.repo.transaction(()=>f.repo.testRequests.mark("tv",request.targetId,request.requestId,f.user.id));
+  if (testClientId) f.repo.jobs.transaction(()=>f.repo.testRequests.mark("tv",request.targetId,request.requestId,f.user.id));
   const items = f.repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
   expect(items).toHaveLength(2);
   expect(await recover(f, request.acquisitions[0]!.jobId!, { tvServices:tv.services }, items, tv.services.client)).toEqual([nativeId]);

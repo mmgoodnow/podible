@@ -5,7 +5,7 @@ import { claimManagedFile } from "../../src/media/file-inventory";
 import { torrentRecords } from "../../src/db/lifecycle/transfers";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 const ref = { clientId: "transmission:" + randomUUID(), nativeId: "a".repeat(40) };
 const location = { rootId: "movies", relativePath: "film" };
@@ -16,7 +16,7 @@ test("transfer storage retains metadata, indexes and numeric references", () => 
   const { id } = new TorrentRecordsRepo(db).reserve(ref, location, "offer", {
     root_path:"/media",root_token:"token",ownership_tag:"Podible Movies",
   });
-  new BooksRepo(db).setStewardshipBindingProof(ref.clientId,ref.nativeId,proof);
+  testStores(db).setStewardshipBindingProof(ref.clientId,ref.nativeId,proof);
   db.run("INSERT INTO tv_acquisition_pack_evidence VALUES(?,'{}')",[id]);
   const migrated = db.query(`SELECT * FROM ${torrentRecords}`);
   const before = migrated.all();
@@ -63,7 +63,7 @@ test("replayed reservations register atomically and only update matching metadat
   using db = openDatabase(":memory:");
   const records = new TorrentRecordsRepo(db);
   const oldId = records.reserve(ref,location,"first").id;
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const retry = records.reserve(ref, location, "second", { ownership_tag: "Podible Movies" });
   expect(records.byId(oldId)).toEqual(retry);
   expect(retry).toMatchObject({ id: oldId, offer_key: "first", ownership_tag: "Podible Movies" });
@@ -89,12 +89,12 @@ test("replayed reservations register atomically and only update matching metadat
 test("optimistic removal respects other acquisitions and anonymous seed links independently", () => {
   using db = openDatabase(":memory:");
   db.transaction(() => claimManagedFile(db,{id:"source",relativePath:"film.mkv",sizeBytes:4,probe:{}},"now"))();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const operationId = randomUUID(), planId = "b".repeat(64);
   const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
   const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: 1, createdAt: "now" };
   repo.crossSeed.saveReceipt(receipt);
-  const { id: torrentId } = repo.reserveReuseTorrent(ref, location, "offer", command.scope, operationId);
+  const { id: torrentId } = repo.reuse.reserveReuseTorrent(ref, location, "offer", command.scope, operationId);
   const transferId = "torrent:" + torrentId;
   db.run("INSERT INTO lifecycle_reuse_plans(operation_id,value_json,updated_at) VALUES(?,?,?)",
     [operationId, JSON.stringify({ operationId, planId, ref, location, torrentId, status: "monitoring",
@@ -114,17 +114,17 @@ test("optimistic removal respects other acquisitions and anonymous seed links in
   expect(db.query("SELECT count(*) FROM lifecycle_seed_files").values()).toEqual([[1]]);
   expect(links()).toEqual([[transferId, "managed:source"]]);
   const identity = {clientId:ref.clientId,infoHash:ref.nativeId};
-  const producer = repo.transaction(() => repo.registrations.admit(identity,randomUUID()));
+  const producer = repo.jobs.transaction(() => repo.registrations.admit(identity,randomUUID()));
   expect(repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(false);
   expect(() => repo.crossSeed.markIncompatible(ref.nativeId, planId, "mismatch",operationId)).toThrow("ownership changed");
-  repo.transaction(() => repo.registrations.release(identity,producer));
+  repo.jobs.transaction(() => repo.registrations.release(identity,producer));
   db.exec("INSERT INTO lifecycle_versions(id,created_at) VALUES('unresolved','now')");
   db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer) VALUES('unresolved',?,?,?)",
     [ref.clientId,ref.nativeId,transferId]);
   expect(repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(false);
   db.exec("DELETE FROM lifecycle_origin_holds");
   repo.crossSeed.markIncompatible(ref.nativeId, planId, "mismatch",operationId);
-  expect(() => repo.transaction(() => repo.registrations.admit(identity,randomUUID()))).toThrow("admission is blocked");
+  expect(() => repo.jobs.transaction(() => repo.registrations.admit(identity,randomUUID()))).toThrow("admission is blocked");
   expect(() => finish(["source"])).toThrow("no longer belongs");
   expect(links()).toEqual([[transferId, "managed:source"]]);
   expect(repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(true);
@@ -133,7 +133,7 @@ test("optimistic removal respects other acquisitions and anonymous seed links in
   expect(repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(false);
   expect(() => repo.crossSeed.completeOptimisticRemoval(operationId)).toThrow("Primary torrent cannot be removed");
   expect(repo.crossSeed.registrationOwner(ref)).toBe(operationId);
-  expect(repo.reuseTorrent(ref)?.id).toBe(torrentId);
+  expect(repo.reuse.reuseTorrent(ref)?.id).toBe(torrentId);
   expect(links()).toEqual([[transferId, "managed:source"]]);
   db.exec("DELETE FROM lifecycle_acquisition_transfers");
   db.exec("INSERT INTO lifecycle_files VALUES('other','elsewhere',10)");

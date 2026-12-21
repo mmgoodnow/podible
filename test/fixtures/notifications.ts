@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { initializeManagedContent } from "../../src/media/library-view";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "./stores";
 import { deliverNextNotification } from "../../src/notifications/delivery";
 import type { NotificationFetch } from "../../src/notify";
 import { defaultSettings } from "@podible/application/settings";
@@ -15,7 +15,7 @@ export async function fixture() {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-notifications-")));
   const database = path.join(root, "app.sqlite");
   const db = openDatabase(database);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = (name: string, isAdmin = false) => repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
   const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "movies"), serverViewRoot: "/plex/movies" };
   await initializeManagedContent(roots.contentRoot);
@@ -33,8 +33,8 @@ export const movie = { tmdbId: 406, title: "Private Movie", originalTitle: "Priv
 export const verified = { scan: async () => {}, verify: async () => true };
 export const addressFor = (user: { id: number }) => `user-${user.id}@example.test`;
 
-export function configureDelivery(repo: BooksRepo, users: { id: number }[], delivery: "live" | "dry-run" = "live") {
-  repo.updateSettings(defaultSettings({ notifications: {
+export function configureDelivery(repo: TestStores, users: { id: number }[], delivery: "live" | "dry-run" = "live") {
+  repo.settings.updateSettings(defaultSettings({ notifications: {
     delivery,
     email: { host: "smtp.example.test", from: "podible@example.test", recipients: users.map(user => `${user.id}=${addressFor(user)}`).join("\n") },
     pushover: { enabled: true, lifecycleEnabled: true, apiToken: "fake", userKey: "owner-key" },
@@ -45,7 +45,7 @@ export function pendingDeliveries(db: Database) {
   return db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:delivery:v1:pending:*'").all();
 }
 
-export async function drainDeliveries(repo: BooksRepo, count: number) {
+export async function drainDeliveries(repo: TestStores, count: number) {
   const emails: { to: string[]; subject: string; text: string }[] = [], pushes: URLSearchParams[] = [];
   const fetcher: NotificationFetch = async (url, request) => {
     expect(url).toBe("https://api.pushover.net/1/messages.json");

@@ -1,9 +1,10 @@
+import { forTorrentRetirement } from "../fixtures/inputs";
 import { promises as fs } from "node:fs";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { assertTorrentDatabaseWritable } from "../../src/db/torrent-records";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
@@ -44,18 +45,18 @@ test.each([0,1])("retiring both singles starting at %i preserves the selected pa
 test("a live writer after a long job history blocks pack retirement only until it finishes", async () => {
   const s = await fixture();
   try {
-    const writer = s.repo.transaction(() => {
+    const writer = s.repo.jobs.transaction(() => {
       const jobs = Array.from({length:105},() => {
-        const job = s.repo.createJob({type:"metadata_hydration"});
+        const job = s.repo.jobs.createJob({type:"metadata_hydration"});
         s.db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",["tv:" + s.old[0]!.acquisitionId,job.id]);
         return job.id;
       });
-      for (const job of jobs.slice(0,-1)) setJob(s.repo,job,{status:"succeeded"});
+      for (const job of jobs.slice(0,-1)) setJob(s.repo.jobs,job,{status:"succeeded"});
       return jobs.at(-1)!;
     });
     expect(await s.execute()).toMatchObject({status:"blocked"});
     expect(s.removes).toEqual([]);
-    setJob(s.repo,writer,{status:"succeeded"});
+    setJob(s.repo.jobs,writer,{status:"succeeded"});
     expect(await s.execute()).toMatchObject({status:"retired"});
     expect(s.removes).toHaveLength(1);
   } finally { await s.close(); }
@@ -104,7 +105,7 @@ test.each(["underage", "seed unknown", "candidate membership", "pack partial", "
       const link = path.join(one.record.downloadDir, one.record.files[0]!.name);
       await fs.unlink(link); await fs.symlink(path.join(s.roots.contentRoot, s.pack.files[0]!.relativePath), link);
     }
-    if (fault === "admission occupied") s.repo.transaction(() => s.repo.registrations.admit({ clientId: one.ref.clientId, infoHash: one.ref.nativeId }, randomUUID()));
+    if (fault === "admission occupied") s.repo.jobs.transaction(() => s.repo.registrations.admit({ clientId: one.ref.clientId, infoHash: one.ref.nativeId }, randomUUID()));
     if (fault === "other acquisition") s.repo.tv.bindDownload(s.pack.acquisitionId, one.ref, one.location, one.offerKey);
     if (fault === "album asset") s.db.query("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)")
       .run(one.torrentId, 123, new Date().toISOString());
@@ -113,7 +114,7 @@ test.each(["underage", "seed unknown", "candidate membership", "pack partial", "
     if (fault === "seed unknown") await expect(s.execute()).rejects.toThrow();
     else expect(await s.execute()).toMatchObject({ status: "blocked" });
     expect(s.removes).toEqual([]);
-    expect(new TorrentRetirement(s.repo).pending()).toEqual([]);
+    expect(new TorrentRetirement(forTorrentRetirement(s.repo)).pending()).toEqual([]);
   } finally { await s.close(); }
 }, 20_000);
 
@@ -127,7 +128,7 @@ test("post-intent Plex loss and final Transmission seed regression are both bloc
     let armed = false;
     s.beforeRead(id => { if (armed && id === hash) s.old[0]!.record.secondsSeeding--; });
     expect(await s.execute({ afterCheckpoint: async stage => { if (stage === "dispatch-committed") armed = true; } })).toMatchObject({ status: "aborted" });
-    expect(new TorrentRetirement(s.repo).pending()).toEqual([]);
+    expect(new TorrentRetirement(forTorrentRetirement(s.repo)).pending()).toEqual([]);
     expect(s.removes).toEqual([]);
     await s.unchanged();
   } finally { await s.close(); }
@@ -141,9 +142,9 @@ test.each([true, false])("lost acknowledgement across process and daemon restart
     expect(await s.execute({}, input)).toMatchObject({ status: "pending", intent: { phase: "uncertain" } });
     expect(() => assertTorrentDatabaseWritable(s.db, ref)).toThrow();
     s.restart(); s.plex(false); // Absence reconciliation must not depend on the now-unavailable pack proof.
-    const db = openDatabase(s.dbPath), repo = new BooksRepo(db);
+    const db = openDatabase(s.dbPath), repo = testStores(db);
     try {
-      const service = new TorrentRetirement(repo, s.adapters);
+      const service = new TorrentRetirement(forTorrentRetirement(repo), s.adapters);
       if (effect) expect(await service.execute(s.context(repo), s.job, input)).toMatchObject({ status: "retired" });
       else {
         await expect(service.execute(s.context(repo), s.job, input)).rejects.toThrow("session/record changed");
@@ -160,16 +161,16 @@ test("dispatcher discovers an eligible later candidate on a books observation pa
   const s = await fixture();
   try {
     s.old[0]!.record.secondsSeeding = 0;
-    const context = { repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {},
+    const context = { db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), onLog() {},
       stewardshipAdapters: { connection: null, retirement: s.adapters } };
     for (const index of [0, 1]) {
-      const job = index === 0 ? s.job : s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+      const job = index === 0 ? s.job : s.repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
       const runtime = await testWorker(context);
       try {
         const until = Date.now() + 6000;
-        while (s.repo.getJob(job.id)?.status !== "succeeded") {
+        while (s.repo.jobs.getJob(job.id)?.status !== "succeeded") {
           await runtime.reconcile();
-          if (Date.now() > until) throw new Error(`Maintenance job did not finish: ${s.repo.getJob(job.id)?.error}`);
+          if (Date.now() > until) throw new Error(`Maintenance job did not finish: ${s.repo.jobs.getJob(job.id)?.error}`);
           await Bun.sleep(20);
         }
       } finally { await runtime.stop(); }

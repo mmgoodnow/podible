@@ -1,7 +1,8 @@
+import { forRefreshFeedOffer } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { releaseOfferFromResult } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
 import type { SearchResult } from "../../src/media/indexer-gateway";
@@ -37,7 +38,7 @@ test("changed torrent contents under the same GUID receive distinct acquisition 
 test("inbox replay refreshes an expiring URL without fanout and queued acquisition resolves the latest payload", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const now = new Date().toISOString();
   repo.releaseInbox.ensureFeed("fixture", "Fixture", "movie", now);
   const [id] = repo.releaseInbox.ingest("fixture", [result], now);
@@ -48,16 +49,16 @@ test("inbox replay refreshes an expiring URL without fanout and queued acquisiti
     seeders: 100,
   };
   expect(repo.releaseInbox.ingest("fixture", [rotated], now)).toEqual([]);
-  expect(refreshFeedOffer(repo, "movie", queued)).toMatchObject({
+  expect(refreshFeedOffer(forRefreshFeedOffer(repo), "movie", queued)).toMatchObject({
     key: queued.key,
     inboxId: id,
     url: rotated.url,
     seeders: 100,
   });
   expect(
-    refreshFeedOffer(repo, "movie", { ...queued, inboxId: undefined }),
+    refreshFeedOffer(forRefreshFeedOffer(repo), "movie", { ...queued, inboxId: undefined }),
   ).toMatchObject({ url: result.url });
   expect(() =>
-    refreshFeedOffer(repo, "movie", { ...queued, inboxId: 999 }),
+    refreshFeedOffer(forRefreshFeedOffer(repo), "movie", { ...queued, inboxId: 999 }),
   ).toThrow("missing from the inbox");
 });

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { terminalHistoryReader } from "../../src/db/terminal-history";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 // Preserve exactly the archived records the current worker still reads on Cyprus.
@@ -25,23 +25,23 @@ function fixture() {
 
 test("the dispatcher reads detached history but only executes a fresh generation on explicit retry", async () => {
   using db = fixture();
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
-  const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings() });
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
+  const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings() });
   expect(await tick()).toBe(false);
-  expect(repo.getJobStatus(1)).toBe("succeeded");
-  expect(repo.getJob(2)).toMatchObject({ status: "failed", attempt_count: 7 });
-  expect(repo.retryJob(2).status).toBe("queued");
-  expect(repo.jobExecutionGeneration(2)).toBe(1);
+  expect(repo.jobs.getJobStatus(1)).toBe("succeeded");
+  expect(repo.jobs.getJob(2)).toMatchObject({ status: "failed", attempt_count: 7 });
+  expect(repo.jobs.retryJob(2).status).toBe("queued");
+  expect(repo.jobs.jobExecutionGeneration(2)).toBe(1);
   expect(await tick()).toBe(true);
-  expect(repo.getJobStatus(2)).toBe("succeeded");
+  expect(repo.jobs.getJobStatus(2)).toBe("succeeded");
   expect(db.query("SELECT status,generation FROM terminal_history WHERE job_id=2").get())
     .toEqual({ status: "failed", generation: 0 });
-  expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
-  const fresh = new BooksRepo(db);
-  expect(fresh.getJobStatus(2)).toBe("succeeded");
+  expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
+  const fresh = testStores(db);
+  expect(fresh.jobs.getJobStatus(2)).toBe("succeeded");
   db.exec("UPDATE terminal_history SET generation=99 WHERE job_id=1");
-  expect(() => new BooksRepo(db)).toThrow("Unconverted");
+  expect(() => testStores(db)).toThrow("Unconverted");
 });
 
 test("detached history preserves Activity failure classification and legacy retry counts", () => {

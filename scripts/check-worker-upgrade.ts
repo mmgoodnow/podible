@@ -5,7 +5,10 @@ import { copyFile } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
 import { archivedWorker, bridge } from "../test/fixtures/application";
-import { BooksRepo } from "../src/repo";
+import { assets, bookReleases } from "../src/runtime/persistence/books";
+import { operations, startJobs } from "../src/runtime/persistence/jobs";
+import { activityReads } from "../src/runtime/persistence/queries";
+import { movies, tv } from "../src/runtime/persistence/video";
 import path from "node:path";
 
 // Crash both production workers, then retry from the stopped database or
@@ -146,7 +149,7 @@ async function checkMixedLibrary() {
       USING(acquisition_id,release_id) WHERE s.release_id IS NULL OR s.part<>0`).values(),[]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","staged"]]);
-    assert.throws(() => new BooksRepo(db), /Unconverted jobs or commands prevent SQLite worker startup/);
+    assert.throws(() => startJobs(db), /Unconverted jobs or commands prevent SQLite worker startup/);
   }
   await $`PHASE=finish BACKUP=${backup} FIXTURE=${live} bun -e ${oldWorker}`.cwd(video);
   // Only the marker differs from a viable upgrade. Refuse before touching any pages.
@@ -164,7 +167,7 @@ async function checkMixedLibrary() {
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
-    const [searchRun] = original.query<[string],[]>("SELECT id FROM operations WHERE kind='acquire' AND status='failed'").values().flat();
+    const searchRun = original.query<{ id: string }, []>("SELECT id FROM operations WHERE kind='acquire' AND status='failed'").get()?.id;
     assert.ok(searchRun);
     const columns = original.query<[string],[]>("SELECT name FROM pragma_table_info('operations') ORDER BY cid").values().flat();
     // This backup predates managed layouts. Never authorize creating one on upgrade.
@@ -204,8 +207,8 @@ async function checkMixedLibrary() {
       ["retention_evictions","SELECT * FROM lifecycle_evictions WHERE namespace NOT IN ('tv-target','tv-season')"],
     ]);
     // Compare every persisted row, including ownership and publication history.
-    for (const [table] of original.query<[string],[]>(`SELECT name FROM sqlite_schema WHERE type='table'
-        AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).values()) {
+    for (const { name: table } of original.query<{ name: string }, []>(`SELECT name FROM sqlite_schema WHERE type='table'
+        AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).all()) {
       const sql = 'SELECT * FROM "' + table.replaceAll('"','""') + '"';
       const rows = (source:Database,query:string) => source.query(query).values().map(row => {
         if (source === original && table === "operations" && row[columns.indexOf("id")] === searchRun)
@@ -234,53 +237,59 @@ async function checkMixedLibrary() {
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
       FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),
       [["book:2","book:2","fixture-books","e".repeat(40)],["movie:1","offer:fixture:film","fixture","a".repeat(40)]]);
-    const repo = new BooksRepo(db);
-    assert.deepEqual(repo.activityReads.decisionCounts(Date.now()),[]);
-    assert.equal(repo.activityReads.decisions([repo.movies.acquisition(1)!.job_id!]).size,0);
+    const jobs = startJobs(db);
+    const runs = operations(db);
+    const activity = activityReads(db);
+    const films = movies(db);
+    const shows = tv(db);
+    const releases = bookReleases(db);
+    const files = assets(db, jobs);
+    assert.deepEqual(activity.decisionCounts(Date.now()),[]);
+    assert.equal(activity.decisions([films.acquisition(1)!.job_id!]).size,0);
     assert.deepEqual(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_versions','tv_versions','asset_files','releases','managed_content_files','movie_targets','tv_targets','tv_active_episodes','media_torrents')`).all(),[]);
-    assert.deepEqual(repo.movies.downloads(1,1).map(t => [t.client_id,t.native_id,t.offer_key]),
+    assert.deepEqual(films.downloads(1,1).map(t => [t.client_id,t.native_id,t.offer_key]),
       [["fixture","a".repeat(40),"fixture:film"]]);
-    assert.equal(repo.bookReleases.get(1)?.status,"imported");
-    assert.equal(repo.assets.producerForAsset(1),null);
+    assert.equal(releases.get(1)?.status,"imported");
+    assert.equal(files.producerForAsset(1),null);
     assert.deepEqual(db.query("SELECT 1 FROM lifecycle_versions WHERE coordinator_id IS NOT NULL").all(),[]);
-    const writer = repo.listReleaseDownloadJobs(2)[0]!;
+    const writer = jobs.listReleaseDownloadJobs(2)[0]!;
     assert.equal(writer.status,"succeeded");
-    assert.equal(repo.bookReleases.get(2)?.status,"imported");
-    assert.equal(repo.assets.producerForAsset(2),writer.id);
+    assert.equal(releases.get(2)?.status,"imported");
+    assert.equal(files.producerForAsset(2),writer.id);
     db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[writer.id]);
-    const historical = repo.getJob(writer.id)!;
-    assert.throws(() => repo.acquisitionParts.requireDestination(historical), /Not an active writer type/);
-    const grant = repo.acquisitionParts.destination(historical);
+    const historical = jobs.getJob(writer.id)!;
+    assert.throws(() => jobs.acquisitionParts.requireDestination(historical), /Not an active writer type/);
+    const grant = jobs.acquisitionParts.destination(historical);
     assert.ok(grant);
     assert.deepEqual([grant.manifestationId,grant.sequenceInManifestation,grant.infoHash],[2,0,"e".repeat(40)]);
-    const file = repo.assets.getAssetFiles(1)[0]!;
+    const file = files.getAssetFiles(1)[0]!;
     assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
-    repo.assets.relocateAssetFile(file.id,"book.mp3","new.mp3");
-    assert.equal(repo.assets.getAssetFiles(1)[0]?.identity_path,"original.mp3");
-    assert.equal(repo.movies.version(1)?.files[0]?.id,"film");
-    assert.deepEqual(repo.tv.version(1)?.files[0]?.episodeIds,[1,2]);
-    for (const [family,store] of [["movie",repo.movies],["tv",repo.tv]] as const) {
+    files.relocateAssetFile(file.id,"book.mp3","new.mp3");
+    assert.equal(files.getAssetFiles(1)[0]?.identity_path,"original.mp3");
+    assert.equal(films.version(1)?.files[0]?.id,"film");
+    assert.deepEqual(shows.version(1)?.files[0]?.episodeIds,[1,2]);
+    for (const [family,store] of [["movie",films],["tv",shows]] as const) {
       assert.equal(store.publicationAcquisitionId(1),undefined);
-      const job = repo.getJob(store.acquisition(1)!.job_id!)!;
+      const job = jobs.getJob(store.acquisition(1)!.job_id!)!;
       assert.equal(job.type,family + "_acquire");
       assert.equal(job.status,"queued");
-      const operation = repo.operations.get(repo.getJobExecution(job.id)!.run_id!)!;
+      const operation = runs.get(jobs.getJobExecution(job.id)!.run_id!)!;
       assert.equal(operation.status,"ready");
       assert.equal(operation.due_ms,Date.parse(job.next_run_at!));
     }
-    assert.deepEqual(repo.movies.publishedItems(repo.movies.acquisition(1)!).map(m => m.itemId),["movie:1"]);
-    assert.deepEqual(repo.tv.publishedItems(repo.tv.acquisition(1)!).map(m => m.itemId),["tv:1:1","tv:1:2"]);
-    assert.equal(repo.movies.target(1)?.active_version_id,1);
-    assert.equal(repo.movies.target(1)?.revision,1);
-    assert.equal(repo.tv.target(1)?.revision,1);
-    assert.equal(repo.tv.activeEpisodes(1).length,2);
-    const search = repo.listJobsByType("acquire")[0]!;
-    repo.retryJob(search.id);
-    repo.assertBookReservation(repo.getJob(search.id)!);
+    assert.deepEqual(films.publishedItems(films.acquisition(1)!).map(m => m.itemId),["movie:1"]);
+    assert.deepEqual(shows.publishedItems(shows.acquisition(1)!).map(m => m.itemId),["tv:1:1","tv:1:2"]);
+    assert.equal(films.target(1)?.active_version_id,1);
+    assert.equal(films.target(1)?.revision,1);
+    assert.equal(shows.target(1)?.revision,1);
+    assert.equal(shows.activeEpisodes(1).length,2);
+    const search = jobs.listJobsByType("acquire")[0]!;
+    jobs.retryJob(search.id);
+    jobs.assertBookReservation(jobs.getJob(search.id)!);
     assert.deepEqual(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1")
       .values("discovery:"+search.id),[["audio:1"]]);
-    assert.equal(repo.operations.get(searchRun)?.stage,"select");
+    assert.equal(runs.get(searchRun)?.stage,"select");
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
     assert.deepEqual(db.query("PRAGMA integrity_check").values(),[["ok"]]);
   }

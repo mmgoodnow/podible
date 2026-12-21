@@ -1,10 +1,11 @@
+import { forMovieAdmission, forRequestTvSelection, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
@@ -31,18 +32,18 @@ test("TV metadata refresh preserves the marker; an explicit re-request adopts th
     const { repo } = f, { catalog } = fixtureTvCatalog();
     const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "tester", username: "Tester", isAdmin: true });
     const selection = { tmdbId: 70, seasonNumbers: [1] };
-    const request = await requestTvSelection(repo, catalog, admin.id, selection, { testOnly: true });
-    using resolved = spyOn(configuredTvCatalog(repo.getSettings()), "resolve").mockImplementation(id => catalog.resolve(id));
+    const request = await requestTvSelection(forRequestTvSelection(repo), catalog, admin.id, selection, { testOnly: true });
+    using resolved = spyOn(configuredTvCatalog(repo.settings.ensureSettings()), "resolve").mockImplementation(id => catalog.resolve(id));
     using refresh = spyOn(native, "refreshNativeTvRequests");
-    const sync = repo.createJob({ type: "tv_sync", maxAttempts: 1 });
-    await dispatchSync(f.db, { repo, getSettings: () => repo.getSettings() }, sync.id);
+    const sync = repo.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+    await dispatchSync(f.db, { db: repo.db, getSettings: () => repo.settings.ensureSettings() }, sync.id);
     expect(refresh).toHaveBeenCalledTimes(1);
     const result = refresh.mock.results[0]!;
     if (result.type !== "return") throw Error("Native TV refresh did not return");
     expect((await result.value).refreshed).toBe(1);
     expect(repo.testRequests.pending()[0]?.requestId).toBe(request.requestId);
-    await expect(requestTvSelection(repo, catalog, admin.id, selection, { testOnly: true })).rejects.toThrow("existing show");
-    await requestTvSelection(repo, catalog, admin.id, selection);
+    await expect(requestTvSelection(forRequestTvSelection(repo), catalog, admin.id, selection, { testOnly: true })).rejects.toThrow("existing show");
+    await requestTvSelection(forRequestTvSelection(repo), catalog, admin.id, selection);
     expect(repo.testRequests.pending()).toEqual([]);
   } finally { await f.close(); }
 });
@@ -74,7 +75,7 @@ test.each(["fresh","converted"])("test book waits for actual seeding and reconci
     await tick();
     expect(f.service.pending()[0]?.phase).toBe("uncertain");
     using db = new Database(f.db.filename);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     await f.sweep("books", { db, repo });
     expect(repo.registrations.review(f.ref).status).toBe("retired");
     expect(f.repo.testRequests.pending()).toEqual([]);
@@ -99,7 +100,7 @@ test("withdrawn requests finish after restart without a secondary index for the 
     expect(f.db.query(`SELECT key FROM app_state WHERE key GLOB 'torrent-retirement:*'
       AND key NOT GLOB 'torrent-retirement:evidence:*'`).all()).toEqual([]);
     using db = new Database(f.db.filename);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const removal = db.query<{key:string},[string]>(`SELECT key FROM lifecycle_removals
       WHERE json_extract(value_json,'$.bindingKey')=? AND json_extract(value_json,'$.phase')='retired'`).get(f.binding.key);
     expect(removal).not.toBeNull();
@@ -117,10 +118,10 @@ test("a second item's binding blocks retirement even after 30 seed days", async 
   try {
     const { repo } = f;
     const book = repo.testRequests.pending()[0]!;
-    const movie = repo.movies.request(book.userId, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-    const a = queueMovieAcquisition(repo, movie.targetId, "initial").acquisition;
+    const movie = repo.movies.request(book.userId, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
+    const a = queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition;
     const transfer = f.db.query<{id:string},[]>("SELECT transfer_id AS id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").get()!;
-    repo.transaction(() => new InventoryStore(f.db).attach("movie:"+a.id, transfer.id, new Date().toISOString()));
+    repo.jobs.transaction(() => new InventoryStore(f.db).attach("movie:"+a.id, transfer.id, new Date().toISOString()));
     await review(f);
     expect(repo.catalog.getBookRow(book.itemId)).not.toBeNull();
     expect(f.readCount()).toBe(0);
@@ -185,23 +186,23 @@ for (const kind of ["movie", "tv"] as const) {
     const f = await retirementFixture({ converted: scenario !== "original" });
     try {
       const { repo } = f;
-      const settings = repo.getSettings();
+      const settings = repo.settings.ensureSettings();
       const media = kind === "movie" ? "movies" : "tv";
       settings[media].managedRoot = path.join(f.root, media);
       settings[media].plexViewPath = "/fixture/" + media;
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tester", username: "Tester", isAdmin: true });
       const policy = settings.movies.qualityPolicy;
       const request = kind === "movie" ? repo.movies.request(user.id, fixtureMovie, policy)
         : repo.tv.requestSeasons(user.id, fixtureTvEntry(), policy, [1]);
       const { targetId, requestId } = request;
       if (kind === "tv") repo.retention.request({ namespace: "tv-target", id: String(targetId) }, { expectedRevision: 0, reason: "Test" });
-      repo.transaction(() => repo.testRequests.mark(kind, targetId, requestId, user.id));
+      repo.jobs.transaction(() => repo.testRequests.mark(kind, targetId, requestId, user.id));
       const records = new Map<string, NonNullable<ReturnType<typeof f.record>>>();
       for (const name of ["b", "c"]) {
         const hash = name.repeat(40);
-        const a = kind === "movie" ? admittedJob(repo, queueMovieAcquisition(repo, targetId, "initial"), { status: "succeeded" }).acquisition
-          : admittedJob(repo, queueTvAcquisition(repo, requestId, "initial", repo.tv.wantedEpisodeIds(requestId)),
+        const a = kind === "movie" ? admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial"), { status: "succeeded" }).acquisition
+          : admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), requestId, "initial", repo.tv.wantedEpisodeIds(requestId)),
             { status: "succeeded" }).acquisition;
         const torrent = repo[media].bindDownload(a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
         if (kind === "movie" && name === "b" && (scenario === "converted" || movieFaults.includes(scenario))) {
@@ -219,7 +220,7 @@ for (const kind of ["movie", "tv"] as const) {
         }
         repo[media].finishAcquisition(a.id);
         if (name === "c" && scenario === "live writer") {
-          const job = repo.createJob({type:"metadata_hydration"});
+          const job = repo.jobs.createJob({type:"metadata_hydration"});
           f.db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",[kind + ":" + a.id,job.id]);
         }
         if (scenario === "missing coverage" && name === "c")

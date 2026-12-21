@@ -1,29 +1,18 @@
+import type { JobStore } from "../../db/job-store";
+import { bindWatchReads } from "./streams";
+import type { Database } from "bun:sqlite";
+import { settings } from "../persistence/accounts";
+import { assets as files, bookReleases, catalog, chapters as analyses } from "../persistence/books";
 import type { ChapterAnalysisRow } from "../../app-types";
 import {
   audioEditionRequests, bookActivity, bookDiagnostics, bookEditions, previewChapters, requestAudioEdition,
 } from "../../application/book-web";
-import type { JobStore } from "../../db/job-store";
-import type { SettingsStore } from "../../db/settings-store";
 import { explainFailure } from "../../job-outcome";
 import { queueAudioEditionRequest, readAudioEditionStatus } from "../../library/audio-editions";
-import type { BookAssets } from "../../library/book-assets";
-import type { BookReleases } from "../../library/book-releases";
-import type { ChapterStore } from "../../library/chapter-store";
 import { buildManifestationChapters } from "../../library/media";
 import { bookWebRouter } from "../../rpc/book-web-router";
 import { canWatchTransfer } from "../acquisition-transfer";
-import { bind, type RpcServices } from "./binding";
-
-type Sources = Parameters<typeof queueAudioEditionRequest>[0]
-  & Parameters<typeof canWatchTransfer>[0]
-  & Omit<Parameters<typeof buildManifestationChapters>[0], "chapters">
-  & Pick<JobStore, "readBookActivity" | "jobWaits">
-  & Pick<SettingsStore, "readSettings">
-  & {
-    assets: Pick<BookAssets, "listManifestationsByBook" | "listAssetsByManifestation" | "getAssetFiles">;
-    chapters: Pick<ChapterStore, "analysis" | "transcript">;
-    bookReleases: Pick<BookReleases, "get">;
-  };
+import { bind } from "./binding";
 
 // Historical debug reports can contain arbitrary model and provider data.
 // Only the bounded diagnostic fields cross the operation boundary.
@@ -74,33 +63,55 @@ function analysisSummary(analysis: ChapterAnalysisRow | null) {
   };
 }
 
-export function bindings(store: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const assets = files(db, jobs);
+  const books = catalog(db, jobs);
+  const config = settings(db);
+  const chapters = analyses(db);
+  const releases = bookReleases(db);
+  const watch = bindWatchReads(db, jobs);
+  const parts = jobs.acquisitionParts;
+  const status = {
+    discoveryDecision: jobs.discoveryDecision.bind(jobs),
+    latestDiscovery: jobs.latestDiscovery.bind(jobs),
+    getJobStatus: jobs.getJobStatus.bind(jobs),
+    getJobs: jobs.getJobs.bind(jobs),
+    acquisitionParts: { requestedParts: parts.requestedParts.bind(parts) },
+    assets: { editions: assets.editions.bind(assets) },
+  };
+  const requests = {
+    ...status, transaction: jobs.transaction.bind(jobs), admit: jobs.admit.bind(jobs),
+    catalog: { recordRequest: books.recordRequest.bind(books) },
+  };
+  const playback = {
+    assets: { getManifestationWithContainers: assets.getManifestationWithContainers.bind(assets) },
+    chapters: { analysis: chapters.analysis.bind(chapters), transcript: chapters.transcript.bind(chapters) },
+  };
   const { routes } = bookWebRouter;
-  const { assets } = store;
-  const exists = (id: number) => () => Boolean(store.catalog.getBookRow(id));
-  const configured = () => Boolean(store.readSettings()?.agents.apiKey.trim());
+  const exists = (id: number) => () => Boolean(books.getBookRow(id));
+  const configured = () => Boolean(config.readSettings()?.agents.apiKey.trim());
   return [
     bind(routes.audioEditionRequests, audioEditionRequests, (_, { bookId }) => ({
       bookExists: exists(bookId),
       configured,
-      status: (edition, spec) => readAudioEditionStatus(store, bookId, edition, spec),
+      status: (edition, spec) => readAudioEditionStatus(status, bookId, edition, spec),
     })),
     bind(routes.requestAudioEdition, requestAudioEdition, ({ userId }, { bookId }) => ({
       bookExists: exists(bookId),
       configured,
-      requestPerformance: (edition, spec) => queueAudioEditionRequest(store, bookId, edition, userId, spec),
+      requestPerformance: (edition, spec) => queueAudioEditionRequest(requests, bookId, edition, userId, spec),
     })),
     bind(routes.diagnostics, bookDiagnostics, (_, { bookId }) => ({
       bookExists: exists(bookId),
       manifestations: () => assets.listManifestationsByBook(bookId).map(({
         id, kind, label, edition_note, selection_note, language, duration_ms, total_size, preferred_score,
       }) => ({ id, kind, label, edition_note, selection_note, language, duration_ms, total_size, preferred_score })),
-      analysis: id => analysisSummary(store.chapters.analysis(id)),
+      analysis: id => analysisSummary(chapters.analysis(id)),
       assets: id => assets.listAssetsByManifestation(id).map(({
         id, kind, mime, sequence_in_manifestation, import_note, source_release_id,
       }) => ({ id, kind, mime, sequence_in_manifestation, import_note, source_release_id })),
       release(id) {
-        const release = store.bookReleases.get(id);
+        const release = releases.get(id);
         return release && { id, title: release.title, provider: release.provider, status: release.status };
       },
       files: id => assets.getAssetFiles(id).map(({ id, path, source_path, size, duration_ms }) =>
@@ -109,16 +120,16 @@ export function bindings(store: Sources, _services: RpcServices) {
     bind(routes.activity, bookActivity, ({ userId }, { bookId }) => ({
       bookExists: exists(bookId),
       activity() {
-        const { activeAcquisition, activeDownload, jobs } = store.readBookActivity(bookId);
+        const { activeAcquisition, activeDownload, jobs: rows } = jobs.readBookActivity(bookId);
         return {
           activeAcquisition, activeDownload,
-          jobs: jobs.map(({ id, type, status, updated_at, error, next_run_at }) => ({
+          jobs: rows.map(({ id, type, status, updated_at, error, next_run_at }) => ({
             id, type, status, updated_at, error: explainFailure(error)?.code ?? null, next_run_at,
           })),
         };
       },
-      waiting: ids => new Set([...store.jobWaits(ids)].filter(([, waits]) => waits.length).map(([id]) => id)),
-      canWatch: () => canWatchTransfer(store, userId, { media: "book", id: bookId }),
+      waiting: ids => new Set([...jobs.jobWaits(ids)].filter(([, waits]) => waits.length).map(([id]) => id)),
+      canWatch: () => canWatchTransfer(watch, userId, { media: "book", id: bookId }),
     })),
     bind(routes.editions, bookEditions, ({ requestOrigin }, { bookId }) => ({
       bookExists: exists(bookId),
@@ -138,7 +149,7 @@ export function bindings(store: Sources, _services: RpcServices) {
         },
         async chapters() {
           if (!target) return null;
-          const result = await buildManifestationChapters(store, target.manifestation, target.containers);
+          const result = await buildManifestationChapters(playback, target.manifestation, target.containers);
           return result?.chapters.map(({ startTime, title }) => ({ startTime, title })) ?? null;
         },
       };

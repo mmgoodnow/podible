@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { moviesRouter } from "../../src/rpc/movies-router";
 import { acquireMovie } from "../fixtures/acquisition-plans";
 import { tickJob } from "../fixtures/native-worker";
@@ -19,10 +19,10 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-versions-")));
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db), settings = repo.getSettings();
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
   settings.movies.managedRoot = root;
   settings.movies.plexViewPath = "/data/view";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "versions", username: "requester", isAdmin: false });
   const fixture = createFixtureMovieServices(root);
   fixture.addOffer("1080p", 1920);
@@ -31,8 +31,8 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
   const ctx = () => rpcContext(repo, token, { movieServices: fixture.services });
   const request = (version?: { resolution?: 1080 | 2160; audioLanguage?: string }) =>
     ctx().execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId, ...(version ? { version } : {}) });
-  const host = { repo, getSettings: () => settings, onLog() {}, movieServices: fixture.services };
-  const work = async (jobId: number) => acquireMovie(host, repo.getJob(jobId)!, fixture.services);
+  const host = { db: repo.db, getSettings: () => settings, onLog() {}, movieServices: fixture.services };
+  const work = async (jobId: number) => acquireMovie(host, repo.jobs.getJob(jobId)!, fixture.services);
   try {
     const hd = (await request({ resolution: 1080 })).request;
     const uhd = (await request({ resolution: 2160 })).request;
@@ -44,7 +44,7 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
     // Admit both requests before delivering either transfer's completion.
     for (const job of [hd.job!, uhd.job!]) {
       await tickJob(host, job.id);
-      expect(repo.operations.get(repo.getJobExecution(job.id)!.run_id)).toMatchObject({
+      expect(repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)).toMatchObject({
         status: "waiting", stage: "observe-transfer",
       });
     }

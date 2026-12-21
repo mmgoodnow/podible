@@ -1,15 +1,16 @@
+import { forMovieAdmission, forTvAdmission } from "./inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import type { BooksRepo } from "../../src/repo";
+import type { TestStores } from "./stores";
 import { fixtureMovie, fixtureFacts } from "./movie-services";
 import { fixtureTvEntry } from "./tv-catalog";
 
-export function publishRailMovie(repo: BooksRepo, db: Database, userId: number, tmdbId: number, title: string, date: string) {
-  const request = repo.movies.request(userId, { ...fixtureMovie, tmdbId, title, posterUrl: `https://image.tmdb.org/t/p/w342/${tmdbId}.jpg` }, repo.getSettings().movies.qualityPolicy);
-  const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+export function publishRailMovie(repo: TestStores, db: Database, userId: number, tmdbId: number, title: string, date: string) {
+  const request = repo.movies.request(userId, { ...fixtureMovie, tmdbId, title, posterUrl: `https://image.tmdb.org/t/p/w342/${tmdbId}.jpg` }, repo.settings.ensureSettings().movies.qualityPolicy);
+  const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
   const fileId = randomUUID();
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
   publishFixtureMovie(repo.movies, request.targetId, version, 0); repo.movies.finishAcquisition(acquisition.id);
@@ -19,12 +20,12 @@ export function publishRailMovie(repo: BooksRepo, db: Database, userId: number, 
   return { request, version, fileId };
 }
 
-export function publishRailTv(repo: BooksRepo, db: Database, userId: number, externalId: number, title: string, date: string, airDate: string | null) {
+export function publishRailTv(repo: TestStores, db: Database, userId: number, externalId: number, title: string, date: string, airDate: string | null) {
   const entry = fixtureTvEntry();
   entry.episodes = entry.episodes.map(ep => ({ ...ep, key: ep.key.replace("700", String(externalId)), airDate }));
   const request = repo.tv.requestSeasons(userId, { ...entry, key: `tvdb:${externalId}`, tmdbId: externalId, tvdbId: externalId, title,
-    posterUrl: `https://image.tmdb.org/t/p/w342/${externalId}.jpg` }, repo.getSettings().movies.qualityPolicy, [1]);
-  const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
+    posterUrl: `https://image.tmdb.org/t/p/w342/${externalId}.jpg` }, repo.settings.ensureSettings().movies.qualityPolicy, [1]);
+  const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial").acquisition;
   const fileId = randomUUID();
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId,
     relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [request.episodeIds[0]!] }]);

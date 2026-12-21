@@ -1,3 +1,4 @@
+import { forTranscriptReads } from "../fixtures/inputs";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -8,7 +9,7 @@ import { initializeApplication } from "../../src/db";
 import { loadStoredManifestationTranscriptPayload, type ChapterAnalysisDeps } from "../../src/library/chapter-analysis";
 import { chapterArtifactStep } from "../../src/library/chapter-execution";
 import type { ChapterCurationContext } from "../../src/library/chapter-curation-tools";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { z } from "zod";
 import { tickJob } from "../fixtures/native-worker";
@@ -22,7 +23,7 @@ async function fixture() {
   const dbPath = path.join(root, "library.sqlite");
   const db = new Database(dbPath);
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Durable Chapters", author: "Test" });
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   for (let i = 0; i < 2; i++) {
@@ -38,13 +39,13 @@ async function fixture() {
   const ebook = repo.assets.addAsset({ bookId: book.id, manifestationId: ebookManifestation.id,
     kind: "single", mime: "application/epub+zip", totalSize: 9,
     files: [{ path: epubPath, size: 9, start: 0, end: 8, durationMs: 0 }] });
-  const job = repo.createJob({ type: "chapter_analysis", bookId: book.id,
+  const job = repo.jobs.createJob({ type: "chapter_analysis", bookId: book.id,
     payload: { manifestationId: manifestation.id, ebookAssetId: ebook.id } });
-  const ctx = { repo, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} };
+  const ctx = { db: repo.db, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} };
   await tickJob(ctx, job.id);
-  expect(repo.operations.get(repo.getJobExecution(job.id)!.run_id)?.stage).toBe("transcribe");
+  expect(repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)?.stage).toBe("transcribe");
   const advance = (chapterDeps: Partial<ChapterAnalysisDeps>, current = repo) =>
-    tickJob({ ...ctx, repo: current, chapterDeps }, job.id);
+    tickJob({ ...ctx, db: current.db, chapterDeps }, job.id);
   return { root, db, dbPath, repo, manifestation, job, advance };
 }
 
@@ -77,17 +78,17 @@ describe("durable chapter pipeline", () => {
       f.db.close();
       const reopened = new Database(f.dbPath);
       try {
-        const repo = new BooksRepo(reopened);
+        const repo = testStores(reopened);
         if (interruption === "chunk") await f.advance(deps, repo);
-        const pending = repo.operations.get(repo.getJobExecution(f.job.id)!.run_id)!;
+        const pending = repo.operations.get(repo.jobs.getJobExecution(f.job.id)!.run_id)!;
         expect(pending.stage).toBe("curate");
         expect(JSON.parse(pending.state_json!).transcript).toBe(repo.chapters.transcript(f.manifestation.id)?.transcript_path);
         expect(pending.state_json).not.toContain('"words":');
         await f.advance(deps, repo);
-        expect(repo.getJob(f.job.id)?.status).toBe("succeeded");
+        expect(repo.jobs.getJob(f.job.id)?.status).toBe("succeeded");
         expect(paid).toBe(2);
         expect(curated).toBe(1);
-        const transcript = await loadStoredManifestationTranscriptPayload(repo, f.manifestation.id);
+        const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), f.manifestation.id);
         expect(transcript?.words.map((w) => w.startMs)).toEqual([1000, 61_000]);
         expect(repo.chapters.transcript(f.manifestation.id)?.status).toBe("succeeded");
         expect(repo.chapters.analysis(f.manifestation.id)?.status).toBe("succeeded");
@@ -141,7 +142,7 @@ describe("durable chapter pipeline", () => {
     try {
       await f.advance(deps);
       await expect(f.advance(deps)).rejects.toThrow("lost exclusive ownership");
-      const state = f.repo.operations.get(f.repo.getJobExecution(f.job.id)!.run_id)!.state_json!;
+      const state = f.repo.operations.get(f.repo.jobs.getJobExecution(f.job.id)!.run_id)!.state_json!;
       expect(Object.values(JSON.parse(state).decisions)).toEqual([{ accepted: true, node: 1 }]);
       expect(state.length).toBeLessThan(1000);
       expect(state).not.toContain("large transcript");

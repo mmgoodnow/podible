@@ -3,10 +3,10 @@ import { writeFileSync } from "node:fs";
 import { z } from "zod";
 import type { ChapterAnalysisDeps } from "../../../src/library/chapter-analysis";
 import { chapterArtifactStep } from "../../../src/library/chapter-execution";
-import type { BooksRepo } from "../../../src/repo";
+import type { TestStores } from "../stores";
 import type { Lab, Parts } from "./lab";
 
-export function createChapterJob(repo: BooksRepo, root: string) {
+export function createChapterJob(repo: TestStores, root: string) {
   const book = repo.catalog.createBook({ title: "Parallel experiment", author: "Fixture" });
   const audio = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   const ebook = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
@@ -26,7 +26,7 @@ export function createChapterJob(repo: BooksRepo, root: string) {
   }
   asset(audio.id, "audio.mp3", "audio/mpeg", durationMs);
   const epub = asset(ebook.id, "book.epub", "application/epub+zip", 0);
-  return repo.createJob({
+  return repo.jobs.createJob({
     type: "chapter_analysis",
     bookId: book.id,
     maxAttempts: 1,

@@ -1,3 +1,8 @@
+import type { Database } from "bun:sqlite";
+import { defaultSettings } from "@podible/application/settings";
+import { settings } from "../persistence/accounts";
+import { assets as bookFiles, catalog as books, chapters, bookReleases, testRequests } from "../persistence/books";
+import { selectionWrites, downloadBindings } from "./book-inputs";
 import type { LibraryBook, ReleaseRow } from "../../app-types";
 import type { JobStore } from "../../db/job-store";
 import {
@@ -5,10 +10,8 @@ import {
   inProgressBooks, listReleases, queueRefresh, readLibraryPage, rehydrateBooks, reportImportIssue,
   requestTranscription, searchBookReleases, seriesBooks, transcriptStatus, withdrawBook,
 } from "../../application/library";
-import { bindLibraryRefresh, type LibraryRefreshStore } from "../../application/library-refresh";
-import { buildLibraryPlayback, type PlaybackReads } from "../../application/playback";
-import type { BookAssets } from "../../library/book-assets";
-import type { BookCatalog } from "../../library/book-catalog";
+import { bindLibraryRefresh } from "../../application/library-refresh";
+import { buildLibraryPlayback } from "../../application/playback";
 import type { BookReleases } from "../../library/book-releases";
 import { getBookTranscriptStatus, requestBookTranscription } from "../../library/chapter-analysis";
 import { createOrReuseBookFromOpenLibrary } from "../../library/create";
@@ -23,26 +26,12 @@ import { torznabResultSchema } from "../../rpc/schemas";
 import { readBookTransfers } from "../acquisition-transfer";
 import { bind, bindPrivate, type RpcServices } from "./binding";
 
-type Sources = { getSettings(): Parameters<typeof runSearch>[0] } & Pick<JobStore, "createJob">
-  & PlaybackReads & LibraryRefreshStore
-  & Parameters<typeof bookDownloadClient>[0]
-  & Parameters<typeof readBookTransfers>[0]
-  & Parameters<typeof createOrReuseBookFromOpenLibrary>[0]
-  & Parameters<typeof queueBookSelection>[0]
-  & Parameters<typeof requestBookTranscription>[0]
-  & {
-    bookReleases: Pick<BookReleases, "forBook">;
-    assets: Pick<BookAssets, "listAssetsByBook">;
-    catalog: Pick<BookCatalog, "listBooks" | "claims" | "listBooksBySeries" | "listBooksByAuthor"
-      | "listInProgressBooks" | "deleteExpiredReleaseSearches" | "createReleaseSearch"
-      | "getReleaseSearch" | "listAllBooks" | "withdrawRequest" | "deleteBook">;
-  };
-
-function readProgress(store: Sources, services: RpcServices) {
+function readProgress(reads: Parameters<typeof readBookTransfers>[0], inspection: Parameters<typeof bookDownloadClient>[0],
+  bookTorrentClient?: RpcServices["bookTorrentClient"]) {
   let client: ReturnType<typeof bookDownloadClient>;
   return async (bookId: number) => {
-    client ??= bookDownloadClient(store, services.bookTorrentClient);
-    const parts = await readBookTransfers(store, bookId, () => client);
+    client ??= bookDownloadClient(inspection, bookTorrentClient);
+    const parts = await readBookTransfers(reads, bookId, () => client);
     return parts && parts.map(({ row, snapshot }) => ({
       row: { registration_id: row.registration_id, media_type: row.media_type },
       snapshot: snapshot && {
@@ -54,11 +43,11 @@ function readProgress(store: Sources, services: RpcServices) {
   };
 }
 
-function releaseResponse(store: Sources, bookId: number) {
+function releaseResponse(forBook: BookReleases["forBook"], bookId: number) {
   const rows = new Map<number, ReleaseRow>();
   return {
     releaseIds() {
-      return store.bookReleases.forBook(bookId).map(row => {
+      return forBook(bookId).map(row => {
         rows.set(row.id, row);
         return row.id;
       });
@@ -67,9 +56,48 @@ function releaseResponse(store: Sources, bookId: number) {
   };
 }
 
-export function bindings(store: Sources, services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcServices["bookTorrentClient"]) {
   const { routes } = libraryRouter;
-  const { assets, catalog } = store;
+  const config = settings(db, jobs.writeFence(db));
+  const catalog = books(db, jobs);
+  const assets = bookFiles(db, jobs);
+  const analysis = chapters(db);
+  const releases = bookReleases(db);
+  const forBook = releases.forBook.bind(releases);
+  const transaction = jobs.transaction.bind(jobs);
+  const admit = jobs.admit.bind(jobs);
+  const createJob = jobs.createJob.bind(jobs);
+  const listJobsByType = jobs.listJobsByType.bind(jobs);
+  const selection = selectionWrites(db, jobs);
+  const inspection = downloadBindings(db);
+  const transfers = { activeBookDownloads: jobs.activeBookDownloads.bind(jobs),
+    bookReleases: inspection.bookReleases, bookTorrents: { get: inspection.bookTorrents.get } };
+  const transcript = {
+    assets: { editions: assets.editions.bind(assets), getAssetFiles: assets.getAssetFiles.bind(assets) },
+    chapters: { analysis: analysis.analysis.bind(analysis), transcript: analysis.transcript.bind(analysis) },
+    findQueuedOrRunningJobByManifestation: jobs.findQueuedOrRunningJobByManifestation.bind(jobs),
+  };
+  const hydration = {
+    transaction, createJob, listJobsByType, getSettings: config.ensureSettings.bind(config),
+    catalog: {
+      getBookRow: catalog.getBookRow.bind(catalog),
+      getBookMetadata: catalog.getBookMetadata.bind(catalog),
+      updateBookMetadata: catalog.updateBookMetadata.bind(catalog),
+    },
+  };
+  const requests = testRequests(db, jobs);
+  const creation = {
+    ...hydration, admit,
+    testRequests: { mark: requests.mark.bind(requests), adopt: requests.adopt.bind(requests) },
+    catalog: {
+      ...hydration.catalog,
+      findBookByOpenLibraryKey: catalog.findBookByOpenLibraryKey.bind(catalog),
+      findBookByTitleAuthor: catalog.findBookByTitleAuthor.bind(catalog),
+      recordRequest: catalog.recordRequest.bind(catalog),
+      createBook: catalog.createBook.bind(catalog),
+      getBook: catalog.getBook.bind(catalog),
+    },
+  };
   const playback = (origin: string) => (id: number) => buildLibraryPlayback({
     assets: {
       editions(bookId) {
@@ -79,7 +107,7 @@ export function bindings(store: Sources, services: RpcServices) {
     },
     chapters: {
       transcript(manifestationId) {
-        const row = store.chapters.transcript(manifestationId);
+        const row = analysis.transcript(manifestationId);
         return row && { status: row.status, transcript_path: row.transcript_path };
       },
     },
@@ -96,7 +124,7 @@ export function bindings(store: Sources, services: RpcServices) {
     },
   });
   const transcription = (manifestationId?: number) => ({
-    manifestationId, apiKeyConfigured: Boolean(store.getSettings().agents.apiKey.trim()),
+    manifestationId, apiKeyConfigured: Boolean(config.readSettings()?.agents.apiKey.trim()),
   });
 
   return [
@@ -108,12 +136,12 @@ export function bindings(store: Sources, services: RpcServices) {
     })),
     bindPrivate(routes.get, bookDetail, ({ userId, origin }, input) => {
       const { bookId } = input;
-      const releases = releaseResponse(store, bookId);
+      const releases = releaseResponse(forBook, bookId);
       return {
         input: { bookId },
         dependencies: {
           book: () => catalog.getBook(bookId),
-          readTransfers: readProgress(store, services),
+          readTransfers: readProgress(transfers, inspection, bookTorrentClient),
           playback: playback(origin),
           requestedByMe: addedAt => catalog.claims({ id: bookId, addedAt }).some(claim => claim.userId === userId),
           releaseIds: releases.releaseIds,
@@ -146,7 +174,7 @@ export function bindings(store: Sources, services: RpcServices) {
       input: { bookIds },
       dependencies: {
         playback: playback(origin),
-        readTransfers: readProgress(store, services),
+        readTransfers: readProgress(transfers, inspection, bookTorrentClient),
         inProgress: ids => catalog.listInProgressBooks(ids),
       },
       present: result => result,
@@ -155,7 +183,7 @@ export function bindings(store: Sources, services: RpcServices) {
       input: { openLibraryKey },
       dependencies: {
         playback: playback(origin),
-        createOrReuse: key => createOrReuseBookFromOpenLibrary(store, key, { addedByUserId: userId }),
+        createOrReuse: key => createOrReuseBookFromOpenLibrary(creation, key, { addedByUserId: userId }),
         book: id => catalog.getBook(id),
       },
       present: result => result,
@@ -169,7 +197,7 @@ export function bindings(store: Sources, services: RpcServices) {
           const book = catalog.getBookRow(bookId);
           return book && catalog.claims({ id: book.id, addedAt: book.added_at }).length > 0;
         },
-        admit: (media, options) => admitBookFormats(store, bookId, media, {
+        admit: (media, options) => admitBookFormats({ admit }, bookId, media, {
           oneShot: options.oneShot, forceAgent: options.forceAgent, priorFailure: options.priorFailure,
           rejectedUrls, rejectedGuids: options.rejectedGuids, rejectedInfoHashes: options.rejectedInfoHashes,
         }),
@@ -186,7 +214,8 @@ export function bindings(store: Sources, services: RpcServices) {
             return book && { title: book.title, author: book.author };
           },
           async search(query, limit) {
-            const results = (await runSearch(store.getSettings(), { query, media: mediaType })).slice(0, limit);
+            const settings = config.readSettings() ?? defaultSettings();
+            const results = (await runSearch(settings, { query, media: mediaType })).slice(0, limit);
             pending = { query, resultsJson: JSON.stringify(results) };
             return results.map(({ title, provider, mediaType, sizeBytes, guid, infoHash, seeders, leechers }) =>
               ({ title, provider, mediaType, sizeBytes, guid, infoHash, seeders, leechers }));
@@ -229,7 +258,7 @@ export function bindings(store: Sources, services: RpcServices) {
           enqueue(indexes, { label, editionNote, selectionNote }) {
             if (!results) throw new Error("Missing validated release search");
             const parts = indexes.map(index => results![index]);
-            return queueBookSelection(store, { bookId, mediaType, manifestation: { label, editionNote, selectionNote }, parts });
+            return queueBookSelection(selection, { bookId, mediaType, manifestation: { label, editionNote, selectionNote }, parts });
           },
         },
         present: result => result,
@@ -237,21 +266,21 @@ export function bindings(store: Sources, services: RpcServices) {
     }),
     bindPrivate(routes.refresh, queueRefresh, () => ({
       input: {},
-      dependencies: bindLibraryRefresh(store),
+      dependencies: bindLibraryRefresh({ transaction, listJobsByType, createJob }),
       present: result => result,
     })),
     bindPrivate(routes.reportImportIssue, reportImportIssue, (_, { bookId, mediaType, releaseId, manifestationId }) => ({
       input: { bookId, mediaType, releaseId, manifestationId },
       dependencies: {
         ...lookup(bookId, manifestationId),
-        releases: () => store.bookReleases.forBook(bookId).map(({ id, media_type, status }) =>
+        releases: () => forBook(bookId).map(({ id, media_type, status }) =>
           ({ id, mediaType: media_type, status })),
         assets: () => assets.listAssetsByBook(bookId).map(({ id, mime, source_release_id, manifestation_id }) =>
           ({ id, mime, source_release_id, manifestation_id })),
         enqueueReview(releaseId, reviewAssetIds) {
           const rejectedSourcePaths = reviewAssetIds.flatMap(id =>
             assets.getAssetFiles(id).map(file => file.source_path ?? file.path));
-          const job = store.createJob({
+          const job = createJob({
             type: "import", bookId, releaseId, reviewAssetIds,
             payload: {
               reason: "user_reported_wrong_file", userReportedIssue: true,
@@ -277,7 +306,7 @@ export function bindings(store: Sources, services: RpcServices) {
           hydrate(id) {
             const book = targets.get(id);
             if (!book) throw new Error("Missing hydration target");
-            return hydrateBookFromOpenLibrary(bindHydration(store, book));
+            return hydrateBookFromOpenLibrary(bindHydration(hydration, book));
           },
         },
         present: result => result,
@@ -287,7 +316,7 @@ export function bindings(store: Sources, services: RpcServices) {
       input: { bookId, manifestationId },
       dependencies: {
         ...lookup(bookId, manifestationId),
-        status: () => getBookTranscriptStatus(store, bookId, transcription(manifestationId)),
+        status: () => getBookTranscriptStatus(transcript, bookId, transcription(manifestationId)),
       },
       present: result => result,
     })),
@@ -295,7 +324,7 @@ export function bindings(store: Sources, services: RpcServices) {
       input: { bookId, manifestationId, force },
       dependencies: {
         ...lookup(bookId, manifestationId),
-        requestTranscript: force => requestBookTranscription(store, bookId, { ...transcription(manifestationId), force }),
+        requestTranscript: force => requestBookTranscription({ ...transcript, createJob }, bookId, { ...transcription(manifestationId), force }),
       },
       present: result => result,
     })),
@@ -309,16 +338,16 @@ export function bindings(store: Sources, services: RpcServices) {
     bindPrivate(routes.delete, deleteBook, (_, { bookId }) => ({
       input: { bookId },
       dependencies: {
-        transaction: work => store.transaction(() => work()),
+        transaction: work => transaction(() => work()),
         deleteBook: () => catalog.deleteBook(bookId),
         reconcileBookView() {
-          store.createJob({ type: "reconcile", payload: { bookViewOnly: true } });
+          createJob({ type: "reconcile", payload: { bookViewOnly: true } });
         },
       },
       present: result => result,
     })),
     bindPrivate(releasesRouter.routes.list, listReleases, (_, input) => {
-      const releases = releaseResponse(store, input.bookId);
+      const releases = releaseResponse(forBook, input.bookId);
       return {
         input: {},
         dependencies: { releaseIds: releases.releaseIds },

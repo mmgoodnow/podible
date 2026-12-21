@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { handoffFence, drainedExit } from "../../src/runtime/handoff";
 
 function fixture() {
@@ -65,9 +65,9 @@ test("drain sleeping work and restart from a closed single-file backup", async (
   let jobId: number;
   {
     using db = openDatabase(app);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
-    jobId = repo.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 5500).toISOString() }).id;
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
+    jobId = repo.jobs.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 5500).toISOString() }).id;
   }
   await run(f.root, async base => {
     f.fence.begin();
@@ -94,14 +94,14 @@ test("drain sleeping work and restart from a closed single-file backup", async (
   let next: number;
   {
     using db = openDatabase(staged);
-    const repo = new BooksRepo(db);
-    expect(repo.getJobStatus(jobId)).toBe("succeeded");
-    next = repo.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 2500).toISOString() }).id;
+    const repo = testStores(db);
+    expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
+    next = repo.jobs.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 2500).toISOString() }).id;
     expect(drainBlocker(db)).toBe("operations");
   }
   await run(destination, async () => { native.begin(); });
   using db = openDatabase(staged);
-  expect(new BooksRepo(db).getJobStatus(next)).toBe("succeeded");
+  expect(testStores(db).jobs.getJobStatus(next)).toBe("succeeded");
   expect(drainBlocker(db)).toBeNull();
   expect(await Bun.file(join(destination, "execution.sqlite")).exists()).toBe(false);
   expect(f.fence.status()).toBe("closed");

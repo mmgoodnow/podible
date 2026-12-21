@@ -1,9 +1,10 @@
+import { forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
 import { initializeApplication } from "../../src/db";
 import { factsFromVideoProbe } from "@podible/video/facts";
 import { defaultVideoQualityPolicy, evaluateVideoQuality } from "@podible/video/quality";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { createTvDecider, type TvDecider, type TvFileCandidate } from "../../src/tv/agents";
 import { compactTvImportEvidence, compactTvImportLegend, inlineTvImportEvidence } from "../../src/tv/agent-evidence";
@@ -70,12 +71,12 @@ const fixtures = [
 async function replay(fixture: Fixture, format: "compact" | "objects", apiKey: string) {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const verifier = createTvDecider(defaultSettings({ agents: { apiKey } }), undefined, undefined, undefined, undefined, format);
   const start = performance.now();
-  const plan = await withAgentUsageAccounting(repo, () => verifier.inspect(fixture.input));
+  const plan = await withAgentUsageAccounting(forStateTransaction(repo), () => verifier.inspect(fixture.input));
   const ms = Math.round(performance.now() - start);
-  const metrics = agentUsagePrometheus(repo).split("\n");
+  const metrics = agentUsagePrometheus(forStateRead(repo)).split("\n");
   const count = (name: string) => metrics.filter(line => line.startsWith(`podible_agent_${name}{workflow="tv",api="responses",`))
     .reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0);
   const actual = plan.files.flatMap(file => {

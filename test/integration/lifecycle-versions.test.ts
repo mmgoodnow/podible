@@ -8,7 +8,7 @@ import { LifecycleStore } from "@podible/lifecycle/store";
 import { bridge } from "../fixtures/application";
 import { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +17,7 @@ const now = "2026-12-14T00:00:00.000Z";
 
 function fixture(split = false) {
   const db = openDatabase(":memory:");
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
   const bookId = repo.catalog.createBook({title:"Atlas",author:"One",addedByUserId:user.id}).id;
   db.exec(`
@@ -40,7 +40,7 @@ function fixture(split = false) {
   videoTarget(db,"movie",1,4,"default");
   videoTarget(db,"movie",1,5,"other");
   videoTarget(db,"tv",1,4,"default");
-  repo.transaction(() => {
+  repo.jobs.transaction(() => {
     const demand = requests(db);
     const movie = demand.request({family:"movies",scopeId:4,userId:user.id,source:"direct",requestKey:"direct",at:now});
     demand.withdraw("movies",movie,now);
@@ -53,7 +53,7 @@ function fixture(split = false) {
   const movie = repo.movies.recordVersion(7,{...facts,width:1280,height:720},[{...file("1",100),relativePath:"movie.mkv"}]);
   publishFixtureMovie(repo.movies,5,movie,0);
   const show = repo.tv.recordVersion(7,{...facts,width:1280,height:720},[{...file("old",500),episodeIds:[10]}]);
-  repo.transaction(() => {
+  repo.jobs.transaction(() => {
     const versions = new VersionStore(db);
     versions.publish("movie:4","movie:"+movie);
     versions.publish("tv:4:10","tv:"+show);
@@ -102,7 +102,7 @@ for (const scope of ["movie:4","tv:4"]) test("upgrade refuses an unproven pendin
 
 test("restart preserves fully promoted batches for acknowledgement without minting grants",()=>{
   using db = fixture();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   repo.movies.selectVersion(4,2,0,{verified:["movie:4"]});
   repo.tv.promotePublication(4,2,0,{verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
   db.exec("DELETE FROM lifecycle_events WHERE event LIKE 'promotion:%'");
@@ -120,7 +120,7 @@ test("mixed catalog reopens with only one writable request and attempt history",
     const path = join(directory, "app.sqlite");
     writeFileSync(path, source.serialize());
     using db = openDatabase(path);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     expect(repo.bookReleases.get(8)?.status).toBe("imported");
     expect(repo.movies.latestAcquisition(4)?.reason).toBe("upgrade");
     expect(repo.tv.acquisitions(4)).toHaveLength(2);
@@ -258,7 +258,7 @@ test("does not pick one release for a book assembled from several acquisitions",
 
 test("keeps empty and pending singleton manifestations unpublished", () => {
   using db = openDatabase(":memory:");
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Atlas",author:"One"}).id;
   const pending = repo.assets.addManifestation({bookId,kind:"audio",preferredScore:-2});
   repo.assets.addManifestation({bookId,kind:"ebook"});

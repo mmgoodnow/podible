@@ -1,3 +1,4 @@
+import { forMovieAdmission, forScreenWithdrawal } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -8,7 +9,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { LostLease } from "../../src/runtime/lease";
 import { tickJob } from "../fixtures/native-worker";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
@@ -18,15 +19,15 @@ type Media = "movies" | "tv";
 const scenarios = ["lost reply", "withdraw during add", "wrong location", "absent", "retries exhausted"] as const;
 type Scenario = typeof scenarios[number];
 
-function enqueue(repo: BooksRepo, media: Media) {
+function enqueue(repo: TestStores, media: Media) {
   if (media === "tv") {
     const job = createPackJob(repo);
     const acquisition = repo.tv.acquisition(JSON.parse(job.payload_json!).acquisitionId)!;
     return { acquisition, requestId: acquisition.request_id! };
   }
   const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "owner", username: "owner", isAdmin: false });
-  const { targetId, requestId } = repo.movies.request(owner.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-  const { acquisition } = queueMovieAcquisition(repo, targetId, "initial");
+  const { targetId, requestId } = repo.movies.request(owner.id, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
+  const { acquisition } = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial");
   return { acquisition, requestId };
 }
 
@@ -34,36 +35,36 @@ test("an archived failure has no writer and cannot prevent withdrawal", () => {
   using db = openDatabase(":memory:");
   db.exec(`CREATE TABLE terminal_history(job_id INTEGER PRIMARY KEY,run_id TEXT,generation INTEGER,
     type TEXT,status TEXT,updated_at TEXT,error TEXT,attempt_count INTEGER,failure_json TEXT)`);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const { acquisition, requestId } = enqueue(repo,"movies");
   const id = acquisition.job_id!;
-  db.run("DELETE FROM operations WHERE id=?",[repo.getJobExecution(id)!.run_id]);
+  db.run("DELETE FROM operations WHERE id=?",[repo.jobs.getJobExecution(id)!.run_id]);
   db.run("UPDATE job_executions SET run_id='old' WHERE job_id=?",[id]);
   db.run(`INSERT INTO terminal_history SELECT id,'old',execution_generation,type,'failed',created_at,NULL,1,NULL
     FROM jobs WHERE id=?`,[id]);
-  expect(repo.getJobStatus(id)).toBe("failed");
-  withdrawMediaRequest(repo,"movies",requestId);
+  expect(repo.jobs.getJobStatus(id)).toBe("failed");
+  withdrawMediaRequest(forScreenWithdrawal(repo),"movies",requestId);
   expect(repo.movies.requestById(requestId)?.withdrawn_at).toEqual(expect.any(String));
-  expect(repo.getJobStatus(id)).toBe("failed");
+  expect(repo.jobs.getJobStatus(id)).toBe("failed");
 });
 
 async function exercise(root: string, media: Media, storage: "fresh" | "converted", scenario: Scenario) {
   const file = path.join(root, "app.sqlite");
   let db = application(file,storage);
   try {
-    let repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
+    let repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
     settings[media].managedRoot = root;
     settings[media].plexViewPath = "/view";
-    repo.updateSettings(settings);
+    repo.settings.updateSettings(settings);
     const { acquisition, requestId } = enqueue(repo, media);
     const jobId = acquisition.job_id!;
     // The pilot pack normally exhausts its retries on the first lost reply.
     db.query("UPDATE jobs SET max_attempts=? WHERE id=?").run(scenario === "retries exhausted" ? 1 : 3,jobId);
-    const runId = repo.getJobExecution(jobId)!.run_id!;
+    const runId = repo.jobs.getJobExecution(jobId)!.run_id!;
     const operation = () => repo.operations.get(runId)!;
-    const withdraw = () => withdrawMediaRequest(repo, media, requestId);
+    const withdraw = () => withdrawMediaRequest(forScreenWithdrawal(repo), media, requestId);
     const linked = () => media === "movies" ? repo.movies.downloads(acquisition.target_id, acquisition.id)
       : repo.tv.acquisitionDownloads(acquisition.id);
 
@@ -113,13 +114,13 @@ async function exercise(root: string, media: Media, storage: "fresh" | "converte
       async resume() { resumes++; },
     };
     async function advance() {
-      const ctx = { repo, getSettings: () => repo.getSettings() };
+      const ctx = { db: repo.db, getSettings: () => repo.settings.ensureSettings() };
       const provider = media === "movies" ? { movieServices: { ...movie.services, client } } : { tvServices: { ...tv, client } };
-      expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);
+      expect(repo.jobs.getJobExecution(jobId)?.run_id).toBe(runId);
       await tickJob({ ...ctx, ...provider }, jobId, { leaseMs: 30_000 });
     }
     function pending() {
-      expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);
+      expect(repo.jobs.getJobExecution(jobId)?.run_id).toBe(runId);
       expect(repo[media].requestById(requestId)?.withdrawn_at).toEqual(expect.any(String));
       expect(repo[media].acquisition(acquisition.id)?.finished_at).toEqual(expect.any(String));
       expect(db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
@@ -135,13 +136,13 @@ async function exercise(root: string, media: Media, storage: "fresh" | "converte
     } else {
       await expect(advance()).rejects.toThrow("Lost add reply");
       expect(tokens()).toEqual([token]);
-      if (scenario === "retries exhausted") expect(repo.getJobStatus(jobId)).toBe("failed");
+      if (scenario === "retries exhausted") expect(repo.jobs.getJobStatus(jobId)).toBe("failed");
       withdraw();
     }
     pending();
     db.close();
     db = openDatabase(file);
-    repo = new BooksRepo(db);
+    repo = testStores(db);
     pending();
 
     const retry = scenario === "absent" || scenario === "wrong location";
@@ -154,7 +155,7 @@ async function exercise(root: string, media: Media, storage: "fresh" | "converte
     }
     await advance();
     expect(operation().status).toBe("cancelled");
-    expect(repo.getJobStatus(jobId)).toBe("cancelled");
+    expect(repo.jobs.getJobStatus(jobId)).toBe("cancelled");
     expect(inspections).toBe(retry ? 2 : 1);
     expect(attempts).toBe(1);
     expect(movie.stats.snatches + packAdds).toBe(scenario === "absent" ? 0 : 1);

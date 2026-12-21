@@ -1,3 +1,4 @@
+import { forBookAdmission, forQueueBookSelection, forTvAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { join, resolve } from "node:path";
@@ -38,7 +39,7 @@ const owners = (f:Host,item:string) => f.db.query("SELECT user_id FROM lifecycle
 function season(f:Host) {
   const root = f.settings.tv.managedRoot = join(f.root,"tv");
   f.settings.tv.plexViewPath = "/fixture/tv";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const catalog = fixtureTvCatalog();
   const entry = catalog.entry();
   const keys = ["tvdb:7001","tvdb:7002"];
@@ -59,7 +60,7 @@ function books(f:Host) {
   const indexer = startMockTorznab({results:[{title:"Piranesi Susanna Clarke English PDF",torrentId:"pdf",size:bytes.length,infoHash:hash}],torrents:{pdf:torrent}});
   f.settings.torznab = [{name:"fixture",baseUrl:indexer.baseUrl,apiKey:"fixture"}];
   f.settings.agents.apiKey = "fixture";
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const bookId = f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id;
   const client = new FakeBookTorrentClient(root,{contents:{[hash]:{[name]:bytes}},completeAfterPolls:1});
   const provider = model([{primaryQuery:"Piranesi Susanna Clarke",alternateQuery:null},
@@ -75,7 +76,7 @@ async function start(f:Host,family:Family) {
     case "book": {
       const book = books(f);
       const {bookId,services} = book;
-      const request = () => admitBookFormats(f.repo,bookId,["ebook"]).jobId;
+      const request = () => admitBookFormats(forBookAdmission(f.repo),bookId,["ebook"]).jobId;
       const job = request();
       return {job,services,items:["ebook:"+bookId],[Symbol.dispose]:book[Symbol.dispose],
         async join(other:number) {
@@ -140,7 +141,7 @@ for (const family of families) for (const shared of [true,false]) test(family + 
   await expect(until(f,services,()=>false)).rejects.toThrow("Reply lost after admission");
   const pending = holds();
   expect(pending).toHaveLength(1);
-  const operation = f.repo.getJobExecution(job)!.run_id;
+  const operation = f.repo.jobs.getJobExecution(job)!.run_id;
   await work.withdraw();
   await f.reopen();
   expect(holds()).toEqual(pending);
@@ -159,7 +160,7 @@ for (const family of families) for (const shared of [true,false]) test(family + 
   expect(transfer).toHaveLength(1);
   expect(transfer[0]).toMatchObject({client_id:client.id,native_id:sent[0]!});
   expect(JSON.parse(transfer[0]!.location_json)).toEqual(destination);
-  expect(f.repo.getJobExecution(job)!.run_id).toBe(operation);
+  expect(f.repo.jobs.getJobExecution(job)!.run_id).toBe(operation);
   expect(active(f)).toEqual(shared?[...items].sort():[]);
   for (const item of items) expect(owners(f,item)).toEqual(shared?[other.id]:[]);
   if (shared) {
@@ -184,7 +185,7 @@ for (const family of families) test(family+": recover an upgrade interrupted at 
     sends.push(ref.nativeId);
     return ref;
   };
-  const run = f.repo.getJobExecution(job)!.run_id;
+  const run = f.repo.jobs.getJobExecution(job)!.run_id;
   const visible = ()=>f.db.query<{item_id:string;version_id:string;path:string},[]>(`
     SELECT p.item_id,p.version_id,f.path FROM lifecycle_publications p
     JOIN lifecycle_version_files v USING(version_id,item_id)
@@ -199,11 +200,11 @@ for (const family of families) test(family+": recover an upgrade interrupted at 
   f.db.exec(`CREATE TEMP TRIGGER lose_completion BEFORE UPDATE OF status ON operations
     WHEN NEW.status='done' AND NEW.id IN (SELECT id FROM interrupted_run)
     BEGIN SELECT RAISE(ABORT,'Lost upgrade completion'); END`);
-  const finish = ()=>until(f,services,()=>f.repo.getJobStatus(job)==="succeeded");
+  const finish = ()=>until(f,services,()=>f.repo.jobs.getJobStatus(job)==="succeeded");
   await expect(finish()).rejects.toThrow("Lost upgrade completion");
   expect(sends).toEqual([nativeId]);
   await f.reopen();
-  expect(f.repo.getJobExecution(job)!.run_id).toBe(run);
+  expect(f.repo.jobs.getJobExecution(job)!.run_id).toBe(run);
   expect(f.repo.operations.get(run)?.status).not.toBe("done");
   const pending = visible();
   expect(pending.map(row=>row.item_id)).toEqual([...items].sort());
@@ -231,7 +232,7 @@ for (const family of families) test(family+": recover an upgrade interrupted at 
 
 function multipartBook(f:Host) {
   const root = f.settings.libraryRoot = join(f.root,"books");
-  f.repo.updateSettings(f.settings);
+  f.repo.settings.updateSettings(f.settings);
   const bookId = f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id;
   const contents:Record<string,Record<string,Buffer>> = {};
   const parts = ["first","last"].map(guid=>{
@@ -245,7 +246,7 @@ function multipartBook(f:Host) {
     return {...source,guid,title:"Piranesi "+guid,mediaType:"ebook"};
   });
   const client = new FakeBookTorrentClient(root,{contents,completeAfterPolls:1});
-  const {jobId} = queueBookSelection(f.repo,{bookId,parts,mediaType:"ebook"});
+  const {jobId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,parts,mediaType:"ebook"});
   return {jobId,services:{bookTorrentClient:client},items:["ebook:"+bookId],root,
     hashes:parts.map(p=>p.infoHash),bytes:parts.map(p=>Object.values(contents[p.infoHash]!)[0]!)};
 }
@@ -293,7 +294,7 @@ for (const family of ["book","synthetic album"]) test(family+": reconcile the se
   await expect(until(f,services,()=>false)).rejects.toThrow("Lost second part");
   expect(sends).toEqual(hashes);
   expect(reservations()).toEqual([0,1]);
-  const run = f.repo.getJobExecution(jobId)!.run_id;
+  const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
   await f.reopen();
   expect(reservations()).toEqual([0,1]);
   await until(f,services,()=>secondReady && f.repo.operations.get(run)?.status==="waiting");
@@ -306,9 +307,9 @@ for (const family of ["book","synthetic album"]) test(family+": reconcile the se
   } else expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toEqual([]);
   await f.reopen();
   holdFirst = false;
-  await until(f,services,()=>f.repo.getJobStatus(jobId)==="succeeded");
+  await until(f,services,()=>f.repo.jobs.getJobStatus(jobId)==="succeeded");
   await f.reopen();
-  expect(f.repo.getJobExecution(jobId)!.run_id).toBe(run);
+  expect(f.repo.jobs.getJobExecution(jobId)!.run_id).toBe(run);
   expect(sends).toEqual(hashes);
   expect(active(f)).toEqual([...items].sort());
   expect(f.db.query("SELECT count(DISTINCT version_id) FROM lifecycle_publications WHERE status='active'").values()).toEqual([[1]]);
@@ -347,7 +348,7 @@ test("TV pack"+partial,async()=>{
   expect(f.repo.tv.missingEpisodes(requestId).map(ep=>ep.key)).toEqual([keys[1]!]);
   const retained = f.db.query("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active'").values();
   const second = tv.addRelease("second",[keys[1]!]);
-  queueTvSeasons(f.repo,requestId);
+  queueTvSeasons(forTvAdmission(f.repo),requestId);
   await until(f,services,()=>active(f).length===2);
   expect(f.repo.tv.activeEpisodes(targetId)).toHaveLength(2);
   expect(await visible()).toMatchObject({requestedEpisodes:2,availableEpisodes:2});
@@ -368,7 +369,7 @@ test("synthetic album"+partial,async()=>{
   expect(submitted).toHaveLength(1);
   for (const item of itemIds) expect(owners(f,item)).toEqual([f.user.id]);
   disc.state.missingEncore = false;
-  await until(f,services,()=>f.repo.getJobStatus(jobId!)==="succeeded");
+  await until(f,services,()=>f.repo.jobs.getJobStatus(jobId!)==="succeeded");
   expect(active(f)).toEqual(itemIds);
   expect([...disc.published.keys()]).toEqual(submitted);
   expect(disc.registrations).toEqual(["original"]);
@@ -378,7 +379,7 @@ test("book"+partial,async()=>{
   await using f = await fixture();
   using book = books(f);
   const {bookId,services} = book;
-  const jobs = admitBookFormats(f.repo,bookId,["ebook","audio"]).jobIds;
+  const jobs = admitBookFormats(forBookAdmission(f.repo),bookId,["ebook","audio"]).jobIds;
   expect(new Set(jobs).size).toBe(2);
   await until(f,services,()=>!!f.repo.assets.editions(bookId).ebook);
   await f.reopen();
@@ -386,7 +387,7 @@ test("book"+partial,async()=>{
   const empty = startMockTorznab({results:[],torrents:{}});
   try {
     f.settings.torznab = [{name:"empty",baseUrl:empty.baseUrl,apiKey:"fixture"}];
-    f.repo.updateSettings(f.settings);
+    f.repo.settings.updateSettings(f.settings);
     const provider = model([{primaryQuery:"Piranesi audio",alternateQuery:null}]).provider;
     await until(f,{...services,modelProvider:provider},()=>empty.searches.length>0);
     await f.reopen();
@@ -401,7 +402,7 @@ async function acquiredDisc(f:Host) {
   const disc = albumClients(f.root);
   const services = {itemServices:disc.services,retentionAdapters:f.adapters};
   const request = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
-  await until(f,services,()=>f.repo.getJobStatus(request.jobId!)==="succeeded");
+  await until(f,services,()=>f.repo.jobs.getJobStatus(request.jobId!)==="succeeded");
   const canonical = disc.disc("original").path;
   const {nativeId,clientId} = offer("original").transfer;
   const ref = {nativeId,clientId};
@@ -426,8 +427,8 @@ async function acquiredDisc(f:Host) {
   // A daemon view pointing back at the object is not an independent seed.
   const now = Date.now()+91*86400000;
   f.adapters.now = ()=>now;
-  const protectedJob = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
-  await until(f,services,()=>f.repo.getJobStatus(protectedJob.id)==="succeeded");
+  const protectedJob = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  await until(f,services,()=>f.repo.jobs.getJobStatus(protectedJob.id)==="succeeded");
   expect(f.db.query("SELECT id FROM lifecycle_evictions").values()).toEqual([]);
   expect(active(f)).toEqual(itemIds);
   expect(readFileSync(seed)).toEqual(bytes);
@@ -462,11 +463,11 @@ for (const family of families) test(family+": reconcile interrupted disk cleanup
   expect(before.length).toBeGreaterThan(0);
   const journal = ()=>f.db.query<{id:string;result_json:string|null},[]>("SELECT id,result_json FROM lifecycle_evictions").all();
   const services = {retentionAdapters:f.adapters,tvRetentionAdapters:tv?.adapters,itemServices:acquired?.disc.services};
-  const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
   const interrupted = (step:string)=>{ if (step==="file-unlinked") throw Error("Interrupted cleanup"); };
   f.adapters.afterCheckpoint = interrupted;
   if (tv) tv.adapters.afterCheckpoint = interrupted;
-  await expect(until(f,services,()=>f.repo.getJobStatus(job.id)==="succeeded")).rejects.toThrow("Interrupted cleanup");
+  await expect(until(f,services,()=>f.repo.jobs.getJobStatus(job.id)==="succeeded")).rejects.toThrow("Interrupted cleanup");
   const intent = journal();
   expect(intent).toEqual([{id:expect.any(String),result_json:null}]);
   expect((await Promise.all(files.map(file=>Bun.file(file.canonical).exists()))).includes(false)).toBe(true);
@@ -474,8 +475,8 @@ for (const family of families) test(family+": reconcile interrupted disk cleanup
   if (tv) delete tv.adapters.afterCheckpoint;
   await f.reopen();
   expect(journal()).toEqual(intent);
-  f.repo.retryJob(job.id);
-  await until(f,services,()=>f.repo.getJobStatus(job.id)==="succeeded");
+  f.repo.jobs.retryJob(job.id);
+  await until(f,services,()=>f.repo.jobs.getJobStatus(job.id)==="succeeded");
   await f.reopen();
   expect(journal()).toEqual([{id:intent[0]!.id,result_json:expect.any(String)}]);
   const receipt = JSON.parse(journal()[0]!.result_json!);

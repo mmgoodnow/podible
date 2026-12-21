@@ -1,3 +1,4 @@
+import { forMovieAdmission } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -6,7 +7,7 @@ import { openDatabase } from "../../src/db";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { acquireMovie, acquireTv } from "../fixtures/acquisition-plans";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { tvRegistration } from "../../src/tv/inspection";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { createPackJob, packServices } from "../fixtures/parallel-pilot/pack";
@@ -14,18 +15,18 @@ import { createPackJob, packServices } from "../fixtures/parallel-pilot/pack";
 async function fixture(media: "movies" | "tv") {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "blocked-registration-")));
   const db = openDatabase(":memory:");
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings[media].managedRoot = root;
   settings[media].plexViewPath = "/view";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
   function block(acquisitionId: number, key: string, nativeId: string) {
     const sourceTorrentId = repo[media].bindDownload(acquisitionId, { clientId: "previous", nativeId },
       { rootId: media, relativePath: "previous" }, key);
     repo.releaseHealth.recordConfirmedNuke({ reportId: crypto.randomUUID(), sourceTorrentId, reason: "Bad release" }, admin.id);
   }
-  return { root, repo, db, admin, block, ctx: { repo, getSettings: () => settings },
+  return { root, repo, db, admin, block, ctx: { db: repo.db, getSettings: () => settings },
     async [Symbol.asyncDispose]() {
       db.close();
       await rm(root, { recursive: true, force: true });
@@ -37,13 +38,13 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
   await using f = await fixture("movies");
   const { repo, ctx } = f;
   const { targetId } = repo.movies.request(f.admin.id, fixtureMovie, ctx.getSettings().movies.qualityPolicy);
-  const { acquisition } = queueMovieAcquisition(repo, targetId, "initial");
+  const { acquisition } = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial");
   const { services, stats, addOffer, downloads } = createFixtureMovieServices(f.root);
   const bad = addOffer("damaged", 1280);
-  const job = repo.getJob(acquisition.job_id!)!;
+  const job = repo.jobs.getJob(acquisition.job_id!)!;
   const run = () => acquireMovie(ctx, job, services);
   const retryNow = () => {
-    const id = repo.getJobExecution(job.id)!.run_id;
+    const id = repo.jobs.getJobExecution(job.id)!.run_id;
     expect(f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready' AND failures>0", [id]).changes).toBe(1);
   };
   const { client } = services;
@@ -87,8 +88,8 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
   expect(repo.movies.target(targetId)!.active_version_id).not.toBeNull();
 });
 
-function pendingPack(repo: BooksRepo, jobId: number) {
-  const operation = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
+function pendingPack(repo: TestStores, jobId: number) {
+  const operation = repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
   expect(operation.stage).toBe("register");
   return tvRegistration.parse(JSON.parse(operation.state_json!));
 }
@@ -112,7 +113,7 @@ test("TV binds a blocked pack after a lost add before resuming selection", async
     return search(...args);
   };
   calls.length = 0;
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   await run();
   expect(calls).toEqual(["search", "select"]);
   expect(f.repo.tv.torrent(services.client.id, cache.infoHash)).not.toBeNull();
@@ -132,7 +133,7 @@ test("an unbatched TV add retries interrupted settlement only until absence is c
   f.db.run(`CREATE TEMP TRIGGER interrupt_settlement BEFORE UPDATE OF stage ON operations
     WHEN OLD.stage='register' AND NEW.stage='acquire'
     BEGIN SELECT RAISE(ABORT, 'Interrupted settlement'); END`);
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   await expect(run()).rejects.toThrow("Interrupted settlement");
   f.db.run("DROP TRIGGER interrupt_settlement");
   expect(checks).toBe(1);
@@ -140,11 +141,11 @@ test("an unbatched TV add retries interrupted settlement only until absence is c
   expect(f.db.query("SELECT count(*) FROM lifecycle_events WHERE event='candidate-rejected'").values()).toEqual([[0]]);
   const search = services.search;
   services.search = async () => { throw new Error("Lost replacement search"); };
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   await expect(run()).rejects.toThrow("Lost replacement search");
   expect(checks).toBe(2);
   services.search = search;
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   await run();
   expect(adds).toBe(1);
   expect(checks).toBe(2);

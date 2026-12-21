@@ -1,3 +1,6 @@
+import {
+  forChapterQueue, forGetBookTranscriptStatus, forRequestBookTranscription, forTranscriptReads,
+} from "../fixtures/inputs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -22,17 +25,17 @@ import {
   transcriptionLanguageForBook,
 } from "../../src/library/chapter-analysis";
 import { buildChapters } from "../../src/library/media";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import type { JobRow } from "../../src/app-types";
 import { libraryTask } from "../fixtures/library-worker";
 
-async function analyze(db: Database, repo: BooksRepo, job: JobRow,
+async function analyze(db: Database, repo: TestStores, job: JobRow,
   chapterDeps: Partial<ChapterAnalysisDeps>, onLog?: (message: string) => void) {
-  const settings = repo.getSettings();
-  repo.updateSettings({ ...settings, agents: { ...settings.agents, apiKey: "test-key", timeoutMs: 1000 } });
+  const settings = repo.settings.ensureSettings();
+  repo.settings.updateSettings({ ...settings, agents: { ...settings.agents, apiKey: "test-key", timeoutMs: 1000 } });
   for (let turn = 0; turn < 3; turn++) {
     await libraryTask(db, repo, job, { chapterDeps }, onLog);
-    if (repo.getJob(job.id)?.status === "succeeded") return;
+    if (repo.jobs.getJob(job.id)?.status === "succeeded") return;
   }
   throw Error("Chapter machine did not complete");
 }
@@ -103,10 +106,10 @@ async function createMinimalEpub(filePath: string): Promise<void> {
   await writeFile(filePath, bytes);
 }
 
-function setupRepo(): { db: Database; repo: BooksRepo } {
+function setupRepo(): { db: Database; repo: TestStores } {
   const db = new Database(":memory:");
   initializeApplication(db);
-  return { db, repo: new BooksRepo(db) };
+  return { db, repo: testStores(db) };
 }
 
 describe("chapter analysis", () => {
@@ -151,11 +154,11 @@ describe("chapter analysis", () => {
         ],
       });
 
-      const first = await queueChapterAnalysisForBook(repo, book.id);
-      const second = await queueChapterAnalysisForBook(repo, book.id);
+      const first = await queueChapterAnalysisForBook(forChapterQueue(repo), book.id);
+      const second = await queueChapterAnalysisForBook(forChapterQueue(repo), book.id);
       expect(first?.type).toBe("chapter_analysis");
       expect(second?.id).toBe(first?.id);
-      expect(repo.listJobsByType("chapter_analysis").length).toBe(1);
+      expect(repo.jobs.listJobsByType("chapter_analysis").length).toBe(1);
     } finally {
       db.close();
     }
@@ -187,10 +190,10 @@ describe("chapter analysis", () => {
         files: [{ path: "/tmp/red-rising-2.mp3", size: 100, start: 0, end: 99, durationMs: 1000, title: "Part 2" }],
       });
 
-      await queueChapterAnalysisForBook(repo, book.id);
-      await queueChapterAnalysisForBook(repo, book.id);
+      await queueChapterAnalysisForBook(forChapterQueue(repo), book.id);
+      await queueChapterAnalysisForBook(forChapterQueue(repo), book.id);
 
-      const jobs = repo.listJobsByType("chapter_analysis");
+      const jobs = repo.jobs.listJobsByType("chapter_analysis");
       // One job for the whole manifestation, deduped on second call.
       expect(jobs.length).toBe(1);
       expect(JSON.parse(jobs[0]!.payload_json ?? "{}").manifestationId).toBe(manifestation.id);
@@ -345,7 +348,7 @@ describe("chapter analysis", () => {
           },
         ],
       });
-      const job = repo.createJob({
+      const job = repo.jobs.createJob({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id },
@@ -363,7 +366,7 @@ describe("chapter analysis", () => {
         }
       );
 
-      const transcript = await loadStoredManifestationTranscriptPayload(repo, manifestation.id);
+      const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), manifestation.id);
       expect(transcript?.text).toBe("The spice");
       expect(transcript?.words).toEqual([
         { startMs: 0, endMs: 500, text: "The", token: "the" },
@@ -374,7 +377,7 @@ describe("chapter analysis", () => {
       ]);
       expect(transcript?.chunks?.length).toBe(1);
       expect(repo.chapters.analysis(manifestation.id)?.chapters_json).toBeNull();
-      expect(await buildChapters(repo, asset, repo.assets.getAssetFiles(asset.id))).toBeNull();
+      expect(await buildChapters(forTranscriptReads(repo), asset, repo.assets.getAssetFiles(asset.id))).toBeNull();
     } finally {
       db.close();
       await rm(root, { recursive: true, force: true });
@@ -399,7 +402,7 @@ describe("chapter analysis", () => {
         manifestationId: manifestation.id,
         files: [{ path: audioPath, size: 16, start: 0, end: 15, durationMs: 31 * 60_000, title: "Audio" }],
       });
-      const job = repo.createJob({
+      const job = repo.jobs.createJob({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id },
@@ -435,7 +438,7 @@ describe("chapter analysis", () => {
 
       expect(transcribedChunks).toEqual([1]);
       expect(logs.some((message) => message.includes("chunk=1/2 stage=cache_hit"))).toBe(true);
-      const transcript = await loadStoredManifestationTranscriptPayload(repo, manifestation.id);
+      const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), manifestation.id);
       expect(transcript?.chunks?.length).toBe(2);
       expect(transcript?.text).toContain("chunk-0");
       expect(transcript?.text).toContain("chunk-1");
@@ -487,7 +490,7 @@ describe("chapter analysis", () => {
         fingerprint,
         error: "old failure",
       });
-      const job = repo.createJob({
+      const job = repo.jobs.createJob({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id },
@@ -535,19 +538,19 @@ describe("chapter analysis", () => {
         files: [{ path: audioPath, size: 16, start: 0, end: 15, durationMs: 1000, title: null }],
       });
 
-      const beforeApi = await getBookTranscriptStatus(repo, book.id, { apiKeyConfigured: false });
+      const beforeApi = await getBookTranscriptStatus(forGetBookTranscriptStatus(repo), book.id, { apiKeyConfigured: false });
       expect(beforeApi.status).toBe("missing_config");
       expect(beforeApi.jobId).toBeNull();
 
-      const first = await requestBookTranscription(repo, book.id, { apiKeyConfigured: true });
+      const first = await requestBookTranscription(forRequestBookTranscription(repo), book.id, { apiKeyConfigured: true });
       expect(first.status).toBe("pending");
       expect(first.jobId).not.toBeNull();
-      expect(repo.listJobsByType("chapter_analysis").length).toBe(1);
+      expect(repo.jobs.listJobsByType("chapter_analysis").length).toBe(1);
 
-      const second = await requestBookTranscription(repo, book.id, { apiKeyConfigured: true });
+      const second = await requestBookTranscription(forRequestBookTranscription(repo), book.id, { apiKeyConfigured: true });
       expect(second.status).toBe("pending");
       expect(second.jobId).toBe(first.jobId);
-      expect(repo.listJobsByType("chapter_analysis").length).toBe(1);
+      expect(repo.jobs.listJobsByType("chapter_analysis").length).toBe(1);
     } finally {
       db.close();
       await rm(root, { recursive: true, force: true });
@@ -585,7 +588,7 @@ describe("chapter analysis", () => {
         files: [{ path: epubPath, size: 100, start: 0, end: 99, durationMs: 0, title: "EPUB" }],
       });
 
-      const job = repo.createJob({
+      const job = repo.jobs.createJob({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: audioManifestation.id, ebookAssetId: ebookAsset.id },
@@ -664,7 +667,7 @@ describe("chapter analysis", () => {
         files: [{ path: epubPath, size: 100, start: 0, end: 99, durationMs: 0, title: "EPUB" }],
       });
 
-      const job = repo.createJob({
+      const job = repo.jobs.createJob({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: audioManifestation.id, ebookAssetId: ebookAsset.id },
@@ -759,7 +762,7 @@ describe("chapter analysis", () => {
         files: [{ path: audioPath, size: 16, start: 0, end: 15, durationMs: 90_000, title: "Audio" }],
       });
 
-      const job = repo.createJob({
+      const job = repo.jobs.createJob({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id }, // no ebookAssetId
@@ -791,10 +794,10 @@ describe("chapter analysis", () => {
     const { db, repo } = setupRepo();
     try {
       const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-      const result = await requestBookTranscription(repo, book.id, { apiKeyConfigured: true });
+      const result = await requestBookTranscription(forRequestBookTranscription(repo), book.id, { apiKeyConfigured: true });
       expect(result.status).toBe("missing_audio");
       expect(result.jobId).toBeNull();
-      expect(repo.listJobsByType("chapter_analysis").length).toBe(0);
+      expect(repo.jobs.listJobsByType("chapter_analysis").length).toBe(0);
     } finally {
       db.close();
     }

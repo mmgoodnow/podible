@@ -1,3 +1,4 @@
+import { forPrepareBookDownload, forRegistration } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { prepareBookDownload } from "../../src/media/book-torrents";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -14,17 +15,17 @@ test("a scoped client cannot spend a lost add's hold outside the locked download
   let sends = 0, picks = 0;
   f.client.beforeAdd = () => { sends++; };
   f.client.failAddReplyOnce = true;
-  const prepare = () => prepareBookDownload(f.repo,f.settings,f.book.id,
+  const prepare = () => prepareBookDownload(forPrepareBookDownload(f.repo),f.settings,f.book.id,
     {bytes:metainfo,metadata:inspectMetainfo(metainfo)}, {bookTorrentClient:f.client}, () => { picks++; }, "ebook");
   const step = await prepare();
   if ("history" in step) throw Error("Expected a new book registration");
-  await expect(registerLibraryDownload(f.repo,step)).rejects.toThrow("Lost add acknowledgment");
+  await expect(registerLibraryDownload(forRegistration(f.repo),step)).rejects.toThrow("Lost add acknowledgment");
   expect(users()).toHaveLength(1);
   expect(picks).toBe(0);
   const {client,intent:{location}} = step;
   expect(Object.keys(client).sort()).toEqual(["capabilities","ensureAdded","id","inspect"]);
   await expect(client.ensureAdded({location,metainfo})).rejects.toThrow("approved download dispatch");
-  await expect(commitRegistration(f.repo,{
+  await expect(commitRegistration(forRegistration(f.repo),{
     identity,operationId:users()[0]!.operationId,prior:"fresh",mode:"download",location,
     client,metainfo:()=>metainfo,assertActive() {},bind() { throw Error("Unexpected second binding"); },
   })).rejects.toThrow("approved download dispatch");
@@ -33,7 +34,7 @@ test("a scoped client cannot spend a lost add's hold outside the locked download
   f.reopen();
   const retry = await prepare();
   if ("history" in retry) throw Error("Expected reconciliation");
-  await registerLibraryDownload(f.repo,retry);
+  await registerLibraryDownload(forRegistration(f.repo),retry);
   expect(sends).toBe(1);
   expect(picks).toBe(1);
   expect(users()).toEqual([]);

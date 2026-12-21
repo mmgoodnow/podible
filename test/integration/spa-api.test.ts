@@ -10,18 +10,18 @@ import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { createSpaRoutes } from "../../src/http/spa-routes";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import type { AppRouter } from "../../src/trpc";
 import { authRouter } from "../../src/rpc/auth-router";
 
 test("typed mutation clients handle TLS proxy origins and decode cross-origin rejections", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "proxy-admin", username: "admin", isAdmin: true });
   repo.identity.createSession(admin.id, hashSessionToken("proxy-admin"), null, "browser");
-  const handler = createPodibleFetchHandler(repo, Date.now());
+  const handler = createPodibleFetchHandler(repo.db, Date.now());
   const client = (headers: Record<string, string>, link: typeof httpBatchLink | typeof httpLink = httpBatchLink) => createTRPCClient<AppRouter>({
     links: [link({ url: "http://podible.example/api/trpc", fetch: async (input, init) => {
       const response = await handler(new Request(input.toString(), {
@@ -31,7 +31,7 @@ test("typed mutation clients handle TLS proxy origins and decode cross-origin re
     } })],
   });
   try {
-    const failed = () => seedJob(repo, { type: "full_library_refresh", status: "failed" });
+    const failed = () => seedJob(repo.jobs, { type: "full_library_refresh", status: "failed" });
     const job = failed();
     await expect(client({ origin: "https://podible.example", "x-forwarded-proto": "https", "sec-fetch-site": "same-origin" })
       .jobs.retry.mutate({ jobId: job.id })).resolves.toMatchObject({ job: { id: job.id } });
@@ -52,7 +52,7 @@ test("typed mutation clients handle TLS proxy origins and decode cross-origin re
         await expect(client(headers, link).jobs.retry.mutate({ jobId: blocked.id })).rejects.toMatchObject({
           message: "Cross-origin mutation rejected", data: { code: "FORBIDDEN", httpStatus: 403 },
         });
-        expect(repo.getJob(blocked.id)?.status).toBe("failed");
+        expect(repo.jobs.getJob(blocked.id)?.status).toBe("failed");
         expect(db.query("SELECT COUNT(*) AS n FROM job_executions WHERE job_id=?").get(blocked.id)).toEqual(before);
       }
     }
@@ -66,8 +66,8 @@ test("typed mutation clients handle TLS proxy origins and decode cross-origin re
 test("typed API shares JSON-RPC results, validates inputs and preserves session auth", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "spa-test",
@@ -76,7 +76,7 @@ test("typed API shares JSON-RPC results, validates inputs and preserves session 
   });
   repo.identity.createSession(user.id, hashSessionToken("test-token"), null, "browser");
   repo.catalog.createBook({ title: "A good story", author: "An author" });
-  const handler = createPodibleFetchHandler(repo, Date.now());
+  const handler = createPodibleFetchHandler(repo.db, Date.now());
   const client = (authenticated: boolean) =>
     createTRPCClient<AppRouter>({
       links: [
@@ -239,11 +239,11 @@ test("the tRPC acquisition stream requires a session and only sends invalidation
   const abort = new AbortController();
   try {
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "sse-reader", username: "reader", isAdmin: false });
     repo.identity.createSession(user.id, hashSessionToken("sse-token"), null, "browser");
-    const handler = createPodibleFetchHandler(repo, Date.now(), null, { acquisitionEvents: events });
+    const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { acquisitionEvents: events });
     const url = "http://localhost" + acquisitionEventsPath;
     expect(await (await handler(new Request(url))).text()).toContain('"code":"UNAUTHORIZED"');
     const response = await handler(new Request(url, { signal: abort.signal, headers: { cookie: "podible_session=sse-token" } }));

@@ -1,3 +1,10 @@
+import type { Database } from "bun:sqlite";
+import { settings } from "../../runtime/persistence/accounts";
+import { assets, bookReleases, catalog } from "../../runtime/persistence/books";
+import { itemJobs } from "../../runtime/persistence/jobs";
+import { retention, selections } from "../../runtime/persistence/lifecycle";
+import { crossSeed, releaseHealth, releaseInbox } from "../../runtime/persistence/transfers";
+import { movies, tv } from "../../runtime/persistence/video";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { ModelProvider } from "@openai/agents-core";
@@ -6,20 +13,12 @@ import { bookFormats, bookJobs, libraryFormats, type LibraryFormat } from "@podi
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { bookCandidates, bookFeedScope, bookFeedTarget } from "@podible/books/feed";
 import type { JobStore } from "../../db/job-store";
-import type { SettingsStore } from "../../db/settings-store";
-import type { BookCatalog } from "../../library/book-catalog";
-import type { BookAssets } from "../../library/book-assets";
-import type { BookReleases } from "../../library/book-releases";
 import { createBookFeedMatcher, type BookFeedMatcher } from "../../library/feed-matcher";
 import { createMovieFeedMatcher, type MovieFeedMatcher } from "../../movies/agents";
-import type { MovieRepo } from "../../movies/repo";
-import type { TvRepo } from "../../tv/repo";
 import type { TvFeedMatcher } from "../../tv/feed";
 import { createTvFeedMatcher } from "../../tv/feed-agent";
 import { captureTvSeasonScope } from "../../tv/season-promotion";
 import { tvSeasonPackPromotionTargets } from "../../tv/season-promotion-pilot";
-import type { RetentionRepo } from "../../media/retention-repo";
-import type { ReleaseHealthRepo } from "../../media/release-health";
 import type { ItemServices } from "../../media/item-family";
 import { activeFormats } from "../../media/formats";
 import { enqueueReleaseMatches } from "../../media/enqueue-release-matches";
@@ -45,22 +44,57 @@ import { bookDemand } from "../book-demand";
 import { matchBookFeed } from "../book-feeds";
 import { syncIndexerFeeds } from "../indexer-feeds";
 import { discoverCrossSeeds, matchMovieFeed, matchTvFeed, type FeedDispatch } from "../feed-matching";
-import { bind, methods, provider, type BaseTurn, type Turn } from "../binding";
+import { bind, provider } from "../binding";
+import type { BaseTurn, Turn } from "../turn";
 
-type Sources = Pick<JobStore, "jobDedupeKey" | "getJobStatus" | "admit" | "bookReservations" | "createJob">
-  & Pick<SettingsStore, "getJsonState" | "setJsonState">
-  & Parameters<typeof queueMatchedReuse>[0]
-  & Parameters<typeof ingestItemFeed>[0] & Parameters<typeof admitFeedCopies>[0] & {
-    catalog: Pick<BookCatalog, "listAllBooks" | "hasBooks" | "getBook" | "getBookRow" | "claims">;
-    movies: Pick<MovieRepo, "hasTargets" | "targets" | "target" | "movie" | "demand" | "currentAcquisition" | "acquisition" | "decision">;
-    tv: Pick<TvRepo, "hasTargets" | "targets" | "target" | "entry" | "activeEpisodes" | "feedInventory" | "openJobs" | "allocate" | "acquisition" | "decision">;
-    retention: Pick<RetentionRepo, "get" | "suspended">;
-    assets: Pick<BookAssets, "listManifestationsByBook">;
-    bookReleases: Pick<BookReleases, "forBook">;
-    releaseHealth: Pick<ReleaseHealthRepo, "currentMovieNuke">;
-    releaseInbox: Pick<ReleaseInboxRepo, "ensureFeed" | "boundaryKeys" | "fail" | "ingest" | "succeed" |
-      "considered" | "consideredForDispatch" | "consider" | "consideredEntries" | "retainedHighWater" | "retainedPage" | "retainSearchResults">;
+function reuseCommands(db: Database, jobs: JobStore) {
+  const guard = jobs.writeFence(db);
+  const config = settings(db, guard);
+  const books = catalog(db, jobs);
+  const films = movies(db, guard);
+  const shows = tv(db, guard);
+  const policy = retention(db, guard);
+  const inbox = releaseInbox(db, guard);
+  const items = itemJobs(db, jobs);
+  const selected = selections(db, guard);
+  const seeds = crossSeed(db, guard);
+  return {
+    jobDedupeKey: jobs.jobDedupeKey.bind(jobs), getJobStatus: jobs.getJobStatus.bind(jobs),
+    createJob: jobs.createJob.bind(jobs),
+    getJsonState: config.getJsonState.bind(config), setJsonState: config.setJsonState.bind(config),
+    catalog: {
+      listAllBooks: books.listAllBooks.bind(books), getBookRow: books.getBookRow.bind(books),
+    },
+    movies: { targets: films.targets.bind(films), target: films.target.bind(films), movie: films.movie.bind(films) },
+    tv: {
+      targets: shows.targets.bind(shows), target: shows.target.bind(shows), entry: shows.entry.bind(shows),
+      activeEpisodes: shows.activeEpisodes.bind(shows),
+    },
+    retention: { get: policy.get.bind(policy) },
+    releaseInbox: {
+      ensureFeed: inbox.ensureFeed.bind(inbox), entries: inbox.entries.bind(inbox), itemOffer: inbox.itemOffer.bind(inbox),
+      retainedHighWater: inbox.retainedHighWater.bind(inbox), retainedPage: inbox.retainedPage.bind(inbox),
+      retainSearchResults: inbox.retainSearchResults.bind(inbox),
+    },
+    itemJobs: {
+      owned: items.owned.bind(items), family: items.family.bind(items),
+      feedRequests: items.feedRequests.bind(items), admitFeed: items.admitFeed.bind(items),
+      seedScope: items.seedScope.bind(items),
+    },
+    selections: {
+      copy: selected.copy.bind(selected),
+    },
+    crossSeed: {
+      hasFiles: seeds.hasFiles.bind(seeds), contentRevision: seeds.contentRevision.bind(seeds),
+      attemptsForOffer: seeds.attemptsForOffer.bind(seeds),
+      optimisticRegistration: seeds.optimisticRegistration.bind(seeds),
+      hasRegistration: seeds.hasRegistration.bind(seeds), saveReceipt: seeds.saveReceipt.bind(seeds),
+      receipt: seeds.receipt.bind(seeds), reuseOwner: seeds.reuseOwner.bind(seeds),
+      seedReceipt: seeds.seedReceipt.bind(seeds),
+    },
   };
+}
+type ReuseCommands = ReturnType<typeof reuseCommands>;
 
 type Providers = {
   getSettings(): AppSettings;
@@ -81,8 +115,9 @@ type Sync = Parameters<typeof syncIndexerFeeds>[0];
 type InboxEntry = ReturnType<ReleaseInboxRepo["entries"]>[number];
 type MatchTurn = Turn<"book_feed_match" | "movie_feed_match" | "tv_feed_match" | "torrent_reuse_feed">;
 
-function indexers(source: Sources, providers: Providers, turn: Turn<"indexer_feed_sync">): Sync {
-  const { releaseInbox: inbox } = source;
+function indexers(db: Database, jobs: JobStore, providers: Providers, turn: Turn<"indexer_feed_sync">): Sync {
+  const guard = jobs.writeFence(db);
+  const inbox = releaseInbox(db, guard);
   const current = () => {
     const { prowlarr, torznab } = providers.getSettings();
     return digest(JSON.stringify([prowlarr, torznab]));
@@ -94,7 +129,10 @@ function indexers(source: Sources, providers: Providers, turn: Turn<"indexer_fee
   }
   // The no-argument injection historically supplied a movie-only inventory.
   const formats: readonly LibraryFormat[] = providers.indexerFeedMediaSources ? libraryFormats
-    : providers.indexerFeedSources ? ["movie"] : activeFormats(source);
+    : providers.indexerFeedSources ? ["movie"] : activeFormats({
+      catalog: { hasBooks: () => catalog(db, jobs).hasBooks() },
+      movies: { hasTargets: () => movies(db, guard).hasTargets() }, tv: { hasTargets: () => tv(db, guard).hasTargets() },
+    });
   const gateway = providers.indexerFeedGateway ?? indexerGateway;
   const services = providers.itemServices;
   return {
@@ -137,7 +175,7 @@ function indexers(source: Sources, providers: Providers, turn: Turn<"indexer_fee
             turn.transaction(() => {
               active();
               const inserted = inbox.ingest(id, rows, now);
-              enqueueReleaseMatches({createJob: input => source.createJob(input)}, id, media, inserted);
+              enqueueReleaseMatches({ createJob: jobs.createJob.bind(jobs) }, id, media, inserted);
               inbox.succeed(id, keys[0] ?? null, gap, now, feed.head_key,
                 boundedFeedBoundary([...keys, ...anchors]), feed.boundary_json, diagnostics);
               turn.syncReceipts.recordFeed(key, "committed");
@@ -151,12 +189,16 @@ function indexers(source: Sources, providers: Providers, turn: Turn<"indexer_fee
       ingest(grouped) {
         turn.transaction(() => {
           active();
+          const items = itemJobs(db, jobs), seeds = crossSeed(db, guard);
           const intake = {
             transaction: turn.transaction,
-            itemJobs: methods(source.itemJobs, "family", "feedRequests", "admitFeed"),
-            crossSeed: methods(source.crossSeed, "reuseOwner"),
-            releaseInbox: methods(inbox, "retainItemOffer"),
-            createJob: (input: Parameters<Parameters<typeof ingestItemFeed>[0]["createJob"]>[0]) => source.createJob(input),
+            itemJobs: {
+              family: items.family.bind(items), feedRequests: items.feedRequests.bind(items),
+              admitFeed: items.admitFeed.bind(items),
+            },
+            crossSeed: { reuseOwner: seeds.reuseOwner.bind(seeds) },
+            releaseInbox: { retainItemOffer: inbox.retainItemOffer.bind(inbox) },
+            createJob: jobs.createJob.bind(jobs),
           };
           const client = {families: services.families.map(({family}) => ({family})), client: {id: services.client.id}};
           for (const [workId, offers] of grouped) ingestItemFeed(intake, client, workId, offers, family);
@@ -166,8 +208,8 @@ function indexers(source: Sources, providers: Providers, turn: Turn<"indexer_fee
   };
 }
 
-function entries(source: Sources, ids: number[]) {
-  const rows = source.releaseInbox.entries(ids);
+function entries(read: ReleaseInboxRepo["entries"], ids: number[]) {
+  const rows = read(ids);
   const wanted = new Set(ids);
   if (rows.length !== wanted.size || rows.some(e => !wanted.delete(e.id))) throw new Error("RSS inbox entries are missing");
   return rows;
@@ -178,14 +220,13 @@ function listing({id, result}: Listing): Listing {
   return {id, result: {mediaType, title, provider, sizeBytes, seeders, infoHash, raw: {attr: raw.attr}}};
 }
 
-function readFeed(source: Sources, turn: MatchTurn, media: "movie" | "tv" | "book") {
+function readFeed(inbox: ReleaseInboxRepo, createJob: JobStore["createJob"], turn: MatchTurn, media: "movie" | "tv" | "book") {
   const {releaseIds, shareIdentity} = feedBatch.parse(JSON.parse(turn.job.payload_json ?? "{}"));
-  const rows = entries(source, releaseIds);
+  const rows = entries(inbox.entries.bind(inbox), releaseIds);
   const formats: readonly LibraryFormat[] = media === "book" ? bookFormats : [media];
   if (rows.some(e => !formats.includes(e.result.mediaType))) throw new Error(`Not a ${media === "tv" ? "TV" : media} feed batch`);
   if (shareIdentity && rows.some(e => e.result.mediaType !== rows[0]!.result.mediaType)) throw new Error("Mixed feed identity batch");
   const jobId = turn.job.id;
-  const inbox = source.releaseInbox;
   const kinds = new Map(rows.map(({id, result}) => [id, media === "book" ? "book:" + result.mediaType : media]));
   function checkRelease(id: number, kind: string) {
     if (kinds.get(id) !== kind) throw new Error("Foreign feed consideration");
@@ -205,7 +246,7 @@ function readFeed(source: Sources, turn: MatchTurn, media: "movie" | "tv" | "boo
     retry: () => turn.deferProvider(60_000),
     ...(shareIdentity && {share: (identity: z.infer<typeof identityReceipt>) => {
       turn.transaction(() => {
-        source.createJob({ type: "torrent_reuse_feed", idempotencyKey: "rss-identity-reuse:" + jobId,
+        createJob({ type: "torrent_reuse_feed", idempotencyKey: "rss-identity-reuse:" + jobId,
           payload: {releaseIds: rows.map(row => row.id), identity: identityReceipt.parse(identity)}, maxAttempts: 3 });
       });
     }}),
@@ -246,16 +287,21 @@ function videoFeed(rows: InboxEntry[], jobId: number): VideoFeed {
   };
 }
 
-function videoQueue(source: Sources, turn: MatchTurn, rows: InboxEntry[], media: "movie" | "tv") {
+type FeedTarget = {
+  acquisition(id: number): { id: number; job_id: number | null; decision_json: string | null } | null;
+  decision(id: number, value: unknown): void;
+};
+
+function videoQueue(records: FeedTarget, read: ReleaseInboxRepo["entries"], admit: JobStore["admit"],
+  turn: MatchTurn, rows: InboxEntry[], media: "movie" | "tv") {
   const offers = rows.map(({id, result}) => ({...releaseOfferFromResult(result), inboxId: id}));
   return (id: number, reason: "upgrade" | "recovery", indexes: number[], episodes?: number[], evidence?: object) =>
     turn.transaction(() => {
-      const feedOffers = refreshFeedOffers({releaseInbox: methods(source.releaseInbox, "entries")}, media,
+      const feedOffers = refreshFeedOffers({releaseInbox: { entries: read }}, media,
         indexes.map(index => offers[index]!));
-      const {shared, acquisition} = source.admit(media === "movie"
+      const {shared, acquisition} = admit(media === "movie"
         ? {kind: "movie", targetId: id, reason}
         : {kind: "tv", requestId: id, reason, episodes, seasons: false}).primary!;
-      const records = media === "movie" ? source.movies : source.tv;
       const row = records.acquisition(acquisition.key!)!;
       if (shared || row.job_id === null) throw new Error("Acquisition became active before RSS dispatch");
       records.decision(row.id, {
@@ -265,53 +311,62 @@ function videoQueue(source: Sources, turn: MatchTurn, rows: InboxEntry[], media:
     });
 }
 
-function review(source: Sources, providers: Providers): Parameters<typeof matchBookFeed>[0]["review"] {
+function review(db: Database, jobs: JobStore, forBook: ReturnType<typeof bookReleases>["forBook"], providers: Providers): Parameters<typeof matchBookFeed>[0]["review"] {
+  const guard = jobs.writeFence(db), books = catalog(db, jobs), files = assets(db, jobs);
+  const policy = retention(db, guard), config = settings(db, guard);
   const reads = {
-    catalog: methods(source.catalog, "claims"), retention: methods(source.retention, "suspended"),
-    getJsonState: (key: string) => source.getJsonState(key),
+    catalog: { claims: books.claims.bind(books) }, retention: { suspended: policy.suspended.bind(policy) },
+    getJsonState: config.getJsonState.bind(config),
   };
   const project = ({id, title, author, language, identifiers, addedAt, audioStatus, ebookStatus}: import("../../app-types").LibraryBook) =>
     ({id, title, author, language, identifiers, addedAt, audioStatus, ebookStatus});
   return {
-    books: () => source.catalog.listAllBooks().map(project),
+    books: () => books.listAllBooks().map(project),
     book: id => {
-      const book = source.catalog.getBook(id);
+      const book = books.getBook(id);
       return book && project(book);
     },
     demand: (book, media) => bookDemand(reads, book, media,
       !!providers.modelProvider || !!providers.getSettings().agents.apiKey.trim()),
     facts: (book, media) => bookFeedScope(book, media, providers.getSettings().agents.editionPreference,
-      source.bookReleases.forBook(book.id).filter(row => row.media_type === media),
-      source.assets.listManifestationsByBook(book.id)),
+      forBook(book.id).filter(row => row.media_type === media),
+      files.listManifestationsByBook(book.id)),
   };
 }
 
-function movie(source: Sources, id: number) {
+function movie(source: ReuseCommands, id: number) {
   return source.movies.movie(source.movies.target(id)!.movie_id)!;
 }
-function series(source: Sources, id: number) {
+function series(source: ReuseCommands, id: number) {
   return source.tv.entry(source.tv.target(id)!.entry_id)!;
 }
 
 function memory(providers: Providers) {
-  return providers.recentWorkMatches ? methods(providers.recentWorkMatches, "identify") : {};
+  return providers.recentWorkMatches ? { identify: providers.recentWorkMatches.identify.bind(providers.recentWorkMatches) } : {};
 }
 
-function reuse(source: Sources, turn: BaseTurn) {
+function reuse(source: ReuseCommands, turn: BaseTurn) {
   const demand = {
-    catalog: methods(source.catalog, "getBookRow"),
-    movies: methods(source.movies, "target"),
-    tv: methods(source.tv, "target"),
-    retention: methods(source.retention, "get"),
-    crossSeed: methods(source.crossSeed, "hasFiles"),
+    catalog: { getBookRow: source.catalog.getBookRow },
+    movies: { target: source.movies.target },
+    tv: { target: source.tv.target },
+    retention: { get: source.retention.get },
+    crossSeed: { hasFiles: source.crossSeed.hasFiles },
   };
   const queue = {
     ...demand, transaction: turn.transaction,
-    releaseInbox: methods(source.releaseInbox, "entries"),
-    selections: methods(source.selections, "copy"),
-    crossSeed: methods(source.crossSeed, "hasFiles", "contentRevision", "attemptsForOffer", "optimisticRegistration",
-      "hasRegistration", "saveReceipt", "receipt"),
-    ...methods(source, "getJobStatus"),
+    releaseInbox: { entries: source.releaseInbox.entries },
+    selections: { copy: source.selections.copy },
+    crossSeed: {
+      hasFiles: source.crossSeed.hasFiles,
+      contentRevision: source.crossSeed.contentRevision,
+      attemptsForOffer: source.crossSeed.attemptsForOffer,
+      optimisticRegistration: source.crossSeed.optimisticRegistration,
+      hasRegistration: source.crossSeed.hasRegistration,
+      saveReceipt: source.crossSeed.saveReceipt,
+      receipt: source.crossSeed.receipt,
+    },
+    getJobStatus: source.getJobStatus,
     createJob: (input: Parameters<Parameters<typeof queueMatchedReuse>[0]["createJob"]>[0]) => source.createJob(input),
   };
   return {
@@ -323,7 +378,7 @@ function reuse(source: Sources, turn: BaseTurn) {
 
 const retainedBatch = feedBatch.pick({ releaseIds: true }).extend({ identity: identityReceipt.optional() });
 
-function retained(source: Sources, providers: Providers, turn: Turn<"torrent_reuse_feed">): {
+function retained(source: ReuseCommands, providers: Providers, turn: Turn<"torrent_reuse_feed">): {
   dependencies: Parameters<typeof discoverCrossSeeds>[0]; input: Parameters<typeof discoverCrossSeeds>[1];
 } {
   const raw = JSON.parse(turn.job.payload_json ?? "{}");
@@ -332,30 +387,44 @@ function retained(source: Sources, providers: Providers, turn: Turn<"torrent_reu
     const services = providers.itemServices;
     if (!services) throw Error("Missing registered family");
     const client = {id: services.client.id};
-    const releaseInbox = methods(source.releaseInbox, "itemOffer");
+    const releaseInbox = { itemOffer: source.releaseInbox.itemOffer };
     if (raw.pending !== undefined) {
       const batch = pendingFeed.parse(raw);
       const families = services.families.map(({family}) => ({family}));
       return { dependencies: {
         pending: () => turn.transaction(() => retryItemFeed({
-          itemJobs: methods(source.itemJobs, "family", "feedRequests", "admitFeed"), releaseInbox,
+          itemJobs: {
+            family: source.itemJobs.family,
+            feedRequests: source.itemJobs.feedRequests,
+            admitFeed: source.itemJobs.admitFeed,
+          }, releaseInbox,
         }, {families, client}, source.jobDedupeKey(turn.job.id), batch)), retry,
       }, input: undefined };
     }
     const batch = itemFeed.parse(raw);
     const families = services.families.filter(f => f.family === batch.family).map(f => ({
-      family: f.family, ...methods(f, "rank"), sources: methods(f.sources, "listings"),
+      family: f.family, rank: f.rank.bind(f), sources: { listings: f.sources.listings.bind(f.sources) },
       position: f.position && ((id: string) => f.position!(id)),
     }));
     return { dependencies: { copies: () => turn.transaction(() => admitFeedCopies({
-      releaseInbox, itemJobs: methods(source.itemJobs, "owned", "family", "seedScope"),
-      crossSeed: methods(source.crossSeed, "reuseOwner", "attemptsForOffer", "seedReceipt", "optimisticRegistration",
-        "hasRegistration", "saveReceipt"),
+      releaseInbox, itemJobs: {
+        owned: source.itemJobs.owned,
+        family: source.itemJobs.family,
+        seedScope: source.itemJobs.seedScope,
+      },
+      crossSeed: {
+        reuseOwner: source.crossSeed.reuseOwner,
+        attemptsForOffer: source.crossSeed.attemptsForOffer,
+        seedReceipt: source.crossSeed.seedReceipt,
+        optimisticRegistration: source.crossSeed.optimisticRegistration,
+        hasRegistration: source.crossSeed.hasRegistration,
+        saveReceipt: source.crossSeed.saveReceipt,
+      },
       getJobStatus: id => source.getJobStatus(id), createJob: input => source.createJob(input),
     }, batch, {families, client})) }, input: undefined };
   }
   const { releaseIds, identity } = retainedBatch.parse(raw);
-  const rows = entries(source, releaseIds);
+  const rows = entries(source.releaseInbox.entries, releaseIds);
   const media = rows[0]!.result.mediaType;
   const input = { entries: rows.map(listing), identity };
   const admission = reuse(source, turn);
@@ -383,7 +452,7 @@ function retained(source: Sources, providers: Providers, turn: Turn<"torrent_reu
   }};
 }
 
-function snapshot(source: Sources, eligible: (scope: Target["scope"]) => boolean): Snapshot {
+function snapshot(source: ReuseCommands, eligible: (scope: Target["scope"]) => boolean): Snapshot {
   const targets: Target[] = [];
   for (const book of source.catalog.listAllBooks()) for (const media of bookFormats) {
     const scope = { media, targetId: book.id };
@@ -400,7 +469,7 @@ function snapshot(source: Sources, eligible: (scope: Target["scope"]) => boolean
   return { targets, throughId: source.releaseInbox.retainedHighWater() };
 }
 
-function query(source: Sources, target: Target) {
+function query(source: ReuseCommands, target: Target) {
   const {media, targetId} = target.scope;
   const movieTarget = media === "movie" ? source.movies.target(targetId) : null;
   const film = movieTarget ? source.movies.movie(movieTarget.movie_id) : null;
@@ -415,11 +484,11 @@ function query(source: Sources, target: Target) {
   return { evidence, options };
 }
 
-function backfill(source: Sources, providers: Providers, turn: Turn<"torrent_reuse_backfill">): {
+function backfill(source: ReuseCommands, providers: Providers, turn: Turn<"torrent_reuse_backfill">): {
   dependencies: Parameters<typeof advanceBackfill>[0]; input: Parameters<typeof advanceBackfill>[1];
 } {
   const {requestId} = z.strictObject({ requestId: z.string().uuid() }).parse(JSON.parse(turn.job.payload_json!));
-  const store = { ...methods(source, "getJsonState", "setJsonState"), transaction: turn.transaction };
+  const store = { getJsonState: source.getJsonState, setJsonState: source.setJsonState, transaction: turn.transaction };
   const ledger = backfillLedger({ ...store, active: turn.active }, requestId, turn.job.id);
   const {active} = ledger;
   const admission = reuse(source, turn);
@@ -532,20 +601,24 @@ function backfill(source: Sources, providers: Providers, turn: Turn<"torrent_reu
   }};
 }
 
-export function bindings(source: Sources, providers: Providers) {
+export function bindings(db: Database, providers: Providers) {
   return [
-    bind("indexer_feed_sync", syncIndexerFeeds, turn => ({ dependencies: indexers(source, providers, turn), input: undefined })),
-    bind("book_feed_match", matchBookFeed, turn => {
-      const { dispatch, rows, checkRelease } = readFeed(source, turn, "book");
+    bind("indexer_feed_sync", syncIndexerFeeds, (turn, jobs) => ({
+      dependencies: indexers(db, jobs, providers, turn), input: undefined,
+    })),
+    bind("book_feed_match", matchBookFeed, (turn, jobs) => {
+      const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
+      const history = bookReleases(db, guard);
+      const { dispatch, rows, checkRelease } = readFeed(inbox, jobs.createJob.bind(jobs), turn, "book");
       return { input: rows.map(listing), dependencies: {
-        ...dispatch, review: review(source, providers), match: matchBooks(turn, providers),
-        busy: (id, media) => source.bookReservations(id, [media]).length > 0,
+        ...dispatch, review: review(db, jobs, history.forBook.bind(history), providers), match: matchBooks(turn, providers),
+        busy: (id, media) => jobs.bookReservations(id, [media]).length > 0,
         acquire: (bookId, media, ids, feedRoutingNote, considerUpgrade) => turn.transaction(() => {
           const kind = "book:" + media;
           for (const id of ids) checkRelease(id, kind);
-          const prior = source.releaseInbox.consideredEntries(kind, bookId);
-          const releases = source.bookReleases.forBook(bookId).filter(row => row.media_type === media);
-          return source.createJob({
+          const prior = inbox.consideredEntries(kind, bookId);
+          const releases = history.forBook(bookId).filter(row => row.media_type === media);
+          return jobs.createJob({
             type: bookJobs.acquire, bookId,
             payload: { bookId, media: [media], ...bookCandidates(ids, prior, releases), feedRoutingNote, considerUpgrade, forceAgent: true },
             idempotencyKey: `rss-book-acquire:${turn.job.id}:${bookId}:${media}`,
@@ -553,39 +626,50 @@ export function bindings(source: Sources, providers: Providers) {
         }),
       }};
     }),
-    bind("movie_feed_match", matchMovieFeed, turn => {
-      const { dispatch, rows } = readFeed(source, turn, "movie");
-      const queue = videoQueue(source, turn, rows, "movie");
+    bind("movie_feed_match", matchMovieFeed, (turn, jobs) => {
+      const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
+      const films = movies(db, guard), health = releaseHealth(db, guard);
+      const { dispatch, rows } = readFeed(inbox, jobs.createJob.bind(jobs), turn, "movie");
+      const queue = videoQueue({
+        acquisition: films.acquisition.bind(films), decision: films.decision.bind(films),
+      }, inbox.entries.bind(inbox), jobs.admit.bind(jobs), turn, rows, "movie");
       return { input: videoFeed(rows, turn.job.id), dependencies: {
         ...dispatch, match: matchMovies(turn, providers),
         queue: (id, reason, indexes) => queue(id, reason, indexes),
         films: {
-          ...methods(source.movies, "targets", "target", "demand", "movie"),
-          repairSource: id => source.releaseHealth.currentMovieNuke(id)?.evidence.source.id,
-          busy: id => !!source.movies.currentAcquisition(id),
+          targets: films.targets.bind(films),
+          target: films.target.bind(films),
+          demand: films.demand.bind(films),
+          movie: films.movie.bind(films),
+          repairSource: id => health.currentMovieNuke(id)?.evidence.source.id,
+          busy: id => !!films.currentAcquisition(id),
         },
       }};
     }),
-    bind("tv_feed_match", matchTvFeed, turn => {
-      const { dispatch, rows } = readFeed(source, turn, "tv");
-      const queue = videoQueue(source, turn, rows, "tv");
+    bind("tv_feed_match", matchTvFeed, (turn, jobs) => {
+      const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
+      const shows = tv(db, guard), policy = retention(db, guard), config = settings(db, guard);
+      const { dispatch, rows } = readFeed(inbox, jobs.createJob.bind(jobs), turn, "tv");
+      const queue = videoQueue({
+        acquisition: shows.acquisition.bind(shows), decision: shows.decision.bind(shows),
+      }, inbox.entries.bind(inbox), jobs.admit.bind(jobs), turn, rows, "tv");
       return { input: videoFeed(rows, turn.job.id), dependencies: {
         ...dispatch, match: matchSeries(turn, providers, "acquire"),
         ...(dispatch.share && { joint: matchSeries(turn, providers, "joint") }),
         queue: (id, episodes, reason, indexes, evidence) => queue(id, reason, indexes, episodes, evidence),
         series: {
-          ...methods(source.tv, "feedInventory", "entry"),
-          promotionEnabled: id => tvSeasonPackPromotionTargets(methods(source, "getJsonState")).has(id),
+          feedInventory: shows.feedInventory.bind(shows), entry: shows.entry.bind(shows),
+          promotionEnabled: id => tvSeasonPackPromotionTargets({ getJsonState: config.getJsonState.bind(config) }).has(id),
           season(...args) {
-            const scope = captureTvSeasonScope({retention: methods(source.retention, "get")}, ...args);
+            const scope = captureTvSeasonScope({retention: { get: policy.get.bind(policy) }}, ...args);
             return scope && {requestId: scope.requestId, episodes: scope.episodes, intent: scope.intent};
           },
-          active: id => source.tv.openJobs(id).some(row => row.active),
-          joined: (target, request, ids) => source.tv.allocate(target, request, ids).joined.length > 0,
+          active: id => shows.openJobs(id).some(row => row.active),
+          joined: (target, request, ids) => shows.allocate(target, request, ids).joined.length > 0,
         },
       }};
     }),
-    bind("torrent_reuse_feed", discoverCrossSeeds, turn => retained(source, providers, turn)),
-    bind("torrent_reuse_backfill", advanceBackfill, turn => backfill(source, providers, turn)),
+    bind("torrent_reuse_feed", discoverCrossSeeds, (turn, jobs) => retained(reuseCommands(db, jobs), providers, turn)),
+    bind("torrent_reuse_backfill", advanceBackfill, (turn, jobs) => backfill(reuseCommands(db, jobs), providers, turn)),
   ] as const;
 }

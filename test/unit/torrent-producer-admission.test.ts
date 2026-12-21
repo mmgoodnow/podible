@@ -1,3 +1,4 @@
+import { forCreateOrphanRetirementFence, forRegisterBookDownload, forSettingsRead } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -6,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { registerBookDownload } from "../fixtures/register-book";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
@@ -17,7 +18,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 async function producerFixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-use-")));
   const db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db), settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
+  const repo = testStores(db), settings = repo.settings.ensureSettings(); settings.libraryRoot = root; repo.settings.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "Admission", author: "Fixture" });
   const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"), "transmission:11111111-1111-4111-8111-111111111111");
   const metainfo = bencode.encode({ info: { name: "book.mp3", length: 4, "piece length": 16384, pieces: Buffer.alloc(20) } });
@@ -25,11 +26,11 @@ async function producerFixture() {
     .map(row => JSON.parse(row.value_json));
   const add = (id: number, runId = randomUUID()) => withExecutionEffects(
     { jobId: id, runId, stepName: "register", signal: new AbortController().signal },
-    () => registerBookDownload(repo, settings, id, metainfo, { bookTorrentClient: client }, binding => binding, "audio"),
+    () => registerBookDownload(forRegisterBookDownload(repo), settings, id, metainfo, { bookTorrentClient: client }, binding => binding, "audio"),
   );
-  const fence = createOrphanRetirementFence(repo, { globalMaintenanceHeld: () => true, readIdentityDigest: () => "a".repeat(64) });
+  const fence = createOrphanRetirementFence(forCreateOrphanRetirementFence(repo), { globalMaintenanceHeld: () => true, readIdentityDigest: () => "a".repeat(64) });
   return { repo, book, client, settings, states, add, fence,
-    binding: (hash: string) => stewardshipBinding(repo, "books", { ...repo.bookTorrents.get(hash)! }, client.id)!,
+    binding: (hash: string) => stewardshipBinding(forSettingsRead(repo), "books", { ...repo.bookTorrents.get(hash)! }, client.id)!,
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
@@ -140,9 +141,9 @@ test("same-book registrations serialize and block retirement after deletion unti
     const claim = s.fence.claim(binding, operation, after);
     const next = s.repo.catalog.createBook({ title: "New demand", author: "Fixture" });
     await expect(s.add(next.id)).rejects.toThrow(/retir/i);
-    expect(() => s.repo.updateSettings(s.settings)).toThrow("unresolved");
+    expect(() => s.repo.settings.updateSettings(s.settings)).toThrow("unresolved");
     s.fence.finish(binding, operation, claim, "retired");
-    s.repo.updateSettings(s.settings);
+    s.repo.settings.updateSettings(s.settings);
     await expect(s.add(next.id)).rejects.toThrow(/retir/i);
     expect(adds).toBe(1);
     expect(s.client.resumes).toEqual([]);

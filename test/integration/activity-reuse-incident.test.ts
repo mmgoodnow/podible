@@ -1,3 +1,4 @@
+import { forQueueCrossSeed } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -7,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { queueCrossSeed } from "../../src/media/cross-seed";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
@@ -17,9 +18,9 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
   const db = new Database(domain);
   try {
     initializeApplication(db);
-    const repo = new BooksRepo(db), settings = repo.getSettings();
+    const repo = testStores(db), settings = repo.settings.ensureSettings();
     settings.prowlarr = { url: "http://prowlarr.invalid:9696", apiKey: "settings-secret" };
-    repo.updateSettings(settings);
+    repo.settings.updateSettings(settings);
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse-fixture", username: "Admin", isAdmin: true });
     const catalog = { ...fixtureTvEntry(), title: "Sense8" };
     const request = repo.tv.request(user.id, catalog, {}, [catalog.episodes[0]!.key]);
@@ -28,15 +29,15 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
     const [releaseId] = repo.releaseInbox.ingest(feed.id, [{ mediaType: "tv", title: "raw-release-title",
       provider: "PrivateHD", url: settings.prowlarr.url + "/download?apikey=offer-secret", guid: "candidate",
       infoHash: null, sizeBytes: 100, seeders: 1, leechers: 0, raw: {} }], at);
-    const receipt = queueCrossSeed(repo, { operationId: randomUUID(), scope: { media: "tv", targetId: request.targetId }, releaseId });
+    const receipt = queueCrossSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope: { media: "tv", targetId: request.targetId }, releaseId });
     const fail = (code: string) => db.query("UPDATE operations SET status='failed',failure=?,failures=3 WHERE id=?")
-      .run(code,repo.getJobExecution(receipt.jobId)!.run_id);
+      .run(code,repo.jobs.getJobExecution(receipt.jobId)!.run_id);
     fail("podible:metainfo-http:429");
 
     const token = rpcToken(repo, user.id);
     using readOnly = new Database(domain, { readonly: true });
     const read = async () => {
-      const result = await rpcContext(new BooksRepo(readOnly), token, {
+      const result = await rpcContext(testStores(readOnly), token, {
         startTime: now, providers: { "admin-web": { transmission: null } },
       }).execute(adminWebRouter.routes.ops, { includeJobs: false });
       return result.incidents.find(incident => incident.jobId === receipt.jobId)!;
@@ -49,7 +50,7 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
 
     const raw = "Upstream mentioned HTTP 429 https://private.invalid/?apikey=error-secret";
     fail(raw);
-    expect(repo.activityReuseFailure(receipt.jobId)).toBeNull();
+    expect(repo.jobs.activityReuseFailure(receipt.jobId)).toBeNull();
     expect(JSON.stringify(await read())).not.toMatch(/settings-secret|offer-secret|error-secret|raw-release-title|private\.invalid/);
 
     fail("reuse-inventory");

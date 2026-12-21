@@ -4,7 +4,7 @@ import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { seerrInstance } from "../../src/media/seerr";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import * as admission from "../../src/tv/admission";
 import { configuredTvCatalog } from "../../src/tv/catalog";
 import { tvSeerrFeedKey, type TvSyncServices } from "../../src/tv/sync";
@@ -51,14 +51,14 @@ function tvIngress(f: TvHost) {
   settings.movies.seerr = { url: "https://seerr.invalid", apiKey: "fixture", pollIntervalMinutes: 1 };
   Object.assign(settings.tv, { managedRoot: root, plexSectionId: "9", plexViewPath: "/fixture/tv",
     sonarrUrl: "https://sonarr.invalid", sonarrApiKey: "fixture" });
-  f.repo.updateSettings(settings);
+  f.repo.settings.updateSettings(settings);
   const viewer = f.repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer", isAdmin: false });
   const linked = f.repo.identity.upsertUser({ provider: "plex", providerUserId: "81", username: "linked", isAdmin: false });
   for (const [token, user] of [["viewer", viewer], ["linked", linked], ["admin", f.user]] as const)
     f.repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
 
   const instance = seerrInstance(settings.movies.seerr.url), feed = tvSeerrFeedKey(instance);
-  f.repo.setJsonState(feed, { baselineId: 40, cursor });
+  f.repo.settings.setJsonState(feed, { baselineId: 40, cursor });
   const approval: SeerrTvRequest = { id: 41, status: 2, type: "tv", is4k: false, createdAt: through, updatedAt: through,
     media: { tmdbId: 70, tvdbId: 700 }, requestedBy: { id: 42, plexId: 81, displayName: "viewer" },
     seasons: [{ seasonNumber: 1, status: 2 }] };
@@ -76,7 +76,7 @@ function tvIngress(f: TvHost) {
   media.addRelease("S01E01", [season[0]!]);
   const services = { tvSyncServices, tvServices: media.services };
   function send(method: string, token: string, params: object) {
-    const handler = createPodibleFetchHandler(f.repo, Date.now(), null);
+    const handler = createPodibleFetchHandler(f.repo.db, Date.now(), null);
     return handler(new Request("http://localhost/rpc", {
       method: "POST", headers: { cookie: "podible_session=" + token, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tv." + method, params }),
@@ -99,7 +99,7 @@ function traceAdmissions(f: TvHost, worker?: TvHost["repo"]) {
   const trace: unknown[] = [];
   const probe = spyOn(admission, "admitTvDemand").mockImplementation(input => {
     const writer = input.source === "seerr" && worker ? worker : f.repo;
-    const state = () => [writer.tv.requests().length, writer.listJobsByType("tv_acquire").length];
+    const state = () => [writer.tv.requests().length, writer.jobs.listJobsByType("tv_acquire").length];
     const before = state();
     const result = admit(input);
     trace.push([input.source, result.map(row => row.requestId), before, state()]);
@@ -123,15 +123,15 @@ function sharedClaims(f: TvHost, ingress: ReturnType<typeof tvIngress>, direct: 
   const attempts = f.repo.tv.acquisitions(targetId);
   expect(attempts).toHaveLength(1);
   const attempt = attempts[0]!, jobId = attempt.job_id!;
-  expect(f.repo.listJobsByType("tv_acquire")).toMatchObject([{ id: jobId, status: "queued" }]);
+  expect(f.repo.jobs.listJobsByType("tv_acquire")).toMatchObject([{ id: jobId, status: "queued" }]);
   const aired = f.repo.tv.requestedEpisodeIds(direct)[0]!;
   expect(f.repo.tv.batchDemand(attempt)).toEqual(new Map([[aired, [direct, imported].sort((a, b) => a - b)]]));
   return { imported, attempt, jobId, aired };
 }
 
 async function publishOnce(f: TvHost, ingress: ReturnType<typeof tvIngress>, jobId: number, syncId: number) {
-  await dispatchUntil(f, ingress.services, () => [jobId, syncId].every(id => f.repo.getJobStatus(id) === "succeeded"));
-  expect(f.repo.listJobsByType("tv_acquire")).toMatchObject([{ id: jobId, status: "succeeded" }]);
+  await dispatchUntil(f, ingress.services, () => [jobId, syncId].every(id => f.repo.jobs.getJobStatus(id) === "succeeded"));
+  expect(f.repo.jobs.listJobsByType("tv_acquire")).toMatchObject([{ id: jobId, status: "succeeded" }]);
   expect(ingress.media.sourceAdds).toBe(1);
   expect(ingress.media.stats).toMatchObject({ snatches: 1, removals: 0 });
   expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisitions").values()).toEqual([[1]]);
@@ -146,7 +146,7 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
   await using f = await fixture();
   const ingress = tvIngress(f);
   using workerDb = openDatabase(f.db.filename);
-  const worker = new BooksRepo(workerDb);
+  const worker = testStores(workerDb);
   using owner = traceAdmissions(f, worker);
   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   using catalog = spyOn(configuredTvCatalog(f.settings), "resolve").mockImplementation(async () => {
@@ -159,10 +159,10 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
   await entered.promise;
   try {
     expect(f.db.inTransaction).toBe(false);
-    expect(await operationDispatcher({ ...f.context, repo: worker, ...ingress.services })()).toBe(true);
-    expect(worker.getJobStatus(syncId)).toBe("succeeded");
+    expect(await operationDispatcher({ ...f.context, db: worker.db, ...ingress.services })()).toBe(true);
+    expect(worker.jobs.getJobStatus(syncId)).toBe("succeeded");
     expect(f.repo.tv.requests()).toHaveLength(1);
-    expect(f.repo.listJobsByType("tv_acquire")).toMatchObject([{ status: "queued" }]);
+    expect(f.repo.jobs.listJobsByType("tv_acquire")).toMatchObject([{ status: "queued" }]);
   } finally { resume.resolve(); }
   const { request } = await pending;
   const { imported, jobId, attempt } = sharedClaims(f, ingress, request.requestId, request.targetId);
@@ -174,7 +174,7 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
   expect(request).toMatchObject({ requestedEpisodes: 3, futureEpisodes: 2, availableEpisodes: 0,
     acquisitions: [{ jobId, status: "queued", decision: null }] });
   expect(ingress.reads).toEqual([cursor]);
-  expect(f.repo.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor: through });
+  expect(f.repo.settings.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor: through });
   await publishOnce(f, ingress, jobId, syncId);
   for (const [token, requestId] of [["viewer", request.requestId], ["linked", imported]] as const)
     expect(await ingress.rpc("myRequest", token, { requestId })).toMatchObject({
@@ -206,10 +206,10 @@ async function interruptSync(withdraw: "viewer" | "linked") {
   } finally { resume.resolve(); }
   await expect(pending).rejects.toThrow("interrupted TV cursor");
   const [original] = f.repo.tv.requests(ingress.viewer.id);
-  const run = f.repo.getJobExecution(syncId)!.run_id;
+  const run = f.repo.jobs.getJobExecution(syncId)!.run_id;
   expect(f.repo.operations.get(run)?.failures).toBe(1);
   await f.reopen();
-  expect(f.repo.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor });
+  expect(f.repo.settings.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor });
   const { request } = await ingress.rpc("request", "viewer", selection);
   expect(request.requestId).toBe(original!.id);
   const { imported, jobId, attempt, aired } = sharedClaims(f, ingress, request.requestId, request.targetId);
@@ -219,7 +219,7 @@ async function interruptSync(withdraw: "viewer" | "linked") {
   const survivor = withdraw === "viewer" ? imported : request.requestId;
   expect(await ingress.rpc("withdraw", withdraw, { requestId: withdrawn })).toMatchObject({ request: { withdrawn: true } });
   expect(f.repo.tv.batchDemand(attempt)).toEqual(new Map([[aired, [survivor]]]));
-  expect(f.repo.getJobStatus(jobId)).toBe("queued");
+  expect(f.repo.jobs.getJobStatus(jobId)).toBe("queued");
   expect(ingress.media.sourceAdds).toBe(0);
   if (withdraw === "linked") {
     // Refresh may extend this origin's history, but the new aired episode
@@ -239,8 +239,8 @@ async function interruptSync(withdraw: "viewer" | "linked") {
     ["seerr", [imported], [2, 1], [2, 1]],
   ]);
   expect(ingress.reads).toEqual([cursor, cursor]);
-  expect(f.repo.getJobExecution(syncId)!.run_id).toBe(run);
-  expect(f.repo.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor: through });
+  expect(f.repo.jobs.getJobExecution(syncId)!.run_id).toBe(run);
+  expect(f.repo.settings.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor: through });
   expect(f.repo.tv.requestById(withdrawn)!.withdrawn_at).not.toBeNull();
   expect(f.repo.tv.origin(ingress.instance, 41)?.requestId).toBe(imported);
   expect(f.repo.tv.requestedEpisodes(imported).map(ep => ep.key)).toEqual(withdraw === "linked" ? [...season, "tvdb:7005"] : season);

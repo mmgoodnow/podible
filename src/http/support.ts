@@ -7,20 +7,24 @@ import {
 } from "../plex";
 import type { PlexJwk } from "../app-types";
 import { capturePlexOwnerCredential } from "../plex-owner";
-
-type BrowserLogin = Parameters<typeof capturePlexOwnerCredential>[0] & {
-  identity: Pick<IdentityStore, "deleteExpiredPlexLoginAttempts" | "createPlexLoginAttempt"
-    | "getPlexLoginAttempt" | "deletePlexLoginAttempt" | "listUsers" | "upsertUser" | "createSession">;
-};
+import type { AuthorizeApp, BrowserLogin, LoginResult } from "./login-contract";
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../db/job-store";
+import { identity as accounts, settings } from "../runtime/persistence/accounts";
 
 const pinLifetime = 15 * 60_000;
-type LoginResult = { kind: "error"; error: string } | { kind: "success"; sessionToken: string };
 
-export function bindBrowserLogin(source: BrowserLogin) {
-  const { identity } = source;
+export function bindBrowserLogin(db: Database, transaction: JobStore["transaction"]): BrowserLogin {
+  const identity = accounts(db);
+  const config = settings(db);
+  const getSettings = config.ensureSettings.bind(config);
+  const owner = {
+    transaction, getSettings, updateSettings: config.updateSettings.bind(config),
+    setJsonState: config.setJsonState.bind(config),
+  };
   return {
     async start(forward: (pinId: number) => string) {
-      const { auth } = source.getSettings();
+      const { auth } = getSettings();
       if (auth.mode !== "plex") return null;
       identity.deleteExpiredPlexLoginAttempts(new Date(Date.now() - pinLifetime).toISOString());
       const device = createEphemeralPlexIdentity(auth.plex.productName);
@@ -35,7 +39,7 @@ export function bindBrowserLogin(source: BrowserLogin) {
       return { pinId: pin.id, authUrl: buildPlexAuthUrl(device, pin.code, forward(pin.id)) };
     },
     async complete(pinId: number | null): Promise<LoginResult> {
-      const settings = source.getSettings();
+      const settings = getSettings();
       if (settings.auth.mode !== "plex") return { kind: "error", error: "Plex sign-in is not enabled." };
       if (pinId === null) return { kind: "error", error: "Missing or invalid Plex PIN id." };
       const { productName, ownerToken, machineId } = settings.auth.plex;
@@ -64,8 +68,8 @@ export function bindBrowserLogin(source: BrowserLogin) {
                   owner: user.id === (admin?.provider_user_id ?? ""), admin: known?.is_admin === 1,
                   checkAccess: ownerToken && machineId ? () => checkPlexUserAccess(settings, user.id) : null,
                   signIn(isAdmin: boolean) {
-                    return source.transaction(() => {
-                      if (isAdmin) capturePlexOwnerCredential(source, token, device);
+                    return transaction(() => {
+                      if (isAdmin) capturePlexOwnerCredential(owner, token, device);
                       const local = identity.upsertUser({
                         provider: "plex", providerUserId: user.id, username: user.username,
                         displayName: user.displayName, thumbUrl: user.thumbUrl, isAdmin,
@@ -156,7 +160,7 @@ type AppLogin = {
   identity: Pick<IdentityStore, "deleteExpiredAppLoginAttempts" | "getAppLoginAttempt" | "createAuthCode">;
 };
 
-export function bindAppLogin({ identity }: AppLogin) {
+export function bindAppLogin({ identity }: AppLogin): AuthorizeApp {
   return (id: string | undefined, userId: number | undefined, complete: boolean) => {
     identity.deleteExpiredAppLoginAttempts(new Date().toISOString());
     const attempt = id && identity.getAppLoginAttempt(id);
@@ -172,6 +176,6 @@ export function bindAppLogin({ identity }: AppLogin) {
   };
 }
 
-export function bindLogout({ identity }: { identity: Pick<IdentityStore, "deleteSession"> }) {
-  return (sessionId: number) => logout({ revokeCurrent: () => identity.deleteSession(sessionId) });
+export function bindLogout(deleteSession: IdentityStore["deleteSession"]) {
+  return (sessionId: number) => logout({ revokeCurrent: () => deleteSession(sessionId) });
 }

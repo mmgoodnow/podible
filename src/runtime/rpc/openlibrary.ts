@@ -1,19 +1,18 @@
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../../db/job-store";
+import { settings } from "../persistence/accounts";
+import { catalog as books } from "../persistence/books";
 import type { LibraryBook } from "../../app-types";
 import { findCovers, findWorks, setCover } from "../../application/openlibrary";
-import type { BookCatalog } from "../../library/book-catalog";
 import { downloadCover } from "../../library/covers";
 import { coverUrlFromId, findOpenLibraryCoverCandidates, searchOpenLibrary } from "../../library/openlibrary";
 import { openLibraryRouter } from "../../rpc/openlibrary-router";
-import { bindPrivate, type RpcServices } from "./binding";
+import { bindPrivate } from "./binding";
 
-type Sources = {
-  getSettings(): { libraryRoot: string };
-  catalog: Pick<BookCatalog, "bookIdsByOpenLibraryKey" | "getBook" | "updateBookMetadata">;
-};
-
-export function bindings(store: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const catalog = books(db, jobs);
+  const config = settings(db, jobs.writeFence(db));
   const { routes } = openLibraryRouter;
-  const { catalog } = store;
   return [
     bindPrivate(routes.search, findWorks, (_, { q, limit }) => ({
       input: { q, limit },
@@ -47,7 +46,7 @@ export function bindings(store: Sources, _services: RpcServices) {
           async download() {
             if (!book) throw new Error("Missing cover target");
             const url = coverUrlFromId(coverId);
-            coverPath = await downloadCover(store.getSettings().libraryRoot, book, url);
+            coverPath = await downloadCover(config.ensureSettings().libraryRoot, book, url);
             return coverPath ? url : null;
           },
           applyDownloaded() {

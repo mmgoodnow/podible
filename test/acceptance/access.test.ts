@@ -16,7 +16,7 @@ test("private requests reject unrelated viewers, stale ids and cross-site writes
     const admin=repo.identity.upsertUser({provider:"local",providerUserId:"operator",username:"operator",isAdmin:true});
     for(const [key,person] of [["owner",user],["other",second],["admin",admin],["app",second]] as const)
       repo.identity.createSession(person.id,hashSessionToken(key),null,key==="app"?"app":"browser");
-    const handle=createPodibleFetchHandler(repo,Date.now(),null,{itemServices:orderedAlbum(s.root)});
+    const handle=createPodibleFetchHandler(repo.db,Date.now(),null,{itemServices:orderedAlbum(s.root)});
     const call=async(key:string,method:string,params:object={},origin="https://library.invalid")=>{
       const headers=new Headers({"Content-Type":"application/json",origin});
       if(key==="app") headers.set("Authorization","Bearer app");

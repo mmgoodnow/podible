@@ -1,10 +1,11 @@
+import { forTorrentCache } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
 import bencode from "bencode";
 import { infoHashFromTorrentBytes, readTorrentAnnounces } from "../../src/media/torrent";
 import { rotateTrackerAnnounces } from "../../src/media/tracker-rotation";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 
 const old = "https://old.invalid/key/announce";
@@ -124,18 +125,18 @@ test("real fetches trigger durable reconciliation only after independent confirm
   const sample = (name: string) => bencode.encode({ announce: primary, "announce-list": newTiers, info: info(name) });
   const hash = infoHashFromTorrentBytes(oldBytes);
   const download = async (key: string, bytes: Uint8Array) => {
-    const repo = new BooksRepo(db);
-    return (await getOrFetchCachedTorrentBytes(repo, { provider, providerGuid: key, url: `https://indexer.invalid/${key}` },
+    const repo = testStores(db);
+    return (await getOrFetchCachedTorrentBytes(forTorrentCache(repo), { provider, providerGuid: key, url: `https://indexer.invalid/${key}` },
       { revalidate: true, fetchBytes: async () => bytes })).bytes;
   };
   // An existing cache row from before the feature is also valid baseline evidence.
-  new BooksRepo(db).registrationCache.put({ key: "pg:automatic:original", provider, providerGuid: "original",
+  testStores(db).registrationCache.put({ key: "pg:automatic:original", provider, providerGuid: "original",
     url: "https://indexer.invalid/original", infoHash: hash, torrentBytes: oldBytes });
   await download("original", sample("first"));
   await download("mirror", sample("first"));
-  expect(new BooksRepo(db).trackerAnnounces.pendingProvider()).toBeNull();
+  expect(testStores(db).trackerAnnounces.pendingProvider()).toBeNull();
   await download("independent", sample("second"));
-  const state = () => new BooksRepo(db).trackerAnnounces;
+  const state = () => testStores(db).trackerAnnounces;
   expect(state().pendingProvider()).toBe(provider);
   expect(state().currentMetainfo(provider, oldBytes)).toEqual(oldBytes);
   new TorrentRecordsRepo(db).reserve({ clientId: "client", nativeId: hash },

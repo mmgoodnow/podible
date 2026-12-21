@@ -1,13 +1,21 @@
 import { acquisitionStreams } from "../../application/acquisition-streams";
 import type { SessionWithUserRow } from "../../app-types";
-import type { IdentityStore } from "../../db/identity-store";
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../../db/job-store";
+import { identity as accounts, settings } from "../persistence/accounts";
+import { catalog as books } from "../persistence/books";
+import { movies as film, tv as shows } from "../persistence/video";
+import { downloadBindings } from "./book-inputs";
 import { canWatchTransfer, transferSamples } from "../acquisition-transfer";
 import { transferScope, type AcquisitionTransferScope } from "../acquisition-transfer-contracts";
 import type { RpcServices } from "./binding";
 import { rpcInvoker } from "./invoker";
 
 type WatchReads = Parameters<typeof canWatchTransfer>[0];
-function bindWatchReads({ catalog, movies, tv }: WatchReads): WatchReads {
+export function bindWatchReads(db: Database, jobs: JobStore): WatchReads {
+  const catalog = books(db, jobs);
+  const movies = film(db);
+  const tv = shows(db);
   return {
     catalog: { getBookRow: catalog.getBookRow.bind(catalog), claims: catalog.claims.bind(catalog) },
     movies: { requestById: movies.requestById.bind(movies) },
@@ -17,29 +25,27 @@ function bindWatchReads({ catalog, movies, tv }: WatchReads): WatchReads {
 
 // transferSamples coalesces concurrent provider reads by the identity of this binding.
 type SampleReads = Parameters<typeof transferSamples>[0];
-function bindSampleReads(store: SampleReads): SampleReads {
-  const { bookReleases, bookTorrents, releaseHealth, movies, tv } = store;
+function bindSampleReads(db: Database, jobs: JobStore): SampleReads {
+  const config = settings(db);
+  const movies = film(db);
+  const tv = shows(db);
   return {
-    activeBookDownloads: store.activeBookDownloads.bind(store),
-    getJobStatus: store.getJobStatus.bind(store),
-    getJobStatuses: store.getJobStatuses.bind(store),
-    readSettings: store.readSettings.bind(store),
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-    bookTorrents: { get: bookTorrents.get.bind(bookTorrents), members: bookTorrents.members.bind(bookTorrents) },
-    releaseHealth: { assertEligible: releaseHealth.assertEligible.bind(releaseHealth) },
+    ...downloadBindings(db),
+    activeBookDownloads: jobs.activeBookDownloads.bind(jobs),
+    getJobStatus: jobs.getJobStatus.bind(jobs),
+    getJobStatuses: jobs.getJobStatuses.bind(jobs),
+    readSettings: config.readSettings.bind(config),
     movies: { requestById: movies.requestById.bind(movies), latestAcquisition: movies.latestAcquisition.bind(movies),
       latestTransferStage: movies.latestTransferStage.bind(movies), downloads: movies.downloads.bind(movies) },
     tv: { showDownloadingAcquisitions: tv.showDownloadingAcquisitions.bind(tv), downloadBindings: tv.downloadBindings.bind(tv) },
   };
 }
 
-type Sources = WatchReads & SampleReads & { identity: Pick<IdentityStore, "getSessionByTokenHash"> };
-
-export function bindStreams(source: Sources, services: RpcServices) {
-  const grants = bindWatchReads(source);
-  const reads = bindSampleReads(source);
-  const { identity } = source;
-  const { acquisitionEvents, acquisitionTransmission, bookTorrentClient } = services;
+export function bindStreams(db: Database, jobs: JobStore, acquisitionEvents?: RpcServices["acquisitionEvents"],
+  acquisitionTransmission?: RpcServices["acquisitionTransmission"], bookTorrentClient?: RpcServices["bookTorrentClient"]) {
+  const grants = bindWatchReads(db, jobs);
+  const reads = bindSampleReads(db, jobs);
+  const identity = accounts(db);
 
   // Pin the original identity, never the request or a renewable session row.
   function watchSession({ id, user_id, token_hash }: SessionWithUserRow) {

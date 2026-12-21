@@ -3,27 +3,20 @@ import { Hono } from "hono";
 import { buildJsonFeed, buildRssFeed } from "../library/feed";
 import { requireAuthenticatedRequest, type HttpEnv } from "./middleware";
 
-type FeedSource = Parameters<typeof buildRssFeed>[1] & {
-  getSettings(): { feed: { title: string; author: string } };
-};
-
-export function bindFeed(source: FeedSource) {
-  const { assets, catalog } = source;
+export function bindFeed({ assets, catalog }: Parameters<typeof buildRssFeed>[1],
+  metadata: () => { title: string; author: string }) {
   const reads = {
     assets: {
       editions(bookId: number) {
         const { audio } = assets.editions(bookId);
         return { audio: audio && { manifestation: audio.manifestation, containers: audio.containers } };
       },
-      getAssetFiles: assets.getAssetFiles.bind(assets),
+      getAssetFiles: assets.getAssetFiles,
     },
-    catalog: {
-      listAllBooks: catalog.listAllBooks.bind(catalog),
-      getBookRow: catalog.getBookRow.bind(catalog),
-    },
+    catalog,
   };
   return (request: Request, format: "rss" | "json") => {
-    const { title, author } = source.getSettings().feed;
+    const { title, author } = metadata();
     const build = format === "rss" ? buildRssFeed : buildJsonFeed;
     return build(request, reads, title, author);
   };

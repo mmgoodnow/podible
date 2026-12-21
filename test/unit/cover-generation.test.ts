@@ -1,3 +1,4 @@
+import { forBindCoverQueue, forWatermarkLegacyGeneratedCovers } from "../fixtures/inputs";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -13,12 +14,12 @@ import {
   watermarkLegacyGeneratedCovers,
 } from "../../src/library/cover-generation";
 import { bindCoverQueue } from "../../src/library/hydration-source";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 
-function setupRepo(): { db: Database; repo: BooksRepo } {
+function setupRepo(): { db: Database; repo: TestStores } {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   return { db, repo };
 }
 
@@ -52,24 +53,24 @@ describe("generated cover art", () => {
     try {
       const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
 
-      expect(queueMissingCoverGeneration(bindCoverQueue(repo, book.id))).toBeNull();
+      expect(queueMissingCoverGeneration(bindCoverQueue(forBindCoverQueue(repo), book.id))).toBeNull();
 
-      repo.updateSettings({
-        ...repo.getSettings(),
+      repo.settings.updateSettings({
+        ...repo.settings.ensureSettings(),
         agents: {
-          ...repo.getSettings().agents,
+          ...repo.settings.ensureSettings().agents,
           apiKey: "test-key",
         },
       });
 
-      const first = queueMissingCoverGeneration(bindCoverQueue(repo, book.id));
-      const second = queueMissingCoverGeneration(bindCoverQueue(repo, book.id));
+      const first = queueMissingCoverGeneration(bindCoverQueue(forBindCoverQueue(repo), book.id));
+      const second = queueMissingCoverGeneration(bindCoverQueue(forBindCoverQueue(repo), book.id));
       expect(first?.type).toBe("cover_generation");
       expect(second?.id).toBe(first?.id);
-      expect(repo.listJobsByType("cover_generation")).toHaveLength(1);
+      expect(repo.jobs.listJobsByType("cover_generation")).toHaveLength(1);
 
       repo.catalog.updateBookMetadata(book.id, { coverPath: "/tmp/cover.jpg" });
-      expect(queueMissingCoverGeneration(bindCoverQueue(repo, book.id))).toBeNull();
+      expect(queueMissingCoverGeneration(bindCoverQueue(forBindCoverQueue(repo), book.id))).toBeNull();
     } finally {
       db.close();
     }
@@ -95,13 +96,13 @@ describe("generated cover art", () => {
       await writeFile(legacyPath, createSolidPpm(320, 480));
       repo.catalog.updateBookMetadata(book.id, { coverPath: legacyPath });
 
-      expect(await watermarkLegacyGeneratedCovers(repo)).toEqual({ updated: 1, failed: 0 });
+      expect(await watermarkLegacyGeneratedCovers(forWatermarkLegacyGeneratedCovers(repo))).toEqual({ updated: 1, failed: 0 });
 
       const updatedPath = repo.catalog.getBookRow(book.id)?.cover_path;
       expect(path.basename(updatedPath ?? "")).toBe("cover.generated.ai.jpg");
       expect((await readFile(updatedPath!)).subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))).toBe(true);
       await expect(stat(legacyPath)).rejects.toThrow();
-      expect(await watermarkLegacyGeneratedCovers(repo)).toEqual({ updated: 0, failed: 0 });
+      expect(await watermarkLegacyGeneratedCovers(forWatermarkLegacyGeneratedCovers(repo))).toEqual({ updated: 0, failed: 0 });
     } finally {
       db.close();
       await rm(root, { recursive: true, force: true });

@@ -7,7 +7,7 @@ import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { movieRequestViewSchema } from "../../src/movies/contracts";
 import { tvRouter } from "../../src/rpc/tv-router";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -18,18 +18,18 @@ function setup(db: Database, root: string) {
   expect(db.query("SELECT name,type FROM sqlite_schema WHERE name IN ('tv_requests','tv_request_episodes') ORDER BY name").all())
     .toEqual([]);
 
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.tv.managedRoot = root;
   settings.tv.plexViewPath = "/server/tv";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer", isAdmin: false });
   const token = hashSessionToken("viewer");
   repo.identity.createSession(user.id, token, null, "browser");
   const fixture = fixtureTvCatalog();
   const requestSeason = (viewer = "viewer") => rpcContext(repo, viewer, { providers: { tv: fixture } })
     .execute(tvRouter.routes.request, { tmdbId: 70, seasonNumbers: [1] });
-  const handler = createPodibleFetchHandler(repo, Date.now(), null);
+  const handler = createPodibleFetchHandler(repo.db, Date.now(), null);
   async function rpc(method: "myRequest" | "withdraw", requestId: number, viewer = "viewer") {
     const response = await handler(new Request("http://localhost/rpc", {
       method: "POST", headers: { cookie: "podible_session=" + viewer, "Content-Type": "application/json" },
@@ -89,7 +89,7 @@ test("TV request through publication and renewal shares one catalog with movie a
 
     const { services, addOffer, stats } = createFixtureMovieServices(root);
     addOffer("S01E01", 1280);
-    const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), tvServices: {
+    const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), tvServices: {
       ...services,
       search: () => services.search(fixtureMovie),
       library: { scan: () => services.library.scan(),
@@ -106,11 +106,11 @@ test("TV request through publication and renewal shares one catalog with movie a
     } });
     const jobId = request.acquisitions[0]!.jobId!;
     const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && repo.getJobStatus(jobId) === "queued") {
+    while (Date.now() < deadline && repo.jobs.getJobStatus(jobId) === "queued") {
       repo.operations.signalTransfers();
       if (!await tick()) await Bun.sleep(5);
     }
-    expect(repo.getJob(jobId)).toMatchObject({ status: "succeeded" });
+    expect(repo.jobs.getJob(jobId)).toMatchObject({ status: "succeeded" });
     expect(stats.snatches).toBe(1);
     expect(db.query(`SELECT count(*) FROM lifecycle_acquisition_transfers t
       JOIN lifecycle_transfer_files f ON t.transfer_id=f.transfer_id`).values()).toEqual([[1]]);
@@ -133,24 +133,24 @@ test("TV request through publication and renewal shares one catalog with movie a
 
     const movie = createFixtureMovieServices(root);
     movie.addOffer("film", 1280);
-    const settings = repo.getSettings();
+    const settings = repo.settings.ensureSettings();
     settings.movies.managedRoot = root;
     settings.movies.plexViewPath = "/server/movies";
-    repo.updateSettings(settings);
-    const handler = createPodibleFetchHandler(repo, Date.now(), null, { movieServices: movie.services });
+    repo.settings.updateSettings(settings);
+    const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { movieServices: movie.services });
     const response = await handler(new Request("http://localhost/rpc", {
       method: "POST", headers: { cookie: "podible_session=viewer", "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "movies.request", params: { tmdbId: fixtureMovie.tmdbId } }),
     }));
     const body = await response.json() as { result: { request: unknown } };
     const film = movieRequestViewSchema.parse(body.result.request);
-    const dispatch = operationDispatcher({ repo, getSettings: () => repo.getSettings(), movieServices: movie.services });
+    const dispatch = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: movie.services });
     const until = Date.now() + 5000;
-    while (Date.now() < until && repo.getJobStatus(film.job!.id) === "queued") {
+    while (Date.now() < until && repo.jobs.getJobStatus(film.job!.id) === "queued") {
       repo.operations.signalTransfers();
       if (!await dispatch()) await Bun.sleep(5);
     }
-    expect(repo.getJobStatus(film.job!.id)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(film.job!.id)).toBe("succeeded");
     const available = () => db.query(`SELECT DISTINCT p.item_id FROM lifecycle_publications p
       JOIN lifecycle_demands d USING(item_id)
       JOIN lifecycle_file_sources f USING(item_id,version_id)
@@ -179,14 +179,14 @@ test("Seerr extends the original TV demand without renewing a withdrawn request"
     const { repo, user, fixture, rpc, seasonIds, checkDemand } = setup(db, "");
     const entry = fixture.entry();
     const approve = (key: string) => repo.tv.recordSelection({
-      userId: user.id, entry, policy: repo.getSettings().movies.qualityPolicy, episodeKeys: [key],
+      userId: user.id, entry, policy: repo.settings.ensureSettings().movies.qualityPolicy, episodeKeys: [key],
       origin: { instance: "fixture", externalRequestId: 42, source: { key } },
     });
     const { requestId, targetId, entryId } = approve("tvdb:7001");
     const ids = seasonIds(entryId);
     const original = repo.tv.requestById(requestId)!;
     const origin = repo.tv.origin("fixture", 42, entryId);
-    expect(() => repo.transaction(() => {
+    expect(() => repo.jobs.transaction(() => {
       approve("tvdb:7002");
       throw new Error("Abort import");
     })).toThrow("Abort import");

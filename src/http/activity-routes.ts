@@ -1,10 +1,9 @@
 import { Hono, type Handler } from "hono";
-import { bindLibraryRefresh, refreshLibrary, type LibraryRefreshStore } from "../application/library-refresh";
+import { refreshLibrary } from "../application/library-refresh";
 import { validMutationOrigin } from "../rpc/framework";
 import { requireAdminSession, requireAuthenticatedPageSession, type HttpEnv } from "./middleware";
 
-export function refreshAction(store: LibraryRefreshStore): Handler<HttpEnv> {
-  const access = bindLibraryRefresh(store);
+export function refreshAction(access: Parameters<typeof refreshLibrary>[0]): Handler<HttpEnv> {
   return c => {
     if (!validMutationOrigin(c.req.raw)) return c.text("Forbidden", 403);
     const { jobId } = refreshLibrary(access);
@@ -12,10 +11,10 @@ export function refreshAction(store: LibraryRefreshStore): Handler<HttpEnv> {
   };
 }
 
-export function createActivityRoutes(repo: LibraryRefreshStore): Hono<HttpEnv> {
+export function createActivityRoutes(refresh: Parameters<typeof refreshLibrary>[0]): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", requireAuthenticatedPageSession);
   app.get("/", (c) => c.redirect("/", 303));
-  app.post("/refresh", requireAdminSession, refreshAction(repo));
+  app.post("/refresh", requireAdminSession, refreshAction(refresh));
   return app;
 }

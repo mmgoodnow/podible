@@ -1,3 +1,4 @@
+import { forStateWrite } from "../fixtures/inputs";
 import { runCleanup } from "../fixtures/maintenance-turn";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
@@ -6,7 +7,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { TvRetentionService } from "../../src/media/tv-retention";
 import type { TvRetentionAdapters } from "../../src/media/tv-retention";
@@ -17,15 +18,15 @@ import type { RetentionDisk } from "../../src/media/retention-policy-types";
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pressure-")));
   const db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db), settings = repo.ensureSettings();
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/fixture/tv"; settings.tv.plexSectionId = "3";
-  repo.updateSettings(settings); await prepareVideoStorage(repo, path.join(root, "objects"));
+  repo.settings.updateSettings(settings); await prepareVideoStorage(forStateWrite(repo), path.join(root, "objects"));
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "pressure", username: "pressure", isAdmin: true });
   for (let number = 1; number <= 4; number++) {
     pressureSeason(repo, user, number);
   }
   const pressure = (tv: TvRetentionAdapters, observe?: Parameters<typeof runCleanup>[4]) =>
-    runCleanup(repo, repo.createJob({ type: "retention_cleanup" }).id, {}, tv, observe);
+    runCleanup(repo, repo.jobs.createJob({ type: "retention_cleanup" }).id, {}, tv, observe);
   const disk = (available: number | null): RetentionDisk => ({ state: available === null ? "unknown" : "known", filesystem: "fixture", device: "1",
     totalBytes: 100 * 1024 ** 3, availableBytes: available, observedAt: new Date().toISOString(), reason: "Fixture space" });
   return { db, root, repo, settings, pressure, disk, async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
@@ -58,13 +59,13 @@ test("TV pressure scans bounded whole targets, ranks low plays/old watch, and re
     await f.pressure({ observeDisk: async () => f.disk(1) });
     expect(audit.mock.calls.map(([scope]) => scope.targetId)).toEqual([1, 2, 3]);
     expect(evict.mock.calls[0]![0].targetId).toBe(3);
-    expect(f.repo.getJsonState("tv-retention-pressure-cursor")).toMatchObject({ targetId: 3 });
-    evict.mockClear(); f.repo.setJsonState("tv-retention-pressure-cursor", 0);
+    expect(f.repo.settings.getJsonState("tv-retention-pressure-cursor")).toMatchObject({ targetId: 3 });
+    evict.mockClear(); f.repo.settings.setJsonState("tv-retention-pressure-cursor", 0);
     let reads = 0;
     await f.pressure({ observeDisk: async () => f.disk(++reads === 3 ? 100 * 1024 ** 3 : 1) });
     expect(reads).toBe(3);
     expect(evict).not.toHaveBeenCalled();
-    f.repo.setJsonState("tv-retention-pressure-cursor", 0);
+    f.repo.settings.setJsonState("tv-retention-pressure-cursor", 0);
     const mount = path.join(f.root, "objects", ".podible-content.json"); await fs.unlink(mount);
     audit.mockClear();
     await f.pressure({ observeDisk: async () => { throw new Error("Missing mount must short circuit"); } });

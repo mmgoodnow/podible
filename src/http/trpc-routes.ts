@@ -3,7 +3,7 @@ import { TRPCError } from "@trpc/server";
 import { Hono } from "hono";
 import { validMutationOrigin } from "../rpc/framework";
 
-import type { RpcDispatcher } from "../runtime/rpc/dispatch";
+import type { RpcDispatcher } from "./rpc-context";
 import { appRouter } from "../trpc";
 import type { HttpEnv } from "./middleware";
 

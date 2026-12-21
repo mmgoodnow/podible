@@ -4,13 +4,13 @@ import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { storesForJobs, testStores, type TestStores } from "../fixtures/stores";
 import { buildLibraryPlayback } from "../../src/application/playback";
 
-function setupRepo(): { db: Database; repo: BooksRepo } {
+function setupRepo(): { db: Database; repo: TestStores } {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   return { db, repo };
 }
 
@@ -19,15 +19,15 @@ describe("books repo", () => {
     const { db, repo } = setupRepo();
     try {
       const book = repo.catalog.createBook({title:"Active", author:"Test"});
-      const job = repo.createJob({type:"acquire", bookId:book.id});
-      const run = repo.getJobExecution(job.id)!.run_id;
+      const job = repo.jobs.createJob({type:"acquire", bookId:book.id});
+      const run = repo.jobs.getJobExecution(job.id)!.run_id;
       db.query("UPDATE operations SET status=?, lease=? WHERE id=?").run(status, status === "running" ? "lease" : null, run);
       if (status === "running") {
         expect(() => repo.catalog.deleteBook(book.id)).toThrow("still updating");
-        expect(new BooksRepo(db).getJobExecution(job.id)?.run_id).toBe(run);
+        expect(testStores(db).jobs.getJobExecution(job.id)?.run_id).toBe(run);
       } else {
         expect(repo.catalog.deleteBook(book.id)).toBe(true);
-        expect(new BooksRepo(db).operations.get(run)?.status).toBe("cancelled");
+        expect(testStores(db).operations.get(run)?.status).toBe("cancelled");
       }
     } finally { db.close(); }
   });
@@ -35,12 +35,12 @@ describe("books repo", () => {
     const { db, repo } = setupRepo();
     try {
       let owned = true;
-      const { identity, catalog, assets } = repo.forExecution(() => { if (!owned) throw new Error("lease lost"); });
+      const { identity, catalog, assets } = storesForJobs(repo.db, repo.jobs.guarded(() => { if (!owned) throw new Error("lease lost"); }));
       const person = { provider: "local" as const, providerUserId: "fixture", username: "fixture" };
       const title = { title: "Test", author: "Author" };
       const book = catalog.createBook(title);
       const edition = { bookId: book.id, kind: "audio" as const };
-      expect(() => repo.transaction(() => {
+      expect(() => repo.jobs.transaction(() => {
         identity.upsertUser(person);
         catalog.updateBookMetadata(book.id, { description: "uncommitted" });
         assets.addManifestation(edition);
@@ -62,13 +62,13 @@ describe("books repo", () => {
     try {
       const book = repo.catalog.createBook({ title: "Work", author: "Author" });
       let owned = true;
-      const releases = repo.forExecution(() => { if (!owned) throw new Error("lease lost"); }).bookReleases;
+      const releases = storesForJobs(repo.db, repo.jobs.guarded(() => { if (!owned) throw new Error("lease lost"); })).bookReleases;
       const input = { bookId: book.id, provider: "source", providerGuid: "guid", title: "Work",
         mediaType: "audio" as const, infoHash: "A".repeat(40), url: "fixture" };
       const row = releases.create(input);
       expect(releases.byInfoHash(" " + input.infoHash.toLowerCase())).toEqual(row);
       expect(releases.byProviderGuid(input.provider, "guid")).toEqual(row);
-      expect(() => repo.transaction(() => {
+      expect(() => repo.jobs.transaction(() => {
         releases.setStatus(row.id, "downloaded");
         expect(repo.bookReleases.downloadedWithoutAssets()).toHaveLength(1);
         throw new Error("rollback");
@@ -83,7 +83,7 @@ describe("books repo", () => {
   test("creates and updates settings", () => {
     const { db, repo } = setupRepo();
 
-    const initial = repo.ensureSettings();
+    const initial = repo.settings.ensureSettings();
     expect(initial.auth.mode).toBe("plex");
     expect(initial.auth.appRedirectURIs).toEqual([]);
     expect(initial).not.toHaveProperty("recovery");
@@ -104,12 +104,12 @@ describe("books repo", () => {
         }
       }
     };
-    const saved = repo.updateSettings(next);
+    const saved = repo.settings.updateSettings(next);
     expect(saved.libraryRoot).toBe("/tmp/library");
     expect(saved.auth.mode).toBe("plex");
     expect(saved.notifications.pushover.enabled).toBe(true);
 
-    const fetched = repo.getSettings();
+    const fetched = repo.settings.ensureSettings();
     expect(fetched.libraryRoot).toBe("/tmp/library");
     expect(fetched.auth.mode).toBe("plex");
     expect(fetched).not.toHaveProperty("recovery");
@@ -121,12 +121,12 @@ describe("books repo", () => {
   test("execution outbox preserves running state and stable public IDs", () => {
     const { db, repo } = setupRepo();
 
-    const running = seedJob(repo, { type: "acquire", status: "running" });
-    const first = repo.createJob({ type: "import", status: "queued" });
-    const second = repo.createJob({ type: "import", status: "queued" });
+    const running = seedJob(repo.jobs, { type: "acquire", status: "running" });
+    const first = repo.jobs.createJob({ type: "import", status: "queued" });
+    const second = repo.jobs.createJob({ type: "import", status: "queued" });
 
-    expect(repo.listExecutionJobs().map((job) => job.id)).toEqual([running.id, first.id, second.id]);
-    expect(repo.getJob(running.id)?.status).toBe("running");
+    expect(repo.jobs.listExecutionJobs().map((job) => job.id)).toEqual([running.id, first.id, second.id]);
+    expect(repo.jobs.getJob(running.id)?.status).toBe("running");
 
     db.close();
   });
@@ -193,9 +193,9 @@ describe("books repo", () => {
 
   test("stores and loads json app state through the main repo", () => {
     const { db, repo } = setupRepo();
-    repo.setJsonState("probe_cache_v1", [{ file: "/tmp/a.mp3", mtimeMs: 123, data: null, error: "boom" }]);
+    repo.settings.setJsonState("probe_cache_v1", [{ file: "/tmp/a.mp3", mtimeMs: 123, data: null, error: "boom" }]);
     expect(
-      repo.getJsonState<Array<{ file: string; mtimeMs: number; data: null; error: string }>>("probe_cache_v1")
+      repo.settings.getJsonState<Array<{ file: string; mtimeMs: number; data: null; error: string }>>("probe_cache_v1")
     ).toEqual([{ file: "/tmp/a.mp3", mtimeMs: 123, data: null, error: "boom" }]);
     db.close();
   });
@@ -207,19 +207,19 @@ describe("books repo", () => {
     const infoHash = "a".repeat(40);
     const release = repo.bookReleases.create({bookId:book.id,mediaType:"audio",title:"Retry",provider:"mock",
       infoHash,url:"https://example.invalid/retry",status:"downloading"});
-    const job = repo.createJob({type:"import",bookId:book.id,releaseId:release.id,payload:{infoHash}});
-    setJob(repo, job.id, {
+    const job = repo.jobs.createJob({type:"import",bookId:book.id,releaseId:release.id,payload:{infoHash}});
+    setJob(repo.jobs, job.id, {
         status: "failed" as const, error: "temporary socket error", attempt_count: 1,
         next_run_at: null, updated_at: job.updated_at,
       });
 
-    const rescheduled = repo.retryJob(job.id);
+    const rescheduled = repo.jobs.retryJob(job.id);
     expect(rescheduled.status).toBe("queued");
     expect(rescheduled.error).toBeNull();
     expect(JSON.parse(rescheduled.payload_json ?? "{}").infoHash).toBe(infoHash);
-    repo.retryJob(job.id);
-    expect(repo.pendingJobs()).toMatchObject([{ id: job.id }]);
-    expect(repo.pendingJobs()).toHaveLength(1);
+    repo.jobs.retryJob(job.id);
+    expect(repo.jobs.pendingJobs()).toMatchObject([{ id: job.id }]);
+    expect(repo.jobs.pendingJobs()).toHaveLength(1);
 
     db.close();
   });
@@ -390,7 +390,7 @@ describe("books repo", () => {
     });
     repo.catalog.updateBookMetadata(book1.id, { coverPath: "/tmp/cover-shared.jpg" });
     repo.catalog.updateBookMetadata(book2.id, { coverPath: "/tmp/cover-shared.jpg" });
-    const linkedJob = repo.createJob({ type: "import", releaseId: release.id, bookId: book1.id });
+    const linkedJob = repo.jobs.createJob({ type: "import", releaseId: release.id, bookId: book1.id });
 
     const artifacts = repo.catalog.getBookDeleteArtifacts(book1.id);
     expect(artifacts.assetPaths).toContain("/tmp/book-one-only.mp3");
@@ -403,7 +403,7 @@ describe("books repo", () => {
     expect(repo.catalog.getBookDeleteArtifacts(book2.id).coverPath).toBe("/tmp/cover-shared.jpg");
     expect(repo.catalog.getBook(book1.id)).toBeNull();
     expect(repo.bookReleases.get(release.id)).toBeNull();
-    expect(repo.getJob(linkedJob.id)).toBeNull();
+    expect(repo.jobs.getJob(linkedJob.id)).toBeNull();
     expect(repo.assets.listAssetsByBook(book1.id)).toEqual([]);
 
     db.close();
@@ -557,7 +557,7 @@ describe("books repo", () => {
     });
     repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:"/tmp",rootToken:crypto.randomUUID()});
     repo.bookTorrents.attach(release.info_hash,release.id);
-    repo.createJob({
+    repo.jobs.createJob({
       type: "import",
       bookId: book.id,
       releaseId: release.id,

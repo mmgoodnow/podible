@@ -1,10 +1,11 @@
+import { forMovieAdmission, forMovieRequestView } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import {
   queueMovieAcquisition,
   movieRequestView,
@@ -22,13 +23,13 @@ test("an actual failed RSS download can trigger bounded recovery search, never a
   );
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db),
-    settings = repo.ensureSettings();
+  const repo = testStores(db),
+    settings = repo.settings.ensureSettings();
   Object.assign(settings.movies, {
     managedRoot: root,
     plexViewPath: "/fixture/movies",
   });
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "fixture",
@@ -63,7 +64,7 @@ test("an actual failed RSS download can trigger bounded recovery search, never a
   };
   try {
     const acquisition = queueMovieAcquisition(
-      repo,
+      forMovieAdmission(repo),
       request.targetId,
       "initial",
       undefined,
@@ -71,18 +72,18 @@ test("an actual failed RSS download can trigger bounded recovery search, never a
     ).acquisition;
     await acquireMovie(
       {
-        repo,
-        getSettings: () => repo.getSettings(),
+        db: repo.db,
+        getSettings: () => repo.settings.ensureSettings(),
         movieServices: fixture.services,
       },
-      repo.getJob(acquisition.job_id!)!,
+      repo.jobs.getJob(acquisition.job_id!)!,
       fixture.services,
     );
     expect(searches).toBe(1);
     expect(fixture.stats.snatches).toBe(2);
     expect(fixture.stats.quiesces).toBe(1);
     expect(fixture.stats.removals).toBe(0);
-    expect(movieRequestView(repo, request.requestId).available).toBe(true);
+    expect(movieRequestView(forMovieRequestView(repo), request.requestId).available).toBe(true);
     expect(
       repo.movies
         .events(request.targetId)

@@ -1,8 +1,9 @@
+import { forMovieAdmission, forStateRead } from "../fixtures/inputs";
 import { expect,test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { WorkerHost } from "../fixtures/native-worker";
-import type { BooksRepo } from "../../src/repo";
+import type { TestStores } from "../fixtures/stores";
 import { readRetirementEvidence } from "../../src/media/torrent-retirement-evidence";
 import { retirementFixture } from "../fixtures/torrent-retirement";
 import { packFixture } from "../fixtures/pack-retirement";
@@ -11,11 +12,11 @@ import { fixture } from "../fixtures/pressure";
 import { fixtureMovie,createFixtureMovieServices } from "../fixtures/movie-services";
 import { queueMovieAcquisition } from "../../src/movies/service";
 
-function maintenance(repo:BooksRepo,adapters:WorkerHost["stewardshipAdapters"]) {
-  return async (job: { id: number } = repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1}))=>{
-    const tick=operationDispatcher({repo,getSettings:()=>repo.getSettings(),stewardshipAdapters:adapters});
-    for(let i=0;i<5 && repo.getJobStatus(job.id)==="queued";i++) await tick();
-    expect(repo.getJob(job.id)?.status).toBe("succeeded");
+function maintenance(repo:TestStores,adapters:WorkerHost["stewardshipAdapters"]) {
+  return async (job: { id: number } = repo.jobs.createJob({type:"torrent_stewardship_collect",maxAttempts:1}))=>{
+    const tick=operationDispatcher({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),stewardshipAdapters:adapters});
+    for(let i=0;i<5 && repo.jobs.getJobStatus(job.id)==="queued";i++) await tick();
+    expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   };
 }
 
@@ -24,10 +25,10 @@ test("a finished test drops demand before seed time and a real request adopts it
   const {services,stats,addOffer}=createFixtureMovieServices(f.settings.movies.managedRoot);
   const offer=addOffer("temporary",1920);
   const request=()=>f.repo.movies.request(f.user.id,fixtureMovie,f.settings.movies.qualityPolicy);
-  const first=f.repo.transaction(()=>{
+  const first=f.repo.jobs.transaction(()=>{
     const item=request();
     f.repo.testRequests.mark("movie",item.targetId,item.requestId,f.user.id);
-    queueMovieAcquisition(f.repo,item.targetId,"initial");
+    queueMovieAcquisition(forMovieAdmission(f.repo),item.targetId,"initial");
     return item;
   });
   const tick=operationDispatcher({...f.context,movieServices:services});
@@ -127,7 +128,7 @@ test("maintenance reconciles lost orphan removal after independent tracker obser
       expect(f.removeCount()).toBe(i===4?1:0);
       if (i<4) await run(); // Alternating screen inventory page
     }
-    expect(readRetirementEvidence(f.repo,f.binding.key)?.samples).toHaveLength(3);
+    expect(readRetirementEvidence(forStateRead(f.repo),f.binding.key)?.samples).toHaveLength(3);
     expect(f.service.pending()).toHaveLength(1);
     const reads = f.readCount();
     await run();

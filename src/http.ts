@@ -1,3 +1,13 @@
+import type { Database } from "bun:sqlite";
+import { defaultSettings } from "@podible/application/settings";
+import { bindLibraryRefresh } from "./application/library-refresh";
+import { bindPlexSelection } from "./application/plex-selection";
+import { receiveRelease, type ReleaseIntake } from "./application/release-intake";
+import { identity, settings } from "./runtime/persistence/accounts";
+import { assets, catalog, chapters } from "./runtime/persistence/books";
+import { itemJobs, operations, startJobs } from "./runtime/persistence/jobs";
+import { activityReads } from "./runtime/persistence/queries";
+import { releaseInbox, transferMetrics } from "./runtime/persistence/transfers";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
@@ -30,32 +40,16 @@ import { createSpaRoutes } from "./http/spa-routes";
 import { createActivityRoutes } from "./http/activity-routes";
 import { bindMetrics, createMetricsRoutes } from "./http/metrics-routes";
 import { createAutobrrRoutes } from "./http/autobrr-routes";
-import { AUTOBRR_WEBHOOK_PATH, type AutobrrConfig } from "./media/autobrr";
+import { AUTOBRR_WEBHOOK_PATH, parseAutobrrRelease, type AutobrrConfig } from "./media/autobrr";
+import { enqueueReleaseMatches } from "./media/enqueue-release-matches";
 import { createRpcDispatcher, type RpcProviders } from "./runtime/rpc/dispatch";
 import type { RpcServices } from "./runtime/rpc/binding";
 import { AcquisitionEvents } from "./runtime/acquisition-events";
 import { linkedFamilies } from "./media/formats";
 import { bindCatalogs } from "./runtime/family-host";
 
-type HttpStores = Parameters<typeof createRequestContextMiddleware>[0]
-  & Parameters<typeof bindBrowserLogin>[0]
-  & Parameters<typeof bindLogout>[0]
-  & Parameters<typeof bindAppLogin>[0]
-  & Parameters<typeof createActivityRoutes>[0]
-  & Parameters<typeof createAdminRoutes>[0]
-  & Parameters<typeof createRpcDispatcher>[0]
-  & Parameters<typeof bindMetrics>[0]
-  & Parameters<typeof createAutobrrRoutes>[0]
-  & Parameters<typeof bindAssetIndex>[0]
-  & Parameters<typeof bindStream>[0]
-  & Parameters<typeof bindChapters>[0]
-  & Parameters<typeof bindTranscript>[0]
-  & Parameters<typeof createCoverRoutes>[0]
-  & Parameters<typeof bindEbook>[0]
-  & Parameters<typeof bindFeed>[0];
-
 export function createPodibleFetchHandler(
-  repo: HttpStores,
+  db: Database,
   startTime: number,
   buildInfo: BuildInfo | null = BUILD_INFO,
   dependencies: Omit<RpcServices, "startTime"> & {
@@ -65,18 +59,29 @@ export function createPodibleFetchHandler(
   } = {},
 ): (request: Request) => Promise<Response> {
   const app = new Hono<HttpEnv>();
-  if (!dependencies.itemServices) {
-    const {clients} = linkedFamilies;
-    dependencies = {...dependencies,itemServices:{...bindCatalogs(linkedFamilies),
-      ...clients && {client:{id:clients.client.id},discover:clients.indexer.search.bind(clients.indexer)}}};
-  }
-
-  app.use("*", createRequestContextMiddleware({ identity: repo.identity }));
-  const { itemServices, movieServices, bookTorrentClient, acquisitionTransmission, rpcProviders } = dependencies;
-  const forRequest = createRpcDispatcher(repo, {
+  const jobs = startJobs(db);
+  const accounts = identity(db);
+  const config = settings(db);
+  const transaction = jobs.transaction.bind(jobs);
+  const createJob = jobs.createJob.bind(jobs);
+  const refresh = bindLibraryRefresh({ transaction, createJob, listJobsByType: jobs.listJobsByType.bind(jobs) });
+  const getJsonState = config.getJsonState.bind(config);
+  const plex = {
+    transaction, getJsonState,
+    readSettings: config.readSettings.bind(config),
+    setJsonState: config.setJsonState.bind(config),
+    selectPlexMachine: config.selectPlexMachine.bind(config),
+  };
+  app.use("*", createRequestContextMiddleware({ identity: {
+    getSessionByTokenHash: accounts.getSessionByTokenHash.bind(accounts),
+    touchSessionWithoutWaiting: accounts.touchSessionWithoutWaiting.bind(accounts),
+  } }));
+  const { movieServices, bookTorrentClient, acquisitionTransmission, rpcProviders } = dependencies;
+  const itemServices = dependencies.itemServices ?? bindCatalogs(linkedFamilies);
+  const forRequest = createRpcDispatcher(db, {
     startTime, itemServices, movieServices, bookTorrentClient, acquisitionTransmission,
     acquisitionEvents: dependencies.acquisitionEvents ?? new AcquisitionEvents(),
-  }, rpcProviders);
+  }, rpcProviders, jobs);
 
   const spa = createSpaRoutes();
   for (const route of [
@@ -112,25 +117,74 @@ export function createPodibleFetchHandler(
     app.get(route, (c) => spa.fetch(c.req.raw));
     if (route !== "/") app.get(`${route}/`, (c) => spa.fetch(c.req.raw));
   }
-  app.route("/login", createLoginRoutes(bindBrowserLogin(repo)));
-  app.route("/logout", createLogoutRoutes(bindLogout(repo)));
-  app.route("/auth/app", createAppAuthRoutes(bindAppLogin(repo)));
-  app.route("/activity", createActivityRoutes(repo));
-  app.route("/admin", createAdminRoutes(repo, startTime, buildInfo));
+  app.route("/login", createLoginRoutes(bindBrowserLogin(db, transaction)));
+  app.route("/logout", createLogoutRoutes(bindLogout(accounts.deleteSession.bind(accounts))));
+  app.route("/auth/app", createAppAuthRoutes(bindAppLogin({ identity: {
+    deleteExpiredAppLoginAttempts: accounts.deleteExpiredAppLoginAttempts.bind(accounts),
+    getAppLoginAttempt: accounts.getAppLoginAttempt.bind(accounts),
+    createAuthCode: accounts.createAuthCode.bind(accounts),
+  } })));
+  app.route("/activity", createActivityRoutes(refresh));
+  app.route("/admin", createAdminRoutes(refresh, () => bindPlexSelection(plex), startTime, buildInfo));
   app.route("/rpc", createRpcRoutes(forRequest));
   app.route("/api/trpc", createTrpcRoutes(forRequest));
-  app.route("/metrics", createMetricsRoutes(bindMetrics(repo), dependencies.metricsTokenDigestPath));
-  if (dependencies.autobrr)
-    app.route(AUTOBRR_WEBHOOK_PATH, createAutobrrRoutes(repo, dependencies.autobrr));
+
+  const metrics = transferMetrics(db, jobs);
+  const activity = activityReads(db);
+  const queue = operations(db);
+  app.route("/metrics", createMetricsRoutes(bindMetrics({
+    getJsonState,
+    transferMetrics: {
+      scrapeSnapshot: metrics.scrapeSnapshot.bind(metrics),
+      publishedCounts: metrics.publishedCounts.bind(metrics),
+    },
+    activityReads: { decisionCounts: activity.decisionCounts.bind(activity) },
+    operations: { queueAgeSeconds: queue.queueAgeSeconds.bind(queue) },
+  }), dependencies.metricsTokenDigestPath));
+  const { autobrr } = dependencies;
+  if (autobrr) {
+    const inbox = releaseInbox(db);
+    const intake: ReleaseIntake<NonNullable<ReturnType<typeof parseAutobrrRelease>>["result"]> = {
+      validate: body => parseAutobrrRelease(autobrr, body),
+      transaction,
+      ensureFeed: (...args) => { inbox.ensureFeed(...args); },
+      ingest: inbox.ingest.bind(inbox),
+      match: (...args) => enqueueReleaseMatches({ createJob }, ...args),
+    };
+    app.route(AUTOBRR_WEBHOOK_PATH, createAutobrrRoutes(autobrr.authorization, body => receiveRelease(intake, body)));
+  }
+
+  const books = catalog(db, jobs);
+  const files = assets(db, jobs);
+  const analysis = chapters(db);
+  const usage = itemJobs(db, jobs).store;
+  const accessed = usage.accessed.bind(usage);
+  const getBookRow = books.getBookRow.bind(books);
+  const getAssetFiles = files.getAssetFiles.bind(files);
+  const editions = files.editions.bind(files);
+  const playback = {
+    assets: { getManifestationWithContainers: files.getManifestationWithContainers.bind(files) },
+    chapters: { transcript: analysis.transcript.bind(analysis), analysis: analysis.analysis.bind(analysis) },
+  };
   app.route("/app", spa);
   app.route("/web-assets", spa);
-  app.route("/assets", createAssetsIndexRoutes(bindAssetIndex(repo)));
-  app.route("/stream", createStreamRoutes(bindStream(repo)));
-  app.route("/chapters", createChaptersRoutes(bindChapters(repo)));
-  app.route("/transcripts", createTranscriptsRoutes(bindTranscript(repo)));
-  app.route("/covers", createCoverRoutes({ catalog: repo.catalog }));
-  app.route("/ebook", createEbookRoutes(bindEbook(repo)));
-  app.route("/", createFeedRoutes(bindFeed(repo)));
+  app.route("/assets", createAssetsIndexRoutes(bindAssetIndex({
+    assets: { listAssetsByBook: files.listAssetsByBook.bind(files), getAssetFiles },
+  })));
+  app.route("/stream", createStreamRoutes(bindStream(playback, getBookRow, accessed)));
+  app.route("/chapters", createChaptersRoutes(bindChapters(playback)));
+  app.route("/transcripts", createTranscriptsRoutes(bindTranscript(playback)));
+  app.route("/covers", createCoverRoutes({ catalog: { getBookRow } }));
+  app.route("/ebook", createEbookRoutes(bindEbook({
+    getAssetWithFiles: files.getAssetWithFiles.bind(files), editions,
+  }, accessed)));
+  app.route("/", createFeedRoutes(bindFeed({
+    catalog: { getBookRow, listAllBooks: books.listAllBooks.bind(books) },
+    assets: { editions, getAssetFiles },
+  }, () => {
+    const { title, author } = (config.readSettings() ?? defaultSettings()).feed;
+    return { title, author };
+  })));
 
   app.onError((error, c) => {
     if (error instanceof HTTPException) {

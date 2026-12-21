@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { initializeManagedContent, reconcileLibraryView } from "../../src/media/library-view";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 const count = Number(process.argv[2] ?? 1500);
 if (!Number.isSafeInteger(count) || count < 1 || count > 5000) throw new Error("Pass a file count between 1 and 5000");
@@ -12,8 +12,8 @@ const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-
 using db = new Database(":memory:");
 try {
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const contentRoot = path.join(root, "objects"), viewRoot = path.join(root, "views", "plex", "tv");
   await initializeManagedContent(contentRoot);
   const entries = [];
@@ -26,7 +26,7 @@ try {
   let checks = 0;
   const assertActive = () => {
     checks++;
-    const settings = repo.readSettings();
+    const settings = repo.settings.readSettings();
     if (!settings || repo.retention.get({ namespace: "tv-target", id: "1" })?.desiredPresence === "evicted")
       throw new Error("Fixture no longer permits publication");
   };

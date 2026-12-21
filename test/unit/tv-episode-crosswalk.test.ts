@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { initializeApplication } from "../../src/db";
 import { mapRequestedEpisodes, validateEpisodeMappingDecisions, type EpisodeMappingResearch } from "../../src/tv/episode-crosswalk";
 import { createEpisodeMappingResearch } from "../../src/tv/episode-mapping-agent";
@@ -39,7 +39,7 @@ test("many-to-many season membership maps actual episode identities and persists
     { scheme: "tvdb:aired", season: 1950, episode: 1 }, { scheme: "tmdb:aired", season: 1, episode: 3 },
   ]);
   const db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   try {
     const saved = repo.tv.upsertEntry(result.entry);
     repo.tv.upsertEntry(f.entry); // A raw provider refresh must not erase semantic evidence.

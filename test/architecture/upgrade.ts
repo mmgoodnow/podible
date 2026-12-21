@@ -1,3 +1,4 @@
+import { forTvAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { join } from "node:path";
 import type { WorkerHost } from "../fixtures/native-worker";
@@ -34,7 +35,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
   const { repo, settings } = f;
   const token = rpcToken(repo, f.user.id);
   const finish = (services: Partial<WorkerHost>, job: number) =>
-    dispatchUntil(f, services, () => repo.getJobStatus(job) === "succeeded");
+    dispatchUntil(f, services, () => repo.jobs.getJobStatus(job) === "succeeded");
   switch (family) {
     case "synthetic album": {
       const disc = albumClients(f.root);
@@ -61,7 +62,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
     case "TV pack": {
       const root = settings.tv.managedRoot = join(f.root, "tv");
       settings.tv.plexViewPath = "/fixture/tv";
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const entry = { ...catalog(), key:"tvdb:307375", tmdbId:4294 };
       entry.episodes = entry.episodes.slice(0, 2).map((ep,i) => ({ ...ep, airDate:"2019-01-01",
         numbering:[{ scheme:"tvdb:aired", season:2, episode:i+1, absolute:i+13, source:"explicit-fixture" }] }));
@@ -73,10 +74,10 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       for (const [i,ep] of entry.episodes.entries()) {
         tv.clearOffers();
         tv.addPack("single-" + i, [ep.key], { bytes:[bytes[i]!] });
-        const work = queueTvAcquisition(repo, request.requestId, "initial", [request.episodeIds[i]!]);
+        const work = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", [request.episodeIds[i]!]);
         await finish(services, work.acquisition.job_id!);
       }
-      repo.setJsonState(TV_SEASON_PACK_PROMOTION_PILOT, [request.targetId]);
+      repo.settings.setJsonState(TV_SEASON_PACK_PROMOTION_PILOT, [request.targetId]);
       tv.services.seasonCatalog = { resolve:async () => structuredClone(entry) };
       Object.assign(tv.services.client.capabilities, { canonicalDownloads:true, recheck:true });
       const replacement = [bytes[0]!, Buffer.alloc(fixturePieceBytes, 66)];
@@ -96,7 +97,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       const now = new Date().toISOString();
       repo.releaseInbox.ensureFeed("season", pack.provider, "tv", now);
       const releaseIds = repo.releaseInbox.ingest("season", [offer], now);
-      await finish(services, repo.createJob({ type:"tv_feed_match", payload:{ releaseIds } }).id);
+      await finish(services, repo.jobs.createJob({ type:"tv_feed_match", payload:{ releaseIds } }).id);
       const upgrade = repo.tv.acquisitions(request.targetId).find(a => a.reason === "upgrade")!;
       return { services, job:upgrade.job_id!, items:request.episodeIds.map(id => "tv:" + request.targetId + ":" + id),
         nativeId:pack.infoHash!, root:join(root,"objects"), replacement };
@@ -104,7 +105,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
     case "book": {
       settings.libraryRoot = join(f.root,"books");
       settings.agents.apiKey = "fixture";
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const bookId = repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke", addedByUserId:f.user.id }).id;
       const contents: Record<string, Record<string, Buffer>> = {};
       const now = new Date().toISOString();
@@ -128,10 +129,10 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
         improvement:"better", reason:"Same text with illustrations" };
       const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
         modelProvider:model([selection,inspect,selection,better,inspect,...(interruptPublication ? [inspect] : []),better]).provider };
-      const enqueue = (index:number) => repo.createJob({ type:"acquire", bookId, payload:{ bookId,
+      const enqueue = (index:number) => repo.jobs.createJob({ type:"acquire", bookId, payload:{ bookId,
         media:["ebook"], feedCandidateIds:releases[index]!.ids, considerUpgrade:index === 1 } }).id;
       const first = enqueue(0);
-      await dispatchUntil(f, services, () => repo.getJobStatus(first) === "succeeded" && !!repo.assets.editions(bookId).ebook);
+      await dispatchUntil(f, services, () => repo.jobs.getJobStatus(first) === "succeeded" && !!repo.assets.editions(bookId).ebook);
       return { services, job:enqueue(1), items:["ebook:" + bookId], nativeId:releases[1]!.infoHash,
         root:settings.libraryRoot, replacement:[releases[1]!.bytes] };
     }

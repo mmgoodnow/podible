@@ -1,3 +1,5 @@
+import { forMovieAdmission } from "../fixtures/inputs";
+import { storesForJobs } from "../fixtures/stores";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -26,7 +28,7 @@ test("scheduled monitoring blacklists an exact candidate/plan before record-only
     };
     await f.collect(); await f.collect();
     expect(f.counts()).toEqual({ stops: 1, removals: 1 });
-    expect(f.repo.reuseTorrent(f.ref)).toBeNull();
+    expect(f.repo.reuse.reuseTorrent(f.ref)).toBeNull();
     expect(f.repo.crossSeed.optimisticRegistration(f.command.operationId)!.status).toBe("removed");
     expect(f.repo.crossSeed.isIncompatible(f.ref.nativeId, "b".repeat(64))).toBe(false);
     expect(payloadReads).toBe(0);
@@ -120,7 +122,7 @@ test("monitor refuses a replaced legacy clone even when its length is unchanged"
 test("cross-seed mutations use the execution repository beforeWrite guard", async () => {
   const f = await fixture();
   try {
-    const fenced = f.repo.forExecution(() => { throw new Error("Execution no longer owns writes"); });
+    const fenced = storesForJobs(f.repo.db, f.repo.jobs.guarded(() => { throw new Error("Execution no longer owns writes"); }));
     expect(() => fenced.crossSeed.markIncompatible(f.ref.nativeId, f.plan.id, "Mismatch",f.command.operationId)).toThrow("Execution no longer owns writes");
     expect(() => fenced.crossSeed.recordOptimistic(f.command.operationId,
       { planId: f.plan.id, plan: f.plan, ref: f.ref, location: f.location })).toThrow("Execution no longer owns writes");
@@ -168,7 +170,7 @@ test.each(["foreign-owner", "changed-source", "primary-binding", "active-job"])(
     if (failure === "changed-source") await fs.chmod(f.source, 0o644);
     if (failure === "active-job") f.inFlight();
     if (failure === "primary-binding") {
-      const acquisition = queueMovieAcquisition(f.repo, f.command.scope.targetId, "initial").acquisition;
+      const acquisition = queueMovieAcquisition(forMovieAdmission(f.repo), f.command.scope.targetId, "initial").acquisition;
       f.db.query("INSERT INTO lifecycle_acquisition_transfers(acquisition_id,transfer_id) VALUES('movie:' || ?,'torrent:' || ?)").run(acquisition.id, f.record.id);
     }
     await f.collect(); expect(f.counts()).toEqual({ stops: 0, removals: 0 });

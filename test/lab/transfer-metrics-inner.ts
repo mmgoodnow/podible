@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { managedRoots } from "../../src/media/formats";
 import { managedTransmission, managedTvTransmission, managedBookTransmission, prepareTransmission } from "../../src/media/managed-transmission";
@@ -36,10 +36,10 @@ function metainfo(name: string, byte: number) {
   torrents.set(`/torrents/${name}`, data); return data;
 }
 let daemon: ReturnType<typeof Bun.spawn> | undefined;
-const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db);
-const settings = repo.ensureSettings(); settings.libraryRoot = path.join(root, "books");
+const db = new Database(":memory:"); initializeApplication(db); const repo = testStores(db);
+const settings = repo.settings.ensureSettings(); settings.libraryRoot = path.join(root, "books");
 settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv");
-await fs.mkdir(settings.libraryRoot); repo.updateSettings(settings);
+await fs.mkdir(settings.libraryRoot); repo.settings.updateSettings(settings);
 const until = async (check: () => Promise<boolean>) => {
   const end = Date.now() + 90000;
   while (!await check()) { if (Date.now() > end) throw new Error("Transfer metrics daemon fixture timed out"); await Bun.sleep(100); }
@@ -61,7 +61,7 @@ try {
   const snatch = await manualSnatch(repo, settings, { bookId: bookRow.id, provider: "Local fixture", title: "Telemetry fixture PDF", mediaType: "ebook",
     url: `http://127.0.0.1:${webseed.port}/torrents/fixture.pdf`, sizeBytes: 65536 }, { bookTorrentClient: book });
   const bookRef = { clientId: movieRef.clientId, nativeId: snatch.release.info_hash };
-  const dispatch = operationDispatcher({repo, getSettings: () => settings, bookTorrentClient: book});
+  const dispatch = operationDispatcher({db: repo.db, getSettings: () => settings, bookTorrentClient: book});
   await until(async () => {
     if (!(await book.inspect(bookRef)).complete) {
       await dispatch();
@@ -76,7 +76,7 @@ try {
   });
   const sample = async (source: typeof connection | null) => {
     db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='waiting'", [metricsId]);
-    assert.equal(await observeTransfers({ repo, transferMetricsAdapters: { connection: source } }), true);
+    assert.equal(await observeTransfers({ db: repo.db, transferMetricsAdapters: { connection: source } }), true);
     assert.equal(repo.operations.get(metricsId)?.status, "waiting");
   };
   await sample(connection);

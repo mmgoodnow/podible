@@ -1,3 +1,6 @@
+import {
+  forIdleTorrentUseRevision, forMovieAdmission, forPrepareBookDownload, forRegistration,
+} from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -15,7 +18,7 @@ import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admis
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
 import { TorrentNotFoundError, type TorrentSnapshot } from "../../src/media/torrent-client";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { attachDownload } from "../../src/worker/attach-download";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { prepareBookDownload } from "../../src/media/book-torrents";
@@ -25,11 +28,11 @@ async function fixture() {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "transfer-manager-")));
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "1", username: "fixture", isAdmin: true });
-  const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-  const { acquisition } = queueMovieAcquisition(repo, request.targetId, "initial");
+  const request = repo.movies.request(user.id, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
+  const { acquisition } = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial");
   const { services, stats, addOffer } = createFixtureMovieServices(root);
   const offer = addOffer("test", 1920);
   const metainfo = await services.fetchMetainfo(offer);
@@ -56,7 +59,7 @@ test("book dispatch restores a submitted prefix and reconciles a lost second add
     calls.push(hash);
     if (hash === f.hashes[1]) f.client.failAddReplyOnce = true;
   };
-  const submit = () => registerGroup(f.repo,{
+  const submit = () => registerGroup(forRegistration(f.repo),{
     parts:f.parts, prefix:bound.slice(),
     reservation:{
       read:() => ({owner:1,slots:f.hashes.map((offer,i) => ({
@@ -65,7 +68,7 @@ test("book dispatch restores a submitted prefix and reconciles a lost second add
       }))}),
       receipt:(_,release:string) => ({writer:1,release,transfer:f.repo.bookTorrents.get(release)!.transferId}),
     },
-    prepare:part => prepareBookDownload(f.repo,f.settings,f.book.id,
+    prepare:part => prepareBookDownload(forPrepareBookDownload(f.repo),f.settings,f.book.id,
       {bytes:part.torrentBytes,metadata:inspectMetainfo(part.torrentBytes)},
       {bookTorrentClient:f.client},binding => {
         expect(f.db.inTransaction).toBe(true);
@@ -91,7 +94,7 @@ test.each(["before","storage","binding"])("a changed group at %s stops a resumed
   let version = "original", picks = 0;
   const change = (phase:string) => { if (phase === when) version = "replacement"; };
   const prepared:string[] = [];
-  await expect(registerGroup<string,typeof first,never>(f.repo,{
+  await expect(registerGroup<string,typeof first,never>(forRegistration(f.repo),{
     parts:["a","b","c"],prefix:[first],
     before(part) { if (part === "b") change("before"); },
     reservation:{
@@ -130,23 +133,23 @@ test.each(["before","storage","binding"])("a changed group at %s stops a resumed
 
 test("concurrent registrations resolve a stale location inside the lock and share one transfer", async () => {
   await using f = await fixture();
-  const a = registerLibraryDownload(f.repo, f.input);
-  const b = registerLibraryDownload(f.repo, { ...f.input, intent: { location: { rootId: "movies", relativePath: "two" } } });
+  const a = registerLibraryDownload(forRegistration(f.repo), f.input);
+  const b = registerLibraryDownload(forRegistration(f.repo), { ...f.input, intent: { location: { rootId: "movies", relativePath: "two" } } });
   expect(await a).toMatchObject({ location: f.input.intent.location, existingId: null });
   const existing = f.repo.movies.torrent(f.input.client.id, f.input.metadata.infoHash)!;
   expect(await b).toMatchObject({ location: f.input.intent.location, existingId: existing.id });
   expect(f.stats.snatches).toBe(1);
-  await expect(registerLibraryDownload(f.repo, { ...f.input, layout: { ...f.input.layout, owner: "Other" } }))
+  await expect(registerLibraryDownload(forRegistration(f.repo), { ...f.input, layout: { ...f.input.layout, owner: "Other" } }))
     .rejects.toThrow("ownership conflicts");
 });
 
 test("an eligible prefill rejoin restores its existing assignment without another client or binding write", async () => {
   await using f = await fixture();
   const {acquisitionId} = f.input;
-  await registerLibraryDownload(f.repo,f.input);
+  await registerLibraryDownload(forRegistration(f.repo),f.input);
   const linked = () => f.repo.movies.downloads(f.request.targetId,acquisitionId);
   const [row] = linked();
-  const result = await registerGroup(f.repo,attachDownload(offer=>f.repo.releaseHealth.isOfferBlocked(offer),{
+  const result = await registerGroup(forRegistration(f.repo),attachDownload(offer=>f.repo.releaseHealth.isOfferBlocked(offer),{
     ...f.input,linked,attempt:0,
     records:{
       torrent:f.repo.movies.torrent.bind(f.repo.movies),
@@ -169,9 +172,9 @@ test("an eligible prefill rejoin restores its existing assignment without anothe
 test("joining a paused transfer only reads the client and refuses a changed binding", async () => {
   await using f = await fixture();
   const { client, intent } = f.input;
-  await registerLibraryDownload(f.repo, f.input);
+  await registerLibraryDownload(forRegistration(f.repo), f.input);
   let adds = 0, reads = 0, moved = false, picked = 0;
-  const join = () => registerLibraryDownload(f.repo, {
+  const join = () => registerLibraryDownload(forRegistration(f.repo), {
     ...f.input,
     recordPick() { picked++; },
     client: {
@@ -194,10 +197,10 @@ test("joining a paused transfer only reads the client and refuses a changed bind
 test("a failed pick rolls back the binding; replay adopts the client's existing transfer", async () => {
   await using f = await fixture();
   const { client, metadata } = f.input;
-  await expect(registerLibraryDownload(f.repo, { ...f.input, recordPick() { throw new Error("pick failed"); } }))
+  await expect(registerLibraryDownload(forRegistration(f.repo), { ...f.input, recordPick() { throw new Error("pick failed"); } }))
     .rejects.toThrow("pick failed");
   expect(f.repo.movies.torrent(client.id, metadata.infoHash)).toBeNull();
-  await registerLibraryDownload(f.repo, f.input);
+  await registerLibraryDownload(forRegistration(f.repo), f.input);
   expect(f.repo.movies.torrent(client.id, metadata.infoHash)).not.toBeNull();
   expect(f.stats.snatches).toBe(1);
 });
@@ -215,8 +218,8 @@ test("an eligible pinned retry binds a lost add reply without a second add, but 
     throw new Error("Lost reply");
   } };
   const add = (options: Partial<typeof f.input>) => withExecutionEffects(scope, () =>
-    registerLibraryDownload(f.repo, { ...f.input, client, ...options }));
-  const idle = () => idleTorrentUseRevision(f.repo, { clientId: id, infoHash: metadata.infoHash });
+    registerLibraryDownload(forRegistration(f.repo), { ...f.input, client, ...options }));
+  const idle = () => idleTorrentUseRevision(forIdleTorrentUseRevision(f.repo), { clientId: id, infoHash: metadata.infoHash });
   await expect(add({})).rejects.toThrow("Lost reply");
   expect(f.stats.snatches).toBe(1);
   const moved = { ...client, async inspect(ref: Parameters<typeof base.inspect>[0]) {
@@ -256,7 +259,7 @@ test.each(["accepted", "absent"])("a promotion losing eligibility during inspect
   const users = () => f.repo.registrations.state({ clientId: id, infoHash: metadata.infoHash }).users.length;
   let eligible = true, active = true, loseLease = false;
   let adds = 0, plans = 0, picks = 0;
-  const register = (retry = false) => withExecutionEffects(scope, () => registerLibraryDownload(f.repo, {
+  const register = (retry = false) => withExecutionEffects(scope, () => registerLibraryDownload(forRegistration(f.repo), {
     ...f.input, intent: { ...intent, canonicalDownload: true }, pinned: retry ? intent.location : undefined,
     assertActive() { if (!active) throw new Error("Lost lease"); },
     recordPick() { picks++; },
@@ -309,8 +312,8 @@ test("an eligible pinned retry adds only after definitive absence", async () => 
     calls.push("inspect");
     throw new TorrentNotFoundError();
   } };
-  await expect(registerLibraryDownload(f.repo, { ...f.input, client })).rejects.toThrow("Interrupted");
-  expect(await registerLibraryDownload(f.repo, { ...f.input, client, pinned: intent.location }))
+  await expect(registerLibraryDownload(forRegistration(f.repo), { ...f.input, client })).rejects.toThrow("Interrupted");
+  expect(await registerLibraryDownload(forRegistration(f.repo), { ...f.input, client, pinned: intent.location }))
     .toMatchObject({ location: intent.location, reconciliation: "bound" });
   expect(calls).toEqual(["add", "inspect", "add"]);
   expect(f.stats.snatches).toBe(1);
@@ -325,8 +328,8 @@ test("a blocked add can reconcile a lost reply but cannot register, move or star
   }};
   const scope = { jobId:1,runId:crypto.randomUUID(),stepName:"add",signal:new AbortController().signal };
   const add = (options: Partial<typeof f.input>) => withExecutionEffects(scope,() =>
-    registerLibraryDownload(f.repo,{...f.input,client,...options}));
-  const idle = () => idleTorrentUseRevision(f.repo,{clientId:id,infoHash:metadata.infoHash});
+    registerLibraryDownload(forRegistration(f.repo),{...f.input,client,...options}));
+  const idle = () => idleTorrentUseRevision(forIdleTorrentUseRevision(f.repo),{clientId:id,infoHash:metadata.infoHash});
   const blocked = () => true;
   const pinned = intent.location;
   const noAdd = { ...client, async ensureAdded(): Promise<never> { throw new Error("Unexpected add"); } };
@@ -359,9 +362,9 @@ test.each(["blocked","no space"])("a pinned add settles after a definitive not-f
     async inspect(): Promise<never> { throw new TorrentNotFoundError(); },
   };
   const scope = { jobId:1,runId:crypto.randomUUID(),stepName:"add",signal:new AbortController().signal };
-  const idle = () => idleTorrentUseRevision(f.repo,{clientId:client.id,infoHash:metadata.infoHash});
+  const idle = () => idleTorrentUseRevision(forIdleTorrentUseRevision(f.repo),{clientId:client.id,infoHash:metadata.infoHash});
   const add = (options: Partial<typeof f.input>) => withExecutionEffects(scope, () =>
-    registerLibraryDownload(f.repo, { ...f.input, client, ...options }));
+    registerLibraryDownload(forRegistration(f.repo), { ...f.input, client, ...options }));
   await expect(add({})).rejects.toThrow("Lost reply");
   expect(idle()).toBeNull();
   const result = await add({
@@ -385,7 +388,7 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
     async ensureAdded(): Promise<never> { adds++; throw new Error("Interrupted add"); },
     async inspect(): Promise<never> { checks++; throw new TorrentNotFoundError(); },
   };
-  const attach = (retry: boolean) => registerGroup(f.repo,attachDownload(offer=>f.repo.releaseHealth.isOfferBlocked(offer), {
+  const attach = (retry: boolean) => registerGroup(forRegistration(f.repo),attachDownload(offer=>f.repo.releaseHealth.isOfferBlocked(offer), {
     ...f.input, records: f.repo.movies, client, attempt: 0,
     linked: () => f.repo.movies.downloads(f.request.targetId,acquisitionId),
     pinned: retry ? { rootId: f.input.layout.rootId, relativePath: `acquisition-${acquisitionId}-0` } : undefined,
@@ -400,7 +403,7 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
   const unexpected = async (): Promise<never> => { throw new Error("Unexpected transfer"); };
   const retry = (pending = source) => withExecutionEffects(scope, () => drive(fulfill(prepared({
     discovery:{attempt:position=>position},select:unexpected,
-    admission:{transaction:write=>f.repo.transaction(write),blocked:()=>false},
+    admission:{transaction:write=>f.repo.jobs.transaction(write),blocked:()=>false},
     checkpoints:{registration:{...pending,position:0,read:()=>true}},
     items: ["item"], assertActive() {}, attach, download: unexpected, inspect: unexpected, claim: unexpected, publish: unexpected,
     recovery: { substitution: "fixed", transaction: decide => decide(), record(rejection,action) { rejected.push(rejection); return action; } },
@@ -423,7 +426,7 @@ test("a client identity mismatch cannot bind or record a pick", async () => {
   await using f = await fixture();
   let picked = false;
   const client = { ...f.input.client, ensureAdded: async () => ({ clientId: f.input.client.id, nativeId: "a".repeat(40) }) };
-  await expect(registerLibraryDownload(f.repo, { ...f.input, client, recordPick() { picked = true; } }))
+  await expect(registerLibraryDownload(forRegistration(f.repo), { ...f.input, client, recordPick() { picked = true; } }))
     .rejects.toThrow("another torrent identity");
   expect(picked).toBe(false);
   expect(f.repo.movies.torrent(client.id, "a".repeat(40))).toBeNull();
@@ -431,7 +434,7 @@ test("a client identity mismatch cannot bind or record a pick", async () => {
 
 test("an upgrade requiring local reuse never falls back to a full download", async () => {
   await using f = await fixture();
-  const result = await registerLibraryDownload(f.repo, {
+  const result = await registerLibraryDownload(forRegistration(f.repo), {
     ...f.input, intent: { ...f.input.intent, canonicalDownload: true },
     requireReuse: { eligible: () => true, mayRejoin: () => false, assertActive() {}, plan: async () => null },
   });
@@ -447,7 +450,7 @@ test("seed-only mode reaches the client and changed metainfo is rejected before 
     modes.push(input.seedOnly);
     return client.ensureAdded(input);
   } };
-  const send = (nativeId:string) => commitRegistration(f.repo,{
+  const send = (nativeId:string) => commitRegistration(forRegistration(f.repo),{
     mode:"seed-only", client:recorder, location:intent.location, metainfo:()=>metainfo,
     identity:{clientId:client.id,nativeId}, operationId:crypto.randomUUID(), prior:"fresh", assertActive(){}, bind(){},
   });
@@ -486,7 +489,7 @@ test("application workflows cannot bypass transfer controls", async () => {
 
 test("a late join, resumed progress or loss of ownership revokes a stale pause", async () => {
   await using f = await fixture();
-  const result = await registerLibraryDownload(f.repo, f.input);
+  const result = await registerLibraryDownload(forRegistration(f.repo), f.input);
   if (!("ref" in result)) throw new Error("Missing fixture transfer");
   const { ref, location } = result;
   const downloadId = f.repo.movies.torrent(ref.clientId, ref.nativeId)!.id;

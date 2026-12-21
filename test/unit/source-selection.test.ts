@@ -1,8 +1,9 @@
+import { forSourcePolicy } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { CandidateHistory, searchSources } from "@podible/engine/choices";
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { probeReplacement, rankOffers, sourceMember, sourcePolicy } from "../../src/worker/selection";
 import { discoverReleases } from "../../src/worker/provider-step";
 
@@ -59,7 +60,7 @@ test("a missing registration widens only the affected, substitutable feed search
 test("only a complete unfiltered first search may use fresh acquisition decisions", async () => {
   using db = openDatabase(":memory:");
   const history = new CandidateHistory([]);
-  const policy = sourcePolicy(new BooksRepo(db),history,()=>{});
+  const policy = sourcePolicy(forSourcePolicy(testStores(db)),history,()=>{});
   const fresh = (position:number,complete:boolean,rows = [backup]) =>
     policy.review(rows,{position,complete},async ({offers},allowed) => {
       expect(offers).toEqual([backup]);
@@ -74,7 +75,7 @@ test("only a complete unfiltered first search may use fresh acquisition decision
 
 test("a replacement review cannot add the stalled transfer back through discovery", async () => {
   using db = openDatabase(":memory:");
-  const policy = sourcePolicy(new BooksRepo(db),new CandidateHistory([]),()=>{});
+  const policy = sourcePolicy(forSourcePolicy(testStores(db)),new CandidateHistory([]),()=>{});
   const saved:string[] = [];
   const found = await probeReplacement({
     allowed:true,position:0,current:[sourceMember(stalled)],remaining:[],

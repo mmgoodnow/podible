@@ -1,3 +1,4 @@
+import { forGetBookTranscriptStatus, forRenewPlexOwnerToken } from "../fixtures/inputs";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
@@ -17,7 +18,8 @@ const isolatedDataDir = await mkdtemp(path.join(os.tmpdir(), "podible-http-test-
 
 const { initializeApplication } = await import("../../src/db");
 const { createPodibleFetchHandler } = await import("../../src/http");
-const { BooksRepo } = await import("../../src/repo");
+import type { TestStores } from "../fixtures/stores";
+const { testStores } = await import("../fixtures/stores");
 const { renewPlexOwnerToken } = await import("../../src/plex-owner");
 const { hashSessionToken } = await import("../../src/auth");
 
@@ -26,14 +28,14 @@ const TINY_PNG_BASE64 =
 
 import { getBookTranscriptStatus } from "../../src/library/chapter-analysis";
 
-async function recordingFingerprint(repo: InstanceType<typeof BooksRepo>, manifestationId: number) {
+async function recordingFingerprint(repo: TestStores, manifestationId: number) {
   const {manifestation,containers} = repo.assets.getManifestationWithContainers(manifestationId)!;
   for (const {files} of containers) for (const file of files) await Bun.write(file.path, Buffer.alloc(file.size));
-  return (await getBookTranscriptStatus(repo, manifestation.book_id, {apiKeyConfigured:true,manifestationId})).currentFingerprint!;
+  return (await getBookTranscriptStatus(forGetBookTranscriptStatus(repo), manifestation.book_id, {apiKeyConfigured:true,manifestationId})).currentFingerprint!;
 }
 
 function createBrowserSessionCookie(
-  repo: InstanceType<typeof BooksRepo>,
+  repo: TestStores,
   options: { provider?: "plex" | "local"; username?: string; displayName?: string; isAdmin?: boolean } = {}
 ): string {
   const provider = options.provider ?? "plex";
@@ -97,19 +99,19 @@ describe("podible http", () => {
     const file = path.join(isolatedDataDir, "manual.sqlite");
     let db = new Database(file);
     initializeApplication(db);
-    let repo = new BooksRepo(db);
+    let repo = testStores(db);
     const torrent = bookTorrentMetainfo("Piranesi.mp3");
     const hash = infoHashFromTorrentBytes(torrent);
     const torznab = startMockTorznab({ results: [], torrents: { piranesi: torrent } });
     try {
-      const settings = repo.ensureSettings();
+      const settings = repo.settings.ensureSettings();
       settings.libraryRoot = path.join(isolatedDataDir, "private-manual-snatch");
       settings.rtorrent.url = "http://127.0.0.1:1/legacy-must-not-be-used";
-      repo.updateSettings(settings);
+      repo.settings.updateSettings(settings);
       const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot);
       const add = spyOn(bookTorrentClient, "ensureAdded");
       const inspect = spyOn(bookTorrentClient, "inspect");
-      let handler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
+      let handler = createPodibleFetchHandler(repo.db, Date.now(), null, { bookTorrentClient });
       const book = repo.catalog.createBook({ title: "Piranesi", author: "Susanna Clarke" });
       const params = {
         bookId: book.id, provider: "fixture", title: "Piranesi MP3", mediaType: "audio",
@@ -119,7 +121,7 @@ describe("podible http", () => {
       const result = await rpc(handler, "snatch.create", params, 1, { cookie });
       expect(result.error).toBeUndefined();
       expect(result.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
-      expect(repo.getJob(result.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+      expect(repo.jobs.getJob(result.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
       expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
       expect(add).not.toHaveBeenCalled();
       expect(inspect).not.toHaveBeenCalled();
@@ -127,25 +129,25 @@ describe("podible http", () => {
       db.close();
       db = new Database(file);
       initializeApplication(db);
-      repo = new BooksRepo(db);
-      handler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
+      repo = testStores(db);
+      handler = createPodibleFetchHandler(repo.db, Date.now(), null, { bookTorrentClient });
       const again = await rpc(handler, "snatch.create", params, 2, { cookie });
       expect(again.error).toBeUndefined();
       expect(again.result).toEqual({ ...result.result, idempotent: true });
       expect(add).not.toHaveBeenCalled();
       expect(inspect).not.toHaveBeenCalled();
       expect(bookTorrentClient.resumes).toEqual([]);
-      const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), bookTorrentClient,
+      const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), bookTorrentClient,
         downloadNetworkAvailable: async () => true });
       for (let turn = 0; turn < 10 && !bookTorrentClient.adds.length; turn++) {
         expect(await tick()).toBe(true);
       }
       const release = repo.bookReleases.byInfoHash(hash)!;
       expect(release).toMatchObject({ book_id: book.id, info_hash: hash, provider: params.provider, url: params.url });
-      const jobs = repo.listReleaseDownloadJobs(release.id);
+      const jobs = repo.jobs.listReleaseDownloadJobs(release.id);
       expect(jobs).toHaveLength(1);
       expect(jobs[0]!.id).toBe(result.result.jobId);
-      expect(repo.acquisitionParts.source(jobs[0]!,release.id)?.infoHash).toBe(hash);
+      expect(repo.jobs.acquisitionParts.source(jobs[0]!,release.id)?.infoHash).toBe(hash);
       expect(bookTorrentClient.adds).toEqual([hash]);
       expect(bookTorrentClient.resumes).toEqual([hash]);
       expect(repo.bookTorrents.get(hash)).toMatchObject({
@@ -169,15 +171,15 @@ describe("podible http", () => {
   test("redirects protected legacy admin pages to the SPA and removes curation and database routes", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now(), {
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now(), {
       sha: "123456789abcdef",
       message: "Test commit subject",
     });
@@ -224,8 +226,8 @@ describe("podible http", () => {
         expect(response.headers.get("cache-control")).toBe("no-store");
       }
     }
-    expect(repo.listJobsByType("full_library_refresh")).toEqual([]);
-    expect(repo.getSettings().auth.plex.machineId).toBe(settings.auth.plex.machineId);
+    expect(repo.jobs.listJobsByType("full_library_refresh")).toEqual([]);
+    expect(repo.settings.ensureSettings().auth.plex.machineId).toBe(settings.auth.plex.machineId);
     for (const canonical of ["/settings", "/users", "/ops"]) {
       const page = await fetchHandler(new Request(`http://localhost${canonical}`, { headers: { cookie: adminCookie } }));
       expect(page.status).toBe(200);
@@ -242,8 +244,8 @@ describe("podible http", () => {
   test("serves ebook downloads with unicode filenames", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.ensureSettings();
+    const repo = testStores(db);
+    repo.settings.ensureSettings();
     const book = repo.catalog.createBook({ title: "Carl's Doomsday Scenario", author: "Matt Dinniman" });
     const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
     const ebookPath = path.join(isolatedDataDir, "Carl’s Doomsday Scenario.epub");
@@ -257,7 +259,7 @@ describe("podible http", () => {
       files: [{ path: ebookPath, size: 10, start: 0, end: 9, durationMs: 0, title: null }],
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const cookie = createBrowserSessionCookie(repo, { username: "reader" });
     const usage = () => repo.itemJobs.store.usage("ebook:"+book.id,"book:"+manifestation.id);
     await fetchHandler(new Request(`http://localhost/ebook/${asset.id}`, { method:"HEAD", headers:{cookie} }));
@@ -306,15 +308,15 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
         torznab: [],
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
       const adminCookie = createBrowserSessionCookie(repo, { isAdmin: true, username: "admin" });
 
@@ -389,7 +391,7 @@ describe("podible http", () => {
         expect(response.status).toBe(404);
       }
       expect(repo.catalog.listBooks(10).items).toHaveLength(1);
-      expect(repo.listJobsByType("acquire").map(job => JSON.parse(job.payload_json!).media).sort())
+      expect(repo.jobs.listJobsByType("acquire").map(job => JSON.parse(job.payload_json!).media).sort())
         .toEqual([["audio"],["ebook"]]);
 
       db.close();
@@ -401,9 +403,9 @@ describe("podible http", () => {
   test("exposes library editions, release history, transcripts and downloads over RPC", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -488,7 +490,7 @@ describe("podible http", () => {
       files: [{ path: ebookPath, size: 9, start: 0, end: 8, durationMs: 0 }],
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
     const library = await rpc(fetchHandler, "library.list", {}, 1, { cookie: userCookie });
     expect(library.result.items).toHaveLength(1);
@@ -537,9 +539,9 @@ describe("podible http", () => {
   test("filters library.list by title or author and returns no unrelated books", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -548,7 +550,7 @@ describe("podible http", () => {
     const dune = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const hyperion = repo.catalog.createBook({ title: "Hyperion", author: "Dan Simmons" });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
     for (const [q, expectedIds] of [
       ["Hyperion", [hyperion.id]],
@@ -566,28 +568,28 @@ describe("podible http", () => {
   test("requires authentication and queues targeted audio acquisition over RPC", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
     });
 
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
     const unauthorized = await rpc(fetchHandler, "library.acquire", { bookId: book.id, media: ["audio"] });
     expect(unauthorized.error.code).toBe(-32001);
-    expect(repo.listJobsByType("acquire")).toHaveLength(0);
+    expect(repo.jobs.listJobsByType("acquire")).toHaveLength(0);
     const queued = await rpc(fetchHandler, "library.acquire", { bookId: book.id, media: ["audio"] }, 2, {
       cookie: userCookie,
     });
     expect(queued.error).toBeUndefined();
     expect(queued.result.media).toEqual(["audio"]);
 
-    const jobs = repo.listJobsByType("acquire");
+    const jobs = repo.jobs.listJobsByType("acquire");
     expect(jobs.length).toBe(1);
     expect(jobs[0]?.id).toBe(queued.result.jobId);
     expect(jobs[0]?.book_id).toBe(book.id);
@@ -600,9 +602,9 @@ describe("podible http", () => {
   test("exposes book activity job state over authenticated RPC and keeps refresh admin-only", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -639,10 +641,10 @@ describe("podible http", () => {
       status: "failed",
     });
     repo.bookReleases.setStatus(failedRelease.id, "failed", "boom");
-    const runningJob = seedJob(repo, { type: "acquire", bookId: book.id, status: "running" });
-    const failedJob = seedJob(repo, { type: "acquire", bookId: failed.id, payload: { bookId: failed.id, media: ["audio"] }, status: "failed" });
+    const runningJob = seedJob(repo.jobs, { type: "acquire", bookId: book.id, status: "running" });
+    const failedJob = seedJob(repo.jobs, { type: "acquire", bookId: failed.id, payload: { bookId: failed.id, media: ["audio"] }, status: "failed" });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
     const client = (cookie?: string) => createTRPCClient<AppRouter>({
@@ -701,7 +703,7 @@ describe("podible http", () => {
       })
     );
     expect(rejected.status).toBe(403);
-    expect(repo.listJobsByType("full_library_refresh").length).toBe(0);
+    expect(repo.jobs.listJobsByType("full_library_refresh").length).toBe(0);
 
     const adminCookie = createBrowserSessionCookie(repo, { isAdmin: true, username: "admin" });
     const adminOps = await fetchHandler(
@@ -722,7 +724,7 @@ describe("podible http", () => {
     expect(refreshed.status).toBe(303);
     expect(refreshed.headers.get("location")).toContain("/ops?notice=");
     expect(refreshed.headers.get("cache-control")).toBe("no-store");
-    expect(repo.listJobsByType("full_library_refresh").length).toBe(1);
+    expect(repo.jobs.listJobsByType("full_library_refresh").length).toBe(1);
 
     db.close();
   });
@@ -730,15 +732,15 @@ describe("podible http", () => {
   test("queues a refresh job from admin ops", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const adminCookie = createBrowserSessionCookie(repo, { isAdmin: true, username: "admin" });
     const refreshed = await fetchHandler(
       new Request("http://localhost/admin/refresh", {
@@ -749,7 +751,7 @@ describe("podible http", () => {
     expect(refreshed.status).toBe(303);
     expect(refreshed.headers.get("location")).toContain("/ops?notice=");
     expect(refreshed.headers.get("cache-control")).toBe("no-store");
-    expect(repo.listJobsByType("full_library_refresh").length).toBe(1);
+    expect(repo.jobs.listJobsByType("full_library_refresh").length).toBe(1);
 
     db.close();
   });
@@ -757,15 +759,15 @@ describe("podible http", () => {
   test("redirects logged-out protected admin and activity requests to login", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     for (const pathname of ["/admin", "/admin/settings", "/admin/users", "/admin/ops", "/admin/jobs", "/admin/downloads", "/admin/content", "/admin/plex", "/activity?foo=bar"]) {
       const response = await fetchHandler(new Request(`http://localhost${pathname}`));
       expect(response.status).toBe(303);
@@ -821,15 +823,15 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
         torznab: [],
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "alice" });
 
       const found = await rpc(fetchHandler, "openlibrary.search", { q: "Hyperion Dan Simmons" }, 1, { cookie: userCookie });
@@ -846,7 +848,7 @@ describe("podible http", () => {
       expect(alice).toBeDefined();
       const bookId = created.result.book.id;
       expect(repo.catalog.getBookRow(bookId)?.added_by_user_id).toBe(alice!.id);
-      expect(repo.getJob(created.result.acquisition_job_id)).toMatchObject({ book_id: bookId, type: "acquire", status: "queued" });
+      expect(repo.jobs.getJob(created.result.acquisition_job_id)).toMatchObject({ book_id: bookId, type: "acquire", status: "queued" });
 
       const detail = await rpc(fetchHandler, "library.get", { bookId }, 3, { cookie: userCookie });
       expect(detail.result.book).toMatchObject({
@@ -866,9 +868,9 @@ describe("podible http", () => {
   test("supports browser-session access and logout", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -895,7 +897,7 @@ describe("podible http", () => {
       ],
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
 
     const unauthorized = await rpc(fetchHandler, "library.list", {});
     expect(unauthorized.error.code).toBe(-32001);
@@ -955,9 +957,9 @@ describe("podible http", () => {
   test("supports app login flow for Kindling-style bearer auth", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: {
         ...settings.auth,
@@ -967,7 +969,7 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
 
     const begin = await rpc(fetchHandler, "auth.beginAppLogin", { redirectUri: "kindling://auth/podible" }, 1);
     expect(begin.result.authorizeUrl).toContain("/auth/app/");
@@ -1032,12 +1034,12 @@ describe("podible http", () => {
   test("auth SPA shells expose no secrets and invalid or expired attempts redirect without granting sessions or codes", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
     settings.auth.plex.ownerToken = "owner-token-must-stay-server-side";
     settings.agents.apiKey = "agent-key-must-stay-server-side";
-    repo.updateSettings(settings);
-    const handler = createPodibleFetchHandler(repo, Date.now());
+    repo.settings.updateSettings(settings);
+    const handler = createPodibleFetchHandler(repo.db, Date.now());
     try {
       for (const route of ["/login?redirectTo=%2Flibrary", "/login/plex/loading", "/login/plex/result?ok=1&code=untrusted-code&redirectTo=%2Flibrary"]) {
         const page = await handler(new Request(`http://app.test${route}`));
@@ -1121,9 +1123,9 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
       });
@@ -1149,7 +1151,7 @@ describe("podible http", () => {
         ],
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
 
       const loginPage = await fetchHandler(new Request("http://app.test/login"));
       expect(loginPage.status).toBe(200);
@@ -1190,7 +1192,7 @@ describe("podible http", () => {
       expect(me.result.user).toMatchObject({ username: "alice", displayName: "Alice", isAdmin: true });
       expect(me.result.session.kind).toBe("browser");
       expect(repo.identity.listUsers("plex")[0]?.is_admin).toBe(1);
-      expect(repo.getSettings().auth.plex.ownerToken).toBe("plex-jwt-token");
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe("plex-jwt-token");
       expect(repo.identity.getPlexLoginAttempt(123)).toBeNull();
       const consumedAttempt = await fetchHandler(new Request(forwardUrl.toString()));
       const consumedResult = await plexResultLocation(consumedAttempt, false);
@@ -1238,9 +1240,9 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
       });
@@ -1253,7 +1255,7 @@ describe("podible http", () => {
         isAdmin: true,
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const start = await fetchHandler(
         new Request("http://app.test/login/plex/start?redirectTo=%2F%5Cuntrusted.invalid", {
           method: "POST",
@@ -1269,7 +1271,7 @@ describe("podible http", () => {
       expect(complete.headers.get("set-cookie")).toContain("podible_session=");
 
       expect(repo.identity.listUsers("plex")).toHaveLength(1);
-      expect(repo.getSettings().auth.plex.ownerToken).toBe("plex-jwt-token");
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe("plex-jwt-token");
 
       db.close();
     } finally {
@@ -1300,9 +1302,9 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: {
           ...settings.auth,
@@ -1322,7 +1324,7 @@ describe("podible http", () => {
       });
       repo.identity.createSession(adminUser.id, hashSessionToken("admin-session"), new Date(Date.now() + 60_000).toISOString());
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const adminCookie = "podible_session=admin-session";
 
       const page = await fetchHandler(
@@ -1348,7 +1350,7 @@ describe("podible http", () => {
       expect(cachedServers.result.servers).toEqual(servers.result.servers);
       expect(plexResourcesFetches).toBe(1);
 
-      const beforeSelection = repo.getSettings();
+      const beforeSelection = repo.settings.ensureSettings();
       const selected = await fetchHandler(
         new Request("http://app.test/admin/plex/select", {
           method: "POST",
@@ -1362,8 +1364,8 @@ describe("podible http", () => {
       expect(selected.status).toBe(303);
       expect(selected.headers.get("location")).toBe("/settings?plex_notice=Selected%20server.");
       expect(selected.headers.get("cache-control")).toBe("no-store");
-      expect(repo.getSettings().auth.plex.machineId).toBe("family-server");
-      expect(repo.getSettings()).toEqual({ ...beforeSelection, auth: { ...beforeSelection.auth,
+      expect(repo.settings.ensureSettings().auth.plex.machineId).toBe("family-server");
+      expect(repo.settings.ensureSettings()).toEqual({ ...beforeSelection, auth: { ...beforeSelection.auth,
         plex: { ...beforeSelection.auth.plex, machineId: "family-server" } } });
       expect(plexResourcesFetches).toBe(1);
 
@@ -1372,12 +1374,12 @@ describe("podible http", () => {
       }));
       expect(missing.status).toBe(303);
       expect(missing.headers.get("location")).toBe("/settings?plex_error=Missing%20machine%20id");
-      expect(repo.getSettings().auth.plex.machineId).toBe("family-server");
+      expect(repo.settings.ensureSettings().auth.plex.machineId).toBe("family-server");
 
       const rpcSelected = await rpc(fetchHandler, "adminWeb.selectPlexServer", { machineId: "friends-server" }, 3, { cookie: adminCookie });
       expect(rpcSelected.error).toBeUndefined();
       expect(rpcSelected.result).toEqual({ selectedMachineId: "friends-server" });
-      expect(repo.getSettings().auth.plex.machineId).toBe("friends-server");
+      expect(repo.settings.ensureSettings().auth.plex.machineId).toBe("friends-server");
       expect(plexResourcesFetches).toBe(2);
 
       db.close();
@@ -1431,9 +1433,9 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: {
           ...settings.auth,
@@ -1453,7 +1455,7 @@ describe("podible http", () => {
         isAdmin: true,
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const start = await fetchHandler(new Request("http://app.test/login/plex/start", { method: "POST" }));
       expect(start.status).toBe(200);
 
@@ -1506,9 +1508,9 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: {
           ...settings.auth,
@@ -1519,7 +1521,7 @@ describe("podible http", () => {
       repo.identity.upsertUser({ provider: "plex", providerUserId: "owner-user", username: "owner", displayName: "Owner", isAdmin: true });
       repo.identity.upsertUser({ provider: "plex", providerUserId: "existing-non-admin", username: "alice", displayName: "Alice", isAdmin: false });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const start = await fetchHandler(new Request("http://app.test/login/plex/start", { method: "POST" }));
       expect(start.status).toBe(200);
 
@@ -1531,7 +1533,7 @@ describe("podible http", () => {
       expect(me.result.user.username).toBe("alice");
       expect(me.result.user.isAdmin).toBe(false);
       expect(me.result.session.kind).toBe("browser");
-      expect(repo.getSettings().auth.plex.ownerToken).toBe(expiredJwt);
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe(expiredJwt);
 
       db.close();
     } finally {
@@ -1602,9 +1604,9 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: {
           ...settings.auth,
@@ -1614,14 +1616,14 @@ describe("podible http", () => {
       });
       repo.identity.upsertUser({ provider: "plex", providerUserId: "owner-user", username: "owner", displayName: "Owner", isAdmin: true });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const login = async () => {
         const start = await fetchHandler(new Request("http://app.test/login/plex/start", { method: "POST" }));
         expect(start.status).toBe(200);
         return fetchHandler(new Request("http://app.test/login/plex/complete?pinId=123"));
       };
       const signal = AbortSignal.timeout(5_000);
-      expect(await renewPlexOwnerToken(repo, signal)).toBe("relink-needed");
+      expect(await renewPlexOwnerToken(forRenewPlexOwnerToken(repo), signal)).toBe("relink-needed");
       const complete = await login();
       const resultLocation = await plexResultLocation(complete, false);
       expect(complete.headers.get("set-cookie")).toBeNull();
@@ -1634,19 +1636,19 @@ describe("podible http", () => {
       ownerSigningIn = true;
       const relink = await login();
       await plexResultLocation(relink, true);
-      expect(repo.getSettings().auth.plex.ownerToken).toBe(linkedJwt);
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe(linkedJwt);
       exchangeToken = expiredJwt;
-      await expect(renewPlexOwnerToken(repo, signal)).rejects.toThrow("fresh owner token");
-      expect(repo.getSettings().auth.plex.ownerToken).toBe(linkedJwt);
+      await expect(renewPlexOwnerToken(forRenewPlexOwnerToken(repo), signal)).rejects.toThrow("fresh owner token");
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe(linkedJwt);
       exchangeToken = renewedJwt;
       beforeRenewalResponse = () => {
-        const current = repo.getSettings();
-        repo.updateSettings({ ...current, feed: { ...current.feed, title: "Edited during renewal" } });
+        const current = repo.settings.ensureSettings();
+        repo.settings.updateSettings({ ...current, feed: { ...current.feed, title: "Edited during renewal" } });
       };
-      expect(await renewPlexOwnerToken(repo, signal)).toBe("renewed");
-      expect(repo.getSettings().auth.plex.ownerToken).toBe(renewedJwt);
-      expect(repo.getSettings().feed.title).toBe("Edited during renewal");
-      expect(await renewPlexOwnerToken(repo, signal)).toBe("not-due");
+      expect(await renewPlexOwnerToken(forRenewPlexOwnerToken(repo), signal)).toBe("renewed");
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe(renewedJwt);
+      expect(repo.settings.ensureSettings().feed.title).toBe("Edited during renewal");
+      expect(await renewPlexOwnerToken(forRenewPlexOwnerToken(repo), signal)).toBe("not-due");
 
       ownerSigningIn = false;
       sharedServer = "different-server";
@@ -1655,17 +1657,17 @@ describe("podible http", () => {
       sharedServer = "family-server";
       await plexResultLocation(await login(), true);
       expect(repo.identity.listUsers("plex")).toHaveLength(2);
-      expect(repo.getSettings().auth.plex.ownerToken).toBe(renewedJwt);
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe(renewedJwt);
 
       ownerSigningIn = true;
       await plexResultLocation(await login(), true);
       beforeRenewalResponse = () => {
-        const current = repo.getSettings();
-        repo.updateSettings({ ...current, auth: { ...current.auth, plex: { ...current.auth.plex, ownerToken: expiredJwt } } });
+        const current = repo.settings.ensureSettings();
+        repo.settings.updateSettings({ ...current, auth: { ...current.auth, plex: { ...current.auth.plex, ownerToken: expiredJwt } } });
       };
-      expect(await renewPlexOwnerToken(repo, signal)).toBe("superseded");
-      expect(repo.getSettings().auth.plex.ownerToken).toBe(expiredJwt);
-      expect(await renewPlexOwnerToken(repo, signal)).toBe("relink-needed");
+      expect(await renewPlexOwnerToken(forRenewPlexOwnerToken(repo), signal)).toBe("superseded");
+      expect(repo.settings.ensureSettings().auth.plex.ownerToken).toBe(expiredJwt);
+      expect(await renewPlexOwnerToken(forRenewPlexOwnerToken(repo), signal)).toBe("relink-needed");
 
       db.close();
     } finally {
@@ -1676,9 +1678,9 @@ describe("podible http", () => {
   test("allows library RPC but denies admin pages and admin RPC to non-admin browser sessions", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
     });
@@ -1692,7 +1694,7 @@ describe("podible http", () => {
     });
     repo.identity.createSession(user.id, hashSessionToken("session-token"), new Date(Date.now() + 60_000).toISOString());
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const cookieHeader = "podible_session=session-token";
 
     const library = await rpc(fetchHandler, "library.list", {}, 1, { cookie: cookieHeader });
@@ -1734,9 +1736,9 @@ describe("podible http", () => {
     const db = new Database(":memory:");
     try {
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      repo.ensureSettings();
-      const handler = createPodibleFetchHandler(repo, Date.now());
+      const repo = testStores(db);
+      repo.settings.ensureSettings();
+      const handler = createPodibleFetchHandler(repo.db, Date.now());
       const cookie = createBrowserSessionCookie(repo, { username: "reader" });
       const found = await rpc(handler, "openlibrary.search", { q: "one day", limit: 50 }, 1, { cookie });
       expect(found.error.code).toBe(-32000);
@@ -1761,9 +1763,9 @@ describe("podible http", () => {
     const db = new Database(":memory:");
     try {
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      repo.ensureSettings();
-      const handler = createPodibleFetchHandler(repo, Date.now());
+      const repo = testStores(db);
+      repo.settings.ensureSettings();
+      const handler = createPodibleFetchHandler(repo.db, Date.now());
       const cookie = createBrowserSessionCookie(repo, { username: "reader" });
       const found = await rpc(handler, "openlibrary.search", { q: "one day", limit: 50 }, 1, { cookie });
       expect(found.error).toBeUndefined();
@@ -1810,15 +1812,15 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
         torznab: [],
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
       const found = await rpc(fetchHandler, "openlibrary.search", { q: "Hyperion Dan Simmons", limit: 5 }, 1, {
@@ -1880,15 +1882,15 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
         torznab: [],
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
       const reader = repo.identity.listUsers().find((user) => user.username === "reader");
       const created = await rpc(fetchHandler, "library.create", { openLibraryKey: "/works/OL82563W" }, 1, {
@@ -1946,15 +1948,15 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
-      repo.updateSettings({
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
         torznab: [],
       });
 
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
       const first = await rpc(fetchHandler, "library.create", { openLibraryKey: "/works/OL25432584W" }, 1, {
@@ -1966,7 +1968,7 @@ describe("podible http", () => {
 
       expect(first.result.book.id).toBe(second.result.book.id);
       expect(repo.catalog.listAllBooks().map((book: any) => book.title)).toEqual(["Tough Guy"]);
-      const jobs = repo.listJobsByType("acquire").filter(job => job.book_id === first.result.book.id);
+      const jobs = repo.jobs.listJobsByType("acquire").filter(job => job.book_id === first.result.book.id);
       expect(jobs).toHaveLength(2);
       for (const response of [first,second])
         expect(response.result.acquisition_job_ids.sort()).toEqual(jobs.map(job => job.id).sort());
@@ -1980,9 +1982,9 @@ describe("podible http", () => {
   test("supports read-only GET rpc bridge and blocks mutating methods", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -1990,7 +1992,7 @@ describe("podible http", () => {
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     repo.catalog.updateBookMetadata(book.id, { wordCount: 188_000 });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
     const readRes = await fetchHandler(
@@ -2062,17 +2064,17 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
       const libraryRoot = path.join(isolatedDataDir, "library-rehydrate");
-      repo.updateSettings({
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
         torznab: [],
         libraryRoot,
       });
       const book = repo.catalog.createBook({ title: "Neuromancer", author: "William Gibson" });
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const adminCookie = createBrowserSessionCookie(repo, { isAdmin: true, username: "admin" });
 
       const hydrated = await rpc(fetchHandler, "library.rehydrate", { bookId: book.id }, 1, {
@@ -2174,10 +2176,10 @@ describe("podible http", () => {
     try {
       const db = new Database(":memory:");
       initializeApplication(db);
-      const repo = new BooksRepo(db);
-      const settings = repo.ensureSettings();
+      const repo = testStores(db);
+      const settings = repo.settings.ensureSettings();
       const libraryRoot = path.join(isolatedDataDir, "library-cover-rpc");
-      repo.updateSettings({
+      repo.settings.updateSettings({
         ...settings,
         auth: { ...settings.auth, mode: "plex" },
         torznab: [],
@@ -2185,7 +2187,7 @@ describe("podible http", () => {
       });
       const book = repo.catalog.createBook({ title: "A Court of Thorns and Roses", author: "Sarah J. Maas" });
       repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL17352669W" } });
-      const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+      const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
       const covers = await rpc(fetchHandler, "openlibrary.covers", { bookId: book.id, limit: 10 }, 1, {
@@ -2224,15 +2226,15 @@ describe("podible http", () => {
   test("supports rpc library.acquire for existing books", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
     });
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
     const acquire = await rpc(fetchHandler, "library.acquire", { bookId: book.id, media: ["ebook"] }, 1, {
@@ -2241,7 +2243,7 @@ describe("podible http", () => {
     expect(acquire.result.jobId).toBeGreaterThan(0);
     expect(acquire.result.media).toEqual(["ebook"]);
 
-    const job = repo.getJob(acquire.result.jobId);
+    const job = repo.jobs.getJob(acquire.result.jobId);
     expect(job?.type).toBe("acquire");
     expect(job?.book_id).toBe(book.id);
     expect(JSON.parse(job?.payload_json ?? "{}").media).toEqual(["ebook"]);
@@ -2252,9 +2254,9 @@ describe("podible http", () => {
   test("serves stored transcript json for manifestations", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -2301,7 +2303,7 @@ describe("podible http", () => {
       transcriptPath: transcriptFilePath,
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
     const response = await fetchHandler(
       new Request(`http://localhost/transcripts/m/${manifestation.id}.json`, {
@@ -2327,9 +2329,9 @@ describe("podible http", () => {
   test("exposes opaque playback urls over rpc and serves manifestation transcripts", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -2400,7 +2402,7 @@ describe("podible http", () => {
       transcriptPath: manifestationTranscriptPath,
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
     const result = await rpc(fetchHandler, "library.get", { bookId: book.id }, 1, { cookie: userCookie });
     const playback = result.result.book.playback;
@@ -2428,9 +2430,9 @@ describe("podible http", () => {
   test("serves transcript json without app-level brotli recompression", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const settings = repo.ensureSettings();
-    repo.updateSettings({
+    const repo = testStores(db);
+    const settings = repo.settings.ensureSettings();
+    repo.settings.updateSettings({
       ...settings,
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
@@ -2477,7 +2479,7 @@ describe("podible http", () => {
       transcriptPath: transcriptFilePath2,
     });
 
-    const fetchHandler = createPodibleFetchHandler(repo, Date.now());
+    const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
     const response = await fetchHandler(
       new Request(`http://localhost/transcripts/m/${manifestation.id}.json`, {

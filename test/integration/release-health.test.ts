@@ -1,3 +1,4 @@
+import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { assessConfirmedNukeReplacement } from "@podible/video/quality";
@@ -10,7 +11,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
 import type { JobRow } from "../../src/app-types";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { acquireMovie } from "../fixtures/acquisition-plans";
 import { feedTask } from "../fixtures/feed-worker";
@@ -24,19 +25,19 @@ import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtu
 async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "release-health-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const settings = defaultSettings();
   Object.assign(settings.movies, { managedRoot: root, plexViewPath: "/data/views/plex/movies" });
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: false });
   const request = repo.movies.request(user.id, fixtureMovie, policy);
   const fixture = createFixtureMovieServices(root);
-  const context = { repo, getSettings: () => repo.getSettings(), onLog: () => {}, movieServices: fixture.services };
-  const run = async (jobId: number) => acquireMovie(context, repo.getJob(jobId)!, fixture.services);
+  const context = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog: () => {}, movieServices: fixture.services };
+  const run = async (jobId: number) => acquireMovie(context, repo.jobs.getJob(jobId)!, fixture.services);
   const initial = async (width = 1920) => {
     const offer = fixture.addOffer("original", width);
-    const acquisition = admittedJob(repo, queueMovieAcquisition(repo, request.targetId, "initial"), { maxAttempts: 1 }).acquisition;
+    const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial"), { maxAttempts: 1 }).acquisition;
     await run(acquisition.job_id!);
     const versionId = repo.movies.target(request.targetId)!.active_version_id!;
     const file = repo.movies.version(versionId)!.files[0];
@@ -44,7 +45,7 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
     return { versionId, source, offer, file: path.join(root, "objects", file.relativePath) };
   };
   const report = (sourceTorrentId: number, reason = "Trusted tracker release report: corrupt final scene", reportId = randomUUID()) =>
-    reportConfirmedReleaseNuke(repo, { reportId, sourceTorrentId, reason }, admin.id);
+    reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(repo), { reportId, sourceTorrentId, reason }, admin.id);
   const links = async (directory = path.join(root, "views/plex/movies")): Promise<string[]> => {
     const result: string[] = [];
     for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
@@ -63,7 +64,7 @@ async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
     { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film" }, defaultVideoQualityPolicy);
   s.fixture.clearOffers();
   const offer = s.fixture.addOffer("unrelated-healthy", 1920);
-  const acquisition = queueMovieAcquisition(s.repo, request.targetId, "initial").acquisition;
+  const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), request.targetId, "initial").acquisition;
   await s.run(acquisition.job_id!);
   const versionId = s.repo.movies.target(request.targetId)!.active_version_id!;
   const file = path.join(s.root, "objects", s.repo.movies.version(versionId)!.files[0].relativePath);
@@ -80,7 +81,7 @@ function ingestRepairOffer(s: Awaited<ReturnType<typeof setup>>, offer: ReleaseO
 }
 
 async function routeRepairOffer(s: Awaited<ReturnType<typeof setup>>, releaseId: number, seen: number[][], matchTargetId?: number, replay?: JobRow) {
-  const job = replay ?? s.repo.createJob({ type: "movie_feed_match", payload: { releaseIds: [releaseId] } });
+  const job = replay ?? s.repo.jobs.createJob({ type: "movie_feed_match", payload: { releaseIds: [releaseId] } });
   await feedTask({ ...s.context, movieFeedMatcher: async ({ targets }) => {
     seen.push(targets.map((target) => target.targetId));
     return targets.filter(target => matchTargetId === undefined || target.targetId === matchTargetId)
@@ -174,20 +175,20 @@ test("trusted nuke evidence and autonomous recovery are atomic, authorized and i
   try {
     const old = await s.initial();
     const command = { reportId: randomUUID(), sourceTorrentId: old.source.id, reason: "Confirmed release defect" };
-    await expect(Promise.resolve().then(() => reportConfirmedReleaseNuke(s.repo, command, s.user.id))).rejects.toThrow("administrators");
+    await expect(Promise.resolve().then(() => reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.user.id))).rejects.toThrow("administrators");
     expect(s.repo.releaseHealth.evidence(old.source.id)).toBeNull();
     expect(() => s.report(999999)).toThrow("Unknown source");
     const before = s.repo.movies.acquisitions(s.request.targetId).length;
-    const result = reportConfirmedReleaseNuke(s.repo, command, s.admin.id);
+    const result = reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.admin.id);
     expect(result).toMatchObject({ idempotent: false, evidence: { status: "confirmed-nuked", source: { id: old.source.id } } });
     expect(result.replacements).toHaveLength(1);
     expect(s.repo.movies.acquisition(result.replacements[0].acquisitionId)?.reason).toBe("recovery");
-    expect(s.repo.getJob(result.replacements[0].jobId)?.type).toBe("movie_acquire");
+    expect(s.repo.jobs.getJob(result.replacements[0].jobId)?.type).toBe("movie_acquire");
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
-    expect(reportConfirmedReleaseNuke(s.repo, command, s.admin.id)).toMatchObject({ ...result, idempotent: true });
+    expect(reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.admin.id)).toMatchObject({ ...result, idempotent: true });
     expect(s.repo.movies.acquisitions(s.request.targetId)).toHaveLength(before + 1);
-    expect(() => reportConfirmedReleaseNuke(s.repo, { ...command, reason: "Different report" }, s.admin.id)).toThrow("another command");
-    expect(() => reportConfirmedReleaseNuke(s.repo, { ...command, url: "https://arbitrary.invalid" } as typeof command, s.admin.id)).toThrow();
+    expect(() => reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), { ...command, reason: "Different report" }, s.admin.id)).toThrow("another command");
+    expect(() => reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), { ...command, url: "https://arbitrary.invalid" } as typeof command, s.admin.id)).toThrow();
     expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(true);
     expect(await s.links()).toContain(old.file);
     expect(s.fixture.stats.removals).toBe(0);
@@ -295,7 +296,7 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
       const source = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "replacement")!;
       followup = s.report(source.id, "Defect confirmed just after promotion");
     } };
-    await acquireMovie(context, s.repo.getJob(firstReport.replacements[0].jobId)!, s.fixture.services);
+    await acquireMovie(context, s.repo.jobs.getJob(firstReport.replacements[0].jobId)!, s.fixture.services);
     expect(followup).not.toBeNull();
     const repair = (followup! as ReturnType<typeof s.report>).replacements[0];
     expect(repair.jobId).not.toBe(firstReport.replacements[0].jobId);
@@ -311,7 +312,7 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
 });
 
 async function interruptAfterSelection(s: Awaited<ReturnType<typeof setup>>, acquisitionId: number, jobId: number) {
-  const runId = s.repo.getJobExecution(jobId)!.run_id;
+  const runId = s.repo.jobs.getJobExecution(jobId)!.run_id;
   const get = OperationStore.prototype.get;
   // Expire the lease on the first ownership check after the selection commits.
   using check = spyOn(OperationStore.prototype, "get").mockImplementation(function (this: OperationStore, id) {
@@ -335,14 +336,14 @@ test("cached selection of a newly nuked hash alias is skipped on replay instead 
     s.fixture.clearOffers();
     const healthy = s.fixture.addOffer("healthy-upgrade", 1920);
     s.fixture.services.search = async () => ({ offers: [{ ...other.offer, key: "new-provider-alias" }, healthy], warnings: [] });
-    const acquisition = queueMovieAcquisition(s.repo, s.request.targetId, "upgrade").acquisition;
-    const job = s.repo.getJob(acquisition.job_id!)!;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
+    const job = s.repo.jobs.getJob(acquisition.job_id!)!;
     await interruptAfterSelection(s, acquisition.id, job.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBe("new-provider-alias");
     const repair = s.report(bad.id, "Stalled candidate now confirmed defective");
     for (const sibling of repair.replacements) {
       expect(sibling.jobId).not.toBe(job.id);
-      s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, s.repo.getJobExecution(sibling.jobId)!.run_id]);
+      s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, s.repo.jobs.getJobExecution(sibling.jobId)!.run_id]);
     }
     await s.run(job.id);
     const selected = s.repo.movies.version(s.repo.movies.target(s.request.targetId)!.active_version_id!)!;
@@ -358,8 +359,8 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
   try {
     const old = await s.initial();
     s.fixture.addOffer("equal-repair", 1920);
-    const acquisition = queueMovieAcquisition(s.repo, s.request.targetId, "upgrade").acquisition;
-    const job = s.repo.getJob(acquisition.job_id!)!;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
+    const job = s.repo.jobs.getJob(acquisition.job_id!)!;
     await interruptAfterSelection(s, acquisition.id, job.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBeNull();
     const report = s.report(old.source.id);
@@ -427,7 +428,7 @@ test("unregistered tracker telemetry is not a confirmed nuke or an equal-tier pu
     expect(canReplaceConfirmedNuke(s.db, s.request.targetId, old.versionId)).toBe(false);
     const before = s.fixture.stats.snatches;
     s.fixture.addOffer("equal", 1920);
-    const acquisition = queueMovieAcquisition(s.repo, s.request.targetId, "upgrade").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
     await s.run(acquisition.job_id!);
     expect(s.fixture.stats.snatches).toBe(before);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
@@ -455,7 +456,7 @@ test("a confirmed hash on another client blocks movie bytes without granting rep
     const file = s.repo.movies.version(old.versionId)!.files[0]!;
     const alias = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
       clientId: "another-client", infoHash: old.source.native_id, rootPath: s.root, rootToken: randomUUID() });
-    const source = s.repo.reuseTorrent({ clientId: alias.client_id, nativeId: alias.info_hash })!;
+    const source = s.repo.reuse.reuseTorrent({ clientId: alias.client_id, nativeId: alias.info_hash })!;
     expect(s.report(source.id).replacements).toEqual([]);
     expect(s.repo.releaseHealth.isContentFileBlocked(file.id)).toBe(true);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
@@ -485,7 +486,7 @@ test("a held source outside the acquisition can block publication but cannot aut
     const version = "movie:" + old.versionId;
     const held = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
       clientId: "other-client", infoHash: "f".repeat(40), rootPath: s.root, rootToken: randomUUID() });
-    const source = s.repo.reuseTorrent({ clientId: held.client_id, nativeId: held.info_hash })!;
+    const source = s.repo.reuse.reuseTorrent({ clientId: held.client_id, nativeId: held.info_hash })!;
     expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", [version]).changes).toBe(1);
     s.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",
       [version, held.client_id, held.info_hash]);
@@ -536,15 +537,15 @@ test("enqueue failure rolls back trusted evidence and report receipt rather than
       WHEN EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
         WHERE j.id=NEW.job_id AND j.type='movie_acquire' AND a.reason='recovery')
       BEGIN SELECT RAISE(ABORT,'Outbox unavailable'); END`);
-    expect(() => reportConfirmedReleaseNuke(s.repo, command, s.admin.id)).toThrow("Outbox unavailable");
+    expect(() => reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.admin.id)).toThrow("Outbox unavailable");
     expect(s.repo.movies.acquisitions(s.request.targetId)).toEqual(before);
     expect(s.repo.releaseHealth.evidence(old.source.id)).toBeNull();
-    expect(s.repo.getJsonState(`release-health:report:${command.reportId}`)).toBeNull();
+    expect(s.repo.settings.getJsonState(`release-health:report:${command.reportId}`)).toBeNull();
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     s.db.exec("DROP TRIGGER reject_replacement");
-    const retry = reportConfirmedReleaseNuke(s.repo, command, s.admin.id);
+    const retry = reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.admin.id);
     expect(retry.replacements).toHaveLength(1);
-    expect(s.repo.getJobExecution(retry.replacements[0]!.jobId)).toBeTruthy();
+    expect(s.repo.jobs.getJobExecution(retry.replacements[0]!.jobId)).toBeTruthy();
   } finally { await s.close(); }
 });
 

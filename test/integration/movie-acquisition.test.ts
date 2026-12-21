@@ -1,3 +1,7 @@
+import {
+  forCrossSeedOffer, forMovieAdmission, forMovieRequestView, forQueueMovieEviction,
+  forQueueSelectedCrossSeeds, forRememberSelectedCopies, forScreenWithdrawal, forSelectedCopies,
+} from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import bencode from "bencode";
@@ -6,7 +10,7 @@ import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { movieLibrary as setup } from "../fixtures/movie-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { LostLease } from "../../src/runtime/lease";
 import { OperationStore } from "../../src/db/operations";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
@@ -34,7 +38,7 @@ test("the movie configuration pins the client that will actually register the tr
     const other = {...selected,client:{...selected.client,id:"different-client"}};
     using checkpoints = spyOn(selection, "selectionCheckpoint");
     async function configuration(context:typeof s.context, provider:typeof selected) {
-      const job = s.repo.getJob(s.enqueue().job_id!)!;
+      const job = s.repo.jobs.getJob(s.enqueue().job_id!)!;
       checkpoints.mockClear();
       await acquireMovie(context,job,provider);
       expect(checkpoints).toHaveBeenCalledTimes(1);
@@ -58,7 +62,7 @@ test("new movie downloads write straight into canonical objects and publish the 
     s.fixture.services.client.sealDownload = async () => { sealed++; };
     s.fixture.addOffer("canonical-first", 1280);
     const acquisition = s.enqueue();
-    await acquireMovie(s.context, s.repo.getJob(acquisition.job_id!)!, s.fixture.services);
+    await acquireMovie(s.context, s.repo.jobs.getJob(acquisition.job_id!)!, s.fixture.services);
     const [download] = s.repo.movies.downloads(s.request.targetId);
     const location = JSON.parse(download!.location_json);
     const sourceRoot = path.join(s.root, "downloads", location.relativePath);
@@ -82,7 +86,7 @@ test.each(["lost lease", "finish failure"] as const)("movie promotion and acquis
     s.fixture.addOffer("atomic-publication", 1920);
     const acquisition = s.enqueue();
     const job = acquisition.job_id!;
-    const run = s.repo.getJobExecution(job)!.run_id;
+    const run = s.repo.jobs.getJobExecution(job)!.run_id;
     const { library } = s.fixture.services;
     const verify = library.verify;
     let verifications = 0;
@@ -113,7 +117,7 @@ test.each(["lost lease", "finish failure"] as const)("movie promotion and acquis
     const version = s.repo.movies.importedVersion(acquisition.id);
     expect(version).not.toBeNull();
     using db = openDatabase(path.join(s.root, "app.sqlite"));
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const publication = () => ({
       selected: repo.movies.target(targetId)!.active_version_id,
       revision: repo.movies.target(targetId)!.revision,
@@ -129,9 +133,9 @@ test.each(["lost lease", "finish failure"] as const)("movie promotion and acquis
     expect(repo.operations.get(run)?.status).toBe("running");
     const effects = { ...s.fixture.stats, verifications };
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
-    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    const resume = operationDispatcher({ ...s.context, db: repo.db, getSettings: () => repo.settings.ensureSettings() });
     expect(await resume()).toBe(true);
-    expect(repo.getJobStatus(job)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(job)).toBe("succeeded");
     const committed = { selected: version, revision: revision + 1, finished: true, available: 1 };
     expect({ beforeRestart, afterRestart: publication(), effects: { ...s.fixture.stats, verifications } })
       .toEqual({ beforeRestart: committed, afterRestart: committed, effects });
@@ -163,18 +167,18 @@ for (const store of ["converted", "fresh"] as const) {
           await add(input);
           throw failure; // The daemon accepted the add but the reply never reached the writer.
         };
-        const original = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+        const original = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
         const job = original.job_id!;
         // A second automatic attempt would reconcile the landed add before the viewer returns.
         if (fault === "unresolved registration") s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
-        const run = repo.getJobExecution(job)!.run_id;
+        const run = repo.jobs.getJobExecution(job)!.run_id;
         const tick = operationDispatcher(s.context);
-        for (let step = 0; step < 12 && repo.getJobStatus(job) !== "failed"; step++) {
+        for (let step = 0; step < 12 && repo.jobs.getJobStatus(job) !== "failed"; step++) {
           s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
           try { expect(await tick()).toBe(true); }
           catch (error) { if (error !== failure) throw error; }
         }
-        expect(repo.getJobStatus(job)).toBe("failed");
+        expect(repo.jobs.getJobStatus(job)).toBe("failed");
         expect(repo.movies.acquisition(original.id)!.finished_at).toBeNull();
         expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
         expect(fixture.stats.snatches).toBe(1);
@@ -182,7 +186,7 @@ for (const store of ["converted", "fresh"] as const) {
         if (returning) {
           expect(staged).not.toBeNull();
           expect(repo.movies.publicationAcquisitionId(targetId)).toBe(original.id);
-          withdrawMediaRequest(repo, "movies", s.request.requestId);
+          withdrawMediaRequest(forScreenWithdrawal(repo), "movies", s.request.requestId);
           expect(repo.movies.requestById(s.request.requestId)!.withdrawn_at).not.toBeNull();
         } else {
           expect(registration().users).toHaveLength(1);
@@ -195,32 +199,32 @@ for (const store of ["converted", "fresh"] as const) {
         client.ensureAdded = async () => { throw new Error("Must not repeat the original add"); };
         library.verify = verify;
         expect(repo.movies.currentAcquisition(targetId)?.id).toBe(original.id);
-        expect(repo.getJobStatus(job)).toBe("failed");
-        const { request, joined } = repo.transaction(() => {
+        expect(repo.jobs.getJobStatus(job)).toBe("failed");
+        const { request, joined } = repo.jobs.transaction(() => {
           const next = repo.movies.request(returning ? s.user.id : viewer.id, fixtureMovie, policy);
           expect(next.targetId).toBe(targetId);
-          expect(movieRequestView(repo, next.requestId).available).toBe(false);
-          return { request: next, joined: queueMovieAcquisition(repo, next.targetId, "initial") };
+          expect(movieRequestView(forMovieRequestView(repo), next.requestId).available).toBe(false);
+          return { request: next, joined: queueMovieAcquisition(forMovieAdmission(repo), next.targetId, "initial") };
         });
         expect(joined.acquisition).toMatchObject({ id: original.id, job_id: job });
         expect(joined.shared).toBe(true);
-        expect(repo.getJobExecution(job)!.run_id).toBe(run);
-        expect(repo.getJobStatus(job)).toBe("queued");
-        for (let step = 0; step < 8 && repo.getJobStatus(job) !== "succeeded"; step++) {
+        expect(repo.jobs.getJobExecution(job)!.run_id).toBe(run);
+        expect(repo.jobs.getJobStatus(job)).toBe("queued");
+        for (let step = 0; step < 8 && repo.jobs.getJobStatus(job) !== "succeeded"; step++) {
           repo.operations.signalTransfers();
           expect(await tick()).toBe(true);
         }
-        expect(repo.getJobStatus(job)).toBe("succeeded");
-        expect(repo.listJobsByType("movie_acquire").map(row => row.id)).toEqual([job]);
+        expect(repo.jobs.getJobStatus(job)).toBe("succeeded");
+        expect(repo.jobs.listJobsByType("movie_acquire").map(row => row.id)).toEqual([job]);
         expect(repo.movies.acquisitions(targetId).map(row => row.id)).toEqual([original.id]);
         expect(repo.movies.acquisition(original.id)!.finished_at).not.toBeNull();
-        expect(movieRequestView(repo, request.requestId).available).toBe(true);
+        expect(movieRequestView(forMovieRequestView(repo), request.requestId).available).toBe(true);
         expect(repo.movies.target(targetId)!.active_version_id).toBe(staged ?? repo.movies.importedVersion(original.id));
         expect(repo.movies.publications()).toHaveLength(0);
         expect(repo.movies.events(targetId).filter(event => event.stage === "available")).toHaveLength(1);
         expect(repo.movies.downloads(targetId, original.id).map(row => row.native_id)).toEqual([offer.infoHash!]);
         expect(fixture.stats).toMatchObject({ snatches: 1, searches: 1, removals: 0 });
-        const roots = movieRoots(s.root, repo.getSettings().movies.plexViewPath);
+        const roots = movieRoots(s.root, repo.settings.ensureSettings().movies.plexViewPath);
         const entries = movieViewEntries(repo.movies, roots);
         expect(entries).toHaveLength(1);
         const [entry] = entries;
@@ -237,14 +241,14 @@ for (const store of ["converted", "fresh"] as const) {
 test(`lost acknowledgement of a reused movie repairs the missing target view without republishing`, async () => {
   const s = await setup();
   try {
-    const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
+    const roots = movieRoots(s.root, s.repo.settings.ensureSettings().movies.plexViewPath);
     const offer = s.fixture.addOffer("original", 1280);
     const original = s.enqueue();
     const tick = operationDispatcher(s.context);
     expect(await tick()).toBe(true);
     expect(s.repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
     expect(await tick()).toBe(true);
-    expect(s.repo.getJobStatus(original.job_id!)).toBe("succeeded");
+    expect(s.repo.jobs.getJobStatus(original.job_id!)).toBe("succeeded");
     const version = s.repo.movies.importedVersion(original.id);
     expect(version).not.toBeNull();
     const [source] = movieViewEntries(s.repo.movies, roots);
@@ -254,8 +258,8 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
       ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1,
     });
     expect(targetId).not.toBe(s.request.targetId);
-    const reuse = queueMovieAcquisition(s.repo, targetId, "initial").acquisition;
-    const run = s.repo.getJobExecution(reuse.job_id!)!.run_id;
+    const reuse = queueMovieAcquisition(forMovieAdmission(s.repo), targetId, "initial").acquisition;
+    const run = s.repo.jobs.getJobExecution(reuse.job_id!)!.run_id;
     const publish = operationDispatcher({
       ...s.context,
       onPlexChange: () => () => { throw new LostLease("Lost reuse acknowledgement"); },
@@ -263,7 +267,7 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     await expect(publish()).rejects.toThrow("Lost reuse acknowledgement");
 
     using db = openDatabase(path.join(s.root, "app.sqlite"));
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     expect(repo.operations.get(run)?.status).toBe("running");
     expect(repo.movies.acquisition(reuse.id)?.finished_at).toBeTruthy();
     expect(repo.movies.importedVersion(reuse.id)).toBeNull();
@@ -285,9 +289,9 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     s.fixture.services.library.verify = async () => { throw new Error("Unexpected Plex verification"); };
     s.fixture.services.client.ensureAdded = async () => { throw new Error("Unexpected torrent add"); };
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
-    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    const resume = operationDispatcher({ ...s.context, db: repo.db, getSettings: () => repo.settings.ensureSettings() });
     expect(await resume()).toBe(true);
-    expect(repo.getJobStatus(reuse.job_id!)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(reuse.job_id!)).toBe("succeeded");
     expect(s.fixture.stats).toEqual(effects);
     expect(repo.movies.target(targetId)?.revision).toBe(selected.revision);
     expect(repo.movies.events(targetId).filter(event => event.stage === "available")).toHaveLength(1);
@@ -301,15 +305,15 @@ test(`movie upgrade retry retires the old Plex link after post-selection cleanup
   const s = await setup();
   try {
     const { targetId } = s.request;
-    const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
+    const roots = movieRoots(s.root, s.repo.settings.ensureSettings().movies.plexViewPath);
     const tick = operationDispatcher(s.context);
     async function drive(job: number) {
-      const run = s.repo.getJobExecution(job)!.run_id;
-      for (let i = 0; i < 10 && s.repo.getJobStatus(job) !== "succeeded"; i++) {
+      const run = s.repo.jobs.getJobExecution(job)!.run_id;
+      for (let i = 0; i < 10 && s.repo.jobs.getJobStatus(job) !== "succeeded"; i++) {
         s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
         expect(await tick()).toBe(true);
       }
-      expect(s.repo.getJobStatus(job)).toBe("succeeded");
+      expect(s.repo.jobs.getJobStatus(job)).toBe("succeeded");
     }
     s.fixture.addOffer("original", 1280);
     await drive(s.enqueue().job_id!);
@@ -334,17 +338,17 @@ test(`movie upgrade retry retires the old Plex link after post-selection cleanup
     library.verify = verify;
 
     using db = openDatabase(path.join(s.root, "app.sqlite"));
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     if (migration !== "shared") {
-      expect(repo.getJobStatus(upgrade.job_id!)).toBe("failed");
-      repo.retryJob(upgrade.job_id!);
+      expect(repo.jobs.getJobStatus(upgrade.job_id!)).toBe("failed");
+      repo.jobs.retryJob(upgrade.job_id!);
     }
     expect(repo.movies.publishedItems(upgrade).map(row => row.itemId)).toEqual(["movie:" + targetId]);
-    const run = repo.getJobExecution(upgrade.job_id!)!.run_id;
+    const run = repo.jobs.getJobExecution(upgrade.job_id!)!.run_id;
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
-    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    const resume = operationDispatcher({ ...s.context, db: repo.db, getSettings: () => repo.settings.ensureSettings() });
     expect(await resume()).toBe(true);
-    expect(repo.getJobStatus(upgrade.job_id!)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(upgrade.job_id!)).toBe("succeeded");
     expect(repo.movies.target(targetId)!.revision).toBe(selected.revision);
     expect(s.fixture.stats.snatches).toBe(2);
     await expect(fs.lstat(oldLink)).rejects.toMatchObject({ code: "ENOENT" });
@@ -363,16 +367,16 @@ test("movie completion queues selected tracker copies before Plex, without dupli
     s.fixture.services.decider.select = async input => ({ ...await select(input), matchingOffers: [copy] });
     s.fixture.setPlexVerified(false);
     const acquisition = s.enqueue();
-    const job = s.repo.getJob(acquisition.job_id!)!;
+    const job = s.repo.jobs.getJob(acquisition.job_id!)!;
     await expect(acquireMovie(s.context, job, s.fixture.services)).rejects.toThrow("Plex did not verify");
     const [receipt] = s.repo.crossSeed.receipts();
     expect(receipt).toBeDefined();
     expect(receipt!.command.selectionCopyId).toBeDefined();
     expect(receipt!.command.releaseId).toBeUndefined();
-    expect(crossSeedOffer(s.repo, receipt!.command).key).toBe(copy.key);
+    expect(crossSeedOffer(forCrossSeedOffer(s.repo), receipt!.command).key).toBe(copy.key);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).toBeNull();
-    expect(queueSelectedCrossSeeds(s.repo, { media: "movie", targetId: s.request.targetId }, acquisition.id, primary.key)[0]?.jobId).toBe(receipt!.jobId);
+    expect(queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(s.repo), { media: "movie", targetId: s.request.targetId }, acquisition.id, primary.key)[0]?.jobId).toBe(receipt!.jobId);
     expect(s.repo.crossSeed.receipts()).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
   } finally { await s.close(); }
@@ -387,8 +391,8 @@ test("a completed download that fails import review never dispatches its selecte
     s.fixture.services.decider.select = async input => ({ ...await select(input), matchingOffers: [copy] });
     s.fixture.services.decider.inspect = async () => { throw new Error("Synthetic import review failure"); };
     const acquisition = s.enqueue();
-    await expect(acquireMovie(s.context, s.repo.getJob(acquisition.job_id!)!, s.fixture.services)).rejects.toThrow("import review failure");
-    expect(selectedCopies(s.repo, { media: "movie", targetId: s.request.targetId }, acquisition.id, primary.key)).toHaveLength(1);
+    await expect(acquireMovie(s.context, s.repo.jobs.getJob(acquisition.job_id!)!, s.fixture.services)).rejects.toThrow("import review failure");
+    expect(selectedCopies(forSelectedCopies(s.repo), { media: "movie", targetId: s.request.targetId }, acquisition.id, primary.key)).toHaveLength(1);
     expect(s.repo.crossSeed.receipts()).toHaveLength(0);
     expect(s.fixture.stats.snatches).toBe(1);
   } finally { await s.close(); }
@@ -399,7 +403,7 @@ test("movie acquisition publishes, upgrades without losing old bytes, and retain
     s.fixture.addOffer("first", 1280);
     await acquireMovie(
       s.context,
-      s.repo.getJob(s.enqueue().job_id!)!,
+      s.repo.jobs.getJob(s.enqueue().job_id!)!,
       s.fixture.services,
     );
     const first = s.repo.movies.target(s.request.targetId)!.active_version_id!;
@@ -410,7 +414,7 @@ test("movie acquisition publishes, upgrades without losing old bytes, and retain
     s.fixture.addOffer("better", 1920);
     await acquireMovie(
       s.context,
-      s.repo.getJob(s.enqueue("upgrade").job_id!)!,
+      s.repo.jobs.getJob(s.enqueue("upgrade").job_id!)!,
       s.fixture.services,
     );
     expect(
@@ -426,7 +430,7 @@ test("movie acquisition publishes, upgrades without losing old bytes, and retain
     s.fixture.addOffer("equal", 1920);
     await acquireMovie(
       s.context,
-      s.repo.getJob(s.enqueue("upgrade").job_id!)!,
+      s.repo.jobs.getJob(s.enqueue("upgrade").job_id!)!,
       s.fixture.services,
     );
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).toBe(
@@ -453,7 +457,7 @@ for (const issue of ["missing", "duplicated"] as const) {
       let probes = 0;
       s.fixture.services.probe = async () => { probes++; throw new Error("Unexpected probe"); };
       const acquisition = s.enqueue();
-      await expect(acquireMovie(s.context, s.repo.getJob(acquisition.job_id!)!, s.fixture.services))
+      await expect(acquireMovie(s.context, s.repo.jobs.getJob(acquisition.job_id!)!, s.fixture.services))
         .rejects.toThrow("manifest changed");
       expect(probes).toBe(0);
       expect(s.repo.movies.publications()).toHaveLength(0);
@@ -478,7 +482,7 @@ for (const same of [true,false]) test(`a saved movie link can only refresh from 
       if (current.url === offer.url) throw new MetainfoHttpError(410, 0);
       return fetch(current);
     };
-    s.repo.retryJob(acquisition.job_id!);
+    s.repo.jobs.retryJob(acquisition.job_id!);
     const tick = operationDispatcher(s.context);
     if (same) expect(await tick()).toBe(true);
     else await expect(tick()).rejects.toThrow("HTTP 410");
@@ -492,7 +496,7 @@ test("a movie cannot select a changed torrent under an existing cross-seed sourc
   try {
     const offer = s.fixture.addOffer("changed",1920);
     const acquisition = s.enqueue();
-    rememberSelectedCopies(s.repo,{media:"movie",targetId:s.request.targetId},acquisition.id,
+    rememberSelectedCopies(forRememberSelectedCopies(s.repo),{media:"movie",targetId:s.request.targetId},acquisition.id,
       {...offer,infoHash:"a".repeat(40)});
     await expect(operationDispatcher(s.context)()).rejects.toThrow("Selection identity changed");
     expect(s.fixture.stats.snatches).toBe(0);
@@ -519,14 +523,14 @@ for (const change of ["review", "limit"] as const) {
         expect(s.db.query(`UPDATE lifecycle_rankings SET plan_json=json_set(plan_json,
           '$.attempts[0].review.reason','altered')`).run().changes).toBe(1);
       } else {
-        const settings = s.repo.getSettings();
+        const settings = s.repo.settings.ensureSettings();
         settings.movies.maximumReleaseBytes = offer.sizeBytes! - 1;
-        s.repo.updateSettings(settings);
+        s.repo.settings.updateSettings(settings);
       }
       services.search = async () => { throw new Error("New search under changed rules"); };
-      const repo = new BooksRepo(s.db);
-      repo.retryJob(acquisition.job_id!);
-      await expect(operationDispatcher({...s.context,repo})()).rejects.toThrow(
+      const repo = testStores(s.db);
+      repo.jobs.retryJob(acquisition.job_id!);
+      await expect(operationDispatcher({...s.context,db: repo.db})()).rejects.toThrow(
         change === "review" ? "Mismatched selection checkpoint" : "New search under changed rules",
       );
       expect(fetched).toBe(1);
@@ -541,7 +545,7 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
     const job = acquisition.job_id!;
     expect(await operationDispatcher(s.context)()).toBe(true);
     const decision = JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!);
-    const operation = s.repo.operations.get(s.repo.getJobExecution(job)!.run_id!)!;
+    const operation = s.repo.operations.get(s.repo.jobs.getJobExecution(job)!.run_id!)!;
     const subscription = JSON.parse(operation.state_json!);
     expect(subscription.attachment.offer.key).toBe(healthy.key);
     expect(subscription.attachment.selection.offerKey).toBe(healthy.key);
@@ -565,10 +569,10 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
     expect(s.repo.operations.signalTransfers("torrent:" + healthy.infoHash)).toBe(1);
 
     using db = openDatabase(path.join(s.root, "app.sqlite"));
-    const repo = new BooksRepo(db);
-    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    const repo = testStores(db);
+    const resume = operationDispatcher({ ...s.context, db: repo.db, getSettings: () => repo.settings.ensureSettings() });
     await expect(resume()).rejects.toThrow("Mismatched selection checkpoint");
-    expect(repo.candidateHistory(job, "movie:" + acquisition.id).entries).toEqual([]);
+    expect(repo.jobs.candidateHistory(job, "movie:" + acquisition.id).entries).toEqual([]);
     expect(s.fixture.stats.searches).toBe(1);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(repo.movies.downloads(s.request.targetId, acquisition.id).map(row => row.id)).toEqual([bound!.id]);
@@ -585,7 +589,7 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     const { ensureAdded, inspect } = client;
     const acquisition = s.enqueue(), job = acquisition.job_id!;
     const pin = () => {
-      const operation = s.repo.operations.get(s.repo.getJobExecution(job)!.run_id)!;
+      const operation = s.repo.operations.get(s.repo.jobs.getJobExecution(job)!.run_id)!;
       return operation.stage === "register" ? JSON.parse(operation.state_json!) : undefined;
     };
     client.ensureAdded = async () => { throw new Error("Unknown movie add outcome"); };
@@ -601,12 +605,12 @@ test("movie restart consumes an absent add rejected for capacity before searchin
       s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF stage ON operations
         WHEN OLD.stage='register' AND NEW.stage!='register'
         BEGIN SELECT RAISE(ABORT, 'Cannot clear movie pin'); END`);
-      s.repo.retryJob(job);
+      s.repo.jobs.retryJob(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear movie pin");
       expect(pin().cache.infoHash).toBe(first.infoHash);
       expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
       s.db.exec("DROP TRIGGER fail_clear");
-      s.repo.retryJob(job);
+      s.repo.jobs.retryJob(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted fallback search");
     } finally { space.mockRestore(); }
     expect(observed).toEqual([first.infoHash!, first.infoHash!]);
@@ -615,9 +619,9 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     client.ensureAdded = ensureAdded;
     client.inspect = inspect;
     services.search = search;
-    const repo = new BooksRepo(s.db);
-    repo.retryJob(job);
-    expect(await operationDispatcher({ ...s.context, repo })()).toBe(true);
+    const repo = testStores(s.db);
+    repo.jobs.retryJob(job);
+    expect(await operationDispatcher({ ...s.context, db: repo.db })()).toBe(true);
     expect(repo.movies.downloads(s.request.targetId).map(row => row.offer_key)).toEqual([fallback.key]);
   } finally { await s.close(); }
 });
@@ -640,10 +644,10 @@ test("a capacity rejection before restart leaves the movie blocked, not waiting 
     };
     const job = s.enqueue().job_id!;
     await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted after capacity rejection");
-    const repo = new BooksRepo(s.db);
-    repo.retryJob(job);
-    expect(await operationDispatcher({...s.context,repo})()).toBe(true);
-    expect(repo.getJobStatus(job)).toBe("succeeded");
+    const repo = testStores(s.db);
+    repo.jobs.retryJob(job);
+    expect(await operationDispatcher({...s.context,db: repo.db})()).toBe(true);
+    expect(repo.jobs.getJobStatus(job)).toBe("succeeded");
     const last = repo.movies.events(s.request.targetId).at(-1);
     expect(last?.stage).toBe("blocked");
     expect(last?.message).toContain("disk space");
@@ -658,9 +662,9 @@ for (const ranked of [false,true]) test("a rejected movie and its torrent aliase
     const large = addOffer("oversized-movie",1920);
     const alias = addOffer("alias",1920);
     const good = addOffer("ok",1280);
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     settings.movies.maximumReleaseBytes = good.sizeBytes!;
-    s.repo.updateSettings(settings);
+    s.repo.settings.updateSettings(settings);
     large.sizeBytes = null;
     alias.infoHash = large.infoHash!.toUpperCase();
     alias.sizeBytes = null;
@@ -690,14 +694,14 @@ for (const ranked of [false,true]) test("a rejected movie and its torrent aliase
     expect(reviews).toBe(ranked ? 1 : 2);
     services.search = async () => { throw new Error("Restart repeated search"); };
     services.decider.select = async () => { throw new Error("Restart repeated selection"); };
-    const repo = new BooksRepo(s.db);
-    repo.retryJob(acquisition.job_id!);
-    const tick = operationDispatcher({...s.context,repo});
-    for (let i=0; i<10 && repo.getJobStatus(acquisition.job_id!) !== "succeeded"; i++) {
+    const repo = testStores(s.db);
+    repo.jobs.retryJob(acquisition.job_id!);
+    const tick = operationDispatcher({...s.context,db: repo.db});
+    for (let i=0; i<10 && repo.jobs.getJobStatus(acquisition.job_id!) !== "succeeded"; i++) {
       repo.operations.signalTransfers();
       expect(await tick()).toBe(true);
     }
-    expect(repo.getJobStatus(acquisition.job_id!)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(acquisition.job_id!)).toBe("succeeded");
     expect(fetched).toEqual([large.key,good.key,good.key]);
     expect(s.db.query(`SELECT reference ->> '$.position',reference ->> '$.releaseId' FROM lifecycle_events
       WHERE event='candidate-selected' AND reference ->> '$.acquisitionId'=? ORDER BY sequence`).values("movie:"+acquisition.id))
@@ -717,7 +721,7 @@ test("a stalled manual movie selection never authorizes an automatic replacement
     s.fixture.addOffer("working",1280);
     const acquisition = s.enqueue();
     s.repo.movies.decision(acquisition.id,{manualOffer});
-    const run = s.repo.getJobExecution(acquisition.job_id!)!.run_id;
+    const run = s.repo.jobs.getJobExecution(acquisition.job_id!)!.run_id;
     const tick = operationDispatcher({...s.context,downloadNetworkAvailable:async()=>true});
     expect(await tick()).toBe(true);
     s.fixture.downloads.get(manualOffer.infoHash!)!.polls += 600;
@@ -742,12 +746,12 @@ test("a finished manual rejection is terminal before operation acknowledgement",
     const manualOffer = addOffer("manually-selected-large-copy",1920);
     const other = addOffer("small",1280);
     manualOffer.sizeBytes = null;
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     settings.movies.maximumReleaseBytes = other.sizeBytes!;
-    s.repo.updateSettings(settings);
+    s.repo.settings.updateSettings(settings);
     const row = s.enqueue();
     s.repo.movies.decision(row.id,{manualOffer});
-    const runId = s.repo.getJobExecution(row.job_id!)!.run_id;
+    const runId = s.repo.jobs.getJobExecution(row.job_id!)!.run_id;
     {
       const advance = OperationStore.prototype.advance;
       using ack = spyOn(OperationStore.prototype, "advance").mockImplementation(function (this: OperationStore, claim, apply) {
@@ -755,16 +759,16 @@ test("a finished manual rejection is terminal before operation acknowledgement",
           throw new LostLease("Interrupted before rejection acknowledgement");
         return advance.call(this, claim, apply);
       });
-      await expect(acquireMovie(s.context, s.repo.getJob(row.job_id!)!, services)).rejects.toThrow(LostLease);
+      await expect(acquireMovie(s.context, s.repo.jobs.getJob(row.job_id!)!, services)).rejects.toThrow(LostLease);
     }
     expect(s.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [runId]).changes).toBe(1);
     expect(s.repo.movies.acquisition(row.id)?.finished_at).toBeTruthy();
     expect(stats.snatches).toBe(0);
-    const repo = new BooksRepo(s.db);
+    const repo = testStores(s.db);
     services.search = async () => { throw new Error("Unauthorized replacement search"); };
     services.decider.select = async () => { throw new Error("Repeated manual selection"); };
-    expect(await operationDispatcher({...s.context,repo})()).toBe(true);
-    expect(repo.getJobStatus(row.job_id!)).toBe("succeeded");
+    expect(await operationDispatcher({...s.context,db: repo.db})()).toBe(true);
+    expect(repo.jobs.getJobStatus(row.job_id!)).toBe("succeeded");
     expect(stats.snatches).toBe(0);
   } finally { await s.close(); }
 });
@@ -788,13 +792,13 @@ test.each([false, true])("a movie re-request after eviction republishes only the
       ensureAdded: async input => ({ ...await client.ensureAdded(input), clientId }) };
     const tick = operationDispatcher(s.context);
     const acquire = async () => {
-      const { acquisition } = queueMovieAcquisition(repo, targetId, "initial");
+      const { acquisition } = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial");
       const job = acquisition.job_id!;
-      for (let step = 0; step < 8 && repo.getJobStatus(job) !== "succeeded"; step++) {
+      for (let step = 0; step < 8 && repo.jobs.getJobStatus(job) !== "succeeded"; step++) {
         repo.operations.signalTransfers();
         expect(await tick()).toBe(true);
       }
-      expect(repo.getJobStatus(job)).toBe("succeeded");
+      expect(repo.jobs.getJobStatus(job)).toBe("succeeded");
       return acquisition.id;
     };
     await acquire();
@@ -819,10 +823,10 @@ test.each([false, true])("a movie re-request after eviction republishes only the
       }] }) } },
     };
     const key = { namespace: "movie-target", id: String(targetId) };
-    const eviction = await queueMovieEviction(repo, { targetId, expectedRevision: repo.retention.get(key)!.revision,
+    const eviction = await queueMovieEviction(forQueueMovieEviction(repo), { targetId, expectedRevision: repo.retention.get(key)!.revision,
       reason: "Watched movie" }, retentionAdapters);
     await operationDispatcher({ ...s.context, retentionAdapters })();
-    expect(repo.getJobStatus(eviction.jobId)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(eviction.jobId)).toBe("succeeded");
     expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
     await expect(fs.stat(canonical)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await fs.readFile(seed!.path)).toEqual(bytes);
@@ -856,7 +860,7 @@ test("a new automatic search excludes prior movie transfers even under another l
     };
     const first = s.enqueue();
     s.repo.movies.decision(first.id,{manualOffer:prior});
-    await acquireMovie(s.context,s.repo.getJob(first.job_id!)!,services);
+    await acquireMovie(s.context,s.repo.jobs.getJob(first.job_id!)!,services);
     const good = addOffer("different-download",1280);
     const alias = {...prior,key:"same-transfer",infoHash:prior.infoHash!.toUpperCase()};
     services.search = async () => ({offers:[alias,good],warnings:[]});
@@ -865,7 +869,7 @@ test("a new automatic search excludes prior movie transfers even under another l
       expect(input.offers.map(o => o.key)).toEqual([good.key]);
       return select(input);
     };
-    await acquireMovie(s.context,s.repo.getJob(s.enqueue().job_id!)!,services);
+    await acquireMovie(s.context,s.repo.jobs.getJob(s.enqueue().job_id!)!,services);
     expect(stats.snatches).toBe(2);
     expect(stats.quiesces).toBe(0);
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).not.toBeNull();
@@ -879,17 +883,17 @@ test("a restart during replacement search never re-enters the rejected download"
     s.fixture.addOffer("working",1280);
     const {services} = s.fixture;
     const job = s.enqueue().job_id!;
-    const operation = s.repo.getJobExecution(job)!.run_id;
+    const operation = s.repo.jobs.getJobExecution(job)!.run_id;
     s.db.exec(`CREATE TEMP TRIGGER interrupt_replacement BEFORE INSERT ON lifecycle_events
       WHEN NEW.event='candidate-selected' AND EXISTS (SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected')
       BEGIN SELECT RAISE(ABORT, 'Stopped during replacement search'); END`);
-    await expect(acquireMovie(s.context,s.repo.getJob(job)!,services)).rejects.toThrow("Stopped during replacement search");
+    await expect(acquireMovie(s.context,s.repo.jobs.getJob(job)!,services)).rejects.toThrow("Stopped during replacement search");
     const failed = s.repo.operations.get(operation)!;
     expect(failed.stage).toBe("acquire");
     expect(JSON.parse(failed.state_json ?? "null")).toBeNull();
     s.db.exec("DROP TRIGGER interrupt_replacement");
-    s.repo.retryJob(job);
-    await acquireMovie(s.context,s.repo.getJob(job)!,services);
+    s.repo.jobs.retryJob(job);
+    await acquireMovie(s.context,s.repo.jobs.getJob(job)!,services);
     expect(s.fixture.stats.snatches).toBe(2);
     expect(s.fixture.stats.quiesces).toBe(1);
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).not.toBeNull();
@@ -909,8 +913,8 @@ test("a missing torrent is replaced without claiming a stall or trying to pause 
       return inspect(ref);
     };
     const job = acquisition.job_id!;
-    await acquireMovie(s.context,s.repo.getJob(job)!,s.fixture.services);
-    expect(s.repo.candidateHistory(job,"movie:"+acquisition.id).entries).toMatchObject([
+    await acquireMovie(s.context,s.repo.jobs.getJob(job)!,s.fixture.services);
+    expect(s.repo.jobs.candidateHistory(job,"movie:"+acquisition.id).entries).toMatchObject([
       {reason:"missing-transfer",key:first.key,hash:first.infoHash},
     ]);
     expect(s.fixture.stats).toMatchObject({snatches:2,quiesces:0,removals:0});
@@ -925,7 +929,7 @@ test("stalled movie downloads are retained and replaced, with visible recovery e
     s.fixture.addOffer("working", 1280);
     await acquireMovie(
       s.context,
-      s.repo.getJob(s.enqueue().job_id!)!,
+      s.repo.jobs.getJob(s.enqueue().job_id!)!,
       s.fixture.services,
     );
     expect(s.fixture.stats.snatches).toBe(2);
@@ -981,7 +985,7 @@ for (const failure of [
       };
       await acquireMovie(
         s.context,
-        s.repo.getJob(s.enqueue().job_id!)!,
+        s.repo.jobs.getJob(s.enqueue().job_id!)!,
         s.fixture.services,
       );
       const version = s.repo.movies.version(
@@ -1020,7 +1024,7 @@ test("Plex infrastructure failure retains the current version and does not reacq
     s.fixture.addOffer("original", 1280);
     await acquireMovie(
       s.context,
-      s.repo.getJob(s.enqueue().job_id!)!,
+      s.repo.jobs.getJob(s.enqueue().job_id!)!,
       s.fixture.services,
     );
     const original = s.repo.movies.target(
@@ -1031,7 +1035,7 @@ test("Plex infrastructure failure retains the current version and does not reacq
     await expect(
       acquireMovie(
         s.context,
-        s.repo.getJob(s.enqueue("upgrade").job_id!)!,
+        s.repo.jobs.getJob(s.enqueue("upgrade").job_id!)!,
         s.fixture.services,
       ),
     ).rejects.toThrow("Plex did not verify");
@@ -1060,16 +1064,16 @@ test("movie replay uses the live transfer and publication over the initial searc
     client.inspect = async () => { throw new Error("Interrupted after binding"); };
     const run = async () => {
       const tick = operationDispatcher(s.context);
-      for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+      for (let i=0; i<10 && s.repo.jobs.getJobStatus(job)==="queued"; i++) {
         s.repo.operations.signalTransfers();
         expect(await tick()).toBe(true);
       }
     };
     await expect(run()).rejects.toThrow("Interrupted after binding");
     expect(s.repo.movies.downloads(s.request.targetId)).toHaveLength(1);
-    expect(s.repo.getJobStatus(job)).toBe("failed");
+    expect(s.repo.jobs.getJobStatus(job)).toBe("failed");
     client.inspect = inspect;
-    s.repo.retryJob(job);
+    s.repo.jobs.retryJob(job);
     const verify = library.verify;
     library.verify = async () => { throw new Error("Interrupted after staging"); };
     await expect(run())
@@ -1077,9 +1081,9 @@ test("movie replay uses the live transfer and publication over the initial searc
     const staged = s.repo.movies.publications()[0]!;
     expect(staged.version_id).toBe(s.repo.movies.importedVersion(acquisition.id)!);
     library.verify = verify;
-    s.repo.retryJob(job);
+    s.repo.jobs.retryJob(job);
     await run();
-    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(s.repo.jobs.getJobStatus(job)).toBe("succeeded");
     expect(s.fixture.stats.snatches).toBe(1);
     expect(
       s.repo.movies.target(s.request.targetId)!.active_version_id,
@@ -1088,7 +1092,7 @@ test("movie replay uses the live transfer and publication over the initial searc
     runtime = await testWorker(s.context);
     await runtime.reconcile();
     const deadline = Date.now() + 5000;
-    while (s.repo.getJob(next.job_id!)!.status !== "succeeded") {
+    while (s.repo.jobs.getJob(next.job_id!)!.status !== "succeeded") {
       if (Date.now() > deadline)
         throw new Error("Movie execution did not finish");
       await Bun.sleep(10);
@@ -1125,7 +1129,7 @@ test("partial provider deferrals survive replay and do not consume acquisition a
     };
     const acquisition = s.enqueue();
     const job = acquisition.job_id!;
-    const run = s.repo.getJobExecution(job)!.run_id;
+    const run = s.repo.jobs.getJobExecution(job)!.run_id;
     for (let wave=1; wave<=5; wave++) {
       expect(await operationDispatcher(s.context)()).toBe(true);
       expect(calls).toBe(wave);
@@ -1134,11 +1138,11 @@ test("partial provider deferrals survive replay and do not consume acquisition a
       expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeNull();
       expect(s.repo.operations.wake(run)).toBe(true);
     }
-    for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+    for (let i=0; i<10 && s.repo.jobs.getJobStatus(job)==="queued"; i++) {
       s.repo.operations.signalTransfers();
       expect(await operationDispatcher(s.context)()).toBe(true);
     }
-    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(s.repo.jobs.getJobStatus(job)).toBe("succeeded");
     expect(calls).toBe(6);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(

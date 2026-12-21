@@ -6,7 +6,7 @@ import { LostLease } from "../../src/runtime/lease";
 import { initializeApplication } from "../../src/db";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { feedIdentity } from "../../src/media/release-inbox";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 const source = { name: "Fixture", baseUrl: "https://fixture.invalid/api", apiKey: "secret-key" };
 const emptyPage = { results: [], count: 0, total: 0, offset: 0 };
@@ -14,10 +14,10 @@ const emptyPage = { results: [], count: 0, total: 0, offset: 0 };
 function setup() {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  repo.ensureSettings();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
   const ctx: FeedHost = {
-    repo, getSettings: () => repo.getSettings(),
+    db: repo.db, getSettings: () => repo.settings.ensureSettings(),
     indexerFeedSources: async () => [source],
     indexerFeedGateway: { page: async () => emptyPage },
   };
@@ -67,9 +67,9 @@ for (const response of ["success", "failure"] as const) {
           if (change === "ownership") expireCurrentLease(repo);
           if (change === "cancellation") currentEffects()!.signal.throwIfAborted = () => { throw control; };
           if (change === "configuration") {
-            const settings = repo.getSettings();
+            const settings = repo.settings.ensureSettings();
             settings.torznab = [source];
-            repo.updateSettings(settings);
+            repo.settings.updateSettings(settings);
           }
           if (response === "failure") throw new IndexerError(indexerFailure(source.name, 429, Date.now() + 60_000));
           return emptyPage;

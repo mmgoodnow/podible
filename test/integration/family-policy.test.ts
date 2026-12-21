@@ -41,7 +41,7 @@ function journey(f: Host, family: Family) {
       const token = rpcToken(f.repo, f.user.id);
       const ctx = () => rpcContext(f.repo, token, services);
       const request = await ctx().execute(itemsRouter.routes.request, album);
-      await dispatchUntil(f, services, () => f.repo.getJobStatus(request.jobId!) === "succeeded");
+      await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(request.jobId!) === "succeeded");
       const upgrade = await ctx().execute(itemsRouter.routes.upgrade, { requestId: request.requestId });
       return { services, items: itemIds, job: upgrade.jobId!, nativeId: offer("remaster").transfer.nativeId };
     },
@@ -91,7 +91,7 @@ for (const family of ["book", "movie", "TV pack", "synthetic album"] as const) {
     const initial = trace.calls();
     const before = active(f);
     expect(before.map(row => row.item_id)).toEqual([...items].sort());
-    await dispatchUntil(f, services, () => f.repo.getJobStatus(job) === "succeeded");
+    await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(job) === "succeeded");
     const upgrade = trace.calls();
     await f.reopen();
     const after = active(f);
@@ -112,7 +112,7 @@ for (const family of ["book", "movie", "TV pack", "synthetic album"] as const) {
     const coverage = spyOn(policy, "coverage").mockImplementation(() => { throw Error(denial); });
     try {
       const client = journeyClient(services);
-      const failure = await dispatchUntil(f, services, () => f.repo.getJobStatus(job) === "succeeded")
+      const failure = await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(job) === "succeeded")
         .then(() => null, (error: unknown) => error);
       const transfer = await client.inspect({ clientId: client.id, nativeId });
       expect(transfer.complete).toBe(true);
@@ -120,7 +120,7 @@ for (const family of ["book", "movie", "TV pack", "synthetic album"] as const) {
       expect({ denied: coverage.mock.calls.length > 0, active: active(f), versions: versions() })
         .toEqual({ denied: true, active: before, versions: prior });
       expect(f.db.query("SELECT version_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
-      expect(f.repo.getJobStatus(job)).not.toBe("succeeded");
+      expect(f.repo.jobs.getJobStatus(job)).not.toBe("succeeded");
       expect(String(failure)).toContain(denial);
     } finally {
       coverage.mockRestore();

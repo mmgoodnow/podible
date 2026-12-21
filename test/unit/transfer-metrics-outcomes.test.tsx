@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { renderToStaticMarkup } from "react-dom/server";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { TransferMetricsRepo } from "../../src/media/transfer-metrics";
 import type { TransferMetricsStatus } from "../../src/media/transfer-metrics-types";
 import { crossSeedCommandHash, crossSeedCommandSchema, type CrossSeedOrigin, type CrossSeedOutcome } from "../../src/media/cross-seed-state";
@@ -12,7 +12,7 @@ import { CrossSeedMetrics } from "../../web/src/transfer-metrics";
 
 function fixture() {
   const db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db), jobs = new Map<number, { status: string }>();
+  const repo = testStores(db), jobs = new Map<number, { status: string }>();
   const metrics = new TransferMetricsRepo(db, () => {}, id => jobs.get(id) ?? null);
   let nextJob = 1;
   const add = (status: string | null, outcome?: CrossSeedOutcome["kind"], bytes = 0, verification?: CrossSeedOutcome["verification"], origin?: CrossSeedOrigin) => {

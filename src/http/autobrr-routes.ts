@@ -1,26 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
-import { receiveRelease, type ReleaseIntake } from "../application/release-intake";
-import { parseAutobrrRelease, type AutobrrConfig } from "../media/autobrr";
-import { enqueueReleaseMatches } from "../media/enqueue-release-matches";
 import type { HttpEnv } from "./middleware";
 
-type Intake = ReleaseIntake<NonNullable<ReturnType<typeof parseAutobrrRelease>>["result"]>;
-type WebhookIntake = Parameters<typeof enqueueReleaseMatches>[0] & Pick<Intake, "transaction"> & {
-  readonly releaseInbox: Pick<Intake, "ensureFeed" | "ingest">;
-};
-
-export function createAutobrrRoutes(repo: WebhookIntake, config: AutobrrConfig) {
+export function createAutobrrRoutes(authorization: string, receive: (body: unknown) => void) {
   const app = new Hono<HttpEnv>();
-  const intake: Intake = {
-    validate: body => parseAutobrrRelease(config, body),
-    transaction: work => repo.transaction(work),
-    ensureFeed: (...args) => { repo.releaseInbox.ensureFeed(...args); },
-    ingest: (...args) => repo.releaseInbox.ingest(...args),
-    match: (...args) => enqueueReleaseMatches({ createJob: input => repo.createJob(input) }, ...args),
-  };
   const hash = (value: string) => createHash("sha256").update(value).digest();
-  const expected = hash(config.authorization);
+  const expected = hash(authorization);
   app.post("/", async c => {
     if (!timingSafeEqual(hash(c.req.header("Authorization") ?? ""), expected)) return c.text("Unauthorized", 401);
     const maxBytes = 32 * 1024;
@@ -44,7 +29,7 @@ export function createAutobrrRoutes(repo: WebhookIntake, config: AutobrrConfig) 
     } finally {
       await reader.cancel().catch(() => {});
     }
-    receiveRelease(intake, body);
+    receive(body);
     return c.body(null, 204);
   });
   return app;

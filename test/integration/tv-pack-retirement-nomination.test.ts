@@ -1,3 +1,4 @@
+import { forStateWrite, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -5,7 +6,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { adoptContentFile } from "../../src/media/content-store";
 import { reuseDigest } from "@podible/application/reuse-digest";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -32,17 +33,17 @@ async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pack-nomination-")));
   const dbPath = path.join(root, "app.sqlite");
   const db = openDatabase(dbPath);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-pack-nomination", username: "viewer", isAdmin: false });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map(ep => ep.key));
   const { targetId, requestId, episodeIds } = request;
   const roots = tvRoots(root, "/data/views/plex/tv");
-  await prepareVideoStorage(repo, roots.contentRoot);
+  await prepareVideoStorage(forStateWrite(repo), roots.contentRoot);
 
   async function makeVersion(coverage: number[][], options: { pack?: true; ordinary?: true; fault?: SourceFault } = {}) {
     const sourceRoot = path.join(root, randomUUID());
     await fs.mkdir(sourceRoot);
-    const acquisition = queueTvAcquisition(repo, requestId, options.pack && !options.ordinary ? "upgrade" : "initial").acquisition;
+    const acquisition = queueTvAcquisition(forTvAdmission(repo), requestId, options.pack && !options.ordinary ? "upgrade" : "initial").acquisition;
     if (options.pack) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: revision(), fingerprint, episodeIds: coverage.flat() } });
     const ref = { clientId: options.fault === "foreign-client" ? `transmission:${randomUUID()}` : clientId,
       nativeId: createHash("sha1").update(sourceRoot).digest("hex") };
@@ -117,7 +118,7 @@ test("verified pack records exact pre-promotion provenance, survives post-commit
     const originalReceipt = state();
     const reopened = openDatabase(s.dbPath);
     reopened.exec("PRAGMA query_only=ON");
-    try { expect(new BooksRepo(reopened).tv.packRetirementNomination(s.targetId, pack.versionId)).toEqual(expected); }
+    try { expect(testStores(reopened).tv.packRetirementNomination(s.targetId, pack.versionId)).toEqual(expected); }
     finally { reopened.close(); }
     await expect(s.publish(pack.versionId, { guard: { ...guard, verifyRoster: async () => { throw new Error("unexpected replay verify"); } } })).resolves.toBe(true);
     expect(state()).toEqual(originalReceipt);
@@ -211,7 +212,7 @@ for (const mode of ["unguarded", "unbound-pack", "partial-roster", "invalid-rece
       await s.previous();
       const pack = await s.makeVersion(s.episodeIds.slice(0, mode === "partial-roster" ? 2 : 3).map(id => [id]),
         { pack: true, ordinary:mode==="unguarded" ? true : undefined, fault: mode === "unbound-pack" ? "unbound" : undefined });
-      if (mode === "invalid-receipt") s.repo.setJsonState(tvPackRetirementNominationKey(s.targetId, pack.versionId), { invalid: true });
+      if (mode === "invalid-receipt") s.repo.settings.setJsonState(tvPackRetirementNominationKey(s.targetId, pack.versionId), { invalid: true });
       const guard = s.guard();
       await expect(s.publish(pack.versionId, mode === "unguarded" ? {} : { guard })).resolves.toBe(true);
       expect(s.read(pack.versionId)).toBeNull();

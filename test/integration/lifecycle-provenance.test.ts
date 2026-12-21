@@ -1,3 +1,4 @@
+import { forReusableTvSources, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync } from "node:fs";
@@ -11,15 +12,15 @@ import { expect, test } from "bun:test";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { readTvRetentionInventory } from "../../src/media/tv-retention-query";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { reusableTvSources } from "../../src/tv/source-reuse";
 import { seedJob, admittedJob } from "../fixtures/jobs";
 
 function pack(db: Database) {
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.tv.managedRoot = "/fixture/tv";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer", isAdmin: false });
   const entry = {
     key: "tvdb:100", tvdbId: 100, tmdbId: null, title: "Fixture", aliases: [], year: 2020, anime: false, relations: [],
@@ -43,7 +44,7 @@ function pack(db: Database) {
 
   function adopt(index: number, offerKey: string, evidence: object = {}) {
     const file = files[index]!;
-    const { acquisition } = admittedJob(repo, queueTvAcquisition(repo, requestId, "initial", file.episodeIds), { status: "succeeded" });
+    const { acquisition } = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), requestId, "initial", file.episodeIds), { status: "succeeded" });
     const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
     const source = { ref, location, offerKey, manifest, title: "Pack", provider: "fixture", ...evidence };
     const versionId = repo.tv.recordVersion(acquisition.id, {
@@ -62,10 +63,10 @@ function pack(db: Database) {
     const scope = { media: "tv" as const, targetId };
     const operationId = crypto.randomUUID();
     const command = crossSeedCommandSchema.parse({ scope, operationId, releaseId: 1 });
-    const job = seedJob(repo, { type: "torrent_reuse", payload: { operationId }, status: "succeeded" });
+    const job = seedJob(repo.jobs, { type: "torrent_reuse", payload: { operationId }, status: "succeeded" });
     const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at };
     repo.crossSeed.saveReceipt(receipt);
-    const record = repo.reserveReuseTorrent({ ...ref, nativeId: "b".repeat(40) },
+    const record = repo.reuse.reserveReuseTorrent({ ...ref, nativeId: "b".repeat(40) },
       { rootId: "tv", relativePath: crypto.randomUUID() }, "mirror", scope, operationId);
     repo.crossSeed.recordOutcome(receipt,
       { kind: "seeding", reason: "Fixture mirror", torrentId: record.id, at: job.created_at }, [sourceId]);
@@ -101,7 +102,7 @@ test("a second TV offer for the same registration retains its own source and los
   expect(db.query("SELECT * FROM lifecycle_origin_holds").all()).toEqual([]);
   expect(f.repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key)))
     .toEqual([["second"], ["first"]]);
-  const reuse = await reusableTvSources(f.repo, f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
+  const reuse = await reusableTvSources(forReusableTvSources(f.repo), f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
   expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
   f.repo.contentLoss.invalidate(f.key, 2, [f.files[1]!.id], crypto.randomUUID());
   expect(f.repo.contentLoss.retryDownloads(f.key)).toEqual([{ offer_key: "second", native_id: f.ref.nativeId }]);
@@ -144,12 +145,12 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
   })();
   bridge(file);
   using db = openDatabase(file);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   expect(db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values()).toEqual([[late,"torrent:" + mirror]]);
   const inventory = readTvRetentionInventory(db, { targetId: f.targetId, scheme: "tvdb:aired", seasonNumber: 1 });
   expect(inventory.files.find(file => file.id === late)?.references).toBe("shared");
   expect(repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key))).toEqual([["second"],["first"]]);
-  const reuse = await reusableTvSources(repo, f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
+  const reuse = await reusableTvSources(forReusableTvSources(repo), f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
   expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
   repo.contentLoss.invalidate(f.key, 2, [late], crypto.randomUUID());
   expect(repo.contentLoss.retryDownloads(f.key)).toEqual([{ offer_key: "second", native_id: f.ref.nativeId }]);

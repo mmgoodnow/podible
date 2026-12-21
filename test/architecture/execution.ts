@@ -1,3 +1,4 @@
+import { forBookAdmission, forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { admitBookFormats } from "../../src/library/service";
 // Entry prerequisites only. History joins these with completed journeys and
 // downstream traces; never report a plan interception as execution evidence.
@@ -9,7 +10,7 @@ import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { bookJobs, formatJobs } from "@podible/application/formats";
@@ -34,8 +35,8 @@ type Kind = typeof routes[number][2];
 
 async function probe(kind: Kind, root: string) {
   using db = openDatabase(join(root, kind + ".sqlite"));
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({provider:"local",providerUserId:"probe",username:"probe",isAdmin:false});
   const { services, published } = albumClients(root);
   const cooldown = async (): Promise<never> => { throw new ProviderFailure("Fixture cooldown", 60_000, true); };
@@ -45,10 +46,10 @@ async function probe(kind: Kind, root: string) {
   settings.tv.managedRoot = root;
   settings.tv.plexViewPath = "/data/views/plex/tv";
   settings.torznab = [{ name: "fixture", baseUrl: "https://fixture.invalid/api" }];
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   using search = spyOn(indexerGateway, "search").mockImplementation(cooldown);
   const tick = operationDispatcher({
-    repo, getSettings: () => settings, itemServices: services,
+    db: repo.db, getSettings: () => settings, itemServices: services,
     movieServices: { ...createFixtureMovieServices(root).services, search: cooldown },
     tvServices: { ...fixtureServices(root).services, search: cooldown },
     modelProvider: model(() => ({primaryQuery: "Probe Fixture", alternateQuery: null})).provider,
@@ -58,7 +59,7 @@ async function probe(kind: Kind, root: string) {
   const bookJobsToCheck = new Set<number>();
   if (kind === "item_lifecycle") {
     repo.identity.createSession(user.id, hashSessionToken("probe"), null, "browser");
-    const fetch = createPodibleFetchHandler(repo, Date.now(), null, {itemServices:services});
+    const fetch = createPodibleFetchHandler(repo.db, Date.now(), null, {itemServices:services});
     const response = await fetch(new Request("http://localhost/rpc", {
       method:"POST", headers:{cookie:"podible_session=probe","Content-Type":"application/json"},
       body:JSON.stringify({jsonrpc:"2.0",id:1,method:"items.request",params:album}),
@@ -68,16 +69,16 @@ async function probe(kind: Kind, root: string) {
     assert(requested, "No album job returned");
   } else if (kind === bookJobs.acquire) {
     const book = repo.catalog.createBook({title:"Probe",author:"Fixture"});
-    const request = admitBookFormats(repo,book.id,["audio","ebook"]);
+    const request = admitBookFormats(forBookAdmission(repo),book.id,["audio","ebook"]);
     requested = request.jobId;
     for (const id of request.jobIds) bookJobsToCheck.add(id);
     assert.equal(bookJobsToCheck.size,2,"Missing a requested book format");
   } else if (kind === formatJobs.movie.acquire) {
     const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-    requested = queueMovieAcquisition(repo, request.targetId, "initial").acquisition.job_id ?? undefined;
+    requested = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition.job_id ?? undefined;
   } else {
     const request = repo.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
-    requested = queueTvAcquisition(repo, request.requestId).acquisition.job_id ?? undefined;
+    requested = queueTvAcquisition(forTvAdmission(repo), request.requestId).acquisition.job_id ?? undefined;
   }
   assert(requested, "Missing queued job");
 
@@ -100,7 +101,7 @@ async function probe(kind: Kind, root: string) {
       Object.getPrototypeOf(prototype) === Object.getPrototypeOf((async function* () {}).prototype),
       "Expected an identifiable async generator program");
     programs.add(prototype);
-    const id = repo.getJobExecution(job.id)!.run_id;
+    const id = repo.jobs.getJobExecution(job.id)!.run_id;
     if (kind !== "item_lifecycle") {
       const state = repo.operations.get(id)!;
       assert.equal(state.status, "waiting", "Expected provider cooldown");
@@ -108,12 +109,12 @@ async function probe(kind: Kind, root: string) {
       if (kind === bookJobs.acquire) assert(bookJobsToCheck.delete(job.id), "Repeated book writer");
       if (!bookJobsToCheck.size) break;
     } else {
-      if (repo.getJobStatus(requested) === "succeeded") break;
+      if (repo.jobs.getJobStatus(requested) === "succeeded") break;
       db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(id);
     }
   }
   if (kind === "item_lifecycle") {
-    assert.equal(repo.getJobStatus(requested), "succeeded", "Album did not finish");
+    assert.equal(repo.jobs.getJobStatus(requested), "succeeded", "Album did not finish");
     assert.deepEqual([...published.values()].flat().map(row => row.itemId).sort(), itemIds);
   }
   assert.equal(bookJobsToCheck.size, 0, "Unobserved book writer");

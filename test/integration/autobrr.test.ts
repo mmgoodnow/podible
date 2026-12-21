@@ -4,7 +4,7 @@ import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { fetchAutobrrTorrentBytes } from "../../src/media/metainfo-client";
 import { parseAutobrrRelease, readAutobrrConfig, reconcileAutobrrWebhook, refreshAutobrrDownloadOrigins } from "../../src/media/autobrr";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 
 const env = {
   AUTOBRR_URL: "https://autobrr.invalid/subpath/",
@@ -64,12 +64,12 @@ test("autobrr registration uses the global notification API and is idempotent ac
 test("release webhook authenticates, deduplicates deliveries and schedules both matchers without moving RSS", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const now = new Date().toISOString();
   repo.releaseInbox.ensureFeed("rss-id", "Fixture Indexer", "tv", now);
   repo.releaseInbox.succeed("rss-id", "rss-anchor", null, now);
   const rssBefore = repo.releaseInbox.feed("rss-id");
-  const fetch = createPodibleFetchHandler(repo, Date.now(), null, { autobrr: config });
+  const fetch = createPodibleFetchHandler(repo.db, Date.now(), null, { autobrr: config });
   const deliver = (body: unknown, authorization = config.authorization) =>
     fetch(new Request(config.callbackUrl, {
       method: "POST", headers: { authorization, "Content-Type": "application/json" },
@@ -78,10 +78,10 @@ test("release webhook authenticates, deduplicates deliveries and schedules both 
   expect((await deliver(event, "Bearer " + env.AUTOBRR_API_KEY)).status).toBe(401);
   expect((await deliver({ payload: "x".repeat(40 * 1024) })).status).toBe(413);
   expect((await deliver({ ...event, data: { ...event.data, release: { ...release, download_url: "http://localhost/private" } } })).status).toBe(204);
-  expect(repo.listRecentJobs()).toHaveLength(0);
+  expect(repo.jobs.listRecentJobs()).toHaveLength(0);
   expect((await deliver(event)).status).toBe(204);
   expect((await deliver({ ...event, id: "retry", data: { ...event.data, release: { ...release, seeders: 14 } } })).status).toBe(204);
-  const jobs = repo.listRecentJobs();
+  const jobs = repo.jobs.listRecentJobs();
   expect(jobs.map(j => j.type).sort()).toEqual(["tv_feed_match"]);
   const { releaseIds, shareIdentity } = JSON.parse(jobs[0]!.payload_json!);
   expect(shareIdentity).toBe(1);
@@ -97,14 +97,14 @@ test("release webhook authenticates, deduplicates deliveries and schedules both 
 test("a Prowlarr canary does not authorize direct IRC downloads from the same indexer", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const canaryConfig = readAutobrrConfig({ ...env, AUTOBRR_DOWNLOAD_ORIGINS: "http://prowlarr.invalid:9696" })!;
   const directConfig = readAutobrrConfig({
     ...env, AUTOBRR_DOWNLOAD_ORIGINS: "http://prowlarr.invalid:9696,https://tracker.invalid",
   })!;
   expect(directConfig.authorization).toBe(canaryConfig.authorization);
   const deliver = (settings: typeof config, input: unknown) =>
-    createPodibleFetchHandler(repo, Date.now(), null, { autobrr: settings })(new Request(settings.callbackUrl, {
+    createPodibleFetchHandler(repo.db, Date.now(), null, { autobrr: settings })(new Request(settings.callbackUrl, {
       method: "POST", headers: { authorization: settings.authorization, "Content-Type": "application/json" },
       body: JSON.stringify(input),
     }));
@@ -113,18 +113,18 @@ test("a Prowlarr canary does not authorize direct IRC downloads from the same in
   };
   const parsedCanary = parseAutobrrRelease(canaryConfig, canaryEvent)!;
   expect((await deliver(canaryConfig, canaryEvent)).status).toBe(204);
-  const canaryJobs = repo.listRecentJobs();
+  const canaryJobs = repo.jobs.listRecentJobs();
   expect(canaryJobs.map(job => job.type)).toEqual(["tv_feed_match"]);
 
   expect(parseAutobrrRelease(canaryConfig, event)).toBeNull();
   expect((await deliver(canaryConfig, event)).status).toBe(204);
-  expect(repo.listRecentJobs()).toEqual(canaryJobs);
+  expect(repo.jobs.listRecentJobs()).toEqual(canaryJobs);
   expect(repo.releaseInbox.feed(parsedCanary.feedId)?.provider).toBe("Fixture Indexer");
 
   const directEvent = { ...event, data: { ...event.data, release: { ...release, external_id: "43" } } };
   expect(parseAutobrrRelease(directConfig, directEvent)?.result.mediaType).toBe("tv");
   expect((await deliver(directConfig, directEvent)).status).toBe(204);
-  expect(repo.listRecentJobs()).toHaveLength(2);
+  expect(repo.jobs.listRecentJobs()).toHaveLength(2);
   expect(parseAutobrrRelease(directConfig, {
     ...event, data: { ...event.data, release: { ...release, download_url: "https://other.invalid/download" } },
   })).toBeNull();
@@ -133,9 +133,9 @@ test("a Prowlarr canary does not authorize direct IRC downloads from the same in
 test("real webhook ingress accepts FileList's authenticated Prowlarr origin only for that provider", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const settings = readAutobrrConfig({ ...env, AUTOBRR_DOWNLOAD_ORIGINS: "http://prowlarr.invalid:9696" })!;
-  const fetchHandler = createPodibleFetchHandler(repo, Date.now(), null, { autobrr: settings });
+  const fetchHandler = createPodibleFetchHandler(repo.db, Date.now(), null, { autobrr: settings });
   const receipts = () => (db.query("SELECT COUNT(*) AS n FROM release_inbox").get() as { n: number }).n;
   const deliver = (provider: string, url: string, authorization = settings.authorization, hints: Record<string, unknown> = {}) => fetchHandler(new Request(settings.callbackUrl, {
     method: "POST", headers: { authorization, "Content-Type": "application/json" },
@@ -165,7 +165,7 @@ test("real webhook ingress accepts FileList's authenticated Prowlarr origin only
   expect(calls).toBe(2);
   expect((await deliver("FileList", "https://filelist.io/download?id=42")).status).toBe(204);
   expect(receipts()).toBe(1);
-  expect(repo.listRecentJobs().map(job => job.type)).toEqual(["tv_feed_match"]);
+  expect(repo.jobs.listRecentJobs().map(job => job.type)).toEqual(["tv_feed_match"]);
   for (const [provider, url] of [
     ["FileList", "https://unrelated.invalid/download"],
     ["FileList", "https://filelist.io.unrelated.invalid/download"],

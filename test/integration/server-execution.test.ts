@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION } from "../../src/library/hydration";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 
 test("server starts durable media execution, serves its published asset, and drains on SIGTERM", async () => {
@@ -14,10 +14,10 @@ test("server starts durable media execution, serves its published asset, and dra
   const db = new Database(path.join(root, "podible.sqlite"));
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const settings = defaultSettings({ libraryRoot: path.join(root, "library") });
   settings.retention.minimumFreeBytes = 1024 ** 2;
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "Acceptance PDF", author: "Fixture" });
   repo.catalog.updateBookMetadata(book.id, { openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION });
   const release = repo.bookReleases.create({
@@ -32,7 +32,7 @@ test("server starts durable media execution, serves its published asset, and dra
   const source = path.join(root, "fixture.pdf");
   const bytes = "%PDF-1.4\nfixture\n%%EOF\n";
   await writeFile(source, bytes);
-  const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { basePath: source } });
+  const job = repo.jobs.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { basePath: source } });
   const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "fixture", username: "fixture", isAdmin: true });
   repo.identity.createSession(user.id, hashSessionToken("fixture-token"), new Date(Date.now() + 60_000).toISOString());
   const child = Bun.spawn([process.execPath, "run", "server.ts"], {
@@ -52,9 +52,9 @@ test("server starts durable media execution, serves its published asset, and dra
   })();
   try {
     const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline && (repo.getJob(job.id)?.status !== "succeeded" || !output.includes("listening")))
+    while (Date.now() < deadline && (repo.jobs.getJob(job.id)?.status !== "succeeded" || !output.includes("listening")))
       await Bun.sleep(30);
-    expect(repo.getJob(job.id)?.status).toBe("succeeded");
+    expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     const base = /listening on (http:\/\/localhost:\d+)/.exec(output)?.[1];
     expect(base).toBeDefined();
     const asset = repo.assets.listAssetsByBook(book.id)[0]!;
@@ -65,7 +65,7 @@ test("server starts durable media execution, serves its published asset, and dra
     child.kill("SIGTERM");
     const exit = await Promise.race([child.exited, Bun.sleep(5_000).then(() => -1)]);
     expect(exit).toBe(0);
-    const link = repo.getJobExecution(job.id)!;
+    const link = repo.jobs.getJobExecution(job.id)!;
     expect(repo.operations.get(link.run_id)?.status).toBe("done");
     expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);
   } finally {

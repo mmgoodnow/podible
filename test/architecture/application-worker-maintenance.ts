@@ -48,7 +48,7 @@ export async function maintenance(sweep: Sweep) {
   host.retentionAdapters = { transmission };
   host.tvRetentionAdapters = { transmission };
   const { movies, tv, libraryRoot, retention: { minimumFreeBytes } } = f.settings;
-  const id = repo.createJob({ type: "retention_cleanup" }).id;
+  const id = repo.jobs.createJob({ type: "retention_cleanup" }).id;
   await sweep.run(f, {
     kind: "retention_cleanup", id, operation: runRetentionCleanup, input: { id },
     grants: { ...retention, holdings: { ...retention.holdings, publisher: {
@@ -84,7 +84,7 @@ export async function maintenance(sweep: Sweep) {
   const connection = { clientId, apiKey: secret, async get() { return { torrents: [] }; } };
   host.transferMetricsAdapters = { now: () => now, connection };
   await sweep.run(f, {
-    kind: "torrent_metrics_collect", id: repo.createJob({ type: "torrent_metrics_collect" }).id, operation: collectTransferMetrics,
+    kind: "torrent_metrics_collect", id: repo.jobs.createJob({ type: "torrent_metrics_collect" }).id, operation: collectTransferMetrics,
     grants: { now, reader: { clientId, sample: fn },
       ...methods("active", "readSettings", "learn", "page", "record", "attribution", "bookReuse", "save", "finish") },
     inspect(d, check) {
@@ -97,7 +97,7 @@ export async function maintenance(sweep: Sweep) {
 
   host.stewardshipAdapters = { connection, retirement: { daemon: null } };
   await sweep.run(f, {
-    kind: "torrent_stewardship_collect", id: repo.createJob({ type: "torrent_stewardship_collect" }).id,
+    kind: "torrent_stewardship_collect", id: repo.jobs.createJob({ type: "torrent_stewardship_collect" }).id,
     operation: processStewardshipCollection,
     grants: {
       retirement: { ...methods("active", "workFamily", "reviews", "busy", "available", "now", "reserve"),
@@ -116,5 +116,5 @@ export async function maintenance(sweep: Sweep) {
       expect(d.retirement.sealed!.registered(services.families[0]!.family)).toBe(true);
     },
   });
-  expect(repo.getJsonState("torrent-stewardship:v1:cursor")).not.toBeNull();
+  expect(repo.settings.getJsonState("torrent-stewardship:v1:cursor")).not.toBeNull();
 }

@@ -5,11 +5,11 @@ import JSZip from "jszip";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { scanBooks } from "../fixtures/library-worker";
 import { LostLease } from "../../src/runtime/lease";
 
-async function fixture(run: (repo: BooksRepo, root: string, db: Database) => Promise<void>) {
+async function fixture(run: (repo: TestStores, root: string, db: Database) => Promise<void>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "scanner-durable-"));
   const db = new Database(path.join(root, "library.sqlite"));
   initializeApplication(db);
@@ -19,7 +19,7 @@ async function fixture(run: (repo: BooksRepo, root: string, db: Database) => Pro
     docs: [{ key: "/works/OL123W", title: "Fixture", author_name: ["Author"], language: ["eng"] }],
   }))) as unknown as typeof fetch;
   try {
-    await run(new BooksRepo(db), path.join(root, "books"), db);
+    await run(testStores(db), path.join(root, "books"), db);
   } finally {
     globalThis.fetch = fetch;
     db.close();
@@ -36,7 +36,7 @@ async function addPdf(root: string, title: string) {
 
 test("scanner retry keeps committed assets and discovers new directories", async () => {
   await fixture(async (repo, root, db) => {
-    const job = repo.createJob({ type: "full_library_refresh", maxAttempts: 2 });
+    const job = repo.jobs.createJob({ type: "full_library_refresh", maxAttempts: 2 });
     await addPdf(root, "A");
     await addPdf(root, "B");
     db.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON asset_file_keys
@@ -50,7 +50,7 @@ test("scanner retry keeps committed assets and discovers new directories", async
     db.exec("UPDATE operations SET due_ms=0 WHERE kind='full_library_refresh'");
     await addPdf(root, "C");
     await scanBooks(db, repo, root);
-    expect(repo.getJob(job.id)?.status).toBe("succeeded");
+    expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     expect(repo.assets.listAssetsByBook(a.id).map(asset => asset.id)).toEqual([original[0]!.id]);
     for (const title of ["B", "C"]) {
       const book = repo.catalog.findBookByTitleAuthor(title, "Author")!;
@@ -61,7 +61,7 @@ test("scanner retry keeps committed assets and discovers new directories", async
 
 test("scanner reconciles a published asset after losing the operation lease", async () => {
   await fixture(async (repo, root, db) => {
-    const job = repo.createJob({ type: "full_library_refresh" });
+    const job = repo.jobs.createJob({ type: "full_library_refresh" });
     await addPdf(root, "Book");
     await expect(scanBooks(db, repo, root, () => {
       db.exec("UPDATE operations SET due_ms=0 WHERE kind='full_library_refresh'");
@@ -69,7 +69,7 @@ test("scanner reconciles a published asset after losing the operation lease", as
     const book = repo.catalog.findBookByTitleAuthor("Book", "Author")!;
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
     await scanBooks(db, repo, root);
-    expect(repo.getJob(job.id)?.status).toBe("succeeded");
+    expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
     expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
   });
@@ -129,7 +129,7 @@ test("scanner adopts ordered audio in place and a later scan cannot replace a pu
 
 test("scanner uses the context repository ownership guard before publication", async () => {
   await fixture(async (repo, root, db) => {
-    repo.createJob({ type: "full_library_refresh" });
+    repo.jobs.createJob({ type: "full_library_refresh" });
     await addPdf(root, "Book");
     const fetch = globalThis.fetch;
     globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {

@@ -1,22 +1,23 @@
+import { forQueueStaleMetadataHydration } from "../fixtures/inputs";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { initializeApplication } from "../../src/db";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION, openLibraryMetadataStatus } from "../../src/library/hydration";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { queueStaleMetadataHydration } from "../../src/worker/metadata-hydration";
 import { tickJob } from "../fixtures/native-worker";
 
 describe("Open Library metadata hydration", () => {
   let db: Database;
-  let repo: BooksRepo;
+  let repo: TestStores;
   let originalFetch: typeof fetch;
-  const hydrate = (jobId: number) => tickJob({ repo, getSettings: () => repo.getSettings(), onLog() {} }, jobId);
+  const hydrate = (jobId: number) => tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {} }, jobId);
 
   beforeEach(() => {
     db = new Database(":memory:");
     initializeApplication(db);
-    repo = new BooksRepo(db);
+    repo = testStores(db);
     originalFetch = globalThis.fetch;
   });
 
@@ -29,16 +30,16 @@ describe("Open Library metadata hydration", () => {
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     expect(openLibraryMetadataStatus(book)).toBe("never_hydrated");
 
-    const first = queueStaleMetadataHydration(repo);
-    const second = queueStaleMetadataHydration(repo);
+    const first = queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo));
+    const second = queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo));
     expect(first?.id).toBe(second?.id);
-    expect(repo.listJobsByType("metadata_hydration")).toHaveLength(1);
+    expect(repo.jobs.listJobsByType("metadata_hydration")).toHaveLength(1);
 
     repo.catalog.updateBookMetadata(book.id, {
       openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION,
       openLibraryHydratedAt: new Date().toISOString()
     });
-    expect(queueStaleMetadataHydration(repo)).toBeNull();
+    expect(queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo))).toBeNull();
     expect(openLibraryMetadataStatus(repo.catalog.getBookRow(book.id)!)).toBe("current");
   });
 
@@ -65,7 +66,7 @@ describe("Open Library metadata hydration", () => {
       throw new Error(`Unexpected Open Library request: ${url}`);
     }) as typeof fetch;
 
-    const queued = queueStaleMetadataHydration(repo)!;
+    const queued = queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo))!;
     let failure: unknown;
     try {
       await hydrate(queued.id);
@@ -81,7 +82,7 @@ describe("Open Library metadata hydration", () => {
     expect(JSON.parse(hydrated.series_json ?? "[]")).toEqual([]);
     expect(openLibraryMetadataStatus(hydrated)).toBe("current");
     expect(openLibraryMetadataStatus(repo.catalog.getBookRow(second.id)!)).toBe("never_hydrated");
-    expect(repo.getJob(queued.id)?.status).toBe("queued");
+    expect(repo.jobs.getJob(queued.id)?.status).toBe("queued");
     expect((failure as Error).message).toContain(String(second.id));
   });
 
@@ -127,7 +128,7 @@ describe("Open Library metadata hydration", () => {
       throw new Error(`Unexpected Open Library request: ${url}`);
     }) as typeof fetch;
 
-    const job = queueStaleMetadataHydration(repo)!;
+    const job = queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo))!;
     await hydrate(job.id);
 
     expect(repo.catalog.getBook(book.id)?.series).toEqual([]);
@@ -171,7 +172,7 @@ describe("Open Library metadata hydration", () => {
       throw new Error(`Unexpected Open Library request: ${url}`);
     }) as typeof fetch;
 
-    const job = queueStaleMetadataHydration(repo)!;
+    const job = queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo))!;
     await hydrate(job.id);
 
     expect(repo.catalog.getBook(book.id)?.series).toEqual([{ key: null, name: "Dungeon Crawler Carl", position: "4" }]);
@@ -201,7 +202,7 @@ describe("Open Library metadata hydration", () => {
       throw new Error(`Unexpected Open Library request: ${url}`);
     }) as typeof fetch;
 
-    const job = queueStaleMetadataHydration(repo)!;
+    const job = queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo))!;
     await hydrate(job.id);
 
     expect(repo.catalog.getBook(book.id)?.series).toEqual([{ key: null, name: "Example Series", position: null }]);
@@ -240,7 +241,7 @@ describe("Open Library metadata hydration", () => {
       throw new Error(`Unexpected Open Library request: ${url}`);
     }) as typeof fetch;
 
-    const job = queueStaleMetadataHydration(repo)!;
+    const job = queueStaleMetadataHydration(forQueueStaleMetadataHydration(repo))!;
     await hydrate(job.id);
 
     expect(repo.catalog.getBookRow(book.id)?.language).toBe("eng");

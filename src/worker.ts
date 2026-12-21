@@ -2,7 +2,14 @@ import { createOperationRuntime } from "./worker/operation-runtime";
 import { startOperationWorker } from "./worker/operations";
 import { log as workerLog } from "@podible/application/capabilities";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { TvRepo } from "./tv/repo";
+import type { Database } from "bun:sqlite";
+import { notifications } from "./runtime/persistence/accounts";
+import { catalog } from "./runtime/persistence/books";
+import { retention } from "./runtime/persistence/lifecycle";
+import { readStewardshipInventory } from "./runtime/persistence/queries";
+import { trackerAnnounces } from "./runtime/persistence/transfers";
+import { movies, tv } from "./runtime/persistence/video";
+import { workerJobs } from "./worker/job-connection";
 import { activeFormats } from "./media/formats";
 import { createHash } from "node:crypto";
 import { scheduleTick, periodicPrefix, type Schedule } from "./application/periodic";
@@ -11,30 +18,44 @@ import { hasTorrentStewardshipBindings } from "./media/torrent-stewardship";
 import { queuePeriodicJob } from "./worker/periodic";
 import { startNotificationDelivery } from "./notifications/delivery";
 
-type ScheduleSource = Parameters<typeof activeFormats>[0] & Parameters<typeof queuePeriodicJob>[0]
-  & Parameters<typeof hasTorrentStewardshipBindings>[0] & {
-    tv: Pick<TvRepo, "requests">;
-    trackerAnnounces: { pendingProvider(): unknown };
-    retention: { hasPublications(): boolean };
+function bindSchedule(db: Database) {
+  const jobs = workerJobs(db);
+  const queue = {
+    transaction: jobs.transaction.bind(jobs),
+    latestJobByDedupePrefix: jobs.latestJobByDedupePrefix.bind(jobs),
+    createJob: jobs.createJob.bind(jobs),
   };
-
-function bindSchedule(repo: ScheduleSource, settings: AppSettings, recent: boolean): Schedule {
-  const { movies: { seerr, shadow, tmdbAccessToken }, tv, prowlarr, torznab } = settings;
-  return {
+  const books = catalog(db, jobs), films = movies(db), series = tv(db);
+  const inventory = {
+    catalog: { hasBooks: books.hasBooks.bind(books) },
+    movies: { hasTargets: films.hasTargets.bind(films) },
+    tv: { hasTargets: series.hasTargets.bind(series) },
+  };
+  const stewardship = { readStewardshipInventory: readStewardshipInventory(db) };
+  const announces = trackerAnnounces(db), policy = retention(db);
+  const observations: Pick<Schedule, "enqueue" | "hasBooks" | "hasMovies" | "hasTv" | "hasStewardshipBindings"
+    | "hasPendingAnnounce" | "hasPublications" | "hasNativeSeasons" | "hasActiveFormats"> = {
     enqueue({ type, idempotencyKey, maxAttempts }) {
       if (!periodicPrefix({ type, dedupe_key: idempotencyKey, payload_json: null, book_id: null, release_id: null }))
         throw new Error("Not a periodic observation");
-      queuePeriodicJob(repo, { type, idempotencyKey, maxAttempts });
+      queuePeriodicJob(queue, { type, idempotencyKey, maxAttempts });
     },
-    hasBooks: () => repo.catalog.hasBooks(),
-    hasMovies: () => repo.movies.hasTargets(),
-    hasTv: () => repo.tv.hasTargets(),
-    hasStewardshipBindings: () => hasTorrentStewardshipBindings(repo),
-    hasPendingAnnounce: () => Boolean(repo.trackerAnnounces.pendingProvider()),
-    hasPublications: () => repo.retention.hasPublications(),
-    hasNativeSeasons: () => repo.tv.requests().some(request =>
+    hasBooks: inventory.catalog.hasBooks,
+    hasMovies: inventory.movies.hasTargets,
+    hasTv: inventory.tv.hasTargets,
+    hasStewardshipBindings: () => hasTorrentStewardshipBindings(stewardship),
+    hasPendingAnnounce: () => Boolean(announces.pendingProvider()),
+    hasPublications: () => policy.hasPublications(),
+    hasNativeSeasons: () => series.requests().some(request =>
       !request.withdrawn_at && request.request_key.startsWith("native-seasons:")),
-    hasActiveFormats: () => activeFormats(repo).length > 0,
+    hasActiveFormats: () => activeFormats(inventory).length > 0,
+  };
+  return (settings: AppSettings, recent: boolean): Schedule => ({ ...observations, ...scheduleSettings(settings, recent) });
+}
+
+function scheduleSettings(settings: AppSettings, recent: boolean) {
+  const { movies: { seerr, shadow, tmdbAccessToken }, tv, prowlarr, torznab } = settings;
+  return {
     feedIdentity: () => createHash("sha256").update(JSON.stringify([prowlarr, torznab])).digest("hex"),
     recent,
     feedsConfigured: Boolean(prowlarr.url || torznab.length),
@@ -47,29 +68,29 @@ function bindSchedule(repo: ScheduleSource, settings: AppSettings, recent: boole
 
 /** Periodic work and secondary operations share a single scheduler lifecycle. */
 export async function runWorker(
-  ctx: Parameters<typeof createOperationRuntime>[0] & Parameters<typeof startOperationWorker>[0] & {
-    repo: ScheduleSource & { notifications: { delivery: Parameters<typeof startNotificationDelivery>[0] } };
-  },
+  ctx: Parameters<typeof createOperationRuntime>[0],
   options: {
     draining?: () => boolean;
     runtime?: Pick<ReturnType<typeof createOperationRuntime>, "reconcile" | "stop">;
   } = {},
 ): Promise<void> {
   const runtime = options.runtime ?? createOperationRuntime(ctx);
-  const stopNotifications = startNotificationDelivery(ctx.repo.notifications.delivery, message => workerLog(ctx, message));
-  const stopOperations = startOperationWorker(ctx, message => workerLog(ctx, message), options.draining);
+  const schedule = bindSchedule(ctx.db);
+  const log = (message: string) => workerLog({ onLog: ctx.onLog }, message);
+  const stopNotifications = startNotificationDelivery(notifications(ctx.db).delivery, log);
+  const stopOperations = startOperationWorker({
+    db: ctx.db, activeLocks: ctx.activeLocks ??= new Set(), shouldStop: ctx.shouldStop,
+    itemServices: ctx.itemServices, transferMetricsAdapters: ctx.transferMetricsAdapters,
+  }, log, options.draining);
   try {
     const next = new Map<JobName, number>();
     while (!ctx.shouldStop?.()) {
       try {
         if (!options.draining?.())
-          scheduleTick(bindSchedule(ctx.repo, ctx.getSettings(), Boolean(ctx.itemServices?.recent)), next, Date.now());
+          scheduleTick(schedule(ctx.getSettings(), Boolean(ctx.itemServices?.recent)), next, Date.now());
         await runtime.reconcile();
       } catch (error) {
-        workerLog(
-          ctx,
-          `[execution] worker reconciliation failed: ${String(error)}`,
-        );
+        log(`[execution] worker reconciliation failed: ${String(error)}`);
       }
       await Bun.sleep(100);
     }

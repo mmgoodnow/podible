@@ -1,3 +1,4 @@
+import { forScreenWithdrawal } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -7,7 +8,7 @@ import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { movieRequestViewSchema } from "../../src/movies/contracts";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { createFixtureSeerrSource, seerrRequest } from "../fixtures/seerr";
@@ -16,12 +17,12 @@ async function setup() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-movies-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
   expect(db.query("SELECT type FROM sqlite_schema WHERE name='movie_requests'").get()).toBeNull();
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.movies.managedRoot = root;
   settings.movies.plexViewPath = "/fixture/movies";
   settings.movies.seerr = { url: "https://seerr.invalid", apiKey: "fixture", pollIntervalMinutes: 1 };
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const external = seerrRequest(100);
   const feed = createFixtureSeerrSource([external]);
   const owner = repo.identity.upsertUser({
@@ -34,7 +35,7 @@ async function setup() {
     repo.identity.createSession(user.id, hashSessionToken(user.username), null, "browser");
   const fixture = createFixtureMovieServices(root);
   fixture.addOffer("original", 1280);
-  const handler = createPodibleFetchHandler(repo, Date.now(), null, { movieServices: fixture.services });
+  const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { movieServices: fixture.services });
   async function rpc(method: string, params: unknown, token = "owner") {
     const response = await handler(new Request("http://localhost/rpc", {
       method: "POST",
@@ -46,17 +47,17 @@ async function setup() {
     return movieRequestViewSchema.parse(body.result?.request);
   }
   const tick = operationDispatcher({
-    repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, seerrSource: feed.source,
+    db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: fixture.services, seerrSource: feed.source,
   });
   async function run(jobId: number) {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      const job = repo.getJob(jobId)!;
+      const job = repo.jobs.getJob(jobId)!;
       if (job.status !== "queued" && job.status !== "running") break;
       repo.operations.signalTransfers();
       if (!await tick()) await Bun.sleep(5);
     }
-    expect(repo.getJob(jobId)).toMatchObject({ status: "succeeded" });
+    expect(repo.jobs.getJob(jobId)).toMatchObject({ status: "succeeded" });
   }
   const claims = () => db.query(`SELECT id,item_id,source,user_id,created_at,withdrawn_at
     FROM lifecycle_demands WHERE id LIKE 'movie:%' ORDER BY user_id`).all();
@@ -139,40 +140,40 @@ test("withdrawal cannot cancel a writer whose command names a different acquisit
   const { id, job } = await f.request();
   const before = f.claims();
   f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.acquisitionId',999) WHERE id=?", [job!.id]);
-  expect(() => withdrawMediaRequest(f.repo,"movies",id)).toThrow("Invalid withdrawal writer");
+  expect(() => withdrawMediaRequest(forScreenWithdrawal(f.repo),"movies",id)).toThrow("Invalid withdrawal writer");
   expect(f.claims()).toEqual(before);
-  expect(f.repo.getJobStatus(job!.id)).toBe("queued");
-  expect(f.repo.listJobsByType("movie_reconcile")).toHaveLength(0);
+  expect(f.repo.jobs.getJobStatus(job!.id)).toBe("queued");
+  expect(f.repo.jobs.listJobsByType("movie_reconcile")).toHaveLength(0);
 });
 
 test("last movie withdrawal commits demand, cancellation and reconciliation together", async () => {
   await using f = await setup();
   const { id: requestId, targetId, job } = await f.request();
   const before = f.claims();
-  expect(() => f.repo.transaction(() => {
-    withdrawMediaRequest(f.repo, "movies", requestId);
+  expect(() => f.repo.jobs.transaction(() => {
+    withdrawMediaRequest(forScreenWithdrawal(f.repo), "movies", requestId);
     throw new Error("abort withdrawal");
   })).toThrow("abort withdrawal");
   expect(f.claims()).toEqual(before);
-  expect(f.repo.getJobStatus(job!.id)).toBe("queued");
+  expect(f.repo.jobs.getJobStatus(job!.id)).toBe("queued");
   expect(f.repo.movies.latestAcquisition(targetId)?.finished_at).toBeNull();
   expect(f.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["open"]]);
-  expect(f.repo.listJobsByType("movie_reconcile")).toHaveLength(0);
+  expect(f.repo.jobs.listJobsByType("movie_reconcile")).toHaveLength(0);
 
   await f.rpc("requests.withdraw", { requestId });
   await f.rpc("requests.withdraw", { requestId });
   expect(f.claims()[0]).toMatchObject({ withdrawn_at: expect.any(String) });
-  expect(f.repo.getJobStatus(job!.id)).toBe("cancelled");
+  expect(f.repo.jobs.getJobStatus(job!.id)).toBe("cancelled");
   expect(f.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
   expect(f.db.query("SELECT count(*) FROM lifecycle_events WHERE event='cancelled'").values()).toEqual([[1]]);
   expect(f.repo.movies.latestAcquisition(targetId)?.finished_at).toEqual(expect.any(String));
-  expect(f.repo.listJobsByType("movie_reconcile")).toHaveLength(1);
+  expect(f.repo.jobs.listJobsByType("movie_reconcile")).toHaveLength(1);
 });
 
 test("Seerr and direct movie requests withdraw independently and replay never restores withdrawn demand", async () => {
   await using f = await setup();
   const first = await f.request();
-  const sync = () => f.run(f.repo.createJob({
+  const sync = () => f.run(f.repo.jobs.createJob({
     type: "movie_dual_write_sync", payload: { backfillRequestIds: [f.external.id] },
   }).id);
   await sync();

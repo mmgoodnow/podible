@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { shadowInventory, type MovieShadowServices } from "../../src/movies/shadow";
 import { dispatchSync } from "../fixtures/sync-worker";
 import { RadarrObserver } from "../../src/movies/shadow-radarr";
@@ -20,14 +20,14 @@ test("shadow observes independently, deduplicates immutable inputs, and never mo
   );
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.movies.shadow = {
     ...settings.movies.shadow,
     enabled: true,
     pathMappings: [{ remoteRoot: "/downloads", localRoot: root }],
   };
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   await fs.writeFile(path.join(root, "feature.mkv"), "unaltered fixture bytes");
   const observation: ShadowObservation = {
     key: "radarr:queue:1",
@@ -70,11 +70,11 @@ test("shadow observes independently, deduplicates immutable inputs, and never mo
     },
   };
   const ctx = {
-    repo,
+    db: repo.db,
     getSettings: () => settings,
     movieShadowServices: services,
   };
-  const sync = () => dispatchSync(db, ctx, repo.createJob({ type: "movie_shadow_sync" }).id);
+  const sync = () => dispatchSync(db, ctx, repo.jobs.createJob({ type: "movie_shadow_sync" }).id);
   try {
     expect(settings.movies).not.toHaveProperty("enabled");
     await sync();
@@ -127,7 +127,7 @@ test("shadow observes independently, deduplicates immutable inputs, and never mo
 test("Radarr base-path redirects fail explicitly without forwarding credentials", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const settings = new BooksRepo(db).ensureSettings();
+  const settings = testStores(db).settings.ensureSettings();
   settings.movies.shadow.radarrUrl = "http://radarr:7878";
   settings.movies.shadow.radarrApiKey = "private";
   let calls = 0;
@@ -153,10 +153,10 @@ test("shadow jobs execute through SQLite without native movie requests; RPC is a
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "shadow-execution-"));
   const db = new Database(path.join(root, "app.sqlite"));
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.movies.shadow.enabled = true;
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   for (const role of ["admin", "reader"]) {
     const user = repo.identity.upsertUser({
       provider: "local",
@@ -166,7 +166,7 @@ test("shadow jobs execute through SQLite without native movie requests; RPC is a
     });
     repo.identity.createSession(user.id, hashSessionToken(role), null, "browser");
   }
-  const handler = createPodibleFetchHandler(repo, Date.now());
+  const handler = createPodibleFetchHandler(repo.db, Date.now());
   const rpc = async (method: string, token: string, params = {}) =>
     (await (
       await handler(
@@ -181,8 +181,8 @@ test("shadow jobs execute through SQLite without native movie requests; RPC is a
       )
     ).json()) as any;
   const runtime = await testWorker({
-      repo,
-      getSettings: () => repo.getSettings(),
+      db: repo.db,
+      getSettings: () => repo.settings.ensureSettings(),
       movieShadowServices: {
         observe: async () => [],
         inspect: async () => {
@@ -206,11 +206,11 @@ test("shadow jobs execute through SQLite without native movie requests; RPC is a
     await runtime.reconcile();
     for (
       let i = 0;
-      i < 100 && repo.getJob(queued.result.jobId)?.status !== "succeeded";
+      i < 100 && repo.jobs.getJob(queued.result.jobId)?.status !== "succeeded";
       i++
     )
       await Bun.sleep(20);
-    expect(repo.getJob(queued.result.jobId)?.status).toBe("succeeded");
+    expect(repo.jobs.getJob(queued.result.jobId)?.status).toBe("succeeded");
     expect(
       (await rpc("movieShadow.status", "admin")).result.lastSync.jobId,
     ).toBe(queued.result.jobId);
@@ -224,7 +224,7 @@ test("shadow jobs execute through SQLite without native movie requests; RPC is a
 test("Radarr observer is GET-only, covers blocked imports/history, and discards credential-bearing data", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);
-  const settings = new BooksRepo(db).ensureSettings();
+  const settings = testStores(db).settings.ensureSettings();
   settings.movies.shadow.radarrUrl = "http://radarr:7878";
   settings.movies.shadow.radarrApiKey = "private-key";
   const requests: string[] = [];

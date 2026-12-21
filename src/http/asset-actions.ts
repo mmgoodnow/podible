@@ -5,14 +5,7 @@ import { currentTranscriptPath } from "../library/chapter-analysis";
 import { buildManifestationChapters, streamAudioManifestation, streamExtension } from "../library/media";
 
 type Playback = Parameters<typeof streamAudioManifestation>[1];
-type Usage = { itemJobs: { store: Pick<LifecycleStore, "accessed"> } };
-
-function playbackReads({ assets, chapters }: Playback): Playback {
-  return {
-    assets: { getManifestationWithContainers: assets.getManifestationWithContainers.bind(assets) },
-    chapters: { transcript: chapters.transcript.bind(chapters), analysis: chapters.analysis.bind(chapters) },
-  };
-}
+type Accessed = LifecycleStore["accessed"];
 
 export function bindAssetIndex({ assets }: { assets: Pick<BookAssets, "listAssetsByBook" | "getAssetFiles"> }) {
   return (bookId: number) => assets.listAssetsByBook(bookId).map(asset => ({
@@ -20,23 +13,20 @@ export function bindAssetIndex({ assets }: { assets: Pick<BookAssets, "listAsset
   }));
 }
 
-export function bindStream(source: Playback & Usage & { catalog: Pick<BookCatalog, "getBookRow"> }) {
-  const reads = playbackReads(source);
-  const { catalog, itemJobs: { store } } = source;
+export function bindStream(reads: Playback, getBookRow: BookCatalog["getBookRow"], accessed: Accessed) {
   return async (request: Request, id: number) => {
     const target = reads.assets.getManifestationWithContainers(id);
     if (!target) return null;
     const { manifestation, containers } = target;
-    const cover = catalog.getBookRow(manifestation.book_id)?.cover_path;
+    const cover = getBookRow(manifestation.book_id)?.cover_path;
     const response = await streamAudioManifestation(request, reads, manifestation, containers, cover);
     if (request.method === "GET" && response.ok && response.body)
-      store.accessed("audio:" + manifestation.book_id, "book:" + id);
+      accessed("audio:" + manifestation.book_id, "book:" + id);
     return response;
   };
 }
 
-export function bindChapters(source: Parameters<typeof buildManifestationChapters>[0]) {
-  const reads = playbackReads(source);
+export function bindChapters(reads: Parameters<typeof buildManifestationChapters>[0]) {
   return async (id: number) => {
     const target = reads.assets.getManifestationWithContainers(id);
     return target && buildManifestationChapters(reads, target.manifestation, target.containers);
@@ -44,16 +34,11 @@ export function bindChapters(source: Parameters<typeof buildManifestationChapter
 }
 
 export function bindTranscript({ assets, chapters }: Parameters<typeof currentTranscriptPath>[0]) {
-  const reads = {
-    assets: { getManifestationWithContainers: assets.getManifestationWithContainers.bind(assets) },
-    chapters: { transcript: chapters.transcript.bind(chapters) },
-  };
+  const reads = { assets, chapters: { transcript: chapters.transcript } };
   return (id: number) => currentTranscriptPath(reads, id);
 }
 
-export function bindEbook({ assets, itemJobs: { store } }: Usage & {
-  assets: Pick<BookAssets, "getAssetWithFiles" | "editions">;
-}) {
+export function bindEbook(assets: Pick<BookAssets, "getAssetWithFiles" | "editions">, accessed: Accessed) {
   return async (id: number, download: boolean) => {
     const target = assets.getAssetWithFiles(id);
     if (!target) return null;
@@ -63,7 +48,7 @@ export function bindEbook({ assets, itemJobs: { store } }: Usage & {
           option.containers.some(asset => asset.id === id)) || !first) return null;
     const file = Bun.file(first.path);
     if (!(await file.exists())) return null;
-    if (download && manifestation_id && file.size) store.accessed("ebook:" + book_id, "book:" + manifestation_id);
+    if (download && manifestation_id && file.size) accessed("ebook:" + book_id, "book:" + manifestation_id);
     const name = (first.identity_path ?? first.source_path ?? first.path).split("/").pop() ?? `book-${id}`;
     return { file, mime, name };
   };

@@ -1,23 +1,20 @@
-import { inspectImport, manualImport, reconcileImports } from "../../application/import";
+import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
-import type { BookCatalog } from "../../library/book-catalog";
-import type { BookReleases } from "../../library/book-releases";
+import { catalog, bookReleases } from "../persistence/books";
+import { inspectImport, manualImport, reconcileImports } from "../../application/import";
 import { inspectImportPath, manualBookSource, manualSourceHash } from "../../library/importer";
 import { importRouter } from "../../rpc/import-router";
-import { bindPrivate, type RpcServices } from "./binding";
+import { bindPrivate } from "./binding";
 
-type Sources = Pick<JobStore, "transaction" | "createJob"> & {
-  catalog: Pick<BookCatalog, "getBookRow">;
-  bookReleases: Pick<BookReleases, "create">;
-};
-
-export function bindings(store: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const books = catalog(db, jobs);
+  const releases = bookReleases(db, jobs.writeFence(db));
   const { routes } = importRouter;
   return [
     bindPrivate(routes.reconcile, reconcileImports, () => ({
       input: {},
       dependencies: {
-        enqueueReconciliation: () => store.createJob({ type: "reconcile" }).id,
+        enqueueReconciliation: () => jobs.createJob({ type: "reconcile" }).id,
       },
       present: result => result,
     })),
@@ -34,7 +31,7 @@ export function bindings(store: Sources, _services: RpcServices) {
       return {
         input: { bookId, mediaType, path, selectedPaths, title },
         dependencies: {
-          bookExists: () => Boolean(store.catalog.getBookRow(bookId)),
+          bookExists: () => Boolean(books.getBookRow(bookId)),
           async verifyFiles(source, paths) {
             verified = await manualBookSource(source, mediaType, paths);
           },
@@ -42,12 +39,12 @@ export function bindings(store: Sources, _services: RpcServices) {
             const local = verified;
             if (!local) throw new Error("Missing verified manual import");
             const infoHash = manualSourceHash(bookId, mediaType, localKey, local);
-            return store.transaction(() => {
-              const release = store.bookReleases.create({
+            return jobs.transaction(() => {
+              const release = releases.create({
                 bookId, provider: "manual", providerGuid: null, title, mediaType, infoHash,
                 sizeBytes: null, url: local.basePath, status: "downloaded", reason: "manual",
               });
-              const job = store.createJob({
+              const job = jobs.createJob({
                 type: "import", bookId, releaseId: release.id, payload: { ...local, localKey, infoHash },
               });
               return { release, jobId: job.id };

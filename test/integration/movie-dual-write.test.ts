@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { setJob } from "../fixtures/jobs";
 import { seerrInstance } from "../../src/media/seerr";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -21,8 +21,8 @@ async function setup() {
   const db = new Database(path.join(root, "app.sqlite"));
   db.exec("PRAGMA busy_timeout=5000");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.movies.seerr = {
     url: "https://seerr.invalid/base",
     apiKey: "seerr-private-key",
@@ -30,12 +30,12 @@ async function setup() {
   };
   settings.movies.managedRoot = root;
   settings.movies.plexViewPath = "/isolated/movies";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const fixture = createFixtureMovieServices(root);
   const feed = createFixtureSeerrSource([seerrRequest(100)]);
   const ctx: WorkerHost = {
-    repo,
-    getSettings: () => repo.getSettings(),
+    db: repo.db,
+    getSettings: () => repo.settings.ensureSettings(),
     movieServices: fixture.services,
     seerrSource: feed.source,
     onLog() {},
@@ -43,14 +43,14 @@ async function setup() {
   const instance = seerrInstance(settings.movies.seerr.url);
   async function poll(jobId: number, context = ctx) {
     // These tests observe fanout, not the separately scheduled acquisitions.
-    for (const job of repo.listJobsByType("movie_acquire")) {
-      if (job.status === "queued") setJob(repo, job.id, { next_run_at: new Date(Date.now() + 60_000).toISOString() });
+    for (const job of repo.jobs.listJobsByType("movie_acquire")) {
+      if (job.status === "queued") setJob(repo.jobs, job.id, { next_run_at: new Date(Date.now() + 60_000).toISOString() });
     }
     await tickJob(context, jobId);
-    expect(repo.getJobStatus(jobId)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
   }
   const sync = async (payload = {}, context = ctx) => {
-    const job = repo.createJob({ type: "movie_dual_write_sync", payload });
+    const job = repo.jobs.createJob({ type: "movie_dual_write_sync", payload });
     await poll(job.id, context);
     return job;
   };
@@ -99,7 +99,7 @@ test("Seerr activation never backfills history; later approvals of new pending r
     ]);
     expect(s.count("movie_request_keys")).toBe(1);
     expect(s.count("movie_attempt_keys")).toBe(1);
-    expect(s.repo.listJobsByType("movie_acquire")).toHaveLength(1);
+    expect(s.repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
     expect(s.feed.calls.movies).toHaveLength(1);
     const user = s.repo.identity.listUsers()[0]!;
     expect(user).toMatchObject({
@@ -156,14 +156,14 @@ test("explicit backfill is bounded, validates all IDs, and preserves existing Pl
 test("4K Seerr intent creates a 2160-only target without dropping explicit cut/language/HDR constraints", async () => {
   const s = await setup();
   try {
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     settings.movies.qualityPolicy = {
       ...defaultVideoQualityPolicy,
       cut: "extended",
       audioLanguages: ["es"],
       allowHdr: false,
     };
-    s.repo.updateSettings(settings);
+    s.repo.settings.updateSettings(settings);
     await s.sync();
     s.feed.records.set(101, seerrRequest(101, 4, { is4k: true }));
     s.feed.records.set(102, seerrRequest(102, 5));
@@ -246,21 +246,21 @@ test("Seerr baseline survives failed polling and in-flight connection changes bl
   try {
     const { changes } = s.feed.source;
     s.feed.source.changes = async () => { throw new Error("poll failed"); };
-    const job = s.repo.createJob({ type: "movie_dual_write_sync", maxAttempts: 2 });
+    const job = s.repo.jobs.createJob({ type: "movie_dual_write_sync", maxAttempts: 2 });
     await expect(s.poll(job.id)).rejects.toThrow(
       "poll failed",
     );
     s.feed.source.changes = changes;
     s.feed.records.set(101, seerrRequest(101));
-    setJob(s.repo, job.id, { next_run_at: new Date(0).toISOString() });
+    setJob(s.repo.jobs, job.id, { next_run_at: new Date(0).toISOString() });
     await s.poll(job.id);
     expect(s.repo.movieSeerr.feed(s.instance)?.baselineId).toBe(100);
     expect(s.feed.calls.latest).toBe(1);
     expect(s.count("movie_request_origins")).toBe(1);
-    const settings = s.repo.getSettings();
+    const settings = s.repo.settings.ensureSettings();
     s.feed.source.changes = async cursor => {
       settings.movies.seerr.url = "https://other-seerr.invalid";
-      s.repo.updateSettings(settings);
+      s.repo.settings.updateSettings(settings);
       return changes(cursor);
     };
     await expect(s.sync()).rejects.toThrow(
@@ -280,7 +280,7 @@ test("SQLite Seerr fanout independently downloads, verifies and publishes with n
     s.fixture.addOffer("independent-canary", 1920);
     s.repo.movieSeerr.start(s.instance, 100, seerrRequest(100).createdAt);
     s.feed.records.set(101, seerrRequest(101));
-    const sync = s.repo.createJob({
+    const sync = s.repo.jobs.createJob({
       type: "movie_dual_write_sync",
       maxAttempts: 1,
     });
@@ -291,16 +291,16 @@ test("SQLite Seerr fanout independently downloads, verifies and publishes with n
       if (!target?.active_version_id) return false;
       const acquisition = s.repo.movies.acquisitions(target.id)[0];
       return acquisition?.job_id !== null && acquisition?.job_id !== undefined
-        && s.repo.getJob(acquisition.job_id)?.status === "succeeded";
+        && s.repo.jobs.getJob(acquisition.job_id)?.status === "succeeded";
     };
     while (
       !acquisitionFinished() ||
-      s.repo.getJob(sync.id)?.status !== "succeeded"
+      s.repo.jobs.getJob(sync.id)?.status !== "succeeded"
     ) {
       await runtime.reconcile();
       if (Date.now() > deadline)
         throw new Error(
-          `Seerr fanout did not publish: ${JSON.stringify(s.repo.listRecentJobs(10))}`,
+          `Seerr fanout did not publish: ${JSON.stringify(s.repo.jobs.listRecentJobs(10))}`,
         );
       await Bun.sleep(10);
     }
@@ -320,7 +320,7 @@ test("SQLite Seerr fanout independently downloads, verifies and publishes with n
     expect(s.count("book_offers")).toBe(0);
     expect(s.count("sessions")).toBe(0);
     const acquisition = s.repo.movies.acquisitions(target.id)[0]!;
-    expect(s.repo.getJobStatus(acquisition.job_id!)).toBe("succeeded");
+    expect(s.repo.jobs.getJobStatus(acquisition.job_id!)).toBe("succeeded");
   } finally {
     await runtime?.stop();
     await s.close();
@@ -343,7 +343,7 @@ test("Seerr control/status/progress RPCs are admin-only and omit source credenti
       s.repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
     }
     const syncJob = await s.sync({ backfillRequestIds: [100] });
-    const handler = createPodibleFetchHandler(s.repo, Date.now(), null, {
+    const handler = createPodibleFetchHandler(s.repo.db, Date.now(), null, {
       movieServices: s.fixture.services,
     });
     const rpc = async (
@@ -413,7 +413,7 @@ test("Seerr control/status/progress RPCs are admin-only and omit source credenti
 for (const checkpoint of ["seerr:metadata:101", "seerr:import:101"]) {
   test(`Seerr real process death after ${checkpoint} resumes fanout without duplicate imports`, async () => {
     const s = await setup();
-    const job = s.repo.createJob({
+    const job = s.repo.jobs.createJob({
       type: "movie_dual_write_sync",
       maxAttempts: 1,
     });
@@ -445,7 +445,7 @@ for (const checkpoint of ["seerr:metadata:101", "seerr:import:101"]) {
           throw new Error("Seerr process fixture did not checkpoint");
         await Bun.sleep(10);
       }
-      const runId = s.repo.getJobExecution(job.id)!.run_id;
+      const runId = s.repo.jobs.getJobExecution(job.id)!.run_id;
       first.kill("SIGKILL");
       await first.exited;
       expect(s.count("movie_request_origins")).toBe(
@@ -458,8 +458,8 @@ for (const checkpoint of ["seerr:metadata:101", "seerr:import:101"]) {
       ]);
       expect(exit).toBe(0);
       expect(await new Response(second.stderr).text()).toBe("");
-      expect(s.repo.getJob(job.id)?.status).toBe("succeeded");
-      expect(s.repo.getJobExecution(job.id)?.run_id).toBe(runId);
+      expect(s.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
+      expect(s.repo.jobs.getJobExecution(job.id)?.run_id).toBe(runId);
       expect(s.count("movie_request_origins")).toBe(1);
       expect(s.count("movie_request_keys")).toBe(1);
       expect(s.count("movie_attempt_keys")).toBe(1);

@@ -1,23 +1,34 @@
+import type { Database } from "bun:sqlite";
+import { defaultSettings } from "@podible/application/settings";
+import type { JobStore } from "../../db/job-store";
+import { settings as configuration } from "../persistence/accounts";
+import { catalog, assets, bookReleases } from "../persistence/books";
 import { planImport, planSearch } from "../../application/agent";
 import { selectManualImportPaths, selectSearchCandidates } from "../../library/agents";
-import type { BookCatalog } from "../../library/book-catalog";
+import { metainfoCache } from "./book-inputs";
 import { inspectImportPath } from "../../library/importer";
 import { runSearch } from "../../library/service";
 import { agentRouter } from "../../rpc/agent-router";
-import { bindPrivate, type RpcServices } from "./binding";
+import { bindPrivate } from "./binding";
 
-type SearchRuntime = NonNullable<Parameters<typeof selectSearchCandidates>[2]>;
-type Sources = { getSettings(): Parameters<typeof runSearch>[0] } & NonNullable<SearchRuntime["repo"]> & {
-  catalog: Pick<BookCatalog, "getBookRow">;
-};
-
-export function bindings(store: Sources, _services: RpcServices) {
+export function bindings(db: Database, jobs: JobStore) {
+  const books = catalog(db, jobs);
+  const config = configuration(db);
+  const files = assets(db, jobs);
+  const releases = bookReleases(db);
+  const inspection = {
+    ...metainfoCache(db, jobs),
+    assets: { listManifestationsByBook: files.listManifestationsByBook.bind(files) },
+    bookReleases: { forBook: releases.forBook.bind(releases) },
+  };
   const bookFor = (bookId?: number) => () => {
-    const row = bookId === undefined ? null : store.catalog.getBookRow(bookId);
+    const row = bookId === undefined ? null : books.getBookRow(bookId);
     return row && { id: row.id, title: row.title, author: row.author };
   };
   return [
     bindPrivate(agentRouter.routes.search.routes.plan, planSearch, (_, { rejectedUrls, bookId, forceAgent, priorFailure, media, query }) => {
+      let snapshot: ReturnType<typeof defaultSettings> | undefined;
+      const current = () => snapshot ??= config.readSettings() ?? defaultSettings();
       let results: Awaited<ReturnType<typeof runSearch>>;
       let decision: Awaited<ReturnType<typeof selectSearchCandidates>>;
       return {
@@ -25,16 +36,16 @@ export function bindings(store: Sources, _services: RpcServices) {
         dependencies: {
           book: bookFor(bookId),
           async search(request) {
-            results = await runSearch(store.getSettings(), request);
+            results = await runSearch(current(), request);
             return results.length;
           },
           async select({ forceAgent, priorFailure, book }) {
-            const settings = store.getSettings();
+            const settings = current();
             decision = await selectSearchCandidates(settings, {
               query, media, results,
               editionPreference: settings.agents.editionPreference,
               rejectedUrls: rejectedUrls ?? [], forceAgent, priorFailure, book,
-            }, { repo: store });
+            }, { repo: inspection });
           },
         },
         present: ({ resultCount }) => ({ resultCount, decision }),
@@ -45,7 +56,7 @@ export function bindings(store: Sources, _services: RpcServices) {
       dependencies: {
         book: bookFor(bookId),
         inspect: source => inspectImportPath(source),
-        select: options => selectManualImportPaths(store.getSettings(), options),
+        select: options => selectManualImportPaths(config.readSettings() ?? defaultSettings(), options),
       },
       present: result => result,
     })),

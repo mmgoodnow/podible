@@ -1,3 +1,4 @@
+import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
@@ -11,7 +12,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { initializeManagedContent } from "../../src/media/library-view";
 import { publishMovieVersion } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { AcquisitionEvents, acquisitionEventsPath } from "../../src/runtime/acquisition-events";
 
 const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-notifications-browser-")));
@@ -20,7 +21,7 @@ let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 let server: ReturnType<typeof Bun.serve> | undefined;
 try {
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   for (const name of ["requester", "watcher"]) {
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: false });
     repo.identity.createSession(user.id, hashSessionToken(`browser-notifications-${name}`), null, "browser");
@@ -31,11 +32,11 @@ try {
   const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "view"), serverViewRoot: "/plex/movies" };
   await initializeManagedContent(roots.contentRoot);
   await writeFile(path.join(roots.contentRoot, "movie.mkv"), "movie", { mode: 0o444 });
-  const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+  const acquisition = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
   const versionId = repo.movies.recordVersion(acquisition.id, { identityVerified: true, cut: "theatrical", source: "web",
     width: 1920, height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false },
     [{ id: "notification-movie", relativePath: "movie.mkv", sizeBytes: 5, probe: {} }]);
-  const handler = createPodibleFetchHandler(repo, Date.now(), null, { acquisitionEvents: events });
+  const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { acquisitionEvents: events });
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request, http) {
     if (new URL(request.url).pathname === acquisitionEventsPath) http.timeout(request, 0);
     return handler(request);

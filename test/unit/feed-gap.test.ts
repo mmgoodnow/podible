@@ -2,7 +2,7 @@ import { pollIndexers, type FeedHost } from "../fixtures/feed-worker";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { readFeedGapDiagnostics } from "../../src/media/feed-gap";
@@ -14,11 +14,11 @@ function result(key: string): SearchResult<"movie"> {
     guid: key, infoHash: null, seeders: null, leechers: null, raw: {} };
 }
 function setup() {
-  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db); repo.ensureSettings();
+  const db = new Database(":memory:"); initializeApplication(db); const repo = testStores(db); repo.settings.ensureSettings();
   const id = feedIdentity(source, "movie"), before = "2026-11-01T00:00:00.000Z";
   repo.releaseInbox.ensureFeed(id, source.name, "movie", before);
   repo.releaseInbox.succeed(id, feedReleaseKey(result("old")), null, before);
-  const ctx: FeedHost = { repo, getSettings: () => repo.getSettings(), indexerFeedSources: async () => [source] };
+  const ctx: FeedHost = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), indexerFeedSources: async () => [source] };
   return { db, repo, ctx, id, before };
 }
 

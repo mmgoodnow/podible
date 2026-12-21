@@ -1,8 +1,9 @@
+import { forBookAdmission, forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { admitBookFormats } from "../../src/library/service";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
@@ -17,7 +18,7 @@ import { jobsRouter } from "../../src/rpc/jobs-router";
 test("every execution job type is accepted and visible through the admin jobs API", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "job-types", username: "admin", isAdmin: true });
   const token = rpcToken(repo, admin.id);
   const ctx = () => rpcContext(repo, token);
@@ -28,16 +29,16 @@ test("every execution job type is accepted and visible through the admin jobs AP
         workId: "album:1", items: [{ id: "track:1", format: "audio", policyKey: "standard" }],
       });
     } else if (type === "movie_acquire") {
-      const movie = repo.movies.request(admin.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-      queueMovieAcquisition(repo, movie.targetId, "initial");
+      const movie = repo.movies.request(admin.id, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
+      queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial");
     } else if (type === "tv_acquire") {
       const tv = repo.tv.request(admin.id, fixtureTvEntry(), {}, ["tvdb:7001"]);
-      queueTvAcquisition(repo, tv.requestId, "initial", tv.episodeIds);
+      queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial", tv.episodeIds);
     } else if (type === "acquire") {
       const book = repo.catalog.createBook({ title: "Fixture", author: "Writer", addedByUserId: admin.id });
-      admitBookFormats(repo, book.id, ["audio"]);
+      admitBookFormats(forBookAdmission(repo), book.id, ["audio"]);
     } else {
-      repo.createJob({ type });
+      repo.jobs.createJob({ type });
     }
   }
   const all = await ctx().execute(jobsRouter.routes.list, { limit: 100 });
@@ -52,11 +53,11 @@ test("every execution job type is accepted and visible through the admin jobs AP
 test("job definitions have handlers, real limits and unambiguous periodic keys", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   using registrations = spyOn(binding, "bind");
-  const job = repo.createJob({ type: "metadata_hydration" });
-  expect(await operationDispatcher({ repo, getSettings: () => repo.ensureSettings() })()).toBe(true);
-  expect(repo.getJobStatus(job.id)).toBe("succeeded");
+  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  expect(await operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings() })()).toBe(true);
+  expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   const entries = registrations.mock.calls;
   const kinds = entries.map(([kind]) => kind);
   expect(kinds.sort()).toEqual([...JOB_TYPES].sort());

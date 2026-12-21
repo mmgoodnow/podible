@@ -1,3 +1,4 @@
+import { forReusableTvSources, forTvAdmission } from "../fixtures/inputs";
 import { admittedJob } from "../fixtures/jobs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
@@ -7,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient, TorrentSnapshot } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -16,14 +17,14 @@ import { completeTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema } fr
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-source-proof-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "source-proof", username: "reader", isAdmin: false });
   const request = repo.tv.request(user.id, {
     key: "tvdb:1", title: "Fixture season", tvdbId: 1, tmdbId: null, year: 2020, aliases: [], anime: false, relations: [],
     episodes: [1, 2].map((episode) => ({ key: `tvdb:${episode}`, title: `Episode ${episode}`, airDate: "2020-01-01", runtimeMinutes: 24,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode, absolute: episode }] })),
   }, defaultVideoQualityPolicy, ["tvdb:1", "tvdb:2"]);
-  const acquisition = admittedJob(repo, queueTvAcquisition(repo, request.requestId, "initial"), { maxAttempts: 1 }).acquisition;
+  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial"), { maxAttempts: 1 }).acquisition;
   const metainfo = new Uint8Array(bencode.encode({ announce: "https://tracker.invalid/private-passkey",
     info: { name: "season", files: [1, 2].map((episode) => ({ length: 1, path: [`episode-${episode}.mkv`] })),
       "piece length": 16384, pieces: createHash("sha1").update("ab").digest() } }));
@@ -80,7 +81,7 @@ test.each([true, false])("TV file defects respect exact origins and deny ambiguo
     expect(blocked()).toBe(false);
     report(failed);
     expect(blocked()).toBe(!withSource);
-    const reuse = () => reusableTvSources(f.repo, f.request.targetId, -1, [f.request.episodeIds[1]!]);
+    const reuse = () => reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, -1, [f.request.episodeIds[1]!]);
     expect((await reuse()).sources).toHaveLength(withSource ? 1 : 0);
     if (withSource) f.repo.tv.stagePublication(f.request.targetId, version);
     report(actual.id);
@@ -99,13 +100,13 @@ test("reusable TV source provenance never chooses failed sibling torrent binding
     f.bind("b".repeat(40), "stalled-download");
     f.record(true);
     f.repo.tv.finishAcquisition(f.acquisition.id);
-    const result = await reusableTvSources(f.repo, f.request.targetId, 999, [f.request.episodeIds[1]!]);
+    const result = await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [f.request.episodeIds[1]!]);
     const sources = result.sources.map((item) => item.source);
     expect(sources.map((source) => source.ref.nativeId)).toEqual([f.source.ref.nativeId]);
     expect(sources[0]!.offerKey).toBe("verified-season");
     expect(result.sources[0]!.skipFileIndexes).toEqual([0]);
-    expect(await reusableTvSources(f.repo, f.request.targetId, f.acquisition.id, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
-    expect(await reusableTvSources(f.repo, 999, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
+    expect(await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, f.acquisition.id, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
+    expect(await reusableTvSources(forReusableTvSources(f.repo), 999, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
     expect(JSON.stringify(sources)).not.toContain("private-passkey");
   } finally { await f.close(); }
 });
@@ -115,8 +116,8 @@ test("fully accounted sources are skipped, but missing previously mapped episode
   try {
     f.record(true, [0, 1]);
     f.repo.tv.finishAcquisition(f.acquisition.id);
-    expect(await reusableTvSources(f.repo, f.request.targetId, 999, [])).toEqual({ sources: [], consumed: 1 });
-    const repair = await reusableTvSources(f.repo, f.request.targetId, 999, [f.request.episodeIds[1]!]);
+    expect(await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [])).toEqual({ sources: [], consumed: 1 });
+    const repair = await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [f.request.episodeIds[1]!]);
     expect(repair.sources).toHaveLength(1);
     expect(repair.sources[0]!.skipFileIndexes).toEqual([0]);
   } finally { await f.close(); }

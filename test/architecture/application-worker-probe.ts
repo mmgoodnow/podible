@@ -8,7 +8,7 @@ import { openDatabase } from "../../src/db";
 import { metricsWork } from "../../src/db/operation-jobs";
 import { metricsId } from "../../src/db/operations";
 import { JOB_TYPES, type JobName } from "../../src/job-types";
-import { BooksRepo } from "../../src/repo";
+import { testStores, type TestStores } from "../fixtures/stores";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { workerInvoker } from "../../src/worker/invoker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -28,15 +28,15 @@ export function methods(...names: string[]) {
 export function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-grants-")));
   const db = openDatabase(join(root, "app.sqlite"));
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.libraryRoot = join(root, "books");
   settings.agents.apiKey = secret;
   settings.movies.plexToken = secret;
   settings.movies.managedRoot = join(root, "movies");
   settings.tv.managedRoot = join(root, "tv");
-  repo.updateSettings(settings);
-  const host: WorkerHost = { repo, getSettings: () => repo.getSettings(), onLog() {} };
+  repo.settings.updateSettings(settings);
+  const host: WorkerHost = { db, getSettings: () => repo.settings.ensureSettings(), onLog() {} };
   return { root, db, repo, settings, host, [Symbol.dispose]() {
     db.close();
     rmSync(root, { recursive: true, force: true });
@@ -51,7 +51,13 @@ const hidden = [
 ];
 
 function alias(value: object) {
-  return new Proxy(value, {}) as BooksRepo & Pick<BooksRepo["operations"], "claimIndependent">;
+  return new Proxy(value, {}) as {
+    getSettings: TestStores["settings"]["ensureSettings"];
+    getJsonState: TestStores["settings"]["getJsonState"];
+    setJsonState: TestStores["settings"]["setJsonState"];
+    claimIndependent: TestStores["operations"]["claimIndependent"];
+    operations: TestStores["operations"];
+  };
 }
 
 function attack(value: object, path: string) {
@@ -130,12 +136,17 @@ function inspector(hostile: boolean): Inspect {
 
 // Run the same attacks on working controls outside the handler. A bogus key,
 // ineligible operation or invalid lease request must not yield a passing test.
-function controls(repo: BooksRepo) {
-  const store = alias(repo);
+function controls(repo: TestStores) {
+  const { settings } = repo;
+  const store = alias({
+    getSettings: settings.ensureSettings.bind(settings),
+    getJsonState: settings.getJsonState.bind(settings),
+    setJsonState: settings.setJsonState.bind(settings),
+  });
   expect(store.getSettings().agents.apiKey).toBe(secret);
   expect(store.getJsonState<string>(key)).toBe(secret);
   store.setJsonState(key, "overwritten");
-  expect(repo.getJsonState<string>(key)).toBe("overwritten");
+  expect(repo.settings.getJsonState<string>(key)).toBe("overwritten");
   const claim = alias(repo.operations).claimIndependent(work, metricsId)!;
   expect(claim.lease).toBeTruthy();
   expect(repo.operations.get(metricsId)?.lease).toBe(claim.lease);
@@ -157,13 +168,12 @@ export function workerSweep(hostile: boolean) {
   const visited = new Set<JobName>();
   const check = inspector(hostile);
   return {
-    async run<D>({ host, db }: { host: WorkerHost; db: Database }, turn: Turn<D>) {
-      const { repo } = host;
+    async run<D>({ host, db, repo }: { host: WorkerHost; db: Database; repo: TestStores }, turn: Turn<D>) {
       const { kind, id } = turn;
-      const runId = repo.getJobExecution(id)!.run_id!;
+      const runId = repo.jobs.getJobExecution(id)!.run_id!;
       expect(repo.operations.get(runId), kind).toMatchObject({ kind, status: "ready", lease: null });
       if (hostile) {
-        repo.setJsonState(key, secret);
+        repo.settings.setJsonState(key, secret);
         expect(repo.operations.enqueue(metricsId, work.kind, "observe", { v: 1 }, { repeatCompleted: true })).toBe(true);
       }
       using persisted = new Database(db.filename, { readonly: true });
@@ -186,7 +196,7 @@ export function workerSweep(hostile: boolean) {
         turn.inspect?.(dependencies as unknown as D, check, hostile);
         if (hostile) {
           expect([version.get(), changes.get()], kind).toEqual(before);
-          expect(repo.getJsonState<string>(key)).toBe(secret);
+          expect(repo.settings.getJsonState<string>(key)).toBe(secret);
           expect(repo.operations.get(metricsId)).toMatchObject({ status: "ready", lease: null });
           expect(repo.operations.get(runId)).toEqual(live);
         }
@@ -202,7 +212,7 @@ export function workerSweep(hostile: boolean) {
       expect(repo.operations.get(runId), kind).toMatchObject({
         status: turn.status ?? "done", lease: null, failures: 0, ...(turn.stage && { stage: turn.stage }),
       });
-      expect(repo.getJobStatus(id), kind).toBe(turn.status ? "queued" : "succeeded");
+      expect(repo.jobs.getJobStatus(id), kind).toBe(turn.status ? "queued" : "succeeded");
       if (hostile) controls(repo);
     },
     verify() {

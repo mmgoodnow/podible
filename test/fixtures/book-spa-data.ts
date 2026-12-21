@@ -5,17 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "./stores";
 
 export async function createBookSpaData() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-book-spa-"));
   const db = new Database(":memory:");
   initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const settings = repo.ensureSettings();
+  const repo = testStores(db);
+  const settings = repo.settings.ensureSettings();
   settings.libraryRoot = root;
   settings.agents.apiKey = "fixture-only-not-a-real-key";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const admin = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "book-spa-admin",
@@ -177,8 +177,8 @@ export async function createBookSpaData() {
     title: "Unloved",
     author: "Peyton Corinne",
   });
-  const failed = repo.createJob({ type: "acquire", bookId: failedBook.id });
-  setJob(repo, failed.id, {
+  const failed = repo.jobs.createJob({ type: "acquire", bookId: failedBook.id });
+  setJob(repo.jobs, failed.id, {
             status: "failed" as const,
             error:
               "ProwlarrHTTP429 https://provider.invalid/?apikey=NEVER-EXPOSE-THIS&mam_id=PRIVATE",

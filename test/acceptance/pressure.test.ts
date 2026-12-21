@@ -1,3 +1,4 @@
+import { forScreenWithdrawal } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect,test } from "bun:test";
 import { link,unlink } from "node:fs/promises";
@@ -16,12 +17,12 @@ test("withdrawal, hiding and deleting a movie leave the seed alone",async()=>{
   const seed = await Bun.file(movie.seed).text();
   const {services:movieServices}=createFixtureMovieServices(f.settings.movies.managedRoot);
   const tick = ()=>operationDispatcher({...f.context,retentionAdapters:f.adapters,movieServices})();
-  withdrawMediaRequest(f.repo,"movies",movie.requested.requestId);
+  withdrawMediaRequest(forScreenWithdrawal(f.repo),"movies",movie.requested.requestId);
   await tick(); // reconcile the library after withdrawal
   expect(f.repo.movies.requestById(movie.requested.requestId)?.withdrawn_at).toBeTruthy();
   expect(await Bun.file(view).text()).toBe(seed);
   expect(await Bun.file(movie.canonical).text()).toBe(seed);
-  const job=f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job=f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
   f.adapters.afterCheckpoint=name=>{if(name==="view-retired") throw new Error("after hiding");};
   await expect(tick()).rejects.toThrow("after hiding");
   expect(await Bun.file(view).exists()).toBe(false);
@@ -29,9 +30,9 @@ test("withdrawal, hiding and deleting a movie leave the seed alone",async()=>{
   expect(await Bun.file(movie.seed).text()).toBe(seed);
   await f.reopen();
   delete f.adapters.afterCheckpoint;
-  f.repo.retryJob(job.id);
+  f.repo.jobs.retryJob(job.id);
   await tick();
-  expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+  expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   expect(await Bun.file(movie.canonical).exists()).toBe(false);
   expect(await Bun.file(movie.seed).text()).toBe(seed);
   expect(f.torrents.has(movie.hash)).toBe(true);
@@ -56,17 +57,17 @@ test("repeated requests through the app restore a staged movie or acquire one mi
       expect(b.request.job!.id).toBe(writer);
     }
     f.adapters.afterCheckpoint=async name=>{if(name===boundary) await request();};
-    const cleanup=f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+    const cleanup=f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
     await tick();
-    expect(f.repo.getJob(cleanup.id)?.status).toBe("succeeded");
+    expect(f.repo.jobs.getJob(cleanup.id)?.status).toBe("succeeded");
     if(boundary==="finished") await request();
     await f.reopen();
     expect(writer).toBeDefined();
-    for(let i=0;i<10 && f.repo.getJobStatus(writer!)!=="succeeded";i++) {
-      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(writer!)!.run_id]);
+    for(let i=0;i<10 && f.repo.jobs.getJobStatus(writer!)!=="succeeded";i++) {
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.jobs.getJobExecution(writer!)!.run_id]);
       await tick();
     }
-    expect(f.repo.getJobStatus(writer!),boundary+": "+f.repo.getJob(writer!)?.error).toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(writer!),boundary+": "+f.repo.jobs.getJob(writer!)?.error).toBe("succeeded");
     const active=f.repo.movies.target(movie.requested.targetId)!.active_version_id;
     expect(active).not.toBeNull();
     expect(active===movie.versionId).toBe(boundary==="file-staged");
@@ -80,9 +81,9 @@ test("pressure compares a book and a watched movie without dropping requests or 
   const movie = await f.add(1,4,100);
   const {item,book,file,link:reader} = await addEdition(f);
   const run = async()=>{
-    const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+    const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
     await operationDispatcher({...f.context,retentionAdapters:f.adapters})();
-    expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
+    expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   };
   const observe = f.adapters.observeDisk!;
   f.adapters.observeDisk = async root=>({...await observe(root),state:"unknown",availableBytes:null});
@@ -107,9 +108,9 @@ test("book grace, shared links and active work prevent cleanup",async()=>{
   await using f = await fixture();
   const {item,book,file} = await addEdition(f);
   const run = async()=>{
-    const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+    const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
     await operationDispatcher({...f.context,retentionAdapters:f.adapters})();
-    expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
+    expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     expect(f.repo.retention.journal.selection(item)).not.toBeNull();
     expect(await Bun.file(file).exists()).toBe(true);
   };
@@ -120,18 +121,18 @@ test("book grace, shared links and active work prevent cleanup",async()=>{
   await link(file,file+".shared");
   await run();
   await unlink(file+".shared");
-  const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
   const observe = f.adapters.observeDisk!;
   let started = false;
   f.adapters.observeDisk = async root=>{
     if (!started) {
-      f.repo.createJob({type:"acquire",bookId:book.id,payload:{bookId:book.id,media:["ebook"]}});
+      f.repo.jobs.createJob({type:"acquire",bookId:book.id,payload:{bookId:book.id,media:["ebook"]}});
       started = true;
     }
     return observe(root);
   };
   await operationDispatcher({...f.context,retentionAdapters:f.adapters})();
   expect(started).toBe(true);
-  expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
+  expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   expect(await Bun.file(file).exists()).toBe(true);
 });

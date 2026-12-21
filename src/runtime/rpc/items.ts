@@ -1,16 +1,30 @@
+import type { Database } from "bun:sqlite";
+import type { JobStore } from "../../db/job-store";
+import { itemJobs } from "../persistence/jobs";
+import { crossSeed } from "../persistence/transfers";
 import { requestItems, reuseItems, upgradeItems, withdrawItems } from "../../application/items";
 import { familyFor } from "../../media/item-family";
 import { discoverSeed } from "../../media/reuse-items";
 import { itemsRouter } from "../../rpc/items-router";
 import { bind, type RpcServices } from "./binding";
 
-type Sources = Parameters<typeof discoverSeed>[0] & {
-  itemJobs: Pick<import("../../db/lifecycle/item-jobs").ItemJobs, "request" | "change">;
-};
-
-export function bindings(source: Sources, { itemServices }: RpcServices) {
+export function bindings(db: Database, queue: JobStore, itemServices?: RpcServices["itemServices"]) {
+  const jobs = itemJobs(db, queue);
+  const seeds = crossSeed(db, queue.writeFence(db));
+  const discovery = {
+    transaction: queue.transaction.bind(queue),
+    getJobStatus: queue.getJobStatus.bind(queue),
+    createJob: queue.createJob.bind(queue),
+    itemJobs: { owned: jobs.owned.bind(jobs), seedScope: jobs.seedScope.bind(jobs), family: jobs.family.bind(jobs) },
+    crossSeed: {
+      optimisticRegistration: seeds.optimisticRegistration.bind(seeds),
+      hasRegistration: seeds.hasRegistration.bind(seeds),
+      saveReceipt: seeds.saveReceipt.bind(seeds),
+      attemptsForOffer: seeds.attemptsForOffer.bind(seeds),
+      seedReceipt: seeds.seedReceipt.bind(seeds),
+    },
+  };
   const { routes } = itemsRouter;
-  const jobs = source.itemJobs;
   const requireRegisteredFamily = (userId: number) => (id: string) => {
     const { workId } = jobs.owned(id, userId);
     familyFor(itemServices?.families, jobs.family(workId));
@@ -26,7 +40,7 @@ export function bindings(source: Sources, { itemServices }: RpcServices) {
     })),
     bind(routes.reuse, reuseItems, ({ userId }) => ({
       requireRegisteredFamily: requireRegisteredFamily(userId),
-      discoverMine: id => discoverSeed(source, itemServices!, id, userId),
+      discoverMine: id => discoverSeed(discovery, itemServices!, id, userId),
     })),
     bind(routes.withdraw, withdrawItems, ({ userId }) => ({
       requireRegisteredFamily: requireRegisteredFamily(userId),

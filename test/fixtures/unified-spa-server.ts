@@ -1,11 +1,11 @@
 import { createPodibleFetchHandler } from "../../src/http";
 import { createBookSpaData } from "./book-spa-data";
 const data = await createBookSpaData();
-const settings = data.repo.getSettings();
+const settings = data.repo.settings.ensureSettings();
 settings.movies.tmdbAccessToken = "fixture-token";
 settings.tv.sonarrUrl = "https://sonarr.invalid";
 settings.tv.sonarrApiKey = "fixture-key";
-data.repo.updateSettings(settings);
+data.repo.settings.updateSettings(settings);
 const originalFetch = globalThis.fetch;
 globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
@@ -60,7 +60,7 @@ globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init
   if (["image.tmdb.org", "covers.openlibrary.org"].includes(url.hostname)) return new Response(null, { status: 404 });
   return originalFetch(input, init);
 }, { preconnect: originalFetch.preconnect });
-const handler = createPodibleFetchHandler(data.repo, Date.now());
+const handler = createPodibleFetchHandler(data.repo.db, Date.now());
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
 console.log(`UNIFIED_FIXTURE=${JSON.stringify({ url: server.url.origin })}`);
 process.on("SIGTERM", () => { server.stop(true); process.exit(0); });

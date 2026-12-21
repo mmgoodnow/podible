@@ -5,29 +5,28 @@ import { watchTorrentCompletions } from "../runtime/completion-signals";
 import { log as workerLog } from "@podible/application/capabilities";
 import { operationDispatcher } from "./operation-dispatcher";
 import { observeRetentionDisk } from "../media/retention-filesystem";
-import type { OperationStore } from "../db/operations";
+import { operations } from "../runtime/persistence/jobs";
 
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
-export function createOperationRuntime(ctx: Parameters<typeof operationDispatcher>[0] & {
-  repo: { operations: Pick<OperationStore, "signalPublications" | "hasPendingPublications" | "signalTransfers"> };
-}, directory?: string, plexEventFetcher?: typeof fetch,
+export function createOperationRuntime(ctx: Parameters<typeof operationDispatcher>[0], directory?: string, plexEventFetcher?: typeof fetch,
   options: Omit<NonNullable<Parameters<typeof operationDispatcher>[1]>, "connectPublisher"> = {}) {
   let stopping = false;
+  const signals = operations(ctx.db);
   const plex = watchPlexCompletions(async (source, prefix) => {
-    if (!stopping) ctx.repo.operations.signalPublications(source, prefix);
+    if (!stopping) signals.signalPublications(source, prefix);
   }, () => workerLog(ctx, "[operations] Plex notifications disconnected; verification continues"), plexEventFetcher);
   function connectPublisher() {
     const { plexUrl, plexToken } = ctx.getSettings().movies;
     plex.configure({url:plexUrl, token:plexToken});
   }
   // Reconnect parked readers even if no new publication starts this run.
-  if (ctx.repo.operations.hasPendingPublications("plex:")) connectPublisher();
+  if (signals.hasPendingPublications("plex:")) connectPublisher();
   ctx.activeLocks ??= new Set();
   const tick = operationDispatcher(ctx, { observeDisk: observeRetentionDisk, ...options, connectPublisher });
   const inFlight = new Set<Promise<void>>();
   const stopSignals = directory ? watchTorrentCompletions(directory, async (source, prefix) => {
-    if (!stopping) ctx.repo.operations.signalTransfers(prefix ? undefined : source);
+    if (!stopping) signals.signalTransfers(prefix ? undefined : source);
   }, () => workerLog(ctx, "[operations] Completion inbox unavailable; reopening")) : undefined;
   return {
     diagnostics() {

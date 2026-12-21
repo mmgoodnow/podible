@@ -40,6 +40,9 @@ export type CreateJobInput = {
 
 // Only installation creates the marker. Missing evidence is not an empty queue.
 export function initializeJobs(db: Database, extra?: Parameters<typeof operationJobs>[2]) {
+  db.exec("PRAGMA foreign_keys = ON;");
+  if (!db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys)
+    throw new Error("Lifecycle storage requires foreign keys");
   if (!typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operation_cutover'`))
     throw new Error("Unconverted jobs: missing operation cutover marker");
   const rows = typedAll(db, dbSql.selectFrom("operation_cutover").select("version"));
@@ -52,8 +55,19 @@ export class JobStore {
     return new AcquisitionParts(this.db,this.beforeWrite);
   }
 
-  constructor(protected readonly db: Database, protected readonly beforeWrite: () => void,
-    protected readonly lifecycle = initializeJobs(db)) {}
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void,
+    private readonly lifecycle = initializeJobs(db)) {}
+
+  // A lease changes write authority, not the execution reader or startup verdict.
+  guarded(check: () => void): JobStore {
+    const parent = this.beforeWrite;
+    return new JobStore(this.db, () => { parent(); check(); }, this.lifecycle);
+  }
+
+  writeFence(db: Database): () => void {
+    if (db !== this.db) throw new Error("Job writes must share the same database connection");
+    return this.beforeWrite;
+  }
 
   transaction<T>(fn: SyncTransactionCallback<T>): T {
     return immediateTransaction(this.db, this.beforeWrite, fn);
@@ -76,10 +90,6 @@ export class JobStore {
     const attempts = new AttemptStore(this.db);
     attempts.authority(id);
     attempts.rejectAttached(id,{releaseId:id,jobId:job.id,reason,action},nowIso(),itemId);
-  }
-
-  protected retireBookJobs(bookId: number) {
-    new OperationStore(this.db, this.beforeWrite).retireBookJobs(bookId);
   }
 
   pendingJobs() {
@@ -217,7 +227,7 @@ export class JobStore {
       .map(({job,items,specific})=>({job:job.jobId,items:items.map(id=>keys.get(id)!),specific}));
   }
 
-  protected hasEditionWork(id:number) {
+  hasEditionWork(id:number) {
     const linked = this.jobQuery().innerJoin("lifecycle_contributions as d", "d.job_id", "j.id")
       .where("j.type", "!=", "download").where("d.version_id", "=", "book:" + id);
     if (this.jobRows(linked).some(job => job.status === "queued" || job.status === "running" || job.status === "failed")) return true;
@@ -256,7 +266,7 @@ export class JobStore {
     return dbSql.selectFrom("jobs as j").leftJoin("job_executions as e", "e.job_id", "j.id")
       .selectAll("j").select("e.run_id").$narrowType<{ type: JobRow["type"] }>();
   }
-  protected jobRows(query = this.jobQuery()): JobRow[] {
+  private jobRows(query = this.jobQuery()): JobRow[] {
     const rows = typedAll(this.db, query);
     const reader = this.lifecycle.reader;
     const lifecycle = reader.read(rows.flatMap((row) => (row.run_id ? [row.run_id] : [])));
@@ -269,6 +279,9 @@ export class JobStore {
           : { status: "queued" as const, error: null, attempt_count: 0, next_run_at: null, updated_at: row.created_at })
       };
     });
+  }
+  healthStatuses() {
+    return this.jobRows().map(({ status }) => ({ status }));
   }
   getJob(jobId: number): JobRow | null {
     assertPositiveInt(jobId);

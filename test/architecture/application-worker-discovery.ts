@@ -1,3 +1,4 @@
+import { forCrossSeedBackfillStatus, forStartCrossSeedBackfill } from "../fixtures/inputs";
 import { expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -75,7 +76,7 @@ async function indexerAndMovie(sweep: Sweep) {
   let expired!: () => Promise<unknown>;
   let checkInventory!: () => Promise<void>;
   await sweep.run(f, {
-    kind: "indexer_feed_sync", id: repo.createJob({ type: "indexer_feed_sync" }).id, operation: syncIndexerFeeds,
+    kind: "indexer_feed_sync", id: repo.jobs.createJob({ type: "indexer_feed_sync" }).id, operation: syncIndexerFeeds,
     grants: { inventories: [fn], catalogs: [] },
     inspect(d, check) {
       const read = d.inventories[0]!;
@@ -89,7 +90,7 @@ async function indexerAndMovie(sweep: Sweep) {
   expect(pages).toEqual([[secret, "movie", 0, 100]]);
   const feed = repo.releaseInbox.feed(feedIdentity(tracker, "movie"))!;
   expect(feed.head_key).toBe(feedReleaseKey(release("movie", title)));
-  const job = repo.latestJobByType("movie_feed_match")!;
+  const job = repo.jobs.latestJobByType("movie_feed_match")!;
   const { releaseIds: [id] }: { releaseIds: [number] } = JSON.parse(job.payload_json!);
   expect(repo.releaseInbox.entries([id])[0]!.result.url).toContain(secret);
   const { policy_key, policy_json, created_at } = f.db.query<{
@@ -116,9 +117,9 @@ async function indexerAndMovie(sweep: Sweep) {
   });
   expect(calls).toEqual([{ targets: [{ targetId, movie: fixtureMovie }], offers: input.offers }]);
   const acquisition = repo.movies.currentAcquisition(targetId)!;
-  expect(repo.getJob(acquisition.job_id!)!.type).toBe("movie_acquire");
+  expect(repo.jobs.getJob(acquisition.job_id!)!.type).toBe("movie_acquire");
   expect(JSON.parse(acquisition.decision_json!).feedOffers[0].inboxId).toBe(id);
-  expect(repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+  expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
 }
 
 async function television(sweep: Sweep) {
@@ -133,7 +134,7 @@ async function television(sweep: Sweep) {
   const ref = (provider: string, id: string) => ({ provider, id, instance: null, source: entry.source });
   const title = entry.title + " S02E01";
   const id = ingest(f, "tv", title);
-  const job = repo.createJob({ type: "tv_feed_match", payload: { releaseIds: [id], shareIdentity: 1 } });
+  const job = repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds: [id], shareIdentity: 1 } });
   const matches: unknown[] = [];
   host.tvFeedMatcher = async ({ targets, offers }) => {
     matches.push([targets.map(t => t.episodes.map(ep => ep.id)), offers.map(o => o.title)]);
@@ -159,12 +160,12 @@ async function television(sweep: Sweep) {
   });
   expect(matches).toEqual([[[episodeIds], [title]]]);
   const acquisition = repo.tv.acquisitions(targetId)[0]!;
-  expect(repo.getJob(acquisition.job_id!)!.type).toBe("tv_acquire");
+  expect(repo.jobs.getJob(acquisition.job_id!)!.type).toBe("tv_acquire");
   expect(JSON.parse(acquisition.decision_json!)).toMatchObject({
     feedEvidence: { sourceJobId: job.id, targetId, requestId, requestedEpisodeIds: episodeIds },
     feedOffers: [{ inboxId: id }],
   });
-  expect(repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+  expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
 }
 
 async function bookMatch(sweep: Sweep) {
@@ -174,7 +175,7 @@ async function bookMatch(sweep: Sweep) {
   const book = { ...novel, id: bookId, addedAt: repo.catalog.getBook(bookId)!.addedAt,
     language: null, identifiers: {}, audioStatus: "wanted", ebookStatus: "wanted" };
   const id = ingest(f, "audio", novel.title);
-  const job = repo.createJob({ type: "book_feed_match", payload: { releaseIds: [id] } });
+  const job = repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds: [id] } });
   host.bookFeedMatcher = async ({ releases }) => {
     expect(releases).toEqual([listing(id, "audio", novel.title).result]);
     return [{ bookId, media: "audio", releaseIndexes: [0], reason: "Matching recording" }];
@@ -195,7 +196,7 @@ async function bookMatch(sweep: Sweep) {
     },
   });
   expect(stale).toThrow(LostLease);
-  const acquisition = repo.latestJobByType("acquire")!;
+  const acquisition = repo.jobs.latestJobByType("acquire")!;
   expect(acquisition.book_id).toBe(bookId);
   expect(JSON.parse(acquisition.payload_json!)).toMatchObject({ media: ["audio"], feedCandidateIds: [id] });
   expect(repo.releaseInbox.consideredEntries("book:audio", bookId).map(row => row.id)).toEqual([id]);
@@ -216,7 +217,7 @@ async function reuse(sweep: Sweep) {
   const { repo, host } = f;
   const scope = retainedBook(f);
   const id = ingest(f, "ebook", novel.title);
-  const job = repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [id] } });
+  const job = repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [id] } });
   host.recentWorkMatches = new RecentWorkMatches();
   host.bookFeedMatcher = async () => [{ bookId: scope.targetId, media: scope.media, releaseIndexes: [0], reason: "Owned edition" }];
   await sweep.run(f, {
@@ -228,9 +229,9 @@ async function reuse(sweep: Sweep) {
       check(d.books(), [{ ...novel, bookId: scope.targetId, media: scope.media, language: null }], "retained work");
     },
   });
-  const seed = repo.latestJobByType("torrent_reuse")!;
+  const seed = repo.jobs.latestJobByType("torrent_reuse")!;
   expect(repo.crossSeed.receipts()).toMatchObject([{ jobId: seed.id, origin: "rss", command: { scope, releaseId: id } }]);
-  expect(repo.listJobsByType("acquire")).toHaveLength(0);
+  expect(repo.jobs.listJobsByType("acquire")).toHaveLength(0);
 }
 
 async function backfill(sweep: Sweep) {
@@ -256,7 +257,7 @@ async function backfill(sweep: Sweep) {
       ? [{ bookId: scope.targetId, media: scope.media, releaseIndexes: [0], reason: "Same edition" }] : [];
   };
   const requestId = randomUUID();
-  const { jobId: id } = startCrossSeedBackfill(repo, { requestId });
+  const { jobId: id } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
   const common = {
     ...methods("eligible", "receipt", "progress", "update", "record"),
     matching: methods("book", "movie", "series", "matchBooks", "matchMovies", "matchSeries"),
@@ -290,11 +291,11 @@ async function backfill(sweep: Sweep) {
   expect(planner.calls).toHaveLength(1);
   expect(searched).toEqual([[[tracker], "Aster Tide", "ebook", 50]]);
   expect(reviewed).toEqual(["Unrelated", novel.title]);
-  expect(crossSeedBackfillStatus(repo, { requestId })).toMatchObject({
+  expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(repo), { requestId })).toMatchObject({
     status: "completed", scanned: 1, queued: 1, skipped: 1, errors: 0,
   });
   expect(repo.crossSeed.receipts()).toMatchObject([{ origin: "backfill-search", command: { scope } }]);
-  expect(repo.listJobsByType("torrent_reuse")).toHaveLength(1);
+  expect(repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
 }
 
 export async function discoveryJobs(sweep: ReturnType<typeof workerSweep>) {

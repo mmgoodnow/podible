@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { AttemptStore, InventoryStore, LifecycleStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { bookInventory } from "../fixtures/current-inventory";
 
 function source(acquisitionId:string, key:string, id:number) {
@@ -11,7 +11,7 @@ function source(acquisitionId:string, key:string, id:number) {
 
 test("book attempts preserve distinct releases, format, and orphaned transfer history", () => {
   using db = bookInventory();
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   for (const [mediaType,status,hash] of [["audio","imported","a"],["ebook","failed","b"],["audio","snatched","c"]] as const)
     repo.bookReleases.create({bookId:7,mediaType,status,provider:"index",title:"Atlas",url:"fixture",
       providerGuid:hash==="c" ? null : hash,infoHash:hash.repeat(40)});

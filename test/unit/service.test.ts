@@ -1,3 +1,4 @@
+import { forBookAdmission, forBookDownloadClient } from "../fixtures/inputs";
 import { dispatchSelection, manualGroup, manualSnatch } from "../fixtures/snatch";
 import { describe, expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
@@ -9,7 +10,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import * as importer from "../../src/library/importer";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
@@ -147,7 +148,7 @@ describe("snatch transport", () => {
   async function fixture(clientId?:string) {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-snatch-")));
     const db = openDatabase(":memory:");
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const settings = defaultSettings({ libraryRoot: root, rtorrent: { url: "http://never-legacy.invalid/RPC2" } });
     const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"),clientId);
@@ -176,8 +177,8 @@ describe("snatch transport", () => {
     const { model } = await import("../fixtures/model");
     const key = settings.agents.apiKey;
     settings.agents.apiKey = "fixture";
-    repo.updateSettings(settings);
-    const jobId = admitBookFormats(repo, book.id, [mediaType]).jobId;
+    repo.settings.updateSettings(settings);
+    const jobId = admitBookFormats(forBookAdmission(repo), book.id, [mediaType]).jobId;
     const search = spyOn(service, "runSearchBatch").mockResolvedValue({
       results: urls.map((url, i) => ({
         provider: "fixture", guid: url, url, mediaType,
@@ -188,18 +189,18 @@ describe("snatch transport", () => {
     try {
       const review = model([{primaryQuery:"Red Rising Pierce Brown", alternateQuery:null},
         {selections:[{parts:urls.map((_,i)=>i)}],confidence:1,reason:"Requested volumes"}]);
-      const tick = operationDispatcher({repo, getSettings:()=>settings, modelProvider:review.provider,
+      const tick = operationDispatcher({db: repo.db, getSettings:()=>settings, modelProvider:review.provider,
         bookTorrentClient:client, downloadNetworkAvailable:async()=>true, onLog(){}});
-      const op = () => repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
+      const op = () => repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
       for (let i=0; i<5 && op().status==="ready"; i++) expect(await tick()).toBe(true);
       expect(op()).toMatchObject({stage:"observe-transfer",status:"waiting"});
-      const job = repo.getJob(jobId)!;
+      const job = repo.jobs.getJob(jobId)!;
       const results = urls.map((_,i) => {
-        const source = repo.acquisitionParts.destination(job,i)!;
+        const source = repo.jobs.acquisitionParts.destination(job,i)!;
         return { jobId, release:repo.bookReleases.get(source.releaseId!)!, manifestationId:source.manifestationId };
       });
       return { results, manifestationId:results[0]!.manifestationId };
-    } finally { settings.agents.apiKey = key; repo.updateSettings(settings); search.mockRestore(); }
+    } finally { settings.agents.apiKey = key; repo.settings.updateSettings(settings); search.mockRestore(); }
   }
 
   test("a fresh automatic two-part selection owns both release sources and transfer pairs in one acquisition", async () => {
@@ -241,12 +242,12 @@ describe("snatch transport", () => {
         const record = client.records.get(release.info_hash)!;
         await fs.writeFile(record.files[0]!.path,"%PDF-1.4\n%");
         Object.assign(record.snapshot,{complete:true,state:"seeding",bytesDone:10});
-        const tick = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>settings,
+        const tick = () => operationDispatcher({db: f.db,getSettings:()=>settings,
           bookTorrentClient:client,downloadNetworkAvailable:async () => true,onLog() {}})();
         const files = client.files.bind(client);
         client.files = async ref => {
-          expect(repo.operations.get(repo.getJobExecution(jobId)!.run_id)?.stage).toBe("inspect");
-          if (scenario === "independent") repo.authorizeDownload(jobId,release.id);
+          expect(repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)?.stage).toBe("inspect");
+          if (scenario === "independent") repo.jobs.authorizeDownload(jobId,release.id);
           if (scenario === "hold")
             expect(f.db.run("UPDATE lifecycle_release_sources SET authority='unknown' WHERE release_id=?",["book:"+release.id]).changes).toBe(1);
           expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
@@ -260,7 +261,7 @@ describe("snatch transport", () => {
         }
         if (scenario === "hold") {
           await expect(tick()).rejects.toThrow("Missing book transfer authorization");
-          const id = repo.getJobExecution(jobId)!.run_id;
+          const id = repo.jobs.getJobExecution(jobId)!.run_id;
           expect(repo.operations.get(id)).toMatchObject({stage:"inspect",status:"ready"});
           expect(repo.bookReleases.get(release.id)?.status).toBe("snatched");
           expect(f.db.run("UPDATE lifecycle_release_sources SET authority='request' WHERE release_id=?",["book:"+release.id]).changes).toBe(1);
@@ -270,10 +271,10 @@ describe("snatch transport", () => {
         }
         expect(await tick()).toBe(true);
         const keep = scenario === "independent" || scenario === "other reader" || scenario === "hold";
-        expect(repo.getJobStatus(jobId)).toBe(keep ? "succeeded" : "cancelled");
+        expect(repo.jobs.getJobStatus(jobId)).toBe(keep ? "succeeded" : "cancelled");
         expect(Boolean(repo.assets.editions(book.id).ebook)).toBe(keep);
         expect(Boolean(repo.assets.findAssetByProducer(jobId))).toBe(keep);
-        expect(repo.listJobsByType("acquire")).toHaveLength(1);
+        expect(repo.jobs.listJobsByType("acquire")).toHaveLength(1);
         expect(client.controls).toEqual([]);
         expect(await fs.readFile(record.files[0]!.path,"utf8")).toBe("%PDF-1.4\n%");
       } finally { await f.close(); }
@@ -303,7 +304,7 @@ describe("snatch transport", () => {
         return asset;
       });
       try {
-        const run = operationDispatcher({repo,getSettings:()=>settings,bookTorrentClient:client,
+        const run = operationDispatcher({db: repo.db,getSettings:()=>settings,bookTorrentClient:client,
           downloadNetworkAvailable:async()=>true,onLog(){}});
         await expect(run()).rejects.toThrow("Lost import acknowledgement");
       } finally { interrupted.mockRestore(); }
@@ -312,10 +313,10 @@ describe("snatch transport", () => {
       expect(repo.assets.editions(book.id).ebook).toBeNull();
       client.records.clear();
       expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
-      const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>settings,
+      const tick = operationDispatcher({db: f.db,getSettings:()=>settings,
         bookTorrentClient:client,downloadNetworkAvailable:async () => true,onLog() {}});
       expect(await tick()).toBe(true);
-      expect(repo.getJobStatus(results[0]!.jobId)).toBe("succeeded");
+      expect(repo.jobs.getJobStatus(results[0]!.jobId)).toBe("succeeded");
       for (const [index,{release,jobId}] of results.entries()) {
         expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
         expect(repo.assets.findAssetByProducer(jobId,index)?.id).toBe(ids[index]);
@@ -324,9 +325,9 @@ describe("snatch transport", () => {
       const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:[],failures:[]});
       try {
         repo.catalog.recordRequest(book.id,reader.id);
-        const renewed = admitBookFormats(repo,book.id,["ebook"]).jobId;
+        const renewed = admitBookFormats(forBookAdmission(repo),book.id,["ebook"]).jobId;
         expect(await tick()).toBe(true);
-        expect(repo.getJobStatus(renewed)).toBe("succeeded");
+        expect(repo.jobs.getJobStatus(renewed)).toBe("succeeded");
         expect(repo.assets.reviews.get("book:" + manifestationId!, "upgrade")).toMatchObject({
           status:"active",reason:"Verified initial edition",
         });
@@ -334,7 +335,7 @@ describe("snatch transport", () => {
         expect(active?.manifestation.id).toBe(manifestationId!);
         expect(active?.containers.map(row => row.id)).toEqual(ids);
         expect(search).not.toHaveBeenCalled();
-        expect(repo.listJobsByType("acquire")).toHaveLength(2);
+        expect(repo.jobs.listJobsByType("acquire")).toHaveLength(2);
         expect(client.adds).toHaveLength(count);
       } finally { search.mockRestore(); }
     } finally { await f.close(); }
@@ -345,7 +346,7 @@ describe("snatch transport", () => {
     const {model} = await import("../fixtures/model");
     using f = threeVolumes();
     f.settings.agents.apiKey = "fixture";
-    f.repo.updateSettings(f.settings);
+    f.repo.settings.updateSettings(f.settings);
     const request = spyOn(globalThis,"fetch").mockImplementation(Object.assign(async (url:Request|string|URL)=>
       new Response(f.parts.find(p=>p.url===String(url))!.torrentBytes),{preconnect:fetch.preconnect}));
     const search = spyOn(service,"runSearchBatch");
@@ -357,9 +358,9 @@ describe("snatch transport", () => {
         sizeBytes:100,seeders:10-i,leechers:0,raw:{}})),failures:[]});
       const review = model([{primaryQuery:"Three volumes An Author",alternateQuery:null},
         {selections:[{parts:[0,1]}],confidence:1,reason:"Two volumes"}]);
-      const tick = operationDispatcher({repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,
+      const tick = operationDispatcher({db: f.repo.db,getSettings:()=>f.settings,modelProvider:review.provider,
         bookTorrentClient:f.client,downloadNetworkAvailable:async()=>true,onLog(){}});
-      const op = () => f.repo.operations.get(f.repo.getJobExecution(id)!.run_id)!;
+      const op = () => f.repo.operations.get(f.repo.jobs.getJobExecution(id)!.run_id)!;
       for(let i=0;i<5 && op().status==="ready";i++) expect(await tick()).toBe(true);
       expect(op()).toMatchObject({stage:"observe-transfer",status:"waiting"});
       expect(JSON.parse(op().state_json!).members.map((m:{nativeId:string})=>m.nativeId))
@@ -371,12 +372,12 @@ describe("snatch transport", () => {
       expect(f.withdraw()).toBe(true);
       f.reopen();
       expect(await f.tick()).toBe(true);
-      expect(f.repo.getJobStatus(original)).toBe("cancelled");
+      expect(f.repo.jobs.getJobStatus(original)).toBe("cancelled");
       const replacement = await acquire(reuse?0:1);
       f.reopen();
-      expect(()=>f.repo.retryJob(original)).toThrow();
+      expect(()=>f.repo.jobs.retryJob(original)).toThrow();
       expect(f.renew()).toBe(replacement);
-      expect(f.repo.bookReservations(f.book.id,["ebook"]).map(r=>r.job)).toEqual([replacement]);
+      expect(f.repo.jobs.bookReservations(f.book.id,["ebook"]).map(r=>r.job)).toEqual([replacement]);
       expect(f.client.adds).toEqual(f.hashes.slice(0,reuse?2:3));
     } finally { request.mockRestore(); search.mockRestore(); }
   });
@@ -391,9 +392,9 @@ describe("snatch transport", () => {
         const urls = (scenario.startsWith("multipart") ? [1,2] : [1]).map(i => "https://fixture.invalid/part-" + i + ".mp3");
         const group = await automatic(f,"audio",urls);
         const {release,jobId} = group.results[0]!;
-        expect(repo.jobAuthority(repo.getJob(jobId)!)).toBe("request");
+        expect(repo.jobs.jobAuthority(repo.jobs.getJob(jobId)!)).toBe("request");
         const hash = release.info_hash;
-        const tick = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client})();
+        const tick = () => operationDispatcher({db: f.db,getSettings:()=>f.settings,bookTorrentClient:client})();
         if (scenario === "checking") client.records.get(hash)!.snapshot.state = "checking";
         if (scenario === "unknown") {
           f.db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('other','test','open','now')");
@@ -404,22 +405,22 @@ describe("snatch transport", () => {
           const joined = await dispatchSelection(repo,f.settings,{bookId:book.id,mediaType:"audio",
             parts:urls.slice(0,1).map(url=>({url,title:book.title,provider:"fixture"}))},{bookTorrentClient:client});
           expect(joined.job.status).toBe("succeeded");
-          expect(repo.manuallyJoined(jobId,book.id,"audio")).toBe(explicit);
+          expect(repo.jobs.manuallyJoined(jobId,book.id,"audio")).toBe(explicit);
         }
         repo.catalog.withdrawRequest(book.id,reader.id);
         if (explicit) repo.operations.signalTransfers("torrent:"+hash);
         expect(await tick()).toBe(true);
-        expect(repo.getJobStatus(jobId)).toBe(explicit ? "queued" : "cancelled");
+        expect(repo.jobs.getJobStatus(jobId)).toBe(explicit ? "queued" : "cancelled");
         if (scenario === "retry") {
-          const execution = repo.getJobExecution(jobId);
+          const execution = repo.jobs.getJobExecution(jobId);
           const effects = () => structuredClone([client.adds,client.resumes,client.controls,client.records]);
           const before = effects();
-          expect(() => repo.retryJob(jobId)).toThrow("Missing acquisition authorization");
+          expect(() => repo.jobs.retryJob(jobId)).toThrow("Missing acquisition authorization");
           expect(await tick()).toBe(false);
-          const restarted = new BooksRepo(f.db);
-          expect(restarted.getJobExecution(jobId)).toEqual(execution);
-          expect(restarted.getJobStatus(jobId)).toBe("cancelled");
-          expect(restarted.bookReservations(book.id,["audio"])).toEqual([]);
+          const restarted = testStores(f.db);
+          expect(restarted.jobs.getJobExecution(jobId)).toEqual(execution);
+          expect(restarted.jobs.getJobStatus(jobId)).toBe("cancelled");
+          expect(restarted.jobs.bookReservations(book.id,["audio"])).toEqual([]);
           expect(effects()).toEqual(before);
         }
         if (scenario === "multipart") {
@@ -450,7 +451,7 @@ describe("snatch transport", () => {
         await fs.writeFile(record.files[0]!.path,"0123456789");
         Object.assign(record.snapshot,{complete:true,state:"seeding",bytesDone:10});
         expect(repo.operations.signalTransfers("torrent:"+release.info_hash)).toBe(1);
-        const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>settings,
+        const tick = operationDispatcher({db: f.db,getSettings:()=>settings,
           bookTorrentClient:client,downloadNetworkAvailable:async()=>true,onLog(){}});
         await expect(tick()).rejects.toThrow("Book source changed");
         expect(repo.assets.listAssetsByManifestation(other.id)).toEqual([]);
@@ -473,24 +474,24 @@ describe("snatch transport", () => {
       repo.catalog.recordRequest(book.id,reader.id);
       const a = (await automatic(f,"audio",[url])).results[0]!;
       const b = explicit ? await f.snatch({url,mediaType:"ebook"}) : (await automatic(f,"ebook",[url])).results[0]!;
-      const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client});
+      const tick = operationDispatcher({db: f.db,getSettings:()=>f.settings,bookTorrentClient:client});
       expect(client.resumes).toEqual([a.release.info_hash]);
       if (sibling === "lost") {
         expect(f.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",["discovery:"+b.jobId]).changes).toBe(1);
         repo.catalog.withdrawRequest(book.id,reader.id);
         expect(await tick()).toBe(true);
-        expect(repo.getJobStatus(a.jobId)).toBe("cancelled");
+        expect(repo.jobs.getJobStatus(a.jobId)).toBe("cancelled");
         expect(client.controls).toEqual([]);
         return;
       }
-      const owner = () => repo.operations.get(repo.getJobExecution(b.jobId)!.run_id);
+      const owner = () => repo.operations.get(repo.jobs.getJobExecution(b.jobId)!.run_id);
       const before = owner();
       repo.catalog.withdrawRequest(book.id,reader.id);
       expect(await tick()).toBe(true);
       if (explicit) expect(owner()).toEqual(before);
       else expect(await tick()).toBe(true);
-      expect(repo.getJobStatus(a.jobId)).toBe("cancelled");
-      expect(repo.getJobStatus(b.jobId)).toBe(explicit ? "queued" : "cancelled");
+      expect(repo.jobs.getJobStatus(a.jobId)).toBe("cancelled");
+      expect(repo.jobs.getJobStatus(b.jobId)).toBe(explicit ? "queued" : "cancelled");
       expect(client.controls).toEqual([]);
       expect(repo.bookTorrents.get(a.release.info_hash)?.releaseIds).toHaveLength(2);
     } finally { await f.close(); }
@@ -530,15 +531,15 @@ describe("snatch transport", () => {
       expect(rows).toHaveLength(1);
       expect(repo.transferMetrics.contents(rows[0]!).map(item => item.media)).toEqual(["audio","ebook"]);
       expect(repo.catalog.withdrawRequest(book.id, readers[0]!.id)).toBe(true);
-      const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,
+      const tick = operationDispatcher({db: f.db,getSettings:()=>f.settings,
         bookTorrentClient:client,onLog() {}});
       expect(client.resumes).toEqual([hash]);
       for (const {release} of [a,b]) {
         expect((await f.snatch({url,mediaType:release.media_type})).release.id).toBe(release.id);
         expect(repo.crossSeed.owns({media:release.media_type,targetId:book.id},client.id,hash)).toBe(true);
-        expect((await bookDownloadClient(repo,client,release.id).inspect(hash)).state).toBe("downloading");
+        expect((await bookDownloadClient(forBookDownloadClient(repo),client,release.id).inspect(hash)).state).toBe("downloading");
       }
-      await expect(bookDownloadClient(repo,client,9999).inspect(hash)).rejects.toThrow("binding");
+      await expect(bookDownloadClient(forBookDownloadClient(repo),client,9999).inspect(hash)).rejects.toThrow("binding");
       const record = client.records.get(hash)!;
       for (const file of record.files) {
         await fs.mkdir(path.dirname(file.path), {recursive:true});
@@ -579,7 +580,7 @@ describe("snatch transport", () => {
       expect(results.filter(r=>r.status==="rejected")).toHaveLength(1);
       f.db.run("UPDATE operations SET due_ms=0 WHERE failures>0");
       await f.snatch({url,mediaType:results[0]!.status==="rejected" ? "audio" : "ebook"});
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
+      expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(2);
       expect(adds).toBe(1);
     } finally { await f.close(); }
   });
@@ -606,7 +607,7 @@ describe("snatch transport", () => {
       await expect(f.snatch({url,mediaType:"ebook"})).rejects.toThrow("seed");
       record.snapshot.seedOnly = false;
       repo.operations.signalTransfers("torrent:"+hash);
-      const tick = operationDispatcher({repo,getSettings:()=>f.settings,bookTorrentClient:client,onLog() {}});
+      const tick = operationDispatcher({db: repo.db,getSettings:()=>f.settings,bookTorrentClient:client,onLog() {}});
       for (let i=0; i<4 && repo.bookReleases.get(first.release.id)?.status!=="imported"; i++) expect(await tick()).toBe(true);
       expect(repo.bookReleases.get(first.release.id)?.status).toBe("imported");
       f.db.run("UPDATE operations SET due_ms=0 WHERE failures>0");
@@ -627,11 +628,11 @@ describe("snatch transport", () => {
         BEGIN SELECT RAISE(ABORT,'admission interrupted'); END`);
       await expect(f.snatch()).rejects.toThrow("admission interrupted");
       expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+      expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(1);
       f.db.exec("DROP TRIGGER interrupt");
       f.db.run("UPDATE operations SET due_ms=0 WHERE failures>0");
       await f.snatch();
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+      expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(1);
       expect(f.db.query("SELECT json_array_length(value_json,'$.users') FROM lifecycle_admissions").values()).toEqual([[0]]);
     } finally { await f.close(); }
   });
@@ -651,9 +652,9 @@ describe("snatch transport", () => {
     try {
       const {db,repo} = f;
       const {release,jobId} = await f.snatch();
-      const report = (releaseId:number) => repo.createJob({type:"import",bookId:f.book.id,releaseId,payload:{userReportedIssue:true}});
-      const writers = [repo.getJob(jobId)!,report(release.id)];
-      const parts = repo.acquisitionParts;
+      const report = (releaseId:number) => repo.jobs.createJob({type:"import",bookId:f.book.id,releaseId,payload:{userReportedIssue:true}});
+      const writers = [repo.jobs.getJob(jobId)!,report(release.id)];
+      const parts = repo.jobs.acquisitionParts;
       for (const job of writers) expect(parts.destination(job)?.infoHash).toBe(release.info_hash);
       expect(db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=? AND release_id=?",
         ["discovery:"+jobId,"book:"+release.id]).changes).toBe(1);
@@ -673,7 +674,7 @@ describe("snatch transport", () => {
       const {db,repo} = f;
       const {release,jobId} = await f.snatch();
       const before = repo.bookTorrents.get(release.info_hash);
-      const run = repo.getJobExecution(jobId)!.run_id;
+      const run = repo.jobs.getJobExecution(jobId)!.run_id;
       const pending = JSON.parse(repo.operations.get(run)!.state_json!);
       expect(pending.attachment.selection.rankingId).toBeString();
       initializeApplication(db);
@@ -682,7 +683,7 @@ describe("snatch transport", () => {
       expect(db.query("SELECT acquisition_id,release_id,part FROM lifecycle_release_sources").values())
         .toEqual([["discovery:"+jobId,"book:"+release.id,0]]);
       expect(repo.bookTorrents.get(release.info_hash)).toEqual(before);
-      expect(repo.getJobStatus(jobId)).toBe("queued");
+      expect(repo.jobs.getJobStatus(jobId)).toBe("queued");
       expect(db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_publication_reviews'").values()).toEqual([["lifecycle_publication_reviews"]]);
       expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
       expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -712,8 +713,8 @@ describe("snatch transport", () => {
       await expect(f.snatch()).rejects.toThrow("Lost resume acknowledgment");
       const release = f.repo.bookReleases.forBook(f.book.id)[0]!;
       expect(f.repo.bookTorrents.get(release.info_hash)?.releaseIds).toEqual([release.id]);
-      const tick = operationDispatcher({repo:f.repo,getSettings:()=>f.settings,bookTorrentClient:f.client,onLog() {}});
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+      const tick = operationDispatcher({db: f.repo.db,getSettings:()=>f.settings,bookTorrentClient:f.client,onLog() {}});
+      expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(1);
       f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
       expect(await tick()).toBe(true);
       expect(f.client.resumes).toEqual([release.info_hash]);
@@ -757,7 +758,7 @@ describe("snatch transport", () => {
       expect(attempts).toBe(1);
       expect(f.client.adds).toHaveLength(1);
       expect(f.repo.bookTorrents.get(hash)?.releaseIds).toEqual([result.release.id]);
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+      expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(1);
     } finally { await f.close(); }
   });
 
@@ -873,12 +874,12 @@ describe("snatch transport", () => {
         const record = client.records.get(part.release.info_hash)!;
         await fs.writeFile(record.files[0]!.path, "%PDF-1.4\n%");
         Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
-        const tick = operationDispatcher({ repo: new BooksRepo(f.db), getSettings: () => settings,
+        const tick = operationDispatcher({ db: f.db, getSettings: () => settings,
           bookTorrentClient: client, downloadNetworkAvailable: async () => true, onLog() {} });
         repo.operations.signalTransfers("torrent:" + part.release.info_hash);
         for (let i = 0; i < 6 && repo.bookReleases.get(part.release.id)?.status !== "imported"; i++)
           expect(await tick()).toBe(true);
-        expect(repo.getJobStatus(part.jobId)).toBe(last ? "succeeded" : "queued");
+        expect(repo.jobs.getJobStatus(part.jobId)).toBe(last ? "succeeded" : "queued");
         expect(repo.bookReleases.get(part.release.id)?.status).toBe("imported");
       }
       if (scenario === "incumbent") {
@@ -893,7 +894,7 @@ describe("snatch transport", () => {
       }, { bookTorrentClient: client });
       const id = group.manifestationId!;
       const hold = bookManualSelectionKey(book.id, "ebook");
-      const manual = repo.getJsonState<{ releaseTitle: string; selectedAt: string }>(hold);
+      const manual = repo.settings.getJsonState<{ releaseTitle: string; selectedAt: string }>(hold);
       expect(manual).toMatchObject({ releaseTitle: "Volume 2" });
       await complete(group.results[0]!,false);
       expect(selected()).toBe(before);
@@ -905,7 +906,7 @@ describe("snatch transport", () => {
       const edition = repo.assets.editions(book.id).options.find(row => row.manifestation.id === id)!;
       expect(edition.manifestation.preferred_score).toBe(scenario === "incumbent" ? -1 : 0);
       expect(edition.containers.map(row => row.source_release_id)).toEqual(group.results.map(part => part.release.id));
-      expect(repo.getJsonState<unknown>(hold)).toEqual(manual);
+      expect(repo.settings.getJsonState<unknown>(hold)).toEqual(manual);
     } finally { await f.close(); }
   });
 
@@ -926,8 +927,8 @@ describe("snatch transport", () => {
       expect(f.client.adds).toHaveLength(2);
       expect(f.repo.assets.getManifestation(result.manifestationId!)?.selection_note).toBe("Both ordered parts.");
       for (const [index, part] of result.results.entries()) {
-        const writer = f.repo.getJob(part.jobId)!;
-        expect(f.repo.acquisitionParts.destination(writer,index)).toMatchObject({
+        const writer = f.repo.jobs.getJob(part.jobId)!;
+        expect(f.repo.jobs.acquisitionParts.destination(writer,index)).toMatchObject({
           manifestationId: result.manifestationId, sequenceInManifestation: index,
         });
       }
@@ -948,7 +949,7 @@ describe("snatch transport", () => {
       const result = await f.snatch();
       expect(f.repo.bookTorrents.get(hash)?.releaseIds).toEqual([result.release.id]);
       expect(f.client.adds).toHaveLength(1);
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+      expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(1);
     } finally { await f.close(); }
   });
 

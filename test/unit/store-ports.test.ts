@@ -1,15 +1,17 @@
 import { expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { startJobs } from "../../src/runtime/persistence/jobs";
+import { acquisitionLatency } from "../../src/runtime/persistence/queries";
 
 test("captured latency writes use the caller's transaction and recheck execution ownership", () => {
   using db = openDatabase(":memory:");
-  const root = new BooksRepo(db);
+  const jobs = startJobs(db);
   let owned = true;
-  const { claimAcquisitionLatency } = root.forExecution(() => {
+  const scoped = jobs.guarded(() => {
     if (!owned) throw new Error("lease lost");
   });
-  expect(() => root.transaction(() => {
+  const { claimAcquisitionLatency } = acquisitionLatency(db, scoped);
+  expect(() => jobs.transaction(() => {
     expect(claimAcquisitionLatency("movie", 1)).toBe(true);
     throw new Error("rollback receipt");
   })).toThrow("rollback receipt");
@@ -17,5 +19,5 @@ test("captured latency writes use the caller's transaction and recheck execution
   expect(claimAcquisitionLatency("movie", 1)).toBe(false);
   owned = false;
   expect(() => claimAcquisitionLatency("tv", 1)).toThrow("lease lost");
-  expect(root.claimAcquisitionLatency("tv", 1)).toBe(true);
+  expect(acquisitionLatency(db, jobs).claimAcquisitionLatency("tv", 1)).toBe(true);
 });

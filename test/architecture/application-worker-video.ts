@@ -1,3 +1,4 @@
+import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { expect } from "bun:test";
 import { lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -89,7 +90,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
   const tvSettings = { managedRoot: join(f.root, "tv"), plexSectionId: "16", maximumReleaseBytes: 2_000_000 };
   Object.assign(settings.movies, movieSettings, { plexViewPath: "/server/movies" });
   Object.assign(settings.tv, tvSettings, { plexViewPath: "/server/tv" });
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   mkdirSync(movieSettings.managedRoot);
   mkdirSync(tvSettings.managedRoot);
   const movie = createFixtureMovieServices(movieSettings.managedRoot, "fixture-movies");
@@ -110,7 +111,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     const offer = movie.addOffer("sweep-film", 1280);
     const hash = offer.infoHash;
     if (!hash) throw Error("Missing fixture movie hash");
-    const { acquisition } = queueMovieAcquisition(repo, targetId, "initial");
+    const { acquisition } = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial");
     const id = acquisition.job_id!;
     let expired!: () => void;
     await sweep.run(f, {
@@ -137,13 +138,13 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     expect(repo.movies.downloads(targetId, acquisition.id).map(row => row.native_id)).toEqual([hash]);
     expect(repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
     await tickJob(host, id);
-    expect(repo.getJobStatus(id)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(id)).toBe("succeeded");
     const target = repo.movies.target(targetId)!;
     expect(target.active_version_id).toBeGreaterThan(0);
     const restored = removeLink(roots.viewRoot, movieViewEntries(repo.movies, roots), target.active_version_id!);
     const scans = movie.stats.scans;
     await sweep.run(f, {
-      kind: "movie_reconcile", id: repo.createJob({ type: "movie_reconcile" }).id, operation: reconcileMovies,
+      kind: "movie_reconcile", id: repo.jobs.createJob({ type: "movie_reconcile" }).id, operation: reconcileMovies,
       grants: { ...maintenance, catalog: { ...recovery, ...methods("movie", "targets") } },
       inspect(d, check) {
         check(d.roots(), roots, "movie view roots");
@@ -164,7 +165,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     const request = repo.tv.request(user.id, catalog(), settings.movies.qualityPolicy, ["tvdb:201"]);
     const hash = tv.addRelease("sweep-episode", ["tvdb:201"]).infoHash;
     if (!hash) throw Error("Missing fixture episode hash");
-    const { acquisition } = queueTvAcquisition(repo, request.requestId, "initial", request.episodeIds);
+    const { acquisition } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds);
     const id = acquisition.job_id!;
     let expired!: () => void;
     await sweep.run(f, {
@@ -197,13 +198,13 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     expect(repo.tv.downloads(request.targetId, acquisition.id).map(row => row.native_id)).toEqual([hash]);
     expect(repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
     await tickJob(host, id);
-    expect(repo.getJobStatus(id)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(id)).toBe("succeeded");
     const episodes = repo.tv.activeEpisodes(request.targetId);
     expect(episodes.map(row => row.episode_id)).toEqual(request.episodeIds);
     const restored = removeLink(roots.viewRoot, tvViewEntries(repo.tv, roots), episodes[0].version_id);
     const scans = tv.stats.scans;
     await sweep.run(f, {
-      kind: "tv_reconcile", id: repo.createJob({ type: "tv_reconcile" }).id, operation: reconcileTv,
+      kind: "tv_reconcile", id: repo.jobs.createJob({ type: "tv_reconcile" }).id, operation: reconcileTv,
       grants: { ...maintenance, catalog: {
         ...recovery, ...methods("publicationViewRows", "entry", "stagedVersion", "activeEpisodes"),
       } },

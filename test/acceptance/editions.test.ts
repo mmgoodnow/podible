@@ -19,11 +19,11 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   const ctx = () => rpcContext(f.repo, token, { movieServices: services });
   const finish=async(id:number)=>{
     const tick=operationDispatcher({...f.context,movieServices:services});
-    for(let i=0;i<20 && f.repo.getJobStatus(id)!=="succeeded";i++){
-      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(id)!.run_id]);
+    for(let i=0;i<20 && f.repo.jobs.getJobStatus(id)!=="succeeded";i++){
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.jobs.getJobExecution(id)!.run_id]);
       await tick();
     }
-    expect(f.repo.getJobStatus(id),f.repo.getJob(id)?.error??"").toBe("succeeded");
+    expect(f.repo.jobs.getJobStatus(id),f.repo.jobs.getJob(id)?.error??"").toBe("succeeded");
   };
   const originals=[];
   for(const cut of ["theatrical","extended"]) for(const resolution of [1080,2160] as const){

@@ -1,3 +1,4 @@
+import { forMovieAdmission, forReadLibraryInventory, forTvAdmission } from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -7,7 +8,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { initializeApplication } from "../../src/db";
 import { libraryInventorySchema, readLibraryInventory } from "../../src/media/library-inventory";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -19,10 +20,10 @@ import { hashSessionToken } from "../../src/auth";
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "library-inventory-")));
   const db = new Database(":memory:"); initializeApplication(db);
-  const repo = new BooksRepo(db), settings = repo.ensureSettings();
+  const repo = testStores(db), settings = repo.settings.ensureSettings();
   settings.libraryRoot = path.join(root, "books");
   settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv");
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const roots = { books: path.join(settings.libraryRoot, ".podible/content"), movies: path.join(settings.movies.managedRoot, "objects"), tv: path.join(settings.tv.managedRoot, "objects") };
   await Promise.all(Object.values(roots).map(root => fs.mkdir(root, { recursive: true })));
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "inventory", username: "Inventory", isAdmin: true });
@@ -41,7 +42,7 @@ async function fixture() {
   };
   const movie = (files: Awaited<ReturnType<typeof file>>[], active = true) => {
     const request = repo.movies.request(user.id, { ...fixtureMovie, tmdbId: Math.floor(Math.random() * 1_000_000) + 1 }, defaultVideoQualityPolicy);
-    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), files.map(f => ({ id: randomUUID(), relativePath: f.relativePath, sizeBytes: f.size, probe: {} })));
     if (active) publishFixtureMovie(repo.movies, request.targetId, version, 0);
     return { request, version };
@@ -68,13 +69,13 @@ test("library inventory counts only available publications, rolls up formats, an
       anime: false, source: "fixture", relations: [], episodes: [1, 2, 3].map(n => ({ key: `tvdb:${770 + n}`, title: `Episode ${n}`,
         airDate: "2020-01-01", runtimeMinutes: 20, numbering: [{ scheme: "tvdb:aired", season: n === 3 ? 2 : 1, episode: n, absolute: n, source: "fixture" }] })) };
     const request = f.repo.tv.request(f.user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map(ep => ep.key));
-    const acquisition = queueTvAcquisition(f.repo, request.requestId, "initial").acquisition;
+    const acquisition = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial").acquisition;
     const version = f.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: randomUUID(), relativePath: tv.relativePath, sizeBytes: tv.size, probe: {}, episodeIds: request.episodeIds.slice(0, 2) }]);
     f.repo.tv.stagePublication(request.targetId, version);
     f.repo.tv.promotePublication(request.targetId, version, 0, {verified:request.episodeIds.slice(0,2).map(id=>"tv:"+request.targetId+":"+id)}); f.repo.tv.clearPublication(request.targetId, version);
     await fs.symlink(tv.path, path.join(f.root, "plex-view.mkv")); // Derived views add no payload bytes.
     await fs.writeFile(path.join(f.roots.tv, "unregistered-download.mkv"), Buffer.alloc(9999));
-    const inventory = libraryInventorySchema.parse(await readLibraryInventory(f.repo));
+    const inventory = libraryInventorySchema.parse(await readLibraryInventory(forReadLibraryInventory(f.repo)));
     expect(inventory.complete).toBe(true);
     expect(Object.fromEntries(Object.entries(inventory.categories).map(([key, value]) => [key, value.count])))
       .toEqual({ books: 2, ebooks: 2, audiobooks: 1, movies: 1, tvShows: 1, seasons: 1, episodes: 2 });
@@ -93,7 +94,7 @@ test("missing and partial registered files do not appear available or become a f
     const missing = await f.file("books", 100), partial = await f.file("movies", 200);
     f.book("audio", [missing]); f.movie([partial]);
     await fs.unlink(missing.path); await fs.truncate(partial.path, 37);
-    const inventory = await readLibraryInventory(f.repo);
+    const inventory = await readLibraryInventory(forReadLibraryInventory(f.repo));
     expect(inventory.complete).toBe(false);
     expect(inventory.categories.audiobooks).toMatchObject({ count: 0, unavailableCount: 1, missingFiles: 1, logicalBytes: null, onDiskBytes: null });
     expect(inventory.categories.movies).toMatchObject({ count: 0, unavailableCount: 1, partialFiles: 1, knownLogicalBytes: 37, logicalBytes: null });
@@ -108,7 +109,7 @@ test("sparse allocation uses stat blocks; canonical symlink escapes are unknown 
     await fs.truncate(sparse.path, 16 * 1024 ** 2); sparse.size = 16 * 1024 ** 2;
     f.book("ebook", [sparse]);
     const actual = await fs.stat(sparse.path, { bigint: true });
-    const measured = await readLibraryInventory(f.repo);
+    const measured = await readLibraryInventory(forReadLibraryInventory(f.repo));
     expect(measured.totals.logicalBytes).toBe(sparse.size);
     expect(measured.totals.onDiskBytes).toBe(Number(actual.blocks * 512n));
     const foreign = path.join(f.root, "private-foreign-file"); await fs.writeFile(foreign, "private");
@@ -116,7 +117,7 @@ test("sparse allocation uses stat blocks; canonical symlink escapes are unknown 
     f.book("ebook", [{ path: link, size: 7 }]);
     const outside = path.join(f.root, "outside.epub"); await fs.writeFile(outside, "outside");
     f.book("ebook", [{ path: outside, size: 7 }]);
-    const inventory = await readLibraryInventory(f.repo);
+    const inventory = await readLibraryInventory(forReadLibraryInventory(f.repo));
     expect(inventory.categories.ebooks).toMatchObject({ count: 1, unknownCount: 2, unreadableFiles: 2, onDiskBytes: null });
     expect(inventory.totals.knownLogicalBytes).toBe(sparse.size);
     expect(JSON.stringify(inventory)).not.toContain(f.root);
@@ -130,7 +131,7 @@ test("multipart books require every part, but a complete alternative keeps the t
     const book = f.book("audio", [one, two]);
     const ebook = await f.file("books", 50); f.book("ebook", [ebook], book.id);
     await fs.truncate(two.path, 10);
-    const inventory = await readLibraryInventory(f.repo);
+    const inventory = await readLibraryInventory(forReadLibraryInventory(f.repo));
     expect(inventory.categories.books).toMatchObject({ count: 1, unavailableCount: 0, partialFiles: 1, knownLogicalBytes: 160 });
     expect(inventory.categories.audiobooks).toMatchObject({ count: 0, unavailableCount: 1 });
     expect(inventory.categories.ebooks).toMatchObject({ count: 1, logicalBytes: 50 });
@@ -143,7 +144,7 @@ test("an unavailable content root is unknown storage, not confirmed individual f
   try {
     const file = await f.file("books", 123); f.book("ebook", [file]);
     await fs.rename(f.roots.books, `${f.roots.books}-temporarily-unavailable`);
-    const inventory = await readLibraryInventory(f.repo);
+    const inventory = await readLibraryInventory(forReadLibraryInventory(f.repo));
     expect(inventory.categories.ebooks).toMatchObject({ count: 0, unknownCount: 1, unavailableCount: 0,
       missingFiles: 0, unreadableFiles: 1, onDiskBytes: null });
     expect(inventory.complete).toBe(false);
@@ -155,12 +156,12 @@ test("configured root aliases are allowed without following internal directory s
   try {
     const file = await f.file("books", 123); f.book("ebook", [file]);
     const alias = path.join(f.root, "books-alias"); await fs.symlink(f.settings.libraryRoot, alias);
-    f.settings.libraryRoot = alias; f.repo.updateSettings(f.settings);
-    expect((await readLibraryInventory(f.repo)).categories.ebooks.count).toBe(1);
+    f.settings.libraryRoot = alias; f.repo.settings.updateSettings(f.settings);
+    expect((await readLibraryInventory(forReadLibraryInventory(f.repo))).categories.ebooks.count).toBe(1);
     const nested = path.join(f.roots.books, "foreign"); await fs.symlink(f.roots.movies, nested);
     const foreign = await f.file("movies", 321);
     f.book("ebook", [{ path: path.join(nested, foreign.relativePath), size: foreign.size }]);
-    const inventory = await readLibraryInventory(f.repo);
+    const inventory = await readLibraryInventory(forReadLibraryInventory(f.repo));
     expect(inventory.categories.ebooks).toMatchObject({ count: 1, unknownCount: 1, unreadableFiles: 1, knownLogicalBytes: 123 });
   } finally { await f.close(); }
 });
@@ -171,7 +172,7 @@ test("inventory endpoint is admin-only on JSON RPC and tRPC, rejects extra param
     const viewer = f.repo.identity.upsertUser({ provider: "local", providerUserId: "inventory-reader", username: "Reader", isAdmin: false });
     f.repo.identity.createSession(f.user.id, hashSessionToken("inventory-admin"), null, "app");
     f.repo.identity.createSession(viewer.id, hashSessionToken("inventory-reader"), null, "app");
-    const fetch = createPodibleFetchHandler(f.repo, Date.now());
+    const fetch = createPodibleFetchHandler(f.repo.db, Date.now());
     for (const [token, expected] of [[null, -32001], ["inventory-reader", -32003], ["inventory-admin", null]] as const) {
       const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
       const response = await fetch(new Request("http://fixture.invalid/rpc", { method: "POST", headers: { ...headers, "Content-Type": "application/json" },

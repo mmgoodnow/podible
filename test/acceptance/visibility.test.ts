@@ -1,3 +1,4 @@
+import { forTvAdmission } from "../fixtures/inputs";
 import { rpcContext } from "../fixtures/rpc";
 import {expect,test} from "bun:test";
 import {join} from "node:path";
@@ -17,7 +18,7 @@ test("the feed explains a rejected pack without blaming another listing reviewed
   const root=settings.tv.managedRoot=join(f.root,"tv");
   settings.tv.plexViewPath="/fixture/tv";
   settings.tv.maximumReleaseBytes=10;
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const tv=fixtureServices(root);
   const entry=catalog(),keys=entry.episodes.slice(0,3).map(e=>e.key);
   const request=repo.tv.request(user.id,entry,defaultVideoQualityPolicy,keys);
@@ -29,7 +30,7 @@ test("the feed explains a rejected pack without blaming another listing reviewed
     url:"https://fixture.invalid/other"}],now);
   const offer={...releaseOfferFromResult(result),inboxId:first};
   pack.key=offer.key;
-  const {acquisition}=queueTvAcquisition(repo,request.requestId,"recovery",request.episodeIds);
+  const {acquisition}=queueTvAcquisition(forTvAdmission(repo),request.requestId,"recovery",request.episodeIds);
   const job=acquisition.job_id!;
   repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
   for(const id of [first,second]) repo.releaseInbox.consider(id!,"tv",request.targetId,"1",job,"private");
@@ -48,7 +49,7 @@ test("a picked feed pack names the series and records one decision across Activi
   const {repo,user,settings}=f;
   const root=settings.tv.managedRoot=join(f.root,"tv");
   settings.tv.plexViewPath="/fixture/tv";
-  repo.updateSettings(settings);
+  repo.settings.updateSettings(settings);
   const tv=fixtureServices(root);
   const entry=catalog(),keys=entry.episodes.slice(0,3).map(e=>e.key);
   const request=repo.tv.request(user.id,entry,defaultVideoQualityPolicy,keys);
@@ -60,7 +61,7 @@ test("a picked feed pack names the series and records one decision across Activi
   const [inboxId]=repo.releaseInbox.ingest("tv",[result],now);
   const offer={...releaseOfferFromResult(result),inboxId};
   pack.key=offer.key;
-  const {acquisition}=queueTvAcquisition(repo,request.requestId,"recovery",request.episodeIds);
+  const {acquisition}=queueTvAcquisition(forTvAdmission(repo),request.requestId,"recovery",request.episodeIds);
   repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
   repo.releaseInbox.consider(inboxId!,"tv",request.targetId,"1",acquisition.job_id!,"private-token");
   const inspect=tv.services.client.inspect;
@@ -80,11 +81,11 @@ test("a picked feed pack names the series and records one decision across Activi
     .execute(adminWebRouter.routes.ops, { includeJobs: true });
   const job=acquisition.job_id!;
   const active=[...overview.activeAcquisitions,...overview.downloads].find(row=>row.job.id===job);
-  expect(active?.title,String(repo.getJobStatus(job))).toContain(entry.title);
+  expect(active?.title,String(repo.jobs.getJobStatus(job))).toContain(entry.title);
   expect(active?.job.decisions).toMatchObject([{items:3,outcome:"selected",reason:null}]);
   expect(page.items[0]?.actions[0]?.decision).toEqual(active!.job.decisions![0]);
   expect(overview.diagnostics.recentJobs.find(row=>row.id===job)?.decisions).toEqual(active!.job.decisions);
-  const metrics=await createPodibleFetchHandler(repo,Date.now())(new Request("https://fixture.invalid/metrics",
+  const metrics=await createPodibleFetchHandler(repo.db,Date.now())(new Request("https://fixture.invalid/metrics",
     {headers:{Authorization:"Bearer fixture"}}));
   const scrape=await metrics.text();
   expect(scrape).toContain('podible_acquisition_decisions_24h{outcome="selected",reason="none"} 1\n');

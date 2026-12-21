@@ -1,32 +1,34 @@
+import type { JobStore } from "../../db/job-store";
+import type { Database } from "bun:sqlite";
+import { settings } from "../persistence/accounts";
+import { movies as films } from "../persistence/video";
 import { defaultSettings } from "@podible/application/settings";
-import type { AppSettings } from "@podible/application/settings-schema";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import * as operations from "../../application/movies";
-import type { JobStore } from "../../db/job-store";
 import { withdrawMediaRequest } from "../../media/request-lifecycle";
-import type { MovieRepo } from "../../movies/repo";
 import { movieCatalog, searchMovieReleases } from "../../movies/runtime";
-import { movieRequestView } from "../../movies/service";
+import { movieView, withdrawal } from "./video-inputs";
 import { catalogMovieSchema, moviePageExtrasSchema } from "../../movies/types";
 import { movieRequestsRouter, moviesRouter } from "../../rpc/movies-router";
 import { bind, type RpcServices } from "./binding";
 
-type Sources = Parameters<typeof movieRequestView>[0] & Parameters<typeof withdrawMediaRequest>[0]
-  & Parameters<typeof searchMovieReleases>[0] & Pick<JobStore, "admit"> & {
-    movies: Pick<MovieRepo, "availableByTmdb" | "movie" | "movieByTmdb" | "request" | "requestById"
-      | "requests" | "requestsForMovie" | "saveReleaseSearch" | "searchedOffer" | "target">;
-    getSettings(): AppSettings;
-    readSettings(): AppSettings | null;
-  };
 type Claim = { id: number; target_id: number; withdrawn_at: string | null };
 
-export function bindings(source: Sources, { movieServices }: RpcServices) {
+export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"]) {
+  const beforeWrite = jobs.writeFence(db);
+  const config = settings(db, beforeWrite);
+  const movies = films(db, beforeWrite);
+  const view = movieView(db, jobs);
+  const removal = withdrawal(db, jobs);
+  const traffic = {
+    transaction: jobs.transaction.bind(jobs),
+    getJsonState: config.getJsonState.bind(config),
+    setJsonState: config.setJsonState.bind(config),
+  };
   const { routes } = moviesRouter;
   const requests = movieRequestsRouter.routes;
-  const { movies } = source;
-  const settingsForRead = () => source.readSettings() ?? defaultSettings();
+  const settingsForRead = () => config.readSettings() ?? defaultSettings();
   const catalog = () => movieServices?.catalog ?? movieCatalog(settingsForRead());
-  const view = (id: number) => movieRequestView(source, id);
   const lookup = () => ({
     saved: (id: number) => {
       const saved = movies.movieByTmdb(id);
@@ -64,7 +66,7 @@ export function bindings(source: Sources, { movieServices }: RpcServices) {
     })),
     bind(routes.pageExtras, operations.moviePageExtras, () => ({
       extras: async id => {
-        const settings = source.readSettings();
+        const settings = config.readSettings();
         const provider = movieServices?.catalog ?? (settings?.movies.tmdbAccessToken.trim() ? movieCatalog(settings) : null);
         const extras = await provider?.pageExtras?.(id);
         return extras ? moviePageExtrasSchema.parse(extras) : null;
@@ -72,12 +74,12 @@ export function bindings(source: Sources, { movieServices }: RpcServices) {
     })),
     bind(routes.request, operations.requestMovie, ({ userId }) => ({
       ...lookup(),
-      transaction: run => source.transaction(run),
-      qualityPolicy: () => videoQualityPolicySchema.parse(source.getSettings().movies.qualityPolicy),
+      transaction: run => jobs.transaction(run),
+      qualityPolicy: () => videoQualityPolicySchema.parse(config.ensureSettings().movies.qualityPolicy),
       claim: (movie, policy) => {
         const { requestId, targetId } = movies.request(userId, movie, policy);
         return {
-          admitInitial: () => { source.admit({ kind: "movie", targetId, requestId, reason: "initial" }); },
+          admitInitial: () => { jobs.admit({ kind: "movie", targetId, requestId, reason: "initial" }); },
           view: () => view(requestId),
         };
       },
@@ -91,18 +93,18 @@ export function bindings(source: Sources, { movieServices }: RpcServices) {
     bind(requests.retry, operations.retryMovieRequest, ({ userId }) => ({
       mine: mine(userId, ({ id, target_id, withdrawn_at }) => ({
         withdrawn: Boolean(withdrawn_at), view: () => view(id),
-        retry: () => { source.admit({ kind: "movie", targetId: target_id, requestId: id, reason: "recovery" }); },
+        retry: () => { jobs.admit({ kind: "movie", targetId: target_id, requestId: id, reason: "recovery" }); },
       })),
     })),
     bind(requests.checkUpgrade, operations.checkMovieUpgrade, ({ userId }) => ({
       mine: mine(userId, ({ id, target_id, withdrawn_at }) => ({
         withdrawn: Boolean(withdrawn_at), view: () => view(id),
-        checkUpgrade: () => { source.admit({ kind: "movie", targetId: target_id, requestId: id, reason: "upgrade" }); },
+        checkUpgrade: () => { jobs.admit({ kind: "movie", targetId: target_id, requestId: id, reason: "upgrade" }); },
       })),
     })),
     bind(requests.withdraw, operations.withdrawMovieRequest, ({ userId }) => ({
       mine: mine(userId, ({ id }) => ({
-        withdraw: () => { withdrawMediaRequest(source, "movies", id); },
+        withdraw: () => { withdrawMediaRequest(removal, "movies", id); },
         view: () => view(id),
       })),
     })),
@@ -112,7 +114,7 @@ export function bindings(source: Sources, { movieServices }: RpcServices) {
           const target = movies.target(target_id)!;
           const movie = movies.movie(target.movie_id)!;
           const found = await (movieServices ? movieServices.search(movie, query)
-            : searchMovieReleases(source, settingsForRead(), movie, query));
+            : searchMovieReleases(traffic, settingsForRead(), movie, query));
           return {
             searchId: movies.saveReleaseSearch(userId, target.id, found.offers),
             warnings: [...found.warnings],
@@ -122,14 +124,14 @@ export function bindings(source: Sources, { movieServices }: RpcServices) {
       })),
     })),
     bind(requests.selectRelease, operations.selectMovieRelease, ({ userId }) => ({
-      transaction: run => source.transaction(run),
+      transaction: run => jobs.transaction(run),
       mine: mine(userId, ({ id, target_id, withdrawn_at }) => ({
         withdrawn: Boolean(withdrawn_at), view: () => view(id),
         selection: (searchId: string, index: number) => {
           const offer = movies.searchedOffer(userId, target_id, searchId, index);
           return offer && {
             admit: () => {
-              const receipt = source.admit({ kind: "movie", targetId: target_id, requestId: id,
+              const receipt = jobs.admit({ kind: "movie", targetId: target_id, requestId: id,
                 reason: "recovery", decision: { manualOffer: offer } });
               return { shared: Boolean(receipt.primary?.shared) };
             },

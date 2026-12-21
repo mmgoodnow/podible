@@ -1,3 +1,4 @@
+import { forWithdraw } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { retirementFixture } from "../fixtures/torrent-retirement";
 
@@ -35,7 +36,7 @@ test("a test book cannot retire a partial inventory when an owner lacks a transf
     expect(f.db.query("PRAGMA foreign_key_check(lifecycle_transfer_custody)").all())
       .toMatchObject([{ parent: "lifecycle_transfers" }]);
     expect(requests.inventory(book)).toBeNull();
-    expect(() => requests.withdraw(f.repo, book, inventory)).toThrow("Test ownership changed");
+    expect(() => requests.withdraw(forWithdraw(f.repo), book, inventory)).toThrow("Test ownership changed");
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
   } finally { await f.close(); }
 });

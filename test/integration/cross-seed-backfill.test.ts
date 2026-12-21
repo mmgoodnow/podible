@@ -1,3 +1,7 @@
+import {
+  forCancelCrossSeedBackfill, forCrossSeedBackfillStatus, forMovieAdmission, forQueueCrossSeed,
+  forQueueSelectedCrossSeeds, forRememberSelectedCopies, forStartCrossSeedBackfill, forTvAdmission,
+} from "../fixtures/inputs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -9,7 +13,7 @@ import path from "node:path";
 import { key, targetKey } from "../../src/media/backfill-progress";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { startCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill,
   type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
@@ -34,7 +38,7 @@ function gateway(handler: (sources: { name: string }[], query: string, media: In
 }
 async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-backfill-")), db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = new BooksRepo(db); repo.ensureSettings();
+  const repo = testStores(db); repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
   const book = (media: "audio" | "ebook", title = "Retained work") => {
     const book = repo.catalog.createBook({ title, author: "Fixture Author" });
@@ -44,8 +48,8 @@ async function fixture() {
     return book;
   };
   const movie = () => {
-    const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
+    const request = repo.movies.request(user.id, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     const id = randomUUID();
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} }]);
     publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision); repo.movies.finishAcquisition(acquisition.id);
@@ -53,8 +57,8 @@ async function fixture() {
   const tv = (key: number) => {
     const request = repo.tv.request(user.id, { key: `tvdb:${key}`, tvdbId: key, tmdbId: null, title: "Same Series", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: `tvdb:${key}1`, title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
-        numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.getSettings().movies.qualityPolicy, [`tvdb:${key}1`]);
-    const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
+        numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.settings.ensureSettings().movies.qualityPolicy, [`tvdb:${key}1`]);
+    const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial").acquisition;
     const id = randomUUID(), version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {}, episodeIds: request.episodeIds }]);
     const revision = repo.tv.target(request.targetId)!.revision;
     repo.tv.stagePublication(request.targetId, version, revision);
@@ -64,17 +68,17 @@ async function fixture() {
     repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.id);
     return request.targetId;
   };
-  const ctx: WorkerHost = { repo, getSettings: () => repo.getSettings(), onLog() {},
+  const ctx: WorkerHost = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {},
     bookFeedMatcher: async ({ targets, releases }) => targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: releases.map((_, i) => i), reason: "Same work" })),
     movieFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })),
     tvFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })) };
   async function run(requestId: string, adapters: CrossSeedBackfillAdapters) {
-    const { jobId } = startCrossSeedBackfill(repo, { requestId });
+    const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
     for (;;) {
       await discoveryTick(ctx, jobId, {backfill: adapters});
-      const op = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
+      const op = repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
       expect(op.lease).toBeNull();
-      if (op.status !== "ready") return repo.getJobStatus(jobId);
+      if (op.status !== "ready") return repo.jobs.getJobStatus(jobId);
     }
   }
   return { root, db, repo, user, ctx, book, movie, tv, run,
@@ -142,18 +146,18 @@ for (const first of ["rss", "acquisition-search"] as const) {
       const now = new Date().toISOString(), feed = feedIdentity(source, scope.media);
       f.repo.releaseInbox.ensureFeed(feed, source.name, scope.media, now);
       const releaseIds = f.repo.releaseInbox.ingest(feed, [result(scope.media)], now);
-      const job = f.repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds } });
+      const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds } });
       const primary = releaseOfferFromResult(result(scope.media, "primary"));
       const copy = releaseOfferFromResult({ ...result(scope.media), seeders: 12 });
-      rememberSelectedCopies(f.repo, scope, 1, primary, [copy]);
-      const selected = () => queueSelectedCrossSeeds(new BooksRepo(f.db), scope, 1, primary.key);
-      const rss = () => feedTask({ ...f.ctx, repo: new BooksRepo(f.db) }, job);
+      rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [copy]);
+      const selected = () => queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(testStores(f.db)), scope, 1, primary.key);
+      const rss = () => feedTask({ ...f.ctx, db: f.db }, job);
       if (first === "rss") await rss();
       else selected();
       const [receipt] = f.repo.crossSeed.receipts();
       // The opposite discovery path must recognize the same durable command.
       using reader = openDatabase(path.join(f.root, "app.sqlite"));
-      expect(new BooksRepo(reader).crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
+      expect(testStores(reader).crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
         commandHash: receipt!.commandHash, offerKey: copy.key,
       });
       if (first === "rss") expect(selected()[0]?.jobId).toBe(receipt!.jobId);
@@ -161,8 +165,8 @@ for (const first of ["rss", "acquisition-search"] as const) {
       expect(selected()[0]?.jobId).toBe(receipt!.jobId);
       const id = randomUUID();
       await f.run(id, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });
-      expect(crossSeedBackfillStatus(f.repo, { requestId: id })).toMatchObject({ queued: 0, skipped: 1 });
-      expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
+      expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ queued: 0, skipped: 1 });
+      expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
       expect(f.repo.crossSeed.receipts().map(r => r.origin)).toEqual([first]);
       const actions = () => f.repo.releaseInbox.releaseFeedPage({ limit: 1 }).items[0]!.actions;
       expect(actions()).toMatchObject([{ purpose: "cross-seed", status: "candidate", targetId: scope.targetId }]);
@@ -170,11 +174,11 @@ for (const first of ["rss", "acquisition-search"] as const) {
       f.repo.crossSeed.recordOutcome(receipt!, { kind: "skipped", at: now, reason: "No matching files" }, []);
       expect(actions()).toMatchObject([{ purpose: "cross-seed", status: "not-seeded", targetId: scope.targetId }]);
       const another = releaseOfferFromResult(result(scope.media, "another"));
-      const saved = rememberSelectedCopies(f.repo, scope, 1, primary, [{ ...copy, seeders: 42 }, another]);
+      const saved = rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [{ ...copy, seeders: 42 }, another]);
       expect(saved.copies.map(row => row.offer)).toEqual([copy, another]);
       expect(selected().map(row => row.jobId)).toEqual([receipt!.jobId, expect.any(Number)]);
-      expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(2);
-      expect(() => rememberSelectedCopies(f.repo, scope, 1, primary, [{ ...copy, provider: "wrong" }]))
+      expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(2);
+      expect(() => rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [{ ...copy, provider: "wrong" }]))
         .toThrow("Copy identity changed");
     } finally { await f.close(); }
   });
@@ -188,10 +192,10 @@ test("backfill snapshots all formats, separates same-title TV identities, and ex
     await f.run(id, { sources: async () => [source], gateway: gateway(async (_, query, media, limit) => {
       requests.push(`${media}:${query}`); expect(limit).toBe(50); return { results: [result(media)], failures: [] };
     }) });
-    const status = crossSeedBackfillStatus(f.repo, { requestId: id });
+    const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
     expect(status).toMatchObject({ status: "completed", total: 5, scanned: 5, queued: 5, errors: 0 });
     expect(requests.filter(request => request === "tv:Same Series S01E01")).toHaveLength(2);
-    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(5);
+    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(5);
     expect(f.repo.crossSeed.receipts().map(r => r.origin)).toEqual(Array(5).fill("backfill-search"));
     expect(new Set(f.repo.crossSeed.receipts().filter(r => r.command.scope.media === "tv").map(r => r.command.scope.targetId))).toEqual(new Set([first, second]));
     expect(JSON.stringify(status)).not.toContain("private-secret"); expect(JSON.stringify(status)).not.toContain("fixture.invalid");
@@ -219,13 +223,13 @@ test("explicit backfill reconsiders terminal attempts but skips pending and curr
     f.repo.releaseInbox.ensureFeed(feedId, source.name, "audio", now);
     const [releaseId] = f.repo.releaseInbox.ingest(feedId, [result("audio")], now);
     for (const [index, book] of books.entries()) {
-      const receipt = queueCrossSeed(f.repo, { operationId: randomUUID(), scope: { media: "audio", targetId: book.id }, releaseId: releaseId! });
+      const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), { operationId: randomUUID(), scope: { media: "audio", targetId: book.id }, releaseId: releaseId! });
       if (index === 1) continue;
       f.db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(receipt.jobId);
       receipt.outcome = { kind: index === 0 ? "skipped" : "seeding", reason: "Historical result", at: now };
       if (index === 2) {
         const clientId = `transmission:${randomUUID()}`, hash = "c".repeat(40);
-        const torrent = f.repo.reserveReuseTorrent({ clientId, nativeId: hash }, { rootId: "books", relativePath: hash },
+        const torrent = f.repo.reuse.reserveReuseTorrent({ clientId, nativeId: hash }, { rootId: "books", relativePath: hash },
           "fixture", receipt.command.scope, receipt.command.operationId);
         receipt.outcome.torrentId = torrent.id;
       }
@@ -233,8 +237,8 @@ test("explicit backfill reconsiders terminal attempts but skips pending and curr
     }
     const requestId = randomUUID();
     await f.run(requestId, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });
-    expect(crossSeedBackfillStatus(f.repo, { requestId })).toMatchObject({ total: 4, queued: 2, skipped: 2 });
-    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(6);
+    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId })).toMatchObject({ total: 4, queued: 2, skipped: 2 });
+    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(6);
     expect(f.repo.crossSeed.receipts().filter(r => r.origin === "backfill-history")).toHaveLength(2);
   } finally { await f.close(); }
 });
@@ -246,9 +250,9 @@ test("entire library beyond 100 targets is included with paginated progress", as
     f.repo.catalog.createBook({ title: "No completed files", author: "Fixture" });
     const id = randomUUID();
     await f.run(id, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });
-    const first = crossSeedBackfillStatus(f.repo, { requestId: id, limit: 100 });
+    const first = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id, limit: 100 });
     expect(first.total).toBe(103); expect(first.scanned).toBe(103); expect(first.targets).toHaveLength(100); expect(first.nextOffset).toBe(100);
-    expect(crossSeedBackfillStatus(f.repo, { requestId: id, offset: 100 }).targets).toHaveLength(3);
+    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id, offset: 100 }).targets).toHaveLength(3);
   } finally { await f.close(); }
 });
 
@@ -262,7 +266,7 @@ test("retained pages survive holes and cursor state stays unchanged; missing sou
     f.db.query("DELETE FROM release_inbox WHERE id=?").run(ids[5]!);
     const before = f.repo.releaseInbox.feed(feed.id), id = randomUUID();
     await expect(f.run(id, { sources: async () => [], gateway: gateway(async () => { throw new Error("No source may be searched"); }) })).resolves.toBe("failed");
-    const status = crossSeedBackfillStatus(f.repo, { requestId: id });
+    const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
     expect(status).toMatchObject({ total: 1, scanned: 1, queued: 30, errors: 1 });
     expect(status.targets[0]!.providers[0]).toMatchObject({ status: "error", provider: "No configured audio indexers" });
     expect(f.repo.releaseInbox.feed(feed.id)).toEqual(before);
@@ -281,8 +285,8 @@ test("lost app progress checkpoint does not double-count or queue duplicate chil
     f.db.exec("DROP TRIGGER lose_checkpoint");
     f.db.run("UPDATE operations SET due_ms=0 WHERE kind='torrent_reuse_backfill' AND status='ready'");
     await f.run(id, adapters);
-    expect(crossSeedBackfillStatus(f.repo, { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, skipped: 0, errors: 0 });
-    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1); expect(calls).toBe(1);
+    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, skipped: 0, errors: 0 });
+    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1); expect(calls).toBe(1);
   } finally { await f.close(); }
 });
 
@@ -299,7 +303,7 @@ test("discovery outage in one format never blocks retained routing or healthy-fo
       if (media === "audio") throw new IndexerError(indexerFailure("Audio discovery", 429, Date.now() + 60_000));
       return [source];
     }, gateway: gateway(async (_, _query, media) => { searched.push(media); return { results: [result(media, "new-ebook")], failures: [] }; }) });
-    const status = crossSeedBackfillStatus(f.repo, { requestId: id });
+    const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
     expect(status).toMatchObject({ status: "waiting", total: 2, scanned: 1, queued: 3, errors: 0 });
     expect(status.targets.every(target => target.retainedDone)).toBe(true);
     expect(status.targets.find(target => target.scope.media === "audio")!.providers[0]!.status).toBe("waiting");
@@ -310,14 +314,14 @@ test("discovery outage in one format never blocks retained routing or healthy-fo
 test("start coalesces active clicks and scoped cancellation survives reload", async () => {
   const f = await fixture();
   try {
-    const id = randomUUID(), first = startCrossSeedBackfill(f.repo, { requestId: id });
-    expect(startCrossSeedBackfill(f.repo, { requestId: randomUUID() }).jobId).toBe(first.jobId);
-    expect(latestCrossSeedBackfill(f.repo).backfill?.requestId).toBe(id);
-    expect(cancelCrossSeedBackfill(f.repo, id).status).toBe("cancelled");
-    expect(latestCrossSeedBackfill(f.repo).backfill?.status).toBe("cancelled");
-    f.repo.retryJob(first.jobId);
-    expect(latestCrossSeedBackfill(f.repo).backfill?.status).toBe("queued");
-    expect(f.repo.listJobsByType("torrent_reuse_backfill")).toHaveLength(1);
+    const id = randomUUID(), first = startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId: id });
+    expect(startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId: randomUUID() }).jobId).toBe(first.jobId);
+    expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.requestId).toBe(id);
+    expect(cancelCrossSeedBackfill(forCancelCrossSeedBackfill(f.repo), id).status).toBe("cancelled");
+    expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("cancelled");
+    f.repo.jobs.retryJob(first.jobId);
+    expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("queued");
+    expect(f.repo.jobs.listJobsByType("torrent_reuse_backfill")).toHaveLength(1);
   } finally { await f.close(); }
 });
 
@@ -331,13 +335,13 @@ test("retry keeps the original scope snapshot and refreshes failed searches in t
     }) };
     await expect(f.run(id, adapters)).resolves.toBe("failed");
     f.book("audio", "Added after snapshot");
-    const { jobId } = crossSeedBackfillStatus(f.repo, { requestId: id });
-    const runId = f.repo.getJobExecution(jobId)!.run_id;
-    f.repo.retryJob(jobId); fixed = true;
-    expect(f.repo.getJobExecution(jobId)!.run_id).toBe(runId);
+    const { jobId } = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
+    const runId = f.repo.jobs.getJobExecution(jobId)!.run_id;
+    f.repo.jobs.retryJob(jobId); fixed = true;
+    expect(f.repo.jobs.getJobExecution(jobId)!.run_id).toBe(runId);
     expect(JSON.parse(f.repo.operations.get(runId)!.state_json!)).toMatchObject({ round: 2 });
     await f.run(id, adapters);
-    const status = crossSeedBackfillStatus(f.repo, { requestId: id });
+    const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
     expect(status).toMatchObject({ total: 1, scanned: 1, queued: 1, errors: 0, status: "completed" });
     expect(status.targets.map(target => target.scope.targetId)).toEqual([original.id]); expect(calls).toBe(2);
   } finally { await f.close(); }
@@ -349,7 +353,7 @@ test("backfill RPCs require admin and never accept client-authored download URLs
     f.repo.identity.createSession(f.user.id, hashSessionToken("admin"), null, "browser");
     const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: false });
     f.repo.identity.createSession(reader.id, hashSessionToken("reader"), null, "browser");
-    const handler = createPodibleFetchHandler(f.repo, Date.now());
+    const handler = createPodibleFetchHandler(f.repo.db, Date.now());
     const rpc = async (method: string, token: string, params: unknown = {}) => {
       const response = await handler(new Request("http://localhost/rpc", { method: "POST", headers: { cookie: `podible_session=${token}`, "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }));
@@ -367,7 +371,7 @@ test("backfill RPCs require admin and never accept client-authored download URLs
 test("SQLite restart preserves provider cooldown progress, isolates failures and retries only failed searches", async () => {
   const f = await fixture(); let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
-    f.book("audio"); const id = randomUUID(), request = startCrossSeedBackfill(f.repo, { requestId: id });
+    f.book("audio"); const id = randomUUID(), request = startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId: id });
     let cooled = false, fixed = false, healthyCalls = 0, brokenCalls = 0;
     const broken = { ...source, name: "Broken tracker", baseUrl: "https://fixture.invalid/2/api" };
     const adapters: CrossSeedBackfillAdapters = { sources: async () => [source, broken], gateway: gateway(async sources => {
@@ -387,8 +391,8 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
       const deadline = Date.now() + 8000;
       while (!await check()) {
         if (Date.now() > deadline) {
-          const link = f.repo.getJobExecution(request.jobId), execution = link ? f.repo.operations.get(link.run_id) : null;
-          throw new Error("Backfill runtime timed out: " + JSON.stringify({ job: f.repo.getJob(request.jobId), progress: crossSeedBackfillStatus(f.repo, { requestId: id }),
+          const link = f.repo.jobs.getJobExecution(request.jobId), execution = link ? f.repo.operations.get(link.run_id) : null;
+          throw new Error("Backfill runtime timed out: " + JSON.stringify({ job: f.repo.jobs.getJob(request.jobId), progress: crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id }),
             stage: execution?.stage }));
         }
         await runtime!.reconcile(); await Bun.sleep(10);
@@ -396,22 +400,22 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
     };
     runtime = await start(); await runtime.reconcile();
     await until(async () => {
-      const link = f.repo.getJobExecution(request.jobId);
-      return crossSeedBackfillStatus(f.repo, { requestId: id }).status === "waiting" && !!link &&
+      const link = f.repo.jobs.getJobExecution(request.jobId);
+      return crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id }).status === "waiting" && !!link &&
         (f.repo.operations.get(link.run_id))?.status === "waiting";
     });
-    const link = f.repo.getJobExecution(request.jobId)!;
+    const link = f.repo.jobs.getJobExecution(request.jobId)!;
     expect(brokenCalls).toBe(1);
     await runtime.stop(); runtime = await start(); await runtime.reconcile();
-    await until(() => f.repo.getJobStatus(request.jobId) === "failed");
-    expect(f.repo.getJobExecution(request.jobId)?.run_id).toBe(link.run_id);
-    expect(crossSeedBackfillStatus(f.repo, { requestId: id })).toMatchObject({ queued: 1, errors: 1, status: "failed" });
+    await until(() => f.repo.jobs.getJobStatus(request.jobId) === "failed");
+    expect(f.repo.jobs.getJobExecution(request.jobId)?.run_id).toBe(link.run_id);
+    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ queued: 1, errors: 1, status: "failed" });
     const healthyBeforeRetry = healthyCalls;
-    fixed = true; f.repo.retryJob(request.jobId);
-    expect(latestCrossSeedBackfill(f.repo).backfill?.status).toBe("queued");
-    await runtime.reconcile(); await until(() => f.repo.getJobStatus(request.jobId) === "succeeded");
-    expect(crossSeedBackfillStatus(f.repo, { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, errors: 0, status: "completed" });
-    expect(healthyCalls).toBe(healthyBeforeRetry); expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
+    fixed = true; f.repo.jobs.retryJob(request.jobId);
+    expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("queued");
+    await runtime.reconcile(); await until(() => f.repo.jobs.getJobStatus(request.jobId) === "succeeded");
+    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, errors: 0, status: "completed" });
+    expect(healthyCalls).toBe(healthyBeforeRetry); expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
   } finally { await runtime?.stop(); await f.close(); }
 }, 15_000);
 
@@ -420,23 +424,23 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
   try {
     f.book("audio"); f.book("ebook");
     const requestId = randomUUID(), sources = async () => [source];
-    const { jobId } = startCrossSeedBackfill(f.repo, { requestId });
+    const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId });
     const tick = operationDispatcher(f.ctx, { backfill: {
       sources, gateway: gateway(async (_, query, media) =>
         media === "audio" ? { results: [], failures: [indexerFailure("offline",429,Date.now()-1)] }
           : { results: [result(media)], failures: [] }) } });
     expect(await tick()).toBe(true);
     expect(await tick()).toBe(true);
-    expect(f.repo.getJsonState(key(requestId))).toMatchObject({ requestId, jobId, status: "waiting", scanned: 1, total: 2 });
-    const progress = [0,1].map(i => f.repo.getJsonState<{providers:{status:string}[]}>(targetKey(requestId,i)));
+    expect(f.repo.settings.getJsonState(key(requestId))).toMatchObject({ requestId, jobId, status: "waiting", scanned: 1, total: 2 });
+    const progress = [0,1].map(i => f.repo.settings.getJsonState<{providers:{status:string}[]}>(targetKey(requestId,i)));
     expect(progress.flatMap(p => p!.providers.map(r => r.status)).sort()).toEqual(["completed","waiting"]);
-    const id = f.repo.getJobExecution(jobId)!.run_id, ops = f.repo.operations;
+    const id = f.repo.jobs.getJobExecution(jobId)!.run_id, ops = f.repo.operations;
     const claim = () => ops.claim("torrent_reuse_backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
     const calls: string[] = [];
     const deadline = Date.now() + 60_000;
     const work = discoveryTick(f.ctx, jobId, { backfill: { sources, gateway: gateway(async (_, query, media) => {
       calls.push(media);
-      if (scenario === "cancel") cancelCrossSeedBackfill(f.repo, requestId);
+      if (scenario === "cancel") cancelCrossSeedBackfill(forCancelCrossSeedBackfill(f.repo), requestId);
       if (scenario === "lost lease") ops.cancel(id);
       if (scenario === "cooldown") return { results: [], failures: [indexerFailure("offline", 429, deadline)] };
       return { results: [result(media, "new")], failures: [] };
@@ -444,10 +448,10 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
     if (scenario === "cancel" || scenario === "lost lease") await expect(work).rejects.toThrow("ownership");
     else await work;
     expect(calls).toEqual(["audio"]);
-    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(scenario === "success" ? 2 : 1);
+    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(scenario === "success" ? 2 : 1);
     if (scenario === "success") {
       expect(ops.get(id)?.status).toBe("done");
-      expect(f.repo.getJsonState(key(requestId))).toMatchObject({ status: "completed", scanned: 2, queued: 2 });
+      expect(f.repo.settings.getJsonState(key(requestId))).toMatchObject({ status: "completed", scanned: 2, queued: 2 });
     }
     if (scenario === "cooldown") {
       expect(ops.get(id)).toMatchObject({ status: "waiting", due_ms: deadline });

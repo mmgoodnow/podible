@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { copyFile } from "node:fs/promises";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { archivedWorker, bridge } from "../fixtures/application";
 
 // Recover a pending multipart publication from the Cyprus build.
@@ -47,10 +47,10 @@ test("convert the previous worker backup, restart and restore the old worker ind
   {
     using first = openDatabase(candidate);
     expect(first.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    expect(new BooksRepo(first).itemJobs.store.status("parent")).toBe("open");
+    expect(testStores(first).itemJobs.store.status("parent")).toBe("open");
   }
   using db = openDatabase(candidate);
-  const { store, retirement } = new BooksRepo(db).itemJobs;
+  const { store, retirement } = testStores(db).itemJobs;
   expect(store.versionSources("version:parent","parent").map(s=>s.fileIds)).toEqual([["z1","z2"],["a"]]);
   store.activate("version:parent",["track"]);
   expect(store.reuseFiles(["track"]).get("track")).toHaveLength(3);

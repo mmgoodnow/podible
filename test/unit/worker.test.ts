@@ -1,3 +1,4 @@
+import { forBookAdmission } from "../fixtures/inputs";
 import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +11,7 @@ import type { Model, ModelProvider, ModelRequest, ModelResponse } from "@openai/
 import { Usage } from "@openai/agents-core";
 
 import { initializeApplication } from "../../src/db";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { manualSnatch } from "../fixtures/snatch";
@@ -83,8 +84,8 @@ describe("worker acquire auto-acquire retries", () => {
 
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         libraryRoot: root,
         retention: {minimumFreeBytes:1024 ** 2},
@@ -101,7 +102,7 @@ describe("worker acquire auto-acquire retries", () => {
     );
 
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const acquireJob = repo.createJob({
+    const acquireJob = repo.jobs.createJob({
       type: "acquire",
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] }
@@ -111,9 +112,9 @@ describe("worker acquire auto-acquire retries", () => {
     const logs: string[] = [];
     const worker = runWorker(
       {
-        repo,
+        db: repo.db,
         bookTorrentClient: client,
-        getSettings: () => repo.getSettings(),
+        getSettings: () => repo.settings.ensureSettings(),
         shouldStop: () => stopWorker,
         onLog: (line) => logs.push(line)
       },
@@ -123,7 +124,7 @@ describe("worker acquire auto-acquire retries", () => {
     try {
       const started = Date.now();
       for (;;) {
-        const current = repo.getJob(acquireJob.id);
+        const current = repo.jobs.getJob(acquireJob.id);
         if (current?.status === "failed") break;
         db.query("UPDATE operations SET due_ms=0 WHERE kind='acquire' AND status='ready' AND failures>0").run();
         if (Date.now() - started > 4_000) {
@@ -131,7 +132,7 @@ describe("worker acquire auto-acquire retries", () => {
         }
         await sleep(50);
       }
-      const current = repo.getJob(acquireJob.id);
+      const current = repo.jobs.getJob(acquireJob.id);
       expect(current).toBeTruthy();
       expect(current?.status).toBe("failed");
       expect(current?.attempt_count).toBe(5);
@@ -163,8 +164,8 @@ describe("worker acquire auto-acquire retries", () => {
 
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         libraryRoot: root,
         retention: {minimumFreeBytes:1024 ** 2},
@@ -181,16 +182,16 @@ describe("worker acquire auto-acquire retries", () => {
 
     const book = repo.catalog.createBook({ title: "Eclipse", author: "Stephenie Meyer" });
     const { admitBookFormats } = await import("../../src/library/service");
-    const {jobIds} = admitBookFormats(repo,book.id);
-    const acquireJob = repo.getJob(jobIds[0]!)!;
+    const {jobIds} = admitBookFormats(forBookAdmission(repo),book.id);
+    const acquireJob = repo.jobs.getJob(jobIds[0]!)!;
 
     let stopWorker = false;
     const logs: string[] = [];
     const worker = runWorker(
       {
-        repo,
+        db: repo.db,
         bookTorrentClient: client,
-        getSettings: () => repo.getSettings(),
+        getSettings: () => repo.settings.ensureSettings(),
         shouldStop: () => stopWorker,
         onLog: (line) => logs.push(line)
       },
@@ -200,8 +201,8 @@ describe("worker acquire auto-acquire retries", () => {
     try {
       const started = Date.now();
       for (;;) {
-        const current = repo.getJob(acquireJob.id);
-        if (current?.status === "failed" && repo.operations.get(repo.getJobExecution(jobIds[1]!)!.run_id)?.stage === "observe-transfer") break;
+        const current = repo.jobs.getJob(acquireJob.id);
+        if (current?.status === "failed" && repo.operations.get(repo.jobs.getJobExecution(jobIds[1]!)!.run_id)?.stage === "observe-transfer") break;
         db.query("UPDATE operations SET due_ms=? WHERE kind='acquire' AND status='ready' AND failures>0").run(Date.now());
         if (Date.now() - started > 4_000) {
           throw new Error("Timed out waiting for partial acquire retry");
@@ -209,7 +210,7 @@ describe("worker acquire auto-acquire retries", () => {
         await sleep(50);
       }
 
-      const current = repo.getJob(acquireJob.id);
+      const current = repo.jobs.getJob(acquireJob.id);
       expect(current?.status).toBe("failed");
       expect(current?.attempt_count).toBe(5);
       expect(current?.error).toBe("provider-unavailable");
@@ -217,7 +218,7 @@ describe("worker acquire auto-acquire retries", () => {
       const releases = repo.bookReleases.forBook(book.id);
       expect(releases.length).toBe(1);
       expect(releases[0]?.media_type).toBe("ebook");
-      expect(repo.listReleaseDownloadJobs(releases[0]!.id).map(j=>j.id)).toEqual([jobIds[1]!]);
+      expect(repo.jobs.listReleaseDownloadJobs(releases[0]!.id).map(j=>j.id)).toEqual([jobIds[1]!]);
 
       expect(logs.some((line) => line.includes("media=audio") && line.includes("snatch_error="))).toBe(true);
       expect(logs.some((line) => line.includes("media=ebook") && line.includes("download_job="))).toBe(true);
@@ -245,8 +246,8 @@ describe("worker acquire auto-acquire retries", () => {
 
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    repo.updateSettings(
+    const repo = testStores(db);
+    repo.settings.updateSettings(
       defaultSettings({
         libraryRoot: root,
         auth: { mode: "plex" },
@@ -265,7 +266,7 @@ describe("worker acquire auto-acquire retries", () => {
     );
 
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const acquireJob = repo.createJob({
+    const acquireJob = repo.jobs.createJob({
       type: "acquire",
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] }
@@ -291,9 +292,9 @@ describe("worker acquire auto-acquire retries", () => {
       const logs: string[] = [];
       await processAcquireJob(
         {
-          repo,
+          db: repo.db,
           bookTorrentClient: client,
-          getSettings: () => repo.getSettings(),
+          getSettings: () => repo.settings.ensureSettings(),
           onLog: (line) => logs.push(line),
           modelProvider: fakeProvider
         },
@@ -310,8 +311,8 @@ describe("worker acquire auto-acquire retries", () => {
         "Red Rising GraphicAudio Part 1 [MP3]",
         "Red Rising GraphicAudio Part 2 [MP3]"
       ]);
-      expect(repo.listExecutionJobs().map(job => job.id)).toEqual([acquireJob.id]);
-      const downloadPayloads = releases.map(release=>repo.acquisitionParts.source(acquireJob,release.id)!)
+      expect(repo.jobs.listExecutionJobs().map(job => job.id)).toEqual([acquireJob.id]);
+      const downloadPayloads = releases.map(release=>repo.jobs.acquisitionParts.source(acquireJob,release.id)!)
         .sort((a,b)=>a.part-b.part);
       expect(downloadPayloads).toMatchObject([
         { manifestationId: manifestations[0]?.id, sequenceInManifestation: 0, preferAgentImport: true },
@@ -331,13 +332,13 @@ describe("worker import recovery", () => {
   test("download completion preserves manifestation attachment metadata for import", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const metainfo = makeTorrentBytes("part-2.m4b");
     const infoHash = infoHashFromTorrentBytes(metainfo);
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-part-")));
     const client = new MockBookTorrentClient(path.join(root,".podible","downloads"));
-    repo.updateSettings(defaultSettings({libraryRoot:root}));
+    repo.settings.updateSettings(defaultSettings({libraryRoot:root}));
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const manifestation = repo.assets.addManifestation({
       bookId: book.id,
@@ -347,9 +348,9 @@ describe("worker import recovery", () => {
     const part = { provider: "mock", title: "Red Rising GraphicAudio Part 2", mediaType: "audio" as const,
       infoHash, url: "https://example.com/red-rising-part-2.torrent" };
     repo.registrationCache.put({ ...part, key: torrentCacheKeyFor(part), torrentBytes: metainfo });
-    const step = operationDispatcher({ repo, bookTorrentClient: client, getSettings: () => repo.getSettings(), onLog() {} });
+    const step = operationDispatcher({ db: repo.db, bookTorrentClient: client, getSettings: () => repo.settings.ensureSettings(), onLog() {} });
     try {
-      const { jobId, release } = await manualSnatch(repo, repo.getSettings(), {
+      const { jobId, release } = await manualSnatch(repo, repo.settings.ensureSettings(), {
         ...part, bookId: book.id, manifestationId: manifestation.id, sequenceInManifestation: 1,
       }, { bookTorrentClient: client });
       const record = client.records.get(infoHash)!;
@@ -357,8 +358,8 @@ describe("worker import recovery", () => {
       Object.assign(record.snapshot, { state: "seeding", complete: true, bytesDone: 10 });
       expect(repo.operations.signalTransfers("torrent:" + infoHash)).toBe(1);
       expect(await step()).toBe(true);
-      expect(repo.getJobStatus(jobId)).toBe("succeeded");
-      expect(repo.listJobsByType("import")).toHaveLength(0);
+      expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
+      expect(repo.jobs.listJobsByType("import")).toHaveLength(0);
       expect(repo.assets.findAssetByProducer(jobId, 0)).toMatchObject({
         manifestation_id: manifestation.id, sequence_in_manifestation: 1, source_release_id: release.id,
       });
@@ -371,7 +372,7 @@ describe("worker import recovery", () => {
   test("skips wrong-file agent reimport when only one importable file exists", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-wrong-file-single-importable-"));
     const downloadDir = path.join(root, "download");
@@ -381,7 +382,7 @@ describe("worker import recovery", () => {
     const onlyFile = path.join(downloadDir, "Red Rising.m4b");
     await writeFile(onlyFile, Buffer.from("audio"));
 
-    repo.updateSettings(
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         libraryRoot,
@@ -403,7 +404,7 @@ describe("worker import recovery", () => {
       url: "https://example.com/red-rising.torrent",
       status: "imported"
     });
-    const importJob = repo.createJob({
+    const importJob = repo.jobs.createJob({
       type: "import",
       bookId: book.id,
       releaseId: release.id,
@@ -421,11 +422,11 @@ describe("worker import recovery", () => {
     }) as unknown as typeof fetch;
 
     try {
-      const run = repo.getJobExecution(importJob.id)!.run_id;
+      const run = repo.jobs.getJobExecution(importJob.id)!.run_id;
       const ran = await tickJob(
         {
-          repo,
-          getSettings: () => repo.getSettings(),
+          db: repo.db,
+          getSettings: () => repo.settings.ensureSettings(),
           onLog: () => {}
         },
         importJob.id
@@ -433,13 +434,13 @@ describe("worker import recovery", () => {
 
       expect(ran).toBe(true);
       expect(repo.operations.get(run)).toMatchObject({ status: "cancelled", lease: null, failures: 0 });
-      expect(repo.getJobStatus(importJob.id)).toBe("cancelled");
+      expect(repo.jobs.getJobStatus(importJob.id)).toBe("cancelled");
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
       expect(failedRelease?.error).toContain("no alternative file (1 supported)");
 
-      const acquireJobs = repo.listJobsByType("acquire").filter((job) => job.book_id === book.id);
+      const acquireJobs = repo.jobs.listJobsByType("acquire").filter((job) => job.book_id === book.id);
       expect(acquireJobs).toHaveLength(1);
       const payload = JSON.parse(acquireJobs[0]!.payload_json ?? "{}");
       expect(payload.forceAgent).toBe(true);
@@ -457,7 +458,7 @@ describe("worker import recovery", () => {
   test("queues forced agent acquire when deterministic import cannot map files", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-import-recovery-"));
     const downloadDir = path.join(root, "download");
@@ -467,7 +468,7 @@ describe("worker import recovery", () => {
     await writeFile(path.join(downloadDir, "unrelated.txt"), Buffer.from("not-a-book"));
 
     const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("import-recovery"));
-    repo.updateSettings(defaultSettings({
+    repo.settings.updateSettings(defaultSettings({
         auth: { mode:"plex" }, libraryRoot,
         agents: {
           ...defaultSettings().agents,
@@ -487,7 +488,7 @@ describe("worker import recovery", () => {
       url: "https://example.com/wrong.torrent",
       status: "downloaded"
     });
-    const importJob = repo.createJob({
+    const importJob = repo.jobs.createJob({
       type: "import",
       bookId: book.id,
       releaseId: release.id,
@@ -498,8 +499,8 @@ describe("worker import recovery", () => {
     const logs: string[] = [];
     const worker = runWorker(
       {
-        repo,
-        getSettings: () => repo.getSettings(),
+        db: repo.db,
+        getSettings: () => repo.settings.ensureSettings(),
         shouldStop: () => stopWorker,
         onLog: (line) => logs.push(line)
       },
@@ -509,7 +510,7 @@ describe("worker import recovery", () => {
     try {
       const started = Date.now();
       for (;;) {
-        const current = repo.getJob(importJob.id);
+        const current = repo.jobs.getJob(importJob.id);
         if (current?.status === "cancelled" || current?.status === "succeeded") break;
         if (Date.now() - started > 4000) {
           throw new Error(`Timed out waiting for import recovery flow: ${JSON.stringify(current)} ${logs.join("\n")}`);
@@ -517,16 +518,16 @@ describe("worker import recovery", () => {
         await sleep(50);
       }
 
-      const finalImportJob = repo.getJob(importJob.id);
+      const finalImportJob = repo.jobs.getJob(importJob.id);
       expect(finalImportJob?.status).toBe("cancelled");
-      expect(repo.listJobsByType("acquire").some(j => j.book_id === importJob.book_id)).toBe(true);
+      expect(repo.jobs.listJobsByType("acquire").some(j => j.book_id === importJob.book_id)).toBe(true);
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
       expect(String(failedRelease?.error || "")).toContain("deterministic+agent");
 
       const acquireJobs = repo
-        .listJobsByType("acquire")
+        .jobs.listJobsByType("acquire")
         .filter((job) => job.book_id === book.id && job.id !== importJob.id);
       expect(acquireJobs).toHaveLength(1);
       const recoveryAcquire = acquireJobs[acquireJobs.length - 1];
@@ -554,10 +555,10 @@ describe("worker stalled torrent recovery", () => {
   test("notifies when an auto-reacquire job exhausts its retries", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    const repo = testStores(db);
     const pushoverBodies: string[] = [];
 
-    repo.updateSettings(
+    repo.settings.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
         torznab: [{name:"Empty",baseUrl:"https://empty.invalid/api"}],
@@ -573,7 +574,7 @@ describe("worker stalled torrent recovery", () => {
     );
 
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const acquireJob = repo.createJob({
+    const acquireJob = repo.jobs.createJob({
       type: "acquire",
       bookId: book.id,
       maxAttempts: 1,
@@ -604,15 +605,15 @@ describe("worker stalled torrent recovery", () => {
 
     let stopWorker = false;
     const worker = runWorker({
-      repo,
-      getSettings: () => repo.getSettings(),
+      db: repo.db,
+      getSettings: () => repo.settings.ensureSettings(),
       shouldStop: () => stopWorker
     });
 
     try {
       const started = Date.now();
       for (;;) {
-        const current = repo.getJob(acquireJob.id);
+        const current = repo.jobs.getJob(acquireJob.id);
         if (current?.status === "failed") break;
         db.query("UPDATE operations SET due_ms=0 WHERE kind='acquire' AND status='ready' AND failures>0").run();
         if (Date.now() - started > 4000) {
@@ -621,7 +622,7 @@ describe("worker stalled torrent recovery", () => {
         await sleep(50);
       }
 
-      expect(repo.getJob(acquireJob.id)?.status).toBe("failed");
+      expect(repo.jobs.getJob(acquireJob.id)?.status).toBe("failed");
       expect(pushoverBodies).toHaveLength(1);
       expect(pushoverBodies[0]).toContain("Auto-reacquire+after+stalled+torrent+for+release+12");
       expect(pushoverBodies[0]).toContain("Auto-acquire+found+no+usable+release");

@@ -1,3 +1,7 @@
+import {
+  forCrossSeedOffer, forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds,
+  forRememberSelectedCopies,
+} from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -5,7 +9,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { fixtureFacts } from "../fixtures/movie-services";
 import { queueCrossSeed, crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
@@ -18,7 +22,7 @@ test("restart reconciles a lost seed add before rejecting a newly confirmed bad 
     await fs.utimes(f.canonical, 1, 1);
     const client = f.adapters.client!(f.command.scope);
     const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
-    const { jobId } = queueCrossSeed(f.repo, f.command);
+    const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
     const tick = operationDispatcher(f.ctx);
     expect(await tick()).toBe(true);
     f.db.exec(`CREATE TEMP TRIGGER lose_checkpoint BEFORE INSERT ON lifecycle_reuse_plans
@@ -27,19 +31,19 @@ test("restart reconciles a lost seed add before rejecting a newly confirmed bad 
     const ref = { clientId: client.id, nativeId: f.metadata.infoHash };
     const db = openDatabase(path.join(f.root, "app.sqlite"));
     try {
-      const repo = new BooksRepo(db);
+      const repo = testStores(db);
       // Binding rolled back. Another client can report this exact release
       // before the interrupted worker has recovered its own torrent ID.
-      expect(repo.reuseTorrent(ref)).toBeNull();
+      expect(repo.reuse.reuseTorrent(ref)).toBeNull();
       const pending = repo.crossSeed.pendingAdd(f.command.operationId)!;
       expect(pending.ref).toEqual(ref);
       const source = repo.transfers.reserve({...ref,clientId:"transmission:"+randomUUID()},
-        pending.location, crossSeedOffer(repo,f.command).key, {ownership_tag:"Podible Movies"});
+        pending.location, crossSeedOffer(forCrossSeedOffer(repo),f.command).key, {ownership_tag:"Podible Movies"});
       repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: source.id, reason: "Bad copy" }, admin.id);
       f.adapters.fetchMetainfo = async () => { throw new Error("Should not fetch again"); };
-      db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(repo.getJobExecution(jobId)!.run_id);
-      await expect(operationDispatcher({ ...f.ctx, repo })()).rejects.toThrow("no longer eligible");
-      const recovered = repo.reuseTorrent(ref)!;
+      db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(repo.jobs.getJobExecution(jobId)!.run_id);
+      await expect(operationDispatcher({ ...f.ctx, db: repo.db })()).rejects.toThrow("no longer eligible");
+      const recovered = repo.reuse.reuseTorrent(ref)!;
       expect(recovered.id).not.toBe(source.id);
       expect(repo.crossSeed.optimisticRegistration(f.command.operationId)).toMatchObject({ ref, torrentId: recovered.id });
       expect(repo.crossSeed.pendingAdd(f.command.operationId)).toBeNull();
@@ -56,13 +60,13 @@ test("saved search, RSS and rescan share one live add in either order", async ()
     try {
       await fs.utimes(f.canonical, 1, 1);
       const { scope, releaseId } = f.command;
-      const copy = {...crossSeedOffer(f.repo, f.command), key:"search-alias", url:"https://fixture.invalid/rotated"};
+      const copy = {...crossSeedOffer(forCrossSeedOffer(f.repo), f.command), key:"search-alias", url:"https://fixture.invalid/rotated"};
       const primary = { ...copy, key: "primary", provider: "Primary", infoHash: null };
-      rememberSelectedCopies(f.repo, scope, 1, primary, [copy]);
+      rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [copy]);
       const routes = [
-        () => queueSelectedCrossSeeds(f.repo, scope, 1, primary.key)[0]!,
-        () => queueMatchedReuse(f.repo, scope, [{ releaseId: releaseId!, origin: "rss" }])[0]!.receipt,
-        () => queueMatchedReuse(f.repo, scope, [{ releaseId: releaseId!, origin: "backfill-search", backfillId: randomUUID() }])[0]!.receipt,
+        () => queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(f.repo), scope, 1, primary.key)[0]!,
+        () => queueMatchedReuse(forQueueCrossSeed(f.repo), scope, [{ releaseId: releaseId!, origin: "rss" }])[0]!.receipt,
+        () => queueMatchedReuse(forQueueCrossSeed(f.repo), scope, [{ releaseId: releaseId!, origin: "backfill-search", backfillId: randomUUID() }])[0]!.receipt,
       ];
       const [first,...rest] = reverse ? routes.reverse() : routes;
       const receipt = first!();
@@ -76,7 +80,7 @@ test("saved search, RSS and rescan share one live add in either order", async ()
       f.command = receipt.command;
       expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
       expect(jobs).toEqual([receipt.jobId, receipt.jobId]);
-      const saved = new BooksRepo(f.db).crossSeed.receipt(receipt.command.operationId)!;
+      const saved = testStores(f.db).crossSeed.receipt(receipt.command.operationId)!;
       expect(saved.origins?.sort()).toEqual(["acquisition-search","backfill-search","rss"]);
       expect(saved.origin).toBe(reverse ? "backfill-search" : "acquisition-search");
       expect(saved.command).toEqual(receipt.command);
@@ -90,7 +94,7 @@ test("a changed torrent behind a discovery link never replaces the selected offe
   const f = await fixture(undefined, undefined, "", true);
   const impostor = await fixture("abcdefgh", "abcdefgX", "", true);
   try {
-    const receipt = queueCrossSeed(f.repo, f.command);
+    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
     f.adapters.fetchMetainfo = async () => impostor.metainfo;
     await expect(operationDispatcher(f.ctx)()).rejects.toThrow("does not match its advertised identity");
     expect(f.repo.crossSeed.receipt(receipt.command.operationId)?.command).toEqual(f.command);
@@ -102,14 +106,14 @@ test("a changed torrent behind a discovery link never replaces the selected offe
 test("ambiguous renamed files are skipped with a reason instead of reading both", async () => {
   const f = await fixture(undefined, undefined, "", true);
   try {
-    const a = queueMovieAcquisition(f.repo, f.command.scope.targetId, "upgrade").acquisition;
+    const a = queueMovieAcquisition(forMovieAdmission(f.repo), f.command.scope.targetId, "upgrade").acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0,2)}/${id}.mkv`;
     const filename = path.join(f.root, "objects", relativePath);
     await fs.mkdir(path.dirname(filename), {recursive:true});
     await fs.writeFile(filename,"12345678");
     f.repo.movies.recordVersion(a.id, fixtureFacts(), [{id, relativePath,sizeBytes:8,probe:{}}]);
     f.repo.movies.finishAcquisition(a.id);
-    f.repo.markJobCancelled(a.job_id!);
+    f.repo.jobs.markJobCancelled(a.job_id!);
     const result = await execute(f);
     expect(result.outcome?.kind).toBe("skipped");
     expect(result.outcome?.reason).toContain("same size");

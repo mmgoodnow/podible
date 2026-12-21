@@ -1,3 +1,4 @@
+import { forChapterQueue, forTranscriptReads } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -6,7 +7,7 @@ import path from "node:path";
 
 import { initializeApplication, openDatabase } from "../../src/db";
 import { loadStoredManifestationTranscriptPayload, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
-import { BooksRepo } from "../../src/repo";
+import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { testWorker } from "../fixtures/native-worker";
 
@@ -21,7 +22,7 @@ async function until(check: () => Promise<boolean>) {
 test("worker transcribes a requested alternate with the active EPUB at execution", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-chapter-alternate-"));
   using db = openDatabase(path.join(root, "books.sqlite"));
-  const repo = new BooksRepo(db);
+  const repo = testStores(db);
   const { id: bookId } = repo.catalog.createBook({ title: "Alternate", author: "Fixture" });
   async function add(file: string, kind: "audio" | "ebook", preferredScore: number) {
     const { id } = repo.assets.addManifestation({ bookId, kind, preferredScore });
@@ -35,12 +36,12 @@ test("worker transcribes a requested alternate with the active EPUB at execution
   const primary = await add("main.mp3", "audio", 1);
   const alternate = await add("alternate.mp3", "audio", -1);
   const stale = await add("wrong.epub", "ebook", 0);
-  const job = await queueChapterAnalysisForManifestation(repo, bookId, alternate);
+  const job = await queueChapterAnalysisForManifestation(forChapterQueue(repo), bookId, alternate);
   repo.assets.setManifestationPreference(stale, -1);
   await add("current.epub", "ebook", 0);
-  expect((await queueChapterAnalysisForManifestation(repo, bookId, alternate))?.id).toBe(job!.id);
+  expect((await queueChapterAnalysisForManifestation(forChapterQueue(repo), bookId, alternate))?.id).toBe(job!.id);
   const reads: string[] = [];
-  const runtime = await testWorker({ repo,
+  const runtime = await testWorker({ db: repo.db,
     getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {},
   }, { chapterDeps: {
     extractChunkClip: async () => path.join(root, "clip.mp3"),
@@ -50,7 +51,7 @@ test("worker transcribes a requested alternate with the active EPUB at execution
   } });
   try {
     await runtime.reconcile();
-    await until(async () => repo.getJob(job!.id)?.status === "succeeded");
+    await until(async () => repo.jobs.getJob(job!.id)?.status === "succeeded");
     expect(repo.chapters.analysis(alternate)?.status).toBe("succeeded");
     expect(repo.chapters.analysis(primary)).toBeNull();
     expect(new Set(reads)).toEqual(new Set(["current.epub"]));
@@ -66,7 +67,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
 
   let db = new Database(domainPath);
   initializeApplication(db);
-  let repo = new BooksRepo(db);
+  let repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Chapter execution integration", author: "Fixture" });
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   const audioPath = path.join(root, "audio.mp3");
@@ -76,7 +77,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
     totalSize: 13, durationMs: 31 * 60_000,
     files: [{ path: audioPath, size: 13, start: 0, end: 12, durationMs: 31 * 60_000 }],
   });
-  const job = repo.createJob({ type: "chapter_analysis", bookId: book.id, maxAttempts: 1,
+  const job = repo.jobs.createJob({ type: "chapter_analysis", bookId: book.id, maxAttempts: 1,
     payload: { manifestationId: manifestation.id } });
   const calls: number[] = [];
   let fixed = false;
@@ -101,7 +102,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
       } finally { inFlight--; }
     },
   };
-  const start = () => testWorker({ repo,
+  const start = () => testWorker({ db: repo.db,
     getSettings: () => defaultSettings({ agents: { apiKey: "fake-no-network", timeoutMs: 1000 } }), onLog() {},
   }, {
 
@@ -113,28 +114,28 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
     await runtime.reconcile();
     await until(async () => {
       await runtime!.reconcile();
-      return repo.getJob(job.id)?.status === "failed";
+      return repo.jobs.getJob(job.id)?.status === "failed";
     });
     expect(overlap).toBe(true);
     expect([...calls].sort()).toEqual([0, 1]);
-    const runId = repo.getJobExecution(job.id)!.run_id;
+    const runId = repo.jobs.getJobExecution(job.id)!.run_id;
     expect(repo.operations.get(runId)?.stage).toBe("transcribe");
     await runtime.stop();
     runtime = undefined;
     db.close();
 
     db = new Database(domainPath);
-    repo = new BooksRepo(db);
+    repo = testStores(db);
     fixed = true;
-    repo.retryJob(job.id);
+    repo.jobs.retryJob(job.id);
     runtime = await start();
     await runtime.reconcile();
-    await until(async () => repo.getJob(job.id)?.status === "succeeded");
-    expect(repo.getJobExecution(job.id)!.run_id).toBe(runId);
+    await until(async () => repo.jobs.getJob(job.id)?.status === "succeeded");
+    expect(repo.jobs.getJobExecution(job.id)!.run_id).toBe(runId);
     expect(calls.filter((index) => index === 0)).toHaveLength(1);
     expect(calls.filter((index) => index === 1)).toHaveLength(2);
     expect(repo.chapters.analysis(manifestation.id)?.status).toBe("succeeded");
-    const transcript = await loadStoredManifestationTranscriptPayload(repo, manifestation.id);
+    const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), manifestation.id);
     expect(transcript?.text).toContain("chunk-0");
     expect(transcript?.text).toContain("chunk-1");
     expect(transcript?.words).toHaveLength(2);
