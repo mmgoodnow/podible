@@ -1,5 +1,6 @@
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { fileManifest, publicationFileUse, VersionStore } from "@podible/lifecycle/store";
 import { lostFileDownloads } from "../db/lifecycle/origins";
 import { assertPublicationLinks } from "../db/lifecycle/publication-reads";
@@ -85,8 +86,7 @@ export class ContentLossRepo {
     z.string().uuid().parse(operationId);
     z.array(z.string().min(1)).min(1).max(20).parse(fileIds);
     if (new Set(fileIds).size !== fileIds.length) throw Error("Duplicate lost file");
-    return this.db.transaction(() => {
-      this.beforeWrite();
+    return immediateTransaction(this.db, this.beforeWrite, () => {
       const inventory = this.inventory(key);
       const {lost,selections} = this.plan(key,inventory,fileIds);
       const store = new VersionStore(this.db);
@@ -114,7 +114,7 @@ export class ContentLossRepo {
           reason:"Confirmed canonical loss; original demand retained and only affected selections invalidated"});
       }
       store.invalidate(selections,lost,now);
-    })();
+    });
   }
 
   /** Retry successful source releases whose adopted copy was lost, not previously rejected releases. */

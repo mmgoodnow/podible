@@ -4,6 +4,7 @@ import { feedDecisions } from "../db/lifecycle/decisions";
 import { releaseOfferFromResult } from "./release-offer";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { z } from "zod";
 import type {
   IndexerMedia,
@@ -79,15 +80,16 @@ export class ReleaseInboxRepo {
   // A registered provider retains only the host's opaque locator, never a
   // retrievable URL. Use the same feed/inbox identity and uniqueness fence.
   retainItemOffer(family:string, provider:string, key:string, payload:string) {
-    this.beforeWrite();
-    const media = "items:"+family, feed = digest(JSON.stringify([media,provider])), now = new Date().toISOString();
-    typedRun(this.db, dbSql.insertInto("indexer_feeds").orIgnore().values({ id: feed, provider, media_type: media, updated_at: now }));
-    const row = typedGet(this.db, sql<{id:number}>`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
-      SELECT id,${digest(key)},${digest(payload)},${payload},${now} FROM indexer_feeds WHERE id=${feed} AND media_type=${media} AND provider=${provider}
-      ON CONFLICT(feed_id,release_key,content_key) DO UPDATE SET release_key=excluded.release_key
-      WHERE release_inbox.payload_json=excluded.payload_json RETURNING id`);
-    if (!row) throw Error("Changed retained feed identity");
-    return row.id;
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      const media = "items:"+family, feed = digest(JSON.stringify([media,provider])), now = new Date().toISOString();
+      typedRun(this.db, dbSql.insertInto("indexer_feeds").orIgnore().values({ id: feed, provider, media_type: media, updated_at: now }));
+      const row = typedGet(this.db, sql<{id:number}>`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
+        SELECT id,${digest(key)},${digest(payload)},${payload},${now} FROM indexer_feeds WHERE id=${feed} AND media_type=${media} AND provider=${provider}
+        ON CONFLICT(feed_id,release_key,content_key) DO UPDATE SET release_key=excluded.release_key
+        WHERE release_inbox.payload_json=excluded.payload_json RETURNING id`);
+      if (!row) throw Error("Changed retained feed identity");
+      return row.id;
+    });
   }
   itemOffer(id:number,family:string) {
     const row = typedGet(this.db, dbSql.selectFrom("release_inbox as i").innerJoin("indexer_feeds as f", "f.id", "i.feed_id")
@@ -96,20 +98,21 @@ export class ReleaseInboxRepo {
     return JSON.parse(row.payload_json) as unknown;
   }
   ensureFeed(id: string, provider: string, media: IndexerMedia, now: string) {
-    this.beforeWrite();
-    typedRun(
-      this.db,
-      dbSql
-        .insertInto("indexer_feeds")
-        .values({
-          id,
-          provider,
-          media_type: media,
-          updated_at: now,
-        })
-        .onConflict((oc) => oc.column("id").doUpdateSet({ provider })),
-    );
-    return this.feed(id)!;
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      typedRun(
+        this.db,
+        dbSql
+          .insertInto("indexer_feeds")
+          .values({
+            id,
+            provider,
+            media_type: media,
+            updated_at: now,
+          })
+          .onConflict((oc) => oc.column("id").doUpdateSet({ provider })),
+      );
+      return this.feed(id)!;
+    });
   }
   feed(id: string) {
     return typedGet(
@@ -180,10 +183,11 @@ export class ReleaseInboxRepo {
   }
   recordPick(releaseId: number | undefined, media: IndexerMedia, targetId: number, purpose: Exclude<ReleasePurpose, "cross-seed">) {
     if (releaseId === undefined) return;
-    this.beforeWrite();
-    const kind = media === "audio" || media === "ebook" ? `book:${media}` : media;
-    typedRun(this.db, sql`INSERT OR IGNORE INTO release_feed_picks(release_id,target_kind,target_id,purpose)
-      SELECT i.id,${kind},${targetId},${purpose} FROM release_inbox i JOIN indexer_feeds f ON f.id=i.feed_id WHERE i.id=${releaseId} AND f.media_type=${media}`);
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      const kind = media === "audio" || media === "ebook" ? `book:${media}` : media;
+      typedRun(this.db, sql`INSERT OR IGNORE INTO release_feed_picks(release_id,target_kind,target_id,purpose)
+        SELECT i.id,${kind},${targetId},${purpose} FROM release_inbox i JOIN indexer_feeds f ON f.id=i.feed_id WHERE i.id=${releaseId} AND f.media_type=${media}`);
+    });
   }
 
   releaseFeedPage({ media, cursor, limit, pickedOnly }: { media?: IndexerMedia; cursor?: number; limit: number; pickedOnly?: boolean }) {
@@ -306,7 +310,9 @@ export class ReleaseInboxRepo {
     });
   }
   ingest(feedId: string, results: SearchResult<IndexerMedia>[], now: string) {
-    this.beforeWrite();
+    return immediateTransaction(this.db, this.beforeWrite, () => this.ingestRows(feedId, results, now));
+  }
+  private ingestRows(feedId: string, results: SearchResult<IndexerMedia>[], now: string) {
     const inserted: number[] = [];
     for (const raw of results) {
       // Keep useful provider identity attributes, not arbitrary HTML descriptions.
@@ -370,39 +376,40 @@ export class ReleaseInboxRepo {
     expectedBoundaryJson?: string | null,
     gapDiagnostics?: FeedGapDiagnostics | null,
   ) {
-    this.beforeWrite();
-    const previous = this.feed(id)!;
-    if (
-      expectedHead !== undefined &&
-      previous.head_key !== expectedHead &&
-      previous.head_key !== head
-    )
-      return;
-    if (expectedBoundaryJson !== undefined && previous.boundary_json !== expectedBoundaryJson)
-      return;
-    const boundary = boundedFeedBoundary([head, ...(boundaryKeys ?? []), ...this.boundaryKeys(previous)]);
-    typedRun(
-      this.db,
-      dbSql
-        .updateTable("indexer_feeds")
-        .set({
-          head_key: head ?? previous.head_key,
-          boundary_json: boundary.length ? JSON.stringify(boundary) : null,
-          last_polled_at: now,
-          last_success_at: now,
-          last_error: null,
-          retry_at: null,
-          gap_since: previous.gap_since ?? (gap ? now : null),
-          gap_note: previous.gap_note ?? gap,
-          gap_diagnostics_json: gap && gapDiagnostics
-            ? JSON.stringify(feedGapDiagnosticsSchema.parse(gapDiagnostics))
-            : previous.gap_diagnostics_json,
-          updated_at: now,
-        })
-        .where("id", "=", id)
-        .where("head_key", previous.head_key === null ? "is" : "=", previous.head_key)
-        .where("boundary_json", previous.boundary_json === null ? "is" : "=", previous.boundary_json),
-    );
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      const previous = this.feed(id)!;
+      if (
+        expectedHead !== undefined &&
+        previous.head_key !== expectedHead &&
+        previous.head_key !== head
+      )
+        return;
+      if (expectedBoundaryJson !== undefined && previous.boundary_json !== expectedBoundaryJson)
+        return;
+      const boundary = boundedFeedBoundary([head, ...(boundaryKeys ?? []), ...this.boundaryKeys(previous)]);
+      typedRun(
+        this.db,
+        dbSql
+          .updateTable("indexer_feeds")
+          .set({
+            head_key: head ?? previous.head_key,
+            boundary_json: boundary.length ? JSON.stringify(boundary) : null,
+            last_polled_at: now,
+            last_success_at: now,
+            last_error: null,
+            retry_at: null,
+            gap_since: previous.gap_since ?? (gap ? now : null),
+            gap_note: previous.gap_note ?? gap,
+            gap_diagnostics_json: gap && gapDiagnostics
+              ? JSON.stringify(feedGapDiagnosticsSchema.parse(gapDiagnostics))
+              : previous.gap_diagnostics_json,
+            updated_at: now,
+          })
+          .where("id", "=", id)
+          .where("head_key", previous.head_key === null ? "is" : "=", previous.head_key)
+          .where("boundary_json", previous.boundary_json === null ? "is" : "=", previous.boundary_json),
+      );
+    });
   }
   fail(
     id: string,
@@ -410,27 +417,28 @@ export class ReleaseInboxRepo {
     now: string,
     expectedSuccessAt?: string | null,
   ) {
-    this.beforeWrite();
-    if (
-      expectedSuccessAt !== undefined &&
-      this.feed(id)?.last_success_at !== expectedSuccessAt
-    )
-      return;
-    typedRun(
-      this.db,
-      dbSql
-        .updateTable("indexer_feeds")
-        .set({
-          last_polled_at: now,
-          last_error: failure.message,
-          retry_at:
-            failure.retryAt === null
-              ? null
-              : new Date(failure.retryAt).toISOString(),
-          updated_at: now,
-        })
-        .where("id", "=", id),
-    );
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      if (
+        expectedSuccessAt !== undefined &&
+        this.feed(id)?.last_success_at !== expectedSuccessAt
+      )
+        return;
+      typedRun(
+        this.db,
+        dbSql
+          .updateTable("indexer_feeds")
+          .set({
+            last_polled_at: now,
+            last_error: failure.message,
+            retry_at:
+              failure.retryAt === null
+                ? null
+                : new Date(failure.retryAt).toISOString(),
+            updated_at: now,
+          })
+          .where("id", "=", id),
+      );
+    });
   }
   considered(
     releaseId: number,
@@ -492,19 +500,20 @@ export class ReleaseInboxRepo {
     note: string,
     sourceJobId = jobId,
   ) {
-    this.beforeWrite();
-    typedRun(
-      this.db,
-      dbSql.insertInto("release_considerations").values({
-        release_id: releaseId,
-        target_kind: kind,
-        target_id: targetId,
-        target_revision: revision,
-        job_id: jobId,
-        source_job_id: sourceJobId,
-        decision_note: note,
-        created_at: new Date().toISOString(),
-      }),
-    );
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      typedRun(
+        this.db,
+        dbSql.insertInto("release_considerations").values({
+          release_id: releaseId,
+          target_kind: kind,
+          target_id: targetId,
+          target_revision: revision,
+          job_id: jobId,
+          source_job_id: sourceJobId,
+          decision_note: note,
+          created_at: new Date().toISOString(),
+        }),
+      );
+    });
   }
 }

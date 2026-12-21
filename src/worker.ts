@@ -3,14 +3,40 @@ import { startOperationWorker } from "./worker/operations";
 import { log as workerLog } from "@podible/application/capabilities";
 import { type WorkerContext } from "./worker/context";
 import { activeFormats } from "./media/formats";
-import { randomUUID, createHash } from "node:crypto";
-import { INDEXER_FEED_INTERVAL_MS } from "@podible/application/providers";
-import { RETENTION_PRESSURE_INTERVAL_MS } from "./media/retention-policy-types";
-import { STEWARDSHIP_INTERVAL_MS } from "./media/torrent-stewardship-types";
+import { createHash } from "node:crypto";
+import { scheduleTick, periodicPrefix, type Schedule } from "./application/periodic";
+import type { JobName } from "./job-types";
 import { hasTorrentStewardshipBindings } from "./media/torrent-stewardship";
 import { queuePeriodicJob } from "./worker/periodic";
 import { startNotificationDelivery } from "./notifications/delivery";
 
+function bindSchedule(ctx: WorkerContext): Schedule {
+  const { repo } = ctx;
+  const { movies: { seerr, shadow, tmdbAccessToken }, tv, prowlarr, torznab } = ctx.getSettings();
+  return {
+    enqueue({ type, idempotencyKey, maxAttempts }) {
+      if (!periodicPrefix({ type, dedupe_key: idempotencyKey, payload_json: null, book_id: null, release_id: null }))
+        throw new Error("Not a periodic observation");
+      queuePeriodicJob(repo, { type, idempotencyKey, maxAttempts });
+    },
+    hasBooks: () => repo.catalog.hasBooks(),
+    hasMovies: () => repo.movies.hasTargets(),
+    hasTv: () => repo.tv.hasTargets(),
+    hasStewardshipBindings: () => hasTorrentStewardshipBindings(repo),
+    hasPendingAnnounce: () => Boolean(repo.trackerAnnounces.pendingProvider()),
+    hasPublications: () => repo.retention.hasPublications(),
+    hasNativeSeasons: () => repo.tv.requests().some(request =>
+      !request.withdrawn_at && request.request_key.startsWith("native-seasons:")),
+    hasActiveFormats: () => activeFormats(repo).length > 0,
+    feedIdentity: () => createHash("sha256").update(JSON.stringify([prowlarr, torznab])).digest("hex"),
+    recent: Boolean(ctx.itemServices?.recent),
+    feedsConfigured: Boolean(prowlarr.url || torznab.length),
+    seerr: seerr.url && seerr.apiKey ? { url: seerr.url, minutes: seerr.pollIntervalMinutes } : null,
+    shadowMinutes: shadow.enabled ? shadow.pollIntervalMinutes : null,
+    tv: { sonarr: Boolean(tv.sonarrUrl && tv.sonarrApiKey), catalog: Boolean(tmdbAccessToken.trim()),
+      managed: Boolean(tv.managedRoot && tv.plexSectionId && tv.plexViewPath), minutes: tv.pollIntervalMinutes },
+  };
+}
 
 /** Periodic work and secondary operations share a single scheduler lifecycle. */
 export async function runWorker(
@@ -25,99 +51,10 @@ export async function runWorker(
   const stopNotifications = startNotificationDelivery(ctx.repo.notifications.delivery, message => workerLog(ctx, message));
   const stopOperations = startOperationWorker(ctx, message => workerLog(ctx, message), options.draining);
   try {
-    const schedule = (input: Parameters<typeof ctx.repo.createJob>[0]) => {
-      if (!options.draining?.()) queuePeriodicJob(ctx.repo, input);
-    };
-    const boot = randomUUID();
-    let nextMovieMaintenance = 0;
-    let nextBookMaintenance = 0;
-    let nextShadowSync = 0;
-    let nextSeerrSync = 0;
-    let nextFeedSync = 0;
-    let nextTvSync = 0;
-    let nextTvMaintenance = 0;
-    let nextRetention = 0;
-    let nextStewardship = 0;
+    const next = new Map<JobName, number>();
     while (!ctx.shouldStop?.()) {
       try {
-        if (Date.now() >= nextStewardship) {
-          if (hasTorrentStewardshipBindings(ctx.repo) || ctx.repo.trackerAnnounces.pendingProvider()) schedule({
-              type: "torrent_stewardship_collect",
-              idempotencyKey: `torrent-stewardship:${Math.floor(Date.now() / STEWARDSHIP_INTERVAL_MS)}`,
-              maxAttempts: 3,
-            });
-          nextStewardship = Date.now() + STEWARDSHIP_INTERVAL_MS;
-        }
-        if (ctx.repo.catalog.hasBooks() && Date.now() >= nextBookMaintenance) {
-          schedule({
-            type: "reconcile",
-            idempotencyKey: `book-maintenance:${boot}:${Math.floor(Date.now() / 3_600_000)}`,
-            maxAttempts: 2,
-          });
-          nextBookMaintenance = Date.now() + 3_600_000;
-        }
-        const prowlarr = ctx.getSettings().prowlarr;
-        const feedSettings = ctx.getSettings();
-        if ((ctx.itemServices?.recent || ((prowlarr.url || feedSettings.torznab.length) &&
-            activeFormats(ctx.repo).length)) && Date.now() >= nextFeedSync) {
-          const key = createHash("sha256").update(JSON.stringify([prowlarr, feedSettings.torznab])).digest("hex");
-          schedule({
-            type: "indexer_feed_sync",
-            idempotencyKey: "indexer-feeds:" + key + ":" + Math.floor(Date.now() / INDEXER_FEED_INTERVAL_MS),
-            maxAttempts: 3,
-          });
-          nextFeedSync = Date.now() + INDEXER_FEED_INTERVAL_MS;
-        }
-        const seerr = ctx.getSettings().movies.seerr;
-        if (seerr.url && seerr.apiKey && Date.now() >= nextSeerrSync) {
-          schedule({ type: "movie_dual_write_sync", idempotencyKey: `movie-seerr:${seerr.url}:${Math.floor(Date.now()/(seerr.pollIntervalMinutes*60_000))}`, maxAttempts: 3 });
-          nextSeerrSync = Date.now() + seerr.pollIntervalMinutes * 60_000;
-        }
-        const shadow = ctx.getSettings().movies.shadow;
-        const tv = ctx.getSettings().tv;
-        if (Date.now() >= nextTvSync) {
-          const sonarrConfigured = Boolean(tv.sonarrUrl && tv.sonarrApiKey);
-          const nativeConfigured = Boolean(ctx.getSettings().movies.tmdbAccessToken.trim()) &&
-            ctx.repo.tv.requests().some((request) => !request.withdrawn_at && request.request_key.startsWith("native-seasons:"));
-          const slot = Math.floor(Date.now() / (tv.pollIntervalMinutes * 60_000));
-          if (sonarrConfigured)
-            schedule({ type: "tv_shadow_sync", idempotencyKey: `tv-shadow:${slot}`, maxAttempts: 3 });
-          const seerrConfigured = Boolean(sonarrConfigured && seerr.url && seerr.apiKey && tv.managedRoot && tv.plexSectionId && tv.plexViewPath);
-          if (seerrConfigured || nativeConfigured)
-            schedule({ type: "tv_sync", idempotencyKey: seerrConfigured ? `tv-seerr:${seerr.url}:${slot}` : `tv-native:${slot}`, maxAttempts: 3 });
-          if (sonarrConfigured || nativeConfigured) nextTvSync = Date.now() + tv.pollIntervalMinutes * 60_000;
-        }
-        if (ctx.repo.tv.hasTargets() && tv.managedRoot && tv.plexSectionId && tv.plexViewPath && Date.now() >= nextTvMaintenance) {
-          schedule({ type: "tv_reconcile", idempotencyKey: `tv-maintenance:${boot}:${Math.floor(Date.now() / 3_600_000)}`, maxAttempts: 2 });
-          nextTvMaintenance = Date.now() + 3_600_000;
-        }
-        if (shadow.enabled && Date.now() >= nextShadowSync) {
-          schedule({
-            type: "movie_shadow_sync",
-            idempotencyKey: `movie-shadow-sync:${Math.floor(Date.now() / (shadow.pollIntervalMinutes * 60_000))}`,
-            maxAttempts: 3,
-          });
-          nextShadowSync = Date.now() + shadow.pollIntervalMinutes * 60_000;
-        }
-        if (
-          ctx.repo.movies.hasTargets() &&
-          Date.now() >= nextMovieMaintenance
-        ) {
-          schedule({
-            type: "movie_reconcile",
-            idempotencyKey: `movie-maintenance:${boot}:${Math.floor(Date.now() / 3_600_000)}`,
-            maxAttempts: 2,
-          });
-          nextMovieMaintenance = Date.now() + 3_600_000;
-        }
-        const now = Date.now();
-        if (now >= nextRetention) {
-          const slot = Math.floor(now / RETENTION_PRESSURE_INTERVAL_MS);
-          if (ctx.repo.retention.hasPublications()) schedule({
-            type: "retention_cleanup", idempotencyKey: `retention-pressure:${slot}`, maxAttempts: 3,
-          });
-          nextRetention = (slot + 1) * RETENTION_PRESSURE_INTERVAL_MS;
-        }
+        if (!options.draining?.()) scheduleTick(bindSchedule(ctx), next, Date.now());
         await runtime.reconcile();
       } catch (error) {
         workerLog(

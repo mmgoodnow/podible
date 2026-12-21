@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import { createOrReuseBookFromOpenLibrary } from "../library/create";
+import { bindLibraryRefresh, refreshLibrary, type LibraryRefreshStore } from "../application/library-refresh";
 import { getBookTranscriptStatus, requestBookTranscription } from "../library/chapter-analysis";
 import { hydrateBookFromOpenLibrary } from "../library/hydration";
 import { searchOpenLibraryAuthor, searchOpenLibrarySeries } from "../library/openlibrary";
@@ -483,11 +484,9 @@ export const libraryRouter = defineRouter({
     summary: "Queue full library filesystem refresh scan.",
     paramsSchema: emptyParamsSchema,
     resultSchema: jobIdResultSchema,
-    async handler(ctx: RpcContext<Access<"createJob">>) {
-      const job = ctx.repo.createJob({
-        type: "full_library_refresh",
-      });
-      return { jobId: job.id };
+    async handler(ctx: RpcContext<LibraryRefreshStore>) {
+      const { jobId } = refreshLibrary(bindLibraryRefresh(ctx.repo));
+      return { jobId };
     },
   }),
 

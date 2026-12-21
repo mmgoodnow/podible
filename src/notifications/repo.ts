@@ -81,6 +81,8 @@ export class NotificationsRepo {
   }
 
   private consumeWatches(remove: string[], updates: WatchUpdate[], now: string) {
+    if (!this.db.inTransaction) throw new Error("Watch updates require the publication transaction");
+    this.beforeWrite();
     if (remove.length) typedRun(this.db, dbSql.deleteFrom("app_state").where(sql<boolean>`key IN (SELECT value FROM json_each(${JSON.stringify(remove)}))`));
     if (updates.length) typedRun(this.db, sql`UPDATE app_state AS s SET value_json=json_extract(changes.value,'$.watch'),updated_at=${now}
       FROM json_each(${JSON.stringify(updates)}) AS changes WHERE s.key=json_extract(changes.value,'$.key')`);

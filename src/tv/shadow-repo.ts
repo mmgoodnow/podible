@@ -32,23 +32,25 @@ export class TvShadowRepo {
     });
   }
   attachJob(id: number, jobId: number) {
-    this.beforeWrite();
-    const job = this.getJob(jobId);
-    if (job?.type !== "tv_shadow_evaluate" || JSON.parse(job.payload_json ?? "{}").caseId !== id)
-      throw new Error("TV shadow job does not own this case");
-    const changed = typedRun(this.db, dbSql.updateTable("tv_shadow_cases").set({ job_id: jobId }).where("id", "=", id)
-      .where(eb => eb.or([eb("job_id", "is", null), eb("job_id", "=", jobId)]))).changes;
-    if (!changed) throw new Error("TV shadow case already has a different execution");
+    this.transaction(() => {
+      const job = this.getJob(jobId);
+      if (job?.type !== "tv_shadow_evaluate" || JSON.parse(job.payload_json ?? "{}").caseId !== id)
+        throw new Error("TV shadow job does not own this case");
+      const changed = typedRun(this.db, dbSql.updateTable("tv_shadow_cases").set({ job_id: jobId }).where("id", "=", id)
+        .where(eb => eb.or([eb("job_id", "is", null), eb("job_id", "=", jobId)]))).changes;
+      if (!changed) throw new Error("TV shadow case already has a different execution");
+    });
   }
   finish(id: number, jobId: number, raw: TvShadowResult) {
     const result = JSON.stringify(tvShadowResultSchema.parse(raw));
-    this.beforeWrite();
-    const changed = typedRun(this.db, dbSql.updateTable("tv_shadow_cases").set({ result_json: result })
-      .where("id", "=", id).where("job_id", "=", jobId).where("result_json", "is", null)).changes;
-    if (!changed) {
-      const row = typedGet(this.db, dbSql.selectFrom("tv_shadow_cases").select("result_json").where("id", "=", id).where("job_id", "=", jobId));
-      if (row?.result_json !== result) throw new Error("TV shadow result is immutable or execution changed");
-    }
+    this.transaction(() => {
+      const changed = typedRun(this.db, dbSql.updateTable("tv_shadow_cases").set({ result_json: result })
+        .where("id", "=", id).where("job_id", "=", jobId).where("result_json", "is", null)).changes;
+      if (!changed) {
+        const row = typedGet(this.db, dbSql.selectFrom("tv_shadow_cases").select("result_json").where("id", "=", id).where("job_id", "=", jobId));
+        if (row?.result_json !== result) throw new Error("TV shadow result is immutable or execution changed");
+      }
+    });
   }
   get(id: number): TvShadowCase | null {
     const row = typedGet(this.db, dbSql.selectFrom("tv_shadow_cases").selectAll().where("id", "=", id));

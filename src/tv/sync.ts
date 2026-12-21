@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
-import { seerrDemand, seerrInstance } from "../media/seerr";
-import { ensurePresentIntent } from "../media/retention-service";
+import { seerrInstance } from "../media/seerr";
 import type { Stores, Settings } from "../runtime/capabilities";
 import { assertActive, log, type LogSink } from "@podible/application/capabilities";
 import { providerStep, type ProviderContext } from "@podible/application/providers";
+import { admitTvDemand, seerrScope } from "./admission";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
 import { SonarrCatalog, MissingSonarrSeries } from "./sonarr";
 import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
@@ -30,7 +30,6 @@ export const tvSyncPayloadSchema = z.object({
 }).strict();
 const feedSchema = z.object({ baselineId: z.number().int().nonnegative(), cursor: z.string().datetime() });
 const legacyOriginSourceSchema = z.object({ episodeLimit: z.number() });
-const savedRequestVariantSchema = z.object({ request: z.object({ is4k: z.boolean() }) });
 export function tvSeerrFeedKey(instance: string) { return `tv-seerr-feed:${instance}`; }
 export function tvSeerrMappingKey(instance: string) { return `tv-seerr-season-mapping:${instance}`; }
 export const tvSeerrMappingIssueSchema = z.object({
@@ -254,42 +253,14 @@ export async function syncTvRequests(ctx: Context, job: JobRow,
     const selected = catalog.episodes.filter((episode) => selectedKeys ? selectedKeys.includes(episode.key) : episode.numbering.some((number) =>
       number.scheme === "tvdb:aired" && number.season !== null && seasons.has(number.season)));
     if (!selected.length) throw new Error(`Seerr request ${request.id} has no explicitly mapped episodes in its approved seasons`);
-    const origins = ctx.repo.tv.origins(instance, request.id);
-    // Approval selects complete provider seasons, including future episodes, before work projection.
-    const wantedKeys = new Set(selected.map((episode) => episode.key));
-    const previousKeys = origins.flatMap((origin) => ctx.repo.tv.requestedEpisodes(origin.requestId).map((episode) => episode.key));
-    if (previousKeys.some((key) => !wantedKeys.has(key)))
-      throw new Error("Previously selected TV episodes no longer map to the approved seasons; retaining the existing scope");
+    const wanted = new Set(selected.map(episode => episode.key));
+    if (catalog.anime) seerrScope(ctx.repo.tv, instance, request.id, wanted);
     const projection = catalog.anime ? await services.enrich(catalog) : { entries: [catalog], warnings: [] };
-    ctx.repo.transaction(() => {
-      active();
-      const {user,policy:defaultPolicy} = seerrDemand(ctx.repo.identity,instance,request,settings.movies.qualityPolicy);
-      const covered = new Set<string>();
-      for (const entry of projection.entries) {
-        const episodeKeys = entry.episodes.filter((episode) => wantedKeys.has(episode.key)).map((episode) => episode.key);
-        if (!episodeKeys.length) continue;
-        for (const key of episodeKeys) { if (covered.has(key)) throw new Error("Anime projection assigned an episode to multiple works"); covered.add(key); }
-        const oldOrigin = ctx.repo.tv.origins(instance, request.id).find((origin) => ctx.repo.tv.entry(origin.entryId)?.key === entry.key);
-        const savedVariant = savedRequestVariantSchema.safeParse(oldOrigin?.source);
-        if (savedVariant.success && savedVariant.data.request.is4k !== request.is4k)
-          throw new Error("Seerr changed the resolution variant of a saved TV request");
-        // A metadata refresh can expand a request, but changing defaults must not move it to another target.
-        const savedTarget = oldOrigin && ctx.repo.tv.target(ctx.repo.tv.requestById(oldOrigin.requestId)!.target_id);
-        const policy = savedTarget ? JSON.parse(savedTarget.policy_json) : defaultPolicy;
-        const previouslyAired = new Set(oldOrigin ? ctx.repo.tv.requestedEpisodes(oldOrigin.requestId)
-          .filter((episode) => episode.airDate && Date.parse(episode.airDate) <= Date.now()).map((episode) => episode.id) : []);
-        const native = ctx.repo.tv.requestApproved({ userId: user.id, entry, policy, episodeKeys,
-          origin: { instance, externalRequestId: request.id, source: { request, warnings: projection.warnings } } });
-        // Replaying an origin is not a new user re-request after intentional eviction.
-        if (!origins.length && !input.backfillRequestIds) ctx.repo.tvRetention.restoreDemand(native.targetId, native.episodeIds);
-        const key = { namespace: "tv-target", id: String(native.targetId) };
-        if (!ctx.repo.retention.get(key)) ensurePresentIntent(ctx.repo, key, "Approved Seerr TV request");
-        if (ctx.repo.retention.get(key)?.desiredPresence === "evicted") continue;
-        if (ctx.repo.tv.missingEpisodes(native.requestId).some((episode) => !previouslyAired.has(episode.id) && episode.airDate && Date.parse(episode.airDate) <= Date.now()))
-          ctx.repo.admit({kind:"tv",requestId:native.requestId,reason:"initial",seasons:true});
-      }
-      if (covered.size !== wantedKeys.size) throw new Error("Anime projection lost requested episode identities");
-      active(); ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id));
+    admitTvDemand({
+      source: "seerr", repo: ctx.repo, instance, request, projection, wanted,
+      backfill: !!input.backfillRequestIds, assertActive: active,
+      clearMappingIssue: () => ctx.repo.setJsonState(tvSeerrMappingKey(instance),
+        tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id)),
     });
   }
   if (changed) {

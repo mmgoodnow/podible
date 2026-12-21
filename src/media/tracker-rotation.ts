@@ -1,5 +1,6 @@
 import { dbSql, sql, typedAll, typedGet, typedRun, typedIterate } from "@podible/database";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { torrentRecords } from "../db/lifecycle/transfers";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -148,11 +149,13 @@ export async function rotateTrackerAnnounces(input: {
     if (!belongs(urls(previous), announceDigest(renderTiers(effectiveTiers(previous))))) { result.skippedCache++; continue; }
     if (result.cached >= (input.maxWrites ?? Infinity)) return { ...result, remaining: true };
     if (apply) {
-      assertDonorUnchanged();
-      if (typedRun(db, dbSql.updateTable("torrent_cache").set({ torrent_bytes: rewriteTorrentAnnounces(row.torrent_bytes, announces) })
-        .where("key", "=", row.key).where("provider", "=", provider)
-        .where("torrent_bytes", "=", row.torrent_bytes).where("updated_at", "=", row.updated_at)).changes !== 1)
-        throw new TrackerRotationError("Cached metainfo changed during rotation; preview again");
+      const torrent_bytes = rewriteTorrentAnnounces(row.torrent_bytes, announces);
+      immediateTransaction(db, assertDonorUnchanged, () => {
+        if (typedRun(db, dbSql.updateTable("torrent_cache").set({ torrent_bytes })
+          .where("key", "=", row.key).where("provider", "=", provider)
+          .where("torrent_bytes", "=", row.torrent_bytes).where("updated_at", "=", row.updated_at)).changes !== 1)
+          throw new TrackerRotationError("Cached metainfo changed during rotation; preview again");
+      });
     }
     result.cached++;
   }

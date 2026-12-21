@@ -181,7 +181,7 @@ test("Seerr extends the original TV demand without renewing a withdrawn request"
   try {
     const { repo, user, fixture, rpc, seasonIds, checkDemand } = setup(db, "");
     const entry = fixture.entry();
-    const approve = (key: string) => repo.tv.requestApproved({
+    const approve = (key: string) => repo.tv.recordSelection({
       userId: user.id, entry, policy: repo.getSettings().movies.qualityPolicy, episodeKeys: [key],
       origin: { instance: "fixture", externalRequestId: 42, source: { key } },
     });

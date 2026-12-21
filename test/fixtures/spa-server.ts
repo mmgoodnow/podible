@@ -173,7 +173,7 @@ if (process.env.TV_FIXTURE) {
       numbering: [{ scheme: "tvdb:aired", season: 2, episode: n, absolute: null, source: "fixture:sonarr:aired" },
         { scheme: "anidb", season: 1, episode: n, absolute: n, source: "fixture:explicit-anime-map" }] })),
   };
-  const native = repo.tv.requestApproved({ userId: owner.id, entry: catalog, policy: settings.movies.qualityPolicy,
+  const native = repo.tv.recordSelection({ userId: owner.id, entry: catalog, policy: settings.movies.qualityPolicy,
     episodeKeys: catalog.episodes.map((episode) => episode.key), origin: { instance, externalRequestId: 726, source: { fixture: true } } });
   if (process.env.TV_SEARCH_FIXTURE) {
     const missingCatalog: TvCatalogEntry = { ...catalog, key: "tvdb:200", tvdbId: 200, title: "Fixture with gaps", relations: [],

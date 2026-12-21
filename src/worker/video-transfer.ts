@@ -147,14 +147,18 @@ function videoTransfer(run: MovieRun | TvRun, input: {
       emit(`${attempt}:nuked-metainfo`, "replacing", "Torrent was previously rejected; trying another release");
       return new RejectedRelease("blocked", key, infoHash);
     }
-    if (metadata.size > (settings.maximumReleaseBytes ?? Infinity)) {
-      emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; trying another release");
+    const oversize = metadata.size > (settings.maximumReleaseBytes ?? Infinity);
+    const reportOversize = () => emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; trying another release");
+    if (oversize && !("cache" in release)) {
+      reportOversize();
       return new RejectedRelease("oversize", key, infoHash);
     }
     const policy = await checkpoint(metadata);
     if (policy === "done" || policy instanceof RejectedRelease) return policy;
     return attachDownload(ctx, {
       ...transfer, attempt, offerKey: key, metainfo, metadata,
+      // A stricter limit stops a new send, not settlement of an earlier one.
+      oversize,
       pinned: "cache" in release ? release.location : undefined, requireReuse: policy.requireReuse,
       checkStorage: () => assertVideoStorage(ctx.repo, contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(provider, metainfo),
@@ -172,6 +176,7 @@ function videoTransfer(run: MovieRun | TvRun, input: {
       }
       return {...release,...binding,metadata};
     }, failure => {
+      if (failure.reason === "oversize") reportOversize();
       if (failure.reason === "reuse")
         emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
       if (failure.reason === "capacity" && failure.detail)
@@ -348,7 +353,8 @@ async function packRegistration(run: TvRun, release: Extract<PackRelease, { kind
     } : undefined,
     pin(location, cache) {
       if (location.rootId !== "tv") throw new Error("Invalid TV registration root");
-      inspections.beforeAdd({ ...base, clientId: services.client.id, location: { ...location, rootId: "tv" }, offer, cache });
+      inspections.beforeAdd({ ...base, configuration: run.registration, clientId: services.client.id,
+        location: { ...location, rootId: "tv" }, offer, cache });
     },
     bind(ref, location, downloadId, shared) {
       const proof = tvSourceSchema.safeParse(packProof(offer, ref, location, metadata));

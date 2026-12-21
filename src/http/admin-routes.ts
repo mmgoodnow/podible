@@ -1,11 +1,15 @@
 import { Hono } from "hono";
 
-import type { Access } from "../runtime/store-ports";
+import { bindPlexSelection, selectPlexServer, type PlexSelectionStore } from "../application/plex-selection";
+import { validMutationOrigin } from "../rpc/framework";
 import { requireAdminSession, type HttpEnv } from "./middleware";
 import { formString } from "./route-helpers";
 import type { BuildInfo } from "../build-info";
+import type { LibraryRefreshStore } from "../application/library-refresh";
+import { refreshAction } from "./activity-routes";
 
-export function createAdminRoutes(repo: Access<"getSettings" | "updateSettings" | "createJob">, _startTime: number, _buildInfo: BuildInfo | null): Hono<HttpEnv> {
+export function createAdminRoutes(repo: { readonly settings: PlexSelectionStore } & LibraryRefreshStore,
+  _startTime: number, _buildInfo: BuildInfo | null): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
 
   app.use("*", async (c, next) => {
@@ -21,32 +25,20 @@ export function createAdminRoutes(repo: Access<"getSettings" | "updateSettings" 
   }
 
   app.post("/plex/select", requireAdminSession, async (c) => {
-    const settings = repo.getSettings();
-    if (settings.auth.mode !== "plex") {
-      return c.text("Forbidden", 403);
-    }
+    if (!validMutationOrigin(c.req.raw)) return c.text("Forbidden", 403);
+    const access = bindPlexSelection(repo.settings);
     const body = await c.req.parseBody();
     const machineId = formString(body, "machineId").trim();
     if (!machineId) {
       return c.redirect("/settings?plex_error=Missing%20machine%20id", 303);
     }
-    repo.updateSettings({
-      ...settings,
-      auth: {
-        ...settings.auth,
-        plex: {
-          ...settings.auth.plex,
-          machineId,
-        },
-      },
-    });
+    const result = await selectPlexServer(access, machineId);
+    if (result.status !== "selected")
+      return c.redirect("/settings?plex_error=Reload%20Plex%20server%20discovery", 303);
     return c.redirect("/settings?plex_notice=Selected%20server.", 303);
   });
 
-  app.post("/refresh", requireAdminSession, (c) => {
-    const job = repo.createJob({ type: "full_library_refresh" });
-    return c.redirect(`/ops?notice=${encodeURIComponent(`Queued library refresh job ${job.id}.`)}`, 303);
-  });
+  app.post("/refresh", requireAdminSession, refreshAction(repo));
 
   return app;
 }

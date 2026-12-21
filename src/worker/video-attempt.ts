@@ -132,6 +132,7 @@ export async function prepareTv(ctx: VideoTask & Stores<"tv" | "getJobStatuses" 
   // A sibling batch increments the series revision when it publishes. Pin
   // policy and request identity, then recheck the exact episodes below.
   const expected = verifying?.promotion ?? scope();
+  const registration = scope("add");
   // A changed approval must reach the promotion guard to undo staged links,
   // but only on the original filesystem and server. Never pin credentials.
   const destination = promotion ? createHash("sha256").update(JSON.stringify([
@@ -139,7 +140,8 @@ export async function prepareTv(ctx: VideoTask & Stores<"tv" | "getJobStatuses" 
   ])).digest("hex") : expected;
   if (verifying && (verifying.configuration !== destination || !!verifying.promotion !== !!promotion))
     throw new Error("Pending TV publication changed identity");
-  if (resumed && (resumed.acquisitionId !== acquisition.id || resumed.configuration !== expected ||
+  if (resumed && (resumed.acquisitionId !== acquisition.id ||
+      (resumed.configuration !== expected && (!adding || resumed.configuration !== registration)) ||
       (promotion && resumed.revision !== target.revision)))
     throw new Error("TV configuration or request changed while inspecting");
   const { active, emit, startReview } = videoExecution(ctx, job, "tv", attempt, repo, () => {
@@ -198,7 +200,7 @@ export async function prepareTv(ctx: VideoTask & Stores<"tv" | "getJobStatuses" 
     episodeKey:(id:number)=>`tv:${target.id}:${id}`,
     subject:acquisitionSubject(tvFamily,entry.id,{targetId:target.id,episodeIds:snapshot.episodeIds},promotion ? "upgrade" : "initial",active),
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
-    promotion, settings, roots, expected, destination, resumeInspection, pending, adding, resumed, active,
+    promotion, settings, roots, expected, registration, destination, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, verifyRoster,
     get retained() { return retained; },
     stopPromotion(reason:string) { retained = reason; return "done" as const; },

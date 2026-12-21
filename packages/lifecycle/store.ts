@@ -73,7 +73,8 @@ const sourceFiles = z.array(z.string()).min(1);
 /** All commands run after, never across, external I/O. Staging records exactly
  * what must be verified. Only activation can replace a current publication. */
 export class LifecycleStore {
-  constructor(private db: Database, private now = () => new Date().toISOString()) {
+  constructor(private db: Database, private now = () => new Date().toISOString(),
+    private readonly beforeWrite: () => void = () => {}) {
     if (!db.query<{foreign_keys:number}, []>("PRAGMA foreign_keys").get()?.foreign_keys) throw new Error("Foreign keys are required");
   }
 
@@ -81,7 +82,10 @@ export class LifecycleStore {
     for (const id of items) typedRun(this.db, dbSql.insertInto("lifecycle_events").values({ item_id: id, event, reference, occurred_at: at }));
   }
   private transaction<T>(fn: (at: string) => T) {
-    return this.db.transaction(() => fn(this.now())).immediate();
+    return this.db.transaction(() => {
+      this.beforeWrite();
+      return fn(this.now());
+    }).immediate();
   }
 
   // Forget catalog history only after the caller has retired outstanding work.
@@ -115,13 +119,12 @@ export class LifecycleStore {
   // Range requests are not plays. Sample at most once per ten minutes per
   // version, counting distinct UTC days without retaining reader identities.
   accessed(item: string, version: string) {
-    const at = this.now();
-    typedRun(this.db, sql`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+    this.transaction(at => typedRun(this.db, sql`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
       SELECT item_id,'accessed',version_id,${at} FROM lifecycle_version_items
       WHERE item_id=${item} AND version_id=${version} AND NOT EXISTS (
         SELECT 1 FROM lifecycle_events WHERE item_id=${item} AND event='accessed'
           AND reference=${version} AND occurred_at>${new Date(Date.parse(at)-600_000).toISOString()} AND occurred_at>=substr(${at},1,10)
-      )`);
+      )`));
   }
 
   usage(item: string, version: string) {
@@ -136,7 +139,7 @@ export class LifecycleStore {
   }
 
   request(input: Request) {
-    new DemandStore(this.db).submit({ ...input, source:"direct", mode:"new" },this.now());
+    this.transaction(at => new DemandStore(this.db).submit({ ...input, source:"direct", mode:"new" },at));
   }
 
   withdraw(requestId: string, userId: number) {

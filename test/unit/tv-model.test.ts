@@ -161,19 +161,19 @@ test("Seerr origins fan out to logical anime entries and merge newly approved st
   try {
     const origin = { instance: "https://seerr.example", externalRequestId: 7, source: { seasons: [1, 2] } };
     const input = { userId: ctx.users[0]!, entry: catalog("anidb:1"), policy, episodeKeys: ["tvdb:1001"], origin };
-    const a = ctx.repo.requestApproved(input);
-    const b = ctx.repo.requestApproved({ ...input, entry: catalog("anidb:2", ["tvdb:2001"]), episodeKeys: ["tvdb:2001"] });
+    const a = ctx.repo.recordSelection(input);
+    const b = ctx.repo.recordSelection({ ...input, entry: catalog("anidb:2", ["tvdb:2001"]), episodeKeys: ["tvdb:2001"] });
     expect(a.requestId).not.toBe(b.requestId);
     expect(a.targetId).not.toBe(b.targetId);
     expect(ctx.repo.origins(origin.instance, 7)).toHaveLength(2);
     expect(() => ctx.repo.origin(origin.instance, 7)).toThrow("multiple entries");
     expect(ctx.repo.origin(origin.instance, 7, a.entryId)!.requestId).toBe(a.requestId);
-    expect(ctx.repo.requestApproved(input)).toEqual(a);
-    expect(ctx.repo.requestApproved({ ...input, entry: catalog("anidb:2", ["tvdb:2001"]), episodeKeys: ["tvdb:2001"] })).toEqual(b);
-    const expanded = ctx.repo.requestApproved({ ...input, episodeKeys: ["tvdb:1001", "tvdb:1002"] });
+    expect(ctx.repo.recordSelection(input)).toEqual(a);
+    expect(ctx.repo.recordSelection({ ...input, entry: catalog("anidb:2", ["tvdb:2001"]), episodeKeys: ["tvdb:2001"] })).toEqual(b);
+    const expanded = ctx.repo.recordSelection({ ...input, episodeKeys: ["tvdb:1001", "tvdb:1002"] });
     expect(expanded.requestId).toBe(a.requestId);
     expect(expanded.episodeIds).toHaveLength(2);
-    expect(ctx.repo.requestApproved(input).episodeIds).toEqual(expanded.episodeIds);
+    expect(ctx.repo.recordSelection(input).episodeIds).toEqual(expanded.episodeIds);
     expect(ctx.repo.requests()).toHaveLength(2);
     expect(ctx.repo.events(a.targetId)).toHaveLength(1);
   } finally { ctx.db.close(); }
@@ -184,10 +184,10 @@ test("origin instance and local principal scope prevent request hijacking but al
   try {
     const input = { userId: ctx.users[0]!, entry: catalog(), policy, episodeKeys: ["tvdb:1001"],
       origin: { instance: "seerr-a", externalRequestId: 3, source: { approved: true } } };
-    const a = ctx.repo.requestApproved(input);
-    expect(() => ctx.repo.requestApproved({ ...input, userId: ctx.users[1]! })).toThrow("principal");
-    expect(() => ctx.repo.requestApproved({ ...input, policy: { minimumHeight: 1080 } })).toThrow("policy");
-    const b = ctx.repo.requestApproved({ ...input, origin: { ...input.origin, instance: "seerr-b" } });
+    const a = ctx.repo.recordSelection(input);
+    expect(() => ctx.repo.recordSelection({ ...input, userId: ctx.users[1]! })).toThrow("principal");
+    expect(() => ctx.repo.recordSelection({ ...input, policy: { minimumHeight: 1080 } })).toThrow("policy");
+    const b = ctx.repo.recordSelection({ ...input, origin: { ...input.origin, instance: "seerr-b" } });
     expect(b.targetId).toBe(a.targetId);
     expect(b.requestId).not.toBe(a.requestId);
     expect(ctx.repo.canAccessTarget(ctx.users[1]!, a.targetId)).toBe(false);

@@ -1,5 +1,6 @@
 import { dbSql, sql, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { infoHashFromTorrentBytes, rewriteTorrentAnnounces } from "./torrent";
 import { rotateTrackerAnnounces, TrackerRotationError, usableAnnounces } from "./tracker-rotation";
 
@@ -18,6 +19,7 @@ export class TrackerAnnounceState {
   }
 
   private save(provider: string, state: Rotation) {
+    if (!this.db.inTransaction) throw new Error("Tracker evidence must commit with the cache write");
     this.beforeWrite();
     typedRun(this.db, dbSql.insertInto("app_state").values({
       key: prefix + provider, value_json: JSON.stringify(state), updated_at: new Date().toISOString(),
@@ -92,9 +94,9 @@ export class TrackerAnnounceState {
   }
 
   defer(provider: string) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.updateTable("app_state").set({ updated_at: new Date().toISOString() })
-      .where("key", "=", prefix + provider).where(sql<number>`json_extract(value_json,'$.pending')`, "=", 1));
+    immediateTransaction(this.db, this.beforeWrite, () =>
+      typedRun(this.db, dbSql.updateTable("app_state").set({ updated_at: new Date().toISOString() })
+        .where("key", "=", prefix + provider).where(sql<number>`json_extract(value_json,'$.pending')`, "=", 1)));
   }
 
   async reconcile(provider: string, options: Pick<Parameters<typeof rotateTrackerAnnounces>[0], "rpc" | "clientId" | "roots">) {
@@ -108,10 +110,11 @@ export class TrackerAnnounceState {
     };
     const result = await rotateTrackerAnnounces({ ...options, db: this.db, provider, apply: true, maxWrites: 20,
       confirmed: { donor: donor.row, digest: state.active, previous: state.previous, assertCurrent } });
-    assertCurrent();
-    typedRun(this.db, dbSql.updateTable("app_state").set({
-      value_json: sql<string>`json_set(value_json,'$.pending',json(${JSON.stringify(result.remaining)}))`, updated_at: new Date().toISOString(),
-    }).where("key", "=", prefix + provider).where(sql<string>`json_extract(value_json,'$.active')`, "=", state.active));
+    immediateTransaction(this.db, assertCurrent, () => {
+      typedRun(this.db, dbSql.updateTable("app_state").set({
+        value_json: sql<string>`json_set(value_json,'$.pending',json(${JSON.stringify(result.remaining)}))`, updated_at: new Date().toISOString(),
+      }).where("key", "=", prefix + provider).where(sql<string>`json_extract(value_json,'$.active')`, "=", state.active));
+    });
     return result;
   }
 }

@@ -16,10 +16,11 @@ export function fingerprint(plan: unknown) {
 }
 
 export class RankingStore {
-  constructor(private readonly db: Database) {}
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
 
   save(plan: { acquisitionId: string }) {
     if (!this.db.inTransaction) throw new Error("Ranking must be committed with its checkpoint");
+    this.beforeWrite();
     const id = fingerprint(plan);
     const inserted = typedRun(this.db, dbSql.insertInto("lifecycle_rankings")
       .values({ ranking_id: id, plan_json: JSON.stringify(plan) }).onConflict(oc => oc.column("ranking_id").doNothing()));

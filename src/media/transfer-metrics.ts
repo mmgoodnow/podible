@@ -3,6 +3,7 @@ import { publishedBooks } from "../db/lifecycle/book-editions";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { transferMetricsStatusSchema, transferMetricsStatusParamsSchema, type TransferMetricsStatus } from "./transfer-metrics-types";
@@ -73,16 +74,17 @@ export class TransferMetricsRepo {
     return row ? JSON.parse(row.snapshot_json) : null;
   }
   writeRecord(expected: MetricInventory, record: MetricRecord) {
-    this.beforeWrite();
-    const current = this.inventory(expected.id - 1, 1)[0];
-    if (!current || metricDigest(current) !== metricDigest(expected)) return;
-    const previous = this.record(record.id);
-    if (previous && previous.observedAt >= record.observedAt) return;
-    typedRun(this.db, dbSql.insertInto("transfer_metric_records").values({
-      torrent_id: record.id, binding_digest: metricDigest(expected), observed_at: record.observedAt, snapshot_json: JSON.stringify(record),
-    }).onConflict(oc => oc.column("torrent_id").doUpdateSet(eb => ({
-      binding_digest: eb.ref("excluded.binding_digest"), observed_at: eb.ref("excluded.observed_at"), snapshot_json: eb.ref("excluded.snapshot_json"),
-    }))));
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      const current = this.inventory(expected.id - 1, 1)[0];
+      if (!current || metricDigest(current) !== metricDigest(expected)) return;
+      const previous = this.record(record.id);
+      if (previous && previous.observedAt >= record.observedAt) return;
+      typedRun(this.db, dbSql.insertInto("transfer_metric_records").values({
+        torrent_id: record.id, binding_digest: metricDigest(expected), observed_at: record.observedAt, snapshot_json: JSON.stringify(record),
+      }).onConflict(oc => oc.column("torrent_id").doUpdateSet(eb => ({
+        binding_digest: eb.ref("excluded.binding_digest"), observed_at: eb.ref("excluded.observed_at"), snapshot_json: eb.ref("excluded.snapshot_json"),
+      }))));
+    });
   }
   receipts(): CrossSeedReceipt[] {
     return typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("value_json")).map(row => JSON.parse(row.value_json));
@@ -121,17 +123,21 @@ export class TransferMetricsRepo {
       ORDER BY targetId,media`);
   }
   learnMetainfo(bytes: Uint8Array, provider: string | null, now = new Date().toISOString(), downloadUrl?: string) {
-    this.learnTrackerEvidence(bytes, provider, now, downloadUrl, downloadUrl ? this.prowlarrUrl() : null);
+    immediateTransaction(this.db, this.beforeWrite, () =>
+      this.learnTrackerEvidence(bytes, provider, now, downloadUrl, downloadUrl ? this.prowlarrUrl() : null));
   }
   private learnTrackerEvidence(bytes: Uint8Array, provider: string | null, now: string, downloadUrl?: string, prowlarrUrl?: string | null) {
     if (!provider || !safeTrackerName(provider)) return;
     const { hosts, privateTorrent } = metainfoTrackerIdentity(bytes);
     const source = trackerSource(provider.trim(), downloadUrl, prowlarrUrl);
     // Private providers can publish backup announce aliases. Public multi-tracker lists are not identity evidence.
-    for (const host of hosts) this.inferTracker(host, privateTorrent || hosts.length === 1 ? provider : null, now, source);
+    for (const host of hosts) this.saveInference(host, privateTorrent || hosts.length === 1 ? provider : null, now, source);
   }
   /** Gradual local backfill; never downloads metainfo or scans the filesystem on a dashboard read. */
   learnCachedTrackers(now: string) {
+    immediateTransaction(this.db, this.beforeWrite, () => this.learnCachedPage(now));
+  }
+  private learnCachedPage(now: string) {
     const state = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", trackerCacheCursor));
     const after = state ? JSON.parse(state.value_json) as string | null : "";
     if (after === null) return;
@@ -148,7 +154,6 @@ export class TransferMetricsRepo {
       budget += row.size;
     }
     const next = processed < rows.length || rows.length === 100 ? last : null;
-    this.beforeWrite();
     this.saveState(trackerCacheCursor, next, now);
   }
   private saveState(key: string, value: unknown, now: string) {
@@ -159,8 +164,10 @@ export class TransferMetricsRepo {
     }))));
   }
   inferTracker(host: string, name: string | null, now: string, source?: string) {
+    immediateTransaction(this.db, this.beforeWrite, () => this.saveInference(host, name, now, source));
+  }
+  private saveInference(host: string, name: string | null, now: string, source?: string) {
     if (name !== null && !safeTrackerName(name)) return;
-    this.beforeWrite();
     host = normalizeTrackerHost(host);
     if (name === null) {
       typedRun(this.db, dbSql.insertInto("transfer_tracker_mappings").orIgnore().values({ hostname: host, inferred_name: null, updated_at: now }));
@@ -168,24 +175,22 @@ export class TransferMetricsRepo {
     }
     const label = name.trim(), id = source ?? trackerSource(label);
     const key = `transfer-metrics:tracker-sources:${host}`;
-    this.db.transaction(() => {
-      const saved = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key));
-      const evidence = saved ? JSON.parse(saved.value_json) as Record<string, { label: string; at: string }> : {};
-      const previous = evidence[id];
-      // Replaying older cache entries cannot undo a provider rename.
-      if (!previous || now > previous.at || (now === previous.at && label < previous.label)) {
-        evidence[id] = { label, at: now };
-        this.saveState(key, evidence, now);
-      }
-      const names = Object.values(evidence).sort((a, b) => b.at.localeCompare(a.at) || a.label.localeCompare(b.label));
-      const preferred = names[0]!.label;
-      const inferred = names.every(entry => entry.label.toLowerCase() === preferred.toLowerCase()) ? preferred : "";
-      typedRun(this.db, dbSql.insertInto("transfer_tracker_mappings").values({
-        hostname: host, inferred_name: inferred, updated_at: names[0]!.at,
-      }).onConflict(oc => oc.column("hostname").doUpdateSet(eb => ({
-        inferred_name: eb.ref("excluded.inferred_name"), updated_at: eb.ref("excluded.updated_at"),
-      })).whereRef("transfer_tracker_mappings.inferred_name", "is not", "excluded.inferred_name")));
-    })();
+    const saved = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key));
+    const evidence = saved ? JSON.parse(saved.value_json) as Record<string, { label: string; at: string }> : {};
+    const previous = evidence[id];
+    // Replaying older cache entries cannot undo a provider rename.
+    if (!previous || now > previous.at || (now === previous.at && label < previous.label)) {
+      evidence[id] = { label, at: now };
+      this.saveState(key, evidence, now);
+    }
+    const names = Object.values(evidence).sort((a, b) => b.at.localeCompare(a.at) || a.label.localeCompare(b.label));
+    const preferred = names[0]!.label;
+    const inferred = names.every(entry => entry.label.toLowerCase() === preferred.toLowerCase()) ? preferred : "";
+    typedRun(this.db, dbSql.insertInto("transfer_tracker_mappings").values({
+      hostname: host, inferred_name: inferred, updated_at: names[0]!.at,
+    }).onConflict(oc => oc.column("hostname").doUpdateSet(eb => ({
+      inferred_name: eb.ref("excluded.inferred_name"), updated_at: eb.ref("excluded.updated_at"),
+    })).whereRef("transfer_tracker_mappings.inferred_name", "is not", "excluded.inferred_name")));
   }
   mappings() {
     return (typedAll(this.db, dbSql.selectFrom("transfer_tracker_mappings").select(["hostname","inferred_name"]).orderBy("hostname")))
@@ -193,24 +198,25 @@ export class TransferMetricsRepo {
         source: row.inferred_name ? "inferred" as const : "unknown" as const }));
   }
   finishCollection(now: string, unavailableReason: string | null) {
-    this.beforeWrite();
-    const previous = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", "transfer-metrics:collection"));
-    if (previous && JSON.parse(previous.value_json).at > now) return;
-    const since = previous ? JSON.parse(previous.value_json).since ?? JSON.parse(previous.value_json).at : now;
-    this.saveState("transfer-metrics:collection", { at: now, since, unavailableReason }, now);
-    const snapshot = this.status({ hours: 24 }, Date.parse(now));
-    for (const resolution of ["raw", "hourly"]) {
-      const bucket = now.slice(0, resolution === "raw" ? 16 : 13);
-      typedRun(this.db, dbSql.insertInto("transfer_metric_samples").values({
-        resolution, bucket, observed_at: now, snapshot_json: JSON.stringify({ ...snapshot, history: [] }),
-      }).onConflict(oc => oc.columns(["resolution", "bucket"]).doUpdateSet(eb => ({
-        observed_at: eb.ref("excluded.observed_at"), snapshot_json: eb.ref("excluded.snapshot_json"),
-      }))));
-    }
-    typedRun(this.db, dbSql.deleteFrom("transfer_metric_samples").where("resolution", "=", "raw")
-        .where("observed_at", "<", new Date(Date.parse(now) - 24 * 3600_000).toISOString()));
-    typedRun(this.db, dbSql.deleteFrom("transfer_metric_samples").where("resolution", "=", "hourly")
-        .where("observed_at", "<", new Date(Date.parse(now) - 90 * 24 * 3600_000).toISOString()));
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      const previous = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", "transfer-metrics:collection"));
+      if (previous && JSON.parse(previous.value_json).at > now) return;
+      const since = previous ? JSON.parse(previous.value_json).since ?? JSON.parse(previous.value_json).at : now;
+      this.saveState("transfer-metrics:collection", { at: now, since, unavailableReason }, now);
+      const snapshot = this.status({ hours: 24 }, Date.parse(now));
+      for (const resolution of ["raw", "hourly"]) {
+        const bucket = now.slice(0, resolution === "raw" ? 16 : 13);
+        typedRun(this.db, dbSql.insertInto("transfer_metric_samples").values({
+          resolution, bucket, observed_at: now, snapshot_json: JSON.stringify({ ...snapshot, history: [] }),
+        }).onConflict(oc => oc.columns(["resolution", "bucket"]).doUpdateSet(eb => ({
+          observed_at: eb.ref("excluded.observed_at"), snapshot_json: eb.ref("excluded.snapshot_json"),
+        }))));
+      }
+      typedRun(this.db, dbSql.deleteFrom("transfer_metric_samples").where("resolution", "=", "raw")
+          .where("observed_at", "<", new Date(Date.parse(now) - 24 * 3600_000).toISOString()));
+      typedRun(this.db, dbSql.deleteFrom("transfer_metric_samples").where("resolution", "=", "hourly")
+          .where("observed_at", "<", new Date(Date.parse(now) - 90 * 24 * 3600_000).toISOString()));
+    });
   }
   scrapeSnapshot(now = Date.now()): TransferMetricsStatus | null {
     const row = typedGet(this.db, dbSql.selectFrom("transfer_metric_samples").select("snapshot_json").where("resolution", "=", "raw").orderBy("bucket desc").limit(1));

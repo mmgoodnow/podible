@@ -138,6 +138,7 @@ export class TvRetentionRepo {
   }
   restoreSelection(plan:TvRetentionPlan, presentFileIds:string[]) {
     if (!this.db.inTransaction) throw new Error("Restoration requires a cleanup transaction");
+    this.beforeWrite();
     const key = tvEvictionKey(plan);
     const retention = new RetentionRepo(this.db, this.beforeWrite), intent = retention.get(key);
     if (intent?.desiredPresence !== "present" || intent.revision <= plan.intentRevision) {

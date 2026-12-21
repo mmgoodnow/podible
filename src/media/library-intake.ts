@@ -1,5 +1,6 @@
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { lstat,realpath,opendir } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -107,11 +108,10 @@ export class LibraryIntake {
       const ids=matches.get(key) ?? new Set<string>();
       matches.set(key,ids.add(f.id));
     }
-    this.beforeWrite();
-    this.db.transaction(()=>{
+    immediateTransaction(this.db, this.beforeWrite, () => {
       if(JSON.stringify(files)!==JSON.stringify(current())) throw new Error("The library changed during import.");
       recordImports(this.db,rows,matches);
-    }).immediate();
+    });
   }
   async confirm(input:z.infer<typeof confirmInput>) {
     const file=typedGet(this.db, dbSql.selectFrom("lifecycle_imports as a").innerJoin("lifecycle_files as f", "f.id", "a.file_id")
@@ -119,8 +119,7 @@ export class LibraryIntake {
     const key=file && await identity(file.path,file.size);
     if (!file || !key || importEvidence(key,file.size)!==input.evidence)
       throw new Error("File missing, incomplete or changed. Rescan before confirming.");
-    this.beforeWrite();
-    confirmImport(this.db,input.id,input.evidence,input.item);
+    immediateTransaction(this.db, this.beforeWrite, () => confirmImport(this.db,input.id,input.evidence,input.item));
   }
   review(input:z.infer<typeof reviewInput>, label:(s:string)=>string) {
     const missing="matched_file IS NULL AND confirmed_item IS NULL";

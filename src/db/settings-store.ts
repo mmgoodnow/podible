@@ -41,12 +41,24 @@ export class SettingsStore {
     }
   }
   setJsonState(key: string, value: unknown) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.insertInto("app_state").values({
-      key, value_json: JSON.stringify(value), updated_at: new Date().toISOString(),
-    }).onConflict(c => c.column("key").doUpdateSet(e => ({
-      value_json: e.ref("excluded.value_json"), updated_at: e.ref("excluded.updated_at"),
-    }))));
+    return this.transaction(() => {
+      typedRun(this.db, dbSql.insertInto("app_state").values({
+        key, value_json: JSON.stringify(value), updated_at: new Date().toISOString(),
+      }).onConflict(c => c.column("key").doUpdateSet(e => ({
+        value_json: e.ref("excluded.value_json"), updated_at: e.ref("excluded.updated_at"),
+      }))));
+    });
+  }
+
+  selectPlexMachine(ownerToken: string, machineId: string): boolean {
+    return this.transaction(() => {
+      this.registrations.assertNoPendingRetirements();
+      const result = typedRun(this.db, dbSql.updateTable("settings")
+        .set({ value_json: sql<string>`json_set(value_json, '$.auth.plex.machineId', ${machineId})` })
+        .where("id", "=", 1)
+        .where(sql<boolean>`value_json ->> '$.auth.plex.ownerToken' = ${ownerToken}`));
+      return result.changes === 1;
+    });
   }
 
   updateSettings(next: AppSettings): AppSettings {

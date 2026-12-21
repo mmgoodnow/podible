@@ -47,7 +47,7 @@ function readReceipt(row: Row) {
 }
 
 export class RecoveryStore {
-  constructor(private readonly db: Database) {}
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
 
   operation(requested?: string) {
     const operationId = requested ?? typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations")
@@ -67,6 +67,7 @@ export class RecoveryStore {
 
   bind(command: {operationId:string; targets:Target[]}) {
     if (!this.db.inTransaction) throw new Error("Recovery binding requires a transaction");
+    this.beforeWrite();
     const id = z.string().uuid().parse(command.operationId), batch = targets.parse(command.targets);
     const hash = descriptor(batch);
     const prior = this.operation(id);
@@ -104,7 +105,9 @@ export class RecoveryStore {
 
   record(id:string, result:Receipt) {
     const {key,revision,...data} = receipt.parse(result);
-    if (!this.db.inTransaction || !typedRun(this.db, dbSql.updateTable("lifecycle_recovery_targets")
+    if (!this.db.inTransaction) throw new Error("Recovery receipt requires a transaction");
+    this.beforeWrite();
+    if (!typedRun(this.db, dbSql.updateTable("lifecycle_recovery_targets")
       .set({ receipt_json: JSON.stringify(data) }).where("operation_id", "=", id)
       .where("namespace", "=", key.namespace).where("resource_id", "=", key.id)
       .where("revision", "=", revision).where("receipt_json", "is", null)

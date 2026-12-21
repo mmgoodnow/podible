@@ -175,6 +175,8 @@ export class JobStore {
 
   enqueueExecution(id:number,input:CreateJobInput) {
     if (!this.db.inTransaction) throw Error("Job scheduling requires a transaction");
+    // The shared lifecycle controller belongs to the scheduler, not this claim.
+    this.beforeWrite();
     if (input.previousJobId !== undefined) {
       const previous = this.getJob(input.previousJobId);
       if (input.type !== bookJobs.acquire || previous?.type !== bookJobs.import || previous.book_id !== input.bookId)
@@ -350,6 +352,7 @@ export class JobStore {
   authorizeBookSource(job:JobRow, releaseId:number) {
     if (!this.db.inTransaction || job.type !== bookJobs.acquire || this.boundAcquisition(job) !== "discovery:"+job.id ||
         !this.acquisitionParts.source(job,releaseId)) throw new Error("Invalid book source");
+    this.beforeWrite();
     const authority = this.jobAuthority(job);
     if (authority === "unknown") throw new Error("Missing acquisition authorization");
     new SourceStore(this.db).authorize("book:"+releaseId,authority === "request" ? "request" : "independent");
@@ -432,6 +435,7 @@ export class JobStore {
 
   resumeWriters(actions: readonly Resume[], restart?: (job: JobRow) => void) {
     if (!this.db.inTransaction) throw new Error("Expected reservation transaction");
+    this.beforeWrite();
     const ops = new OperationStore(this.db,this.beforeWrite);
     for (const { id, action } of actions) {
       const link = this.getJobExecution(id);

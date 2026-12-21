@@ -16,6 +16,7 @@ type Binding = ReturnType<typeof binding>;
 type Attachment = (Omit<Download, "intent" | "blocked" | "recordPick"> |
   Omit<Join,"blocked"|"recordPick"> & {eligible():boolean}) & Pick<Saved,"records"|"linked"> & {
   attempt: number;
+  oversize?: boolean;
 };
 
 export function attachDownload<D extends Binding>(ctx: Stores<"releaseHealth">, input: Attachment,
@@ -26,9 +27,9 @@ export function attachDownload<D extends Binding>(ctx: Stores<"releaseHealth">, 
     location:input.pinned ?? {rootId:layout.rootId,relativePath:`acquisition-${acquisitionId}-${attempt}`},
     canonicalDownload:client.capabilities.canonicalDownloads,
   };
-  const blocked = () => ctx.repo.releaseHealth.isOfferBlocked({key:input.offerKey,infoHash:metadata.infoHash});
-  const reject = (reason: "blocked" | "reuse" | "capacity", proof?: "bound" | "absent", detail?: string) => {
-    if (blocked()) { reason = "blocked"; detail = undefined; }
+  const blocked = () => input.oversize || ctx.repo.releaseHealth.isOfferBlocked({key:input.offerKey,infoHash:metadata.infoHash});
+  const reject = (reason: "blocked" | "oversize" | "reuse" | "capacity", proof?: "bound" | "absent", detail?: string) => {
+    if (blocked()) { reason = input.oversize ? "oversize" : "blocked"; detail = undefined; }
     else if ("join" in input) reason = "reuse";
     return input.pinned && proof ? new ReconciledRejection(reason,input.offerKey,metadata.infoHash,proof,detail)
       : new RejectedRelease(reason,input.offerKey,metadata.infoHash,detail);

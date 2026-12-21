@@ -63,6 +63,11 @@ export function nativeTvRequestKey(tmdbId: number, seasonNumbers: number[], spec
   // Keep the native-seasons prefix used to schedule metadata refresh for native requests.
   return `native-seasons:${tmdbId}:${seasons}${specialEpisodeKeys.length ? `:${json([...specialEpisodeKeys].sort())}` : ""}`;
 }
+
+export type TvSelection = {
+  userId: number; entry: TvCatalogEntry; policy: TvPolicy; episodeKeys: string[];
+} & ({ origin: TvRequestOrigin; requestKey?: never } | { requestKey: string; origin?: never });
+
 function keyRef(key: string, source: string): TvExternalRef | null {
   if (key.startsWith("ephemeral:")) return null;
   const split = key.indexOf(":");
@@ -400,10 +405,10 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
   }
 
   recordPackEvidence(torrentId: number, source: unknown): void {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.insertInto("tv_acquisition_pack_evidence").orIgnore().values({
-      torrent_id: torrentId, source_json: json(source),
-    }));
+    const source_json = json(source);
+    this.transaction(() => typedRun(this.db, dbSql.insertInto("tv_acquisition_pack_evidence").orIgnore().values({
+      torrent_id: torrentId, source_json,
+    })));
   }
 
   siblingPackEvidence(targetId: number, acquisitionId: number) {
@@ -457,19 +462,15 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
   requestNativeSelection(userId: number, catalog: TvCatalogEntry, policy: TvPolicy,
     seasonNumbers: number[], specialEpisodeKeys: string[], episodeKeys: string[]): TvRequestResult {
     const tmdbId = z.number().int().positive().safe().parse(catalog.tmdbId);
-    return this.transaction(() => {
-      const entry = this.upsertEntry(catalog);
-      return this.requestEpisodes(userId, entry.id, policy, this.resolveKeys(entry, episodeKeys),
-        undefined, nativeTvRequestKey(tmdbId, seasonNumbers, specialEpisodeKeys));
-    });
+    return this.recordSelection({ userId, entry: catalog, policy, episodeKeys,
+      requestKey: nativeTvRequestKey(tmdbId, seasonNumbers, specialEpisodeKeys) });
   }
 
-  requestApproved(input: {
-    userId: number; entry: TvCatalogEntry; policy: TvPolicy; episodeKeys: string[]; origin: TvRequestOrigin;
-  }): TvRequestResult {
+  recordSelection(input: TvSelection): TvRequestResult {
     return this.transaction(() => {
       const entry = this.upsertEntry(input.entry);
-      return this.requestEpisodes(input.userId, entry.id, input.policy, this.resolveKeys(entry, input.episodeKeys), input.origin);
+      return this.requestEpisodes(input.userId, entry.id, input.policy, this.resolveKeys(entry, input.episodeKeys),
+        input.origin, input.requestKey);
     });
   }
 
@@ -538,6 +539,14 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
 
   requestById(id: number): TvRequest | null {
     return typedGet(this.db, sql<TvRequest>`SELECT * FROM ${sql.raw(requestReads.tv)} WHERE id=${id}`);
+  }
+
+  // Renewal records a fresh request event for every member, even when two
+  // lifetimes share a timestamp. A pre-journal claim has generation zero.
+  claimGeneration({ targetId, requestId, episodeIds }: TvRequestResult) {
+    return typedGet(this.db, dbSql.selectFrom("lifecycle_events").select("sequence")
+      .where("item_id", "=", `tv:${targetId}:${episodeIds[0]}`).where("reference", "=", "tv:" + requestId)
+      .where("event", "in", ["requested", "extended"]).orderBy("sequence", "desc").limit(1))?.sequence ?? 0;
   }
 
   requests(userId?: number): TvRequest[] {

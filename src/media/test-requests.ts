@@ -10,6 +10,7 @@ import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/trans
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { versionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { pendingPublications, advanceTv, clearEpisodes, clearMovie } from "../db/lifecycle/publications";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { exclusiveRequestInventory, retainedHistory } from "@podible/lifecycle/retirement";
@@ -30,12 +31,15 @@ export type TestRequest = Receipt & {kind:Kind};
 const supported = (row:Receipt):TestRequest => ({...row,kind:family.parse(row.kind)});
 
 export class TestRequests {
-  constructor(private db: Database, private busy: (bookId: number) => boolean) {}
-  adopt(type: Kind, itemId: number) { keepRequestedItem(this.db, type, itemId); }
+  constructor(private db: Database, private busy: (bookId: number) => boolean, private beforeWrite: () => void) {}
+  adopt(type: Kind, itemId: number) {
+    immediateTransaction(this.db, this.beforeWrite, () => keepRequestedItem(this.db, type, itemId));
+  }
   // Called only inside the transaction creating a previously unseen item.
   mark(type: Kind, itemId: number, requestId: number, userId: number) {
     if (!this.db.inTransaction || !typedGet(this.db, dbSql.selectFrom("users").select("id").where("id", "=", userId).where("is_admin", "=", 1)))
       throw new Error("Test requests require an administrator and atomic creation");
+    this.beforeWrite();
     const sequence = typedGet(this.db, dbSql.selectFrom("lifecycle_transfer_sequence").select("issued"));
     if (!sequence) throw new Error("Missing transfer sequence");
     saveTestDemand(this.db,{ kind: type, itemId, requestId, userId, afterTorrent: sequence.issued, createdAt: new Date().toISOString(),
@@ -140,7 +144,7 @@ export class TestRequests {
   // Demand controls new work. Releasing it grants no authority over files or transfers.
   release(test: TestRequest) {
     if (test.phase !== "testing") return;
-    this.db.transaction(() => {
+    immediateTransaction(this.db, this.beforeWrite, () => {
       if (JSON.stringify(this.get(test.kind,test.itemId)) !== JSON.stringify(test)) return;
       const released:TestRequest={...test,phase:"released"};
       const claim=this.claim(test);
@@ -161,10 +165,11 @@ export class TestRequests {
           throw new Error("Test request changed");
       }
       saveTestDemand(this.db,released);
-    }).immediate();
+    });
   }
   withdraw(repo: TestWithdrawal, test: TestRequest, registrations: TestRequest["registrations"]) {
     repo.transaction(() => {
+      this.beforeWrite();
       const { kind: type, itemId, requestId } = test;
       if ((test.phase !== "testing" && test.phase !== "released") || JSON.stringify(this.inventory(test)) !== JSON.stringify(registrations))
         throw new Error("Test ownership changed");
@@ -201,6 +206,9 @@ export class TestRequests {
     return history;
   }
   finish(test: TestRequest) {
-    if (test.phase === "withdrawn" && this.inventory(test)) saveTestDemand(this.db,{ ...test, phase: "retired" });
+    if (test.phase !== "withdrawn") return;
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      if (this.inventory(test)) saveTestDemand(this.db,{ ...test, phase: "retired" });
+    });
   }
 }

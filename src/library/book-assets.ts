@@ -76,13 +76,12 @@ export class BookAssets {
   }
 
   addAsset(input: AddAssetInput): AssetRow {
-    this.beforeWrite();
     assertPositiveInt(input.bookId);
     if (input.files.length === 0) {
       throw new Error("Asset requires at least one file");
     }
     const now = nowIso();
-    return this.db.transaction(() => {
+    return immediateTransaction(this.db, this.beforeWrite, () => {
       const producer = input.producerJobId;
       const part = input.producerPart ?? 0;
       if (!Number.isSafeInteger(part) || part < 0 || (part && !producer)) throw Error("Invalid contribution");
@@ -145,7 +144,7 @@ export class BookAssets {
       }
 
       return asset;
-    })();
+    });
   }
 
   addManifestation(input: AddManifestationInput): ManifestationRow {
@@ -235,40 +234,41 @@ export class BookAssets {
 
   settleSelection(edition:ManifestationRow, verified:readonly string[], incumbent:number|null,
     quality:"initial"|"replacement"|"denied", performance?:{key:string;label:string;includeDefault:boolean}) {
-    this.beforeWrite();
-    const {id,book_id,kind} = edition;
-    const item = kind+":"+book_id, version = "book:"+id, scope = "selection:"+version;
-    const store = new VersionStore(this.db);
-    const batch = VersionStore.batch(this.db,scope,version);
-    if (!batch) {
-      if (quality==="denied") return false;
-      throw Error("Missing staged edition");
-    }
-    const wanted = batch.items;
-    if (quality!=="denied" && batch.publisher)
-      for (const id of wanted) if (id!==item) store.coverPolicy(version,item,id,batch.publisher);
-    const first = quality==="denied" ? null : store.promote({
-      version,fence:batch,verified,wanted,quality,
-      expected:wanted.map(id=>({id,active:incumbent===null ? null : "book:"+incumbent})),
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      const {id,book_id,kind} = edition;
+      const item = kind+":"+book_id, version = "book:"+id, scope = "selection:"+version;
+      const store = new VersionStore(this.db);
+      const batch = VersionStore.batch(this.db,scope,version);
+      if (!batch) {
+        if (quality==="denied") return false;
+        throw Error("Missing staged edition");
+      }
+      const wanted = batch.items;
+      if (quality!=="denied" && batch.publisher)
+        for (const id of wanted) if (id!==item) store.coverPolicy(version,item,id,batch.publisher);
+      const first = quality==="denied" ? null : store.promote({
+        version,fence:batch,verified,wanted,quality,
+        expected:wanted.map(id=>({id,active:incumbent===null ? null : "book:"+incumbent})),
+      });
+      store.close(scope,version);
+      if (!first) {
+        if (quality==="initial") this.preference(id,-1);
+        return false;
+      }
+      const primary = wanted.includes(item);
+      const score = quality==="initial" ? 0 : Math.max(0,...this.listManifestationsByBook(book_id)
+        .filter(row=>row.kind===kind).map(row=>row.preferred_score))+1;
+      this.preference(id,primary ? score : -1);
+      if ((primary && this.editions(book_id)[kind]?.manifestation.id !== id) || this.isManifestationBlocked(id))
+        throw Error("Verified edition unavailable");
+      if (primary && kind === "audio")
+        typedRun(this.db, dbSql.updateTable("books").set({
+            duration_ms: dbSql.selectFrom("manifestation_keys").select("duration_ms").where("id", "=", id),
+          }).where("id", "=", book_id));
+      for (const key of first) this.notifyEdition(book_id,version,key,
+        key===item ? (kind==="audio" ? "audiobook" : "ebook") : performance!.label);
+      return true;
     });
-    store.close(scope,version);
-    if (!first) {
-      if (quality==="initial") this.preference(id,-1);
-      return false;
-    }
-    const primary = wanted.includes(item);
-    const score = quality==="initial" ? 0 : Math.max(0,...this.listManifestationsByBook(book_id)
-      .filter(row=>row.kind===kind).map(row=>row.preferred_score))+1;
-    this.preference(id,primary ? score : -1);
-    if ((primary && this.editions(book_id)[kind]?.manifestation.id !== id) || this.isManifestationBlocked(id))
-      throw Error("Verified edition unavailable");
-    if (primary && kind === "audio")
-      typedRun(this.db, dbSql.updateTable("books").set({
-          duration_ms: dbSql.selectFrom("manifestation_keys").select("duration_ms").where("id", "=", id),
-        }).where("id", "=", book_id));
-    for (const key of first) this.notifyEdition(book_id,version,key,
-      key===item ? (kind==="audio" ? "audiobook" : "ebook") : performance!.label);
-    return true;
   }
 
   setManifestationPreference(manifestationId: number, score: number): void {

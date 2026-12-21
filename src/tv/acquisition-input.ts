@@ -39,9 +39,12 @@ export function recoveryProbes<T>(episodes: T[]) {
 }
 
 function registrationIdentity(repo: Access<"tv">["tv"], current: AppSettings, clientId: string, requestId: number,
-  target: { id: number; entry_id: number }, promotion: { fingerprint: string } | null) {
+  target: { id: number; entry_id: number }, promotion: { fingerprint: string } | null, phase?: "add") {
+  // The byte limit governs new sends, not the identity of an in-flight add.
+  // Keep the full fingerprint for selection, attached transfers and publication.
+  const tv = phase === "add" ? { ...current.tv, maximumReleaseBytes: null } : current.tv;
   const configuration = createHash("sha256").update(JSON.stringify([
-    current.tv, current.movies.plexUrl, clientId,
+    tv, current.movies.plexUrl, clientId,
     ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
     ...(promotion ? [promotion.fingerprint] : []),
   ])).digest("hex");
@@ -57,7 +60,9 @@ export function assertTvRegistration(repo: Access<"tv">["tv"], settings: AppSett
   if (!acquisition?.request_id || !target) throw new Error("Missing TV registration");
   const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
   const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
-  if (pin.configuration !== registrationIdentity(repo, settings, clientId, acquisition.request_id, target, promotion))
+  // Existing checkpoints may still carry the full configuration.
+  if (pin.configuration !== registrationIdentity(repo, settings, clientId, acquisition.request_id, target, promotion, "add") &&
+      pin.configuration !== registrationIdentity(repo, settings, clientId, acquisition.request_id, target, promotion))
     throw new Error("TV configuration changed during registration");
 }
 
@@ -77,7 +82,7 @@ export function tvRequest(books: Access<"tv" | "retention">, acquisition: TvAcqu
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
-  const scope = () => registrationIdentity(repo, settings(), services.client.id, requestId, target, promotion);
+  const scope = (phase?: "add") => registrationIdentity(repo, settings(), services.client.id, requestId, target, promotion, phase);
   const assertDemand = () => {
     const retention = books.retention.get({ namespace: "tv-target", id: String(target.id) });
     if (retention?.desiredPresence === "evicted") throw new Error("TV target is intentionally evicted");

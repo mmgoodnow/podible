@@ -45,7 +45,7 @@ export function installEvictions(db:Database) {
 }
 
 export class EvictionStore {
-  constructor(private db:Database) {}
+  constructor(private db:Database, private readonly beforeWrite: () => void = () => {}) {}
 
   forJob(job:number) {
     return typedAll(this.db, dbSql.selectFrom("lifecycle_evictions").select(["id", "namespace"])
@@ -78,6 +78,7 @@ export class EvictionStore {
   reserve(key:Resource, plan:Plan, jobId:number) {
     if (!this.db.inTransaction || !Number.isSafeInteger(jobId) || jobId<1 || !plan.device)
       throw new Error("Invalid cleanup reservation");
+    this.beforeWrite();
     typedRun(this.db, dbSql.insertInto("lifecycle_evictions").values({
       id: plan.id, namespace: key.namespace, resource_id: key.id, plan_json: JSON.stringify(plan),
       job_id: jobId, created_at: plan.createdAt,
@@ -89,6 +90,7 @@ export class EvictionStore {
     | {outcome:"superseded";present:string[];absent:string[];restore(present:string[]):Record<string,unknown>}
   ) {
     if (!this.db.inTransaction) throw new Error("Cleanup requires a transaction");
+    this.beforeWrite();
     const row = typedGet(this.db, dbSql.selectFrom("lifecycle_evictions")
       .select(["finished_at", "plan_json"]).where("id", "=", id));
     if (!row) throw new Error("Missing cleanup reservation");

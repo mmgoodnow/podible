@@ -1,12 +1,24 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
+import { receiveRelease, type ReleaseIntake } from "../application/release-intake";
 import { parseAutobrrRelease, type AutobrrConfig } from "../media/autobrr";
 import { enqueueReleaseMatches } from "../media/enqueue-release-matches";
-import type { Access } from "../runtime/store-ports";
 import type { HttpEnv } from "./middleware";
 
-export function createAutobrrRoutes(repo: Access<"transaction" | "releaseInbox"> & Parameters<typeof enqueueReleaseMatches>[0], config: AutobrrConfig) {
+type Intake = ReleaseIntake<NonNullable<ReturnType<typeof parseAutobrrRelease>>["result"]>;
+type WebhookIntake = Parameters<typeof enqueueReleaseMatches>[0] & Pick<Intake, "transaction"> & {
+  readonly releaseInbox: Pick<Intake, "ensureFeed" | "ingest">;
+};
+
+export function createAutobrrRoutes(repo: WebhookIntake, config: AutobrrConfig) {
   const app = new Hono<HttpEnv>();
+  const intake: Intake = {
+    validate: body => parseAutobrrRelease(config, body),
+    transaction: work => repo.transaction(work),
+    ensureFeed: (...args) => { repo.releaseInbox.ensureFeed(...args); },
+    ingest: (...args) => repo.releaseInbox.ingest(...args),
+    match: (...args) => enqueueReleaseMatches({ createJob: input => repo.createJob(input) }, ...args),
+  };
   const hash = (value: string) => createHash("sha256").update(value).digest();
   const expected = hash(config.authorization);
   app.post("/", async c => {
@@ -32,15 +44,7 @@ export function createAutobrrRoutes(repo: Access<"transaction" | "releaseInbox">
     } finally {
       await reader.cancel().catch(() => {});
     }
-    const event = parseAutobrrRelease(config, body);
-    if (!event) return c.body(null, 204);
-    const { feedId, result } = event;
-    repo.transaction(() => {
-      const now = new Date().toISOString();
-      repo.releaseInbox.ensureFeed(feedId, result.provider, result.mediaType, now);
-      const ids = repo.releaseInbox.ingest(feedId, [result], now);
-      enqueueReleaseMatches(repo, feedId, result.mediaType, ids);
-    });
+    receiveRelease(intake, body);
     return c.body(null, 204);
   });
   return app;

@@ -43,7 +43,7 @@ function sameIdentity(a: Offer, b: Offer) {
 }
 
 export class SelectionStore {
-  constructor(private readonly db: Database) {}
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
   keys(media:string, acquisitionId: Identity) {
     return typedAll(this.db, dbSql.selectFrom("lifecycle_selections").select("selected_key")
       .where("media", "=", media).where("acquisition_id", "=", String(acquisitionId)).orderBy(sql`rowid`))
@@ -89,6 +89,7 @@ export class SelectionStore {
     }
     if (typeof scope.targetId!==typeof acquisitionId) throw Error("Mismatched selection identities");
     return this.db.transaction(() => {
+      this.beforeWrite();
       const previous = this.get(scope.media, acquisitionId, selected.key);
       if (previous && (!sameIdentity(previous.selected, selected) ||
           previous.copies.some(c => c.scope.targetId !== scope.targetId)))
@@ -117,6 +118,6 @@ export class SelectionStore {
       }
       return { selected: previous && review === undefined ? previous.selected : selected,
         review: review === undefined ? previous?.review : review, copies: [...known.values()] };
-    })();
+    }).immediate();
   }
 }

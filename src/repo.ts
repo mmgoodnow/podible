@@ -98,7 +98,7 @@ export class BooksRepo extends JobStore {
   retentionInventory(id: number, root: string) { return retentionInventory(this.db, id, root); }
   get retention() { return new RetentionRepo(this.db, this.beforeWrite); }
   get testRequests() {
-    return new TestRequests(this.db, id => hasBookWork(this.db, this, id));
+    return new TestRequests(this.db, id => hasBookWork(this.db, this, id), this.beforeWrite);
   }
   get contentLoss() { return new ContentLossRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   get tvRetention() { return new TvRetentionRepo(this.db, this.beforeWrite); }
@@ -112,39 +112,26 @@ export class BooksRepo extends JobStore {
   readStewardshipInventory(input: StewardshipInventoryInput) { return readStewardshipInventory(this.db, input); }
   readStewardshipTitles(input: StewardshipTitleInput) { return readStewardshipTitles(this.db, input); }
   setStewardshipBindingProof(clientId: string, hash: string, proof: StewardshipProof) {
-    this.beforeWrite();
-    setStewardshipBindingProof(this.db, clientId, hash, proof);
+    this.transaction(() => setStewardshipBindingProof(this.db, clientId, hash, proof));
   }
   constructor(db: Database, beforeWrite: () => void = () => {},
-    lifecycle?: ConstructorParameters<typeof JobStore>[2], private readonly scoped = false) {
+    lifecycle?: ConstructorParameters<typeof JobStore>[2]) {
     db.exec("PRAGMA foreign_keys = ON;");
     super(db, beforeWrite, lifecycle);
-    this.rankings = this.scope(new RankingStore(db));
-    this.recoveryCommands = this.scope(new RecoveryStore(db));
-    this.selections = this.scope(new SelectionStore(db));
-    this.identity = this.scope(new IdentityStore(db));
-    this.assets = this.scope(new BookAssets(db, beforeWrite, id => this.hasEditionWork(id)));
-    this.catalog = this.scope(new BookCatalog(db, beforeWrite, this.bookReleases, this.assets, this.identity,
+    this.rankings = new RankingStore(db, beforeWrite);
+    this.recoveryCommands = new RecoveryStore(db, beforeWrite);
+    this.selections = new SelectionStore(db, beforeWrite);
+    this.identity = new IdentityStore(db, beforeWrite);
+    this.assets = new BookAssets(db, beforeWrite, id => this.hasEditionWork(id));
+    this.catalog = new BookCatalog(db, beforeWrite, this.bookReleases, this.assets, this.identity,
       id => hasBookWork(this.db, this, id, true),
       id => this.retireBookJobs(id),
-      this,this.retention));
+      this,this.retention);
   }
 
   forExecution(beforeWrite: () => void): BooksRepo {
-    const repo = new BooksRepo(this.db, beforeWrite, this.lifecycle, true);
-    return repo.scope(repo);
-  }
-
-  private scope<T extends object>(scoped: T, enabled = this.scoped): T {
-    if (!enabled) return scoped;
-    const transaction = (fn: () => unknown) => this.transaction(fn);
-    return new Proxy(scoped, {
-      get(target, property, receiver) {
-        const value = Reflect.get(target, property, receiver);
-        if (typeof value !== "function") return value;
-        return (...args: unknown[]) => transaction(() => value.apply(target, args));
-      }
-    });
+    const parent = this.beforeWrite;
+    return new BooksRepo(this.db, () => { parent(); beforeWrite(); }, this.lifecycle);
   }
 
   get settings() { return new SettingsStore(this.db, this.beforeWrite); }
@@ -162,9 +149,8 @@ export class BooksRepo extends JobStore {
   getJsonState<T>(key: string) { return this.settings.getJsonState<T>(key); }
   setJsonState(key: string, value: unknown) { this.settings.setJsonState(key, value); }
 
-  claimAcquisitionLatency(media: "movie" | "tv", acquisitionId: number): boolean {
-    return claimAcquisitionLatency(this.db, media, acquisitionId);
-  }
+  readonly claimAcquisitionLatency = (media: "movie" | "tv", acquisitionId: number): boolean =>
+    this.transaction(() => claimAcquisitionLatency(this.db, media, acquisitionId));
 
   readAcquisitionEventTime(media: "movie" | "tv", key: string, stage: "available" | "publishing") {
     return readAcquisitionEventTime(this.db, media, key, stage);

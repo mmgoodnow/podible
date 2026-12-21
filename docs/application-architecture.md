@@ -1,9 +1,9 @@
 # Application architecture: acceptance contract
 
-**For approval.** Keep one service and one SQLite database. Move decisions
+**In progress.** Keep one service and one SQLite database. Move decisions
 out of transports and broad repositories without changing what people can
-request, play or safely remove. This sets the evidence bar, not a refactor,
-new goal or production rollout.
+request, play or safely remove. [History](http://127.0.0.1:8765/#application)
+tracks the measured state of each commit. Production rollout is separate.
 
 The [contract](../scripts/history/application-contract.json) is the source of
 truth for 18 checks, their exact Bun test names and any required zero counts.
@@ -19,6 +19,53 @@ on failure. A phase is complete only when all three checks pass together.
 | A4 Media families | Can a fourth, test-only family join books, movies and TV from discovery through cleanup by static registration alone, without shipping music? |
 | A5 Read models | Can every page use the same verified availability while keeping each account's requests, progress and permitted actions separate? |
 | A6 Retirement and enforcement | Can the service start, run mixed work and recover with the old paths deleted, and will a disguised bypass fail review checks? |
+
+## Where decisions live
+
+For example, a person asks for season two and a moment later Seerr asks
+for the same episodes. Both requests matter. The second request should
+not start a second download.
+
+```text
+JSON-RPC / tRPC / HTTP       Seerr sync / scheduled work
+          |                              |
+    authenticate, decode         verify source, resolve IDs
+          |                              |
+          +------ admit requested items --+
+                             |
+             one short SQLite transaction
+              save claims + queue missing work
+                             |
+               worker claims a generation
+               record intent, do external I/O
+               check lease and save result together
+                             |
+                verified coverage per item
+                             |
+          viewer-specific pages, events and actions
+```
+
+- The transport owns protocol details. The application decides whether
+  the actor can do this to these items and what changes together. A route
+  is not an alternative entry point to persistence.
+- Server and worker startup connect operations to implementations. Each
+  operation declares what it needs. Supply only those functions and data,
+  including on nested values. A method bound to read a title is sufficient;
+  the store that can also remove it is not. Do not pass the assembly through
+  a narrower type, proxy or generic lookup function.
+- The worker dispatcher owns lease issuance and renewal. An operation can
+  use its own guarded writes but cannot claim other work. A lost reply is
+  settled by inspecting the original effect before making another decision.
+- A family supplies the facts specific to its media. Registration must cover
+  both the write path and the read path, including usage for cleanup. The
+  test family is linked only in tests.
+
+Integrate in working slices: establish admission and recovery under competing
+writers, move all entry points across the operation boundary, then remove
+the old assembly. Use the resulting interfaces for family registration and
+shared reads. Finish by trying to bypass those boundaries and by interrupting
+mixed work. Delete superseded implementations as their callers move; the
+final pass is a check, not a second migration.
 
 ## What counts
 

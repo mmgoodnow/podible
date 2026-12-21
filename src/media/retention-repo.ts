@@ -98,7 +98,7 @@ export class RetentionRepo implements TransactionalRepository {
       if (result && typeof (result as { then?: unknown }).then === "function")
         throw new TypeError("Retention transactions must be synchronous");
       return result;
-    })();
+    }).immediate();
   }
 
   get(key: ResourceKey): RetentionResource | null {
@@ -160,6 +160,7 @@ export class RetentionRepo implements TransactionalRepository {
   // detached. Only the corresponding superseded removal can satisfy it.
   finishRestoredItems(id: string, items: readonly { id: string; active: string | null }[]) {
     if (!this.db.inTransaction) throw Error("Restoration must commit with the operation");
+    this.beforeWrite();
     const attempts = new AttemptStore(this.db);
     const current = attempts.scope(id);
     const restored = (version: string | null) => typedGet(this.db, sql`SELECT 1 FROM lifecycle_acquisitions a
@@ -206,7 +207,7 @@ export class RetentionRepo implements TransactionalRepository {
     return this.removals.pending(device);
   }
 
-  get journal() { return new BookRemovalInventory(this.db); }
+  get journal() { return new BookRemovalInventory(this.db, this.beforeWrite); }
 
   publishedVersions(family:string, after="") {
     return typedAll(this.db, dbSql.selectFrom("lifecycle_publications as p")
@@ -258,7 +259,7 @@ export class RetentionRepo implements TransactionalRepository {
       ORDER BY userId,createdAt`);
     return {...header,rows,claims};
   }
-  get removals() { return new EvictionStore(this.db); }
+  get removals() { return new EvictionStore(this.db, this.beforeWrite); }
 
   eviction(id: string): RetentionEviction | null {
     return this.removals.read(id,retentionEvictionPlanSchema,
@@ -404,6 +405,7 @@ export class RetentionRepo implements TransactionalRepository {
 
   restoreMovie(plan: RetentionEvictionPlan, present: string[]) {
     if (!this.db.inTransaction) throw new Error("Restoration requires a cleanup transaction");
+    this.beforeWrite();
     const key = {namespace:"movie-target",id:String(plan.targetId)};
     const current = this.get(key);
     if (current?.desiredPresence !== "present" || current.revision <= plan.intentRevision) throw new Error("Eviction has no newer present intent");

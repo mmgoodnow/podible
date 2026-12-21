@@ -163,10 +163,10 @@ for (const added of [1, 2]) test(`extending an old Seerr request for season ${ad
   await using f = await fixture();
   const request = { userId: f.user.id, entry: catalog, policy: defaultVideoQualityPolicy,
     origin: { instance: "fixture", externalRequestId: 7, source: {} } };
-  const old = f.repo.tv.requestApproved({ ...request, episodeKeys: [added === 1 ? "tvdb:7004" : "tvdb:7001"] });
+  const old = f.repo.tv.recordSelection({ ...request, episodeKeys: [added === 1 ? "tvdb:7004" : "tvdb:7001"] });
   f.db.run("UPDATE lifecycle_requests SET created_at='2020-01-01' WHERE id='tv:' || ?", [old.requestId]);
   expect((await f.service().audit(f.scope)).eligible).toBe(true);
-  f.repo.tv.requestApproved({ ...request, episodeKeys: ["tvdb:7004","tvdb:7001"] });
+  f.repo.tv.recordSelection({ ...request, episodeKeys: ["tvdb:7004","tvdb:7001"] });
   const seasonOne = await f.service().audit(f.scope);
   if (added === 1) expect(codes(seasonOne)).toContain("fresh-or-unknown-request");
   else expect(seasonOne.eligible).toBe(true);

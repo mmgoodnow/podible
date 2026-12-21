@@ -120,13 +120,15 @@ export class BookCatalog {
     private readonly retention: RequestRestoration) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
-    assertPositiveInt(input.bookId);
-    const row = typedGet(this.db, dbSql.insertInto("release_searches").values({
-      id: input.id, user_id: input.userId ?? null, book_id: input.bookId, media_type: input.mediaType,
-      query: input.query, results_json: input.resultsJson, expires_at: input.expiresAt, created_at: nowIso(),
-    }).returningAll());
-    if (!row || row.id === null) throw new Error("Missing search identity");
-    return { ...row, id: row.id, media_type: z.enum(["audio", "ebook"]).parse(row.media_type) };
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      assertPositiveInt(input.bookId);
+      const row = typedGet(this.db, dbSql.insertInto("release_searches").values({
+        id: input.id, user_id: input.userId ?? null, book_id: input.bookId, media_type: input.mediaType,
+        query: input.query, results_json: input.resultsJson, expires_at: input.expiresAt, created_at: nowIso(),
+      }).returningAll());
+      if (!row || row.id === null) throw new Error("Missing search identity");
+      return { ...row, id: row.id, media_type: z.enum(["audio", "ebook"]).parse(row.media_type) };
+    });
   }
 
   getReleaseSearch(id: string): ReleaseSearchRow | null {
@@ -135,7 +137,9 @@ export class BookCatalog {
   }
 
   deleteExpiredReleaseSearches(beforeIso: string): number {
-    return typedRun(this.db, dbSql.deleteFrom("release_searches").where("expires_at", "<=", beforeIso)).changes;
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      return typedRun(this.db, dbSql.deleteFrom("release_searches").where("expires_at", "<=", beforeIso)).changes;
+    });
   }
 
   createBook(input: CreateBookInput): BookRow {
@@ -225,30 +229,33 @@ export class BookCatalog {
       openLibraryHydratedAt: string;
     }>
   ): BookRow {
-    this.beforeWrite();
-    assertPositiveInt(bookId);
-    const now = nowIso();
-    const current = this.getBookRow(bookId);
-    if (!current) {
-      throw new Error(`Book ${bookId} not found`);
-    }
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      assertPositiveInt(bookId);
+      // Undefined columns are omitted from SET. Merge individual identifier
+      // keys against the stored value in the same statement, not a prior read.
+      const row = typedGet(this.db, dbSql.updateTable("books").set({
+        cover_path: patch.coverPath ?? undefined,
+        duration_ms: patch.durationMs ?? undefined,
+        word_count: patch.wordCount ?? undefined,
+        published_at: patch.publishedAt ?? undefined,
+        description: patch.description ?? undefined,
+        description_html: patch.descriptionHtml ?? undefined,
+        language: patch.language,
+        identifiers_json: patch.identifiers && sql<string>`json_patch(
+          CASE WHEN json_valid(identifiers_json) THEN identifiers_json ELSE '{}' END, ${JSON.stringify(patch.identifiers)})`,
+        series_json: patch.series && JSON.stringify(normalizeSeries(patch.series)),
+        openlibrary_metadata_version: patch.openLibraryMetadataVersion,
+        openlibrary_hydrated_at: patch.openLibraryHydratedAt,
+        updated_at: nowIso(),
+      }).where("id", "=", bookId).returningAll());
+      if (!row) throw new Error(`Book ${bookId} not found`);
+      return row;
+    });
+  }
 
-    const row = typedGet(this.db, dbSql.updateTable("books").set({
-      cover_path: patch.coverPath ?? current.cover_path,
-      duration_ms: patch.durationMs ?? current.duration_ms,
-      word_count: patch.wordCount ?? current.word_count,
-      published_at: patch.publishedAt ?? current.published_at,
-      description: patch.description ?? current.description,
-      description_html: patch.descriptionHtml ?? current.description_html,
-      language: patch.language === undefined ? current.language : patch.language,
-      identifiers_json: patch.identifiers ? JSON.stringify(patch.identifiers) : current.identifiers_json,
-      series_json: patch.series ? JSON.stringify(normalizeSeries(patch.series)) : current.series_json,
-      openlibrary_metadata_version: patch.openLibraryMetadataVersion ?? current.openlibrary_metadata_version,
-      openlibrary_hydrated_at: patch.openLibraryHydratedAt ?? current.openlibrary_hydrated_at,
-      updated_at: now,
-    }).where("id", "=", bookId).returningAll());
-    if (!row) throw new Error("Book update returned no row");
-    return row;
+  getBookMetadata(bookId: number) {
+    const row = this.getBookRow(bookId);
+    return row && { ...row, identifiers: parseIdentifiers(row.identifiers_json), series: parseSeries(row.series_json) };
   }
 
   getBookRow(bookId: number): BookRow | null {

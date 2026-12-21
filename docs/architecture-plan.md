@@ -21,15 +21,17 @@ to change them. A job that needs to reserve a transfer must not get the ability
 to create its own worker lease. Keep these contracts small enough to test
 with ordinary objects. Do not derive them from the concrete assembly class,
 pass the entire application context through a helper, or hide it behind an alias.
-These are compile-time boundaries, not a substitute for user authorization.
+These boundaries apply to the values passed at runtime as well as their
+types. They are not a substitute for user authorization.
 
-The [assembly](../src/repo.ts) still has the historical name `BooksRepo`.
-The server and worker construct it; application code should never import it.
-Ask for a service's own methods directly, or use a named subset of the
-[store operations](../src/runtime/store-ports.ts) when a task spans stores.
-For example, `Access<"readSettings">` cannot save settings. A router or
-dispatcher combines what its handlers require, not the reverse. Keep
-execution scoping at the dispatcher so a task cannot grant itself a new lease.
+At `520b5ff3`, typing an argument as `Access<"readSettings">` hid other
+methods from TypeScript but still let the caller reach them at runtime.
+Replace that model, including the central list of store keys, `BooksRepo`
+and its execution proxy. For example, a page showing whether an indexer is
+configured should receive that fact, not a settings reader which can also
+return credentials. A router or dispatcher combines what its handlers require,
+not the reverse. Keep execution scoping at the dispatcher so a task cannot
+grant itself a new lease.
 
 **One connection per unit of work.** The code making a decision owns the
 transaction. For example, checking a reservation, recording the transfer and

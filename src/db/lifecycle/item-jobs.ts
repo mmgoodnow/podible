@@ -24,7 +24,7 @@ export class ItemJobs {
   readonly retirement: RetirementStore;
   constructor(private db: Database, private jobs: Jobs, guard: () => void,
     private retention: RequestRestoration) {
-    this.store = new LifecycleStore(db);
+    this.store = new LifecycleStore(db, undefined, guard);
     this.retirement = new RetirementStore(db,guard);
   }
 
@@ -175,8 +175,8 @@ export class ItemJobs {
   }
 
   registerDownload({transfer,release}:Selection, location: DownloadLocation) {
-    return new InventoryStore(this.db).registerReservedTransfer(transfer.id,transfer.clientId,transfer.nativeId,
-      JSON.stringify(location),release.id);
+    return this.jobs.transaction(() => new InventoryStore(this.db).registerReservedTransfer(
+      transfer.id,transfer.clientId,transfer.nativeId,JSON.stringify(location),release.id));
   }
 
   confirmPart(acquisitionId:string, {release,transfer}:Selection, position:number, ordered?:OrderedChoice, phase?:"settle-add") {

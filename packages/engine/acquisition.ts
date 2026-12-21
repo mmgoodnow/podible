@@ -19,7 +19,7 @@ export class RejectedRelease {
 
 // Only after settling the pinned add, never from a release-health check alone.
 export class ReconciledRejection extends RejectedRelease {
-  constructor(reason: "blocked" | "reuse" | "capacity", key: string, hash: string,
+  constructor(reason: "blocked" | "oversize" | "reuse" | "capacity", key: string, hash: string,
     readonly reconciliation: "bound" | "absent", detail?: string) {
     super(reason, key, hash, detail);
     if (reconciliation !== "absent" && (reconciliation !== "bound" || reason === "capacity"))

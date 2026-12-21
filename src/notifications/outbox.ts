@@ -75,31 +75,33 @@ export class NotificationOutbox {
   }
 
   enqueue(identity: string, ownerMessage: Message, notices: EmailNotice[], now: string, destination = "Plex") {
-    const eventId = hash(identity), eventKey = prefix + "event:" + eventId;
-    const settings = this.settings();
-    const mode = settings.delivery === "live" ? "live" : "dry-run";
-    const inserted = typedRun(this.db, dbSql.insertInto("app_state").values({ key: eventKey, value_json: JSON.stringify({ mode }), updated_at: now })
-      .onConflict(c => c.column("key").doNothing()));
-    if (!inserted.changes || mode !== "live") return;
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      const eventId = hash(identity), eventKey = prefix + "event:" + eventId;
+      const settings = this.settings();
+      const mode = settings.delivery === "live" ? "live" : "dry-run";
+      const inserted = typedRun(this.db, dbSql.insertInto("app_state").values({ key: eventKey, value_json: JSON.stringify({ mode }), updated_at: now })
+        .onConflict(c => c.column("key").doNothing()));
+      if (!inserted.changes || mode !== "live") return;
 
-    const addresses = recipientAddresses(settings.email.recipients);
-    const initial = { attempts: 0, expiresAt: Date.parse(now) + lifetimeMs, inFlight: false, possiblyAccepted: false };
-    const jobs: { id: string; job: PendingDelivery }[] = [];
-    for (const notice of notices) {
-      const target = emailTarget(settings, addresses?.get(notice.userId));
-      if (!target) continue;
-      const title = clean(notice.title), episode = notice.episode && clean(notice.episode);
-      jobs.push({ id: hash(["email", notice.id]), job: {
-        ...initial, channel: "email", userId: notice.userId, binding: target.binding,
-        message: { title: `Available in ${destination}: ${title}`, message: `${episode ? `${title} - ${episode}` : title} is now available in ${destination}.` },
+      const addresses = recipientAddresses(settings.email.recipients);
+      const initial = { attempts: 0, expiresAt: Date.parse(now) + lifetimeMs, inFlight: false, possiblyAccepted: false };
+      const jobs: { id: string; job: PendingDelivery }[] = [];
+      for (const notice of notices) {
+        const target = emailTarget(settings, addresses?.get(notice.userId));
+        if (!target) continue;
+        const title = clean(notice.title), episode = notice.episode && clean(notice.episode);
+        jobs.push({ id: hash(["email", notice.id]), job: {
+          ...initial, channel: "email", userId: notice.userId, binding: target.binding,
+          message: { title: `Available in ${destination}: ${title}`, message: `${episode ? `${title} - ${episode}` : title} is now available in ${destination}.` },
+        } });
+      }
+      const owner = pushoverTarget(settings);
+      if (owner) jobs.push({ id: hash(["pushover", eventId]), job: {
+        ...initial, channel: "pushover", binding: owner.binding, message: ownerMessage,
       } });
-    }
-    const owner = pushoverTarget(settings);
-    if (owner) jobs.push({ id: hash(["pushover", eventId]), job: {
-      ...initial, channel: "pushover", binding: owner.binding, message: ownerMessage,
-    } });
-    if (jobs.length) typedRun(this.db, sql`INSERT INTO app_state(key,value_json,updated_at)
-      SELECT ${pending} || json_extract(value,'$.id'),json_extract(value,'$.job'),${now} FROM json_each(${JSON.stringify(jobs)})`);
+      if (jobs.length) typedRun(this.db, sql`INSERT INTO app_state(key,value_json,updated_at)
+        SELECT ${pending} || json_extract(value,'$.id'),json_extract(value,'$.job'),${now} FROM json_each(${JSON.stringify(jobs)})`);
+    });
   }
 
   claim(now: number): DeliveryClaim | null {

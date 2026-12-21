@@ -141,9 +141,12 @@ export class CrossSeedRepo {
       ORDER BY d.id LIMIT 1`);
   }
   saveReceipt(receipt:SeedReceipt) {
-    this.writes.receipt(receiptSchema.parse(receipt));
+    const value = receiptSchema.parse(receipt);
+    immediateTransaction(this.db, this.beforeWrite, () => this.writes.receipt(value));
   }
-  bind(ref:TorrentRef,operationId:string) { this.writes.bind(digest(ref),operationId); }
+  bind(ref:TorrentRef,operationId:string) {
+    immediateTransaction(this.db, this.beforeWrite, () => this.writes.bind(digest(ref),operationId));
+  }
   recordOutcome(receipt: SeedReceipt, outcome: CrossSeedOutcome, sourceIds: string[]) {
     immediateTransaction(this.db, this.beforeWrite, () => {
       if (outcome.kind === "seeding") {
@@ -205,7 +208,7 @@ export class CrossSeedRepo {
     });
   }
   clearAdd(operationId: string) {
-    this.writes.clear(operationId);
+    immediateTransaction(this.db, this.beforeWrite, () => this.writes.clear(operationId));
   }
   recordOptimistic(operationId: string, input: { planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan }): void {
     z.string().uuid().parse(operationId); planIdSchema.parse(input.planId); hashSchema.parse(input.ref.nativeId);

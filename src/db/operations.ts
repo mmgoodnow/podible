@@ -3,6 +3,7 @@ import type { Attempt, Reservation } from "@podible/operations/admission";
 import { isJobStage } from "../job-types";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
 import { retireSyncJobs } from "./job-records";
+import { validExecutionLink } from "./execution-link";
 import { LostLease } from "../runtime/lease";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -37,6 +38,17 @@ function wakeQuery(now: number) {
 }
 
 function operationRows(db: Database, guard: () => void): OperationRows {
+  // Claims, renewals and the final handoff can use the dispatcher's unscoped
+  // store. A token on a detached generation cannot authorize a job write.
+  function currentOperation(id: string) {
+    const row = dbSql.updateTable("operations").where("id", "=", id);
+    if (!id.startsWith("job:")) return row;
+    return row.where(sql<boolean>`EXISTS (
+      SELECT 1 FROM operations o JOIN job_executions e ON e.run_id=o.id
+      JOIN jobs j ON j.id=e.job_id
+      WHERE o.id=${id} AND ${sql.raw(validExecutionLink(false))})`);
+  }
+
   return {
     write<T>(action: SyncTransactionCallback<T>) {
       return immediateTransaction(db, guard, action);
@@ -53,12 +65,14 @@ function operationRows(db: Database, guard: () => void): OperationRows {
     runningAtOffset: (kind, now, offset) => !!typedGet(db, dbSql.selectFrom("operations").select("id")
       .where("kind", "=", kind).where("status", "=", "running").where("due_ms", ">", now)
       .limit(1).offset(offset)),
-    start: (id, change) => typedRun(db, dbSql.updateTable("operations").set(change).where("id", "=", id)),
+    start(id, change) {
+      if (!typedRun(db, currentOperation(id).set(change)).changes)
+        throw new LostLease("Operation no longer owns this job generation");
+    },
     update(where, change) {
-      const query = dbSql.updateTable("operations").set(change);
-      const row = query.where("id", "=", where.id);
+      const row = currentOperation(where.id).set(change);
       const fenced = "kind" in where ? row.where("kind","=",where.kind).where("status","=",where.status)
-        : "lease" in where ? row.where("lease", "=", where.lease).where("due_ms", ">", where.unexpiredAt)
+        : "lease" in where ? row.where("status", "=", "running").where("lease", "=", where.lease).where("due_ms", ">", where.unexpiredAt)
         : row.where("status", "in", where.statuses);
       if (!typedRun(db,fenced).changes) return 0;
       const status = "kind" in where ? "retry" : change.status;

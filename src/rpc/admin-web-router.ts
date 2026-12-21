@@ -5,7 +5,10 @@ import { decisionSummary, historyLimit } from "@podible/application/decision-sum
 import { underPressure } from "@podible/engine/retention";
 import { movieProgress } from "../movies/acquisition-state";
 import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
+import { bindPlexSelection, cachedServers, CACHE_TTL, labelSanitizer, machineId, publicServers,
+  selectPlexServer, serverSchema, storeServers, type PlexSelectionStore } from "../application/plex-selection";
+import { bindLibraryRefresh, refreshLibrary, type LibraryRefreshStore } from "../application/library-refresh";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -37,7 +40,7 @@ type IntakeScan = IntakeReview & { readonly intake: Pick<Access<"intake">["intak
 type IntakeConfirmation = IntakeReview & { readonly intake: Pick<Access<"intake">["intake"], "confirm"> };
 type UserList = Access<"readSettings"> & { readonly identity: Pick<Access<"identity">["identity"], "listUsers"> };
 type ServerDiscovery = Access<"readSettings" | "getJsonState" | "setJsonState">;
-type ServerSelection = Access<"readSettings" | "setJsonState" | "transaction" | "updateSettings">;
+type ServerSelection = { readonly settings: PlexSelectionStore };
 
 export type AdminWebStores = Access<"readMigrationCoverage" | "listJobsByType" | "createJob">
   & IntakeScan & IntakeConfirmation & UserList & ServerDiscovery & ServerSelection & OperationsView
@@ -49,9 +52,7 @@ export type AdminWebStores = Access<"readMigrationCoverage" | "listJobsByType" |
 const empty = z.object({}).strict();
 const id = z.number().int().positive().safe();
 const count = z.number().int().nonnegative().safe();
-const machineId = z.string().min(1).max(256).regex(/^[a-zA-Z0-9._:-]+$/);
 const safeErrorSchema = z.object({ code: z.string(), message: z.string() });
-const serverSchema = z.object({ machineId, name: z.string(), product: z.string(), owned: z.boolean(), sourceTitle: z.string().nullable() });
 export const adminWebUsersSchema = z.object({ users: z.array(z.object({
   id, provider: z.string(), username: z.string(), displayName: z.string().nullable(), isAdmin: z.boolean(),
   createdAt: z.string(), updatedAt: z.string(),
@@ -108,7 +109,6 @@ export const adminWebOpsSchema = z.object({
 });
 export type AdminWebOps = z.infer<typeof adminWebOpsSchema>;
 type PublicJob = z.infer<typeof adminWebJobSchema>;
-type PublicServer = z.infer<typeof serverSchema>;
 type Work = z.infer<typeof workSchema>;
 type Context = Omit<Work, "job"> & { suppressIncident: boolean };
 export type AdminWebDependencies = {
@@ -119,10 +119,6 @@ export type AdminWebDependencies = {
   transmission?: AdminTransmissionReader | null;
 };
 
-const CACHE_KEY = "plex_server_devices";
-const CACHE_TTL = 5 * 60_000;
-const cacheSchema = z.object({ ownerTokenHash: z.string(), fetchedAtMs: count, servers: z.array(serverSchema) });
-const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 const iso = (value: string | null | undefined) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const active = (job: JobRow) => jobActive(job.status);
 
@@ -130,46 +126,11 @@ function settingsForRead(repo: Access<"readSettings">): AppSettings {
   return repo.readSettings() ?? defaultSettings();
 }
 
-function labelSanitizer(settings: AppSettings) {
-  const secrets: string[] = [];
-  const visit = (value: unknown, key = "") => {
-    if (typeof value === "string" && value && /token|password|secret|api.?key|private.?key/i.test(key)) secrets.push(value);
-    else if (value && typeof value === "object") for (const [name, child] of Object.entries(value)) visit(child, name);
-  };
-  visit(settings);
-  return (value: string) => {
-    let result = value.replace(/https?:\/\/\S+/gi, "[redacted URL]")
-      .replace(/(?:bearer|basic)\s+\S+/gi, "[redacted credential]")
-      .replace(/((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+/gi, "$1[redacted]")
-      .replace(/[\x00-\x1f\x7f]/g, " ");
-    for (const secret of secrets) result = result.split(secret).join("[redacted]");
-    return result.slice(0, 300);
-  };
-}
-
 function publicJob(job: JobRow, now: number, retryPending = false): PublicJob {
   return {
     id: job.id, type: job.type, bookId: job.book_id, releaseId: job.release_id,
     attempts: job.attempt_count, maxAttempts: job.max_attempts, ...jobOutcome(job, now, retryPending),
   };
-}
-
-function publicServers(devices: readonly PublicServer[], settings: AppSettings): PublicServer[] {
-  const label = labelSanitizer(settings);
-  const seen = new Set<string>();
-  return devices.filter((device) => machineId.safeParse(device.machineId).success &&
-    label(device.machineId) === device.machineId && !seen.has(device.machineId) && Boolean(seen.add(device.machineId)))
-    .map((device) => ({ machineId: device.machineId, name: label(device.name), product: label(device.product),
-      owned: device.owned, sourceTitle: device.sourceTitle === null ? null : label(device.sourceTitle) }));
-}
-
-function cachedServers(repo: Access<"getJsonState">, settings: AppSettings, now: number) {
-  const parsed = cacheSchema.safeParse(repo.getJsonState(CACHE_KEY));
-  if (!parsed.success || parsed.data.ownerTokenHash !== tokenHash(settings.auth.plex.ownerToken) || parsed.data.fetchedAtMs > now) return null;
-  return { ...parsed.data, servers: publicServers(parsed.data.servers, settings) };
-}
-function storeServers(repo: Access<"setJsonState">, settings: AppSettings, servers: PublicServer[], now: number) {
-  repo.setJsonState(CACHE_KEY, { ownerTokenHash: tokenHash(settings.auth.plex.ownerToken), fetchedAtMs: now, servers });
 }
 
 async function storageView(repo: Access<"getJsonState">, settings: AppSettings): Promise<AdminWebOps["storage"]> {
@@ -567,20 +528,14 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
     selectPlexServer: defineMethod({ auth: "admin", summary: "Select an exact freshly verified Plex server without replacing other settings.",
       paramsSchema: z.object({ machineId }).strict(), resultSchema: z.object({ selectedMachineId: z.string() }),
       async handler(ctx: RpcContext<ServerSelection>, params) {
-        const settings = settingsForRead(ctx.repo), token = settings.auth.plex.ownerToken;
-        if (!token) throw new RpcError(-32602, "Link a Plex owner account before selecting a server");
-        let devices: PlexServerDevice[];
-        try { devices = await fetchServers(settings); } catch { throw new RpcError(-32000, "Plex server discovery failed; selection was not changed"); }
-        const matches = devices.filter((server) => server.machineId === params.machineId && server.provides.includes("server"));
-        if (matches.length !== 1 || !publicServers(matches, settings).some((server) => server.machineId === params.machineId))
-          throw new RpcError(-32602, "Select a server from the freshly verified Plex server list");
-        return ctx.repo.transaction(() => {
-          const current = settingsForRead(ctx.repo);
-          if (current.auth.plex.ownerToken !== token) throw new RpcError(-32000, "Plex owner identity changed; reload server discovery before selecting");
-          ctx.repo.updateSettings({ ...current, auth: { ...current.auth, plex: { ...current.auth.plex, machineId: params.machineId } } });
-          storeServers(ctx.repo, current, publicServers(devices.filter((server) => server.provides.includes("server")), current), now());
-          return { selectedMachineId: params.machineId };
-        });
+        const result = await selectPlexServer(bindPlexSelection(ctx.repo.settings, fetchServers, now), params.machineId);
+        switch (result.status) {
+          case "selected": return { selectedMachineId: result.selectedMachineId };
+          case "unlinked": throw new RpcError(-32602, "Link a Plex owner account before selecting a server");
+          case "unavailable": throw new RpcError(-32000, "Plex server discovery failed; selection was not changed");
+          case "invalid": throw new RpcError(-32602, "Select a server from the freshly verified Plex server list");
+          case "changed": throw new RpcError(-32000, "Plex owner identity changed; reload server discovery before selecting");
+        }
       } }),
     ops: defineMethod({ auth: "admin", readOnly: true, summary: "Read active media work, genuine failures, provider cooldowns, and verified/unknown storage facts.",
       paramsSchema: z.object({ includeJobs: z.boolean().default(false) }).strict(), resultSchema: adminWebOpsSchema,
@@ -593,15 +548,7 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
       } }),
     refresh: defineMethod({ auth: "admin", summary: "Queue one bounded full-library refresh through the existing transactional outbox.", paramsSchema: empty,
       resultSchema: z.object({ jobId: id, shared: z.boolean() }),
-      handler(ctx: RpcContext<Access<"transaction" | "listJobsByType" | "createJob">>) {
-        return ctx.repo.transaction(() => {
-          const existing = ctx.repo.listJobsByType("full_library_refresh").find((job) =>
-            active(job));
-          if (existing) return { jobId: existing.id, shared: true };
-          const job = ctx.repo.createJob({ type: "full_library_refresh", maxAttempts: 2, idempotencyKey: `admin-refresh:${randomUUID()}` });
-          return { jobId: job.id, shared: false };
-        });
-      } }),
+      handler: (ctx: RpcContext<LibraryRefreshStore>) => refreshLibrary(bindLibraryRefresh(ctx.repo)) }),
   });
 }
 

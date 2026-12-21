@@ -1,8 +1,8 @@
 import { appendFileSync, existsSync, promises as fs } from "node:fs";
 import { openDatabase } from "../../src/db";
+import { bookOutput } from "../../src/db/lifecycle/book-outputs";
 import { Usage, type ModelProvider } from "@openai/agents-core";
 import { BooksRepo } from "../../src/repo";
-import type { SyncTransactionCallback } from "../../src/db-transaction";
 import { testWorker } from "./native-worker";
 import { connectBookTorrentFixture } from "../mocks/book-torrent";
 
@@ -29,30 +29,6 @@ fs.readdir = (async (...args: Parameters<typeof fs.readdir>) => {
     await checkpoint("before-publication");
   return result;
 }) as typeof fs.readdir;
-const transaction = BooksRepo.prototype.transaction;
-const pending = new Set<string>();
-function observeCommitted() {
-  if (db.inTransaction) return;
-  for (const name of pending) observe(name);
-  pending.clear();
-}
-const transactionDepth = new WeakMap<BooksRepo, number>();
-BooksRepo.prototype.transaction = function <T>(fn: SyncTransactionCallback<T>): T {
-  const depth = (transactionDepth.get(this) ?? 0) + 1;
-  transactionDepth.set(this, depth);
-  let value: T;
-  try {
-    value = transaction.call(this, fn) as T;
-  } finally {
-    transactionDepth.set(this, depth - 1);
-  }
-  observeCommitted();
-  if (depth === 1 && value && typeof value === "object" && "mime" in value && "source_release_id" in value) {
-    appendFileSync(`${root}/events`, "asset-publication\n");
-    if (boundary === "asset-publication" && !existsSync(`${root}/resume`)) process.kill(process.pid, "SIGSTOP");
-  }
-  return value;
-};
 const bookTorrentClient = connectBookTorrentFixture(await fs.readFile(`${root}/book-torrent-url`, "utf8"));
 const ensureAdded = bookTorrentClient.ensureAdded.bind(bookTorrentClient);
 bookTorrentClient.ensureAdded = async (input) => {
@@ -117,22 +93,54 @@ const modelProvider: ModelProvider = {
 };
 // Observe real commits rather than a second worker's step names.
 const seen = new Set<string>();
+const pending: string[] = [];
+const acquire = db.query<{ id: number }, []>("SELECT id FROM jobs WHERE type = 'acquire'").get();
+if (!acquire) throw new Error("Missing fixture acquisition");
+const firstOutput = () => bookOutput(db, acquire.id, 0);
+if (firstOutput()) seen.add("asset-publication");
 function observe(name:string) {
   if (seen.has(name)) return;
   seen.add(name);
   appendFileSync(`${root}/events`, name + "\n");
   if (name === boundary && !existsSync(`${root}/resume`)) process.kill(process.pid, "SIGSTOP");
 }
+function observeCommitted() {
+  if (db.inTransaction) return;
+  for (const name of pending) observe(name);
+  pending.length = 0;
+  if (!seen.has("asset-publication") && firstOutput()) observe("asset-publication");
+}
+// The asset and its producer are written inside a savepoint. Stop only once
+// the enclosing transaction returns successfully, before any follow-up work.
+const transaction = db.transaction.bind(db);
+db.transaction = <A extends unknown[], T>(fn: (...args: A) => T) => {
+  const tx = transaction(fn);
+  const wrap = (run: (...args: A) => T) => (...args: A) => {
+    const start = pending.length;
+    let result: T;
+    try {
+      result = run(...args);
+    } catch (error) {
+      pending.length = start;
+      throw error;
+    }
+    observeCommitted();
+    return result;
+  };
+  return Object.assign(wrap(tx), {
+    deferred: wrap(tx.deferred), immediate: wrap(tx.immediate), exclusive: wrap(tx.exclusive),
+  });
+};
 const { OperationStore } = await import("../../src/db/operations");
 const persist = OperationStore.prototype.checkpoint;
 OperationStore.prototype.checkpoint = function(claim, state, stage) {
   persist.call(this,claim,state,stage);
   if (claim.kind !== "acquire") return;
   // Each completed part checkpoints the selection again before import.
-  if (stage === "inspect") pending.add("download:inspect");
+  if (stage === "inspect") pending.push("download:inspect");
   if ((stage === "select" || stage === "register") && state && typeof state === "object" && "selection" in state &&
       state.selection && typeof state.selection === "object" && "rankingId" in state.selection) {
-    pending.add("approved" in state.selection ? "before-snatch" : "audio:selection");
+    pending.push("approved" in state.selection ? "before-snatch" : "audio:selection");
   }
   observeCommitted();
 };

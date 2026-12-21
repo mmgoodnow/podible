@@ -1,10 +1,11 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
+import { rm } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { downloadCover } from "./covers";
 import { queueMissingCoverGeneration } from "./cover-generation";
 import { fetchOpenLibraryMetadata } from "./openlibrary";
 import type { BookRow, LibraryBook } from "../app-types";
 import type { Access } from "../runtime/store-ports";
-import { runEffectId } from "../runtime/execution-effects";
 
 export const CURRENT_OPENLIBRARY_METADATA_VERSION = 4;
 
@@ -29,39 +30,44 @@ export async function hydrateBookFromOpenLibrary(
   assertActive(ctx);
   if (!metadata) return false;
 
-  const mergedIdentifiers = {
-    ...book.identifiers,
-    ...(metadata.identifiers ?? {}),
-  };
-
   const currentRow = repo.catalog.getBookRow(book.id);
-  let coverPath = currentRow?.cover_path ?? null;
-  if (!coverPath && metadata.coverUrl) {
-    const identity = runEffectId(["metadata", book.id]);
-    const filename = identity ? `.cover-metadata-${identity}` : "cover";
-    const downloaded = await downloadCover(repo, book, metadata.coverUrl, filename);
-    if (downloaded) {
-      coverPath = downloaded;
-    }
-  }
+  if (!currentRow) return false;
+  // Never write the manual cover or another in-flight lookup's file. Only
+  // the transaction below decides which download becomes visible.
+  const coverPath = !currentRow.cover_path && metadata.coverUrl
+    ? await downloadCover(repo, book, metadata.coverUrl, `.cover-metadata-${crypto.randomUUID()}`)
+    : null;
 
-  repo.transaction(() => {
+  const commit = () => {
     assertActive(ctx);
-    const latest = repo.catalog.getBookRow(book.id);
-    if (!latest) return;
-    repo.catalog.updateBookMetadata(book.id, {
-      coverPath: latest.cover_path ?? coverPath ?? null,
-      publishedAt: metadata.publishedAt ?? book.publishedAt ?? null,
-      description: metadata.description ?? book.description ?? null,
-      descriptionHtml: metadata.descriptionHtml ?? book.descriptionHtml ?? null,
-      language: metadata.language ?? null,
-      identifiers: mergedIdentifiers,
-      series: metadata.series ?? book.series,
+    const latest = repo.catalog.getBookMetadata(book.id);
+    if (!latest || latest.identifiers.openlibrary !== book.identifiers.openlibrary) return null;
+
+    // Refresh stale values (including clearing unconfirmed language/series)
+    // only where another writer has not edited them during provider or file I/O.
+    const descriptionUnchanged = latest.description === book.description && latest.description_html === book.descriptionHtml;
+    const identifiers = Object.fromEntries(Object.entries(metadata.identifiers ?? {})
+      .filter(([key]) => latest.identifiers[key] === book.identifiers[key]));
+    const updated = repo.catalog.updateBookMetadata(book.id, {
+      coverPath: latest.cover_path ? undefined : coverPath,
+      publishedAt: latest.published_at === book.publishedAt ? metadata.publishedAt : undefined,
+      description: descriptionUnchanged ? metadata.description : undefined,
+      descriptionHtml: descriptionUnchanged ? metadata.descriptionHtml : undefined,
+      language: latest.language === book.language ? metadata.language ?? null : undefined,
+      identifiers,
+      series: isDeepStrictEqual(latest.series, book.series) ? metadata.series : undefined,
       openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION,
       openLibraryHydratedAt: new Date().toISOString(),
     });
-    if (!latest.cover_path && !coverPath) queueMissingCoverGeneration(repo, book.id);
-  });
+    if (!updated.cover_path) queueMissingCoverGeneration(repo, book.id);
+    return updated;
+  };
 
-  return true;
+  let saved: BookRow | null = null;
+  try {
+    saved = repo.transaction(commit);
+    return saved !== null;
+  } finally {
+    if (coverPath && saved?.cover_path !== coverPath) await rm(coverPath, { force: true });
+  }
 }

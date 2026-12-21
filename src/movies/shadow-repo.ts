@@ -2,6 +2,7 @@ import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
+import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import {
   shadowInputSchema,
   shadowResultSchema,
@@ -16,11 +17,8 @@ export class MovieShadowRepo {
     private beforeWrite: () => void,
     private getJob: (id: number) => JobRow | null,
   ) {}
-  transaction<T>(fn: () => T): T {
-    return this.db.transaction(() => {
-      this.beforeWrite();
-      return fn();
-    })();
+  transaction<T>(fn: SyncTransactionCallback<T>): T {
+    return immediateTransaction(this.db, this.beforeWrite, fn);
   }
   capture(raw: ShadowInput) {
     const input = shadowInputSchema.parse(raw);
@@ -39,19 +37,18 @@ export class MovieShadowRepo {
     });
   }
   attachJob(id: number, jobId: number) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
-      .set({ job_id: jobId }).where("id", "=", id));
+    this.transaction(() => typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
+      .set({ job_id: jobId }).where("id", "=", id)));
   }
   finish(id: number, result: ShadowResult) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
-      .set({ result_json: JSON.stringify(shadowResultSchema.parse(result)) }).where("id", "=", id));
+    const result_json = JSON.stringify(shadowResultSchema.parse(result));
+    this.transaction(() => typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
+      .set({ result_json }).where("id", "=", id)));
   }
   review(id: number, review: Parameters<typeof shadowReviewSchema.parse>[0]) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
-      .set({ review_json: JSON.stringify(shadowReviewSchema.parse(review)) }).where("id", "=", id));
+    const review_json = JSON.stringify(shadowReviewSchema.parse(review));
+    this.transaction(() => typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
+      .set({ review_json }).where("id", "=", id)));
   }
   get(id: number) {
     const row = typedGet(this.db, dbSql.selectFrom("movie_shadow_cases").selectAll().where("id", "=", id));

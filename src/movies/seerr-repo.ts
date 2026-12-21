@@ -12,16 +12,18 @@ export class MovieSeerrRepo {
       .where("instance", "=", instance));
   }
   start(instance: string, baselineId: number, cursor: string) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.insertInto("movie_request_feeds").orIgnore().values({
-      instance, baseline_id: baselineId, cursor, created_at: new Date().toISOString(),
-    }));
-    return this.feed(instance)!;
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      typedRun(this.db, dbSql.insertInto("movie_request_feeds").orIgnore().values({
+        instance, baseline_id: baselineId, cursor, created_at: new Date().toISOString(),
+      }));
+      return this.feed(instance)!;
+    });
   }
   advance(instance: string, cursor: string) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.updateTable("movie_request_feeds").set({ cursor: sql<string>`max(cursor, ${cursor})` })
-      .where("instance", "=", instance));
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      typedRun(this.db, dbSql.updateTable("movie_request_feeds").set({ cursor: sql<string>`max(cursor, ${cursor})` })
+        .where("instance", "=", instance));
+    });
   }
   origin(instance: string, id: number) {
     return typedGet(this.db, dbSql.selectFrom("movie_request_origins").select("request_id as requestId")

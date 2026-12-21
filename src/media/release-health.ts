@@ -11,6 +11,7 @@ import { attributedVideoVersions, versionHistory, videoVersionKeys } from "../db
 import { videoMembers } from "../db/lifecycle/video-members";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../db-transaction";
 import { versionDownloads, videoOrigins } from "../db/lifecycle/origins";
 import { blockedFile, blockedOrigin } from "../db/lifecycle/release-evidence";
 import { assertEligible, blockedOffer, evidenceSchema, sourceSchema, stateKey, InventoryStore } from "@podible/lifecycle/store";
@@ -160,25 +161,26 @@ export class ReleaseHealthRepo {
 
   recordConfirmedNuke(input: ConfirmedReleaseNuke, actorUserId: number): ReleaseHealthEvidence {
     const command = confirmedReleaseNukeSchema.parse(input);
-    const actor = typedGet(this.db, dbSql.selectFrom("users").select("is_admin").where("id", "=", id.parse(actorUserId)));
-    if (!actor?.is_admin) throw new Error("Only administrators may confirm a release nuke");
-    const source = this.source(command.sourceTorrentId);
-    if (!source) throw new Error("Unknown source torrent");
-    const previous = this.evidence(source.id);
-    const report = previous?.reports.find((entry) => entry.reportId === command.reportId);
-    if (report && (report.reason !== command.reason || report.reportedByUserId !== actorUserId))
-      throw new Error("Nuke report UUID belongs to another command");
-    if (report) return previous!;
-    const evidence: ReleaseHealthEvidence = { version: 1, status: "confirmed-nuked", source,
-      reports: [...(previous?.reports ?? []), { reportId: command.reportId, reportedByUserId: actorUserId,
-        reason: command.reason, reportedAt: new Date().toISOString() }] };
-    this.beforeWrite();
-    typedRun(this.db, dbSql.insertInto("app_state").values({
-      key: stateKey(source.id), value_json: JSON.stringify(evidence), updated_at: new Date().toISOString(),
-    }).onConflict(oc => oc.column("key").doUpdateSet(eb => ({
-      value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
-    }))));
-    return evidence;
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      const actor = typedGet(this.db, dbSql.selectFrom("users").select("is_admin").where("id", "=", id.parse(actorUserId)));
+      if (!actor?.is_admin) throw new Error("Only administrators may confirm a release nuke");
+      const source = this.source(command.sourceTorrentId);
+      if (!source) throw new Error("Unknown source torrent");
+      const previous = this.evidence(source.id);
+      const report = previous?.reports.find((entry) => entry.reportId === command.reportId);
+      if (report && (report.reason !== command.reason || report.reportedByUserId !== actorUserId))
+        throw new Error("Nuke report UUID belongs to another command");
+      if (report) return previous!;
+      const evidence: ReleaseHealthEvidence = { version: 1, status: "confirmed-nuked", source,
+        reports: [...(previous?.reports ?? []), { reportId: command.reportId, reportedByUserId: actorUserId,
+          reason: command.reason, reportedAt: new Date().toISOString() }] };
+      typedRun(this.db, dbSql.insertInto("app_state").values({
+        key: stateKey(source.id), value_json: JSON.stringify(evidence), updated_at: new Date().toISOString(),
+      }).onConflict(oc => oc.column("key").doUpdateSet(eb => ({
+        value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
+      }))));
+      return evidence;
+    });
   }
 }
 

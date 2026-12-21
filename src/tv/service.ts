@@ -1,9 +1,8 @@
 import { z } from "zod";
 import type { Access } from "../runtime/store-ports";
-import { ensurePresentIntent } from "../media/retention-service";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
+import { admitTvDemand } from "./admission";
 import { canonicalTvSeasons, configuredTvCatalog, tvSpecialEpisodeKeySchema, verifiedTvSpecials, TvCatalogError, type TvCatalog } from "./catalog";
-import { nativeTvRequestKey } from "./repo";
 import type { TvRequest } from "./types";
 
 const unique = <T>(values: T[]) => new Set(values).size === values.length;
@@ -46,39 +45,9 @@ export async function requestTvSelection(repo: Access<"transaction" | "tv" | "ge
   input: z.input<typeof tvRequestSelectionSchema>, options: { testOnly?: boolean } = {}) {
   const selection = tvRequestSelectionSchema.parse(input);
   const scope = { ...selection, seasonNumbers: selection.seasonNumbers ?? [], specialEpisodeKeys: selection.specialEpisodeKeys ?? [] };
-  const { entry, seasons } = canonicalTvSeasons(await catalog.resolve(scope.tmdbId), scope.tmdbId);
-  const wanted = selectedEpisodeKeys(scope, seasons);
-  return repo.transaction(() => {
-    if (options.testOnly && repo.tv.entries().some(e => e.key === entry.key || e.tmdbId === entry.tmdbId || (entry.tvdbId && e.tvdbId === entry.tvdbId)))
-      throw new Error("Cannot test an existing show");
-    const published = repo.tv.publishedEpisodeKeys(wanted);
-    if (scope.seasonNumbers.some(season => seasons.get(season)!.every(ep => published.has(ep.key))))
-      throw new TvCatalogError("A selected season is already in Plex. Refresh the show and select only seasons with missing episodes.", "unsupported");
-    if (scope.specialEpisodeKeys.some(key => published.has(key)))
-      throw new TvCatalogError("A selected special is already in Plex. Refresh the show and select only missing specials.", "unsupported");
-    const requestKey = nativeTvRequestKey(scope.tmdbId, scope.seasonNumbers, scope.specialEpisodeKeys);
-    const previousRequests = repo.tv.requests(userId).filter(request => request.request_key === requestKey);
-    for (const previous of previousRequests) {
-      const target = repo.tv.target(previous.target_id)!;
-      const priorEntry = repo.tv.entry(target.entry_id)!;
-      if (priorEntry.key !== entry.key || priorEntry.tvdbId !== entry.tvdbId ||
-          repo.tv.requestedEpisodes(previous.id).some((ep) => !wanted.has(ep.key)))
-        throw new TvCatalogError("Canonical mapping changed for this TV request; correct the mapping before re-requesting. Existing identities were retained.", "unsupported");
-    }
-    const prior = scope.specialEpisodeKeys.length ? previousRequests.find(request => !request.withdrawn_at) ?? previousRequests[0] : undefined;
-    if (scope.specialEpisodeKeys.length && repo.tv.requestedEpisodeKeys(scope.specialEpisodeKeys, prior?.id).size)
-      throw new TvCatalogError("A selected special is already requested. Refresh the show and select only unrequested specials.", "unsupported");
-    const policy = prior ? JSON.parse(repo.tv.target(prior.target_id)!.policy_json) : repo.getSettings().movies.qualityPolicy;
-    const request = repo.tv.requestNativeSelection(userId, entry, policy, scope.seasonNumbers, scope.specialEpisodeKeys, [...wanted]);
-    const key = { namespace: "tv-target", id: String(request.targetId) };
-    repo.tvRetention.restoreDemand(request.targetId, request.episodeIds);
-    if (repo.retention.get(key)?.desiredPresence !== "present")
-      ensurePresentIntent(repo, key, "User explicitly requested TV episodes");
-    if (options.testOnly) repo.testRequests.mark("tv", request.targetId, request.requestId, userId);
-    else repo.testRequests.adopt("tv", request.targetId);
-    repo.admit({kind:"tv",requestId:request.requestId,reason:"initial",seasons:true});
-    return request;
-  });
+  const resolved = canonicalTvSeasons(await catalog.resolve(scope.tmdbId), scope.tmdbId);
+  const wanted = selectedEpisodeKeys(scope, resolved.seasons);
+  return admitTvDemand({ source: "viewer", repo, userId, scope, catalog: resolved, wanted, testOnly: options.testOnly })[0]!;
 }
 
 /** Metadata-only intake hook. No acquisition, external mutation, or implicit resurrection. */

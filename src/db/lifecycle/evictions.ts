@@ -10,7 +10,7 @@ export const hiddenVersions = `SELECT plan_json ->> '$.version' FROM lifecycle_e
     AND (finished_at IS NULL OR result_json ->> '$.restored' IS NOT 1)`;
 
 export class BookRemovalInventory {
-  constructor(private db:Database) {}
+  constructor(private db:Database, private readonly beforeWrite: () => void = () => {}) {}
 
   editions(after=0) {
     return typedAll(this.db, dbSql.selectFrom("manifestation_keys as m").innerJoin("lifecycle_publications as p", "p.version_id", "m.version_id")
@@ -31,6 +31,8 @@ export class BookRemovalInventory {
   }
 
   restore(item:string,version:string,publisher:string|null,paths:string[]) {
+    if (!this.db.inTransaction) throw new Error("Restoration requires a cleanup transaction");
+    this.beforeWrite();
     const present = typedAll(this.db, dbSql.selectFrom("lifecycle_version_files as f").innerJoin("lifecycle_files as l", "l.id", "f.file_id")
       .select("l.id").where("f.item_id", "=", item).where("f.version_id", "=", version)
       .where(sql<boolean>`l.path IN (SELECT value FROM json_each(${JSON.stringify(paths)}))`)).map(row=>row.id);

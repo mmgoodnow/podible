@@ -418,7 +418,7 @@ test("normal TV sync hydrates three old unmodified origins per pass, persists it
     for (let number = 1; number <= 4; number++) {
       const entry = { ...catalog(), key: `tvdb:${1000 + number}`, tvdbId: 1000 + number, tmdbId: 2000 + number,
         refs: [{ provider: "sonarr" as const, id: String(number), instance, source: "sonarr:series" }] };
-      ids.push(s.repo.tv.requestApproved({ userId: user.id, entry, policy: {}, episodeKeys: [entry.episodes[0]!.key],
+      ids.push(s.repo.tv.recordSelection({ userId: user.id, entry, policy: {}, episodeKeys: [entry.episodes[0]!.key],
         origin: { instance: s.instance, externalRequestId: number, source: { request: sourceRequest(number) } } }).entryId);
     }
     s.db.query("UPDATE tv_entries SET metadata_json=json_remove(metadata_json,'$.posterUrl')").run();
