@@ -2,6 +2,10 @@
 
 Make the shared media engine responsible for shared behavior. Keep one self-hosted service. Replace replay with small, explicit operations in the application database, without sacrificing crash recovery or seeding obligations.
 
+**Current:** The [application acceptance contract](application-architecture.md)
+sets the next six phases against `520b5ff3`. Existing lifecycle results remain
+safeguards, not proof of application progress.
+
 ## Data access: give each caller only what it needs
 
 At `e4b4b1d6`, 109 production files named `BooksRepo`. The problem wasn't its

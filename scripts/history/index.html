@@ -57,7 +57,66 @@ hr { border:none; border-top:1px solid #e4e8e6; margin:23px 0 16px }
 .bar { height:5px; background:#eaf0ee; border-radius:3px }
 .bar div { height:100%; background:#21847f; border-radius:3px }
 footer { text-align:center }
-#arch-link { color:#14665d; font-weight:600 }
+#arch-link,#app-link { color:#14665d; font-weight:600 }
+#application { --rule:#e1e8e5; --muted:#526466; --green:#106653; --red:#9c3428; --gold:#805000; font-size:14px; scroll-margin:12px }
+#application :is(button,summary):focus-visible { outline:2px solid #154e4c; outline-offset:2px }
+#application .row { gap:6px 12px }
+#application button { background:#eef4f1; color:#175d56 }
+#application button:hover { background:#dceee9 }
+#app-summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 16px; margin:14px 0; color:var(--muted) }
+#app-summary strong { font:normal 24px Georgia,serif; color:var(--green) }
+#app-summary b { font-weight:600 }
+#app-summary .guard-warning { background:#fae5de; color:var(--red); border-radius:5px; padding:3px 8px }
+#app-body { display:grid; grid-template-columns:1.18fr 1fr; align-items:start; gap:28px }
+#app-body > * { min-width:0 }
+#application h3,#app-table caption { margin:0; font-weight:650; font-size:14px; text-align:left }
+#application small { color:var(--muted); font-size:12px }
+#app-phases { margin:7px 0; border-top:1px solid var(--rule) }
+#app-phases details { border-bottom:1px solid var(--rule); overflow-wrap:anywhere }
+#app-phases summary { cursor:pointer }
+#app-phases > details > summary { display:grid; align-items:center; grid-template-columns:auto 1fr auto auto; gap:10px; padding:10px 2px; list-style:none }
+#app-phases > details > summary::-webkit-details-marker { display:none }
+#app-phases summary:hover,#app-phases details[open] { background:#f7f9f8 }
+#app-phases > details > summary::before { content:""; width:6px; height:6px; margin:0 3px; border:solid var(--muted); border-width:0 1.5px 1.5px 0; transform:rotate(-45deg) }
+#app-phases > details[open] > summary::before { transform:rotate(45deg) }
+#app-phases summary code { margin-right:8px }
+#app-phases span { font-size:12px; font-weight:600; padding:3px 7px; border-radius:5px; text-align:center }
+#app-phases .passed { color:var(--green); background:#def2ea }
+#app-phases .open { color:var(--gold); background:#fff2d8 }
+#app-phases .failed { color:var(--red); background:#fae5de }
+#app-phases ul { list-style:none; margin:0; padding:0 12px 3px 20px; font-size:13px }
+#app-phases li { padding:8px 0; border-top:1px solid var(--rule) }
+#app-phases li span { display:inline-block; margin-right:6px }
+#app-phases li details { font-size:12px; margin-top:5px; border:0; color:var(--green) }
+#app-phases li code { display:block; margin-top:4px }
+#app-phases p { white-space:pre-wrap; margin:4px 0 0 }
+#app-table { border-collapse:collapse; width:100%; font-size:13px; text-align:right }
+#app-table caption { padding-bottom:7px }
+#app-table :is(th,td) { padding:2px 4px; border-bottom:1px solid var(--rule) }
+#app-table th { font-weight:500; text-align:left; overflow-wrap:anywhere }
+#app-table thead th { font-size:12px; color:var(--muted); background:#eef3f1 }
+#app-table thead th:not(:first-child) { text-align:right }
+#app-table .current { font-weight:650; background:#edf7f4; color:#154e4c }
+#app-table .unchanged { color:#647373 }
+#app-table td { white-space:nowrap }
+#app-history { margin-top:16px; border-top:1px solid var(--rule); padding-top:12px }
+#app-runs { display:flex; align-items:stretch; gap:5px; overflow-x:auto; position:relative; padding:5px; margin:3px -5px -5px }
+#app-runs > * { flex:none; text-align:center; font-size:12px; display:flex; flex-direction:column; justify-content:center; gap:2px; padding:5px 10px }
+#app-runs [aria-pressed=true],#app-runs [aria-current=true] { box-shadow:inset 0 0 0 2px #14665d; border-radius:6px }
+#app-runs code { font-size:11px }
+#app-runs i { display:block; height:22px; background:linear-gradient(to top,#188473 var(--progress),#d7e3df var(--progress)); border-radius:2px }
+#app-runs .gap { color:var(--muted); background:repeating-linear-gradient(-45deg,#f3f6f5 0 2px,transparent 2px 6px); border-radius:6px }
+#app-runs .boundary { color:var(--muted); border-left:1px dashed #95aaa4 }
+@media(max-width:960px) {
+ #app-body { grid-template-columns:1fr; gap:16px }
+}
+@media(max-width:550px) {
+ #app-phases > details > summary { gap:6px; font-size:13px }
+ #app-phases summary code { margin-right:5px }
+ #app-phases ul { padding:0 6px }
+ #app-table { font-size:12px }
+ #app-table :is(th,td) { padding:3px 2px }
+}
 #acceptance { border-block:1px solid #d7ddd9; margin:22px 0 0; padding:20px 0; font-size:14px }
 #acceptance select { font:inherit; color:inherit; max-width:100%; padding:5px; border:1px solid #ccd6d4; border-radius:5px; background:white }
 #acceptance-grid { max-height:480px; overflow:auto; margin-top:12px }
@@ -137,12 +196,39 @@ footer { text-align:center }
       <path d="M6 25V22H14V18H21V14H26V25" fill="#6fc8bb"/>
     </svg>
     <h1>Podible <span>/ History</span></h1>
+    <a href="#application" id="app-link">Application</a>
     <a href="#architecture" id="arch-link">Architecture</a>
     <a href="#acceptance" style="color:#14665d">Acceptance</a>
   </div>
   <div class="row"><code id="meta"></code><div id="status" role="status">Connecting</div></div>
 </header>
 <main hidden>
+  <section id="application" aria-labelledby="app-title" hidden>
+    <div class="title">
+      <h2 id="app-title">Application progress</h2>
+      <div class="row">
+        <code id="app-revision"></code>
+        <button id="app-recent" hidden></button>
+        <button id="app-tip" hidden>Latest commit</button>
+      </div>
+    </div>
+    <div id="app-summary" role="status"></div>
+    <div id="app-body">
+      <div id="app-proof">
+        <div class="row"><h3>Proof by phase</h3><small>Expand for criteria and evidence</small></div>
+        <div id="app-phases"></div>
+        <small>A phase is proven only when every check passes. Code reductions alone earn no credit.</small>
+      </div>
+      <div>
+        <table id="app-table"></table>
+        <small id="app-comparison"></small>
+      </div>
+    </div>
+    <div id="app-history">
+      <div class="row"><h3 id="app-trend">Checks passed by commit</h3><small id="app-contract"></small></div>
+      <div id="app-runs" role="group" aria-labelledby="app-trend"></div>
+    </div>
+  </section>
   <section id="architecture" hidden>
     <div class="title"><h2>Backend architecture</h2>
       <div class="row"><button id="earlier">Previous</button><button id="later">Next</button><button id="latest">Latest</button></div>

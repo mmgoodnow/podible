@@ -49,6 +49,13 @@ The first run needs Git, Go, a C compiler, and uv. It builds a pinned copy of
 [Hercules](https://github.com/src-d/hercules) in `~/.cache/podible-history`
 and uses uv to isolate the matching Labours analysis dependencies.
 
+The dashboard shows current [application architecture](docs/application-architecture.md)
+progress first. Each phase requires proof that its checks pass; commits and
+metric reductions alone don't count. Unscored commits stay unmeasured. From a full
+checkout, verify the baseline with `python3 -B scripts/history/application.py --verify-baseline`.
+Run `bun run acceptance` to record progress or `bun run acceptance --require-application`
+to also require every application check to pass.
+
 The server watches **local main** every 15 seconds. It reads committed Git
 objects only, including tests and documentation. It never fetches Podible or
 opens its database. New commits trigger a full analysis. Open tabs check

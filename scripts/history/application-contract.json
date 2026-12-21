@@ -1,0 +1,223 @@
+{
+  "baseline": {
+    "commit": "520b5ff3fca4a65389c847bd66e785545f199426",
+    "tree": "9ccfbdccd0d5d2e1bcdf498594b37b3c10937544",
+    "metrics": {
+      "rpcMethods": 148,
+      "rpcRepoRefs": 308,
+      "workerKinds": 29,
+      "storeConsumers": 117,
+      "rpcCycle": 31,
+      "workerCycle": 33,
+      "cyclicModules": 90,
+      "runtimeCyclicModules": 0,
+      "repoConsumers": 2,
+      "appLines": 85576,
+      "testLines": 91616
+    }
+  },
+  "phases": [
+    {
+      "id": "A1",
+      "title": "Application ownership",
+      "checks": [
+        {
+          "id": "A1.1",
+          "label": "Every RPC reaches its application operation",
+          "detail": "Trace every registered JSON-RPC and tRPC call through the server. Equivalent calls reach the same decision. Preserve Kindling sessions, result shapes and protocol-specific errors; invalid input, wrong roles, cross-origin writes and writes via GET have no effect.",
+          "proof": [
+            "architecture/application-ownership.test.ts#A1.1 dispatch every RPC and replay Kindling sessions through the server",
+            "architecture/application-ownership.test.ts#A1.1 preserve wire errors and reject invalid or unauthorized writes without effects"
+          ]
+        },
+        {
+          "id": "A1.2",
+          "label": "Other entry points obey the same decisions",
+          "detail": "Follow HTTP actions, webhooks, realtime subscriptions and scheduled ticks into application operations, not direct writes or provider calls. Reject forged events and revoked streams; replaying a tick cannot queue the same work twice.",
+          "proof": [
+            "architecture/application-ownership.test.ts#A1.2 trace HTTP actions webhooks streams and scheduled ticks to application owners",
+            "architecture/application-ownership.test.ts#A1.2 reject forged webhooks stop revoked streams and deduplicate repeated ticks"
+          ]
+        },
+        {
+          "id": "A1.3",
+          "label": "Two sources request one copy",
+          "detail": "Race a user request and Seerr sync for the same episodes through one admission operation. Preserve both claims but dispatch one acquisition. Replay a lost reply, withdraw one claim and interrupt sync; the other claim survives without a second download.",
+          "proof": [
+            "architecture/application-ownership.test.ts#A1.3 admit user and Seerr demand once through the same operation",
+            "architecture/application-ownership.test.ts#A1.3 replay admission and lose sync without cancelling shared work or downloading twice"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "A2",
+      "title": "Dependency inversion",
+      "checks": [
+        {
+          "id": "A2.1",
+          "label": "An RPC receives only the powers it needs",
+          "detail": "Inspect the actual values delivered by the server to each operation, including nested objects and methods. Reads work without write access. A handler trying to reach unrelated stores, credentials or a database through a cast, alias or captured context must fail.",
+          "proof": [
+            "architecture/application-dependencies.test.ts#A2.1 probe the capabilities passed by real RPC dispatch",
+            "architecture/application-dependencies.test.ts#A2.1 deny unrelated writes and hidden context access from a dispatched read"
+          ],
+          "zero": ["rpcRepoRefs"]
+        },
+        {
+          "id": "A2.2",
+          "label": "Every job runs with bounded authority",
+          "detail": "Dispatch every durable job kind and inspect its actual dependencies. No supplied value, nested handle or proxy may grant unrelated services, raw store access or the power to issue a lease.",
+          "proof": [
+            "architecture/application-dependencies.test.ts#A2.2 probe actual handler values for every dispatched job kind",
+            "architecture/application-dependencies.test.ts#A2.2 reject extra powers reachable through supplied worker dependencies"
+          ]
+        },
+        {
+          "id": "A2.3",
+          "label": "Operations do not depend on the assembly",
+          "detail": "Run server and worker operations without BooksRepo, the central Access vocabulary or the worker proxy. Follow value and type imports through helpers and re-exports; reject reverse dependencies on routers, dispatchers or store assembly.",
+          "proof": [
+            "architecture/application-dependencies.test.ts#A2.3 run production operations with independently bound dependencies",
+            "architecture/application-dependencies.test.ts#A2.3 reject indirect imports and type backdoors into aggregate contexts"
+          ],
+          "zero": ["repoConsumers", "storeConsumers", "rpcCycle", "workerCycle"]
+        }
+      ]
+    },
+    {
+      "id": "A3",
+      "title": "Persistence and recovery",
+      "checks": [
+        {
+          "id": "A3.1",
+          "label": "Writers commit all and only their own changes",
+          "detail": "On SQLite, interrupt request plus job, transfer plus ownership and promotion plus receipt. Each must roll back together. Delay async work while independent settings and metadata edits land; separate writers must preserve both edits on completion.",
+          "proof": [
+            "architecture/application-persistence.test.ts#A3.1 commit admission transfer and promotion atomically and roll back interrupted writes",
+            "architecture/application-persistence.test.ts#A3.1 preserve independent settings and metadata edits across delayed work"
+          ]
+        },
+        {
+          "id": "A3.2",
+          "label": "Only the current worker may commit",
+          "detail": "Check the worker lease and generation inside each write transaction. Trace provider and file I/O outside it and let another writer proceed while I/O stalls. After takeover or cancellation, even a saved handle cannot commit the stale result.",
+          "proof": [
+            "architecture/application-persistence.test.ts#A3.2 let another writer commit while the worker waits outside its transaction",
+            "architecture/application-persistence.test.ts#A3.2 fence stale write handles after takeover or cancellation during IO"
+          ]
+        },
+        {
+          "id": "A3.3",
+          "label": "Restart settles unknown outcomes first",
+          "detail": "Crash after a client add, publication or removal succeeds but before its receipt. Reopen and reconcile the saved intent by identity before fresh policy, even if demand or ranking changed. Unknown is not absent: no duplicate effect, replacement or unsafe deletion.",
+          "proof": [
+            "architecture/application-persistence.test.ts#A3.3 restart after lost replies and reconcile each effect before new policy",
+            "architecture/application-persistence.test.ts#A3.3 hold ambiguous effects across changed demand without replay or replacement"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "A4",
+      "title": "Media families",
+      "checks": [
+        {
+          "id": "A4.1",
+          "label": "One registration connects request to worker",
+          "detail": "Run books, movies, TV and a test-only album through static registration, server ingress, search and feeds, host binding and normal dispatch. Add the fourth without central edits. Missing, duplicate or mismatched bindings must fail before work or provider effects.",
+          "proof": [
+            "architecture/application-families.test.ts#A4.1 drive four registered families from ingress and discovery through host dispatch",
+            "architecture/application-families.test.ts#A4.1 reject absent duplicate and mismatched family bindings before effects"
+          ]
+        },
+        {
+          "id": "A4.2",
+          "label": "Registered items appear in product reads",
+          "detail": "Read each family's published items through normal library, detail and request surfaces. Show only verified coverage, including ordered tracks sharing a file. Reject unknown items and prove the ordinary build exposes no music catalog, request path or worker for albums.",
+          "proof": [
+            "architecture/application-families.test.ts#A4.2 read verified items for all four families through product endpoints",
+            "architecture/application-families.test.ts#A4.2 hide unverified items and reject album access in the ordinary build"
+          ]
+        },
+        {
+          "id": "A4.3",
+          "label": "Cleanup compares real use across families",
+          "detail": "Feed all four families' usage into one same-device pressure decision. Verify which eligible bytes are reclaimed and preserve request history. Renew demand or add a seed obligation before cleanup; protect shared files and never reacquire an evicted copy without a new request.",
+          "proof": [
+            "architecture/application-families.test.ts#A4.3 rank four families by observed usage and reclaim eligible bytes once",
+            "architecture/application-families.test.ts#A4.3 protect returning demand shared files and seeds without automatic reacquisition"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "A5",
+      "title": "Read models",
+      "checks": [
+        {
+          "id": "A5.1",
+          "label": "1080p stays playable while 4K is pending",
+          "detail": "Trace Home, library, detail, requests and Activity to one status per copy. A separate 4K request or upgrade never hides verified 1080p. A finished job or scan acknowledgement is not proof of 4K readiness; verify publication.",
+          "proof": [
+            "architecture/application-reads.test.ts#A5.1 keep 1080p playable across pages before and after separate 4K verification",
+            "architecture/application-reads.test.ts#A5.1 reject false 4K readiness after job success scan or failed verification"
+          ]
+        },
+        {
+          "id": "A5.2",
+          "label": "Mixed TV coverage stays accurate",
+          "detail": "Cards, detail, requests, live updates and operator reads share one account of ready, waiting, retrying and failed episodes. Verified episodes can serve both viewers. A shared pack never widens either request or marks missing episodes ready.",
+          "proof": [
+            "architecture/application-reads.test.ts#A5.2 agree on mixed episode readiness across viewer and operator reads",
+            "architecture/application-reads.test.ts#A5.2 share verified episodes without widening either request or marking gaps ready"
+          ]
+        },
+        {
+          "id": "A5.3",
+          "label": "Each audience sees only permitted data",
+          "detail": "Read the same work as two users, an admin and a signed-out client. Check serialized responses, events and errors against allowed fields, including account, request and progress data. Forged IDs and session changes must not expose another account, private paths, provider secrets or raw errors.",
+          "proof": [
+            "architecture/application-reads.test.ts#A5.3 compare account and media projections for each audience on the wire",
+            "architecture/application-reads.test.ts#A5.3 deny forged and stale reads without leaking private fields in events or errors"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "A6",
+      "title": "Retirement and enforcement",
+      "checks": [
+        {
+          "id": "A6.1",
+          "label": "No old route around the application",
+          "detail": "Trace normal and recovery dispatch after deleting BooksRepo, the central Access vocabulary, the worker proxy and their shims. Try renamed equivalents, direct handler calls and alternate registrations. None may bypass admission, authorization or the worker lease.",
+          "proof": [
+            "architecture/application-retirement.test.ts#A6.1 dispatch and recover without repository access shims or the worker proxy",
+            "architecture/application-retirement.test.ts#A6.1 reject renamed shims direct handler bypasses and alternate dispatch"
+          ],
+          "zero": ["repoConsumers", "storeConsumers"]
+        },
+        {
+          "id": "A6.2",
+          "label": "The import boundary survives regression",
+          "detail": "Check the production import graph against the modules actually reached by server and worker startup. In isolated copies introduce forbidden type and runtime edges behind aliases, barrels and dynamic imports. The guard must catch each, even when total cycle counts do not rise.",
+          "proof": [
+            "architecture/application-retirement.test.ts#A6.2 verify production startup paths against the enforced import graph",
+            "architecture/application-retirement.test.ts#A6.2 catch disguised forbidden edges even at unchanged cycle counts"
+          ],
+          "zero": ["runtimeCyclicModules"]
+        },
+        {
+          "id": "A6.3",
+          "label": "Mixed work survives a restart",
+          "detail": "Run competing book, movie, TV and test album requests together through the server and worker. Restart between an external success and acknowledgement while a viewer withdraws and cleanup runs. Verify visible copies, surviving claims and seed bytes, with no duplicate effects or cross-account leaks.",
+          "proof": [
+            "architecture/application-retirement.test.ts#A6.3 serve mixed family work through the normal application together",
+            "architecture/application-retirement.test.ts#A6.3 restart mixed work during withdrawal and cleanup without loss duplication or leaks"
+          ]
+        }
+      ]
+    }
+  ]
+}

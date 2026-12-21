@@ -322,8 +322,10 @@ def execution(root=acceptance.ROOT):
     return rows, journeys
 
 
-def measure(baseline=False):
+def measure(baseline=False, *, expected_tree=None, require_application=False):
     checkout = acceptance.checkout()
+    if expected_tree is not None and checkout != expected_tree:
+        raise RuntimeError("Checkout changed between behavioral and architecture measurement")
     tree = git("rev-parse", BASE + "^{tree}") if baseline else checkout
     if baseline:
         changed = git("diff", "--name-only", tree, checkout).splitlines()
@@ -349,15 +351,19 @@ def measure(baseline=False):
     ids = [row["id"] for row in rows]
     if ids != EXPECTED:
         raise ValueError(f"Incomplete architecture evidence: {ids}")
-    if checkout != acceptance.checkout():
-        raise RuntimeError("Checkout changed during architecture measurement")
     revision = hashlib.sha256()
     for path in [HERE / "consolidation.py", *PROBES.values(), HERE / "production-guards.ts", ARCH / "execution.ts",
                  ARCH / "trace-preload.ts", ARCH / "journeys.test.ts", ARCH / "upgrade.ts",
                  ARCH / "coverage.test.ts"]:
         revision.update(path.read_bytes())
-    record = dict(tree=tree, rows=rows, journeys=journeys, sizes=sizes(tree), contract=revision.hexdigest()[:12],
-                  measured=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    record = dict(tree=tree, rows=rows, journeys=journeys, sizes=sizes(tree), contract=revision.hexdigest()[:12])
+    application_ok = True
+    if not baseline:
+        import application
+        record["application"], application_ok = application.measure(tree, record["sizes"], require_application)
+    if checkout != acceptance.checkout():
+        raise RuntimeError("Checkout changed during architecture measurement")
+    record["measured"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     acceptance.STORE.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=acceptance.STORE, mode="w", delete=False) as f:
         json.dump(record, f)
@@ -372,7 +378,7 @@ def measure(baseline=False):
     states = applicable(journeys)
     if states:
         print(f'{states.count("passed")}/{len(states)} local lifecycle journeys passed')
-    return all(row["pass"] for row in rows) and all(state == "passed" for state in states)
+    return application_ok and all(row["pass"] for row in rows) and all(state == "passed" for state in states)
 
 
 if __name__ == "__main__":

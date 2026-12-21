@@ -1,0 +1,91 @@
+{
+  "rpc": {
+    "admin readOnly": [
+      "adminWeb.importReview", "adminWeb.migrationPlan", "adminWeb.migrationPreview",
+      "adminWeb.migrationRehearsal", "adminWeb.ops", "adminWeb.plexServers", "adminWeb.users",
+      "agent.import.plan", "agent.search.plan", "crossSeed.backfillLatest", "crossSeed.backfillStatus",
+      "crossSeed.preview", "crossSeed.status", "downloads.get", "downloads.list", "import.inspect",
+      "indexerFeeds.releases", "indexerFeeds.status", "issues.inbox", "jobs.get", "jobs.list",
+      "movieDualWrite.list", "movieDualWrite.status", "movieShadow.get", "movieShadow.list",
+      "movieShadow.status", "recovery.inventory", "recovery.operation", "recovery.preview", "retention.audit",
+      "retention.preview", "retention.status", "search.run", "settings.get", "settings.indexers",
+      "stewardship.status", "torrentRetirement.get", "torrentRetirement.preview", "transferMetrics.library",
+      "transferMetrics.published", "transferMetrics.status", "tv.get", "tv.list", "tv.status",
+      "tvRetention.audit", "tvRetention.preview", "tvShadow.get", "tvShadow.list", "tvShadow.status"
+    ],
+    "admin write": [
+      "adminWeb.advanceMigrationRehearsal", "adminWeb.confirmImport", "adminWeb.importInventory",
+      "adminWeb.prepareMigrationRehearsal", "adminWeb.refresh", "adminWeb.retryCopyDispatch",
+      "adminWeb.selectPlexServer", "crossSeed.cancelBackfill", "crossSeed.create", "crossSeed.reportNuked",
+      "crossSeed.startBackfill", "downloads.retry", "import.manual", "import.reconcile", "indexerFeeds.sync",
+      "issues.diagnose", "jobs.retry", "library.delete", "library.refresh", "library.rehydrate",
+      "movieDualWrite.backfill", "movieDualWrite.sync", "movieShadow.retry", "movieShadow.review",
+      "movieShadow.sync", "recovery.recover", "retention.evict", "settings.update", "snatch.create",
+      "snatch.createGroup", "stewardship.collect", "tv.backfill", "tv.retry", "tv.sync", "tvRetention.evict",
+      "tvShadow.retry", "tvShadow.sync"
+    ],
+    "public readOnly": ["help", "system.health", "system.server"],
+    "public write": ["auth.beginAppLogin", "auth.exchange"],
+    "user readOnly": [
+      "auth.me", "catalog.available", "catalog.backdrop", "catalog.discovery", "catalog.recent",
+      "catalog.tvEntry", "issues.listMine", "library.author", "library.bootstrap", "library.get",
+      "library.inProgress", "library.list", "library.searchReleases", "library.series",
+      "library.transcriptStatus", "movies.get", "movies.pageExtras", "movies.search", "movies.status",
+      "notifications.watchStatus", "openlibrary.covers", "openlibrary.search", "releases.list",
+      "requests.get", "requests.list", "requests.searchReleases", "tv.details", "tv.myRequest",
+      "tv.myRequests", "tv.requestCards", "tv.search"
+    ],
+    "user write": [
+      "auth.logout", "issues.create", "items.request", "items.reuse", "items.upgrade", "items.withdraw",
+      "library.acquire", "library.create", "library.createManifestationFromSearch",
+      "library.reportImportIssue", "library.requestTranscription", "library.withdraw", "movies.request",
+      "notifications.setWatch", "openlibrary.setCover", "requests.checkUpgrade", "requests.retry",
+      "requests.selectRelease", "requests.withdraw", "tv.request", "tv.retryMyRequest", "tv.withdraw"
+    ]
+  },
+  "trpc": {
+    "mutation": [
+      "adminWeb.advanceMigrationRehearsal", "adminWeb.confirmImport", "adminWeb.importInventory",
+      "adminWeb.prepareMigrationRehearsal", "adminWeb.refresh", "adminWeb.retryCopyDispatch",
+      "adminWeb.selectPlexServer", "book.requestAudioEdition", "crossSeed.cancelBackfill",
+      "crossSeed.startBackfill", "downloads.retry", "import.manual", "indexerFeeds.sync", "issues.create",
+      "issues.diagnose", "jobs.retry", "library.acquire", "library.create",
+      "library.createManifestationFromSearch", "library.delete", "library.rehydrate",
+      "library.reportImportIssue", "library.requestTranscription", "library.withdraw",
+      "movieDualWrite.backfill", "movieDualWrite.sync", "movieShadow.retry", "movieShadow.review",
+      "movieShadow.sync", "movies.request", "notifications.setWatch", "openlibrary.setCover",
+      "recovery.recover", "requests.checkUpgrade", "requests.retry", "requests.selectRelease",
+      "requests.withdraw", "retention.evict", "settings.update", "stewardship.collect", "tv.backfill",
+      "tv.request", "tv.retry", "tv.retryMyRequest", "tv.sync", "tv.withdraw", "tvRetention.evict",
+      "tvShadow.retry", "tvShadow.sync"
+    ],
+    "query": [
+      "adminWeb.importReview", "adminWeb.migrationPlan", "adminWeb.migrationPreview",
+      "adminWeb.migrationRehearsal", "adminWeb.ops", "adminWeb.plexServers", "adminWeb.users", "auth.me",
+      "book.activity", "book.audioEditionRequests", "book.chapters", "book.diagnostics", "book.editions",
+      "catalog.available", "catalog.backdrop", "catalog.discovery", "catalog.recent", "catalog.tvEntry",
+      "crossSeed.backfillLatest", "crossSeed.backfillStatus", "downloads.get", "downloads.list",
+      "import.inspect", "indexerFeeds.releases", "indexerFeeds.status", "issues.inbox", "issues.listMine",
+      "jobs.get", "jobs.list", "library.author", "library.bootstrap", "library.get", "library.list",
+      "library.searchReleases", "library.series", "library.transcriptStatus", "movieDualWrite.list",
+      "movieDualWrite.status", "movieShadow.get", "movieShadow.list", "movieShadow.status", "movies.get",
+      "movies.pageExtras", "movies.search", "movies.status", "notifications.watchStatus",
+      "openlibrary.covers", "openlibrary.search", "recovery.inventory", "recovery.operation",
+      "recovery.preview", "requests.get", "requests.list", "requests.searchReleases", "retention.audit",
+      "retention.preview", "retention.status", "settings.get", "settings.indexers", "stewardship.status",
+      "torrentRetirement.get", "torrentRetirement.preview", "transferMetrics.library",
+      "transferMetrics.published", "transferMetrics.status", "tv.details", "tv.get", "tv.list",
+      "tv.myRequest", "tv.myRequests", "tv.requestCards", "tv.search", "tv.status", "tvRetention.audit",
+      "tvRetention.preview", "tvShadow.get", "tvShadow.list", "tvShadow.status"
+    ],
+    "subscription": ["acquisition.changes", "acquisition.transfer"]
+  },
+  "jobs": [
+    "acquire", "book_feed_match", "chapter_analysis", "cover_generation", "full_library_refresh", "import",
+    "indexer_feed_sync", "item_lifecycle", "metadata_hydration", "movie_acquire", "movie_dual_write_sync",
+    "movie_feed_match", "movie_reconcile", "movie_shadow_evaluate", "movie_shadow_sync", "reconcile",
+    "retention_cleanup", "screen_issue_diagnosis", "torrent_metrics_collect", "torrent_reuse",
+    "torrent_reuse_backfill", "torrent_reuse_feed", "torrent_stewardship_collect", "tv_acquire",
+    "tv_feed_match", "tv_reconcile", "tv_shadow_evaluate", "tv_shadow_sync", "tv_sync"
+  ]
+}

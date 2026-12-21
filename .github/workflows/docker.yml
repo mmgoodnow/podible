@@ -38,6 +38,10 @@ jobs:
           sudo apt-get update
       - run: sudo apt-get install -y ffmpeg unzip wamerican
       - run: bun install --frozen-lockfile
+      - name: Test application measurements and verify the baseline
+        run: |
+          python3 -B -m unittest discover -s scripts/history -p test_application.py
+          python3 -B scripts/history/application.py --verify-baseline
       # HTTP integration tests exercise real SPA shells, including login and TV deep links.
       - run: bun run build
       - run: bun test

@@ -289,7 +289,6 @@ function survival() {
 
 function render() {
   $("#meta").textContent = `${number(report.commits)} commits · ${report.sha.slice(0, 7)}`;
-  $("main").hidden = false;
   const file = scope === "file";
   $("#daily").hidden = $(".grid").hidden = file;
   $("#file-list").hidden = !file;
@@ -336,7 +335,7 @@ function chooseFile() {
   if (path) scope = match ? "file" : "split";
 }
 window.onhashchange = () => {
-  if (["#architecture", "#acceptance"].includes(location.hash)) return;
+  if (["#application", "#architecture", "#acceptance"].includes(location.hash)) return;
   if (!report) return;
   if (!location.hash) scope = "split";
   chooseFile();
@@ -345,6 +344,206 @@ window.onhashchange = () => {
 };
 $("#releases").onchange = timeline;
 window.onresize = () => { if (report) render(); };
+
+const applicationMetrics = {
+  rpcMethods: "RPC declarations", rpcRepoRefs: "RPC ctx.repo uses", workerKinds: "Worker job kinds",
+  storeConsumers: "store-ports importers", repoConsumers: "BooksRepo importers",
+  rpcCycle: "Largest RPC cycle", workerCycle: "Largest worker cycle",
+  cyclicModules: "Modules in cycles", runtimeCyclicModules: "Modules in runtime cycles",
+  appLines: "App lines", testLines: "Test lines",
+};
+
+function applicationHistory(data, audits) {
+  const points = data.map(({commit:[sha,day,title,tree]}, i) =>
+    ({i,sha,day,title,tree,score:audits[tree]?.application}));
+  const byCommit = new Map(points.map(p => [p.sha,p]));
+  let latest;
+  for (const point of points) {
+    const score = point.score;
+    if (!score) continue;
+    const {baseline,version,phases} = score;
+    // Only the exact baseline may display a later report's reference values, never its proof.
+    const base = byCommit.get(baseline.commit);
+    if (base && !base.score && base.tree === baseline.tree) base.reference ??= point;
+    const prior = latest?.score;
+    if (prior && prior.version === version && prior.baseline.commit === baseline.commit &&
+        prior.baseline.tree === baseline.tree) point.previous = latest;
+    else if (prior) point.boundary = true;
+    latest = point;
+    point.phases = phases.map(phase => {
+      const passed = phase.checks.filter(c => c.state === "passed").length;
+      const failed = phase.checks.filter(c => c.state === "failed").length;
+      const total = phase.checks.length;
+      const state = failed ? "failed" : total && passed === total ? "passed" : "open";
+      return {...phase,passed,failed,total,state};
+    });
+    point.proven = point.phases.filter(p => p.state === "passed").length;
+    const sum = key => point.phases.reduce((n,p) => n + p[key], 0);
+    point.passed = sum("passed");
+    point.failed = sum("failed");
+    point.total = sum("total");
+  }
+  return {points,latest};
+}
+
+function applicationView(data, audits, select, el) {
+  const {points,latest} = applicationHistory(data, audits);
+  const short = p => p.sha.slice(0,8);
+  const signed = n => (n > 0 ? "+" : "") + number(n);
+  const strip = $("#app-runs"), recent = $("#app-recent"), tip = $("#app-tip");
+  $("#app-history").hidden = !latest;
+  tip.onclick = () => select(points.length - 1);
+  strip.replaceChildren();
+  const markers = [];
+  if (latest) {
+    recent.textContent = "Latest report · " + short(latest);
+    recent.onclick = () => select(latest.i);
+    const first = points.findIndex(p => p.reference || p.score);
+    for (let i = first; i < points.length; i++) {
+      const p = points[i];
+      if (!p.score && !p.reference) {
+        const start = i;
+        while (i+1 < points.length && !points[i+1].score && !points[i+1].reference) i++;
+        const gap = el("span",number(i-start+1)+" unmeasured");
+        gap.className = "gap";
+        gap.title = short(p)+" to "+short(points[i]);
+        strip.append(gap);
+        markers.push({node:gap,start,end:i});
+        continue;
+      }
+      if (p.boundary) {
+        const label = el("span","Contract change");
+        label.className = "boundary";
+        label.append(el("code",p.score.version));
+        strip.append(label);
+      }
+      const label = p.score ? p.passed+"/"+p.total+" passed" : "Baseline";
+      const button = el("button",label);
+      if (p.score) {
+        const bar = el("i","");
+        bar.style.setProperty("--progress",percent(p.passed / (p.total || 1)));
+        button.prepend(bar);
+      }
+      button.append(el("code",short(p)));
+      button.title = p.day+" · "+p.title;
+      button.setAttribute("aria-label",short(p)+" · "+(p.score ? label : "Baseline, unmeasured")+" · "+button.title);
+      button.onclick = () => select(p.i);
+      strip.append(button);
+      markers.push({node:button,start:i,end:i});
+    }
+  }
+
+  function showPhases(point) {
+    const host = $("#app-phases");
+    const expanded = new Set([...host.querySelectorAll("details[open]")].map(n => n.dataset.id));
+    const prior = new Map(point.previous?.phases.flatMap(p => p.checks.map(c => [c.id,c.state])));
+    host.replaceChildren();
+    for (const phase of point.phases) {
+      const item = el("details","");
+      item.dataset.id = phase.id;
+      item.open = expanded.has(phase.id);
+      const heading = el("summary","");
+      const name = el("b",phase.title);
+      name.prepend(el("code",phase.id));
+      const state = el("span",phase.state === "passed" ? "Proven" :
+        phase.failed ? phase.failed+" failed" : (phase.total-phase.passed)+" open");
+      state.className = phase.state;
+      heading.append(name,el("small",phase.passed+"/"+phase.total+" passed"),state);
+      const checks = el("ul","");
+      for (const check of phase.checks) {
+        const row = el("li","");
+        const before = prior.get(check.id);
+        const status = el("span",(before && before !== check.state ? before+" → " : "")+check.state);
+        status.className = check.state;
+        row.append(status,el("b",check.id+" · "+check.label),el("p",check.detail));
+        const proofs = Object.entries(check.proofs || {});
+        if (proofs.length) {
+          const evidence = el("details","");
+          evidence.dataset.id = check.id;
+          evidence.open = expanded.has(check.id);
+          const passed = proofs.filter(([,state]) => state === "passed").length;
+          evidence.append(el("summary",passed+"/"+proofs.length+" proofs passed"));
+          for (const [key,result] of proofs) evidence.append(el("code",result+" · "+key));
+          row.append(evidence);
+        }
+        checks.append(row);
+      }
+      item.append(heading,checks);
+      host.append(item);
+    }
+  }
+
+  function showMetrics({score,previous,reference}) {
+    const {baseline} = score || reference.score;
+    const table = $("#app-table"), note = $("#app-comparison");
+    table.replaceChildren();
+    table.createCaption().textContent = score ? "Structure · baseline "+baseline.commit.slice(0,8) : "Baseline reference only";
+    const header = table.createTHead().insertRow();
+    const columns = score ? ["Metric","Base","Selected","vs base"] : ["Metric","Baseline"];
+    if (previous) columns.push("vs prev");
+    for (const name of columns) {
+      const th = el("th",name);
+      th.scope = "col";
+      header.append(th);
+    }
+    const body = table.createTBody();
+    for (const [key,label] of Object.entries(applicationMetrics)) {
+      const row = body.insertRow(), name = el("th",label);
+      name.scope = "row";
+      row.append(name);
+      row.insertCell().textContent = number(baseline.metrics[key]);
+      if (!score) continue;
+      const current = row.insertCell();
+      current.className = "current";
+      current.textContent = number(score.metrics[key]);
+      for (const ref of previous ? [baseline,previous.score] : [baseline]) {
+        const delta = score.metrics[key]-ref.metrics[key];
+        const cell = row.insertCell();
+        cell.textContent = signed(delta);
+        if (!delta) cell.className = "unchanged";
+      }
+    }
+    note.textContent = reference ? "Recorded by "+short(reference)+". No checks were graded here." :
+      previous ? "Previous report: "+short(previous)+" · same contract and baseline." :
+      "First report for this contract and baseline.";
+  }
+
+  return i => {
+    const point = points[i], {score,reference,previous} = point;
+    const revision = $("#app-revision"), summary = $("#app-summary");
+    revision.textContent = (point === latest ? "Latest report" : i === points.length-1 ? "Latest commit" : "Selected")+
+      " · "+short(point)+" · "+date(point.day);
+    revision.title = point.title;
+    recent.hidden = !latest || point === latest;
+    tip.hidden = i === points.length-1 || latest === points.at(-1);
+    if (i < markers[0]?.start) strip.scrollLeft = 0;
+    for (const {node,start,end} of markers) {
+      const active = start <= i && i <= end;
+      node.setAttribute(node.className === "gap" ? "aria-current" : "aria-pressed",String(active));
+      if (active) strip.scrollLeft = node.offsetLeft - (strip.clientWidth-node.offsetWidth)/2;
+    }
+    $("#app-contract").textContent = score ? "Contract "+score.version : "";
+    $("#app-body").hidden = !score && !reference;
+    $("#app-proof").hidden = !score;
+    if (score || reference) showMetrics(point);
+    if (!score) {
+      summary.textContent = "Unmeasured. "+(reference ? "This commit is the baseline, not a scored report." :
+        latest ? "Select a report below to inspect its proof." : "No application reports in this history yet.");
+      return;
+    }
+    const phases = el("b"," phases proven · "+(point.phases.length-point.proven)+" remaining");
+    phases.prepend(el("strong",point.proven+"/"+point.phases.length));
+    summary.replaceChildren(phases,el("span",point.passed+"/"+point.total+" checks passed · "+
+      (point.total-point.passed-point.failed)+" open · "+point.failed+" failed"));
+    if (previous) summary.append(el("small",signed(point.passed-previous.passed)+" passed vs "+short(previous)));
+    if (score.scopeGuard !== "passed") {
+      const warning = el("b","API and job inventory guard: "+(score.scopeGuard || "not recorded"));
+      warning.className = "guard-warning";
+      summary.append(warning);
+    }
+    showPhases(point);
+  };
+}
 
 function acceptanceView(matrix, data, select) {
   const { contracts, runs } = matrix;
@@ -361,6 +560,7 @@ function acceptanceView(matrix, data, select) {
     return node;
   };
   const audits = matrix.audits || {};
+  const showApplication = applicationView(data, audits, select, el);
   const auditRuns = $("#audit-runs");
   auditRuns.replaceChildren();
   data.forEach(({commit:[sha,,,tree]},i) => {
@@ -450,6 +650,7 @@ function acceptanceView(matrix, data, select) {
     buttons.append(b);
   }
   function show(i) {
+    showApplication(i);
     audit(data[i].commit,i);
     const pos = samples.findIndex(s => s.i===i), run = samples[pos];
     const previous = samples[pos-1];
@@ -500,6 +701,7 @@ function acceptanceView(matrix, data, select) {
 }
 
 function renderArchitecture(report, matrix) {
+  $("#application").hidden = $("#app-link").hidden = !report;
   if (!report) {
     $("#architecture").hidden = true;
     $("#arch-link").hidden = true;
@@ -629,11 +831,13 @@ async function refresh() {
     if (data.report) {
       const initial = !report;
       report = data.report;
+      // The commit strips use layout widths to bring the selected report into view.
+      $("main").hidden = false;
       renderArchitecture(report.architecture, report.matrix || {contracts:{},runs:{}});
       files = indexFiles(report.files).sort((a, b) => b.drop - a.drop);
       chooseFile();
       render();
-      if (initial && location.hash === "#acceptance") $("#acceptance").scrollIntoView();
+      if (initial && ["#application","#architecture","#acceptance"].includes(location.hash)) $(location.hash).scrollIntoView();
     }
     status.textContent = data.status;
     status.classList.toggle("live", data.status === "Watching main");

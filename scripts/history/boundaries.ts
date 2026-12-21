@@ -75,12 +75,15 @@ function resolveImport(root: string, file: string, spec: string) {
   }
 }
 
-function graph(root: string, files: string[]) {
+export function graph(root: string, files: string[]) {
   const edges: Graph = new Map();
   const runtime: Graph = new Map();
-  const ts = new Bun.Transpiler({ loader: "ts", target: "bun" });
-  const tsx = new Bun.Transpiler({ loader: "tsx", target: "bun" });
-  const js = new Bun.Transpiler({ loader: "js", target: "bun" });
+  const parserFor = (loader: "ts" | "tsx" | "js") => new Bun.Transpiler({
+    loader, target: "bun",
+    // @ts-expect-error Bun supports false but only types macro maps. Never execute revision code.
+    macro: false,
+  });
+  const ts = parserFor("ts"), tsx = parserFor("tsx"), js = parserFor("js");
   const seen = new Set(files);
   // TS can skip require() in .ts. Trace newly discovered bridges in turn:
   // a CommonJS-only dependency can itself contain erased type imports.

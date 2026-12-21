@@ -1,5 +1,6 @@
 """Run the reviewed contract on the checked-out tree. History only reads results."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -45,21 +46,23 @@ def checkout():
     return git("write-tree")
 
 
+def case_state(case):
+    if case.find("failure") is not None or case.find("error") is not None:
+        return "failed"
+    if case.find("skipped") is not None or int(case.get("assertions", 0)) <= 0:
+        return "missing"
+    return "passed"
+
+
 def outcomes(xml, checks):
     results = {}
     for case in ET.parse(xml).iter("testcase"):
         key = case.attrib["file"].removeprefix("test/") + "#" + case.attrib["name"]
         if key not in checks:
             continue
-        if case.find("failure") is not None or case.find("error") is not None:
-            state = "failed"
-        elif case.find("skipped") is not None or not int(case.get("assertions", 0)):
-            state = "missing"
-        else:
-            state = "passed"
         if key in results:
             raise ValueError("Ambiguous test identity: " + key)
-        results[key] = state
+        results[key] = case_state(case)
     return results
 
 
@@ -86,8 +89,8 @@ def save(tree, rows, results):
     return evidence
 
 
-def main():
-    tree, rows = checkout(), contract()
+def behavioral(tree):
+    rows = contract()
     checks = {key for row in rows for key in row["checks"] + row["proof"]}
     files = sorted({"./test/" + key.split("#", 1)[0] for key in checks})
     pattern = "|".join(sorted({re.escape(key.split("#", 1)[1]) for key in checks}))
@@ -111,10 +114,20 @@ def main():
     return int(any(row["status"] in ("failed", "missing") for row in evidence))
 
 
-if __name__ == "__main__":
-    result = main()
+def main():
     import consolidation
-    if not consolidation.measure():
-        print("Architecture incomplete. Behavioral results do not establish consolidation.")
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--require-application", action="store_true",
+                        help="also require every application criterion to pass")
+    args = parser.parse_args()
+    tree = checkout()
+    result = behavioral(tree)
+    if not consolidation.measure(expected_tree=tree, require_application=args.require_application):
+        print("Architecture incomplete. Behavioral results do not establish architecture acceptance.")
         result = 1
-    sys.exit(result)
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())
