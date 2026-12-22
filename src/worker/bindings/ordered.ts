@@ -32,7 +32,8 @@ import { familyFor, type ItemFamily, type ItemServices } from "../../media/item-
 import { downloadLocation, scopedDownloadControls, scopedSeedClient, seedControls } from "../../media/transfer-controls";
 import { approvedCopies } from "../../media/reuse-dispatch";
 import { approvedItemSource, approvedOffers, checkRetained, feedOffers, registeredInventory, saveItemCopies, seedListings } from "../../media/reuse-items";
-import { orderedInputs, type Acquisition } from "../acquisition-input";
+import { readAcquisition } from "../acquisition";
+import type { Acquisition, Command, Operation } from "../ordered-inventory";
 import { acquisitionCommands, inspectionClient, registerOwned, registrationRights } from "./acquisition";
 import { orderedTransfer, type Downloads, type Settlement } from "../ordered-transfer";
 import { publicationSnapshot, type Publication } from "../publish-versions";
@@ -291,7 +292,7 @@ function candidates(source:ItemCommands, turn:ItemTurn, owner:Owner):Candidates 
 
 function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn,
   policy:PolicyFor<"ordered">, {position,sources}:OrderedSources):{
-  dependencies:Parameters<typeof orderedInputs>[0]; input:Parameters<typeof orderedInputs>[1];
+  dependencies:Operation; input:Command;
 } {
   const services = providers.itemServices;
   if (!services) throw Error("Unconfigured item job");
@@ -636,7 +637,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
 
 export function orderedEvidence(db: Database, providers:Providers, policy:PolicyFor<"ordered">,
   family:OrderedSources, turn:ItemTurn, jobs:JobStore) {
-  return evidence(orderedInputs, item(db, jobs, providers, turn, policy, family));
+  return evidence(readAcquisition, item(db, jobs, providers, turn, policy, family));
 }
 
 export function seedBinding(db: Database, providers:Providers, installed:readonly FamilyRegistration[]) {

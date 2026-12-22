@@ -10,7 +10,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import * as transfers from "../../src/media/transfer-manager";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import { bookFacts, bookImport } from "../../src/worker/book-operation";
+import { bookImport, readAcquisition, type BookTask } from "../../src/worker/acquisition";
 import { workerInvoker } from "../../src/worker/invoker";
 import { tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { model } from "../fixtures/model";
@@ -42,12 +42,12 @@ function foreignRelease({ repo }: ReturnType<typeof fixture>) {
 // A signalled transfer is still waiting until admission. Observe that tick
 // with the sweep's inspector, without rewriting the persisted operation.
 async function observeAcquisition(host: WorkerHost, id: number,
-  inspect: (dependencies: Parameters<typeof bookFacts>[0], input: unknown) => void) {
+  inspect: (dependencies: BookTask, input: unknown) => void) {
   const invoke = workerInvoker.invoke;
   using observation = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
     expect(kind).toBe("acquire");
-    expect(Object.is(operation, bookFacts)).toBe(true);
-    inspect(dependencies as unknown as Parameters<typeof bookFacts>[0], input);
+    expect(Object.is(operation, readAcquisition)).toBe(true);
+    inspect(dependencies as unknown as BookTask, input);
     return invoke(kind, operation, dependencies, input);
   });
   await tickJob(host, id);
@@ -114,7 +114,7 @@ async function acquire(sweep: Sweep, fixed: boolean) {
   };
   let check!: Inspect;
   await sweep.run(f, {
-    kind: "acquire", id, operation: bookFacts, status: "waiting", stage: "observe-transfer",
+    kind: "acquire", id, operation: readAcquisition, status: "waiting", stage: "observe-transfer",
     input: { ...request, phase: undefined, state: { v: 1, book: bookId } },
     grants: { ...grants, ...(!fixed && { pendingEditions: fn }) },
     inspect(d, inspect, hostile) {

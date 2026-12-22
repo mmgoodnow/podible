@@ -6,9 +6,9 @@ import { movieViewEntries } from "../../src/movies/publication";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { tvViewEntries } from "../../src/tv/publication";
+import { readAcquisition } from "../../src/worker/acquisition";
 import type { MovieTask, TvTask } from "../../src/worker/video-attempt";
 import { reconcileMovies, reconcileTv } from "../../src/worker/video-maintenance";
-import { movieInputs, tvInputs } from "../../src/worker/video-plan";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { tickJob } from "../fixtures/native-worker";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
@@ -114,7 +114,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     const id = acquisition.job_id!;
     let expired!: () => void;
     await sweep.run(f, {
-      kind: "movie_acquire", id, operation: movieInputs, input: { id, acquisitionId: acquisition.id },
+      kind: "movie_acquire", id, operation: readAcquisition, input: { id, acquisitionId: acquisition.id },
       status: "waiting", stage: "observe-transfer",
       grants: {
         ...review, family: policy("movie"), settings: movieSettings, roots, inspections: progress,
@@ -127,7 +127,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
         bindVersionSource: fn,
       },
       inspect(d, check, hostile) {
-        if (!("catalog" in d)) throw Error("Missing movie acquisition");
+        if (!("catalog" in d && "bindVersionSource" in d)) throw Error("Missing movie acquisition");
         expired = attempt(d, check, hostile, repo.movies.acquisition(acquisition.id)!, hash, "movies");
         check(d.candidates.retryKeys(), [], "movie retries");
         check(d.refreshOffers([offer]), [offer], "movie release");
@@ -168,7 +168,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     const id = acquisition.job_id!;
     let expired!: () => void;
     await sweep.run(f, {
-      kind: "tv_acquire", id, operation: tvInputs, input: { id, acquisitionId: acquisition.id },
+      kind: "tv_acquire", id, operation: readAcquisition, input: { id, acquisitionId: acquisition.id },
       status: "waiting", stage: "observe-transfer",
       grants: {
         ...review, family: policy("tv"), settings: tvSettings, roots, inspections: { ...progress, prefill: fn, afterBatch: undefined },
@@ -184,7 +184,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
         ...methods("destination", "evicted", "livePacks", "continueBatch", "saveProof", "isContentFileBlocked"),
       },
       inspect(d, check, hostile) {
-        if (!("catalog" in d)) throw Error("Missing TV acquisition");
+        if (!("catalog" in d && "livePacks" in d)) throw Error("Missing TV acquisition");
         expired = attempt(d, check, hostile, repo.tv.acquisition(acquisition.id)!, hash, "tv");
         check(d.catalog.requestedEpisodeIds(request.requestId), request.episodeIds, "TV episode scope");
         check(d.livePacks(), [], "live packs");

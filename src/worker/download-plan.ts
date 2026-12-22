@@ -1,11 +1,12 @@
 import { submitDownloads, type DownloadGroup, type Registration } from "../media/transfer-manager";
 import { watchDownloads, type Watch, type WatchedMember } from "../media/download-observation";
-import { RejectedRelease, type RegistrationProof } from "@podible/engine/acquisition";
+import { RejectedRelease, type RegistrationProof, type Replacement } from "@podible/engine/acquisition";
 
 type Finish<T> = T | RejectedRelease | "done";
-export type Transfer<R,D,S,P,T,M extends WatchedMember> = {
-  registration(choice:R, settlement?:RegistrationProof):Promise<Finish<Registration<P,T,D>|{retained:D}>>;
-  observation(attachment:D):Promise<Finish<Watch<M,S>|{ready:readonly S[]}>>;
+export type Transfer<R,D,S,G extends object,M extends WatchedMember> = {
+  register(command:G):Promise<Finish<D>>;
+  registration(choice:R, settlement?:RegistrationProof):Promise<Finish<G|{retained:D}>>;
+  observation(attachment:D, replace:Replacement):Promise<Finish<Watch<M,S>|{ready:readonly S[]}>>;
 };
 
 // Both singleton and ordered registrations stop at the first refused
@@ -37,16 +38,18 @@ export async function registerGroup<P,T,D>(repo:Parameters<typeof submitDownload
 }
 
 export type RegisterGroup = <P,T,D>(group: Registration<P,T,D>) => ReturnType<typeof registerGroup<P,T,D>>;
+export type WithRegistration<Task> = Task & {register:RegisterGroup};
 
-export function transferSteps<R,D,S,P,T,M extends WatchedMember>(register:RegisterGroup, transfer:Transfer<R,D,S,P,T,M>) {
+export function transferSteps<R,D,S,G extends object,M extends WatchedMember>(transfer:Transfer<R,D,S,G,M>) {
   return {
-    async attach(release:R,settlement?:RegistrationProof) {
+    async attach(release:R,settlement?:RegistrationProof):Promise<Finish<D>> {
       const plan = await transfer.registration(release,settlement);
-      if (plan === "done" || plan instanceof RejectedRelease) return plan;
-      return "retained" in plan ? plan.retained : register(plan);
+      if (plan === "done") return "done";
+      if (plan instanceof RejectedRelease) return plan;
+      return "retained" in plan ? plan.retained : transfer.register(plan);
     },
-    async download(attachment:D) {
-      const plan = await transfer.observation(attachment);
+    async download(attachment:D,replace:Replacement) {
+      const plan = await transfer.observation(attachment,replace);
       if (plan === "done" || plan instanceof RejectedRelease || "ready" in plan) return plan;
       return watchDownloads(plan);
     },

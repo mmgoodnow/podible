@@ -1,4 +1,4 @@
-import { acquisitionSubject, continueItems, settlement } from "@podible/engine/acquisition";
+import { acquisitionSubject, continueItems } from "@podible/engine/acquisition";
 import type { SelectionGrant } from "./acquisition-types";
 import type { VideoProbe } from "@podible/video/facts";
 import { videoQualityPolicySchema } from "@podible/video/quality";
@@ -23,11 +23,11 @@ import type { TvEntry, TvEpisode } from "../tv/types";
 import type { TvDecider } from "../tv/agents";
 import type { acquisitionProgress, TransferWait } from "./transfer-wait";
 import type { PublicationWait } from "./publication-wait";
-import type { addIntent, transferIntent, MovieInspection } from "../movies/acquisition-state";
+import type { addIntent, MovieInspection } from "../movies/acquisition-state";
 import { pendingProjection } from "./media-completion";
 
 export type MovieProgress = ReturnType<typeof acquisitionProgress<
-  ReturnType<typeof addIntent.parse>, ReturnType<typeof transferIntent.parse>, MovieInspection>>;
+  ReturnType<typeof addIntent.parse>, MovieInspection["transfer"], MovieInspection>>;
 export type VideoJob = {id:number; acquisitionId:number};
 
 type VideoProviders = {
@@ -39,7 +39,6 @@ type VideoProviders = {
 };
 
 export type Review = SelectionGrant & {
-  register:import("./download-plan").RegisterGroup;
   settings: {managedRoot:string; maximumReleaseBytes?:number|null; plexSectionId:string};
   roots: ViewRoots;
   generation: number | null;
@@ -76,12 +75,13 @@ export type Review = SelectionGrant & {
   };
 };
 
+type VideoRecords = "target" | "version" | "downloads" | "acquisition" | "decision" | "event" |
+  "finishAcquisition" | "recordVersion" | "torrent" | "observeDownload" | "bindDownload" |
+  "canInterruptDownload" | "versionDownloads";
+
 export interface MovieTask extends Review {
   family:PolicyFor<"movie">;
-  catalog: Pick<MovieRepo, "target" | "movie" | "demand" | "version" | "downloads" |
-    "acquisition" | "decision" | "event" | "finishAcquisition" | "recordVersion" | "importedVersion" |
-    "torrent" | "observeDownload" | "bindDownload" | "canInterruptDownload" | "versionDownloads" |
-    "publishedVersionsForMovie">;
+  catalog: Pick<MovieRepo, VideoRecords | "movie" | "demand" | "importedVersion" | "publishedVersionsForMovie">;
   providers: VideoProviders & {
     search(movie:Movie):Promise<ReleaseSearch>;
     decider:MovieDecider;
@@ -96,10 +96,8 @@ type SearchPage = {fingerprint:string; capturedAt:number; value:ReleaseSearch};
 
 export interface TvTask extends Review {
   family:PolicyFor<"tv">;
-  catalog: Pick<TvRepo, "target" | "entry" | "episode" | "requestById" | "version" | "downloads" |
-    "missingEpisodes" | "activeEpisodes" | "batchDemand" | "requestedEpisodeIds" | "episodeRejections" |
-    "acquisition" | "decision" | "event" | "finishAcquisition" | "recordVersion" | "recordEpisodeRejection" |
-    "torrent" | "observeDownload" | "bindDownload" | "canInterruptDownload" | "versionDownloads" |
+  catalog: Pick<TvRepo, VideoRecords | "entry" | "episode" | "requestById" | "missingEpisodes" | "activeEpisodes" |
+    "batchDemand" | "requestedEpisodeIds" | "episodeRejections" | "recordEpisodeRejection" |
     "acquisitionDownloads" | "recordPackEvidence" | "transaction">;
   providers: VideoProviders & {
     search(entry:TvEntry, episodes?:TvEpisode[]):Promise<ReleaseSearch>;
@@ -122,43 +120,57 @@ export interface TvTask extends Review {
   isContentFileBlocked(id:string):boolean;
 }
 
-function videoExecution<Stage extends string>(ctx: Review, media:"movie"|"tv",
-  acquisition: VideoAttempt<"movie"|"tv">,
-  repo: { event(target: number, owner: number, key: string, stage: Stage, message: string): void },
-  validate: () => void,
+function videoSnapshot<A extends VideoAttempt<"movie" | "tv">, Stage extends string>(
+  media: "movie" | "tv", job: VideoJob, ctx: Review & { catalog: {
+    acquisition(id: number): A | null;
+    event(target: number, owner: number, key: string, stage: Stage, message: string): void;
+  } },
 ) {
-  const active = () => {
-    ctx.assertOperationActive();
-    validate();
-  };
-  const emit = (key: string, stage: Stage, message: string) => {
+  const { catalog, settings, roots } = ctx;
+  const acquisition = catalog.acquisition(job.acquisitionId);
+  if (!acquisition || acquisition.id !== job.acquisitionId || acquisition.job_id !== job.id || acquisition.finished_at)
+    throw Error("Invalid acquisition identity");
+  const { verifying, recordedVersion } = pendingProjection(media, acquisition.id, ctx.publication(), ctx.publicationWait.pending);
+  const { id, target_id } = acquisition;
+  const prefix = media === "movie" ? "acquisition" : "tv-acquisition";
+
+  function guard(validate: () => void) {
+    const active = () => {
+      ctx.assertOperationActive();
+      validate();
+    };
+    const commit = (key: string, stage: Stage, message: string, finish?: () => void) => {
+      ctx.repo.transaction(() => {
+        active();
+        catalog.event(target_id, id, `${prefix}:${id}:${key}`, stage, message);
+        finish?.();
+      });
+      ctx.onAcquisitionChange?.();
+    };
     active();
-    const prefix = media === "movie" ? "acquisition" : "tv-acquisition";
-    repo.event(acquisition.target_id, acquisition.id, `${prefix}:${acquisition.id}:${key}`, stage, message);
-    ctx.onAcquisitionChange?.();
-  };
-  const startReview = async (prior: { priorKeys: string[]; priorHashes: string[] }, manualKey?: string) => {
-    active();
-    await ctx.prepareStorage();
-    await ctx.assertStorage();
-    active();
-    const history = ctx.history();
-    history.exclude(prior.priorKeys.filter(key => key !== manualKey), manualKey ? [] : prior.priorHashes);
-    return history;
-  };
-  active();
-  return { active, emit, startReview };
+    return { active, commit, emit: (key: string, stage: Stage, message: string) => commit(key, stage, message) };
+  }
+  return { verifying, guard, base: { job, settings, roots, acquisition, recordedVersion } };
 }
 
-export async function prepareMovie(ctx:MovieTask, job:VideoJob) {
-  const {catalog:repo, providers:services, settings, roots} = ctx;
-  const acquisition = repo.acquisition(job.acquisitionId);
-  if (!acquisition || acquisition.job_id !== job.id || acquisition.finished_at) throw Error("Invalid acquisition identity");
-  const {verifying, recordedVersion} = pendingProjection("movie", acquisition.id, ctx.publication(), ctx.publicationWait.pending);
+async function review(ctx: Review, active: () => void, prior: { priorKeys: string[]; priorHashes: string[] }, manualKey?: string) {
+  active();
+  await ctx.prepareStorage();
+  await ctx.assertStorage();
+  active();
+  const history = ctx.history();
+  history.exclude(prior.priorKeys.filter(key => key !== manualKey), manualKey ? [] : prior.priorHashes);
+  return history;
+}
+
+export async function prepareMovie(ctx: MovieTask, job: VideoJob) {
+  const { catalog: repo, providers: services } = ctx;
+  const { base, verifying, guard } = videoSnapshot("movie", job, ctx);
+  const { acquisition } = base;
   const { target, movie, assertDemand } = movieRequest(repo, acquisition);
   const identity = ctx.configuration;
   const configuration = identity();
-  const { active, emit, startReview } = videoExecution(ctx, "movie", acquisition, repo, () => {
+  const { active, emit } = guard(() => {
     if (identity() !== configuration)
       throw new Error("Movie storage/client configuration changed; start a new acquisition");
     assertDemand();
@@ -166,45 +178,39 @@ export async function prepareMovie(ctx:MovieTask, job:VideoJob) {
   if (verifying && (verifying.configuration !== configuration ||
       verifying.items.length !== 1 || verifying.items[0] !== target.id))
     throw new Error("Pending movie publication changed identity");
+
   const candidates = movieCandidates(repo, ctx.candidates, acquisition, target, job.id);
-  const { initial, manual, current, replacingNukedCurrent } = candidates;
-  const assertChoice = () => {
-    active();
-    candidates.assertChoice();
-  };
+  const { initial, manual } = candidates;
   const policy = videoQualityPolicySchema.parse(initial.policy);
   const scope = ctx.scope();
   if (scope.items[0]?.active !== (initial.currentVersionId === null ? null : "movie:" + initial.currentVersionId))
     throw Error("Movie selection changed during review");
-  const subject = acquisitionSubject(ctx.family,movie.id,{targetId:target.id,policyKey:target.policy_key},scope,active);
-  const history = await startReview(initial, manual.manualOffer?.key);
+  const subject = acquisitionSubject(ctx.family, movie.id, { targetId: target.id, policyKey: target.policy_key }, scope, active);
+  const history = await review(ctx, active, initial, manual.manualOffer?.key);
   return {
-    subject,
-    ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, assertChoice, manual, recordedVersion, initial, policy, current, replacingNukedCurrent, emit,
-    history,
+    ...base, ctx, services, repo, target, movie, configuration, active, emit, subject, policy, history,
+    ...candidates,
+    assertChoice() {
+      active();
+      candidates.assertChoice();
+    },
   };
 }
 
-export type MovieRun = NonNullable<Awaited<ReturnType<typeof prepareMovie>>>;
+export type MovieRun = Awaited<ReturnType<typeof prepareMovie>>;
 
-export async function prepareTv(ctx:TvTask, job:VideoJob) {
-  const {catalog:repo, providers:services, settings, roots, inspections} = ctx;
-  const acquisition = repo.acquisition(job.acquisitionId);
-  if (!acquisition || acquisition.job_id !== job.id || acquisition.finished_at) throw Error("Invalid acquisition identity");
-  const {verifying, recordedVersion} = pendingProjection("tv", acquisition.id, ctx.publication(), ctx.publicationWait.pending);
+export async function prepareTv(ctx: TvTask, job: VideoJob) {
+  const { catalog: repo, providers: services, inspections } = ctx;
+  const { base, verifying, guard } = videoSnapshot("tv", job, ctx);
+  const { acquisition, recordedVersion } = base;
   const request = tvRequest(repo, acquisition, ctx.configuration, ctx.evicted);
   const { target, entry, requestId, intake, promotion, scope, missing } = request;
-  const resumeInspection = inspections.resume;
-  const pending = inspections.attachment;
-  const adding = inspections.adding;
+  const { resume: resumeInspection, attachment: pending, adding } = inspections;
   const resumed = resumeInspection ?? pending ?? adding;
-  // A sibling batch increments the series revision when it publishes. Pin
-  // policy and request identity, then recheck the exact episodes below.
+
+  // Sibling batches can advance the series revision. Only promotion pins it.
   const expected = verifying?.promotion ?? scope();
   const registration = scope("add");
-  // A changed approval must reach the promotion guard to undo staged links,
-  // but only on the original filesystem and server. Never pin credentials.
   const destination = promotion ? ctx.destination() : expected;
   if (verifying && (verifying.configuration !== destination || !!verifying.promotion !== !!promotion))
     throw new Error("Pending TV publication changed identity");
@@ -212,71 +218,66 @@ export async function prepareTv(ctx:TvTask, job:VideoJob) {
       (resumed.configuration !== expected && (!adding || resumed.configuration !== registration)) ||
       (promotion && resumed.revision !== target.revision)))
     throw new Error("TV configuration or request changed while inspecting");
-  const { active, emit, startReview } = videoExecution(ctx, "tv", acquisition, repo, () => {
-    // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
+  const { active, emit, commit } = guard(() => {
+    // The promotion guard must still be able to roll back on the original roots after withdrawal.
     if (promotion) return;
     if (scope() !== expected) throw new Error("TV configuration changed during acquisition");
     request.assertDemand();
   });
-  const { promotionAllowed, promotionScope, promotionSelection, verifyRoster } =
-    tvPromotionChecks(ctx.promotion, repo, request, expected);
-  const retain = settlement({
-    transaction:write=>ctx.repo.transaction(write),
-    record:(_,reason)=>emit(promotion ? "promotion-retained" : "waiting","retained",reason!),
-    close:()=>repo.finishAcquisition(acquisition.id),
-  });
+  const checks = tvPromotionChecks(ctx.promotion, repo, request, expected);
   const snapshot = await tvSnapshot(repo, ctx.sources, acquisition, request, active, resumed, verifying, recordedVersion);
-  if (resumed && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumed.episodeIds))
+  const { episodeIds } = snapshot;
+  if (resumed && JSON.stringify(episodeIds) !== JSON.stringify(resumed.episodeIds))
     throw new Error("TV episode scope changed during inspection");
   if (resumed && !intake.batchEpisodeIds) {
-    // A converted transfer may predate admission by batch. Only the checked
-    // checkpoint, never the entire season request, authorizes this coverage.
-    intake.batchEpisodeIds = snapshot.episodeIds;
-    repo.decision(acquisition.id,intake);
+    // Only the verified checkpoint can supply coverage for a transfer predating batch admission.
+    active();
+    intake.batchEpisodeIds = episodeIds;
+    repo.decision(acquisition.id, intake);
   }
-  const episodes = snapshot.episodeIds.map(id => repo.episode(id, entry.id)!);
-  // Multiple episodes from one season would still produce a season-wide ID
-  // query. Probe distinct episode coordinates, while selecting for the group.
-  const packProbes = intake.stalledPacks ? recoveryProbes(episodes) : [];
-  const policy = videoQualityPolicySchema.parse(snapshot.policy);
-  if (!episodes.length && !promotion) {
-    retain("exhausted",missing().length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
+  const retain = (reason: string) => {
+    commit(promotion ? "promotion-retained" : "waiting", "retained", reason, () => repo.finishAcquisition(acquisition.id));
     return null;
-  }
-  const demand = ctx.scope();
-  const episodeKey = (id:number) => `tv:${target.id}:${id}`;
-  const order = new Map(snapshot.episodeIds.map((id, index) => [episodeKey(id), index]));
-  demand.items.sort((a,b) => order.get(a.id)! - order.get(b.id)!);
-  const subject = acquisitionSubject(ctx.family,entry.id,{
-    targetId:target.id,policyKey:target.policy_key,episodeIds:snapshot.episodeIds,
-  },demand,active);
-  const history = await startReview(snapshot);
-  if (promotion && !recordedVersion) {
-    const selection = promotionSelection();
-    // A resumed transfer passed admission. Publication still checks the
-    // live roster and selection before changing what is available.
-    if (!selection || (!resumed && !await verifyRoster(selection)) || !promotionScope()) {
-      retain("exhausted","Complete authoritative TV season scope could not be verified; existing episodes retained");
-      return null;
-    }
-  }
-  for (const row of [...intake.unsupported ?? [],...intake.stalledPacks ?? []])
-    history.exclude([row.key],[row.hash]);
-  const continuation = {
-    request:requestId,owners:() => repo.batchDemand(acquisition),
-    enqueue:ctx.continueBatch,
-    link:(linkChild:()=>void) => linkChild(),
   };
-  const recover = (ids:number[],excluded?:StalledPack[]) => continueItems(continuation,ids,excluded);
-  let retained:string|undefined;
+  const policy = videoQualityPolicySchema.parse(snapshot.policy);
+  if (!episodeIds.length && !promotion)
+    return retain(missing().length ? "Waiting for requested episodes to air and arrive in indexer feeds" :
+      "All requested episodes are already available");
+
+  const episodes = episodeIds.map(id => repo.episode(id, entry.id)!);
+  const episodeKey = (id: number) => `tv:${target.id}:${id}`;
+  const demand = ctx.scope();
+  const order = new Map(episodeIds.map((id, index) => [episodeKey(id), index]));
+  demand.items.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+  const subject = acquisitionSubject(ctx.family, entry.id, {
+    targetId: target.id, policyKey: target.policy_key, episodeIds,
+  }, demand, active);
+  const history = await review(ctx, active, snapshot);
+  if (promotion && !recordedVersion) {
+    const selection = checks.promotionSelection();
+    if (!selection || (!resumed && !await checks.verifyRoster(selection)) || !checks.promotionScope())
+      return retain("Complete authoritative TV season scope could not be verified; existing episodes retained");
+  }
+  for (const row of [...intake.unsupported ?? [], ...intake.stalledPacks ?? []])
+    history.exclude([row.key], [row.hash]);
+  if (snapshot.consumedSources)
+    emit("sources-consumed", "retained",
+      `Skipped ${snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
+
+  let retained: string | undefined;
   return {
-    episodeKey, subject,
-    ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
-    promotion, settings, roots, expected, registration, destination, resumeInspection, pending, adding, resumed, active,
-    emit, promotionAllowed, promotionScope, promotionSelection, verifyRoster,
+    ...base, ctx, services, repo, inspections, target, entry, requestId, intake, promotion, expected, registration,
+    destination, resumeInspection, pending, adding, resumed, active, emit, ...checks,
+    subject, episodeKey, snapshot, episodes, policy, history, missing,
+    packProbes: intake.stalledPacks ? recoveryProbes(episodes) : [],
     get retained() { return retained; },
-    stopPromotion(reason:string) { retained = reason; return "done" as const; },
-    snapshot, episodes, packProbes, policy, history, missing, recover, recordedVersion,
+    stopPromotion(reason: string) { retained = reason; return "done" as const; },
+    recover(ids: number[], excluded?: StalledPack[]) {
+      continueItems({
+        request: requestId, owners: () => repo.batchDemand(acquisition),
+        enqueue: ctx.continueBatch, link: linkChild => linkChild(),
+      }, ids, excluded);
+    },
   };
 }
 

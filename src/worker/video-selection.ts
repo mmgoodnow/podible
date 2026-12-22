@@ -7,13 +7,13 @@ import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 import { capacityStop } from "../media/download-capacity";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { NoMatch, reviewedPage, RejectedRelease, type Terminal } from "@podible/engine/acquisition";
+import { NoMatch, type ReviewPolicy, RejectedRelease, type Terminal } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import type { ReleaseSearch } from "../media/offers";
 import { nextProviderDelay } from "@podible/application/providers";
 import { rankings } from "../media/ranking";
-import { probeReplacement, searchRanked, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
+import { searchRanked, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
 
 type Alternative<T> = { offer:ReleaseOffer; review:T };
 
@@ -108,8 +108,8 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
   const includes = (source:ReturnType<typeof sources>[number],offer:ReleaseOffer) =>
     source.kind === "search" || source.offers.some(row => row.key === offer.key);
   type Row = Alternative<T> & {pick?:Picked<T> & {unreviewed:ReleaseOffer[]}};
-  const ranked = reviewedPage<Row,P,R|Local,Episode>({
-    discovery,position:spec.position,checkpoint,probe:probeReplacement,fixed:fixed || input.kind === "feed-only",
+  const review:ReviewPolicy<Row,P,R|Local,Episode> = {
+    discovery,position:spec.position,checkpoint,fixed,limited:input.kind === "feed-only",
     members:plans.members,eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
     accept:({offer}) => eligible(offer) && includes(sources()[0]!,offer),
     restore() {
@@ -182,7 +182,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
         return choices.some(row => eligible(row.offer)) || (retryInMs ? {retryInMs} : false);
       },
     } : undefined,
-  });
+  };
 
   const terminal:Terminal = {
     transaction:write=>repo.transaction(write),
@@ -217,7 +217,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       }
     },
   } : undefined;
-  return {...ranked,fallback,terminal,canReplace:(plan:P,hash:string) => ranked.canReplace(spec.position(plan),[{hash}]),readRanking};
+  return {review,fallback,terminal,readRanking};
 }
 
 const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});

@@ -3,7 +3,7 @@ import { downloadComplete } from "../media/download-lifecycle";
 import { adoptReservedMembers } from "../media/download-members";
 import { RejectedRelease, type acquisitionSubject } from "@podible/engine/acquisition";
 import { candidateRejection } from "@podible/engine/rules";
-import type { Coverage, ItemScope } from "@podible/engine/item";
+import { importedFiles, type Coverage, type Inspection, type ItemScope } from "@podible/engine/item";
 import type { ItemFamily } from "../media/item-family";
 import type { PolicyFor } from "./family-policy";
 import type { admission } from "./selection";
@@ -33,12 +33,19 @@ export function assessChoice(input:Assessment,choice:ReleaseChoice,coverage?:Cov
   const failure = blockedChoice(input,choice);
   if (failure) return failure;
   const listings = choice.parts.map(({release}) => Object.freeze(release));
+  function assess(item: ItemScope["items"][number], evidence: Inspection) {
+    return subject.assess(item.id,listings,evidence,input.family.sources.probe(item.files,listings,evidence));
+  }
+  if (coverage) {
+    const result = importedFiles({
+      items:scope.items, coverage, mode:"complete", assess,
+      reject:facts => candidateRejection("imported",scope.action === "upgrade",facts),
+    });
+    if ("rejection" in result) return new RejectedRelease(result.rejection,choice.parts[0].release.id);
+    return;
+  }
   for (const item of scope.items) {
-    const evidence = coverage
-      ? { phase:"imported" as const,files:coverage.find(row => row.itemId === item.id)!.files }
-      : { phase:"release" as const };
-    const reason = candidateRejection(evidence.phase,scope.action === "upgrade",
-      subject.assess(item.id,listings,evidence,input.family.sources.probe(item.files,listings,evidence)));
+    const reason = candidateRejection("release",scope.action === "upgrade",assess(item,{phase:"release"}));
     if (reason) return new RejectedRelease(reason,choice.parts[0].release.id);
   }
 }

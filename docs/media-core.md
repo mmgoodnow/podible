@@ -107,16 +107,18 @@ select a release -> attach the transfer -> wait for completion
     -> inspect the source -> claim a version -> publish
 ```
 
-The engine owns the order, checks that work is still authorized between
-phases and advances to the next attempt only on an explicit retry. A worker
-restart or an error from Plex isn't a reason to try another release. The
-format provides the checks and the work for each phase.
+The [worker](../src/worker/acquisition.ts) translates the saved request and
+client receipts into inputs for the engine. It keeps the power to submit a
+download out of the code that ranks releases. The engine checks the saved
+selection, decides whether a stalled transfer has a usable replacement, and
+records a rejection before advancing. A worker restart or an error from
+Plex isn't a reason to try another release.
 
 | Adapter | What differs |
 | --- | --- |
-| [Movies](../src/movies/acquisition.ts) | Choose the main feature and compare its measured quality with the current copy. A verified existing version can go straight to publication. |
-| [TV](../src/tv/acquisition.ts) | Try an existing pack before a fresh search. Match files to requested episodes. A recorded version can resume publication after source checks. |
-| [Books](../src/worker/acquire.ts) | One selection can queue several parts. Each [download](../src/worker/downloads.ts) resumes at `receiveDownload`, and each [import](../src/worker/imports.ts) resumes at `importVersion`. A requested performance and the order of its parts must survive retries. |
+| [Movies](../src/worker/video-import.ts) | Identify the main feature and compare its measured quality with the current copy. |
+| [TV](../src/worker/video-selection.ts) | Identify usable packs and which requested episodes they cover. A season upgrade needs the whole season. |
+| [Books](../src/worker/book-selection.ts) | Identify editions and ordered parts. A requested performance and the order of its parts must survive retries. |
 
 The arrows aren't extra database writes. The workers keep the original job
 payloads, step names and saved receipts. [Download attachment](../src/worker/attach-download.ts)
@@ -254,9 +256,9 @@ Follow a season pack through the code:
 2. Resolve release choices against the actual offers, including follow-up
    searches. Extra copies are possibilities for seeding, not proof. An
    unknown quality can justify inspection but not publication.
-3. [Attach and observe](../src/worker/media-completion.ts). After registration,
-   movies and TV use the same observation, stall handling and file sealing
-   steps. Books use the same observer with their own download bindings.
+3. [Attach and observe](../src/worker/download-plan.ts). Books, movies and TV
+   use the same registration, observation, stall handling and file sealing
+   steps with their own download bindings.
    Losing demand for one episode can't stop somebody else's pack.
 4. Claim only files we actually saw and items we asked for. A combined
    episode file can cover two episodes, but two files can't both claim the

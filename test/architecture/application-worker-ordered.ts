@@ -4,7 +4,7 @@ import { reuseDigest } from "@podible/application/reuse-digest";
 import { expect } from "bun:test";
 import { join } from "node:path";
 import { executeSeed } from "../../src/media/seed-execution";
-import { orderedInputs } from "../../src/worker/acquisition-input";
+import { readAcquisition } from "../../src/worker/acquisition";
 import { orderedCandidates } from "../../src/worker/selection";
 import { album, albumClients, itemIds, tracks, workId } from "../fixtures/album";
 import { fixture, fn, methods, policy, selectionGrant, type workerSweep } from "./application-worker-probe";
@@ -40,7 +40,7 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
     ...tracks.find(track => track.id === itemId)!, active: null, wanted: true, files: [],
   })) };
   await sweep.run(f, {
-    kind: "item_lifecycle", id: jobId!, operation: orderedInputs, input: { id, workId },
+    kind: "item_lifecycle", id: jobId!, operation: readAcquisition, input: { id, workId },
     grants: {
       ...selectionGrant,
       phase: undefined, transaction: fn, releaseHealth: methods("isOfferBlocked"), assertOpen: fn,
@@ -60,7 +60,7 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
       restore: methods("pending", "verify", "finish"), exhausted: fn,
     },
     inspect(d, check, hostile) {
-      if (!("candidates" in d)) throw Error("Missing initial acquisition");
+      if (!("candidates" in d && "assertOpen" in d)) throw Error("Missing initial acquisition");
       const scope = Reflect.apply(d.scope, { workId: "other" }, ["other"]);
       check(scope, demand, "candidate scope");
       check(d.publication.scope(), demand, "publication scope");

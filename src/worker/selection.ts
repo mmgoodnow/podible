@@ -1,11 +1,10 @@
 import type { SelectionGrant } from "./acquisition-types";
 import type { SyncTransactionCallback } from "../db-transaction";
 import type { RankingStore } from "@podible/lifecycle/rankings";
-import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
-import { providerRetryDelay } from "@podible/application/providers";
+import { candidatePolicy, inventory, type CandidateHistory, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
 import { discoverReleases, type Deadline, type Ranking } from "./provider-step";
 import { fingerprint, rankingId, rankings, type RankingMember } from "../media/ranking";
-import { rejectionReasons, type Admission, reviewedPage, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
+import { rejectionReasons, type Admission, type ReviewPolicy, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import { orderedChoice, releaseChoice, selection, type Selection, type ReleaseChoice } from "@podible/application/item-command";
@@ -98,17 +97,6 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown, a
       return history.cursor(baseline,choice => receipt(choice,approval).cursor === choice.cursor);
     },
   };
-}
-
-// Keep a provider outage on the current download, not a new search attempt.
-export async function probeReplacement<T,I=never>(input:Parameters<typeof replacementAvailable<T,I>>[0]) {
-  try {
-    return await replacementAvailable(input);
-  } catch (error) {
-    const delay = providerRetryDelay(error);
-    if (delay === undefined) throw error;
-    return delay === null ? false : {retryInMs:delay};
-  }
 }
 
 export const baseline = z.array(z.strictObject({
@@ -229,11 +217,10 @@ export function orderedCandidates(deps: Candidates, selectionGrant: SelectionGra
     active();
     checkBaseline(selectionGrant.scope(),baseline);
   }
-  guard();
   const reserve = itemRankings.reserve(selectionGrant.rankings,acquisitionId,checkpoint);
-  const page = reviewedPage<ReleaseChoice,number,ReleaseChoice>({
+  const review:ReviewPolicy<ReleaseChoice,number,ReleaseChoice> = {
     initial:plan,discovery:{attempt:n=>n},position:n=>n,
-    probe:probeReplacement,checkpoint,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
+    checkpoint,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
     async search(first,distinct) {
       const {selections:choices,retryInMs} = await search(first,distinct);
       guard();
@@ -259,9 +246,9 @@ export function orderedCandidates(deps: Candidates, selectionGrant: SelectionGra
         },
       };
     },
-  });
+  };
   return {
-    ...page,plan,current,guard,canReplace:()=>page.canReplace(plan.position),
+    review,plan,current,guard,
     rejection(offer:RejectedRelease,through=current().length-1) {
       return {offer,save(action:RecoveryAction) {
         const {position,ordered} = plan;

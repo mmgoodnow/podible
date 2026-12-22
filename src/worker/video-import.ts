@@ -1,8 +1,8 @@
 import { ChangedVideoSource } from "../media/download-members";
 import path from "node:path";
 import { playableVideoMember } from "@podible/video/containers";
-import { VideoRejection } from "@podible/video/family";
-import type { Assignments, FileRecord } from "@podible/engine/item";
+import { VideoRejection, type VideoEvidence } from "@podible/video/family";
+import { importedFiles, type Assignments, type Coverage, type FileRecord, type Listing } from "@podible/engine/item";
 import { exactCoverage } from "@podible/engine/activation";
 import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
 import type { Candidate, ImportEvidence } from "@podible/video/import";
@@ -21,6 +21,7 @@ import { inspectDownloadMembers, batchSize, memberBatch, inspectAndAdoptMembers 
 
 type Members = Parameters<typeof inspectDownloadMembers>[0];
 type Stored = Awaited<ReturnType<typeof adoptVideoMembers>>[number];
+type Incumbent = Pick<VideoEvidence["assess"], "current" | "confirmedDefect">;
 type Source = Pick<MovieDownload, "attempt" | "prefix"> & {
   ref: TorrentRef; sourceRoot: string; managedRoot: string; offerKey: string;
   manifest: Members["manifest"]; files: Members["files"]; skip?: number[];
@@ -35,8 +36,12 @@ async function inspectVideo<P, M extends {facts:TvImportPlan['files'][number]['f
   decide(files: Candidate[], single: boolean): Promise<P>;
   validate(plan: P, files: Candidate[]): P;
   decision(plan: P): unknown;
-  coverage(plan:P, files:FileRecord[], evidence:()=>ImportEvidence):Assignments | Promise<Assignments|"done">;
+  coverage(plan:P, files:FileRecord[], evidence:()=>ImportEvidence, incumbent:Incumbent):Assignments | Promise<Assignments|"done">;
   mappings(plan:P):{index:number|null;items:string[];mapping:M}[];
+  mode: "independent" | "complete";
+  denied: "coverage" | "reuse" | "invalid-files";
+  listings: Listing[];
+  incumbent?(): Incumbent;
   eventPrefix: string;
   recordRejection?(): void;
 }) {
@@ -60,10 +65,11 @@ async function inspectVideo<P, M extends {facts:TvImportPlan['files'][number]['f
   // Snapshot health after any asynchronous source checks, before entering pure family code.
   const inventory = files.map(file=>({id:String(file.index),path:file.name,sizeBytes:file.sizeBytes}));
   try {
+    const incumbent = review.incumbent?.() ?? {current:null,confirmedDefect:false};
     const assigned = await review.coverage(plan,inventory,()=>({
       files,count,policy,complete:!!files.length && !incompleteProbe && !source.skip?.length,
       blocked:ctx.repo.releaseHealth.isOfferBlocked({key:offerKey,infoHash:ref.nativeId}),
-    }));
+    }),incumbent);
     if (assigned==="done") return assigned;
     // Only policy-assigned files may reach adoption. A combined file cannot
     // shed one of its episodes, even when the rest of a pack is eligible.
@@ -73,15 +79,32 @@ async function inspectVideo<P, M extends {facts:TvImportPlan['files'][number]['f
       const id = fileIds[0]!;
       byFile.set(id,[...byFile.get(id) ?? [],itemId]);
     }
-    const eligible = review.mappings(plan).flatMap(({index,items,mapping})=>{
+    const coverage: Coverage = [];
+    const factsByItem = new Map<string, VideoEvidence["assess"]["facts"]>();
+    const inspected = new Map(files.map((file,i) => [file.index, {file, record:inventory[i]!}]));
+    const candidates = review.mappings(plan).flatMap(({index,items,mapping})=>{
       const ids = byFile.get(String(index));
       if (!ids) return [];
-      const file = files.find(f=>f.index===index);
-      if (!file || !exactCoverage(items,ids)) throw Error("Video assignment changed mapping");
+      const member = index === null ? undefined : inspected.get(index);
+      if (!member || !exactCoverage(items,ids)) throw Error("Video assignment changed mapping");
+      const {file,record} = member;
       byFile.delete(String(index));
-      return [{file,mapping,facts:factsFromVideoProbe(file.probe,mapping.facts)}];
+      const facts = factsFromVideoProbe(file.probe,mapping.facts);
+      for (const itemId of ids) {
+        coverage.push({itemId,files:[record]});
+        factsByItem.set(itemId,facts);
+      }
+      return [{file,mapping,facts}];
     });
-    if (!eligible.length || byFile.size) throw Error("Incomplete video assignment");
+    if (!candidates.length || byFile.size) throw Error("Incomplete video assignment");
+    const result = importedFiles({
+      items:run.subject.scope.items, coverage, mode:review.mode,
+      assess({id},inspection) {
+        return run.subject.assess(id,review.listings,inspection,{policy,facts:factsByItem.get(id)!,...incumbent});
+      },
+    });
+    if ("rejection" in result) return new RejectedRelease(review.denied,review.listings[0]?.id ?? offerKey,ref.nativeId);
+    const eligible = candidates.filter(({file}) => result.files.has(String(file.index)));
     return {source,eligible,plan};
   } catch (error) {
     if (!(error instanceof VideoRejection)) throw error;
@@ -150,9 +173,9 @@ export function movieImport(run: MovieRun, inspections: MovieProgress) {
       decision: importDecision => ({ ...manual, selection, transfer:receipt, importDecision, attempt }),
       validate: plan => movieImportPlan.parse(plan),
       eventPrefix: String(attempt),
-      coverage:(plan,files,evidence)=>run.subject.coverage(files,{
-        plan,inspection:evidence(),current:run.current,confirmedDefect:run.replacingNukedCurrent(),
-      }),
+      mode:"complete", denied:"invalid-files", listings:[],
+      incumbent:()=>({current:run.current,confirmedDefect:run.replacingNukedCurrent()}),
+      coverage:(plan,files,evidence,incumbent)=>run.subject.coverage(files,{plan,inspection:evidence(),...incumbent}),
       mappings:plan=>[{index:plan.fileIndex,items:run.subject.items,mapping:plan}],
     });
     return typeof result === "string" || result instanceof RejectedRelease ? result : { ...result, receipt };
@@ -188,8 +211,8 @@ export function tvImport(run: TvRun) {
       downloadId: state.downloadId, location: state.source.location, infoHash: state.source.ref.nativeId,
       linked: () => repo.acquisitionDownloads(state.acquisitionId) });
   }
-  async function inspect(download: TvDownload, prior?: TvInspection) {
-    const { attempt, prefix, source, reusable, skipFileIndexes, releaseEvidence: offer } = download;
+  async function inspect(download: TvDownload & { inspection?: TvInspection }) {
+    const { attempt, prefix, source, reusable, skipFileIndexes, releaseEvidence: offer, inspection: prior } = download;
     active();
     ctx.saveProof(prefix, source);
     const { ref, offerKey } = source;
@@ -222,7 +245,10 @@ export function tvImport(run: TvRun) {
       validate: (plan, files) => validateTvImportPlan(plan, files, episodes, entry),
       decision: plan => ({ ...run.intake, releaseTitle:offer.title, provider:offer.provider, plan, attempt }),
       eventPrefix: prefix,
-      mappings:plan=>plan.files.map(mapping=>({index:mapping.fileIndex,items:mapping.episodeIds.map(id=>"tv:"+run.target.id+":"+id),mapping})),
+      mode:promotion ? "complete" : "independent",
+      denied:promotion ? "coverage" : reusable ? "reuse" : "invalid-files",
+      listings:[{id:offer.key,provider:offer.provider,externalId:offerKey}],
+      mappings:plan=>plan.files.map(mapping=>({index:mapping.fileIndex,items:mapping.episodeIds.map(run.episodeKey),mapping})),
       async coverage(plan,files,evidence) {
         if (!promotion) return run.subject.coverage(files,{plan,inspection:evidence(),reusable,promotion:undefined});
         const selection = run.promotionSelection();

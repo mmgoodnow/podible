@@ -4,7 +4,7 @@ import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { PinnedDownload } from "../media/transfer-manager";
 import type { RegistrationCheck } from "./settle-add";
 import type { RegisterGroup } from "./download-plan";
-import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
+import { ReconciledRejection, RejectedRelease, type Replacement } from "@podible/engine/acquisition";
 import { requireDownloadClient, type DownloadDescriptor, type DownloadStep } from "../media/transfer-manager";
 import { registeredMember, sealedSources, type SealedSource, type Watch } from "../media/download-observation";
 import { downloadLocation } from "../media/transfer-controls";
@@ -92,7 +92,7 @@ type TransferInput = {
   assertActive():void;
 };
 export function orderedTransfer(input:TransferInput,
-  {plan,current,guard:checkCurrent,canReplace}:Pick<OrderedOffers,"plan"|"current"|"guard"|"canReplace">) {
+  {plan,current,guard:checkCurrent}:Pick<OrderedOffers,"plan"|"current"|"guard">) {
   const {acquisitionId,assertActive,downloads,candidates,releaseHealth} = input;
   const blocked = (choice:ReleaseChoice) => blockedChoice({releaseHealth},choice);
   if (input.resumed) requireDownloadClient(downloads.client,current().length);
@@ -102,7 +102,8 @@ export function orderedTransfer(input:TransferInput,
   }
   function guard() { assertActive(); checkCurrent(); }
   const allocate = (part:Selection) => allocatedDownload(downloads,acquisitionId,part,guard);
-  return transferSteps(downloads.register,{
+  return transferSteps({
+    register:downloads.register,
     async registration(choice:ReleaseChoice) {
       const {parts} = choice;
       requireDownloadClient(downloads.client,parts.length);
@@ -132,7 +133,7 @@ export function orderedTransfer(input:TransferInput,
         },
       },()=>choice);
     },
-    async observation(choice:ReleaseChoice) {
+    async observation(choice:ReleaseChoice,replace:Replacement) {
       const failure = blocked(choice);
       if (failure) return failure;
       const members = choice.parts.map(part => registeredMember({
@@ -147,7 +148,7 @@ export function orderedTransfer(input:TransferInput,
       return {
         parts:members,wait:downloads.wait(choice.parts.map(part => part.transfer),registration()),
         blocked:() => { checkCurrent(); return blocked(choice); },
-        online:downloads.online,assertActive,canReplace,
+        online:downloads.online,assertActive,canReplace:()=>replace(plan.position),
         completed:(rows,receipts) => [{choice,sources:sealedSources(rows,receipts,members.length)}],
       } satisfies Watch<typeof members[number],CompletedChoice>;
     },

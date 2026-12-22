@@ -27,6 +27,7 @@ import { workerInvoker } from "../../src/worker/invoker";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import * as acquisition from "@podible/engine/acquisition";
+import * as candidates from "@podible/engine/choices";
 import * as demand from "@podible/engine/demand";
 import * as activation from "@podible/engine/activation";
 import * as observation from "@podible/engine/observation";
@@ -239,8 +240,8 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   });
   let deferred = false;
   const probing = new AsyncLocalStorage<boolean>();
-  const probe = selection.probeReplacement;
-  using probes = spyOn(selection,"probeReplacement").mockImplementation(input =>
+  const probe = candidates.replacementAvailable;
+  using probes = spyOn(candidates,"replacementAvailable").mockImplementation(input =>
     probing.run(true,() => { trace("replace"); return probe(input); }));
   const outage = () => {
     expect(probing.getStore()).toBe(true);
@@ -471,13 +472,30 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
       stages.add(stage);
       observe?.(stage);
     }));
+  // A family calling the right helpers on its own is still a second workflow.
+  // Require both real side effects to originate in the ports the engine received.
+  const executing = new AsyncLocalStorage<"attach"|"observe">();
+  const acquire = acquisition.acquire;
+  using requests = spyOn(acquisition,"acquire").mockImplementation(facts => {
+    const {transfer} = facts;
+    return acquire({...facts,transfer:{
+      attach:(...args) => executing.run("attach",()=>transfer.attach(...args)),
+      download:(...args) => executing.run("observe",()=>transfer.download(...args)),
+    }});
+  });
   using registration = spyOn(parts, "ensureRegistration");
-  using groups = spyOn(plans,"registerGroup");
+  const register = plans.registerGroup;
+  using groups = spyOn(plans,"registerGroup").mockImplementation((repo,group) => {
+    expect(executing.getStore()).toBe("attach");
+    return register(repo,group);
+  });
   using submitted = spyOn(transfers,"submitDownloads");
   const observing = new AsyncLocalStorage<boolean>();
   const watch = downloads.watchDownloads;
-  using watches = spyOn(downloads,"watchDownloads").mockImplementation(input =>
-    observing.run(true,() => watch(input)));
+  using watches = spyOn(downloads,"watchDownloads").mockImplementation(input => {
+    expect(executing.getStore()).toBe("observe");
+    return observing.run(true,() => watch(input));
+  });
   const sealed = new Set<unknown>();
   const seal = downloads.sealObservedDownload;
   using seals = spyOn(downloads,"sealObservedDownload").mockImplementation(async (...args) => {

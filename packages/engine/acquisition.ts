@@ -1,7 +1,7 @@
 import { resolveReleaseIndexes } from "./rules";
 import type { FileRecord, Listing, Inspection as Assessment } from "./item";
 import { itemKey, type ItemPolicy, type ItemScope, type PolicyEvidence, type LibraryItemRef } from "./item";
-import { type Choice, type Member, type replacementAvailable, remainingPositions, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
+import { type Choice, type Member, replacementAvailable, remainingPositions, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
@@ -36,7 +36,6 @@ export function substitution(facts:{fixed:boolean;directed:boolean;automatic():b
   return !facts.fixed && (facts.directed || (facts.automatic() && facts.requested())) ? "allowed" : "fixed";
 }
 export type RejectionEffects = {
-  fixed?:boolean;
   groupKey?:string;
   clearAbsentRegistration?():void;
   clear?():void;
@@ -220,8 +219,8 @@ type Candidate<R> = Omit<Proposal<R>,"approval"> & {
 
 // The cursor is absolute. A persisted page can start after an earlier
 // rejection; a retained local source never occupies a provider position.
-export function reviewedPage<T,A,R,I=never>(policy:{
-  checkpoint:Checkpoint; fixed:boolean;
+export type ReviewPolicy<T,A,R,I=never> = {
+  checkpoint:Checkpoint; fixed:boolean; limited?:boolean;
   initial?:Reviewed<T>; refill?:{backup?:boolean;attached:boolean;rulesMatch:boolean;locked:boolean};
   discovery:Discovery<A>; position(attempt:A):number;
   local?(attempt:A):Proposal<R>|RejectedRelease|NoMatch|"retry"|undefined;
@@ -229,10 +228,15 @@ export function reviewedPage<T,A,R,I=never>(policy:{
   accept?(choice:T):boolean;
   assess(row:T,attempt:A,origin:ReviewOrigin,remaining:readonly T[]):Selection<Candidate<R>|RejectedRelease|NoMatch>;
   search(first:number,distinct?:(member:Member)=>boolean):Promise<Awaited<ReturnType<NonNullable<Probe<T,I>["search"]>>> & {miss?:NoMatch}>;
-  probe(input:Probe<T,I>):ReturnType<typeof replacementAvailable<T,I>>;
   coverage?(position:number):Probe<T,I>["coverage"];
-} & Required<Pick<Probe<T,I>,"members"|"eligible">>) {
-  const {discovery,search,members,eligible,fixed,refill} = policy;
+} & Required<Pick<Probe<T,I>,"members"|"eligible">>;
+
+export type Replacement = (position:number, observed?:Member[]) => Promise<boolean | {retryInMs:number}>;
+
+type RetryDelay = (error:unknown)=>number|null|undefined;
+export function reviewedPage<T,A,R,I=never>(policy:ReviewPolicy<T,A,R,I>, retryDelay?:RetryDelay) {
+  const {discovery,search,members,eligible,refill} = policy;
+  const restricted = policy.fixed || policy.limited;
   const {history} = policy.checkpoint;
   // New rules may invalidate an untouched ranking, never an unresolved add.
   const invalid = policy.initial && refill && !refill.locked && !refill.rulesMatch;
@@ -242,7 +246,7 @@ export function reviewedPage<T,A,R,I=never>(policy:{
   const locked = refill?.locked && initial?.position;
   if (initial && initial.attempts.length > remainingPositions(initial.first)) throw Error("Invalid reviewed ranking length");
   const widen = refill && (refill.backup || (!initial?.first && (refill.attached || history.recovering)));
-  let end = invalid && fixed ? 0 : initial?.attempts.length && !widen ? initial.first+initial.attempts.length : discovery.end;
+  let end = invalid && restricted ? 0 : initial?.attempts.length && !widen ? initial.first+initial.attempts.length : discovery.end;
   let page = initial;
   const resume = ():RankingCursor => invalid && !page ? {kind:"fresh"} : policy.checkpoint.cursor();
   let restored = false;
@@ -265,7 +269,7 @@ export function reviewedPage<T,A,R,I=never>(policy:{
           if (cursor.kind !== "fresh" && cursor.position === position) {
             const saved = policy.restore();
             const {current,remaining} = window(cursor.choice.position,saved);
-            const attempts = cursor.kind === "resume" ? [current] : fixed ? [] : remaining.filter(policy.accept ?? eligible);
+            const attempts = cursor.kind === "resume" ? [current] : restricted ? [] : remaining.filter(policy.accept ?? eligible);
             page = {first:position,position,attempts,rankingId:saved.rankingId};
           }
         }
@@ -303,14 +307,14 @@ export function reviewedPage<T,A,R,I=never>(policy:{
       return {release,parts,approval:{checkpoint,position,groupKey,transferId,assessment,pin}};
     },
     async canReplace(position:number,observed:Member[] = []) {
-      if (fixed || !remainingPositions(position+1)) return false;
+      if (restricted || !remainingPositions(position+1)) return false;
       const cursor = resume();
       if (cursor.kind !== "resume" || cursor.position !== position) return false;
       const {choice} = cursor;
       const saved = policy.restore?.() ?? page;
       const {current,remaining} = window(position,saved);
       let commit:(()=>Choice|void)|undefined;
-      const result = await policy.probe({position,allowed:true,members,eligible,search:(distinct,first)=>search(first,distinct),reviewSaved:saved?.reviewSaved,
+      const result = await replacementAvailable<T,I>({position,allowed:true,members,eligible,search:(distinct,first)=>search(first,distinct),reviewSaved:saved?.reviewSaved,
         end:discovery.end,coverage:policy.coverage?.(position),
         current:[...members(current),...observed],remaining,
         stage(rows,write) {
@@ -324,6 +328,11 @@ export function reviewedPage<T,A,R,I=never>(policy:{
             end = position+1+rows.length;
           };
         },
+      }).catch((error:unknown) => {
+        // A provider outage isn't evidence against the attached transfer.
+        const delay = retryDelay?.(error);
+        if (delay === undefined) throw error;
+        return delay === null ? false : {retryInMs:delay};
       });
       const latest = resume();
       if (latest.kind !== "resume" || latest.choice.cursor !== choice.cursor) return false;
@@ -571,14 +580,68 @@ type Inventory = Publisher<unknown,"done"|undefined> & {
   reusableVersions?():Iterable<unknown>;
 };
 export type AcquisitionPlan = Inspection |
-  {intent:"offers"; inventory?:Inventory; terminal?:Terminal; ranking?():Promise<Page|null>};
+  {intent:"offers"; inventory?:Inventory; terminal?:Terminal; page?:Page};
 
 export function resume<S,I,V>(source:S,ports:Scope & Import<S,I,V>,terminal?:Terminal):Inspection {
   return {intent:"inspect",source,ports:{...ports,delegated:!!terminal,settle:settlement(terminal)}};
 }
 
 export function prepared<A,R,D,S,I,V>(page:AcquisitionPage<A,R,D,S,I,V>) {
-  return {intent:"offers" as const,inventory:page,terminal:page.terminal,ranking:async () => page};
+  return {intent:"offers" as const,inventory:page,terminal:page.terminal,page};
+}
+
+// A stored ranking, an in-flight client add, and the files on disk are
+// independent evidence. Only the engine turns them into the next attempt.
+export type AcquisitionFacts<T,A,R,D,S,I,V,C=never> = {
+  items: Scope["items"];
+  assertActive():void;
+  admission: Admission;
+  transaction: RejectionPolicy["transaction"];
+  retryDelay: RetryDelay;
+  review: ReviewPolicy<T,A,R,C>;
+  effects: RejectionEffects;
+  checkpoints: Omit<Checkpoints<A,R,D,S>,"history">;
+  transfer: {
+    attach: AcquisitionPage<A,R,D,S,I,V>["attach"];
+    download(attachment:D, replace:Replacement):Outcome<{ready:readonly S[]; park?:()=>never}>;
+  };
+  files: Import<S,I,V>;
+  inventory?: Inventory;
+  terminal?: Terminal;
+  failed?(error:unknown):Promise<void>;
+  fallback?: AlternativesAfterMiss<A,R>;
+};
+
+export function acquire<T,A,R,D,S,I,V,C=never>(facts:AcquisitionFacts<T,A,R,D,S,I,V,C>):AcquisitionPlan {
+  const {review, effects, items, assertActive, terminal, admission, transaction, transfer} = facts;
+  const {history} = review.checkpoint;
+  const {discovery,select,canReplace} = reviewedPage(review,facts.retryDelay);
+  const {inspection,transfer:attachment} = facts.checkpoints;
+  // Some stores keep the attachment as the identity proof for an inspection.
+  // Only a matching source can supersede observation.
+  if (inspection && attachment && (inspection.key !== attachment.key ||
+      inspection.position !== attachment.position || inspection.infoHash.toLowerCase() !== attachment.infoHash.toLowerCase()))
+    throw Error("Conflicting acquisition checkpoints");
+  const plan = prepared<A,R,D,S,I,V>({
+    items,assertActive,terminal,admission,discovery,select,...facts.files,
+    fallback:facts.fallback,failed:facts.failed,attach:transfer.attach,
+    download:attachment=>transfer.download(attachment,canReplace),
+    checkpoints:{
+      ...facts.checkpoints,
+      transfer:inspection ? undefined : attachment,
+      history:{
+        find:(key,hash)=>history.find(key,hash),
+        // A pending add may be a later member of an approved group.
+        assertSelection:(position,key)=>history.assertSelection(position,effects.groupKey ?? key),
+      },
+    },
+    recovery:{
+      transaction,substitution:review.fixed ? "fixed" : "allowed",
+      clearAbsentRegistration:effects.clearAbsentRegistration,
+      record:(failure,action)=>recordRejection(history,effects,failure,action),
+    },
+  });
+  return facts.inventory ? {...plan,inventory:{...facts.inventory,checkpoints:plan.page.checkpoints}} : plan;
 }
 
 function checkpoint(receipts?:Page["checkpoints"]) {
@@ -610,7 +673,7 @@ export async function* fulfill(plan:AcquisitionPlan):Program {
     }
     inventory.assertActive();
   }
-  const page = await plan.ranking?.();
+  const {page} = plan;
   if (!page) return settle("exhausted");
   let outcome;
   try {

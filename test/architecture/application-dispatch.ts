@@ -22,12 +22,12 @@ import { registrations } from "../../src/runtime/persistence/lifecycle";
 import { movies, screenIssues } from "../../src/runtime/persistence/video";
 import { createRpcDispatcher } from "../../src/runtime/rpc/dispatch";
 import { rpcInvoker } from "../../src/runtime/rpc/invoker";
+import { readAcquisition } from "../../src/worker/acquisition";
 import { bindings as diagnoses } from "../../src/worker/bindings/diagnosis";
 import { bindJobRunner, workerInvoker } from "../../src/worker/invoker";
 import { createAdmission } from "../../src/worker/operation-admission";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
-import { movieInputs } from "../../src/worker/video-plan";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { method } from "./application-rpc-grants";
 import { inspectValue } from "./application-rpc-probe";
@@ -189,7 +189,8 @@ export async function dispatchAndRecover() {
     };
     await expect(tick()).rejects.toBeInstanceOf(LostLease);
     expect(tasks).toHaveBeenCalledTimes(1);
-    expect(tasks.mock.calls[0].slice(0, 2)).toEqual(["movie_acquire", movieInputs]);
+    expect(tasks.mock.calls[0][0]).toBe("movie_acquire");
+    expect(Object.is(tasks.mock.calls[0][1], readAcquisition)).toBe(true);
     const saved = queue.get(run)!;
     expect(saved).toMatchObject({ stage: "register", status: "running", failures: 0, lease: expect.any(String) });
     const pin = addIntent.parse(JSON.parse(saved.state_json!));
@@ -240,8 +241,11 @@ export async function dispatchAndRecover() {
   expect(await tick()).toBe(true);
   expect(queue.get(saved.id)).toMatchObject({ status: "done", failures: 0, lease: null });
   expect(await tick()).toBe(false);
-  expect(tasks.mock.calls.map(([kind, operation]) => [kind, operation]))
-    .toEqual(Array(3).fill(["movie_acquire", movieInputs]));
+  expect(tasks).toHaveBeenCalledTimes(3);
+  for (const [kind, operation] of tasks.mock.calls) {
+    expect(kind).toBe("movie_acquire");
+    expect(Object.is(operation, readAcquisition)).toBe(true);
+  }
   expect(sends).toEqual([ref.nativeId]);
   expect(movie.stats).toMatchObject({ searches: 1, snatches: 1, scans: 1, removals: 0 });
   const page = await result(await fetch(request("requests.get", { requestId })));

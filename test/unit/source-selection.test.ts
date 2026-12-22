@@ -1,10 +1,10 @@
 import { forSourcePolicy } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
-import { CandidateHistory, searchSources } from "@podible/engine/choices";
+import { CandidateHistory, searchSources, replacementAvailable } from "@podible/engine/choices";
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { probeReplacement, rankOffers, sourceMember, sourcePolicy } from "../../src/worker/selection";
+import { rankOffers, sourceMember, sourcePolicy } from "../../src/worker/selection";
 import { discoverReleases } from "../../src/worker/provider-step";
 
 const stalled = {key:"original",infoHash:"abc",url:"https://fixture.test/current"};
@@ -12,7 +12,7 @@ const backup = {key:"backup",infoHash:"def",url:"https://fixture.test/next"};
 const alias = {...backup,key:"alias",infoHash:"ABC"};
 
 test("a partial replacement page returns its cooldown without suspending the attached download",async () => {
-  const found = await probeReplacement({
+  const found = await replacementAvailable({
     allowed:true,position:0,current:[sourceMember(stalled)],remaining:[],
     members:(row:typeof backup) => [sourceMember(row)],eligible:() => false,
     async search() {
@@ -34,7 +34,7 @@ test("a partial replacement page returns its cooldown without suspending the att
 
 test("a new page retains its own screened choices, never the old page's evidence",async () => {
   const saved:string[] = [];
-  expect(await probeReplacement({
+  expect(await replacementAvailable({
     allowed:true,position:1,current:[sourceMember(stalled)],remaining:[alias],
     members:row => [sourceMember(row)],eligible:() => true,
     retain:() => { throw Error("wrong page"); },
@@ -77,7 +77,7 @@ test("a replacement review cannot add the stalled transfer back through discover
   using db = openDatabase(":memory:");
   const policy = sourcePolicy(forSourcePolicy(testStores(db)),new CandidateHistory([]),()=>{});
   const saved:string[] = [];
-  const found = await probeReplacement({
+  const found = await replacementAvailable({
     allowed:true,position:0,current:[sourceMember(stalled)],remaining:[],
     members:(offer:typeof backup) => [sourceMember(offer)],eligible:policy.eligible,
     async search(distinct,first) {

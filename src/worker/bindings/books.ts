@@ -29,9 +29,9 @@ import { managedBookTransmission } from "../../media/managed-transmission";
 import { approvedCopies } from "../../media/reuse-dispatch";
 import { getOrFetchCachedTorrentBytes } from "../../media/torrent-cache";
 import type { TorrentClient } from "../../media/torrent-client";
-import { acquisition, pendingEditions, type bookInputs, type AcquirePayload } from "../acquire";
+import { acquisition, pendingEditions, type bookSelection, type AcquirePayload, type BookRegistration } from "../book-selection";
 import { bookDemand, requestedForJob } from "../book-demand";
-import { bookFacts, bookImport } from "../book-operation";
+import { readAcquisition, bookImport, type BookTask, type BookInput } from "../acquisition";
 import { bookCheckpoint, observeBook, restoreBookPlan, type ProgressTask } from "../book-progress";
 import { rejectImport, recoveryRequest } from "../book-recovery";
 import { bookRegistration, pendingBookRegistration, bookSettlement } from "../book-registration";
@@ -86,7 +86,7 @@ export type BookProviders = {
 };
 type Providers = BookProviders;
 type BookTurn = Turn<"acquire"|"import">;
-type Acquire = Parameters<typeof bookInputs>[0];
+type Acquire = Parameters<typeof bookSelection>[0];
 type Slot = {bookId:number;media:MediaType};
 
 function releaseFor(source:BookCommands,{bookId,media}:Slot,id:number) {
@@ -395,7 +395,7 @@ function search(source:BookCommands,turn:Turn<"acquire">,providers:Providers,slo
   };
 }
 
-function registration(source:BookCommands,turn:Turn<"acquire">,providers:Providers,slot:Slot):Acquire["register"] {
+function registration(source:BookCommands,turn:Turn<"acquire">,providers:Providers,slot:Slot):BookRegistration {
   const {job,active,transaction} = turn;
   const {bookId,media} = slot;
   const {libraryRoot} = providers.getSettings();
@@ -544,7 +544,7 @@ function progress(source:BookCommands,turn:Turn<"acquire">,providers:Providers,s
 }
 
 function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,family:PolicyFor<"book">):
-  {dependencies:Parameters<typeof bookFacts>[0];input:Parameters<typeof bookFacts>[1]} {
+  {dependencies:BookTask;input:BookInput} {
   const {job,journal,active} = turn;
   const state = bookCheckpoint(job,journal.cursor.state_json);
   const {settling} = journal;
@@ -658,7 +658,7 @@ const localSelection = z.object({
 });
 
 export function bookEvidence(db: Database, providers: Providers, family: PolicyFor<"book">, turn: Turn<"acquire">, jobs: JobStore) {
-  return evidence(bookFacts, acquire(bookCommands(db, jobs, turn), providers, turn, family));
+  return evidence(readAcquisition, acquire(bookCommands(db, jobs, turn), providers, turn, family));
 }
 
 export function importBinding(db: Database, providers: Providers, policy: () => PolicyFor<"book">) {

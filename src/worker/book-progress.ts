@@ -6,7 +6,7 @@ import { bookRankings, pinned, attached, selection } from "../media/book-ranking
 import type { AcquisitionProgress } from "./acquisition-types";
 import type { JobRow } from "../app-types";
 import {RejectedRelease,type OutcomeKind} from "@podible/engine/acquisition";
-import { watchDownloads,type SealedSource,type Watch } from "../media/download-observation";
+import type { SealedSource, Watch } from "../media/download-observation";
 import type { ImportRelease, BookSource } from "./imports";
 import type { bookTransfer, bookMember, BookTorrentBinding } from "../media/book-torrents";
 type ReleaseIdentity = Pick<ReleaseRow,"id"|"book_id"|"info_hash">;
@@ -196,7 +196,7 @@ export async function observeBook(ctx: BookSources<BookTorrentBinding> & {
       return [{...output,sealed}];
     });
   }
-  return watchDownloads({
+  return {
     parts:members,wait:subscribe(members.map(m=>m.transfer)),assertActive:active,
     blocked() {
       const part = members.find(m=>ctx.blocked(m.source.info_hash));
@@ -209,5 +209,5 @@ export async function observeBook(ctx: BookSources<BookTorrentBinding> & {
       return outputs.length ? outputs : parts;
     },
     online:ctx.online,canReplace,
-  } satisfies Watch<typeof members[number],BookSource>);
+  } satisfies Watch<typeof members[number],BookSource>;
 }

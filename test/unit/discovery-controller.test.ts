@@ -5,12 +5,12 @@ import { RankingStore, rankingsSchema } from "@podible/lifecycle/rankings";
 import { rankings } from "../../src/media/ranking";
 import { reviewedPage, RejectedRelease } from "@podible/engine/acquisition";
 import { CandidateHistory } from "@podible/engine/choices";
-import { probeReplacement, selectionCheckpoint } from "../../src/worker/selection";
+import { selectionCheckpoint } from "../../src/worker/selection";
 
 const unexpected = ():never => { throw Error("Unexpected provider call or approval"); };
 const policy = {
   discovery:{attempt:(n:number)=>n},position:(n:number)=>n,
-  probe:probeReplacement,fixed:false,eligible:()=>true,members:(key:string)=>[{key}],
+  fixed:false,eligible:()=>true,members:(key:string)=>[{key}],
   search:unexpected,
   async assess(key:string) { return {release:key,parts:[{key}],groupKey:key,pin:unexpected}; },
 };

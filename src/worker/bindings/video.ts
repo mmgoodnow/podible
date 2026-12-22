@@ -50,7 +50,8 @@ import type { CompletedVideo } from "../media-completion";
 import { acquisitionProgress } from "../transfer-wait";
 import type { MovieTask, Review, TvTask } from "../video-attempt";
 import { reconcileMovies, reconcileTv } from "../video-maintenance";
-import { movieInputs, tvInputs } from "../video-plan";
+import { readAcquisition } from "../acquisition";
+import type { WithRegistration } from "../download-plan";
 import type { WithdrawnVideo } from "../video-settlement";
 
 function videoCommands(db: Database, jobs: JobStore, turn: VideoTurn) {
@@ -271,7 +272,7 @@ function commonProviders(source:VideoCommands, downloads: MovieRepo["downloads"]
 }
 
 function review(source:VideoCommands, stagedVersion: Review["stagedVersion"], providers:Providers, turn:VideoTurn, media:Media,
-  acquisition:VideoAttempt<Media>, roots:ViewRoots, config:Review["settings"], client:Download["client"]):Omit<Review,"publish"> {
+  acquisition:VideoAttempt<Media>, roots:ViewRoots, config:Review["settings"], client:Download["client"]):WithRegistration<Omit<Review,"publish">> {
   const {id:acquisitionId,target_id:targetId,created_at:queuedAt,reason} = acquisition;
   const scope = {media,targetId};
   const attempt = media + ":" + acquisitionId;
@@ -352,7 +353,7 @@ function records(turn:VideoTurn, repo:MovieRepo | TvRepo, acquisition:VideoAttem
 type ParametersAfterId<F> = F extends (id:number, ...args:infer A)=>unknown ? A : never;
 
 function movieTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"movie_acquire">,
-  job:ReturnType<typeof input>, family:PolicyFor<"movie">):Parameters<typeof movieInputs>[0] {
+  job:ReturnType<typeof input>, family:PolicyFor<"movie">):WithRegistration<MovieTask> | WithdrawnVideo | CompletedVideo {
   const guard = jobs.writeFence(db);
   const repo = movies(db, guard);
   const settings = providers.getSettings();
@@ -437,7 +438,7 @@ function tvProgress(turn:VideoTurn, providers:Providers):TvInspectionStore {
 }
 
 function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv_acquire">,
-  job:ReturnType<typeof input>, family:PolicyFor<"tv">):Parameters<typeof tvInputs>[0] {
+  job:ReturnType<typeof input>, family:PolicyFor<"tv">):WithRegistration<TvTask> | WithdrawnVideo | CompletedVideo {
   const guard = jobs.writeFence(db);
   const repo = tv(db, guard);
   const settings = providers.getSettings();
@@ -563,12 +564,12 @@ function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv
 
 export function movieEvidence(db:Database, providers:Providers, family:PolicyFor<"movie">, turn:VideoTurn, jobs:JobStore) {
   const job = input(turn);
-  return evidence(movieInputs, {dependencies:movieTask(db,jobs,providers,turn,job,family),input:job});
+  return evidence(readAcquisition, {dependencies:movieTask(db,jobs,providers,turn,job,family),input:job});
 }
 
 export function tvEvidence(db:Database, providers:Providers, family:PolicyFor<"tv">, turn:VideoTurn, jobs:JobStore) {
   const job = input(turn);
-  return evidence(tvInputs, {dependencies:tvTask(db,jobs,providers,turn,job,family),input:job});
+  return evidence(readAcquisition, {dependencies:tvTask(db,jobs,providers,turn,job,family),input:job});
 }
 
 export function reconciliationBindings(db: Database, providers:Providers) {

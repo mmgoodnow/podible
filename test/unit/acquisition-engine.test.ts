@@ -193,7 +193,7 @@ async function exerciseRanking(media:LibraryFormat) {
       initial:{first,position:first,attempts:Array.from({length:end-first},(_,i)=>i+first+1)},
       discovery:{attempt:n=>n},position:n=>n,refill:{backup:continuation,attached:false,rulesMatch:true,locked:false},fixed:substitution==="fixed",
       checkpoint:{history,cursor:()=>({kind:"fresh"}),save() { throw Error("Unexpected approval"); }},
-      probe:async()=>false,members:id=>[{key:String(id)}],eligible:()=>true,
+      members:id=>[{key:String(id)}],eligible:()=>true,
       async search(position) {
         events.push("search"+position);
         return {choices:[position+1]};

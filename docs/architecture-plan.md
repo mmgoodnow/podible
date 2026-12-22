@@ -890,7 +890,7 @@ snapshots cannot recover withdrawals already deleted. Do not infer them.
 Restore the pre-upgrade backup rather than running an old binary against
 new withdrawals it cannot interpret.
 
-[Discovery](../src/worker/acquire.ts) checks the same reserved item membership
+[Discovery](../src/worker/book-selection.ts) checks the same reserved item membership
 used for video. It settles a pending add even after demand ends. An explicit
 one-time search after withdrawal does not re-subscribe the reader. A repair
 or targeted performance has its own authorization. [Recovery decisions](../packages/engine/acquisition.ts)
@@ -2014,7 +2014,7 @@ and nine [isolated previous-worker restores](../scripts/check-worker-upgrade.ts)
 Recording a file is not permission to make it available. The first
 [download job](../src/library/service.ts) and its publication intent now
 commit together, whether the selection needs one transfer or several.
-The [worker](../src/worker/acquire.ts) and manual requests use the
+The [worker](../src/worker/acquisition.ts) and manual requests use the
 [same producer proof](../src/library/book-parts.ts). Returning demand
 can finish the review after withdrawal without a search or a second add.
 First downloads do not need a model call to compare editions.

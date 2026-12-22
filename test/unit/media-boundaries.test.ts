@@ -1,5 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, expectTypeOf, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import type { AcquisitionPlan } from "@podible/engine/acquisition";
 import { initializeApplication } from "../../src/db";
 import path from "node:path";
 
@@ -95,6 +96,36 @@ test("only the shared feed dispatcher commits acquisition receipts", async () =>
     expect(await Bun.file(path.join(src, file)).text()).toContain("return matchFeedItems");
 });
 
+test("only the shared acquisition reader supplies facts to the engine", async () => {
+  for (const name of ["acquire", "video-plan", "book-operation", "acquisition-input"])
+    expect(await Bun.file(path.join(src, "worker", name + ".ts")).exists(), name).toBe(false);
+
+  expectTypeOf<Extract<AcquisitionPlan, { intent: "offers" }>>().not.toHaveProperty("ranking");
+  const named = /\bimport\s*(?:type\s*)?\{([^{}]*)\}\s*from\s*["']@podible\/engine\/acquisition["']/g;
+  const owners = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
+    const source = await Bun.file(path.join(src, file)).text();
+    expect(source, file).not.toMatch(/\b(?:bookFacts|bookInputs|movieInputs|tvInputs|orderedInputs|acquisitionInput)\b/);
+    expect(source, file).not.toMatch(/\b(?:prepared|reviewedPage)\s*[<(]|\branking\s*[:(]/);
+    if (/\bintent\s*:\s*["']offers["']/.test(source)) expect(file).toBe("worker/acquisition.ts");
+    if (!source.includes("@podible/engine/acquisition")) continue;
+    // A namespace or re-export could hide the page builder behind another name.
+    expect(source.replace(named, ""), file).not.toContain("@podible/engine/acquisition");
+    for (const [, names] of source.matchAll(named)) {
+      expect(names, file).not.toMatch(/\b(?:prepared|reviewedPage|AcquisitionPage)\b/);
+      if (/\bacquire\b/.test(names)) owners.push(file);
+    }
+  }
+  expect(owners).toEqual(["worker/acquisition.ts"]);
+
+  // Check the function, not just the module: a dispatcher over local planners is still four workflows.
+  const source = await Bun.file(path.join(src, "worker/acquisition.ts")).text();
+  const js = new Bun.Transpiler({ loader: "ts", target: "bun" }).transformSync(source);
+  const reader = js.match(/export async function readAcquisition\b[^]*?\n}/)?.[0] ?? "";
+  expect(reader).toMatch(/\bacquire\(/);
+  expect(js.replace(reader, "")).not.toMatch(/\bacquire\(|\bintent: "offers"/);
+});
+
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {
   for (const family of ["movies", "tv"]) {
     const files = new Bun.Glob("acquisition*.ts").scanSync(path.join(src,family));
@@ -128,7 +159,7 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(shared.match(/\bdiscoverReleases\s*\(/g)).toHaveLength(1);
   expect(shared).toMatch(/export async function searchRanked\b[^]*?await discoverReleases\s*\(ctx,/);
   expect(await Bun.file(path.join(src,"worker/downloads.ts")).exists()).toBe(false);
-  const downloads = await Bun.file(path.join(src, "worker/book-operation.ts")).text();
+  const downloads = await Bun.file(path.join(src, "worker/acquisition.ts")).text();
   expect(downloads).not.toContain('resume({stage:"resume"');
   expect(downloads).not.toContain("observeTransfers");
   expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);
@@ -138,6 +169,7 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(imports).not.toMatch(/\b(?:processImportJob|resume|drive|advance|fulfill)\s*\(/);
   expect(downloads).toMatch(/return resume\(\{release,payload\},\{[^]*?\.\.\.bookImportStages\(ctx\.files,\{id,type:"import"\}\)/);
   const engine = await Bun.file(path.join(src,"../packages/engine/acquisition.ts")).text();
+  expect(engine).not.toMatch(/\branking\s*\??\s*[:(]|\.ranking\b/);
   expect(engine).toMatch(/export function resume<[^]*?\):Inspection\s*\{\s*return \{intent:"inspect",source,/);
   expect(await Bun.file(path.join(src,"worker/item-operation.ts")).exists()).toBe(false);
   expect(await Bun.file(path.join(src,"worker/media-adapters.ts")).exists()).toBe(false);

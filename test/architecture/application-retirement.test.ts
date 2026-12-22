@@ -126,7 +126,8 @@ test("A6.2 verify production startup paths against the enforced import graph", (
     for (const [role, entry, required] of [
       ["server", "server.ts", ["src/http.ts", "src/runtime/rpc/dispatch.ts", "src/runtime/rpc/auth.ts", "src/application/auth.ts"]],
       ["worker", "src/runtime/worker-entry.ts", ["src/runtime/worker-bootstrap.ts", "src/worker/operation-dispatcher.ts",
-        "src/worker/operation-admission.ts", "src/worker/bindings/library.ts", "src/worker/metadata-hydration.ts"]],
+        "src/worker/operation-admission.ts", "src/worker/bindings/library.ts", "src/worker/metadata-hydration.ts",
+        "src/worker/acquisition.ts"]],
     ] as const) {
       const seen = trace[role];
       const paths = reachable(graph.runtime, [entry]);
@@ -152,7 +153,7 @@ test("A6.2 catch disguised forbidden edges even at unchanged cycle counts", () =
     appendFileSync(join(root, "src/application/auth.ts"), '\nexport type { Token } from "facets/session";\n');
     appendFileSync(join(root, "src/application/periodic.ts"), '\nexport type Source = typeof import("facets/status").open;\n');
     appendFileSync(join(root, "src/worker/metadata-hydration.ts"), '\nimport { load } from "facets/view"; await load();\n');
-    appendFileSync(join(root, "src/worker/acquire.ts"), '\nexport { info } from "facets/help";\n');
+    appendFileSync(join(root, "src/worker/acquisition.ts"), '\nexport { info } from "facets/help";\n');
     writeModules(root, {
       "bridges/session.ts": 'export type { Ticket as Token } from "./state";',
       "bridges/state.ts": 'export type { Admission as Ticket } from "../src/worker/operation-admission";',
@@ -167,7 +168,7 @@ test("A6.2 catch disguised forbidden edges even at unchanged cycle counts", () =
     const errors = applicationViolations(changed);
     expect(errors).toContain("src/application/auth.ts -> bridges/session.ts -> bridges/state.ts -> src/worker/operation-admission.ts");
     expect(errors).toContain("src/application/periodic.ts -> bridges/status.ts -> src/runtime/persistence/jobs.ts");
-    expect(errors).toContain("src/worker/acquire.ts -> bridges/help.ts -> src/rpc/auth-router.ts");
+    expect(errors).toContain("src/worker/acquisition.ts -> bridges/help.ts -> src/rpc/auth-router.ts");
     expect(errors).toContain("src/worker/metadata-hydration.ts -> bridges/view.ts -> bridges/lazy.ts -> src/runtime/rpc/dispatch.ts");
 
     const trace = observeStartup(root);
