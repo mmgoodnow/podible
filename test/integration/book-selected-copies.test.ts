@@ -14,6 +14,7 @@ import { AcquisitionParts } from "../../src/db/lifecycle/parts";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import * as service from "../../src/library/service";
+import { BookAssets } from "../../src/library/book-assets";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { importReleaseFromPath } from "../../src/library/importer";
 import type { TorznabResult } from "../../src/media/indexer-gateway";
@@ -137,16 +138,34 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
   } finally { await f.close(); }
 });
 
-test.each(["part","media"])("mismatched %s evidence is rejected before torrent addition", async mismatch => {
+test.each(["part","media","primary media","URL","hash","size","inbox","alternative","second part","order"])(
+  "mismatched %s evidence is rejected before torrent addition", async mismatch => {
   const f = await fixture();
   try {
+    using allocate = spyOn(BookAssets.prototype,"ensureManifestation");
     const plan = service.planSnatchGroup;
-    using corrupt = spyOn(service,"planSnatchGroup").mockImplementation((repo,downloads,request,runtime) =>
-      plan(repo,downloads,request,{...runtime,selectedCopiesByPart:[{
-        selected: mismatch === "part" ? f.result("wrong-part") : f.primary,
-        alternatives: mismatch === "media" ? [{ ...f.copy, mediaType: "audio" }] : [f.copy],
-      }]}));
-    await expect(f.automatic("rss").run()).rejects.toThrow("does not belong");
+    using corrupt = spyOn(service,"planSnatchGroup").mockImplementation((repo,downloads,request,runtime) => {
+      const first = request.parts[0]!;
+      switch (mismatch) {
+        case "part": first.selected = f.result("wrong-part"); break;
+        case "media": first.alternatives[0]!.mediaType = "audio"; break;
+        case "primary media": first.selected.mediaType = "audio"; break;
+        case "URL": first.selected.url = f.copy.url; break;
+        case "hash": first.selected.infoHash = "a".repeat(40); break;
+        case "size": first.selected.sizeBytes = 11; break;
+        case "inbox": first.inboxId = undefined; break;
+        case "alternative": first.alternatives[0] = f.result("unreviewed"); break;
+        case "second part": request.parts[1]!.selected.title = "Another book"; break;
+        case "order": request.parts.reverse(); break;
+      }
+      return plan(repo,downloads,request,runtime);
+    });
+    const group = mismatch === "second part" || mismatch === "order"
+      ? f.automatic("rss",[f.primary,f.result("second")],[f.copy,f.result("second-copy")])
+      : f.automatic("rss");
+    await expect(group.run()).rejects.toThrow("does not belong");
+    expect(corrupt).toHaveBeenCalledTimes(1);
+    expect(allocate).not.toHaveBeenCalled();
     expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(0);
     expect(f.client.adds).toHaveLength(0);
     expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);

@@ -95,7 +95,7 @@ we can't get this model by renaming every old field.
 ## Where to follow a request
 
 Start with [formats](../src/media/formats.ts). It connects each format to
-the job names saved in the database. [Worker adapters](../src/worker/media-adapters.ts)
+the job names saved in the database. [Worker bindings](../src/worker/bindings/)
 connect those names to code. For example, a TV release goes to `tv_feed_match`;
 if the show needs it, `tv_acquire` handles the acquisition.
 
@@ -107,12 +107,17 @@ select a release -> attach the transfer -> wait for completion
     -> inspect the source -> claim a version -> publish
 ```
 
-The [worker](../src/worker/acquisition.ts) translates the saved request and
-client receipts into inputs for the engine. It keeps the power to submit a
-download out of the code that ranks releases. The engine checks the saved
-selection, decides whether a stalled transfer has a usable replacement, and
-records a rejection before advancing. A worker restart or an error from
-Plex isn't a reason to try another release.
+The [binding](../src/worker/bindings/acquisition.ts) separates the command
+that submits a download from the data used to rank releases. Only the
+[shared worker](../src/worker/acquisition.ts) joins them in an acquisition
+plan. The adapters still read different saved records, but none runs the
+loop that tries the next release.
+
+For example, if the second release stalls, the engine checks for a usable
+replacement before rejecting it. The next attempt is number three, even if
+it is the first entry on a newly saved list. A restart must resume the
+approved attempt, not start over. A Plex error is not a reason to try a
+different release.
 
 | Adapter | What differs |
 | --- | --- |

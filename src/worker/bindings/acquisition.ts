@@ -7,10 +7,25 @@ import { settings } from "../../runtime/persistence/accounts";
 import { operations } from "../../runtime/persistence/jobs";
 import { rankings, registrations, selections } from "../../runtime/persistence/lifecycle";
 import { registrationCache, releaseHealth, releaseInbox, trackerAnnounces } from "../../runtime/persistence/transfers";
-import type { SelectionGrant } from "../acquisition-types";
-import { methods, provider, write, writes } from "../binding";
-import { registerGroup, type RegisterGroup } from "../download-plan";
+import type { Intent, SelectionGrant } from "../acquisition-types";
+import { methods, provider, write, writes, type Evidence } from "../binding";
+import { registerGroup, type RegisterGroup, type Transfer } from "../download-plan";
+import type { WatchedMember } from "../../media/download-observation";
+import { readAcquisition, type Projection } from "../acquisition";
 import type { BaseTurn } from "../turn";
+
+// Only the engine may dispatch the binding's registration command. A
+// settlement or a publication-only task has no such grant to begin with.
+export function acquisitionEvidence<Task extends object,Input,T,A,R,D,S,I,V,C,G extends object,M extends WatchedMember>(
+  project: Projection<Task,Input,T,A,R,D,S,I,V,C,G,M>,
+  dependencies: NoInfer<Task & {register?:Transfer<R,D,S,G,M>["register"]}>,
+  input: NoInfer<Input>,
+):Evidence<Intent|null> {
+  const task = {...dependencies};
+  const {register} = task;
+  delete task.register;
+  return use => use(readAcquisition, {project,task,...(register && {register})},input);
+}
 
 export function registrationRights(turn: BaseTurn, store: ReturnType<typeof registrations>) {
   return {

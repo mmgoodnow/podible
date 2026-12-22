@@ -108,6 +108,7 @@ test("only the shared acquisition reader supplies facts to the engine", async ()
     expect(source, file).not.toMatch(/\b(?:bookFacts|bookInputs|movieInputs|tvInputs|orderedInputs|acquisitionInput)\b/);
     expect(source, file).not.toMatch(/\b(?:prepared|reviewedPage)\s*[<(]|\branking\s*[:(]/);
     if (/\bintent\s*:\s*["']offers["']/.test(source)) expect(file).toBe("worker/acquisition.ts");
+    if (/\btransferSteps\s*\(/.test(source)) expect(file).toBe("worker/acquisition.ts");
     if (!source.includes("@podible/engine/acquisition")) continue;
     // A namespace or re-export could hide the page builder behind another name.
     expect(source.replace(named, ""), file).not.toContain("@podible/engine/acquisition");
@@ -122,7 +123,9 @@ test("only the shared acquisition reader supplies facts to the engine", async ()
   const source = await Bun.file(path.join(src, "worker/acquisition.ts")).text();
   const js = new Bun.Transpiler({ loader: "ts", target: "bun" }).transformSync(source);
   const reader = js.match(/export async function readAcquisition\b[^]*?\n}/)?.[0] ?? "";
-  expect(reader).toMatch(/\bacquire\(/);
+  expect(reader.match(/\bacquire\(/g)).toHaveLength(1);
+  expect(reader.match(/\btransferSteps\(/g)).toHaveLength(1);
+  expect(source).not.toMatch(/\b(book|tv|movie|ordered|video)|\bin\s+(task|input|ctx)\b/i);
   expect(js.replace(reader, "")).not.toMatch(/\bacquire\(|\bintent: "offers"/);
 });
 
@@ -159,7 +162,7 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(shared.match(/\bdiscoverReleases\s*\(/g)).toHaveLength(1);
   expect(shared).toMatch(/export async function searchRanked\b[^]*?await discoverReleases\s*\(ctx,/);
   expect(await Bun.file(path.join(src,"worker/downloads.ts")).exists()).toBe(false);
-  const downloads = await Bun.file(path.join(src, "worker/acquisition.ts")).text();
+  const downloads = await Bun.file(path.join(src, "worker/book-input.ts")).text();
   expect(downloads).not.toContain('resume({stage:"resume"');
   expect(downloads).not.toContain("observeTransfers");
   expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);

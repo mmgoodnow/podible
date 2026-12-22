@@ -938,8 +938,10 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     expect(repo.jobs.retryJob(jobId).status).toBe("queued");
     const next = repo.jobs.getJobExecution(jobId)!.run_id;
     expect(next).not.toBe(first);
-    const prior = invoked.mock.calls[0]![2];
-    if (!("assertOperationActive" in prior) || typeof prior.assertOperationActive !== "function")
+    const grant = invoked.mock.calls[0]![2];
+    const prior = "task" in grant && grant.task;
+    if (!prior || typeof prior !== "object" ||
+        !("assertOperationActive" in prior) || typeof prior.assertOperationActive !== "function")
       throw Error("Missing acquisition guard");
     expect(prior.assertOperationActive).toThrow("exclusive ownership");
     db.exec("UPDATE jobs SET max_attempts=1");

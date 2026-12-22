@@ -4,7 +4,8 @@ import { CandidateHistory, searchSources, replacementAvailable } from "@podible/
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { rankOffers, sourceMember, sourcePolicy } from "../../src/worker/selection";
+import { rankOffers } from "../../src/worker/ordered-selection";
+import { sourceMember, sourcePolicy } from "../../src/worker/selection";
 import { discoverReleases } from "../../src/worker/provider-step";
 
 const stalled = {key:"original",infoHash:"abc",url:"https://fixture.test/current"};

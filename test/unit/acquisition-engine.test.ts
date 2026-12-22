@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { CandidateHistory, discover } from "@podible/engine/choices";
-import { reviewedPage, resume, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, NoMatch } from "@podible/engine/acquisition";
+import { acquire, reviewedPage, resume, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, NoMatch } from "@podible/engine/acquisition";
 import { acquisitionRoot, familyByStorage, managedRoots } from "../../src/media/formats";
 import { formatJobs, libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { isMachineJob } from "../../src/job-types";
@@ -182,6 +182,58 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
 
 test("reviewed backups can hand off only the unspent budget, never repeat the search", async () => {
   for (const media of libraryFormats) await exerciseRanking(media);
+});
+
+test("a committed stall extends the ranked tail without replaying local attempts or spending a fourth position", async () => {
+  const events:string[] = [];
+  const adapter = example("tv",events);
+  const history = new CandidateHistory([]);
+  const seed = Object.freeze({first:0,position:0,attempts:[1]});
+  Object.freeze(seed.attempts);
+  const {items,assertActive,admission,terminal,inspect,claim,publish} = adapter;
+  await drive(fulfill(acquire({
+    items,assertActive,admission,terminal,transaction,checkpoints:{},effects:{},files:{inspect,claim,publish},retryDelay:()=>undefined,
+    review:{
+      initial:seed,fixed:false,position:(n:number)=>n,discovery:{retained:[-1],attempt:n=>n},
+      local(n) {
+        if (n >= 0) return;
+        events.push("local");
+        return "retry";
+      },
+      checkpoint:{
+        history,cursor:()=>history.cursor("scope",()=>true),
+        save(row) { history.select({...row,baseline:"scope",cursor:row.key}); },
+      },
+      eligible:()=>true,members:id=>[{key:String(id)}],
+      async search(first,distinct) {
+        expect(first).toBe(1);
+        expect(distinct!({key:"1"})).toBe(false);
+        events.push("probe");
+        return {choices:[2,3,4],retain:rows=>events.push("save:"+rows.join(","))};
+      },
+      async assess(id,position,origin,window) {
+        expect(origin).toBe("saved");
+        expect(window.attempts[window.index]).toBe(id);
+        events.push("select:"+position);
+        return {release:{id},parts:[{key:String(id)}],pin:()=>String(id).repeat(64)};
+      },
+    },
+    transfer:{
+      attach:adapter.attach,
+      async download({id},replace) {
+        if (id === 1) {
+          expect(await replace(0)).toBe(true);
+          events.push("reject");
+          return new RejectedRelease("stalled","1");
+        }
+        return new RejectedRelease("invalid-files",String(id));
+      },
+    },
+  })));
+  expect(events).toEqual(["local","select:0","attach1","probe","reject","save:2,3",
+    "select:1","attach2","select:2","attach3","exhausted"]);
+  expect(history.entries.map(row=>row.key)).toEqual(["1","2","3"]);
+  expect(seed).toEqual({first:0,position:0,attempts:[1]});
 });
 
 async function exerciseRanking(media:LibraryFormat) {

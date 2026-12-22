@@ -1,10 +1,9 @@
 import type { SyncTransactionCallback } from "../db-transaction";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { MediaType, ReleaseRow } from "../app-types";
+import type { JobRow, MediaType, ReleaseRow } from "../app-types";
 import { bookRankings, pinned, attached, selection } from "../media/book-ranking";
 import type { AcquisitionProgress } from "./acquisition-types";
-import type { JobRow } from "../app-types";
 import {RejectedRelease,type OutcomeKind} from "@podible/engine/acquisition";
 import type { SealedSource, Watch } from "../media/download-observation";
 import type { ImportRelease, BookSource } from "./imports";
@@ -13,7 +12,7 @@ type ReleaseIdentity = Pick<ReleaseRow,"id"|"book_id"|"info_hash">;
 type Receipt = Pick<BookTorrentBinding,"book_id"|"releaseIds"|"client_id"|"root_id"|"root_path"|"root_token"|
   "relative_path"|"registrationId"|"transferId">;
 type Attachment = z.infer<typeof attached>;
-export type BookProgress = NonNullable<ReturnType<typeof readProgress>>;
+export type BookProgress = ReturnType<typeof readProgress>;
 export function bookCheckpoint(job:JobRow, raw:string|null) {
   const state = selection.parse(raw === null ? {v:1,book:job.book_id} : JSON.parse(raw));
   if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
@@ -47,6 +46,8 @@ export type ProgressTask = BookSources & {
 export function readProgress(ctx: ProgressTask, job:Acquisition, rankings: Parameters<typeof bookRankings.save>[0]) {
   const {journal,active} = ctx;
   const {media,phase,state} = job;
+  // Each save replaces the receipt, even when only the submitted prefix changes.
+  let snapshot: {receipt:Pin; value:ReturnType<typeof restoreBookPlan>} | undefined;
   let outcome:OutcomeKind|undefined;
   return {
     media,
@@ -89,8 +90,10 @@ export function readProgress(ctx: ProgressTask, job:Acquisition, rankings: Param
       return ctx.observe(pin,wanted,canReplace,state);
     },
     read() {
-      const saved = state.selection;
-      return saved ? restoreBookPlan(rankings,job,media,saved) : undefined;
+      const receipt = state.selection;
+      if (!receipt) return;
+      if (snapshot?.receipt !== receipt) snapshot = {receipt,value:restoreBookPlan(rankings,job,media,receipt)};
+      return snapshot.value;
     },
     save(value:BookPage & Partial<Pin>, settled?:Pin["adding"]) {
       active();

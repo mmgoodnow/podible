@@ -29,7 +29,8 @@ async function integrations(hostile: boolean) {
         ...turn,
         inspect(d, check, attack) {
           turn.inspect?.(d, check, attack);
-          const grant = d as SelectionGrant;
+          const {task:grant} = d as {task:SelectionGrant};
+          expect(grant).not.toHaveProperty("register");
           const {rankings} = grant;
           expect(rankings.read(mine)).toEqual(own);
           if (attack) {

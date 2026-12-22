@@ -3,15 +3,14 @@ import type { ObservationWait } from "@podible/engine/observation";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { PinnedDownload } from "../media/transfer-manager";
 import type { RegistrationCheck } from "./settle-add";
-import type { RegisterGroup } from "./download-plan";
 import { ReconciledRejection, RejectedRelease, type Replacement } from "@podible/engine/acquisition";
 import { requireDownloadClient, type DownloadDescriptor, type DownloadStep } from "../media/transfer-manager";
 import { registeredMember, sealedSources, type SealedSource, type Watch } from "../media/download-observation";
 import { downloadLocation } from "../media/transfer-controls";
 import type { ReleaseChoice, Selection } from "@podible/application/item-command";
 import { blockedChoice, type Assessment } from "./member-import";
-import type { Candidates, orderedCandidates } from "./selection";
-import { assignedGroup, transferSteps } from "./download-plan";
+import type { Candidates, orderedCandidates } from "./ordered-selection";
+import { assignedGroup } from "./download-plan";
 
 // Reconcile the pinned call, but charge the refusal to the offending member.
 export class BlockedRegistration extends ReconciledRejection {
@@ -36,7 +35,6 @@ export type Downloads = {
   bind(part:Selection):number;
   confirm(part:Selection,index:number,ordered?:OrderedOffers["plan"]["ordered"]):void;
   registration:ItemJobs["registration"];
-  register:RegisterGroup;
   assertDownload(part:Selection):void;
   wait(transfers:Selection["transfer"][],receipt:{v:number;rankingId:string}):ObservationWait;
   online?():Promise<boolean>;
@@ -92,22 +90,22 @@ type TransferInput = {
   assertActive():void;
 };
 export function orderedTransfer(input:TransferInput,
-  {plan,current,guard:checkCurrent}:Pick<OrderedOffers,"plan"|"current"|"guard">) {
+  offers:Pick<OrderedOffers,"plan"|"current"|"guard">) {
   const {acquisitionId,assertActive,downloads,candidates,releaseHealth} = input;
   const blocked = (choice:ReleaseChoice) => blockedChoice({releaseHealth},choice);
-  if (input.resumed) requireDownloadClient(downloads.client,current().length);
+  if (input.resumed) requireDownloadClient(downloads.client,offers.current().length);
   function registration() {
-    if (!plan.rankingId) throw Error("Missing selection checkpoint");
-    return {v:3 as const,rankingId:plan.rankingId};
+    const {rankingId} = offers.plan;
+    if (!rankingId) throw Error("Missing selection checkpoint");
+    return {v:3 as const,rankingId};
   }
-  function guard() { assertActive(); checkCurrent(); }
+  function guard() { assertActive(); offers.guard(); }
   const allocate = (part:Selection) => allocatedDownload(downloads,acquisitionId,part,guard);
-  return transferSteps({
-    register:downloads.register,
+  return {
     async registration(choice:ReleaseChoice) {
       const {parts} = choice;
       requireDownloadClient(downloads.client,parts.length);
-      const {ordered,confirmed=0,part:start=0} = plan;
+      const {ordered,confirmed=0,part:start=0} = offers.plan;
       return assignedGroup<Selection,null,ReleaseChoice>({
         parts,...ordered && downloads.registration(parts,ordered,confirmed),
         prepare(part,index):DownloadStep<RejectedRelease|null> {
@@ -147,10 +145,10 @@ export function orderedTransfer(input:TransferInput,
       }));
       return {
         parts:members,wait:downloads.wait(choice.parts.map(part => part.transfer),registration()),
-        blocked:() => { checkCurrent(); return blocked(choice); },
-        online:downloads.online,assertActive,canReplace:()=>replace(plan.position),
+        blocked:() => { offers.guard(); return blocked(choice); },
+        online:downloads.online,assertActive,canReplace:()=>replace(offers.plan.position),
         completed:(rows,receipts) => [{choice,sources:sealedSources(rows,receipts,members.length)}],
       } satisfies Watch<typeof members[number],CompletedChoice>;
     },
-  });
+  };
 }

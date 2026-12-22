@@ -32,13 +32,13 @@ import { familyFor, type ItemFamily, type ItemServices } from "../../media/item-
 import { downloadLocation, scopedDownloadControls, scopedSeedClient, seedControls } from "../../media/transfer-controls";
 import { approvedCopies } from "../../media/reuse-dispatch";
 import { approvedItemSource, approvedOffers, checkRetained, feedOffers, registeredInventory, saveItemCopies, seedListings } from "../../media/reuse-items";
-import { readAcquisition } from "../acquisition";
+import { orderedRequest } from "../ordered-input";
 import type { Acquisition, Command, Operation } from "../ordered-inventory";
-import { acquisitionCommands, inspectionClient, registerOwned, registrationRights } from "./acquisition";
+import { acquisitionCommands, acquisitionEvidence, inspectionClient, registerOwned, registrationRights } from "./acquisition";
 import { orderedTransfer, type Downloads, type Settlement } from "../ordered-transfer";
 import { publicationSnapshot, type Publication } from "../publish-versions";
-import { restorePlan, type Candidates } from "../selection";
-import { bind, evidence, methods, provider } from "../binding";
+import { restorePlan, type Candidates } from "../ordered-selection";
+import { bind, methods, provider } from "../binding";
 import type { PolicyFor } from "../family-policy";
 import type { Turn } from "../turn";
 import { bindItemRetirement, itemStorage } from "./maintenance";
@@ -244,7 +244,6 @@ function downloads(source:ItemCommands, turn:ItemTurn, owner:Owner, network?:()=
       if (group.writer !== writer) throw Error("Mismatched registration writer");
       return jobs.registration(parts,group,count);
     },
-    register: registerOwned(source.journal, {client: projected, acquisitionId: writer, owner: id}, {active}),
     assertDownload(part) {
       jobs.assertDownload(id,part,downloadLocation(part.transfer));
       observed.set(part.transfer.nativeId,part);
@@ -252,7 +251,8 @@ function downloads(source:ItemCommands, turn:ItemTurn, owner:Owner, network?:()=
     wait:(transfers,receipt)=>turn.waits.group(transfers,receipt),
     online:network && provider(owner,network),
   };
-  return {transfer,inspection:{
+  const register = registerOwned(source.journal, {client: projected, acquisitionId: writer, owner: id}, {active});
+  return {transfer,register,inspection:{
     storage:transfer.storage,
     client:{id:client.id,files:provider(owner,(ref:TorrentRef)=>{ owned(ref); return client.files(ref); })},
   }};
@@ -321,7 +321,7 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
     throw Error("Unexpected item job stage");
   const selection = candidates(source,turn,owner);
   const {writer,reserve,registration} = selection;
-  const {transfer,inspection} = downloads(source,turn,owner,providers.downloadNetworkAvailable && (()=>providers.downloadNetworkAvailable!()));
+  const {transfer,register,inspection} = downloads(source,turn,owner,providers.downloadNetworkAvailable && (()=>providers.downloadNetworkAvailable!()));
   const releaseHealth = { isOfferBlocked: source.releaseHealth.isOfferBlocked };
   const assertOpen = () => {
     active();
@@ -331,7 +331,7 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
     ...source.selection(id, () => jobs.scope(command, "acquire", family.position)),
     phase,transaction:turn.transaction,releaseHealth,assertOpen,
     family: {...policy, sources: methods(family.sources, "snapshot", "listings", "probe", "inventory", "destination")},
-    candidates:selection,inspection,assertDownload:transfer.assertDownload,
+    candidates:selection,inspection,assertDownload:transfer.assertDownload,register,
     transfer:offers=>orderedTransfer({
       downloads:transfer,acquisitionId:id,assertActive:assertOpen,releaseHealth,
       candidates:{writer,reserve,registration},resumed:!!phase,
@@ -637,7 +637,8 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, 
 
 export function orderedEvidence(db: Database, providers:Providers, policy:PolicyFor<"ordered">,
   family:OrderedSources, turn:ItemTurn, jobs:JobStore) {
-  return evidence(readAcquisition, item(db, jobs, providers, turn, policy, family));
+  const {dependencies,input} = item(db, jobs, providers, turn, policy, family);
+  return acquisitionEvidence(orderedRequest,dependencies,input);
 }
 
 export function seedBinding(db: Database, providers:Providers, installed:readonly FamilyRegistration[]) {

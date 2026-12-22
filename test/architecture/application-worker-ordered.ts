@@ -5,7 +5,8 @@ import { expect } from "bun:test";
 import { join } from "node:path";
 import { executeSeed } from "../../src/media/seed-execution";
 import { readAcquisition } from "../../src/worker/acquisition";
-import { orderedCandidates } from "../../src/worker/selection";
+import { orderedRequest } from "../../src/worker/ordered-input";
+import { orderedCandidates } from "../../src/worker/ordered-selection";
 import { album, albumClients, itemIds, tracks, workId } from "../fixtures/album";
 import { fixture, fn, methods, policy, selectionGrant, type workerSweep } from "./application-worker-probe";
 
@@ -39,27 +40,30 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
   const demand = { workId, action: "initial", items: itemIds.map(itemId => ({
     ...tracks.find(track => track.id === itemId)!, active: null, wanted: true, files: [],
   })) };
-  await sweep.run(f, {
-    kind: "item_lifecycle", id: jobId!, operation: readAcquisition, input: { id, workId },
-    grants: {
-      ...selectionGrant,
-      phase: undefined, transaction: fn, releaseHealth: methods("isOfferBlocked"), assertOpen: fn,
-      family: {
-        ...policy(album.family),
-        sources: methods("snapshot", "listings", "probe", "inventory", "destination"),
-      },
-      candidates: {
-        writer: jobId, cursor: { stage: "discover", state_json: null },
-        ...methods("assertPrefix", "reserve", "registration", "selection", "deferProvider"),
-        source: methods("discover", "remember"),
-      },
-      inspection: { storage, client: { id: "fixture", files: fn } },
-      assertDownload: fn, transfer: fn, staging: methods("stage", "staged"),
-      publication: methods("active", "scope", "check", "snapshot", "assertEligible", "verifyWindow", "submitted",
-        "retract", "publish", "verify", "commit", "cancel", "activate", "approveCopies", "notify"),
-      restore: methods("pending", "verify", "finish"), exhausted: fn,
+  const task = {
+    ...selectionGrant,
+    phase: undefined, transaction: fn, releaseHealth: methods("isOfferBlocked"), assertOpen: fn,
+    family: {
+      ...policy(album.family),
+      sources: methods("snapshot", "listings", "probe", "inventory", "destination"),
     },
-    inspect(d, check, hostile) {
+    candidates: {
+      writer: jobId, cursor: { stage: "discover", state_json: null },
+      ...methods("assertPrefix", "reserve", "registration", "selection", "deferProvider"),
+      source: methods("discover", "remember"),
+    },
+    inspection: { storage, client: { id: "fixture", files: fn } },
+    assertDownload: fn, transfer: fn, staging: methods("stage", "staged"),
+    publication: methods("active", "scope", "check", "snapshot", "assertEligible", "verifyWindow", "submitted",
+      "retract", "publish", "verify", "commit", "cancel", "activate", "approveCopies", "notify"),
+    restore: methods("pending", "verify", "finish"), exhausted: fn,
+  };
+  await sweep.run<{ task: Parameters<typeof orderedRequest>[0]; project: typeof orderedRequest }>(f, {
+    kind: "item_lifecycle", id: jobId!, operation: readAcquisition, input: { id, workId },
+    grants: { task, project: fn, register: fn },
+    inspect({ task: d, project }, check, hostile) {
+      expect(project).toBe(orderedRequest);
+      expect(d).not.toHaveProperty("register");
       if (!("candidates" in d && "assertOpen" in d)) throw Error("Missing initial acquisition");
       const scope = Reflect.apply(d.scope, { workId: "other" }, ["other"]);
       check(scope, demand, "candidate scope");
@@ -67,7 +71,9 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
       check(d.restore?.pending(), false, "pending removal");
       const offers = orderedCandidates(d.candidates, {scope: d.scope, rankings: d.rankings, history: d.history}, id, scope, d.family, d.assertOpen, () => undefined);
       check(offers.plan.history.entries, [], "prior decisions");
-      check(d.transfer(offers), methods("attach", "download"), "ordered transfer");
+      const transfer = d.transfer(offers);
+      check(transfer, methods("registration", "observation"), "ordered transfer");
+      expect(transfer).not.toHaveProperty("register");
       if (hostile) {
         expect(() => d.rankings.save({ acquisitionId: "other" })).toThrow("Ranking belongs to a different acquisition");
         expect(() => d.publication.cancel()).toThrow("Publication must commit with its acknowledgement");

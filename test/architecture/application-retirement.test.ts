@@ -7,21 +7,13 @@ import { isolatedApplication, writeModules } from "./application-imports";
 import { denyAlternativeDispatch, dispatchAndRecover } from "./application-dispatch";
 import { serveMixed, restartMixed } from "./application-mixed";
 
-test("A6.3 serve mixed family work through the normal application together", async () => {
-  await serveMixed();
-}, 30_000);
+test("A6.3 serve mixed family work through the normal application together", serveMixed, 30_000);
 
-test("A6.3 restart mixed work during withdrawal and cleanup without loss duplication or leaks", async () => {
-  await restartMixed();
-}, 30_000);
+test("A6.3 restart mixed work during withdrawal and cleanup without loss duplication or leaks", restartMixed, 30_000);
 
-test("A6.1 dispatch and recover without repository access shims or the worker proxy", async () => {
-  await dispatchAndRecover();
-}, 30_000);
+test("A6.1 dispatch and recover without repository access shims or the worker proxy", dispatchAndRecover, 30_000);
 
-test("A6.1 reject renamed shims direct handler bypasses and alternate dispatch", async () => {
-  await denyAlternativeDispatch();
-}, 30_000);
+test("A6.1 reject renamed shims direct handler bypasses and alternate dispatch", denyAlternativeDispatch, 30_000);
 
 // The child has no inherited credentials, listener, or external transport.
 // Seed on another connection/process so setup cannot warm the loader cache.
@@ -127,7 +119,7 @@ test("A6.2 verify production startup paths against the enforced import graph", (
       ["server", "server.ts", ["src/http.ts", "src/runtime/rpc/dispatch.ts", "src/runtime/rpc/auth.ts", "src/application/auth.ts"]],
       ["worker", "src/runtime/worker-entry.ts", ["src/runtime/worker-bootstrap.ts", "src/worker/operation-dispatcher.ts",
         "src/worker/operation-admission.ts", "src/worker/bindings/library.ts", "src/worker/metadata-hydration.ts",
-        "src/worker/acquisition.ts"]],
+        "src/worker/acquisition.ts", "src/worker/book-input.ts", "src/worker/video-input.ts", "src/worker/ordered-input.ts"]],
     ] as const) {
       const seen = trace[role];
       const paths = reachable(graph.runtime, [entry]);

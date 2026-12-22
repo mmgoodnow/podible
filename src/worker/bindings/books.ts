@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { viewReads } from "./library";
-import { indexedCommands, inspectionClient } from "./acquisition";
+import { acquisitionEvidence, indexedCommands, inspectionClient } from "./acquisition";
 import { catalog, assets, bookReleases, bookTorrents } from "../../runtime/persistence/books";
 import { rankings, retention } from "../../runtime/persistence/lifecycle";
 import { reuse, transfers } from "../../runtime/persistence/transfers";
@@ -31,11 +31,11 @@ import { getOrFetchCachedTorrentBytes } from "../../media/torrent-cache";
 import type { TorrentClient } from "../../media/torrent-client";
 import { acquisition, pendingEditions, type bookSelection, type AcquirePayload, type BookRegistration } from "../book-selection";
 import { bookDemand, requestedForJob } from "../book-demand";
-import { readAcquisition, bookImport, type BookTask, type BookInput } from "../acquisition";
+import { bookRequest, bookImport, type BookTask, type BookInput } from "../book-input";
 import { bookCheckpoint, observeBook, restoreBookPlan, type ProgressTask } from "../book-progress";
 import { rejectImport, recoveryRequest } from "../book-recovery";
 import { bookRegistration, pendingBookRegistration, bookSettlement } from "../book-registration";
-import { bind, evidence, methods, provider, write, writes } from "../binding";
+import { bind, methods, provider, write, writes } from "../binding";
 import type { PolicyFor } from "../family-policy";
 import type { Turn } from "../turn";
 import { registerGroup } from "../download-plan";
@@ -544,7 +544,7 @@ function progress(source:BookCommands,turn:Turn<"acquire">,providers:Providers,s
 }
 
 function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,family:PolicyFor<"book">):
-  {dependencies:BookTask;input:BookInput} {
+  {dependencies:BookTask & {register?:(args:Parameters<BookRegistration>)=>ReturnType<BookRegistration>};input:BookInput} {
   const {job,journal,active} = turn;
   const state = bookCheckpoint(job,journal.cursor.state_json);
   const {settling} = journal;
@@ -579,6 +579,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
   const requiresDemand = source.requiresRequest(job);
   const settings = providers.getSettings();
   const automatic = fixed===undefined && !request && !repair;
+  const submit = registration(source,turn,providers,slot);
   const review = {
     assets: methods(source.assets, "editions", "getAssetFiles", "listAssetsByManifestation"),
     bookReleases: source.bindings.bookReleases,
@@ -642,7 +643,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
       const {book_id,media_type,info_hash,status} = releaseFor(source,slot,id);
       return {book_id,media_type,info_hash,status};
     },
-    register:registration(source,turn,providers,slot),
+    register:args=>submit(...args),
     files:importFiles(source,turn,providers,slot,{audioEditionRequestId:request ? job.id : undefined,repairReviewJobId:repair}),
     failPart:(part,id,message)=>turn.transaction(()=>{
       if (source.acquisitionParts.source(job,id)?.part !== part) throw Error("Book transfer changed");
@@ -658,7 +659,8 @@ const localSelection = z.object({
 });
 
 export function bookEvidence(db: Database, providers: Providers, family: PolicyFor<"book">, turn: Turn<"acquire">, jobs: JobStore) {
-  return evidence(readAcquisition, acquire(bookCommands(db, jobs, turn), providers, turn, family));
+  const {dependencies,input} = acquire(bookCommands(db, jobs, turn), providers, turn, family);
+  return acquisitionEvidence(bookRequest,dependencies,input);
 }
 
 export function importBinding(db: Database, providers: Providers, policy: () => PolicyFor<"book">) {

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { indexedCommands, inspectionClient, registerOwned, viewState } from "./acquisition";
+import { acquisitionEvidence, indexedCommands, inspectionClient, registerOwned, viewState } from "./acquisition";
 import { bookReleases } from "../../runtime/persistence/books";
 import { itemJobs } from "../../runtime/persistence/jobs";
 import { retention, contentLoss } from "../../runtime/persistence/lifecycle";
@@ -43,14 +43,14 @@ import { configuredTvServices, type TvServices } from "../../tv/runtime";
 import { readTvSeasonPromotion } from "../../tv/season-promotion";
 import { tvSeasonPackPromotionTargets } from "../../tv/season-promotion-pilot";
 import { reusableTvSources } from "../../tv/source-reuse";
-import { bind, evidence, methods, provider, writes } from "../binding";
+import { bind, methods, provider, writes } from "../binding";
 import type { PolicyFor } from "../family-policy";
 import type { BaseTurn, Turn } from "../turn";
 import type { CompletedVideo } from "../media-completion";
 import { acquisitionProgress } from "../transfer-wait";
 import type { MovieTask, Review, TvTask } from "../video-attempt";
 import { reconcileMovies, reconcileTv } from "../video-maintenance";
-import { readAcquisition } from "../acquisition";
+import { movieRequest, tvRequest } from "../video-input";
 import type { WithRegistration } from "../download-plan";
 import type { WithdrawnVideo } from "../video-settlement";
 
@@ -564,12 +564,12 @@ function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv
 
 export function movieEvidence(db:Database, providers:Providers, family:PolicyFor<"movie">, turn:VideoTurn, jobs:JobStore) {
   const job = input(turn);
-  return evidence(readAcquisition, {dependencies:movieTask(db,jobs,providers,turn,job,family),input:job});
+  return acquisitionEvidence(movieRequest, movieTask(db,jobs,providers,turn,job,family), job);
 }
 
 export function tvEvidence(db:Database, providers:Providers, family:PolicyFor<"tv">, turn:VideoTurn, jobs:JobStore) {
   const job = input(turn);
-  return evidence(readAcquisition, {dependencies:tvTask(db,jobs,providers,turn,job,family),input:job});
+  return acquisitionEvidence(tvRequest, tvTask(db,jobs,providers,turn,job,family), job);
 }
 
 export function reconciliationBindings(db: Database, providers:Providers) {

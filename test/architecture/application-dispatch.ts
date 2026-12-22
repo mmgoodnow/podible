@@ -28,6 +28,7 @@ import { bindJobRunner, workerInvoker } from "../../src/worker/invoker";
 import { createAdmission } from "../../src/worker/operation-admission";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
+import { movieRequest } from "../../src/worker/video-input";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { method } from "./application-rpc-grants";
 import { inspectValue } from "./application-rpc-probe";
@@ -156,6 +157,7 @@ export async function dispatchAndRecover() {
   const key = { clientId: client.id, infoHash: ref.nativeId };
   const services = { movieServices: movie.services, downloadNetworkAvailable: async () => true };
   using rpc = spyOn(rpcInvoker, "invoke");
+  const invoke = workerInvoker.invoke;
   using tasks = spyOn(workerInvoker, "invoke");
   const sends: string[] = [];
   const { ensureAdded, inspect } = client;
@@ -231,8 +233,6 @@ export async function dispatchAndRecover() {
   const tick = operationDispatcher({ ...host(db), ...services });
   expect(await tick()).toBe(true);
   expect(reads[0]).toBe(ref.nativeId);
-  expect(tasks.mock.calls[1][2]).not.toBe(tasks.mock.calls[0][2]);
-  expect(tasks.mock.calls[1][3]).toEqual({ id: pin.jobId, acquisitionId: pin.acquisitionId });
   expect(registrations(db).state(key).users).toEqual([]);
   expect(movies(db).downloads(pin.targetId, pin.acquisitionId)).toMatchObject([
     { client_id: client.id, native_id: ref.nativeId, offer_key: offer.key },
@@ -242,10 +242,20 @@ export async function dispatchAndRecover() {
   expect(queue.get(saved.id)).toMatchObject({ status: "done", failures: 0, lease: null });
   expect(await tick()).toBe(false);
   expect(tasks).toHaveBeenCalledTimes(3);
-  for (const [kind, operation] of tasks.mock.calls) {
+  const attempts = tasks.mock.calls.map(([kind, operation, grant, input]) => {
     expect(kind).toBe("movie_acquire");
     expect(Object.is(operation, readAcquisition)).toBe(true);
-  }
+    expect(input).toEqual({ id: pin.jobId, acquisitionId: pin.acquisitionId });
+    expect(Reflect.ownKeys(grant).sort()).toEqual(["project", "register", "task"]);
+    expect(Reflect.get(grant, "project")).toBe(movieRequest);
+    expect(Reflect.get(grant, "register")).toBeFunction();
+    const task = Reflect.get(grant, "task");
+    expect(task).not.toHaveProperty("register");
+    expect(() => invoke(kind, operation, grant, input)).toThrow("Missing worker invocation");
+    return task;
+  });
+  expect(new Set(attempts).size).toBe(3);
+  expect(new Set(tasks.mock.calls.map(call => call[2])).size).toBe(3);
   expect(sends).toEqual([ref.nativeId]);
   expect(movie.stats).toMatchObject({ searches: 1, snatches: 1, scans: 1, removals: 0 });
   const page = await result(await fetch(request("requests.get", { requestId })));
@@ -254,6 +264,12 @@ export async function dispatchAndRecover() {
 }
 
 export async function denyAlternativeDispatch() {
+  const forged = {intent:"offers" as const,requiresCommit:true};
+  await expect(readAcquisition({
+    task:{},
+    // @ts-expect-error An adapter cannot substitute an already assembled plan.
+    project:()=>forged,
+  },{})).rejects.toThrow("Acquisition plan must come from the engine");
   isolatedApplication(root => {
     writeModules(root, {
       "src/runtime/persistence/books.ts": "export function catalog() { return {}; }",

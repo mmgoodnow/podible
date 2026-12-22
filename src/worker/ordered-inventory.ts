@@ -3,14 +3,17 @@ import type { ItemScope } from "@podible/engine/item";
 import type { ReleaseChoice } from "@podible/application/item-command";
 import type { ItemRetirement } from "../media/torrent-retirement-worker";
 import type { SelectionGrant } from "./acquisition-types";
+import type { RegisterGroup } from "./download-plan";
 import type { Family } from "./member-import";
 import type { orderedTransfer, Settlement } from "./ordered-transfer";
 import type { orderedDestination, Publication, Staging } from "./publish-versions";
-import type { admission, Candidates } from "./selection";
+import type { Candidates } from "./ordered-selection";
+import type { admission } from "./selection";
 
 export type Acquisition = Parameters<typeof admission>[0] & SelectionGrant & {
   family:Family;
   candidates:Candidates;
+  register:RegisterGroup;
   transfer(offers:Parameters<typeof orderedTransfer>[1]):ReturnType<typeof orderedTransfer>;
   inspection:Parameters<typeof orderedDestination>[0]["inspection"];
   assertDownload:Parameters<typeof orderedDestination>[0]["assertDownload"];

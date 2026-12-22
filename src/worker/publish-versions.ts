@@ -10,7 +10,8 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { fileClaims } from "@podible/engine/rules";
 import { assessChoice, inspectRegisteredMembers, type Assessment } from "./member-import";
 import type { CompletedChoice, OrderedOffers } from "./ordered-transfer";
-import { baseline, checkBaseline, type Candidates, type admission } from "./selection";
+import { baseline, checkBaseline, type Candidates } from "./ordered-selection";
+import type { admission } from "./selection";
 
 type Evidence = {
   itemJobs: Pick<ItemJobs,"versionFiles"> & { store: Pick<LifecycleStore,"versionSources"> };
@@ -54,7 +55,7 @@ type Destination = Assessment & {
   publication:Pick<Publication,"assertEligible"|"snapshot">;
   staging:Staging;
 };
-export function orderedDestination(input:Destination,{plan,current,guard}:OrderedOffers) {
+export function orderedDestination(input:Destination,offers:OrderedOffers) {
   const {subject,acquisitionId,publication,inspection} = input;
   const {items} = subject;
   const versionId = "version:"+acquisitionId;
@@ -63,7 +64,7 @@ export function orderedDestination(input:Destination,{plan,current,guard}:Ordere
       const parts = [];
       for (const [index,part] of choice.parts.entries()) {
         const files = await inspectRegisteredMembers(inspection,part,sources[index]!,()=>{
-          guard();
+          offers.guard();
           input.assertDownload(part);
         });
         parts.push({transferId:part.transfer.id,releaseId:part.release.id,files});
@@ -86,8 +87,9 @@ export function orderedDestination(input:Destination,{plan,current,guard}:Ordere
     },
     async claim(evidence:Stage) {
       return input.transaction(()=>{
-        guard();
-        const parts = current();
+        offers.guard();
+        const {plan} = offers;
+        const parts = offers.current();
         if (parts.length>1) input.assertPrefix(parts,parts.length-1,plan.ordered);
         for (const part of parts) {
           input.assertDownload(part);

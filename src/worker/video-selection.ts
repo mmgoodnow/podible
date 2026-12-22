@@ -112,15 +112,15 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
     discovery,position:spec.position,checkpoint,fixed,limited:input.kind === "feed-only",
     members:plans.members,eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
     accept:({offer}) => eligible(offer) && includes(sources()[0]!,offer),
-    restore() {
-      const page = plans.restore(ctx.rankings,owner,history,()=>checkpoint.cursor());
-      const {current,position,context:saved} = page;
+    read({choice}) {
+      const {rankingId,position,baseline} = choice;
+      const {current,first,attempts,context:saved} = plans.read(ctx.rankings,rankingId,owner,{position,baseline,member:choice});
       const reviewSaved = saved?.length ? async (distinct:(member:Member)=>boolean) => {
         const review = reviewBatch(spec.query(position,true),position,distinct);
         const result = await review(saved,false,true);
         return {choices:result.selections,retryInMs:nextProviderDelay(result.deferred ?? []) ?? undefined};
       } : undefined;
-      return {...page,rankingId:page.cursor.choice.rankingId,reviewSaved,retain(backups) {
+      return {first,position,attempts,rankingId,reviewSaved,retain(backups) {
         active();
         return reserve(position,plans.rank([current,...backups],position),null);
       }};
@@ -131,8 +131,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" :
         {release:packs.retained(plan,source),approval:{retained:true},parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
     },
-    async search(first,distinct) {
-      const position = distinct ? first-1 : first;
+    async search(position,distinct) {
       const query = spec.query(position,!!distinct);
       const {pick,selections:choices,retryInMs} = await search(query,position,distinct,distinct ? undefined : sources());
       if (distinct) return {choices,retryInMs};
@@ -144,11 +143,10 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       const unreviewed = query.titleWide && input.kind === "search" ? pick.unreviewed : [];
       return {choices:[{...choices[0]!,pick:{...pick,unreviewed}},...choices.slice(1)]};
     },
-    async assess(choice,plan,origin,remaining) {
+    async assess(choice,plan,origin,{position,attempts,index}) {
       const restored = origin !== "fresh";
       if (promotion && !promotion.valid()) return new NoMatch(promotion.stale);
-      const position = spec.position(plan), pick = choice.pick;
-      const {review} = choice;
+      const {review,pick} = choice;
       const offer = restored ? ctx.refreshOffers([choice.offer])[0]! : choice.offer;
       const failure = restored && (reason(offer) ?? (!sources().some(s=>includes(s,offer)) ? "coverage" : undefined));
       if (failure === "excluded") return "retry" as const;
@@ -164,8 +162,8 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
         active();
         const copies = pick?.matchingOffers ?? [];
         if (!promotion) ctx.rememberCopies(offer,copies);
-        const attempts = promotion ? [{offer,review:promotion.defer(review,copies)}] : [{offer,review},...remaining];
-        const {rankingId:id} = reserve(position,plans.rank(attempts,position),pick?.unreviewed.length ? pick.unreviewed : null);
+        const rows = promotion ? [{offer,review:promotion.defer(review,copies)}] : [{offer,review},...attempts.slice(index+1)];
+        const {rankingId:id} = reserve(position,plans.rank(rows,position),pick?.unreviewed.length ? pick.unreviewed : null);
         if (pick) run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
         return id;
       }};

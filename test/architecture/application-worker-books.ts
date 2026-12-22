@@ -10,7 +10,8 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import * as transfers from "../../src/media/transfer-manager";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import { bookImport, readAcquisition, type BookTask } from "../../src/worker/acquisition";
+import { readAcquisition } from "../../src/worker/acquisition";
+import { bookImport, bookRequest, type BookTask } from "../../src/worker/book-input";
 import { workerInvoker } from "../../src/worker/invoker";
 import { tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { model } from "../fixtures/model";
@@ -18,6 +19,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { fixture, fn, methods, policy, secret, selectionGrant, type Inspect, type workerSweep } from "./application-worker-probe";
 
 type Sweep = ReturnType<typeof workerSweep>;
+type BookGrant = { task: BookTask; project: typeof bookRequest };
 const novel = { title: "A complete book", author: "Author" };
 const pdf = Buffer.from("%PDF-1.4\nFixture edition.");
 const media = "ebook";
@@ -41,13 +43,18 @@ function foreignRelease({ repo }: ReturnType<typeof fixture>) {
 
 // A signalled transfer is still waiting until admission. Observe that tick
 // with the sweep's inspector, without rewriting the persisted operation.
-async function observeAcquisition(host: WorkerHost, id: number,
-  inspect: (dependencies: BookTask, input: unknown) => void) {
+async function observeAcquisition(host: WorkerHost, id: number, check: Inspect,
+  grants: object, expected: object, inspect?: (task: BookTask) => void) {
   const invoke = workerInvoker.invoke;
   using observation = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
     expect(kind).toBe("acquire");
     expect(Object.is(operation, readAcquisition)).toBe(true);
-    inspect(dependencies as unknown as BookTask, input);
+    check(dependencies, grants, "book acquisition");
+    check(input, expected, "book input");
+    const { task, project } = dependencies as BookGrant;
+    expect(project).toBe(bookRequest);
+    expect(task).not.toHaveProperty("register");
+    inspect?.(task);
     return invoke(kind, operation, dependencies, input);
   });
   await tickJob(host, id);
@@ -98,9 +105,9 @@ async function acquire(sweep: Sweep, fixed: boolean) {
       bookId, media: [media], ...(fixed && { fixedSelection, oneShot: true, requireResult: true }),
     },
   };
-  const grants = {
+  const task = {
     family: policy("book"), ...selectionGrant,
-    ...methods("active", "book", "log", "transaction", "settle", "release", "register", "failPart"),
+    ...methods("active", "book", "log", "transaction", "settle", "release", "failPart"),
     progress, releaseHealth: { isOfferBlocked: fn }, generation: repo.jobs.jobExecutionGeneration(id),
     requiresDemand: !fixed, customModel: !fixed, editionPreference: "",
     files: { ...publisher, ...managed, blocked: fn, upgrade: fn, freshReview: fixed },
@@ -112,13 +119,16 @@ async function acquire(sweep: Sweep, fixed: boolean) {
       },
     }),
   };
+  const grants = { task, project: fn, register: fn };
   let check!: Inspect;
-  await sweep.run(f, {
+  await sweep.run<BookGrant>(f, {
     kind: "acquire", id, operation: readAcquisition, status: "waiting", stage: "observe-transfer",
     input: { ...request, phase: undefined, state: { v: 1, book: bookId } },
-    grants: { ...grants, ...(!fixed && { pendingEditions: fn }) },
-    inspect(d, inspect, hostile) {
+    grants: { ...grants, task: { ...task, ...(!fixed && { pendingEditions: fn }) } },
+    inspect({ task: d, project }, inspect, hostile) {
       check = inspect;
+      expect(project).toBe(bookRequest);
+      expect(d).not.toHaveProperty("register");
       if (!("progress" in d)) throw Error("Missing acquisition grants");
       check(Reflect.apply(d.book, { bookId: foreign.book_id }, [foreign.book_id]),
         { id: bookId, ...novel, description: null }, "pinned book");
@@ -175,9 +185,7 @@ async function acquire(sweep: Sweep, fixed: boolean) {
   writeFileSync(transfer.files[0]!.path, pdf);
   Object.assign(transfer.snapshot, { state: "seeding", complete: true, bytesDone: pdf.length });
   expect(repo.operations.signalTransfers("torrent:" + infoHash)).toBe(1);
-  await observeAcquisition(host, id, (d, input) => {
-    check(d, grants, "resumed acquisition");
-    check(input, { ...request, phase: "transfer", state }, "transfer input");
+  await observeAcquisition(host, id, check, grants, { ...request, phase: "transfer", state }, d => {
     if (!("progress" in d)) throw Error("Missing attached transfer");
     const facts = { book_id: bookId, media_type: media, info_hash: infoHash, status: release.status };
     check(d.release(release.id), facts, "submitted release");
@@ -219,10 +227,8 @@ async function withdraw(check: Inspect) {
   expect(repo.catalog.withdrawRequest(bookId, reader!.id)).toBe(true);
   expect(repo.operations.get(run)).toMatchObject({ stage: "settle-add", status: "ready" });
   using observation = spyOn(transfers, "inspectPinnedDownload");
-  await observeAcquisition(host, id, (d, input) => {
-    check(d, methods("validate", "pinned", "bind"), "withdrawal");
-    check(input, { identity, admissionFormat: media }, "pending add");
-  });
+  await observeAcquisition(host, id, check, { task: methods("validate", "pinned", "bind"), project: fn },
+    { identity, admissionFormat: media });
   expect(observation).toHaveBeenCalledTimes(1);
   check(observation.mock.calls[0]![0], {
     client: { id: client.id, inspect: fn }, records: { torrent: fn }, canonical: false,
@@ -302,7 +308,7 @@ async function publish(sweep: Sweep, local: boolean) {
   expect(repo.jobs.listJobsByType("acquire")).toEqual([]);
 }
 
-export async function bookJobs(sweep: ReturnType<typeof workerSweep>) {
+export async function bookJobs(sweep: Sweep) {
   const check = await acquire(sweep, false);
   await withdraw(check);
   await acquire(sweep, true);

@@ -8,6 +8,7 @@ import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { tvViewEntries } from "../../src/tv/publication";
 import { readAcquisition } from "../../src/worker/acquisition";
 import type { MovieTask, TvTask } from "../../src/worker/video-attempt";
+import { movieRequest, tvRequest } from "../../src/worker/video-input";
 import { reconcileMovies, reconcileTv } from "../../src/worker/video-maintenance";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { tickJob } from "../fixtures/native-worker";
@@ -19,7 +20,7 @@ const review = {
   ...methods("assertOperationActive", "prepareStorage", "assertStorage", "onAcquisitionChange",
     "downloadNetworkAvailable", "deferProvider", "publication", "stagedVersion", "listen", "viewLatency",
     "publicationLatency", "rememberCopies", "approveCopies", "recordPick", "refreshOffers",
-    "registrationReference", "currentMetainfo", "register", "configuration", "publish"),
+    "registrationReference", "currentMetainfo", "configuration", "publish"),
   transferWait: methods("location", "recovery"),
   publicationWait: { ...methods("assertSeal", "verify"), pending: undefined, sealed: false },
   repo: {
@@ -49,8 +50,13 @@ const maintenance = {
 const recovery = methods("target", "version", "publications", "publicationRecovery", "transaction",
   "abortPublication", "clearPublication", "stagePublication", "event");
 
+function videoGrant(task: object) {
+  return { task: { ...review, ...task }, project: fn, register: fn };
+}
+
 function attempt(d: MovieTask | TvTask, check: Inspect, hostile: boolean,
   expected: { id: number; target_id: number }, hash: string, rootId: string) {
+  expect(d).not.toHaveProperty("register");
   const { id, target_id: target } = expected;
   const { acquisition, finishAcquisition, downloads } = d.catalog;
   check(Reflect.apply(acquisition, { id: id + 1 }, [id]), expected, "bound acquisition");
@@ -113,11 +119,11 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     const { acquisition } = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial");
     const id = acquisition.job_id!;
     let expired!: () => void;
-    await sweep.run(f, {
+    await sweep.run<{ task: MovieTask; project: typeof movieRequest }>(f, {
       kind: "movie_acquire", id, operation: readAcquisition, input: { id, acquisitionId: acquisition.id },
       status: "waiting", stage: "observe-transfer",
-      grants: {
-        ...review, family: policy("movie"), settings: movieSettings, roots, inspections: progress,
+      grants: videoGrant({
+        family: policy("movie"), settings: movieSettings, roots, inspections: progress,
         catalog: { ...records, ...methods("movie", "demand", "publishedVersionsForMovie", "importedVersion") },
         providers: {
           ...providers, client: { ...client, id: "fixture-movies", sealDownload: undefined },
@@ -125,8 +131,9 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
         },
         candidates: methods("retryKeys", "retiredDownloads", "nukedVersion"),
         bindVersionSource: fn,
-      },
-      inspect(d, check, hostile) {
+      }),
+      inspect({ task: d, project }, check, hostile) {
+        expect(project).toBe(movieRequest);
         if (!("catalog" in d && "bindVersionSource" in d)) throw Error("Missing movie acquisition");
         expired = attempt(d, check, hostile, repo.movies.acquisition(acquisition.id)!, hash, "movies");
         check(d.candidates.retryKeys(), [], "movie retries");
@@ -167,11 +174,11 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     const { acquisition } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds);
     const id = acquisition.job_id!;
     let expired!: () => void;
-    await sweep.run(f, {
+    await sweep.run<{ task: TvTask; project: typeof tvRequest }>(f, {
       kind: "tv_acquire", id, operation: readAcquisition, input: { id, acquisitionId: acquisition.id },
       status: "waiting", stage: "observe-transfer",
-      grants: {
-        ...review, family: policy("tv"), settings: tvSettings, roots, inspections: { ...progress, prefill: fn, afterBatch: undefined },
+      grants: videoGrant({
+        family: policy("tv"), settings: tvSettings, roots, inspections: { ...progress, prefill: fn, afterBatch: undefined },
         catalog: {
           ...records, ...methods("transaction", "entry", "requestById", "episode", "activeEpisodes",
             "missingEpisodes", "requestedEpisodeIds", "batchDemand", "episodeRejections", "acquisitionDownloads",
@@ -182,8 +189,9 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
         sources: methods("reusableSources", "retryHashes"),
         searchCache: methods("fingerprint", "read", "save"),
         ...methods("destination", "evicted", "livePacks", "continueBatch", "saveProof", "isContentFileBlocked"),
-      },
-      inspect(d, check, hostile) {
+      }),
+      inspect({ task: d, project }, check, hostile) {
+        expect(project).toBe(tvRequest);
         if (!("catalog" in d && "livePacks" in d)) throw Error("Missing TV acquisition");
         expired = attempt(d, check, hostile, repo.tv.acquisition(acquisition.id)!, hash, "tv");
         check(d.catalog.requestedEpisodeIds(request.requestId), request.episodeIds, "TV episode scope");

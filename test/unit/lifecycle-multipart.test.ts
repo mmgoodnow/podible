@@ -10,7 +10,7 @@ import { itemCommand, type Selection } from "@podible/application/item-command";
 import { historicalWriter } from "../fixtures/jobs";
 import { testStores, type TestStores } from "../fixtures/stores";
 import { publicationSnapshot } from "../../src/worker/publish-versions";
-import { incumbents } from "../../src/worker/selection";
+import { incumbents } from "../../src/worker/ordered-selection";
 import { albumIntegrations } from "../fixtures/album";
 import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";

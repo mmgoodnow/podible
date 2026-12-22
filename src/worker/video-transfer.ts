@@ -1,7 +1,7 @@
 import { addIntent, transferIntent } from "../movies/acquisition-state";
 import { randomUUID } from "node:crypto";
 import type { MovieRun, MovieProgress, TvRun } from "./video-attempt";
-import type { TvInspection, TvRegistration } from "../tv/inspection";
+import type { TvAttachment, TvInspection, TvRegistration } from "../tv/inspection";
 import { playableVideoMember } from "@podible/video/containers";
 import { fingerprint } from "../media/ranking";
 import { assertDownloadObservation } from "../media/download-lifecycle";
@@ -25,6 +25,7 @@ type Metadata = Extract<Registration,{metainfo:Uint8Array}>["metadata"];
 type MovieChoices = ReturnType<typeof movieSelection>;
 type Packs = ReturnType<typeof tvSelection>;
 type MovieRegistration = ReturnType<typeof addIntent.parse>;
+type MovieAttachment = ReturnType<typeof transferIntent.parse>;
 type MovieRelease = Evidence<MovieChoices["review"]["assess"]>["release"] | (MovieRegistration & { prefix: string });
 type PackRelease = Evidence<Packs["review"]["assess"]>["release"] | (TvRegistration & { kind: "new"; plan: Attempt });
 type Bound = Awaited<ReturnType<typeof restoreDownload>> & { metadata: Metadata };
@@ -47,47 +48,20 @@ type Position = Pick<Attempt, "prefix" | "attempt">;
 type Refusal = RejectedRelease | "done";
 type Observation<S> = Watch<WatchedMember,S> | Refusal;
 
-function registrationCheckpoint<A,R>(run: MovieRun | TvRun, adding: MovieRegistration | TvRegistration, read: (attempt:A) => R) {
-  return {
-    position: adding.attempt, key: adding.offer.key, infoHash: adding.cache.infoHash,
-    read(attempt:A) {
-      if (adding.clientId !== run.services.client.id) throw Error("Registration client changed");
-      return read(attempt);
-    },
-  };
-}
-
 export function movieTransfer(run: MovieRun, progress:MovieProgress) {
-  const {layout,register,restore} = videoTransfer(run, {
-    settings: run.settings, rootId: "movies", owner: "Podible Movies",
-    rediscover: run.manual.manualOffer ? undefined : () => run.services.search(run.movie),
-  });
+  const {layout,register,registration,attachment} = videoTransfer(run);
   const {adding,resume} = progress;
   const pending = resume?.transfer ?? progress.attachment;
   if (resume && (!pending || fingerprint(pending) !== resume.binding)) throw Error("Movie inspection binding changed");
-  function assertRequest(saved: MovieRegistration | ReturnType<typeof transferIntent.parse>, kind: "registration" | "transfer") {
-    if (saved.jobId !== run.job.id || saved.acquisitionId !== run.acquisition.id || saved.targetId !== run.target.id ||
-        saved.configuration !== run.configuration || saved.revision !== run.target.revision)
-      throw Error(`Movie ${kind} no longer matches its request`);
-  }
-  const attachment = pending && {
-    position: pending.attempt, key: pending.offer.key, infoHash: pending.metadata.infoHash,
-    async read() {
-      assertRequest(pending,"transfer");
-      const {location,metadata,selection,offer,attempt} = pending;
-      const link = await restore(pending,location,metadata.infoHash);
-      return {...link,attempt,metadata,selection,offer,prefix:"movie:attempt:"+attempt};
-    },
-  };
+  const saved = pending && attachment(pending,link => ({
+    ...link, attempt:pending.attempt, prefix:"movie:attempt:"+pending.attempt, selection:pending.selection, offer:pending.offer,
+  }));
   return {
     layout,
     checkpoints: {
-      registration: adding && registrationCheckpoint(run,adding,(attempt:number) => {
-        assertRequest(adding,"registration");
-        return {...adding,prefix:"movie:attempt:"+attempt};
-      }),
-      transfer: attachment,
-      inspection: resume && attachment,
+      registration: adding && registration(adding,(attempt:number) => ({...adding,prefix:"movie:attempt:"+attempt})),
+      transfer: saved,
+      inspection: resume && saved,
     },
     registration: (release:MovieRelease) => register(release,release,metadata => movieRegistration(run,release,metadata,progress)),
     observation: (source:MovieDownload, canReplace:Replacement) => videoWatch(run,source,source,{
@@ -104,23 +78,14 @@ function packOffer({offerKey:key,title,provider}:TvSource):PackOffer {
 
 export function tvTransfer(run: TvRun, packs: Packs, checkBinding: (state:TvInspection) => void) {
   const { repo, target, inspections, adding, pending, resumeInspection: prior } = run;
-  const {layout,transfer,register,restore} = videoTransfer(run, {
-    settings: run.settings, rootId: "tv", owner: "Podible TV",
-    rediscover: () => run.services.search(run.entry, run.episodes),
-  });
+  const {layout,transfer,register,registration,attachment} = videoTransfer(run);
   return {
     layout,
     checkpoints: {
-      registration: adding && registrationCheckpoint(run,adding,(plan:Attempt) => ({...adding,kind:"new" as const,plan})),
-      transfer: pending && {
-        position: pending.attempt, key: pending.source.offerKey, infoHash: pending.source.ref.nativeId,
-        async read(plan:Attempt) {
-          const {source,reason} = pending;
-          if (source.ref.clientId !== run.services.client.id) throw Error("TV transfer changed");
-          const link = await restore(pending,source.location,source.ref.nativeId,() => repo.acquisitionDownloads(run.acquisition.id));
-          return {kind:"new" as const,plan,...link,offer:packOffer(source),reason,metadata:source.manifest};
-        },
-      },
+      registration: adding && registration(adding,(plan:Attempt) => ({...adding,kind:"new" as const,plan})),
+      transfer: pending && attachment(pending,(link,plan:Attempt) => ({
+        ...link, kind:"new" as const, plan, offer:packOffer(pending.source), reason:pending.reason,
+      })),
       inspection: prior && {
         key: prior.source.offerKey, infoHash: prior.source.ref.nativeId,
         // A different retained pack can occupy the same position after a restart.
@@ -190,21 +155,56 @@ export function tvTransfer(run: TvRun, packs: Packs, checkBinding: (state:TvInsp
   };
 }
 
-function videoTransfer(run: MovieRun | TvRun, input: {
-  settings: { managedRoot: string; maximumReleaseBytes?: number | null };
-  rootId: string; owner: string; rediscover?: Descriptor[4];
-}) {
-  const { settings, rootId, owner, rediscover } = input;
-  const { ctx, services, repo: records, acquisition, active, emit, roots: { contentRoot } } = run;
+function videoTransfer(run: MovieRun | TvRun) {
+  const movie = "movie" in run;
+  const {rootId,owner,rediscover} = movie ? {
+    rootId: "movies", owner: "Podible Movies",
+    rediscover: run.manual.manualOffer ? undefined : () => run.services.search(run.movie),
+  } : {
+    rootId: "tv", owner: "Podible TV",
+    rediscover: () => run.services.search(run.entry, run.episodes),
+  };
+  const { ctx, settings, services, repo: records, acquisition, active, emit, roots: { contentRoot } } = run;
   const { client } = services;
   const acquisitionId = acquisition.id;
   const layout = { rootId, owner, contentRoot, downloadRoot: path.join(settings.managedRoot, "downloads") };
   const transfer = { records, client, layout, acquisitionId, assertActive: active,
     linked: () => records.downloads(run.target.id, acquisitionId) };
+  const linked = movie ? transfer.linked : () => run.repo.acquisitionDownloads(acquisitionId);
 
-  function restore({downloadId,shared}: {downloadId:number; shared:boolean}, location:DownloadLocation,
-    infoHash:string, linked = transfer.linked) {
-    return restoreDownload({...transfer,client:services.client,downloadId,shared,location,infoHash,linked});
+  function validate(saved: MovieRegistration | MovieAttachment | TvRegistration | TvAttachment) {
+    if ("clientId" in saved && saved.clientId !== services.client.id) throw Error("Registration client changed");
+    if ("source" in saved && (saved.source.ref.clientId !== services.client.id ||
+        saved.source.ref.nativeId !== saved.source.manifest.infoHash)) throw Error("TV transfer changed");
+    if ("jobId" in saved && (!movie || saved.configuration !== run.configuration ||
+        saved.jobId !== run.job.id || saved.acquisitionId !== acquisitionId ||
+        saved.targetId !== run.target.id || saved.revision !== run.target.revision))
+      throw Error(`Movie ${"cache" in saved ? "registration" : "transfer"} no longer matches its request`);
+  }
+
+  function registration<A,R>(saved: MovieRegistration | TvRegistration, release: (attempt:A) => R) {
+    return {
+      position:saved.attempt, key:saved.offer.key, infoHash:saved.cache.infoHash,
+      read(attempt:A) {
+        validate(saved);
+        return release(attempt);
+      },
+    };
+  }
+
+  function attachment<Args extends unknown[],D>(saved: MovieAttachment | TvAttachment, resume: (link:Bound,...args:Args) => D) {
+    const {attempt:position,downloadId,shared} = saved;
+    const {location,manifest:metadata,offerKey:key} = "source" in saved ? saved.source :
+      {location:saved.location,manifest:saved.metadata,offerKey:saved.offer.key};
+    const {infoHash} = metadata;
+    return {
+      position,key,infoHash,
+      async read(...args:Args) {
+        validate(saved);
+        const link = await restoreDownload({...transfer,client:services.client,downloadId,shared,location,infoHash,linked});
+        return resume({...link,metadata},...args);
+      },
+    };
   }
 
   async function register<R extends Descriptor[2]>(release:R, {prefix,attempt}:Position,
@@ -256,7 +256,7 @@ function videoTransfer(run: MovieRun | TvRun, input: {
         emit(`${attempt}:disk-space`, "replacing", failure.detail);
     });
   }
-  return { layout, transfer, register, restore };
+  return { layout, transfer, register, registration, attachment };
 }
 
 async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<ReleaseOffer,"key"|"title">},

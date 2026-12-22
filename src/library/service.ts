@@ -11,6 +11,7 @@ import type { BookTorrentsRepo } from "../media/book-torrents";
 import type { SettingsStore } from "../db/settings-store";
 import type { DownloadDescriptor, DownloadStep, Registration } from "../media/transfer-manager";
 import type { attached } from "../media/book-ranking";
+import { fingerprint } from "../media/ranking";
 import type { RejectedRelease } from "@podible/engine/acquisition";
 import type { prepareBookDownload, BookTorrentBinding } from "../media/book-torrents";
 import type { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
@@ -74,14 +75,7 @@ type SearchRequest = {
   media: MediaType;
 };
 
-type SnatchPart = {
-  provider: string;
-  providerGuid?: string | null;
-  title: string;
-  url: string;
-  infoHash?: string | null;
-  sizeBytes?: number | null;
-};
+type CopyEvidence = { selected: TorznabResult; alternatives: TorznabResult[]; inboxId?:number };
 
 type SnatchGroupRequest = {
   bookId: number;
@@ -94,14 +88,12 @@ type SnatchGroupRequest = {
     selectionNote?: string | null;
     language?: string | null;
   };
-  parts: SnatchPart[];
+  parts: CopyEvidence[];
 };
 
-type CopyEvidence = { selected: TorznabResult; alternatives: TorznabResult[] };
-
-export function snatchPart({provider,guid,title,url,infoHash,sizeBytes}: Omit<SnatchPart,"providerGuid"> & {guid?:string|null}):SnatchPart {
-  return {provider,providerGuid:guid ?? null,title,url,infoHash:infoHash ?? null,
-    sizeBytes:Number.isFinite(sizeBytes) ? sizeBytes : null};
+export function bookCopyKey(selected:TorznabResult, alternatives:TorznabResult[], inboxId?:number, url=selected.url) {
+  const {provider,guid,title,mediaType,sizeBytes,infoHash} = selected;
+  return fingerprint([provider,guid,title,mediaType,sizeBytes,infoHash,url,inboxId,alternatives]);
 }
 
 type SnatchResult = { release: ReleaseRow; jobId: number | null; idempotent: boolean; conflict?: "other-edition" };
@@ -129,9 +121,7 @@ type SnatchRuntimeOptions = {
   preferAgentImport?: boolean;
   assertActive?: () => void;
   operationKey: string;
-  /** Internal server search evidence only; never exposed on snatch RPC inputs. */
-  selectedCopiesByPart: CopyEvidence[];
-  feedReleaseIdsByPart?: number[];
+  approved: readonly string[];
 };
 
 const selectionResultSchema = z.object({
@@ -188,9 +178,8 @@ function isMagnet(url: string): boolean {
   return url.trim().toLowerCase().startsWith("magnet:?");
 }
 
-function resolveInfoHash(explicitHash?: string | null): string | null {
-  if (!explicitHash) return null;
-  return normalizeInfoHash(explicitHash);
+function torrentIdentity({provider,guid,url,infoHash}:TorznabResult) {
+  return {provider,providerGuid:guid?.trim() || null,url,infoHash:infoHash ? normalizeInfoHash(infoHash) : null};
 }
 
 // A withdrawn request can leave a committed file with no active writer.
@@ -248,8 +237,8 @@ export function retainManualChoice(repo:Pick<SettingsStore,"setJsonState">, book
   });
 }
 
-function selectedOffers(runtime: SnatchRuntimeOptions) {
-  return runtime.selectedCopiesByPart.map(({selected}) => releaseOfferFromResult(selected).key);
+function selectedOffers(request: SnatchGroupRequest) {
+  return request.parts.map(({selected}) => releaseOfferFromResult(selected).key);
 }
 
 function bookGrant(repo:Pick<RegistrationReads,"acquisitionParts">, runtime:SnatchRuntimeOptions, job:JobRow, release:ReleaseRow,
@@ -271,22 +260,21 @@ function bookRegistration(repo:RegistrationReads, request:SnatchGroupRequest, ru
   if (!job || job.type !== bookJobs.acquire || (job.status !== "running" && job.status !== "queued") ||
       job.book_id !== request.bookId) throw new Error("Ordered choice changed");
   return orderedRegistration<SnatchResult>({
-    writer,offers:selectedOffers(runtime),
+    writer,offers:selectedOffers(request),
     read() {
       const choice = choices.get(choiceId);
       return choice?.version === choiceId ? choice : null;
     },
     receipt:result => ({...choices.transferReceipt("book:"+result.release.id,result.release.info_hash),writer:result.jobId}),
     restore(index,key,transfer) {
-      const part = request.parts[index]!;
-      const selected = releaseOfferFromResult(runtime.selectedCopiesByPart[index]!.selected);
+      const selected = releaseOfferFromResult(request.parts[index]!.selected);
       const release = repo.bookReleases.get(Number(key.slice(5)));
       const source = release && bookGrant(repo,runtime,job,release,Number(choiceId.slice(5)),index);
       const pinned = runtime.registration.restore(index,selected);
       if (!release || release.book_id !== request.bookId || release.media_type !== request.mediaType ||
           release.status === "cancelled" || release.status === "failed" ||
           source?.transfer !== transfer ||
-          (part.infoHash && resolveInfoHash(part.infoHash) !== release.info_hash) ||
+          (selected.infoHash && normalizeInfoHash(selected.infoHash) !== release.info_hash) ||
           (pinned && pinned.metadata.infoHash !== release.info_hash))
         throw new Error("Submitted book part changed ownership");
       repo.releaseHealth.assertEligible(selected.key,release.info_hash);
@@ -299,7 +287,7 @@ function bookRegistration(repo:RegistrationReads, request:SnatchGroupRequest, ru
 function returningEdition(repo: ReturningEditionReads, request: SnatchGroupRequest, runtime: SnatchRuntimeOptions) {
   const { bookId, mediaType, parts } = request;
   const choices = repo.acquisitionParts;
-  const offers = selectedOffers(runtime);
+  const offers = selectedOffers(request);
   const choice = choices.match(mediaType+":"+bookId,offers);
   if (!choice?.owner || choice.owner === runtime.registration.writerId || choice.slots[0]?.writer !== choice.owner) return;
   const job = repo.getJob(choice.owner);
@@ -316,11 +304,11 @@ function returningEdition(repo: ReturningEditionReads, request: SnatchGroupReque
   const matched: (ReleaseRow | { id: undefined; info_hash: string })[] = [];
   const evidence: PartEvidence[] = [];
   let id: number | undefined;
-  for (const [index, part] of parts.entries()) {
+  for (const [index, {selected}] of parts.entries()) {
     const offer = offers[index]!;
-    const hash = resolveInfoHash(part.infoHash);
+    const {infoHash:hash,provider,providerGuid,url} = torrentIdentity(selected);
     const candidates = releases.filter(row => hash ? row.info_hash === hash :
-      row.provider === part.provider && (part.providerGuid ? row.provider_guid === part.providerGuid : row.url === part.url));
+      row.provider === provider && (providerGuid ? row.provider_guid === providerGuid : row.url === url));
     if (candidates.length > 1) return;
     const release = candidates[0];
     const writer = choice.slots[index]?.writer;
@@ -366,18 +354,16 @@ async function verifyReturningParts(repo: Pick<RegistrationReads,"releaseHealth"
   edition: NonNullable<ReturnType<typeof returningEdition>>) {
   const verified = [];
   let pending = false;
-  for (const [index, part] of request.parts.entries()) {
+  for (const [index, {selected}] of request.parts.entries()) {
     runtime.assertActive?.();
     runtime.assertWanted?.();
     const release = edition.parts[index]!;
-    const selected = runtime.selectedCopiesByPart[index]?.selected;
-    if (!selected || isMagnet(part.url)) throw new Error("Missing returning book offer");
     const offer = releaseOfferFromResult(selected);
     repo.releaseHealth.assertEligible(offer.key, release.info_hash);
     // No later part can have a checkpoint beyond an unresolved registration.
     const pinned = pending ? undefined : runtime.registration.restore(index, offer);
     if (pinned && (release.id === undefined || release.status === "cancelled")) pending = true;
-    const source = pinned ?? await downloads.descriptor(part, { revalidate: true });
+    const source = pinned ?? await downloads.descriptor(torrentIdentity(selected), { revalidate: true });
     if (source.metadata.infoHash !== release.info_hash) throw new Error("Returning book part changed identity");
     verified.push({ releaseId: release.id, source });
   }
@@ -394,7 +380,7 @@ export async function planSnatchGroup(
     bind(releases:Pick<ReleaseRow,"id"|"book_id"|"info_hash">[]):BookAttachment | "done";
     reject(failed:{conflict?:SnatchResult["conflict"];release:Pick<ReleaseRow,"info_hash">}):RejectedRelease;
   }
-): Promise<Registration<SnatchPart,SnatchResult,BookAttachment>> {
+): Promise<Registration<CopyEvidence,SnatchResult,BookAttachment>> {
   const writerId = runtime.registration.writerId;
   const acquisition = repo.getJob(writerId);
   if (!acquisition || acquisition.type !== bookJobs.acquire || acquisition.book_id !== request.bookId ||
@@ -402,7 +388,14 @@ export async function planSnatchGroup(
   if (request.parts.length === 0) {
     throw new Error("At least one release is required");
   }
-  if (runtime.selectedCopiesByPart.length !== request.parts.length) throw new Error("Missing selected book offers");
+  // Check the entire ordered approval before reserving an edition or submitting a prefix.
+  if (runtime.approved.length !== request.parts.length) throw new Error("Missing selected book offers");
+  for (const [index,{selected,alternatives,inboxId}] of request.parts.entries()) {
+    if (selected.mediaType !== request.mediaType || alternatives.some(copy => copy.mediaType !== request.mediaType) ||
+        bookCopyKey(selected,alternatives,inboxId) !== runtime.approved[index])
+      throw new Error("Book copy evidence does not belong to the selected release");
+    if (isMagnet(selected.url)) throw new Error("Magnet URLs are not supported for snatch; provide a .torrent URL");
+  }
   if (!repo.catalog.getBookRow(request.bookId)) throw new Error(`Book ${request.bookId} not found`);
   const {sequenceInManifestation:sequence,manifestationId:selected} = request;
   if (sequence != null && (!Number.isInteger(sequence) || sequence < 0))
@@ -410,7 +403,7 @@ export async function planSnatchGroup(
   if (selected == null && sequence) throw new Error("A new book edition must start at the first part");
   const language =
     normalizeLanguageCode(request.manifestation.language) ??
-    inferLanguageFromReleaseTitles(request.parts.map((part) => part.title));
+    inferLanguageFromReleaseTitles(request.parts.map(({selected}) => selected.title));
   const initial = runtime.audioEditionRequestId === undefined && !runtime.bookUpgrade && !runtime.bookRepair;
   const returning = initial && request.parts.length > 1 && selected == null
     ? repo.transaction(() => returningEdition(repo, request, runtime)) : undefined;
@@ -449,7 +442,7 @@ export async function planSnatchGroup(
     const choices = repo.acquisitionParts;
     if (request.parts.length > 1) choices.start({
       id:"book:"+id,version:"book:"+id,owner:writerId,
-      offers:selectedOffers(runtime),
+      offers:selectedOffers(request),
     });
     return id;
   });
@@ -464,7 +457,8 @@ export async function planSnatchGroup(
   }
   const choices = repo.acquisitionParts;
   const {registration} = runtime;
-  async function registerPart(part:SnatchPart, selectionIndex:number, assertCurrent:()=>void):Promise<DownloadStep<SnatchResult>> {
+  async function registerPart(evidence:CopyEvidence, selectionIndex:number, assertCurrent:()=>void):Promise<DownloadStep<SnatchResult>> {
+    const {selected:part} = evidence;
     const returningPart = verified?.[selectionIndex];
     // A singleton can fill a later edition slot but always journals selection zero.
     const sequenceInManifestation = selected == null ? selectionIndex : sequence ?? 0;
@@ -474,18 +468,9 @@ export async function planSnatchGroup(
       if (!runtime.automatic && runtime.audioEditionRequestId === undefined)
         repo.retainManualChoice(releaseId,part.title);
     };
-    const evidence = runtime.selectedCopiesByPart[selectionIndex];
-    if (!evidence || evidence.selected.mediaType !== request.mediaType || evidence.selected.provider !== part.provider ||
-      evidence.selected.title !== part.title || (evidence.selected.guid?.trim() || null) !== (part.providerGuid?.trim() || null) ||
-      evidence.selected.url !== part.url || evidence.alternatives.some(copy => copy.mediaType !== request.mediaType))
-      throw new Error("Book copy evidence does not belong to the selected release");
-    if (isMagnet(part.url)) {
-      throw new Error("Magnet URLs are not supported for snatch; provide a .torrent URL");
-    }
-
-    const providerGuid = part.providerGuid?.trim() || null;
-    const explicitHash = resolveInfoHash(part.infoHash);
-    const offer = releaseOfferFromResult(evidence.selected);
+    const descriptor = torrentIdentity(part);
+    const {providerGuid,infoHash:explicitHash} = descriptor;
+    const offer = releaseOfferFromResult(part);
     repo.releaseHealth.assertEligible(offer.key, explicitHash ?? "");
     snatchLog(
       `[snatch] start book=${request.bookId} media=${request.mediaType} provider=${JSON.stringify(part.provider)} title=${JSON.stringify(part.title)} guid=${JSON.stringify(providerGuid)} explicit_hash=${JSON.stringify(explicitHash)} manifestation=${reserved ?? "pending"} sequence=${sequenceInManifestation}`
@@ -500,19 +485,11 @@ export async function planSnatchGroup(
     const restored = pinned ?? returningPart?.source;
     if (restored && explicitHash && restored.metadata.infoHash !== explicitHash)
       throw new Error("Indexer metainfo hash does not match its advertised identity");
-    const source = restored ?? await downloads.descriptor(
-      {
-        provider: part.provider,
-        providerGuid,
-        url: part.url,
-        infoHash: explicitHash
-      },
-      {
-        onLog: snatchLog,
-        // Reacquisition must still check mutable provider listings for changed content.
-        revalidate: existingByGuid !== null || !!knownHash,
-      }
-    );
+    const source = restored ?? await downloads.descriptor(descriptor, {
+      onLog: snatchLog,
+      // Reacquisition must still check mutable provider listings for changed content.
+      revalidate: existingByGuid !== null || !!knownHash,
+    });
     const {bytes:torrentBytes,metadata} = source;
     snatchLog(`[snatch] fetch_torrent ok bytes=${torrentBytes.byteLength} cache_hit=${restored || !("cacheHit" in source) ? true : source.cacheHit}`);
     assertWanted();
@@ -617,7 +594,7 @@ export async function planSnatchGroup(
       });
       retain(release.id);
       repo.bookTorrents.attach(derivedHash, release.id);
-      repo.recordPick(runtime.feedReleaseIdsByPart?.[selectionIndex],reason);
+      repo.recordPick(evidence.inboxId,reason);
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, release, evidence);
 
       const destination = {
@@ -681,10 +658,10 @@ export async function planSnatchGroup(
           if (joined) {
             for (const [index,{release}] of results.entries()) {
               repo.authorizeDownload(joined,release.id);
-              retainBookSelectedCopies(repo,release,runtime.selectedCopiesByPart[index]!);
+              retainBookSelectedCopies(repo,release,request.parts[index]!);
             }
             const releaseIds = results.map(result => result.release.id);
-            repo.retainManualChoice(releaseIds.at(-1)!,request.parts.at(-1)!.title,
+            repo.retainManualChoice(releaseIds.at(-1)!,request.parts.at(-1)!.selected.title,
               {writerJobId:joined,releaseIds});
           }
           return runtime.bind(results.filter(row=>row.jobId === writerId)
