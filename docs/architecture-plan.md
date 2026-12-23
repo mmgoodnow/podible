@@ -2,9 +2,12 @@
 
 Make the shared media engine responsible for shared behavior. Keep one self-hosted service. Replace replay with small, explicit operations in the application database, without sacrificing crash recovery or seeding obligations.
 
-**Current:** The [application acceptance contract](application-architecture.md)
-sets the next six phases against `520b5ff3`. Existing lifecycle results remain
-safeguards, not proof of application progress.
+**Current plan: [Replace the workflow, not its wrapper](engine-adoption.md).**
+Start there for scope, deletion order, release gates and proof on Cyprus.
+The [product requirements](lifecycle-requirements.md) and
+[application checks](application-architecture.md) remain regression guards.
+The implementation plans and progress estimates below are historical, not
+evidence that the new engine is in use.
 
 ## Data access: give each caller only what it needs
 
@@ -59,7 +62,7 @@ stale-worker cases, and exercise the lifecycle scenarios on the real stores.
 Changing a dependency contract must not change which item gets downloaded,
 published or retired.
 
-## Active decision: replace the family-specific lifecycle
+## Previous decision: replace the family-specific lifecycle
 
 The previous plan shared a loop but left three different stores and several
 independent definitions of demand. **That is not consolidation.** This decision
