@@ -17,6 +17,9 @@ Each numbered line is an observable acceptance scenario, not a proposed
 class or a claim that it passes. Apply it to every supported family where
 the situation can arise. Exceptions need a product reason, not a precedent.
 The 51 outcomes reproduce the [reviewed requirements](../scripts/history/requirements.json).
+The [engine contract](engine-contract/README.md) explains F02's automatic
+audiobook extensions and S02's prompt episode downloads. Both still need
+the [production-path evidence](engine-acceptance.md) for those changes.
 
 ## Who wants what?
 
@@ -31,7 +34,7 @@ The 51 outcomes reproduce the [reviewed requirements](../scripts/history/require
 ## What counts as the right copy?
 
 - F01. Treat every copy someone wants to keep separately as its own item under the same work. Audio and ebook are independent. A GraphicAudio adaptation, a particular narrator or another language can be requested alongside the existing recording. Never silently substitute one for another.
-- F02. One edition can require several ordered parts from several transfers. Present the complete reviewed sequence once, never a partial audiobook or a mixture of performances. One failed part must not start competing replacements.
+- F02. Present one ordered audiobook from a single compatible recording, even across transfers. When the end is unknown, allow playback from part 1 through the highest known part if every part is verified. Never publish a known gap or omit a known ending. While the item is wanted, automatically acquire newly discovered missing parts. Keep the current copy playable until its gap-free extension is verified, preserving progress and avoiding duplicate downloads and notices. One failed part must not start competing replacements.
 - F03. Use the same item model for movies. A request for an additional 4K copy leaves the normal 1080p copy in place. A separately requested cut also stays distinct. A better encode of the same requested copy is an upgrade, not another item. Apply quality preferences separately to each.
 - F04. Honor exact seasons, episodes, specials, numbering and air dates. Upcoming episodes wait and become eligible without another request. No accidental whole-series request or widening of consent.
 - F05. A pack can contain several episodes, and one file can hold more than one episode. Mark only complete, requested episodes ready. Keep looking for any missing ones. Don’t split or delete a file that another episode still needs.
@@ -40,7 +43,7 @@ The 51 outcomes reproduce the [reviewed requirements](../scripts/history/require
 ## Finding and choosing releases
 
 - S01. Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.
-- S02. The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected.
+- S02. The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.
 - S03. If the actual media files already meet the request, use them instead of downloading them again. A better release may still qualify as an upgrade. An RSS miss doesn’t trigger a full search. After download, use saved alternatives for cross-seeding without searching again.
 - S04. First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.
 - S05. If you pick a specific release or recording and Podible can’t use it, it should tell you why instead of silently picking another. For automatic requests, try a limited number of alternatives. Remember failed attempts after restart and explain why the search stopped.

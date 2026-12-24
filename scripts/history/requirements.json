@@ -114,8 +114,8 @@
   {
     "id": "F02",
     "title": "Assemble one edition",
-    "requirement": "One edition can require several ordered parts from several transfers. Present the complete reviewed sequence once, never a partial audiobook or a mixture of performances. One failed part must not start competing replacements.",
-    "remaining": "",
+    "requirement": "Present one ordered audiobook from a single compatible recording, even across transfers. When the end is unknown, allow playback from part 1 through the highest known part if every part is verified. Never publish a known gap or omit a known ending. While the item is wanted, automatically acquire newly discovered missing parts. Keep the current copy playable until its gap-free extension is verified, preserving progress and avoiding duplicate downloads and notices. One failed part must not start competing replacements.",
+    "remaining": "Exercise gap-free playback with an unknown end and automatic extension after later discovery through the shared production path, including a gap, restart and duplicate result.",
     "checks": [
       "integration/library-inventory.test.ts#multipart books require every part, but a complete alternative keeps the title available",
       "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives",
@@ -189,8 +189,8 @@
   {
     "id": "S02",
     "title": "Recognize repeat offers",
-    "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected.",
-    "remaining": "",
+    "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
+    "remaining": "Demonstrate prompt push and RSS handling for an eligible episode with another release and optional assistance still pending. Check repeat delivery and record receipt-to-client latency.",
     "checks": [
       "integration/album-lifecycle.test.ts#registered recent offers publish missing demand after an empty search without rediscovery",
       "integration/album-lifecycle.test.ts#registered recent retry follows the surviving shared item after requester withdrawal and restart",

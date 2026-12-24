@@ -169,7 +169,7 @@ function parallel({ table, fields, verb }: Write) {
       && /\b(?:status|state|state_json|stage|lease)\b/.test(fields) && !table.endsWith("_events"));
 }
 
-export async function audit(files: Sources) {
+export async function inspectWrites(files: Sources) {
   const fs = createVirtualFileSystem({
     ...Object.fromEntries([...files].map(([path, source]) => ["/audit/" + path, source])),
     // The virtual tree has no node_modules. Retain explicit row types, e.g.
@@ -183,7 +183,11 @@ export async function audit(files: Sources) {
       paths: { "@podible/*": ["./packages/*"] } } }),
   });
   const api = new API({ cwd: "/audit", fs });
-  const { result: all, guards } = await writes(files, api).finally(() => api.close());
+  return writes(files, api).finally(() => api.close());
+}
+
+export async function audit(files: Sources) {
+  const { result: all, guards } = await inspectWrites(files);
   // A one-to-one catalog extension keyed by the canonical item is different
   // from deciding membership in a request, acquisition or version.
   const extensions = new Set<string>();

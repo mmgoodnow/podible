@@ -1,9 +1,10 @@
 # Replace the workflow, not its wrapper
 
-**Proposed, not started.** Baseline: `055561a4`. This is the execution plan
-for replacing Podible's media lifecycle. It does not authorize a deployment.
-Keep one service, SQLite and statically linked workspaces. Rewrite the part
-that decides what happens next, not the whole application.
+**Stage 0B is ready for review.** The [approved contract](engine-contract/README.md)
+defines the interfaces. The [acceptance plan](engine-acceptance.md) describes
+how to prove adoption. The runtime replacement and deployment remain pending.
+Keep one service, SQLite and statically linked workspaces. The measurement
+baseline is `055561a4`.
 
 **First proof: run without the old code.** Remove the book, video and
 ordered workflows from a disposable integration tree. With those files absent,
@@ -19,17 +20,14 @@ The last rewrite really did share storage, leases, observation and much of
 the retry loop. But we tested whether families went **through** one loop,
 not whether that loop could **run without their workflows**.
 
-Today [bindings](../src/worker/bindings/families.ts) select four projections:
-book, movie, TV and ordered. [The shared worker](../src/worker/acquisition.ts)
-receives an object containing functions for review, transfers, failure,
-checkpoints and more. [Book selection](../src/worker/book-selection.ts) can
-save attempts and decide what to retry. [Video selection](../src/worker/video-selection.ts)
-prepares its own pack decisions. The [test family's path](../src/worker/ordered-input.ts)
-assembles a different set of functions. Calling these objects evidence
-does not make them data. A synthetic fourth family using its own path proves
-very little about the first three.
+Today the [worker bindings](engine-entry-points.md) select four projections
+for books, movies, TV and ordered items. The shared worker receives an object
+containing functions for review, transfers, failure and checkpoints. Book
+selection can save attempts and decide what to retry. Video selection makes
+its own pack decisions. The test family assembles yet another set of functions.
+Passing that test says little about the other three families.
 
-The new test: **after interpretation, unplug the family**. Given the saved
+**After interpretation, unplug the family.** Given the saved
 facts and the same subsequent observations, a fresh process without any
 family code must make the same lifecycle decisions. If new, uninterpreted
 evidence arrives, it can ask for a reading, not for a workflow to resume.
@@ -37,53 +35,77 @@ evidence arrives, it can ask for a reading, not for a workflow to resume.
 ## What replaces it
 
 ```text
-Requests, Seerr, search, feeds, rescan, manual import, recovery
-              | authenticated commands and observations
-              v
-     Catalog + inventory --> family.read --> facts or uncertainty
-                                                |
-                      optional model opinion -->| validate
-                                                v
-           saved facts + current policy + event
-                           |
-                  ONE decision engine
-                           |
-            state changes + commands + reasons
-                           |
-         SQLite transaction -> worker -> one external action
-                  ^                            |
-                  +-------- observation -------+
+   host keeps the catalog, discovery history and file observations
+                  |                              |
+           readListings(batch)           readFiles(one release)
+                  |                              |
+          prospects and leads             ordered file bundles
+                  +--------------+---------------+
+                                 |
+                saved readings + policy + event
+                                 |
+               step → changes, intents, wakes, reasons
+                                 |
+                      apply → next state
+                                 |
+                 SQLite commit → host executes one intent
+                                 |
+                         observation → step
 ```
 
-**Family:** each of the four formats supplies property declarations, default
-quality profiles and one pure `read(catalog, manifest)` method. The catalog
-describes the work and its independently requestable items. The manifest
-describes one offered inventory. A reading maps items to file indexes,
-order, part counts, edition facts and quality tags, or explains uncertainty.
-For example, TV can recognize that one file contains two episodes. It cannot
-choose whether to buy the pack, start a transfer or mark either episode ready.
-No credentials, clocks, I/O, callbacks inside data, database handles or
-family-specific executable policy. Validate at runtime, not just in TypeScript.
+### What families interpret
 
-**Engine:** a deterministic step takes a bounded slice of persisted state
-and an event; it returns changes, commands and reasons. It owns demand,
-eligibility, ranking, selecting a set of offers, reuse, retries, waking,
-activation, repair and retirement. A request for another cut or narrator
-creates a distinct item; a new quality preference re-ranks saved facts.
-Initial acquisition, upgrade and repair differ in what they must improve
-or replace, not which program runs. Cross-seeding uses the same inventories
-and transfers, but cannot replace the active edition.
+Register four formats across the book, movie and TV families.
+Supply field declarations, default profiles and two pure methods. Give
+`readListings` neighboring titles and their query history before filtering
+by title. Preserve every row, including leads that claim no coverage.
+Give `readFiles` one declared or observed file list, the catalog and any
+relevant title context. Return every supported bundle, unresolved possibility
+and precisely scoped conflict. Preserve alternatives even if current policy
+would reject them. Keep ranking, credentials, callbacks and I/O out of both
+methods. Validate their outputs against closed data schemas at runtime.
 
-**Host:** authenticate, translate catalog records and provider results,
-load settings, execute one command and report the result. Integrations can
-know the protocol, not the next lifecycle step. One publisher might prove
-an exact Plex path and another a playable reader asset. Neither decides
-when to retry, replace or notify. Keep chapter analysis, transcripts,
-podcast feeds, streaming, reader progress, covers and SMTP outside the
-engine. They consume stable version IDs and events. Chapters and thumbnails
-do not delay availability; SMTP failure cannot restart acquisition.
+### What the catalog preserves
 
-**Storage:** keep the shared work, item, demand, acquisition, origin,
+Attach names to a work, run or edition. Keep each provider's
+number table and revision. Map labels to stable subjects, including those
+outside current demand. Allow multiple readings of a number and intersect
+independent labels for one episode. Preserve disagreements and distinguish
+explicit ranges. A TV installation can use cached public mappings and an
+aired roster without a local Sonarr instance.
+
+### What the engine decides
+
+One pure `step` takes a bounded projection of saved facts and
+a timestamped event. It returns guarded changes, individual effect intents,
+wakes and reasons. `apply` folds that decision without rereading media.
+Rank compatible sets by authorized coverage, current policy and work saved.
+Count distinct positions and distinct transfers separately. Choose one
+release to inspect, reconsider on contradiction and preserve useful partial
+progress. A listing never establishes verified coverage. Allow a verified
+audiobook from part 1 through every known part to play when its end is
+unknown. Persist the known extent separately from the playable version.
+New evidence of more parts for a wanted recording triggers automatic
+acquisition of missing positions. Preserve playback and progress until
+the gap-free extension is verified at the destination. Recheck demand,
+ownership and the current winner before costly or irreversible actions.
+An exact authorized defect report can confirm that mapping for automatic
+repair. Run deterministic checks eagerly for every copy.
+
+### What the host executes
+
+Authenticate, build revisioned catalog and evidence inputs, load
+settings, persist decisions atomically, execute one action and report the
+outcome. A read or optional model call is an explicit intent. The reader
+and model have no authority to issue effects. A publisher proves access to
+the exact selected files. The engine decides when to retry, switch or notify.
+Expose client progress through a separate authorized view. Persist lifecycle
+milestones and schedule explicit recovery polls. Keep playback, chapters,
+transcripts, listener feeds, thumbnails and SMTP delivery outside selection.
+
+### What storage preserves
+
+Keep the shared work, item, demand, acquisition, origin,
 transfer, file, version and publication relationships. An acquisition can
 use several transfers; a transfer can serve many items; several versions
 can reference the same file. Keep each relationship explicit. Extend the
@@ -104,16 +126,16 @@ SDK. Check resolved imports, including relative paths and re-exports.
 
 ### 0. Freeze the test before changing the answer
 
-Bring the standalone prototype's contract, examples and public book replay
-into the repo as a pinned reference. Keep private samples out of Git. Identify
-the specific reducer, reader and ranking code to promote, and the lab-only
-host, test providers and single-writer assumptions to discard. Do not ship
-a second copy of the engine. Capture the baseline from the checked-out
-commit, not a moving dashboard or a chat transcript.
+Use the pinned [contract and examples](engine-contract/README.md) and the
+[acceptance plan](engine-acceptance.md). Keep private samples out of Git.
+Preserve the public book replay as a reference. Identify the specific
+reducer, reader and ranking code to promote, and the lab-only host, test
+providers and single-writer assumptions to discard. Do not ship a second
+copy of the engine. Capture the baseline from the checked-out commit.
 
-For every entry in [job policy](../src/job-types.ts), every request route
-and every writer of lifecycle state, record its current owner and disposition:
-new command, observation, non-lifecycle service or delete. Include feeds,
+Keep the [entry point and writer map](engine-entry-points.md) up to date.
+Each current job, route and writer needs a named owner and a disposition
+as a command, observation, independent service or removal. Include feeds,
 local imports, failure reports, periodic maintenance and admin retries.
 An unclassified entry blocks the switch. Preserve public clients and
 authorization, not old internal job names.
@@ -144,7 +166,7 @@ replacement code that would otherwise go live on push.
 | `src/worker/bindings/{books,video,ordered,families}.ts` as workflow factories, `Projection`, executable `Intent` and callback-based `AcquisitionPlan` | One static format registry, one dispatcher and narrow effect clients |
 | Family-specific matching passes, attempt ledgers, recovery and cleanup decisions elsewhere in the graph | Catalog ingestion, destination-specific evidence and shared storage primitives |
 
-Remove the old control flow inside [the engine itself](../packages/engine/acquisition.ts)
+Remove the old control flow inside `packages/engine/acquisition.ts`
 too. Port a useful invariant once, not the old program under a new name.
 An import error in a consumer is not permission to recreate a compatibility
 facade. Prove the first demonstration on real SQLite and temporary files,
@@ -158,7 +180,7 @@ reverses the preference between two eligible copies. Keep both raw offers,
 the same saved readings and a recording of the commands. All four formats
 must switch winners without invoking a reader, model or family hook again.
 Change the selected copy to a known bad one: all four must refuse it even
-if a model recommends it. Make CI fail if a provider preselects the winner.
+if a model hint supports it. Make CI fail if a provider preselects the winner.
 
 ### 2. Make the difficult cases the design test
 
@@ -166,20 +188,29 @@ Run these through that same entry point, not through a parallel harness.
 
 | Pressure test | Required result |
 | --- | --- |
-| An audiobook in three transfers; a separate ebook and requested dramatization | One ordered complete recording, no mixed performance, independent availability and no competing replacements |
+| An audiobook in three transfers; a separate ebook and requested dramatization | One ordered recording with no known gaps, no mixed performance, independent availability and no competing replacements |
 | Two viewers request overlapping episodes; one pack contains a double episode and misses another | Share covered files, seek only missing episodes, never pause another viewer's pack |
 | Regular and 4K movies; two upgrades race an old copy | Keep both requested items, compare against the latest winner, switch only after exact verification |
-| Search, RSS, existing files and saved alternatives describe the same content | One identity with provenance, one inspection decision per evidence revision; reuse alternatives without searching again |
+| Search, RSS, existing files and saved alternatives describe the same content | Preserve source identities and query provenance. Reuse exact bindings and saved alternatives without searching again |
 | Reverse a batch or restart midway through it | Equivalent offers do not change the chosen transfer set for the same facts; prefer one sufficient transfer over redundant ones. Explain any real tradeoff |
-| Seed-only reuse, lost add reply, device pressure and new demand during cleanup | Reconcile first; never repair into shared data or eagerly rehash it. Honor actual tracker obligations and check owners again before removal |
+| A part-specific anime name, paired episode numbers, two conflicting series maps and a sample | Keep aliases scoped, intersect independent labels, withhold ambiguous matches and exclude extras even with a confident model hint |
+| A five-part pack, five individual releases, a duplicate and a run with no stated end | Count positions separately from transfers. Preserve unknown endings and known gaps. Publish verified parts 1 through the highest supported position when the end is unknown. Hold known gaps and missing endings |
+| A matching part 4 surfaces after 1–3 were published, or 5 appears before 4 | Acquire only the missing parts, keep the earlier recording playable and extend it once without duplicate notices or loss of progress |
+| An eligible episode arrives while additional feed results and optional model work are pending | Start checks on receipt, then dispatch the eligible add without waiting for a batch. Measure first receipt to client acceptance and prevent duplicate adds on redelivery |
+| An opaque anthology title, a misleading first hit and a saved second hit | Inspect one release at a time, retain the fallback and charge attempts to the same acquisition |
+| A report against an old copy or one part of the current copy | Keep a newer fix. For the current version repair only the affected mapping and retain compatible parts |
+| Cross-seeding, lost add reply, device pressure and new demand during cleanup | Reconcile first; never repair into shared data or eagerly rehash it. Honor actual tracker obligations and check owners again before removal |
 | Add a test-only family between existing registrations | Only declarations, a reader, test catalog and provider data change. No new central case, job, persistence writer, policy callback or worker |
 
-Model assistance is an **evidence command**, not a second planner. Try
-deterministic interpretation first. For uncertainty, send readable, bounded
-metadata via the configured provider; validate returned indexes, exact
-identity, coverage and order. A contradiction or unresolved ambiguity goes
-to review. The model cannot choose the next action. Record evidence revision,
-model and prompt version. A profile change alone does not repeat inference.
+Model assistance is optional. Always save a deterministic reading. With
+assistance enabled, a bounded batch can receive one call even when local
+rules find no uncertainty. A hint can cite spans, a supplied title group,
+a number table, an edition relationship or a property. Bind it to the exact
+evidence, catalog, reader, schema, model and prompt revisions. Run the same
+pure method again with validated hints. Preserve independent conflicts and
+alternatives. An invalid, stale or missing reply leaves the baseline usable.
+Unresolved mappings can wait for new evidence or yield to the next lead.
+A profile change alone needs no new inference.
 
 Keep the real failures in the gate: three numbered M4B sets where the largest
 file alone was recorded; a story confused with another author's similarly
@@ -206,7 +237,7 @@ retries and the absence of duplicate effects, not just journal entries.
 
 Move feed matching, recovery, reuse, eviction and publication reads onto the
 same facts. Delete superseded writers, payloads, stages and shims. Update
-the [existing surface guard](../test/architecture/application-surface.test.ts)
+the existing surface guard in `test/architecture/application-surface.test.ts`
 with an explicit old-job-to-new-event mapping and conversion tests, not a
 smaller expected count. Preserve historical activity without dispatching
 obsolete payloads.
