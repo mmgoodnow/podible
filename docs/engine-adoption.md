@@ -7,6 +7,9 @@ how to prove adoption. The [Stage 1 demonstration](engine-stage-1.md),
 [Stage 2B discovery results](engine-stage-2b.md) and
 [Stage 2C discovery decisions](engine-stage-2c.md) are isolated for review.
 Wider integration and deployment remain pending.
+The [clean-sheet design for review](library-engine-proposal.md) explores
+replacing the job-based decision history after 2C. It leaves the approved
+product requirements and release gates in force.
 Keep one service, SQLite and statically linked workspaces. The measurement
 baseline is `055561a4`.
 
