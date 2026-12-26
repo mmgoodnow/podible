@@ -1,13 +1,12 @@
 import type { JobStore } from "../db/job-store";
 import type { JobName } from "../job-types";
-import type { Intent } from "./acquisition-types";
 import type { Admission } from "./operation-admission";
 import { consumeSelection } from "./job-operation";
 import type { AcquisitionKind, BaseTurn, JobResult, Turn } from "./turn";
 
 export { methods } from "@podible/application/capabilities";
 
-type Result<K extends JobName> = K extends AcquisitionKind ? Intent | null : JobResult;
+type Result<K extends JobName> = JobResult;
 type Task<D, I, R> = (dependencies: D, input: I) => R | Promise<R>;
 
 // Keep the evidence reader paired with its exact argument types, even when

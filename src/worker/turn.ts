@@ -3,7 +3,6 @@ import type { JobRow } from "../app-types";
 import type { SyncTransactionCallback } from "../db-transaction";
 import type { JobName, MachineJob, jobPolicy } from "../job-types";
 import type { FeedDecisions } from "../media/feed-decisions";
-import type { AcquisitionProgress } from "./acquisition-types";
 import type { maintenanceReceipts } from "./maintenance-operation";
 
 export type AcquisitionKind = Exclude<MachineJob, "chapter_analysis" | "torrent_reuse_backfill">;
@@ -33,7 +32,7 @@ export type BaseTurn = {
 export type Turn<K extends JobName = JobName> = BaseTurn & (
   K extends HandlerKind ? { feedDecisions: FeedDecisions; syncReceipts: Receipts; deferProvider(ms: number): never }
   : K extends MaintenanceKind ? { maintenance: ReturnType<typeof maintenanceReceipts> }
-  : K extends AcquisitionKind ? AcquisitionProgress & { copyReady(id: string): void } : {}
+  : {}
 );
 
 export type JobResult = "done" | Transition | (() => Transition);

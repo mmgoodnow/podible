@@ -9,7 +9,7 @@ import { INDEXER_RETRY_MS, IndexerError, indexerFailure, type IndexerFailure } f
 type DiscoveryEntry = { discovery: ProwlarrDiscovery; failure?: IndexerFailure; until?: number };
 const discoveries = new Map<string, DiscoveryEntry>();
 
-function endpointIdentity(value: string): string | null {
+export function endpointIdentity(value: string): string | null {
   try {
     const url = new URL(value);
     return url.origin + url.pathname.replace(/\/+$/, "").replace(/\/api$/, "");

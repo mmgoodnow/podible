@@ -1,0 +1,208 @@
+import type { Database } from "bun:sqlite";
+import { lstatSync, realpathSync } from "node:fs";
+import { link } from "node:fs/promises";
+import path from "node:path";
+import type { AppSettings } from "@podible/application/settings-schema";
+import { sql, typedAll, typedGet } from "@podible/database";
+import type { File, Version } from "@podible/engine/values/engine";
+import { fingerprint } from "@podible/lifecycle/rankings";
+import { InventoryStore } from "@podible/lifecycle/store";
+import { movieLink } from "@podible/movies/plex";
+import { tvdbAiredNumber, tvLink } from "@podible/tv/plex";
+import { isVideoExtension } from "@podible/video/containers";
+import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
+import { stagePublication, promoteVideo, clearPublication } from "../../db/lifecycle/publications";
+import { recordMovieVersion, recordTvVersion } from "../../db/lifecycle/video-versions";
+import { claimManagedFile } from "../../media/file-inventory";
+import { initializeManagedContent, reconcileLibraryView } from "../../media/library-view";
+import { PlexMovieLibrary } from "../../media/plex-library";
+import { probeVideo } from "../../media/probe-video";
+import type { MovieLibrary } from "../../movies/publication";
+import { MovieRepo } from "../../movies/repo";
+import { withKeyedMutex } from "../../runtime/keyed-mutex";
+import { PlexTvLibrary } from "../../tv/plex";
+import type { TvLibrary } from "../../tv/publication";
+import { TvRepo } from "../../tv/repo";
+import type { LibraryRequest, Origin } from "./engine-request";
+import { sealTransfers } from "./engine-sources";
+
+export type VideoClients = { movie?: MovieLibrary; tv?: TvLibrary; probe?: typeof probeVideo };
+
+function objectFor(file: File) {
+  const extension = path.extname(file.pathRef).toLowerCase();
+  if (!isVideoExtension(extension)) throw Error("Unsupported video object");
+  const id = fingerprint([file.id, file.revision]);
+  return { id, relativePath: id + extension, sizeBytes: file.bytes };
+}
+
+function checkObject(source: File, object: string) {
+  const a = lstatSync(source.pathRef, { bigint: true }), b = lstatSync(object, { bigint: true });
+  if (!b.isFile() || a.dev !== b.dev || a.ino !== b.ino || b.size !== BigInt(source.bytes) ||
+      realpathSync(path.dirname(object)) !== path.dirname(object)) throw Error("Video object identity changed");
+}
+
+function privateVersion(db: Database, request: LibraryRequest, item: string) {
+  const rows = typedAll(db, sql<{ id: number; file: string }>`
+    SELECT k.id, f.file_id AS file FROM lifecycle_versions v
+    JOIN ${sql.table(request.movie ? "movie_version_keys" : "tv_version_keys")} k ON k.version_id=v.id
+    JOIN lifecycle_version_files f ON f.version_id=v.id
+    WHERE v.acquisition_id=${request.acquisition} AND f.item_id=${item}`);
+  if (rows.length > 1) throw Error("Ambiguous staged video");
+  return rows[0];
+}
+
+type Member = { item: string; file: File; origin: Origin };
+function stage(db: Database, request: LibraryRequest, files: (Member & { probe: VideoProbe })[], check: () => void) {
+  const prior = files.map(({item, file}) => {
+    const existing = privateVersion(db, request, item);
+    if (existing && existing.file !== "managed:" + objectFor(file).id) throw Error("Video membership changed");
+    return existing?.id;
+  });
+  if (new Set(prior).size !== 1) throw Error("Inconsistent video pack membership");
+  if (prior[0]) return prior[0];
+  const now = new Date().toISOString();
+  const facts = JSON.stringify(factsFromVideoProbe(files[0]!.probe, { identityVerified: true, cut: null, source: null, proper: null }));
+  const acquisition = Number(request.acquisition.split(":")[1]);
+  // One origin per transfer/release pair, one physical row per object.
+  // Multiple logical episodes may point to the same physical file.
+  const origins: Origin[] = [];
+  const objects: (ReturnType<typeof objectFor> & { episodeIds: number[]; part: number })[] = [];
+  for (const { file, probe, item, origin } of files) {
+    if (origin.acquisition !== request.acquisition) throw Error("Unexpected video source");
+    let part = origins.findIndex(o => o.transfer === origin.transfer && o.release === origin.release);
+    if (part < 0) part = origins.push(origin) - 1;
+    const object = objectFor(file);
+    let member = objects.find(m => m.id === object.id);
+    if (!member) {
+      claimManagedFile(db, { ...object, probe }, now, JSON.stringify);
+      member = { ...object, episodeIds: [], part };
+      objects.push(member);
+    }
+    if (member.part !== part) throw Error("Conflicting video source");
+    if (request.tv) member.episodeIds.push(Number(item.split(":")[2]));
+  }
+  const id = request.movie
+    ? recordMovieVersion(db, { id: request.target, movie_id: request.workId }, acquisition, facts, now, objects)
+    : recordTvVersion(db, { id: request.target, entry_id: request.workId }, acquisition, facts, now, objects);
+  const inventory = new InventoryStore(db);
+  for (const [part, origin] of origins.entries())
+    inventory.source(request.stored + ":" + id, request.acquisition, origin.transfer, origin.release, part);
+  if (origins.length > 1)
+    sealTransfers(db, request.jobId, request.acquisition, request.stored + ":" + id,
+      origins.map(o => ({ releaseId: o.release, transferId: o.transfer })), check);
+  return id;
+}
+
+// Reconcile the entire managed view. Include private versions from open
+// engine publications so verifying episode two cannot unlink episode one.
+function view(db: Database, family: "movie" | "tv", contentRoot: string) {
+  const rows = typedAll(db, sql<{ item: string; work: string; id: number; file: string; sizeBytes: number; sequence: number; visible: number }>`
+    SELECT f.item_id AS item, i.work_id AS work, k.id, c.path AS file, c.size_bytes AS sizeBytes, f.sequence,
+      EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.id AND p.item_id=f.item_id) AS visible
+    FROM lifecycle_version_files f JOIN lifecycle_versions v ON v.id=f.version_id
+    JOIN ${sql.table(family + "_version_keys")} k ON k.version_id=v.id
+    JOIN lifecycle_items i ON i.id=f.item_id JOIN lifecycle_files c ON c.id=f.file_id
+    WHERE visible
+      OR EXISTS (SELECT 1 FROM lifecycle_acquisitions a JOIN jobs j ON j.acquisition_id=a.id
+        JOIN lifecycle_engine_events e ON e.job_id=j.id WHERE a.id=v.acquisition_id AND a.status='open')
+    ORDER BY f.item_id,k.id,f.sequence`);
+  const readOnly = () => { throw Error("Read-only video projection"); };
+  const movies = new MovieRepo(db, readOnly), tv = new TvRepo(db, readOnly);
+  const groups = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.item.split(":")[1], row.id, row.file]);
+    const group = groups.get(key) ?? [];
+    group.push(row);
+    groups.set(key, group);
+  }
+  return Array.from(groups.values(), group => {
+    const { item, work, id, file, sizeBytes, sequence } = group[0]!;
+    const target = Number(item.split(":")[1]), workId = Number(work.split(":")[1]);
+    const extension = path.extname(file);
+    const entry = family === "tv" ? tv.entry(workId) : null;
+    const coordinates = group.map(row => Number(row.item.split(":")[2]));
+    const episodes = entry?.episodes.filter(e => coordinates.includes(e.id)) ?? [];
+    if (entry && episodes.length !== group.length) throw Error("TV publication lost episode mapping");
+    const relativePath = entry
+      ? tvLink(entry, target, id, episodes.map(tvdbAiredNumber).sort((a,b) => a.season-b.season || a.episode-b.episode), extension)
+      : movieLink(movies.movie(workId)!, target, id, sequence, extension);
+    return { id, items: group.map(row => row.item), relativePath, contentPath: path.join(contentRoot, file), sizeBytes, episodes,
+      visible: group.some(row => row.visible) };
+  });
+}
+
+export async function publishVideo(db: Database, request: LibraryRequest, settings: AppSettings, clients: VideoClients,
+  version: Version, files: Member[],
+  guard: { current(): void; check(): void }) {
+  const file = files.find(member => member.item === version.item)?.file;
+  if (!file || new Set(files.map(f => f.item)).size !== files.length) throw Error("Expected one video file per item");
+  const family = request.movie ? "movie" : "tv";
+  const profile = request.movie ? settings.movies : settings.tv;
+  if (!path.isAbsolute(profile.managedRoot) || !path.isAbsolute(profile.plexViewPath)) throw Error("Invalid Plex root");
+  const contentRoot = path.join(profile.managedRoot, "objects");
+  const viewRoot = path.join(profile.managedRoot, "views", "plex", request.movie ? "movies" : "tv");
+  const object = path.join(contentRoot, objectFor(file).relativePath);
+  const prepared: (Member & { probe: VideoProbe })[] = [];
+  if (!privateVersion(db, request, version.item)) for (const member of files) {
+    const probe = prepared.find(p => p.file.id === member.file.id)?.probe ?? await (clients.probe ?? probeVideo)(member.file.pathRef);
+    if (!probe.streams.some(s => s.codec_type === "video" && !s.disposition?.attached_pic)) throw Error("Missing video stream");
+    prepared.push({ ...member, probe });
+  }
+  const current = await withKeyedMutex({ kind: "publication", key: viewRoot }, async () => {
+    guard.current();
+    await initializeManagedContent(contentRoot);
+    for (const source of new Map(prepared.map(m => [m.file.id, m])).values()) {
+      const target = path.join(contentRoot, objectFor(source.file).relativePath);
+      await link(source.file.pathRef, target).catch(error => { if (error.code !== "EEXIST") throw error; });
+      checkObject(source.file, target);
+    }
+    checkObject(file, object);
+    const id = db.transaction(() => {
+      guard.current();
+      return prepared.length ? stage(db, request, prepared, guard.check) : privateVersion(db, request, version.item)?.id;
+    }).immediate();
+    // A staged pack may contain items whose publish intents have not been
+    // issued yet. Only preserve their links if an earlier effect made them.
+    const entries = view(db, family, contentRoot).filter(entry => entry.visible || (entry.id === id && entry.items.includes(version.item)) ||
+      lstatSync(path.join(viewRoot, entry.relativePath), { throwIfNoEntry: false })?.isSymbolicLink());
+    const current = entries.find(e => e.id === id && e.items.includes(version.item) && e.contentPath === object);
+    if (!current) throw Error("Missing Plex projection");
+    await reconcileLibraryView({ contentRoot, viewRoot, entries, assertActive: guard.check });
+    return current;
+  });
+  const serverPath = path.posix.join(profile.plexViewPath, current.relativePath);
+  const config = { url: settings.movies.plexUrl, token: settings.movies.plexToken, sectionId: profile.plexSectionId };
+  guard.current();
+  if (request.movie) {
+    const library: MovieLibrary = clients.movie ?? new PlexMovieLibrary(config);
+    await library.scan([serverPath]);
+    guard.current();
+    if (!await library.verify(request.movie, [serverPath])) return null;
+  } else {
+    const library = clients.tv ?? new PlexTvLibrary(config);
+    await library.scan();
+    guard.current();
+    if (!await library.verify(request.tv!, [{ serverPath, episodes: current.episodes }])) return null;
+  }
+  return { id: current.id, object, link: path.join(viewRoot, current.relativePath), serverPath };
+}
+
+export function activateVideo(db: Database, request: LibraryRequest,
+  batch: { version: Version; files: File[]; proof: { id: number; object: string; link: string } }[]) {
+  const family = request.movie ? "movie" : "tv";
+  const id = batch[0]?.proof.id;
+  if (!id) throw Error("Missing playback proof");
+  const items = batch.map(({ version, files, proof }) => {
+    const staged = privateVersion(db, request, version.item);
+    if (!staged || staged.id !== id || proof.id !== id || staged.file !== "managed:" + objectFor(files[0]!).id ||
+        realpathSync(proof.link) !== proof.object) throw Error("Plex projection changed");
+    checkObject(files[0]!, proof.object);
+    return version.item;
+  });
+  const scope = family + ":" + request.target;
+  const fence = typedGet(db, sql<{ revision: number }>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${scope}`);
+  if (!fence) throw Error("Unknown publication scope");
+  stagePublication(db, family, request.target, id, fence.revision, items, Number(request.acquisition.split(":")[1]));
+  promoteVideo(db, family, request.target, id, fence.revision, items, items, true);
+  clearPublication(db, family, request.target, id);
+}

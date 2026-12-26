@@ -1,5 +1,4 @@
 import type { bookFamily } from "@podible/books/family";
-import type { acquisitionSubject } from "@podible/engine/acquisition";
 import { rankReviewed } from "@podible/engine/choices";
 import { releaseOfferFromResult } from "../media/release-offer";
 import { preferredBookFiles } from "@podible/books/files";
@@ -100,7 +99,7 @@ type SearchAgentOutput = {
 type InspectionCache = Parameters<typeof getOrFetchCachedTorrentBytes>[0];
 
 type SearchSelectionRuntime = {
-  subject?:Pick<ReturnType<typeof acquisitionSubject<typeof bookFamily>>,"rank">;
+  subject?:{rank(offers:Parameters<typeof bookFamily.rank>[1], evidence:Parameters<typeof bookFamily.rank>[2]):ReturnType<typeof bookFamily.rank>};
   repo?: InspectionCache & {assets:Pick<BookAssets,"listManifestationsByBook">; bookReleases:Pick<BookReleases,"forBook">};
   /** Override the model provider (e.g. a fake for tests). */
   modelProvider?: ModelProvider;

@@ -1,5 +1,5 @@
 import type { Listing as ReleaseListing } from "./item";
-import type { RecoveryAction, RejectedRelease, RejectionPolicy } from "./acquisition";
+import type { RecoveryAction, RejectedRelease } from "./rejections";
 
 export const searchPositions = [0,1,2] as const;
 
@@ -21,7 +21,7 @@ export type Discovery<A> = {
 };
 
 // An in-flight registration may outlive a change in search policy.
-export function searchWindow<A>(plan: Discovery<A>, substitution: RejectionPolicy["substitution"], pinned?: number) {
+export function searchWindow<A>(plan: Discovery<A>, substitution: "fixed" | "allowed", pinned?: number) {
   const {first = 0, end = searchPositions.length, retained = []} = plan;
   const remaining = remainingPositions(first);
   if (!Number.isSafeInteger(end) || end < 0 || (pinned !== undefined && (!Number.isSafeInteger(pinned) || pinned < 0)))

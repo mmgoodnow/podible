@@ -50,6 +50,7 @@ import { AcquisitionEvents } from "./runtime/acquisition-events";
 import { linkedFamilies } from "./media/formats";
 import { familyIdentity } from "@podible/application/formats";
 import { bindCatalogs } from "./runtime/family-host";
+import type { Registration } from "@podible/engine/values/family";
 
 export function createPodibleFetchHandler(
   db: Database,
@@ -57,6 +58,7 @@ export function createPodibleFetchHandler(
   buildInfo: BuildInfo | null = BUILD_INFO,
   dependencies: Omit<RpcServices, "startTime" | "itemServices"> & {
     families?: typeof linkedFamilies;
+    lifecycleReaders?: readonly Registration[];
     metricsTokenDigestPath?: string;
     autobrr?: AutobrrConfig;
     rpcProviders?: RpcProviders;
@@ -64,10 +66,11 @@ export function createPodibleFetchHandler(
 ): (request: Request) => Promise<Response> {
   if ("itemServices" in dependencies) throw Error("Expected a static family registration");
   const { families = linkedFamilies } = dependencies;
-  const itemServices = bindCatalogs(families);
+  const itemServices = bindCatalogs(families, dependencies.lifecycleReaders);
   const app = new Hono<HttpEnv>();
 
-  const jobs = startJobs(db, undefined, itemServices.registrations.map(familyIdentity));
+  const jobs = startJobs(db, undefined, [...itemServices.registrations.map(familyIdentity),
+    ...itemServices.lifecycle?.map(entry => entry.identity) ?? []]);
   const accounts = identity(db);
   const config = settings(db);
   const transaction = jobs.transaction.bind(jobs);

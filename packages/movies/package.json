@@ -4,7 +4,6 @@
   "type": "module",
   "exports": {
     "./family": "./family.ts",
-    "./feed": "./feed.ts",
     "./import": "./import.ts",
     "./identity": "./identity.ts",
     "./plex": "./plex.ts",

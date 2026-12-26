@@ -12,7 +12,7 @@ import { bookScope, reservation } from "./discovery";
 import type { Lookup } from "./job-links";
 import { recordDecisionReleases } from "./releases";
 import { videoScope, videoKey } from "./video-attempts";
-import { satisfactoryMovie } from "./video-versions";
+import { movieEligibility } from "./video-versions";
 import { requestReads } from "./request-reads";
 
 type Reason = "initial" | "recovery" | "upgrade";
@@ -37,7 +37,10 @@ type Ordered = {kind:"items";family:string;requestId:string;userId:number;reason
   recent?:{workId:string;ids:string[];feed:NonNullable<ItemCommand["feed"]>}};
 export type AdmissionInput = ((Book | VideoInput) & {family?:never}) | Ordered;
 
-type Member = {id:string;format?:string;policyKey?:string;group?:string};
+type Member = {
+  id:string; format?:string; policyKey?:string; group?:string; eligibleAt?:string|null;
+  eligibility?:"eligible"|"ineligible"|"needs-verification";
+};
 type Grant = {id:string;key?:number;authority?:"independent"|"request";itemIds:readonly string[]};
 type Encoding = {
   input:Omit<AdmissionJob,"type">;
@@ -47,8 +50,6 @@ type Encoding = {
 };
 type Facts = {
   lookup:Lookup;
-  satisfied?:Set<string>;
-  deferred?:string[];
   existing?:Owner;
   missingOwner?:string;
 };
@@ -62,7 +63,7 @@ export type Coverage = {
   requiredRequest?:string;
   limit?:number;
   qualification?:Omit<NonNullable<Parameters<LifecycleStore["qualify"]>[1]>,"independent">;
-  facts(item:LifecycleStore["item"]):Facts;
+  facts():Facts;
   encode(items:string[]):Encoding;
 };
 const shared = {exclusive:false,availability:"any"} as const;
@@ -125,10 +126,11 @@ function movie(db:Database,{targetId:target,requestId,reason,exclude,decision}:E
     throw Error("Unknown active movie request");
   const id = "movie:"+target;
   return {
-    workId:"movie:"+row.movie_id,members:[{id,format:"movie",policyKey:row.policy_key}],reason,qualification:shared,
+    workId:"movie:"+row.movie_id,members:[{id,format:"movie",policyKey:row.policy_key,
+      eligibility:requestId === undefined || reason !== "initial" ? undefined : movieEligibility(db,target)}],
+    reason,qualification:shared,
     facts() {
-      return {lookup:videoScope(db,"movie",target,undefined,false,exclude),
-        satisfied:requestId!==undefined && reason==="initial" && satisfactoryMovie(db,target) ? new Set([id]) : undefined};
+      return {lookup:videoScope(db,"movie",target,undefined,false,exclude)};
     },
     encode(itemIds) {
       const key = videoKey(db,"movie",target);
@@ -168,7 +170,8 @@ function tv(db:Database,command:Extract<VideoInput,{kind:"tv"}>):Coverage {
   const unscoped = !seasons && !requested;
   const member = (ep:Episode) => {
     if (ep.id!=="tv:"+target+":"+ep.episode) throw Error("Invalid TV acquisition coverage");
-    return {id:ep.id,format:"tv",policyKey:request.policy_key,group:seasons ? String(ep.season) : undefined};
+    return {id:ep.id,format:"tv",policyKey:request.policy_key,group:seasons ? String(ep.season) : undefined,
+      eligibleAt:seasons ? ep.air : undefined};
   };
   const searchGroup = seasons ? crypto.randomUUID() : undefined;
   return {
@@ -177,14 +180,8 @@ function tv(db:Database,command:Extract<VideoInput,{kind:"tv"}>):Coverage {
     search:unscoped ? "tv:"+target : undefined,anchor:episodes[0] && member(episodes[0]),
     requiredRequest:unscoped || reason==="upgrade" ? "tv:"+requestId : undefined,
     limit:seasons ? maxEpisodes : undefined,
-    facts(item) {
-      const satisfied = new Set<string>(), deferred:string[] = [];
-      const now = Date.now();
-      if (seasons) for (const ep of selected) {
-        if (item(ep.id).active) satisfied.add(ep.id);
-        else if (!ep.air || !(Date.parse(ep.air)<=now)) deferred.push(ep.id);
-      }
-      return {satisfied,deferred,lookup:videoScope(db,"tv",target,requestId,unscoped)};
+    facts() {
+      return {lookup:videoScope(db,"tv",target,requestId,unscoped)};
     },
     encode(itemIds) {
       const key = videoKey(db,"tv",target,requestId);
@@ -208,10 +205,8 @@ function ordered(db:Database,{requestId,userId,reason,recent,family,itemIds:subs
     workId,members:ids.map(id=>({id})),reason,
     // The receipt belongs to the work and members, not the person whose claim authorized this turn.
     receipt:recent && {prefix:"item-feed:",identity:recent},
-    facts(item) {
-      const satisfied = new Set<string>();
-      if (reason!=="upgrade") for (const id of ids) if (item(id).active) satisfied.add(id);
-      return {satisfied,lookup:{reason:reason==="upgrade" ? reason : undefined}};
+    facts() {
+      return {lookup:{reason:reason==="upgrade" ? reason : undefined}};
     },
     encode(itemIds) {
       const id = crypto.randomUUID(), feed = recent?.feed;

@@ -18,7 +18,7 @@ import { hasTorrentStewardshipBindings } from "./media/torrent-stewardship";
 import { queuePeriodicJob } from "./worker/periodic";
 import { startNotificationDelivery } from "./notifications/delivery";
 
-function bindSchedule(db: Database) {
+export function bindSchedule(db: Database) {
   const jobs = workerJobs(db);
   const queue = {
     transaction: jobs.transaction.bind(jobs),

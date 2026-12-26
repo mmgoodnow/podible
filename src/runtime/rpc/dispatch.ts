@@ -139,7 +139,8 @@ function actorFor(request: Request, session: SessionWithUserRow | null): Dispatc
 export function createRpcDispatcher(db: Database, services: RpcServices, providers: RpcProviders = {},
   started = startJobs(db)): RpcDispatcher {
   requireCatalogHost(services.itemServices);
-  const jobs = services.itemServices ? started.forFamilies(services.itemServices.registrations.map(familyIdentity)) : started;
+  const jobs = services.itemServices ? started.forFamilies([...services.itemServices.registrations.map(familyIdentity),
+    ...services.itemServices.lifecycle?.map(entry => entry.identity) ?? []]) : started;
   const entries = registry(db, jobs, services, providers);
   const streams = bindStreams(db, jobs, services.acquisitionEvents, services.acquisitionTransmission,
     services.bookTorrentClient, services.itemServices);

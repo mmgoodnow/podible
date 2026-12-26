@@ -228,6 +228,32 @@ export interface DB {
     "release_id": string;
   };
 
+  "lifecycle_engine_deliveries": {
+    "job_id": number;
+    "release_id": number;
+    "source_job_id": number;
+  };
+
+  "lifecycle_engine_events": {
+    "job_id": number;
+    "generation": number;
+    "turn": number;
+    "at": string;
+    "event": string;
+    "facts": string | null;
+    "metainfo": Uint8Array | null;
+    "decision": string | null;
+  };
+
+  "lifecycle_engine_feed_decisions": {
+    "id": Generated<number>;
+    "source_job_id": number;
+    "target": string;
+    "state": string;
+    "input": string;
+    "decision": string;
+  };
+
   "lifecycle_events": {
     "sequence": Generated<number>;
     "item_id": string;

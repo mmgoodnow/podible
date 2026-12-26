@@ -1,0 +1,158 @@
+import { expect, test } from "bun:test";
+import { apply, step } from "@podible/engine/step";
+import type { Action, Event, Receipt, Slice, Transfer, Version } from "@podible/engine/values/engine";
+import type { BatchKey, FileKey, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
+
+const at = "2026-04-01T00:00:00.000Z";
+const items = ["one", "two"] as const;
+const batch: BatchKey = { kind: "listings", work: "work", catalog: "c", format: "arbitrary",
+  batch: "batch", revision: "r", reader: "r", schema: "s" };
+const quality = (id: string): Terms => [["quality", id]];
+const profile: Profile = { tiers: [quality("A"), quality("B")], prefer: [], exclude: [], minimumGain: 1 };
+const search = { endpoint: "source", query: "q", items, status: "due" } as const;
+const placement = { client: "client", device: "drive", target: "target", root: "root" };
+const listings = ["A", "B"].map(id => ({ id, source: { source: "source", externalId: id, revision: "1" }, bytes: 2 }));
+const members = [{ index: 0, bytes: 1 }, { index: 1, bytes: 1 }] as const;
+const bindings = [{ index: 0, file: "file0", revision: "v" }, { index: 1, file: "file1", revision: "v" }] as const;
+const receiving: Transfer = {
+  id: "transfer", release: "A", placement, authority: "managed", protection: "isolated-writes",
+  bindings, state: "receiving", members: [], obligation: "open", seededSeconds: 0,
+};
+const transfer: Transfer = { ...receiving, state: "seeding", members: members.map(m => ({ index: m.index, complete: true })) };
+const key = (stage: FileKey["stage"]) => ({ ...batch, kind: "files" as const, release: "A", revision: stage, stage });
+function description(item: string, id: string) {
+  return { id: item + id, item, quality: quality(id), edition: [], observed: [],
+    cites: [{ kind: "label", listing: id, field: "quality" }] } as const;
+}
+function row(listing: string): ListingReading["results"][number] {
+  return { listing, leads: [], conflicts: [], unresolved: [],
+    prospects: items.map(item => ({ ...description(item, listing),
+      coverage: { kind: "whole", content: "advertised" } })) };
+}
+const reading: ListingReading = {
+  key: { input: batch, assistance: { kind: "off" } }, results: [row("A"), row("B")],
+};
+function initial(): Slice {
+  return {
+    guards: [{ scope: "catalog", id: "work", revision: "c" }],
+    catalog: { work: "work", revision: "c", fields: [], queries: [],
+      items: items.map(id => ({ id, format: "arbitrary", identity: [] })) },
+    policy: { revision: "p", profiles: items.map(item => ({ item, profile })), sequenceRules: [],
+      assistance: { mode: "off" }, maxAttempts: 2, maxInspections: 2, maxPlans: 10, maxBatch: 5, maxWaitMs: 5000 },
+    demands: items.map(item => ({ item, id: "d" + item, actor: "u", state: "wanted", generation: 1,
+      purpose: "library", source: "direct" })),
+    searches: [search], devices: [{ device: "drive", online: true, availableBytes: 3, reservedBytes: 0 }],
+    admissions: listings.map(({ id }) => ({ release: id, revision: "1", placement, approval: "granted" })),
+    batches: [], fileLists: [], readings: [], extents: [], acquisitions: [], attempts: [], transfers: [],
+    files: [], inspections: [], versions: [], publications: [], defects: [], notices: [], ownership: [],
+    intents: [], receipts: [], wakes: [],
+  };
+}
+function next(s: Slice, event: Event, expected?: Action["kind"], time = at) {
+  const before = structuredClone(s);
+  const input = { id: "event" + s.intents.length, at: time, event };
+  const decision = step(s, input);
+  expect(decision.effects.map(e => e.action.kind)).toEqual(expected ? [expected] : []);
+  expect(step(before, input)).toEqual(decision);
+  const result = apply(s, decision);
+  expect(s).toEqual(before);
+  return result;
+}
+function reply(s: Slice, result: Receipt["result"], expected?: Action["kind"]) {
+  return next(s, { kind: "receipt", receipt: { intent: s.intents.at(-1)!.id, at, result } }, expected);
+}
+function found(s = initial()) {
+  const requested = next(s, { kind: "requested", demand: s.demands[0] }, "search");
+  return reply(requested, { kind: "discovery", search: { ...search, status: "answered" }, batches: [
+    { key: batch, listings: [listings[0], listings[1]] },
+  ] }, "read-listings");
+}
+function declared(source = found()) {
+  const s = reply(source, { kind: "listings-read", value: reading }, "get-file-list");
+  return reply(s, { kind: "file-list", input: { key: key("declared"), members } }, "read-files");
+}
+function files(stage: FileKey["stage"]): Receipt["result"] {
+  return { kind: "files-read", value: {
+    key: { input: key(stage), assistance: { kind: "off" } }, conflicts: [], unresolved: [],
+    bundles: items.map((item, index) => ({ ...description(item, "A"),
+      coverage: { kind: "whole", content: [{ index, role: "primary" }] } })),
+  } };
+}
+function inspected(s: Slice) {
+  const input = { ...key("observed"), stage: "observed" as const };
+  return reply(s, { kind: "inspected", input: { key: input, members },
+    inspection: { id: "check", transfer: transfer.id, bindings, checkedAt: at, input },
+    files: [{ id: "file0", revision: "v", pathRef: "file0", device: "drive", bytes: 1 },
+      { id: "file1", revision: "v", pathRef: "file1", device: "drive", bytes: 1 }],
+  }, "read-files");
+}
+function proof(s: Slice): Receipt["result"] {
+  const action = s.intents.at(-1)!.action;
+  if (action.kind !== "publish") throw Error("Missing publication");
+  return { kind: "publication", value: { id: "p" + action.version, destination: action.destination,
+    version: action.version, bindings: action.bindings, result: { kind: "ready", proof: "proof" + action.version, at } } };
+}
+
+test("the same saved prospects choose a different release after policy reversal, never a denied one", () => {
+  const source = found();
+  const replay = (state: Slice) => reply(state, { kind: "listings-read", value: reading }, "get-file-list").intents.at(-1)!.action;
+  expect(replay(source)).toMatchObject({ release: "A" });
+  const reversed = structuredClone(source);
+  reversed.policy.profiles = items.map(item => ({ item, profile: { ...profile, tiers: [...profile.tiers].reverse() } }));
+  expect(replay(reversed)).toMatchObject({ release: "B" });
+  reversed.admissions[1].approval = "denied";
+  expect(replay(reversed)).toMatchObject({ release: "A" });
+  const empty = files("declared");
+  if (empty.kind !== "files-read") throw Error();
+  const fallback = reply(declared(), { ...empty, value: { ...empty.value, bundles: [] } }, "get-file-list");
+  expect(fallback.intents.at(-1)?.action).toMatchObject({ release: "B" });
+});
+
+test("an unknown add survives restart and reconciles once before poll, verification, batch activation and notification", () => {
+  const added = reply(declared(), files("declared"), "add");
+  const restarted = JSON.parse(JSON.stringify(added)) as Slice;
+  const waiting = reply(restarted, { kind: "unknown", reason: "uncertain-effect" }, "reconcile");
+  expect(waiting.intents.at(-1)?.action).toMatchObject({ original: added.intents.at(-1)!.id, placement });
+  const pending = reply(waiting, { kind: "transfer", value: receiving });
+  const wake = pending.wakes[0];
+  expect(wake.why).toBe("transfer-poll");
+  const polling = next(pending, { kind: "due", wake }, "observe-transfer", wake.at);
+  const checking = reply(polling, { kind: "transfer", value: transfer }, "inspect");
+  const privateCopies = reply(inspected(checking), files("observed"), "publish");
+  expect(privateCopies.versions.map(v => v.status)).toEqual(["private", "private"]);
+  const first = proof(privateCopies);
+  if (first.kind !== "publication") throw Error();
+  expect(() => reply(privateCopies, { ...first, value: { ...first.value, bindings: [{ ...bindings[0], revision: "other" }] } })).toThrow("Receipt");
+  const partiallyReady = reply(privateCopies, first, "publish");
+  expect(partiallyReady.versions.every(v => v.status === "private")).toBe(true);
+  const ready = reply(partiallyReady, proof(partiallyReady), "notify");
+  const notified = reply(ready, { kind: "delivered", notice: ready.notices[0] });
+  expect(notified.versions.every(v => v.status === "active")).toBe(true);
+  expect(notified.notices.map(n => n.state)).toEqual(["delivered"]);
+  expect(notified.intents.filter(i => i.action.kind === "add")).toHaveLength(1);
+});
+
+test("a stale decision cannot be applied against different authority", () => {
+  const s = initial();
+  const decision = step(s, { id: "event", at, event: { kind: "requested", demand: s.demands[0] } });
+  expect(() => apply({ ...s, guards: [{ ...s.guards[0], revision: "changed" }] }, decision)).toThrow("Stale");
+});
+
+test("verified upgrades preserve the incumbent through both proofs and send no new notice", () => {
+  const setup = initial();
+  const input = { ...key("observed"), stage: "observed" as const, release: "previous" };
+  setup.versions = items.map((item, index): Version => ({
+    id: "old" + item, item, status: "active", edition: [], quality: quality("B"),
+    content: { kind: "whole", content: [{ index, file: "old" + index, revision: "r", role: "primary",
+      inspection: "previous", reading: { input, assistance: { kind: "off" } }, bundle: "old" + item }] },
+  }));
+  const added = reply(declared(found(setup)), files("declared"), "add");
+  const checking = reply(added, { kind: "transfer", value: transfer }, "inspect");
+  const privateCopies = reply(inspected(checking), files("observed"), "publish");
+  const firstProof = reply(privateCopies, proof(privateCopies), "publish");
+  expect(firstProof.versions.filter(v => v.status === "active")).toEqual([...setup.versions]);
+  const ready = reply(firstProof, proof(firstProof));
+  expect(ready.versions.filter(v => v.status === "superseded").map(v => v.id)).toEqual(["oldone", "oldtwo"]);
+  expect(ready.versions.filter(v => v.status === "active")).toHaveLength(2);
+  expect(ready.notices).toBeEmpty();
+});

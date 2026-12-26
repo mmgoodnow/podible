@@ -1,3 +1,4 @@
+import { journalSchema } from "@podible/lifecycle/engine-journal";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
@@ -5,12 +6,13 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 56;
+export const revision = 59;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
   installCatalogSuspensions(db);
   installHandoffs(db);
+  db.exec(journalSchema);
   db.exec(publicationReviewSchema);
   installTestDemands(db);
   db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT");
@@ -25,7 +27,7 @@ export function requireCurrentInstallation(db: Database) {
   const versions = typedAll(db, dbSql.selectFrom("lifecycle_installation").select("revision").limit(2));
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["lifecycle_release_sources","lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
+  const required = ["lifecycle_engine_feed_decisions","lifecycle_engine_events","lifecycle_engine_deliveries","lifecycle_release_sources","lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];

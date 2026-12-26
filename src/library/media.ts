@@ -484,11 +484,24 @@ async function ensureRemuxedMp4(
   }
 
   const tempDir = await fs.mkdtemp(path.join(cacheDir, `${key}-work-`));
+  try {
+    const outputPath = await remuxAudio(tempDir, inputFiles.map(file => file.path));
+    await fs.rename(outputPath, finalPath);
+    await pruneOldRemuxes(cacheDir, key, finalPath);
+    const stat = await fs.stat(finalPath);
+    return { path: finalPath, size: stat.size };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+// Pre-publication checks and HTTP playback must use the same concatenation
+// order, track mapping and container flags.
+export async function remuxAudio(tempDir: string, inputFiles: readonly string[]) {
   const concatPath = path.join(tempDir, "concat.txt");
   const outputPath = path.join(tempDir, "output.m4b");
-  try {
-    await fs.writeFile(concatPath, `${inputFiles.map((file) => ffconcatPathLine(file.path)).join("\n")}\n`, "utf8");
-    await runProcess("ffmpeg", [
+  await fs.writeFile(concatPath, `${inputFiles.map(ffconcatPathLine).join("\n")}\n`, "utf8");
+  await runProcess("ffmpeg", [
       "-hide_banner",
       "-loglevel",
       "error",
@@ -505,14 +518,8 @@ async function ensureRemuxedMp4(
       "-movflags",
       "+faststart",
       outputPath,
-    ]);
-    await fs.rename(outputPath, finalPath);
-    await pruneOldRemuxes(cacheDir, key, finalPath);
-    const stat = await fs.stat(finalPath);
-    return { path: finalPath, size: stat.size };
-  } finally {
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  ]);
+  return outputPath;
 }
 
 async function streamRemuxedMp4(request: Request, owner: ManifestationRow | AssetRow, containers: PreferredManifestation["containers"]) {

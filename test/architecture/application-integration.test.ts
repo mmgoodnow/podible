@@ -7,6 +7,7 @@ import * as acquisition from "@podible/engine/acquisition";
 import * as activation from "@podible/engine/activation";
 import * as demand from "@podible/engine/demand";
 import * as feeds from "@podible/engine/feed";
+import * as engine from "@podible/engine/step";
 import * as availability from "../../src/db/lifecycle/availability";
 import * as library from "../../src/db/lifecycle/library";
 import * as registry from "../../src/media/formats";
@@ -138,15 +139,13 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
 
   await withPendingFeed(async (app, items, queue) => {
     const { f } = app;
-    const matched: number[] = [];
-    const discover = feeds.discoverFeed;
-    using matcher = spyOn(feeds, "discoverFeed").mockImplementation(input => {
-      if ("enqueue" in input) matched.push(currentEffects()!.jobId);
-      return discover(input);
-    });
+    using matcher = spyOn(engine, "step");
     using admission = spyOn(demand, "dispatchAdmission");
     await app.drain();
+    const matched = f.db.query<{source_job_id: number}, []>("SELECT DISTINCT source_job_id FROM lifecycle_engine_feed_decisions").all().map(row => row.source_job_id);
     expect(matched.sort()).toEqual(queue.map(j => j.id).sort());
+    expect(matcher.mock.calls.filter(([state]) => "items" in state).length)
+      .toBeGreaterThanOrEqual(matched.length);
     for (const job of queue) expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
     expect(admission.mock.calls.flatMap(([plan]) => plan.needed).sort()).toEqual(items.map(i => i.itemId).sort());
 
@@ -155,7 +154,7 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     const origins = () => f.db.query<{
       item: string; source: number; feed: string; acquire: string; job: number; version: string; advertised: string; native: string;
     }, []>(`
-      WITH matches AS (SELECT DISTINCT release_id, source_job_id, job_id FROM release_considerations)
+      WITH matches AS (SELECT DISTINCT release_id, source_job_id, job_id FROM lifecycle_engine_deliveries)
       SELECT p.item_id item, m.source_job_id source, source.type feed, j.type acquire, j.id job, p.version_id version,
         coalesce(i.payload_json ->> '$.infoHash', i.payload_json ->> '$.offer.transfer.nativeId') advertised, t.native_id native
       FROM matches m JOIN release_inbox i ON i.id=m.release_id JOIN jobs source ON source.id=m.source_job_id
@@ -241,7 +240,7 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       // the dispatcher selects evidence for that exact pending feed job.
       const { db } = app.f;
       const tick = app.worker();
-      using match = spyOn(feeds, "discoverFeed");
+      using match = spyOn(engine, "step");
       using admission = spyOn(demand, "dispatchAdmission");
       for (const job of queue) {
         const entry = app.families.descriptors.find(e => e.jobs.feed === job.type)!;
@@ -254,7 +253,8 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       }
       expect(match).not.toHaveBeenCalled();
       expect(admission).not.toHaveBeenCalled();
-      expect(db.query("SELECT job_id FROM release_considerations").values()).toEqual([]);
+      expect(db.query("SELECT job_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
+      expect(db.query("SELECT id FROM lifecycle_engine_feed_decisions").values()).toEqual([]);
       expect(db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([]);
       expect(db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
     });

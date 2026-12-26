@@ -74,6 +74,27 @@ export function ownsReservation(writer: Writer) {
   return action === "wake" || action === "retry" || action === "restart";
 }
 
+// A request to fill a library can already be satisfied. An explicit
+// attempt, a repair or a decision to improve it can still require work.
+// A missing date (null) means no known release time. Absence of the field
+// means that this item has no calendar restriction.
+export function admissionEligibility(members: readonly {
+  id: string; active: string | null; eligibleAt?: string | null; group?: string;
+  eligibility?: "eligible" | "ineligible" | "needs-verification";
+}[], intent: "ensure" | "attempt", reason: "initial" | "upgrade" | "recovery", at: number) {
+  const satisfied = new Set<string>(), deferred: string[] = [];
+  for (const member of members) {
+    if (intent === "ensure" && reason === "initial" && member.active &&
+        (member.eligibility === undefined || member.eligibility === "eligible")) satisfied.add(member.id);
+    else if (member.eligibleAt !== undefined && (!member.eligibleAt || !(Date.parse(member.eligibleAt) <= at)))
+      deferred.push(member.id);
+  }
+  // A named upgrade is indivisible. Independently grouped claims each
+  // authorize their own reservation, even when supplied by one feed page.
+  const wholeRoster = reason === "upgrade" && !members.some(m => m.group !== undefined);
+  return { satisfied, deferred, wholeRoster };
+}
+
 /** Allocate by item, resume by writer. One worker can own many items and
  * one item can require several workers. Never wake just part of a choice. */
 export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly Admission<Id, Job>[],

@@ -35,9 +35,23 @@ export function bindings(db: Database, queue: JobStore, itemServices?: RpcServic
     const { workId } = jobs.owned(id, userId);
     return provider(familyByStorage(jobs.family(workId), registrations));
   };
-  const requireRegisteredFamily = (userId: number) => (id: string) => { ownedProvider(userId)(id); };
+  const requireRegisteredFamily = (userId: number) => (id: string) => {
+    const { workId } = jobs.owned(id, userId);
+    const declaration = itemServices?.lifecycle?.find(entry => entry.identity.storageFamily === jobs.family(workId));
+    if (!declaration) return void ownedProvider(userId)(id);
+    if (!declaration.entries.some(entry => entry.work.workId === workId)) throw Error("Unknown catalog work");
+  };
   return [
-    bind(routes.request, requestItems, ({ userId }, { family }) => {
+    bind(routes.request, requestItems, ({ userId }, { family, catalogId }) => {
+      const declaration = itemServices?.lifecycle?.find(entry => entry.identity.family === family);
+      if (declaration) {
+        const entry = declaration.entries.find(row => row.catalogId === catalogId);
+        if (!entry) throw Error("Unknown catalog work");
+        return {
+          resolve: async () => entry.work,
+          requestMine: work => jobs.request(userId, declaration.identity.storageFamily, work),
+        };
+      }
       function registered() {
         const binding = familyById(family, registrations);
         return { binding, catalog: provider(binding) };

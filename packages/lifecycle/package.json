@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./engine-journal": "./engine-journal.ts",
     "./publication-reviews": "./publication-reviews.ts",
     "./test-demands": "./test-demands.ts",
     "./contributions": "./contributions.ts",

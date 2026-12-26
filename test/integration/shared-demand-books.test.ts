@@ -1,4 +1,4 @@
-import { forBookDemand, forQueueBookSelection } from "../fixtures/inputs";
+import { forQueueBookSelection } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import { expect, test } from "bun:test";
@@ -14,7 +14,7 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { bookDemand } from "../../src/worker/book-demand";
+import { scopes } from "../../src/runtime/persistence/engine-feed-targets";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 
 function fixture(db: Database) {
@@ -36,7 +36,7 @@ test("last withdrawal stops discovery without losing the book, even across offli
     const book = repo.catalog.getBook(id)!;
     expect(book.title).toBe("Atlas");
     expect(repo.catalog.claims(book)).toEqual([]);
-    for (const media of ["ebook","audio"] as const) expect(bookDemand(forBookDemand(repo), book, media, true)).toBeFalsy();
+    for (const media of ["ebook","audio"] as const) expect(scopes(db, media).has(id)).toBe(false);
     expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(false);
   };
   check();
@@ -58,11 +58,11 @@ test("evicting audio suppresses only audio until a repeat request, without losin
   const key = {namespace:"item",id:"audio:"+id};
   repo.retention.evict(key,{expectedRevision:0,reason:"Storage pressure"});
   const reopened = testStores(db);
-  expect(bookDemand(forBookDemand(reopened),book,"audio",true)).toBeFalsy();
-  expect(bookDemand(forBookDemand(reopened),book,"ebook",true)).toBeTruthy();
+  expect(scopes(db, "audio").has(id)).toBe(false);
+  expect(scopes(db, "ebook").has(id)).toBe(true);
   expect(reopened.catalog.claims(book)).toEqual(claims);
   reopened.catalog.recordRequest(id,reader.id);
-  expect(bookDemand(forBookDemand(reopened),book,"audio",true)).toBeTruthy();
+  expect(scopes(db, "audio").has(id)).toBe(true);
   expect(reopened.catalog.claims(book)).toEqual(claims);
   expect(reopened.retention.events(key).map(event=>event.action)).toEqual(["evicted","requested"]);
 });
@@ -113,7 +113,12 @@ test("books keep other readers' demand, stop after the last withdrawal and can b
   const { repo, reader } = fixture(db);
   const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "other" });
   const book = repo.catalog.createBook({ title: "Imported", author: "A. Writer" });
+  const discovery = (wanted: boolean) => {
+    for (const media of ["audio", "ebook"] as const)
+      expect(scopes(db, media).get(book.id)?.map(row => row.item) ?? []).toEqual(wanted ? [media + ":" + book.id] : []);
+  };
   expectDemand(db, book.id, null);
+  discovery(true);
   const claims = () => repo.catalog.claims(repo.catalog.getBook(book.id)!);
   repo.catalog.recordRequest(book.id, reader.id);
   expectDemand(db, book.id, reader.id);
@@ -122,8 +127,10 @@ test("books keep other readers' demand, stop after the last withdrawal and can b
   expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
   expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(false);
   expectDemand(db, book.id, other.id);
+  discovery(true);
   expect(repo.catalog.withdrawRequest(book.id, other.id)).toBe(true);
   expect(claims()).toEqual([]);
+  discovery(false);
   expect(db.query("SELECT id FROM lifecycle_demands WHERE withdrawn_at IS NULL").all()).toEqual([]);
 
   const renewed = "2030-01-01T00:00:00.000Z";
@@ -131,6 +138,7 @@ test("books keep other readers' demand, stop after the last withdrawal and can b
   repo.catalog.recordRequest(book.id, reader.id, "2030-01-02T00:00:00.000Z");
   expect(claims()).toMatchObject([{ source: "direct", userId: reader.id, createdAt: renewed }]);
   expectDemand(db, book.id, reader.id);
+  discovery(true);
   repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Abandoned", mediaType: "audio",
     infoHash: "b".repeat(40), url: "fixture", status: "failed" });
   expect(repo.catalog.deleteBook(book.id)).toBe(true);

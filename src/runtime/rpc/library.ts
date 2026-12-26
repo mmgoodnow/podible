@@ -1,6 +1,6 @@
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import { familyIdentity } from "@podible/application/formats";
+import { familyIdentity, type FamilyIdentity } from "@podible/application/formats";
 import { defaultSettings } from "@podible/application/settings";
 import { settings } from "../persistence/accounts";
 import { assets as bookFiles, catalog as books, chapters, bookReleases, testRequests } from "../persistence/books";
@@ -74,23 +74,33 @@ export function registeredLibrary(db: Database, host?: RpcServices["itemServices
   return (userId: number, { family, ...scope }: CatalogDetail | CatalogSelection, mine = false) => {
     return {
       catalog() {
-        let registration: ReturnType<typeof familyById>;
-        try {
-          registration = familyById(family, registrations);
-        } catch {
-          return null;
+        const declaration = host?.lifecycle?.find(entry => entry.identity.family === family);
+        let identity: FamilyIdentity;
+        let display: Display;
+        if (declaration) {
+          identity = declaration.identity;
+          display = row => declaration.entries.find(entry => entry.work.workId === row.workId)
+            ?.labels.find(item => item.id === row.itemId) ?? null;
+        } else {
+          let registration: ReturnType<typeof familyById>;
+          try {
+            registration = familyById(family, registrations);
+          } catch {
+            return null;
+          }
+          identity = familyIdentity(registration);
+          display = bindFamily<Display>(registration, {
+            book: storedLabel, movie: storedLabel, tv: storedLabel,
+            ordered: binding => {
+              const { sources } = familyFor(host?.families, binding.family);
+              if (sources.family !== binding.family || typeof sources.display !== "function")
+                throw Error("Missing or mismatched library display");
+              const provider = familyFor(host?.displays, binding.family);
+              return row => provider.display(row.workId, row.itemId);
+            },
+          });
         }
-        const display = bindFamily<Display>(registration, {
-          book: storedLabel, movie: storedLabel, tv: storedLabel,
-          ordered: binding => {
-            const { sources } = familyFor(host?.families, binding.family);
-            if (sources.family !== binding.family || typeof sources.display !== "function")
-              throw Error("Missing or mismatched library display");
-            const provider = familyFor(host?.displays, binding.family);
-            return row => provider.display(row.workId, row.itemId);
-          },
-        });
-        const page = librarySelections(db, familyIdentity(registration), userId, scope, mine);
+        const page = librarySelections(db, identity, userId, scope, mine);
         const entries = page.entries.flatMap(row => {
           const label = display(row);
           if (!label) return [];

@@ -2,7 +2,7 @@ import { sql, typedAll } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { familyById, familyByStorage, requireFamilyIdentity, type FamilyIdentity } from "@podible/application/formats";
-import { admissionGroups, dispatchAdmission, planAdmission, type Resume } from "@podible/engine/demand";
+import { admissionEligibility, admissionGroups, dispatchAdmission, planAdmission, type Resume } from "@podible/engine/demand";
 import { admitOnce, AttemptStore, LifecycleStore, type Owner } from "@podible/lifecycle/store";
 import { ensureJob, linkJob } from "../job-records";
 import { admissionEvidence, type AdmissionInput, type AdmissionJob, type Coverage, type LatestSelection } from "./admission-evidence";
@@ -50,7 +50,11 @@ export function admit(db:Database, command:AdmissionCommand, jobs:AdmissionJobs)
   return admitOnce(db,receipt ? receipt.prefix+digest : command.commandId,digest,anchor,commandId=>{
     const store = new LifecycleStore(db);
     const attempts = new AttemptStore(db);
-    const {lookup,existing,missingOwner,satisfied=new Set<string>(),deferred=[]} = scope.facts(store.item.bind(store));
+    const {lookup,existing,missingOwner} = scope.facts();
+    const members = search ? [] : scope.members.map(({id,eligibleAt,eligibility,group}) =>
+      ({id,eligibleAt,eligibility,group,active:store.item(id).active}));
+    const {satisfied,deferred,wholeRoster} = admissionEligibility(members,
+      "requestId" in command && command.requestId !== undefined ? "ensure" : "attempt",reason,Date.now());
     const groups = search ? new Map([[search,search]]) : new Map(scope.members.map(m=>[m.id,m.group ?? "group"]));
     const excluded = new Set(deferred);
     const eligible = [...groups.keys()].filter(id=>!excluded.has(id));
@@ -58,7 +62,6 @@ export function admit(db:Database, command:AdmissionCommand, jobs:AdmissionJobs)
     const plan = planAdmission<string,Owner>(existing ? [] : eligible,writers,satisfied);
     if (existing) plan.joined.push(existing);
     if (missingOwner && plan.needed.length) throw Error(missingOwner);
-    const wholeRoster = reason==="upgrade";
     if (!search && !(wholeRoster && plan.joined.length)) relinquishFailed(db,writers,plan.needed);
     const result = dispatchAdmission(plan,{
       resume:actions=>jobs.resumeWriters(actions),

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AcquisitionSuspended } from "@podible/engine/acquisition";
+import { AcquisitionSuspended } from "@podible/engine/rejections";
 import { admitSeed, assertReadable, type ObservationWait } from "@podible/engine/observation";
 import type { FileRecord } from "@podible/engine/item";
 import type { Transfer } from "@podible/application/item-command";

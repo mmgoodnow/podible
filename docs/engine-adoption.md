@@ -1,8 +1,12 @@
 # Replace the workflow, not its wrapper
 
-**Stage 0B is ready for review.** The [approved contract](engine-contract/README.md)
+**Stage 0B is approved.** The [approved contract](engine-contract/README.md)
 defines the interfaces. The [acceptance plan](engine-acceptance.md) describes
-how to prove adoption. The runtime replacement and deployment remain pending.
+how to prove adoption. The [Stage 1 demonstration](engine-stage-1.md),
+[Stage 2A assembly results](engine-stage-2a.md),
+[Stage 2B discovery results](engine-stage-2b.md) and
+[Stage 2C discovery decisions](engine-stage-2c.md) are isolated for review.
+Wider integration and deployment remain pending.
 Keep one service, SQLite and statically linked workspaces. The measurement
 baseline is `055561a4`.
 
@@ -20,7 +24,7 @@ The last rewrite really did share storage, leases, observation and much of
 the retry loop. But we tested whether families went **through** one loop,
 not whether that loop could **run without their workflows**.
 
-Today the [worker bindings](engine-entry-points.md) select four projections
+In the baseline the [worker bindings](engine-entry-points.md) select four projections
 for books, movies, TV and ordered items. The shared worker receives an object
 containing functions for review, transfers, failure and checkpoints. Book
 selection can save attempts and decide what to retry. Video selection makes
@@ -146,17 +150,28 @@ required and forbidden effects. Capture current failures as counterexamples,
 not expected behavior. Keep earlier tests unless their coupling to old code
 is replaced by equal or stronger outcome checks in the same change.
 
+### Integration branch policy
+
+Commit and push intermediate checkpoints to `mg-stage-1-integration` even
+when checks fail or entire subsystems are absent. Keep the previous revision
+runnable separately. Pushes run CI. Only `main` can publish a deployment.
+
+Before each commit, stage the intended tree and run `bun run acceptance`
+without changing the checkout during the run. Record the measured tree,
+results, missing checks and any runner failure in the commit. If the tree
+changes, stage and measure it again. Keep CI and the reviewed checks intact.
+Claim replacement proof only on the shared production path.
+
+Keep incomplete work off `main`. Before merging, require passing acceptance
+and CI, the pre-release evidence below, and a release hold for the production
+handoff. Keep live verification separate from the pre-merge results.
+
 ### 1. Delete first, then make all four formats work
 
-Use an isolated, non-deploying integration checkout for the deliberately
-broken interval. Keep the previous revision runnable separately for
-comparison. No broken pushes, runtime switch, dual writer or automatic
-fallback. Record the missing imports and failing journeys after deletion.
-That list is the implementation backlog, not a reason to put the files back.
-While the tree cannot pass acceptance, publish local measurements keyed by
-tree, not fake green commits. Once it passes, use the repo's normal staged
-acceptance and commit rules. Arrange a release hold before merging any
-replacement code that would otherwise go live on push.
+Use the isolated integration checkout. Record missing imports and failing
+journeys after deletion as the implementation backlog. Do not restore old
+interfaces just to keep intermediate builds running. No runtime switch,
+dual writer or automatic fallback.
 
 | Remove as a decision maker (paths relative to the repo) | What survives |
 | --- | --- |

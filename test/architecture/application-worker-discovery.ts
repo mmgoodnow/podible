@@ -7,11 +7,10 @@ import { crossSeedBackfillStatus, startCrossSeedBackfill } from "../../src/media
 import { RecentWorkMatches } from "../../src/media/feed-identity";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
-import { releaseOfferFromResult } from "../../src/media/release-offer";
+import { tickJob } from "../fixtures/native-worker";
 import { LostLease } from "../../src/runtime/lease";
 import { advanceBackfill } from "../../src/worker/backfill-operation";
-import { matchBookFeed } from "../../src/worker/book-feeds";
-import { discoverCrossSeeds, matchMovieFeed, matchTvFeed } from "../../src/worker/feed-matching";
+import { deliverFeed } from "../../src/worker/bindings/discovery";
 import { syncIndexerFeeds } from "../../src/worker/indexer-feeds";
 import { model } from "../fixtures/model";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -23,9 +22,6 @@ type Sweep = ReturnType<typeof workerSweep>;
 const tracker = { name: "Private tracker", baseUrl: "https://tracker.invalid/api", apiKey: secret };
 const novel = { title: "Tide", author: "Aster" };
 const attr = [{ name: "category", value: "fixture" }];
-const decisions = methods("read", "write");
-const routing = { decisions, ...methods("considered", "consider", "commit", "retry", "match") };
-
 function release<M extends IndexerMedia>(mediaType: M, title: string) {
   return {
     title, mediaType, provider: tracker.name, seeders: 3, leechers: 1, sizeBytes: 8, infoHash: null,
@@ -45,16 +41,6 @@ function ingest({ repo }: Fixture, media: IndexerMedia, title: string) {
   return repo.releaseInbox.ingest(feed.id, [release(media, title)], now)[0]!;
 }
 
-function videoInput({ repo }: Fixture, jobId: number, id: number, media: "tv" | "movie", title: string) {
-  const { feed_id, release_key, content_key, first_seen_at } = repo.releaseInbox.entries([id])[0]!;
-  return {
-    jobId,
-    entries: [{ ...listing(id, media, title), feed_id, release_key, content_key, first_seen_at }],
-    offers: [{ inboxId: id, key: releaseOfferFromResult(release(media, title)).key,
-      title, provider: tracker.name, sizeBytes: 8, seeders: 3, attributes: { attr } }],
-  };
-}
-
 function viewer({ repo }: Fixture) {
   return repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer" }).id;
 }
@@ -63,8 +49,8 @@ async function indexerAndMovie(sweep: Sweep) {
   using f = fixture();
   const { repo, host, settings } = f;
   const userId = viewer(f);
-  const { movieId, requestId, targetId } = repo.movies.request(userId, fixtureMovie, settings.movies.qualityPolicy);
-  const title = fixtureMovie.title;
+  const { targetId } = repo.movies.request(userId, fixtureMovie, settings.movies.qualityPolicy);
+  const title = fixtureMovie.title + " 2024 1080p";
   const pages: unknown[] = [];
   host.indexerFeedSources = async () => [tracker];
   host.indexerFeedGateway = {
@@ -77,11 +63,11 @@ async function indexerAndMovie(sweep: Sweep) {
   let checkInventory!: () => Promise<void>;
   await sweep.run(f, {
     kind: "indexer_feed_sync", id: repo.jobs.createJob({ type: "indexer_feed_sync" }).id, operation: syncIndexerFeeds,
-    grants: { inventories: [fn] },
+    grants: { inventories: [fn], live: true },
     inspect(d, check) {
       const read = d.inventories[0]!;
       const inventory = read();
-      checkInventory = async () => check(await inventory, { feeds: [fn], failure: null }, "indexer inventory");
+      checkInventory = async () => check(await inventory, { feeds: [{ endpoint: "https://tracker.invalid", open: fn }], failure: null }, "indexer inventory");
       expired = read;
     },
   });
@@ -93,113 +79,51 @@ async function indexerAndMovie(sweep: Sweep) {
   const job = repo.jobs.latestJobByType("movie_feed_match")!;
   const { releaseIds: [id] }: { releaseIds: [number] } = JSON.parse(job.payload_json!);
   expect(repo.releaseInbox.entries([id])[0]!.result.url).toContain(secret);
-  const { policy_key, policy_json, created_at } = f.db.query<{
-    policy_key: string; policy_json: string; created_at: string;
-  }, [number]>("SELECT policy_key, policy_json, created_at FROM movie_target_keys WHERE id=?").get(targetId)!;
-  const createdAt = repo.movies.requestById(requestId)!.created_at;
-  const target = { id: targetId, movie_id: movieId, policy_key, policy_json, created_at, active_version_id: null, revision: 0 };
-  const input = videoInput(f, job.id, id, "movie", title);
-  const calls: unknown[] = [];
-  host.movieFeedMatcher = async request => {
-    calls.push(request);
-    return [{ targetId, releaseIndexes: [0], reason: "Same film" }];
-  };
+  await checkDelivery(sweep, f, "movie_feed_match", job.id, id, "movie_acquire");
+  expect(repo.movies.currentAcquisition(targetId)).toBeTruthy();
+}
+
+async function checkDelivery(sweep: Sweep, f: Fixture, kind: "movie_feed_match" | "tv_feed_match" | "book_feed_match",
+  id: number, release: number, job: string) {
+  let expired!: () => boolean;
   await sweep.run(f, {
-    kind: "movie_feed_match", id: job.id, operation: matchMovieFeed, input,
-    grants: { ...routing, share: fn, queue: fn, films: methods("targets", "target", "movie", "demand", "repairSource", "busy") },
-    inspect({ films, decisions }, check) {
-      check(Reflect.apply(films.targets, {}, []), [target], "movie inventory");
-      check(films.movie(movieId), fixtureMovie, "movie details");
-      check(films.demand(target), { item: { media: "movie", id: targetId }, evicted: false,
-        claims: [{ requestId, userId, createdAt, source: "direct" }] }, "movie demand");
-      check(decisions.read("unknown"), undefined, "fresh movie decision");
-    },
+    kind, id, operation: deliverFeed, input: "match", grants: { deliver: fn },
+    inspect(d) { expired = d.deliver; },
   });
-  expect(calls).toEqual([{ targets: [{ targetId, movie: fixtureMovie }], offers: input.offers }]);
-  const acquisition = repo.movies.currentAcquisition(targetId)!;
-  expect(repo.jobs.getJob(acquisition.job_id!)!.type).toBe("movie_acquire");
-  expect(JSON.parse(acquisition.decision_json!).feedOffers[0].inboxId).toBe(id);
-  expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+  expect(expired).toThrow(LostLease);
+  const rows = f.db.query(`
+    SELECT j.type, d.release_id, f.state, f.input, f.decision FROM lifecycle_engine_deliveries d
+    JOIN jobs j ON j.id=d.job_id JOIN lifecycle_engine_feed_decisions f ON f.source_job_id=d.source_job_id
+    WHERE d.source_job_id=?`).values(id);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.slice(0, 2)).toEqual([job, release]);
+  expect(JSON.stringify(rows)).not.toContain(secret);
+  expect(JSON.parse(String(rows[0]![4])).changes).toEqual([
+    { kind: "open", item: expect.any(String), reason: "initial" },
+  ]);
 }
 
 async function television(sweep: Sweep) {
   using f = fixture();
-  const { repo, host, settings } = f;
+  const { repo, settings } = f;
   const entry = catalog();
   entry.episodes = entry.episodes.slice(0, 1);
-  const episode = entry.episodes[0]!;
-  const userId = viewer(f);
-  const { requestId, targetId, entryId, episodeIds } = repo.tv.request(userId, entry, settings.movies.qualityPolicy, [episode.key]);
-  const createdAt = repo.tv.requestById(requestId)!.created_at;
-  const ref = (provider: string, id: string) => ({ provider, id, instance: null, source: entry.source });
-  const title = entry.title + " S02E01";
-  const id = ingest(f, "tv", title);
-  const job = repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds: [id], shareIdentity: 1 } });
-  const matches: unknown[] = [];
-  host.tvFeedMatcher = async ({ targets, offers }) => {
-    matches.push([targets.map(t => t.episodes.map(ep => ep.id)), offers.map(o => o.title)]);
-    return [{ targetId, releaseIndexes: [0], reason: "Requested pilot", reuseOnly: false }];
-  };
-  await sweep.run(f, {
-    kind: "tv_feed_match", id: job.id, operation: matchTvFeed, input: videoInput(f, job.id, id, "tv", title),
-    grants: { ...routing, queue: fn, share: fn, joint: fn,
-      series: methods("feedInventory", "entry", "promotionEnabled", "season", "active", "joined") },
-    inspect({ series }, check) {
-      check(series.entry(entryId), {
-        ...entry, id: entryId, posterUrl: null, backdropUrl: undefined, refs: [ref("anidb", "11826"), ref("tvdb", "307375")],
-        episodes: [{ ...episode, id: episodeIds[0], refs: [ref("tvdb", "201")],
-          identity: { source: entry.source, stability: "provider" },
-          numbering: episode.numbering.map(row => ({ ...row, entryId })) }],
-      }, "TV entry");
-      const inventory = series.feedInventory(false, targetId);
-      expect([...inventory.keys()]).toEqual([targetId]);
-      const seriesTarget = inventory.get(targetId)!;
-      check(seriesTarget.demand, [{ requestId, episodeIds, userId, createdAt, source: "direct" }], "episode demand");
-      expect(series.joined(targetId, requestId, episodeIds)).toBe(false);
-    },
-  });
-  expect(matches).toEqual([[[episodeIds], [title]]]);
-  const acquisition = repo.tv.acquisitions(targetId)[0]!;
-  expect(repo.jobs.getJob(acquisition.job_id!)!.type).toBe("tv_acquire");
-  expect(JSON.parse(acquisition.decision_json!)).toMatchObject({
-    feedEvidence: { sourceJobId: job.id, targetId, requestId, requestedEpisodeIds: episodeIds },
-    feedOffers: [{ inboxId: id }],
-  });
-  expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+  const { targetId } = repo.tv.request(viewer(f), entry, settings.movies.qualityPolicy, [entry.episodes[0]!.key]);
+  const id = ingest(f, "tv", entry.title + " S02E01 1080p");
+  const job = repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds: [id] } });
+  await checkDelivery(sweep, f, "tv_feed_match", job.id, id, "tv_acquire");
+  expect(repo.tv.acquisitions(targetId)).toHaveLength(1);
 }
 
 async function bookMatch(sweep: Sweep) {
   using f = fixture();
-  const { repo, host } = f;
+  const { repo } = f;
   const { id: bookId } = repo.catalog.createBook(novel);
-  const book = { ...novel, id: bookId, addedAt: repo.catalog.getBook(bookId)!.addedAt,
-    language: null, identifiers: {}, audioStatus: "wanted", ebookStatus: "wanted" };
-  const id = ingest(f, "audio", novel.title);
+  repo.catalog.recordRequest(bookId, viewer(f));
+  const id = ingest(f, "audio", novel.title + " Aster English M4B");
   const job = repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds: [id] } });
-  host.bookFeedMatcher = async ({ releases }) => {
-    expect(releases).toEqual([listing(id, "audio", novel.title).result]);
-    return [{ bookId, media: "audio", releaseIndexes: [0], reason: "Matching recording" }];
-  };
-  let stale!: () => void;
-  await sweep.run(f, {
-    kind: "book_feed_match", id: job.id, operation: matchBookFeed, input: [listing(id, "audio", novel.title)],
-    grants: { ...routing, busy: fn, acquire: fn, review: methods("books", "book", "demand", "facts") },
-    inspect({ review, consider }, check, hostile) {
-      check(review.books(), [book], "book inventory");
-      const row = review.book(bookId)!;
-      check(row, book, "book details");
-      check(review.demand(row, "audio"), { item: { media: "audio", id: bookId }, purpose: "initial" }, "recording demand");
-      check(review.facts(row, "audio"), { ...novel, media: "audio", language: null, identifiers: {},
-        editionPreference: f.settings.agents.editionPreference, releases: [], manifestations: [] }, "edition facts");
-      if (hostile) expect(() => consider(id, "movie", bookId, "wrong", job.id, "wrong")).toThrow("Foreign feed consideration");
-      stale = () => consider(id, "book:audio", bookId, "late", job.id, "late");
-    },
-  });
-  expect(stale).toThrow(LostLease);
-  const acquisition = repo.jobs.latestJobByType("acquire")!;
-  expect(acquisition.book_id).toBe(bookId);
-  expect(JSON.parse(acquisition.payload_json!)).toMatchObject({ media: ["audio"], feedCandidateIds: [id] });
-  expect(repo.releaseInbox.consideredEntries("book:audio", bookId).map(row => row.id)).toEqual([id]);
+  await checkDelivery(sweep, f, "book_feed_match", job.id, id, "acquire");
+  expect(repo.jobs.latestJobByType("acquire")!.book_id).toBe(bookId);
 }
 
 function retainedBook({ repo, root }: Fixture) {
@@ -212,7 +136,7 @@ function retainedBook({ repo, root }: Fixture) {
   return { media: "ebook" as const, targetId: id };
 }
 
-async function reuse(sweep: Sweep) {
+async function reuse() {
   using f = fixture();
   const { repo, host } = f;
   const scope = retainedBook(f);
@@ -220,15 +144,10 @@ async function reuse(sweep: Sweep) {
   const job = repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [id] } });
   host.recentWorkMatches = new RecentWorkMatches();
   host.bookFeedMatcher = async () => [{ bookId: scope.targetId, media: scope.media, releaseIndexes: [0], reason: "Owned edition" }];
-  await sweep.run(f, {
-    kind: "torrent_reuse_feed", id: job.id, operation: discoverCrossSeeds,
-    grants: { decisions, ...methods("identify", "books", "matchBooks", "queue", "retry") },
-    input: { entries: [listing(id, "ebook", novel.title)], identity: undefined },
-    inspect(d, check) {
-      if (!("books" in d)) throw Error("Missing retained book lookup");
-      check(d.books(), [{ ...novel, bookId: scope.targetId, media: scope.media, language: null }], "retained work");
-    },
-  });
+  // The old callback is gone. Keep the required user-visible result on
+  // the real dispatcher. The pending reuse route must still fail this check.
+  await tickJob(host, job.id);
+  expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   const seed = repo.jobs.latestJobByType("torrent_reuse")!;
   expect(repo.crossSeed.receipts()).toMatchObject([{ jobId: seed.id, origin: "rss", command: { scope, releaseId: id } }]);
   expect(repo.jobs.listJobsByType("acquire")).toHaveLength(0);
@@ -298,10 +217,14 @@ async function backfill(sweep: Sweep) {
   expect(repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
 }
 
-export async function discoveryJobs(sweep: ReturnType<typeof workerSweep>) {
+export async function deliveryJobs(sweep: Sweep) {
   await indexerAndMovie(sweep);
   await television(sweep);
   await bookMatch(sweep);
-  await reuse(sweep);
+}
+
+export async function discoveryJobs(sweep: Sweep) {
+  await deliveryJobs(sweep);
+  await reuse();
   await backfill(sweep);
 }

@@ -5,6 +5,8 @@ import { linkedFamilies, validateFamilies, type FamilyRegistration } from "../me
 import { selection } from "@podible/application/item-command";
 import type { CatalogDisplay, ItemServices } from "../media/item-family";
 import { transmissionRetirementDaemon } from "../media/torrent-retirement-transmission";
+import { lifecycleCatalogs } from "./lifecycle-catalog";
+import type { Registration } from "@podible/engine/values/family";
 
 // Do not accept a structural look-alike at either dispatch boundary. These
 // sets establish provenance only; no services can be retrieved from them.
@@ -33,7 +35,7 @@ export function workerRegistrations(host: {
   return registrations;
 }
 
-export function bindCatalogs(linked: typeof linkedFamilies) {
+export function bindCatalogs(linked: typeof linkedFamilies, readers: readonly Registration[] = []) {
   const registrations: readonly FamilyRegistration[] = validateFamilies(linked);
   const {clients} = linked;
   const families = Object.freeze(clients?.indexer.families.map(name => {
@@ -52,7 +54,8 @@ export function bindCatalogs(linked: typeof linkedFamilies) {
     if (!clients) throw Error("Missing catalog clients");
     return selection.array().parse(await clients.indexer.search(scope));
   };
-  const host = Object.freeze({registrations, families, displays, discover,
+  const catalog = readers.length ? { lifecycle: lifecycleCatalogs(readers) } : {};
+  const host = Object.freeze({...catalog, registrations, families, displays, discover,
     client: clients && {id:clients.client.id}, storage: clients && itemStorage(clients.root)});
   catalogHosts.add(host);
   return host;

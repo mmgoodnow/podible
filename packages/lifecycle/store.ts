@@ -48,7 +48,7 @@ export function admitOnce(db:Database, commandId:string|undefined, digest:string
 }
 export { recordImports, confirmImport, importEvidence, type Incoming } from "./imports";
 export { choiceSlots, consumerManifest, provenConsumers, provenFiles, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
-export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
+export { attemptDemand, attemptScope, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 export { assertVersionMembership, fileManifest, lostVersionFiles, publicationFileUse, retainedVersionFiles } from "./versions";

@@ -38,6 +38,10 @@ jobs:
           sudo apt-get update
       - run: sudo apt-get install -y ffmpeg unzip wamerican
       - run: bun install --frozen-lockfile
+      - name: Check shared engine and discovery boundaries
+        run: bun run acceptance:architecture
+      - name: Prove the worker test catches dropped releases
+        run: bun run acceptance:mutate-discovery
       - name: Test application measurements and verify the baseline
         run: |
           python3 -B -m unittest discover -s scripts/history -p test_application.py

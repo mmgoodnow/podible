@@ -21,6 +21,12 @@
     "test": "bun test",
     "acceptance": "python3 -B scripts/history/acceptance.py",
     "acceptance:plan": "bun scripts/stage-0b/review.ts",
+    "acceptance:architecture": "bun scripts/stage-0b/architecture/check.ts --static-gate --verbose",
+    "acceptance:mutate-discovery": "python3 -B scripts/stage-0b/architecture/mutate-discovery.py",
+    "acceptance:stage2c": "bun run acceptance:architecture && bun test --isolate ./test/unit/media-boundaries.test.ts ./test/unit/engine-feed.test.ts ./test/architecture/lifecycle-delivery.test.ts ./test/unit/lifecycle-consider.test.ts ./test/unit/lifecycle-feed-commit.test.ts ./test/architecture/lifecycle-feed-upgrades.test.ts ./test/architecture/lifecycle-discovery.test.ts ./test/architecture/lifecycle-feed-books.test.ts ./test/integration/lifecycle-feed-cursor.test.ts",
+    "acceptance:stage1": "bun test test/unit/lifecycle-step.test.ts test/unit/engine-readers.test.ts test/unit/engine-providers.test.ts test/architecture/lifecycle-integration.test.ts",
+    "acceptance:stage2a": "bun test --isolate test/unit/lifecycle-step.test.ts test/unit/lifecycle-coverage.test.ts test/unit/engine-readers.test.ts test/unit/engine-providers.test.ts test/unit/lifecycle-catalog.test.ts test/architecture/lifecycle-integration.test.ts test/architecture/lifecycle-assembly.test.ts",
+    "acceptance:stage2b": "bun test --isolate ./test/unit/lifecycle-step.test.ts ./test/unit/lifecycle-coverage.test.ts ./test/unit/engine-readers.test.ts ./test/unit/engine-providers.test.ts ./test/unit/lifecycle-catalog.test.ts ./test/architecture/lifecycle-integration.test.ts ./test/architecture/lifecycle-assembly.test.ts ./test/unit/lifecycle-feed.test.ts ./test/unit/lifecycle-feed-signal.test.ts ./test/unit/indexer-feeds.test.ts ./test/integration/indexer-feeds.test.ts ./test/integration/lifecycle-feed-cursor.test.ts ./test/architecture/lifecycle-discovery.test.ts ./test/architecture/lifecycle-feed-books.test.ts",
     "generate:db-types": "bun run scripts/generate-db-types.ts",
     "check:db-types": "bun run scripts/generate-db-types.ts --check",
     "typecheck": "bun check && bun check -p web && bun check -p packages/database && bun check -p packages/application && bun check -p packages/books && bun check -p packages/video && bun check -p packages/movies && bun check -p packages/tv"

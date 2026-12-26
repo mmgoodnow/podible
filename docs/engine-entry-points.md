@@ -22,7 +22,8 @@ Current owners are relative to `src/worker` unless qualified. Owner names identi
 | Job | `reconcile` `full_library_refresh` | maintenance, bindings/library, src/library/scanner | **Observation** of contents and drift. Remove direct import and local promotion. |
 | Job | `tv_sync` `movie_dual_write_sync` | bindings/sync | **Observation** of authoritative demand or a catalog revision. Preserve source and generation. A failed sync withdraws nothing. |
 | Job | `indexer_feed_sync` | bindings/discovery, indexer-feeds | **Observation** of individual pages. Keep cursor and gap recovery. Admit eligible episodes immediately. |
-| Job | `tv_feed_match` `movie_feed_match` `book_feed_match` `torrent_reuse_feed` | feed-matching, bindings/discovery, bindings/families | **Remove** separate selectors. Retain both feed and work-specific inputs for the same readers and step. |
+| Job | `tv_feed_match` `movie_feed_match` `book_feed_match` | bindings/discovery, src/runtime/persistence/engine-feed | **Observation** of associated item IDs and the complete reading. The engine decides before opening or waking an acquisition. |
+| Job | `torrent_reuse_feed` | invoker, pending integration | **Remove** the independent reuse selector. The job remains unconnected pending shared reuse and conversion of outstanding work. |
 | Job | `retention_cleanup` | bindings/maintenance, src/media/retention-execution | **Command** for device-scoped eviction. Check all owners again before unlink. |
 | Job | `torrent_stewardship_collect` | bindings/maintenance, src/media/torrent-stewardship-worker | **Observation** of tracker health, seed time and custody. Decisions about removal and test cleanup go through the engine. |
 | Job | `chapter_analysis` `cover_generation` `metadata_hydration` | bindings/library | **Service** for version-bound enrichment. Changed catalog evidence can be observed independently. |
@@ -79,6 +80,7 @@ The inventory groups writes by source module. `packages/lifecycle` is the defaul
 
 | Kind | Current modules | Destination and obligation |
 |---|---|---|
+| Writer | `engine-journal` | Record pre-acquisition decisions including no-ops. Save assignments under the same transaction as the reservation and fence each subsequent worker decision. |
 | Writer | `demand` `test-demands` | Apply actor, source, item and generation changes, preserving test isolation. |
 | Writer | `attempts` `coordination` | Store attempts, owners, selections and handoffs. Remove autonomous arbitration. |
 | Writer | `contributions` `releases` `rankings` | Save evidence and reproducible comparisons, including alternatives. |

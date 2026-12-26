@@ -1,4 +1,4 @@
-import { rejectionReasons } from "@podible/engine/acquisition";
+import { rejectionReasons } from "@podible/engine/rejections";
 import { z } from "zod";
 
 // The public projection never carries release IDs, URLs or reviewer text.

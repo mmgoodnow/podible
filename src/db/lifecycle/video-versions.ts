@@ -39,15 +39,18 @@ export function attributedVideoVersions(db: Database, kind: Video) {
         OR k.id IS NULL OR inventory.id IS NULL)))`;
 }
 
-export function satisfactoryMovie(db:Database, target:number) {
+// Existing targets keep the user's selected policy. Return only the
+// interpretation of the stored facts. The engine decides whether a request
+// still needs work, including when the evidence is incomplete.
+export function movieEligibility(db:Database, target:number) {
   const row = typedGet(db, sql<{policy_json:string;facts_json:string}>`
     SELECT t.policy_json,v.facts_json FROM movie_target_keys t
     JOIN lifecycle_publications p ON p.item_id=t.scope AND p.status='active'
     JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=t.movie_id
     JOIN ${sql.raw(attributedVideoVersions(db,"movie"))} h ON h.version_id=v.id
     WHERE t.id=${target}`);
-  return !!row && evaluateVideoQuality(videoQualityPolicySchema.parse(JSON.parse(row.policy_json)),
-    videoFactsSchema.parse(JSON.parse(row.facts_json))).eligibility==="eligible";
+  return row ? evaluateVideoQuality(videoQualityPolicySchema.parse(JSON.parse(row.policy_json)),
+    videoFactsSchema.parse(JSON.parse(row.facts_json))).eligibility : "needs-verification";
 }
 
 export function recordMovieVersion(db: Database, target: { id: number; movie_id: number },
@@ -61,15 +64,15 @@ export function recordMovieVersion(db: Database, target: { id: number; movie_id:
 }
 
 export function recordTvVersion(db: Database, target: { id: number; entry_id: number },
-  acquisitionId: number, facts: string, createdAt: string, files: { id: string; episodeIds: number[] }[]) {
+  acquisitionId: number, facts: string, createdAt: string, files: { id: string; episodeIds: number[]; part?: number }[]) {
   const { id } = typedGet(db, dbSql.insertInto("tv_version_keys")
     .values({ target_id: target.id, entry_id: target.entry_id, facts_json: facts }).returning("id"))!;
-  const coverage = new Map<number, { id: string; sequence: number }[]>();
+  const coverage = new Map<number, { id: string; sequence: number; part?: number }[]>();
   for (const [sequence, file] of files.entries()) {
     for (const episode of file.episodeIds) {
       let members = coverage.get(episode);
       if (!members) coverage.set(episode, members = []);
-      members.push({ id: "managed:" + file.id, sequence });
+      members.push({ id: "managed:" + file.id, sequence, part: file.part });
     }
   }
 

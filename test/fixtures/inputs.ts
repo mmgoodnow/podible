@@ -20,14 +20,6 @@ export function forBookAdmission({ jobs }: TestStores) {
   return { admit: jobs.admit.bind(jobs) };
 }
 
-export function forBookDemand({ settings, catalog, retention }: TestStores) {
-  return {
-    getJsonState: settings.getJsonState.bind(settings),
-    catalog: { claims: catalog.claims.bind(catalog) },
-    retention: { suspended: retention.suspended.bind(retention) },
-  };
-}
-
 export function forBookDownloadClient({ bookTorrents, bookReleases, releaseHealth }: TestStores) {
   return {
     bookTorrents: { get: bookTorrents.get.bind(bookTorrents), members: bookTorrents.members.bind(bookTorrents) },

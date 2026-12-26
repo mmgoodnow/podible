@@ -1,6 +1,6 @@
 import { expect, expectTypeOf, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import type { AcquisitionPlan } from "@podible/engine/acquisition";
+import type { mentionedItems } from "../../src/media/lifecycle-matching";
 import { initializeApplication } from "../../src/db";
 import path from "node:path";
 
@@ -46,7 +46,7 @@ test("engine decisions do not import format workflows or application storage", a
     "transfer-controls", "transfer-manager", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
-    ...["acquisition", "parts", "observation", "choices", "item", "feed", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
+    ...["step", "apply", "offer", "consider", "receipts", "parts", "observation", "choices", "item", "feed", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
   ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
@@ -76,57 +76,43 @@ test("only inventory writes claims, the release store saves book releases and pu
     expect(await Bun.file(path.join(src,file)).text()).toContain("activateSelection(");
   for (const file of ["library/importer.ts", "media/publication.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<[^\n]+>)?\(/);
-  for (const file of ["media/publication.ts", "worker/publish-versions.ts"])
-    expect(await Bun.file(path.join(src,file)).text()).toMatch(/\bpublishProjection(?:<[^\n]+>)?\(/);
+  expect(await Bun.file(path.join(src, "media/publication.ts")).text()).toContain("publishProjection");
+  const host = await Bun.file(path.join(src, "worker/lifecycle/host.ts")).text();
+  expect(host.indexOf("store.commit(")).toBeGreaterThan(0);
+  for (const change of ["media.activate(", "media.register("])
+    expect(host.indexOf(change)).toBeGreaterThan(host.indexOf("store.commit("));
+  expect(await Bun.file(path.join(src, "worker/publish-versions.ts")).exists()).toBe(false);
   expect(await Bun.file(path.join(src,"worker/item-publication.ts")).exists()).toBe(false);
 });
 
-test("only the shared feed dispatcher commits acquisition receipts", async () => {
-  const callers = [], writers = [];
+test("only the shared feed route can record a decision or deliver it to a reserved owner", async () => {
+  const owners: Record<string, string[]> = {};
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
-    for (const _ of source.matchAll(/\.consider\s*\(/g)) callers.push(file);
-    if ([...source.matchAll(insert)].some(match => match[1] === "release_considerations")) writers.push(file);
+    for (const [, call] of source.matchAll(/\b(recordFeedDecision|assignFeed|step|driveLifecycle|beginRetirementPass)\s*\(/g))
+      if (call !== "step" || source.includes("@podible/engine/step")) (owners[call] ??= []).push(file);
+    expect(source, file).not.toMatch(/\.consider\s*\(/);
+    if ([...source.matchAll(insert)].some(match => match[1] === "release_considerations"))
+      expect(file).toBe("media/release-inbox.ts");
   }
-  expect(callers.sort()).toEqual(["worker/bindings/discovery.ts", "worker/feed-matching.ts"]);
-  const binder = await Bun.file(path.join(src, "worker/bindings/discovery.ts")).text();
-  expect(binder).toMatch(/turn\.transaction\(\(\) => inbox\.consider\([^)]*, jobId\)\)/);
-  expect(writers).toEqual(["media/release-inbox.ts"]);
-  for (const file of ["movies/feed.ts", "tv/feed.ts", "worker/book-feeds.ts"])
-    expect(await Bun.file(path.join(src, file)).text()).toContain("return matchFeedItems");
+  const route = "runtime/persistence/engine-feed.ts";
+  expect(owners.recordFeedDecision).toEqual([route]);
+  expect(owners.assignFeed).toEqual([route]);
+  expect(owners.step.sort()).toEqual([route, "worker/lifecycle/host.ts"]);
+  expect(owners.driveLifecycle.sort()).toEqual(["worker/bindings/lifecycle.ts", "worker/lifecycle/host.ts"]);
+  expect(owners.beginRetirementPass).toEqual(["media/torrent-retirement-worker.ts"]);
 });
 
-test("only the shared acquisition reader supplies facts to the engine", async () => {
-  for (const name of ["acquire", "video-plan", "book-operation", "acquisition-input"])
-    expect(await Bun.file(path.join(src, "worker", name + ".ts")).exists(), name).toBe(false);
-
-  expectTypeOf<Extract<AcquisitionPlan, { intent: "offers" }>>().not.toHaveProperty("ranking");
-  const named = /\bimport\s*(?:type\s*)?\{([^{}]*)\}\s*from\s*["']@podible\/engine\/acquisition["']/g;
-  const owners = [];
-  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
-    const source = await Bun.file(path.join(src, file)).text();
-    expect(source, file).not.toMatch(/\b(?:bookFacts|bookInputs|movieInputs|tvInputs|orderedInputs|acquisitionInput)\b/);
-    expect(source, file).not.toMatch(/\b(?:prepared|reviewedPage)\s*[<(]|\branking\s*[:(]/);
-    if (/\bintent\s*:\s*["']offers["']/.test(source)) expect(file).toBe("worker/acquisition.ts");
-    if (/\btransferSteps\s*\(/.test(source)) expect(file).toBe("worker/acquisition.ts");
-    if (!source.includes("@podible/engine/acquisition")) continue;
-    // A namespace or re-export could hide the page builder behind another name.
-    expect(source.replace(named, ""), file).not.toContain("@podible/engine/acquisition");
-    for (const [, names] of source.matchAll(named)) {
-      expect(names, file).not.toMatch(/\b(?:prepared|reviewedPage|AcquisitionPage)\b/);
-      if (/\bacquire\b/.test(names)) owners.push(file);
-    }
-  }
-  expect(owners).toEqual(["worker/acquisition.ts"]);
-
-  // Check the function, not just the module: a dispatcher over local planners is still four workflows.
-  const source = await Bun.file(path.join(src, "worker/acquisition.ts")).text();
-  const js = new Bun.Transpiler({ loader: "ts", target: "bun" }).transformSync(source);
-  const reader = js.match(/export async function readAcquisition\b[^]*?\n}/)?.[0] ?? "";
-  expect(reader.match(/\bacquire\(/g)).toHaveLength(1);
-  expect(reader.match(/\btransferSteps\(/g)).toHaveLength(1);
-  expect(source).not.toMatch(/\b(book|tv|movie|ordered|video)|\bin\s+(task|input|ctx)\b/i);
-  expect(js.replace(reader, "")).not.toMatch(/\bacquire\(|\bintent: "offers"/);
+test("the matching interface has item references only", () => {
+  type Input = Parameters<typeof mentionedItems>[0];
+  type Row = Input["results"][number];
+  expectTypeOf<keyof Input>().toEqualTypeOf<"results">();
+  expectTypeOf<keyof Row>().toEqualTypeOf<"prospects" | "leads" | "conflicts" | "unresolved">();
+  expectTypeOf<keyof Row["prospects"][number]>().toEqualTypeOf<"item">();
+  expectTypeOf<keyof Row["leads"][number]>().toEqualTypeOf<"item">();
+  expectTypeOf<keyof Row["conflicts"][number]>().toEqualTypeOf<"item">();
+  expectTypeOf<keyof Row["unresolved"][number]["alternatives"][number]>().toEqualTypeOf<"item">();
+  expectTypeOf<Parameters<typeof mentionedItems>>().toEqualTypeOf<[Input]>();
 });
 
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {
@@ -141,39 +127,17 @@ test("media workflows share the attempt loop and screen registration checkpoints
       expect(await Bun.file(path.join(src,family,"acquisition-"+phase+".ts")).exists()).toBe(false);
     }
   }
-  const selection = await Bun.file(path.join(src, "worker/video-selection.ts")).text();
-  expect(selection).not.toMatch(/\b(?:discover|waitForIndexers|deferProvider)\s*\(/);
-  expect(selection).not.toMatch(/\bdiscoverReleases\b/);
-  expect(selection.match(/\bsearchSources\s*\(/g)).toHaveLength(1);
-  expect(selection.match(/\bsearchRanked\s*\(/g)).toHaveLength(1);
-  const discoveryOwners: string[] = [];
-  const retirementOwners: string[] = [];
-  const engineCalls: string[] = [];
-  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
-    const source = await Bun.file(path.join(src, file)).text();
-    if (/\bdiscoverReleases\b/.test(source)) discoveryOwners.push(file);
-    for (const [, name] of source.matchAll(/\b(drive|fulfill)\s*\(/g)) engineCalls.push(file + ":" + name);
-    for (const _ of source.matchAll(/\bbeginRetirementPass\s*\(/g)) retirementOwners.push(file);
-  }
-  expect(discoveryOwners.sort()).toEqual(["worker/provider-step.ts", "worker/selection.ts"]);
-  expect(retirementOwners).toEqual(["media/torrent-retirement-worker.ts"]);
-  expect(engineCalls.sort()).toEqual(["worker/acquisition-operation.ts:drive", "worker/acquisition-operation.ts:fulfill"]);
-  const shared = await Bun.file(path.join(src, "worker/selection.ts")).text();
-  expect(shared.match(/\bdiscoverReleases\s*\(/g)).toHaveLength(1);
-  expect(shared).toMatch(/export async function searchRanked\b[^]*?await discoverReleases\s*\(ctx,/);
-  expect(await Bun.file(path.join(src,"worker/downloads.ts")).exists()).toBe(false);
-  const downloads = await Bun.file(path.join(src, "worker/book-input.ts")).text();
-  expect(downloads).not.toContain('resume({stage:"resume"');
-  expect(downloads).not.toContain("observeTransfers");
-  expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);
-  expect(downloads).toContain("bookImportStages(");
-  expect(downloads).not.toContain("createJob(");
-  const imports = await Bun.file(path.join(src, "worker/imports.ts")).text();
-  expect(imports).not.toMatch(/\b(?:processImportJob|resume|drive|advance|fulfill)\s*\(/);
-  expect(downloads).toMatch(/return resume\(\{release,payload\},\{[^]*?\.\.\.bookImportStages\(ctx\.files,\{id,type:"import"\}\)/);
-  const engine = await Bun.file(path.join(src,"../packages/engine/acquisition.ts")).text();
-  expect(engine).not.toMatch(/\branking\s*\??\s*[:(]|\.ranking\b/);
-  expect(engine).toMatch(/export function resume<[^]*?\):Inspection\s*\{\s*return \{intent:"inspect",source,/);
+  for (const name of ["acquisition", "acquisition-operation", "acquisition-types", "book-input", "video-input",
+    "video-selection", "selection", "imports", "book-feeds", "feed-matching", "work-feed", "downloads"])
+    expect(await Bun.file(path.join(src, "worker", name + ".ts")).exists(), name).toBe(false);
+  expect(await Bun.file(path.join(src, "../packages/engine/acquisition.ts")).exists()).toBe(false);
+  const host = await Bun.file(path.join(src, "worker/lifecycle/host.ts")).text();
+  expect(host).not.toMatch(/\b(book|movie|tv|video|ordered|audiobook|ebook)\b/);
+  expect(host).toContain('action.kind==="add"');
+  expect(host).toContain('reason:"uncertain-effect"');
+  const effects = await Bun.file(path.join(src, "worker/lifecycle/effects.ts")).text();
+  for (const kind of ["search", "add", "reconcile", "observe-transfer", "inspect", "publish"])
+    expect(effects).toContain('case "' + kind + '"');
   expect(await Bun.file(path.join(src,"worker/item-operation.ts")).exists()).toBe(false);
   expect(await Bun.file(path.join(src,"worker/media-adapters.ts")).exists()).toBe(false);
 });

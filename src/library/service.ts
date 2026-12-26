@@ -12,7 +12,7 @@ import type { SettingsStore } from "../db/settings-store";
 import type { DownloadDescriptor, DownloadStep, Registration } from "../media/transfer-manager";
 import type { attached } from "../media/book-ranking";
 import { fingerprint } from "../media/ranking";
-import type { RejectedRelease } from "@podible/engine/acquisition";
+import type { RejectedRelease } from "@podible/engine/rejections";
 import type { prepareBookDownload, BookTorrentBinding } from "../media/book-torrents";
 import type { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";

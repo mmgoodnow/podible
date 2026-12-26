@@ -1,0 +1,169 @@
+import { expect, spyOn, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { INDEXER_FEED_INTERVAL_MS } from "@podible/application/providers";
+import { LifecycleStore } from "@podible/lifecycle/store";
+import { scheduleTick } from "../../src/application/periodic";
+import { JOB_TYPES, type JobName } from "../../src/job-types";
+import * as openLibrary from "../../src/library/openlibrary";
+import { bindSchedule } from "../../src/worker";
+import { fixture } from "../fixtures/pressure";
+import { calls, presentFeed, type Offering } from "./lifecycle-client";
+import { book, part, scenario } from "./lifecycle-library";
+
+test("A library-owned ebook starts from RSS without a personal request", async () => {
+  await using f = await fixture();
+  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
+  const app = await scenario(f, "rss-library-ebook");
+  const { id } = f.repo.catalog.createBook({ title: book.title, author: book.author });
+  const item = "ebook:" + id;
+  const claims = () => f.db.query<{ id: string; source: string; user_id: number | null }, [string]>(
+    "SELECT id,source,user_id FROM lifecycle_demands WHERE item_id=? AND withdrawn_at IS NULL").all(item);
+  const baseline = claims();
+  expect(baseline).toEqual([{ id: "library:" + id, source: "library", user_id: null }]);
+  expect(app.active()).toEqual([]);
+  expect(app.sql("SELECT id FROM lifecycle_acquisitions")).toEqual([]);
+  const copy: Offering = { title: "Low Tide Reed EPUB", media: "ebook",
+    path: "Low Tide Reed.epub", file: "book.epub", visible: false };
+  await app.present([copy]);
+  await presentFeed(f.root, "ebook", [copy]);
+  await app.rpc("indexerFeeds.sync", {});
+  await app.run();
+  const decisions = app.sql(`SELECT json_type(state,'$.items[0].active'),json_array_length(state,'$.items[0].owners'),
+    decision->>'$.changes[0].item',decision->>'$.changes[0].kind',decision->>'$.changes[0].reason'
+    FROM lifecycle_engine_feed_decisions`);
+  expect(decisions).toEqual([["null", 0, item, "open", "initial"]]);
+  expect(app.active()).toEqual([item]);
+  const url = (await app.rpc("library.get", { bookId: id })).book.playback.ebook.downloadUrl;
+  expect((await app.download(url)).equals(await readFile(join(f.root, "book.epub")))).toBe(true);
+  expect(claims()).toEqual(baseline);
+  expect(app.count("search")).toBe(0);
+  expect(app.count("file-list")).toBe(1);
+  expect(app.count("add-request")).toBe(1);
+  expect(app.notices()).toBe(0);
+  expect(offline).not.toHaveBeenCalled();
+  await app.save({ claims: claims(), decisions, downloads: app.count("accepted"), searches: app.count("search") });
+}, 25_000);
+
+async function recording(name: string, exercise: (control: {
+  app: Awaited<ReturnType<typeof scenario>>;
+  id: number;
+  poll(rows: Offering[], provider?: string, mode?: string): Promise<void>;
+  listen(): Promise<number[]>;
+  sources(): number;
+}) => Promise<object>) {
+  await using f = await fixture();
+  using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
+  using lookup = spyOn(openLibrary,"resolveOpenLibraryCandidate").mockResolvedValue({
+    ...book, identifiers: {openlibrary:book.openLibraryKey}, series:[],
+  });
+  using metadata = spyOn(openLibrary,"fetchOpenLibraryMetadata").mockResolvedValue(null);
+  const previous = process.env.PODIBLE_DERIVED_DIR;
+  process.env.PODIBLE_DERIVED_DIR = join(f.root,"derived");
+  try {
+    const app = await scenario(f,name);
+    await app.tones(5);
+    const first = [part(3),part(1),part(2)];
+    await app.present(first);
+    const {book:{id}} = await app.rpc("library.create",{openLibraryKey:book.openLibraryKey});
+    await app.run();
+    const audio = async () => (await app.rpc("library.get",{bookId:id})).book.playback.audio;
+    const url = (await audio()).streamUrl;
+    const listen = async () => {
+      expect((await audio()).streamUrl).toBe(url);
+      return app.stream(url,name,[3,42,83,98,128]);
+    };
+    const before = await listen();
+    expect(before).toEqual([1,2,3,0,0]);
+    expect(app.notices()).toBe(2);
+    const searches = app.count("search");
+    expect(searches).toBeGreaterThan(0);
+    // Only the normal feed poll is due. Supply the scheduler with successive
+    // deadlines, keeping the acquisition's separate retry timer in the future.
+    const schedule = bindSchedule(f.db)(f.settings,false);
+    const next = new Map<JobName,number>(JOB_TYPES.map(type=>[type,Number.MAX_SAFE_INTEGER]));
+    next.delete("indexer_feed_sync");
+    let now = Date.now();
+    const offered = [...first];
+    const poll = async (rows:Offering[],provider="Fixture",mode="finish") => {
+      offered.push(...rows);
+      await app.present(offered.map(row=>({...row,visible:false})));
+      await presentFeed(f.root,"audio",rows,provider);
+      const pages = app.count("rss-page");
+      scheduleTick(schedule,next,now);
+      now += INDEXER_FEED_INTERVAL_MS;
+      expect(next.get("indexer_feed_sync")).toBe(now);
+      await app.run(mode);
+      expect(app.count("rss-page")).toBe(pages+1);
+      expect(app.count("search")).toBe(searches);
+    };
+    const item = "audio:"+id;
+    const sources = () => new LifecycleStore(f.db).reuseFiles([item]).get(item)!.length;
+    const evidence = await exercise({app,id,poll,listen,sources});
+    expect(app.count("search")).toBe(searches);
+    expect(app.count("model")).toBe(0);
+    expect(offline).not.toHaveBeenCalled();
+    const accepted = calls(f.root).filter(c=>c.kind==="accepted").map(c=>c.subject);
+    expect(new Set(accepted).size).toBe(accepted.length);
+    expect(app.count("add-request")).toBe(accepted.length);
+    await app.save({before,...evidence,polls:app.count("rss-page"),extraSearches:app.count("search")-searches});
+  } finally {
+    if (previous===undefined) delete process.env.PODIBLE_DERIVED_DIR;
+    else process.env.PODIBLE_DERIVED_DIR=previous;
+  }
+}
+
+test("Scheduled RSS extends a playing book once despite a lost reply and a second source",()=>
+  recording("rss-book",async({app,poll,listen,sources})=>{
+    await poll([part(4),part(4)],"Fixture","crash-four");
+    expect(await listen()).toEqual([1,2,3,0,0]);
+    expect(app.count("accepted")).toBe(5);
+    await app.run();
+    expect(await listen()).toEqual([1,2,3,4,0]);
+    expect(sources()).toBe(4);
+    await poll([part(4)],"Another");
+    const after = await listen();
+    expect(after).toEqual([1,2,3,4,0]);
+    expect(app.count("file-list")).toBe(5);
+    expect(app.count("accepted")).toBe(5);
+    expect(app.notices()).toBe(2);
+    expect(app.sql("SELECT COUNT(DISTINCT feed_id) FROM release_inbox")).toEqual([[2]]);
+    return {after,unchangedUrl:true};
+  }),60000);
+
+test("A later RSS page wakes the same recording gap before the scheduled title search",()=>
+  recording("rss-gap",async({app,poll,listen,sources})=>{
+    await poll([part(5),part(4,"","Narrated by Taylor")]);
+    const during = await listen();
+    expect(during).toEqual([1,2,3,0,0]);
+    expect(sources()).toBe(3);
+    expect(app.count("accepted")).toBe(5);
+    const owners = () => app.sql("SELECT DISTINCT job_id FROM lifecycle_engine_events WHERE json_extract(event,'$.kind')='batch'");
+    const pending = owners();
+    expect(pending).toHaveLength(1);
+    await poll([part(4)]);
+    expect(owners()).toEqual(pending);
+    expect(app.sql("SELECT COUNT(*) FROM lifecycle_engine_events WHERE json_extract(event,'$.kind')='batch'")).toEqual([[2]]);
+    const after = await listen();
+    expect(after).toEqual([1,2,3,4,5]);
+    expect(sources()).toBe(5);
+    expect(app.count("accepted")).toBe(6);
+    expect(app.count("file-list")).toBe(6);
+    expect(app.notices()).toBe(2);
+    return {during,after,owners:pending.length};
+  }),60000);
+
+test("A new matching RSS part cannot revive a withdrawn recording",()=>
+  recording("rss-withdrawn",async({app,id,poll,sources})=>{
+    expect((await app.rpc("library.withdraw",{bookId:id})).withdrawn).toBe(true);
+    const jobs = () => app.sql("SELECT id FROM jobs WHERE type='acquire' ORDER BY id");
+    const before = jobs();
+    await poll([part(4),part(4)]);
+    expect(jobs()).toEqual(before);
+    expect(app.count("file-list")).toBe(4);
+    expect(app.count("accepted")).toBe(4);
+    expect(sources()).toBe(3);
+    expect(app.sql("SELECT COUNT(*) FROM release_inbox")).toEqual([[1]]);
+    expect(app.sql("SELECT id FROM lifecycle_engine_feed_decisions")).toEqual([]);
+    return {newJobs:0,retained:3};
+  }),60000);

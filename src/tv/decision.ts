@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { releaseOfferSchema } from "../media/release-offer";
 
 const id = z.number().int().positive();
 const batch = z.object({ batchEpisodeIds: z.array(id).optional() });
@@ -7,18 +6,6 @@ const batch = z.object({ batchEpisodeIds: z.array(id).optional() });
 export function decisionEpisodes(value: unknown) {
   return batch.safeParse(value).data?.batchEpisodeIds;
 }
-
-// Only durable intent survives a restart. Selection, waiting and publication are outputs.
-export const tvIntakeSchema = batch.extend({
-  searchGroup: z.string().optional(),
-  feedOffers: z.array(releaseOfferSchema).optional(),
-  feedEvidence: z.unknown().optional(),
-  unsupported: z.array(z.object({ key: z.string(), hash: z.string() })).optional(),
-  stalledPacks: z.array(z.object({ key: z.string(), hash: z.string() })).optional(),
-  splitStalledPack: z.boolean().optional(),
-  seasonPromotion: z.unknown().optional(),
-  promotionRankingId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-});
 
 export const waitingPackSchema = z.object({ title: z.string(), episodeCount: id });
 const progress = batch.extend({

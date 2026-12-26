@@ -29,6 +29,26 @@ report allows us to review the old code while the replacement is absent.
   unchanged experiments, forbidden model work, a different worker, a bypass
   and a late or duplicate add. These inputs never enter adoption totals.
 
+## Evidence before admission
+
+The [Stage 2C checks](../../../docs/engine-stage-2c.md) cover an earlier
+failure than an unauthorized write. A release could disappear before the
+engine saw it. The discovery checks use the resolved dependency graph to
+keep matching free of imports, limit the demand lookup to database and
+identity interfaces, and prevent direct imports of private ranking code.
+The static gate also rejects reintroducing retired handlers, bypassing
+reservation or reading publication state while enumerating feed targets.
+It exercises bad dependencies and decision shortcuts in memory.
+
+Run `bun run acceptance:mutate-discovery` with the intended tree staged.
+This runs the movie worker test against a disposable checkout of the index.
+It then tries two separate changes. The old query omits available movies.
+An early return drops the same evidence without changing any imports.
+Each run must fail on the missing decision for an equal copy. A missing
+dependency, an unrelated test failure or a timeout fails the control.
+Both this command and the static gate run in CI. The production files in
+the caller's checkout stay untouched.
+
 ## What still needs the replacement worker
 
 Use the real server, settings, dispatcher, worker, SQLite stores, read model

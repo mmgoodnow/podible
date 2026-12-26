@@ -6,7 +6,7 @@ import { type DownloadClaim, downloadLocation, pauseIfUnneeded, recheckDownload,
 import { downloadDirectory } from "./transfer-manager";
 import { inspectCanonicalDownload, readCanonicalDownload, sealCanonicalDownload } from "./canonical-download";
 import { assertDownloadIdentity, downloadComplete, matchesTorrent } from "./download-lifecycle";
-import { RejectedRelease } from "@podible/engine/acquisition";
+import { RejectedRelease } from "@podible/engine/rejections";
 import { advanceDownloadProgress, type ObservationWait, observeTransfers, retainsPrefill, verifyPrefill } from "@podible/engine/observation";
 
 export type SealedSource = {

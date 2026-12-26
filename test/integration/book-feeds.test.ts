@@ -1,4 +1,3 @@
-import { forBookDemand } from "../fixtures/inputs";
 import { pollIndexers, feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
@@ -23,9 +22,6 @@ import {
   type TorrentClient,
   TorrentNotFoundError,
 } from "../../src/media/torrent-client";
-import { bookFeedRevision, hasWantedBookMedia } from "../../src/worker/book-feeds";
-import { bookDemand } from "../../src/worker/book-demand";
-import { bookFeedScope } from "@podible/books/feed";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { publishFirstPart } from "../fixtures/partial-book-feed";
 import { testWorker } from "../fixtures/native-worker";
@@ -53,16 +49,6 @@ function release(
     raw: {},
   };
 }
-function review(repo: ReturnType<typeof testStores>): Parameters<typeof bookFeedRevision>[0] {
-  return {
-    books: () => repo.catalog.listAllBooks(),
-    book: id => repo.catalog.getBook(id),
-    demand: (book, media) => bookDemand(forBookDemand(repo), book, media, !!repo.settings.ensureSettings().agents.apiKey.trim()),
-    facts: (book, media) => bookFeedScope(book, media, repo.settings.ensureSettings().agents.editionPreference,
-      repo.bookReleases.forBook(book.id).filter(row => row.media_type === media), repo.assets.listManifestationsByBook(book.id)),
-  };
-}
-
 function setup() {
   const db = new Database(":memory:");
   initializeApplication(db);
@@ -269,10 +255,14 @@ test("book RSS without a quality reviewer only dispatches missing media and pres
       "Existing edition",
     );
     expect(f.repo.assets.listAssetsByBook(a.id)).toEqual([{ ...existing.asset, manifestation_preferred_score: 0 }]);
-    expect(hasWantedBookMedia(review(f.repo))).toBe(true);
+    const missing = () => f.repo.catalog.listAllBooks().flatMap(book => [
+      ...(book.audioStatus === "imported" ? [] : ["audio:" + book.id]),
+      ...(book.ebookStatus === "imported" ? [] : ["ebook:" + book.id]),
+    ]).sort();
+    expect(missing()).toEqual(["audio:" + b.id, "ebook:" + a.id]);
     f.ready(a.id, "ebook");
     f.ready(b.id, "audio");
-    expect(hasWantedBookMedia(review(f.repo))).toBe(false);
+    expect(missing()).toEqual([]);
   } finally {
     f.close();
   }
@@ -377,9 +367,9 @@ test("modern book RSS dispatch atomically rolls back its command outbox with the
 test("same-revision receipts deduplicate a new matching job, while a new preference revision can reconsider missing media", async () => {
   const f = setup();
   try {
-    const book = f.book(),
-      ids = f.ingest([release("one")]);
-    const before = bookFeedRevision(review(f.repo), book.id, "audio");
+    f.book();
+    const ids = f.ingest([release("one")]);
+    const before = f.repo.settings.ensureSettings().agents.editionPreference;
     await feedTask(f.ctx, f.job(ids));
     f.finish(f.repo.jobs.listJobsByType("acquire")[0].id);
     await feedTask(f.ctx, f.job(ids));
@@ -387,7 +377,7 @@ test("same-revision receipts deduplicate a new matching job, while a new prefere
     const settings = f.repo.settings.ensureSettings();
     settings.agents.editionPreference = "Prefer dramatization";
     f.repo.settings.updateSettings(settings);
-    expect(bookFeedRevision(review(f.repo), book.id, "audio")).not.toBe(before);
+    expect(f.repo.settings.ensureSettings().agents.editionPreference).not.toBe(before);
     await feedTask(f.ctx, f.job(ids));
     expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(2);
   } finally {

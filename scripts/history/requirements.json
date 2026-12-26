@@ -32,6 +32,7 @@
     "requirement": "If Alice wants episodes 1–5 and Bob wants 4–8, download 4 and 5 only once. If the first download covers only 1–5, keep looking for 6–8.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-feed-commit.test.ts#a feed batch wakes the exact shared TV owner and opens only the unreserved episode",
       "integration/tv-acquisition.test.ts#overlapping TV requests share only covered items; the last interested viewer cancels each batch",
       "integration/tv-acquisition.test.ts#a late viewer does not join a narrowed search for other episodes"
     ],
@@ -87,6 +88,7 @@
     "requirement": "All library information and actions are private. Check what the signed-in person or connected service may see and do. A viewer may withdraw their own request, not somebody else’s. Reject unknown or outdated item identifiers.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-delivery.test.ts#Book, movie and TV feed jobs expose only a lease-bound delivery and keep credentials outside decisions",
       "integration/library-bootstrap.test.ts#missing, expired or revoked actors cannot bootstrap or execute Library reads; input remains bounded",
       "integration/tv-native.test.ts#USER TV catalog/request methods authenticate before provider access and leave administrative audit methods unchanged",
       "integration/tv-native.test.ts#own request RPC hides other users' scope and diagnostics; withdrawal preserves shared demand and durable cancellation",
@@ -104,6 +106,7 @@
     "requirement": "Treat every copy someone wants to keep separately as its own item under the same work. Audio and ebook are independent. A GraphicAudio adaptation, a particular narrator or another language can be requested alongside the existing recording. Never silently substitute one for another.",
     "remaining": "",
     "checks": [
+      "integration/lifecycle-feed-cursor.test.ts#A scoped performance without a supported owner cannot broaden the base recording grant",
       "integration/shared-demand-books.test.ts#a requested book keeps both format claims through download and ebook import",
       "integration/book-audio-editions.test.ts#only the fixed authenticated edition request is accepted; uncertain or mismatched selections never snatch",
       "integration/book-audio-editions.test.ts#targeted import failure does not fall back to another performance or publish audio",
@@ -115,8 +118,18 @@
     "id": "F02",
     "title": "Assemble one edition",
     "requirement": "Present one ordered audiobook from a single compatible recording, even across transfers. When the end is unknown, allow playback from part 1 through the highest known part if every part is verified. Never publish a known gap or omit a known ending. While the item is wanted, automatically acquire newly discovered missing parts. Keep the current copy playable until its gap-free extension is verified, preserving progress and avoiding duplicate downloads and notices. One failed part must not start competing replacements.",
-    "remaining": "Exercise gap-free playback with an unknown end and automatic extension after later discovery through the shared production path, including a gap, restart and duplicate result.",
+    "remaining": "Check player resume, a late part during destination verification and competing repairs after a part fails.",
     "checks": [
+      "unit/lifecycle-consider.test.ts#An ordered family can extend its playable prefix without a named format",
+      "architecture/lifecycle-feed-books.test.ts#Scheduled RSS extends a playing book once despite a lost reply and a second source",
+      "architecture/lifecycle-feed-books.test.ts#A later RSS page wakes the same recording gap before the scheduled title search",
+      "architecture/lifecycle-feed-books.test.ts#A new matching RSS part cannot revive a withdrawn recording",
+      "architecture/lifecycle-assembly.test.ts#An open recording grows from three downloads to four after restart and keeps the original stream",
+      "architecture/lifecycle-assembly.test.ts#A late fifth part cannot replace the first three while the matching fourth is missing",
+      "architecture/lifecycle-assembly.test.ts#Parts two and three without a stated end wait for the start of the recording",
+      "architecture/lifecycle-assembly.test.ts#A five-part recording stays private when the middle and the stated ending are missing",
+      "architecture/lifecycle-assembly.test.ts#One complete pack beats five individual releases and plays shuffled files in recording order",
+      "architecture/lifecycle-assembly.test.ts#A changed prefix or withdrawn recording grant cannot append an already verified part",
       "integration/library-inventory.test.ts#multipart books require every part, but a complete alternative keeps the title available",
       "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives",
       "integration/book-quality.test.ts#a finishing multipart sibling cannot publish the incomplete upgrade or displace its recovery on restart",
@@ -143,6 +156,7 @@
     "requirement": "Honor exact seasons, episodes, specials, numbering and air dates. Upcoming episodes wait and become eligible without another request. No accidental whole-series request or widening of consent.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-feed-commit.test.ts#independently approved episodes can span seasons while an explicit upgrade holds its full roster",
       "integration/tv-native.test.ts#native requests select all known season episodes including future/undated, exclude other seasons, and deduplicate concurrent submissions",
       "integration/tv-native.test.ts#special selection verifies provider identity and queues only selected aired specials with regular season intent",
       "integration/tv-native.test.ts#native future-only season intent survives reopening, metadata expansion, and air-date changes without premature acquisition"
@@ -155,6 +169,8 @@
     "requirement": "A pack can contain several episodes, and one file can hold more than one episode. Mark only complete, requested episodes ready. Keep looking for any missing ones. Don’t split or delete a file that another episode still needs.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-assembly.test.ts#Two viewers share one double episode and only the missing episodes need additional transfers",
+      "architecture/lifecycle-assembly.test.ts#The double episode stays playable while a later job searches only for the missing episode",
       "integration/tv-native.test.ts#a publishing batch only marks the episodes actually in its version",
       "unit/media-publication.test.ts#a publication cannot include another batch or silently drop part of an indivisible group",
       "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
@@ -167,6 +183,8 @@
     "requirement": "Test extensibility with a fictional album fixture only. Test ordered tracks, a shared file and a missing track through the usual server and worker. Ship no music catalog, player, workflow or album-specific application logic.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-assembly.test.ts#A registered ordered work waits for its missing track and plays a shared file once",
+      "architecture/lifecycle-assembly.test.ts#A single dispatcher serves the four library formats and an added catalog after the same stop",
       "integration/album-lifecycle.test.ts#partial disc coverage is rejected before staging or publication and can be retried",
       "integration/album-lifecycle.test.ts#multipart album reconciles the second add after restart and retires only its exact file origins",
       "integration/album-lifecycle.test.ts#listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement (fresh)",
@@ -180,6 +198,7 @@
     "requirement": "Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.",
     "remaining": "",
     "checks": [
+      "integration/lifecycle-feed-cursor.test.ts#Live polling shares an indexer cooldown across formats while another endpoint stays available",
       "unit/movie-prowlarr.test.ts#Prowlarr discovers configured enabled searchable torrents by category without discarding temporarily disabled sources",
       "integration/cross-seed-backfill.test.ts#SQLite restart preserves provider cooldown progress, isolates failures and retries only failed searches",
       "integration/indexer-search-execution.test.ts#only-provider downtime queues both media with one upstream request, and remains cancellable"
@@ -190,8 +209,25 @@
     "id": "S02",
     "title": "Recognize repeat offers",
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
-    "remaining": "Demonstrate prompt push and RSS handling for an eligible episode with another release and optional assistance still pending. Check repeat delivery and record receipt-to-client latency.",
+    "remaining": "Exercise concurrent optional enrichment through the running worker, repeat discovery across local files and rescans, and verify latency under sustained load.",
     "checks": [
+      "unit/lifecycle-consider.test.ts#Delivery decisions preserve the owner, duplicates, eligibility dates and stale catalog guards",
+      "unit/lifecycle-consider.test.ts#Association matching retains leads, alternatives and conflicts for the engine",
+      "architecture/lifecycle-feed-books.test.ts#A library-owned ebook starts from RSS without a personal request",
+      "architecture/lifecycle-discovery.test.ts#S02.push reaches the client at the first receipt while another indexer is blocked",
+      "architecture/lifecycle-discovery.test.ts#S02.rss reaches the client at the first receipt while another indexer is blocked",
+      "architecture/lifecycle-discovery.test.ts#an unaired sibling cannot consume the waiting episode's RSS opportunity",
+      "architecture/lifecycle-discovery.test.ts#a push wakes the same acquisition while the worker's title search is still pending",
+      "architecture/lifecycle-discovery.test.ts#a new episode starts via push while its sibling is still downloading, before the transfer poll",
+      "architecture/lifecycle-discovery.test.ts#a new episode starts via rss while its sibling is still downloading, before the transfer poll",
+      "integration/lifecycle-feed-cursor.test.ts#A wanted release on page one reaches a new owner before a later page fails, without moving the cursor",
+      "unit/lifecycle-feed.test.ts#a feed batch reaches a verified add at the receipt timestamp while search and optional assistance remain open",
+      "unit/lifecycle-feed.test.ts#a waiting acquisition reads its neighbors immediately and ambiguous arrivals do not postpone a scheduled search",
+      "unit/lifecycle-feed.test.ts#rotating a download URL preserves source revision, search context and each distinct delivery",
+      "unit/lifecycle-feed.test.ts#new context respects the batch bound and an older approval cannot authorize a changed revision",
+      "unit/lifecycle-feed.test.ts#a search superseded by a feed receipt uses the observed batch and never starts another search",
+      "unit/lifecycle-feed.test.ts#a conflicting file list behind the renewed URL is recorded and never gets an add",
+      "unit/lifecycle-feed.test.ts#unknown announced size permits a file list while actual capacity still gates the add",
       "integration/album-lifecycle.test.ts#registered recent offers publish missing demand after an empty search without rediscovery",
       "integration/album-lifecycle.test.ts#registered recent retry follows the surviving shared item after requester withdrawal and restart",
       "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
@@ -259,6 +295,11 @@
     "requirement": "Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-consider.test.ts#A single discovery reading can improve one item, supply another and leave a third copy alone",
+      "unit/lifecycle-consider.test.ts#Changing policy reverses the decision before a job exists",
+      "unit/lifecycle-feed-commit.test.ts#an eligible copy satisfies ordinary demand while recovery and approved replacements can still proceed",
+      "architecture/lifecycle-feed-upgrades.test.ts#RSS movie evidence reaches the engine before any upgrade, preserves playback and skips weaker releases",
+      "architecture/lifecycle-feed-upgrades.test.ts#RSS tv evidence reaches the engine before any upgrade, preserves playback and skips weaker releases",
       "integration/movie-acquisition.test.ts#movie acquisition publishes, upgrades without losing old bytes, and retains equal-quality versions",
       "integration/book-quality.test.ts#book upgrades require every semantic requirement; format preference cannot override uncertainty or equal quality",
       "integration/book-quality.test.ts#user-reported wrong-file repair can replace a held manual edition without equating it to the invalid original"
@@ -274,6 +315,8 @@
     "requirement": "Before starting a download or replacing a copy, check that the request, manual selection and current best copy haven’t changed since the search or review began. If two upgrades finish together, compare the second with the new winner.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-feed-commit.test.ts#a discovery receipt authorizes only the recorded change once within its synchronous transaction",
+      "unit/lifecycle-feed-commit.test.ts#changing a nested admission reason invalidates the saved authorization",
       "integration/book-quality.test.ts#manual choices and concurrent incumbent changes fence both staging and promotion",
       "integration/album-lifecycle.test.ts#a changed incumbent invalidates an upgrade across restart without publishing it"
     ],
@@ -303,6 +346,7 @@
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-integration.test.ts#Real request jobs share a decision path, reconcile accepted adds and expose exact playable files",
       "integration/transfer-manager.test.ts#an eligible pinned retry binds a lost add reply without a second add, but not on conflict",
       "integration/transfer-manager.test.ts#an eligible pinned retry adds only after definitive absence",
       "integration/transfer-manager.test.ts#a client identity mismatch cannot bind or record a pick"
@@ -433,6 +477,7 @@
     "requirement": "Keep the working copy available until the replacement is ready. Just before switching, confirm the files and request still match. If the destination accepted the new copy before Podible crashed, resume from there without publishing it twice.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-integration.test.ts#The incumbent remains readable until the replacement has an exact Plex proof",
       "integration/album-lifecycle.test.ts#lost publish response and partial visibility reconcile across restart without republishing",
       "integration/album-lifecycle.test.ts#an unverified upgrade finishes without publishing, leaving room for a future attempt",
       "unit/media-publication.test.ts#losing ownership while verifying prevents selection"
@@ -668,6 +713,7 @@
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-feed-commit.test.ts#a lost reservation rolls back both the decision and its grant, even before the next microtask",
       "integration/tv-native.test.ts#native outbox failure atomically rolls back catalog identity, requests, retention and jobs",
       "integration/lifecycle-startup.test.ts#offline conversion resumes a lost book add without duplicating either search",
       "integration/lifecycle-startup.test.ts#ending a discovery and handing its item to a transfer are fenced by the same transaction"

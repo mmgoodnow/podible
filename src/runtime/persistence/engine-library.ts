@@ -1,0 +1,172 @@
+import type { Database } from "bun:sqlite";
+import type { AppSettings } from "@podible/application/settings-schema";
+import { sql, typedAll } from "@podible/database";
+import { InventoryStore, ReleaseStore } from "@podible/lifecycle/store";
+import { fingerprint } from "@podible/lifecycle/rankings";
+import type { Catalog, Listing, Some } from "@podible/engine/values/evidence";
+import type { Binding, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import { writeBookRelease } from "../../db/lifecycle/book-attempts";
+import { NotificationOutbox } from "../../notifications/outbox";
+import { fileIdentity, readRequest, reservations, type Origin, type Retained } from "./engine-request";
+import { activateBook, checkBook } from "./engine-book-output";
+import { activateVideo, publishVideo, type VideoClients } from "./engine-video-output";
+
+export type LibraryTarget = {
+  acquisition: string; catalog: Catalog; title: string; rootId: "books" | "movies" | "tv";
+  book?: { id: number; kind: "audio" | "ebook" };
+  retained?: readonly Retained[];
+};
+export type { Origin } from "./engine-request";
+
+function source(db: Database, request: LibraryTarget, offer: string) {
+  const rows = typedAll(db, sql<Origin>`
+    SELECT p.acquisition_id AS acquisition, p.transfer_id AS transfer, p.release_id AS release,
+      t.offer_key AS offer,t.native_id AS native
+    FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id
+    WHERE p.acquisition_id=${request.acquisition} AND t.offer_key=${offer}
+      AND t.registration_id IS NOT NULL`);
+  if (rows.length > 1) throw Error("Ambiguous release origin");
+  return rows[0];
+}
+
+export function registerTransfer(db: Database, jobId: number, request: LibraryTarget,
+  transfer: Transfer, listing: Listing, nativeId: string, guard: () => void) {
+  guard();
+  if (listing.id !== transfer.release || transfer.authority !== "managed") throw Error("Transfer origin mismatch");
+  const { id, placement: { client: clientId, target: relativePath } } = transfer;
+  const inventory = new InventoryStore(db);
+  const ref = { id, clientId, nativeId, offerKey: listing.id };
+  const { rootId } = request;
+  inventory.register(ref);
+  inventory.registerReservedTransfer(id, clientId, nativeId, JSON.stringify({ rootId, relativePath }), listing.id);
+  inventory.claimCustody(id, request.catalog.work);
+  const discovery = listing.foundBy[0];
+  const provider = "endpoint" in discovery ? discovery.endpoint : discovery.source;
+  const offer = "offer:" + listing.id;
+  const now = new Date().toISOString();
+  new ReleaseStore(db).register({ id: offer, provider, externalId: listing.id });
+  let release = source(db, request, listing.id)?.release;
+  if (!release && request.book) {
+    const book = request.book;
+    const bookOffer = writeBookRelease(db, guard, attempts => attempts.create({
+      book_id: book.id, media_type: book.kind,
+      info_hash: nativeId, title: listing.title, url: "", size_bytes: listing.bytes ?? null,
+      provider, provider_guid: listing.id,
+    }, "downloading", now, "initial", jobId));
+    release = "book:" + bookOffer;
+  }
+  inventory.assign(request.acquisition, ref, release ?? offer, now, offer);
+}
+
+// Only materialize the exact observed members the decision selected. A TV
+// pack may provide many files, while each episode has its own publication.
+export function resolveMembers(db: Database, request: LibraryTarget, version: Version, files: readonly File[]) {
+  if (!request.catalog.items.some(item => item.id === version.item)) throw Error("Unreserved publication item");
+  const members = version.content.kind === "whole" ? version.content.content :
+    version.content.parts.flatMap(part => part.content);
+  const selected: File[] = [], origins: Origin[] = [], bindings: Binding[] = [];
+  for (const m of members) {
+    if (m.role !== "primary") throw Error("Expected a primary publication file");
+    const file = files.find(f => f.id === m.file && f.revision === m.revision);
+    if (!file) throw Error("Missing publication binding");
+    const offer = m.reading.input.release;
+    const retained = request.retained?.find(r => r.file.id === file.id && r.file.revision === file.revision);
+    if (retained && retained.offer !== offer) throw Error("Reused file belongs to another release");
+    const origin = retained?.origin ?? source(db, request, offer);
+    if (!origin) throw Error("Missing registered transfer");
+    const prior = selected.findIndex(f => f.id === file.id);
+    if (prior >= 0) {
+      if (prior !== selected.length - 1 || bindings[prior]!.index !== m.index ||
+          selected[prior]!.revision !== file.revision || origins[prior]!.release !== origin.release)
+        throw Error("Inconsistent repeated publication file");
+      continue;
+    }
+    selected.push(file);
+    origins.push(origin);
+    bindings.push({ index: m.index, file: m.file, revision: m.revision });
+  }
+  const [first, ...rest] = bindings;
+  if (!first) throw Error("No publication files");
+  const ordered: Some<Binding> = [first, ...rest];
+  const identities = selected.map(f => fileIdentity(f, request.retained?.find(r => r.file.id === f.id)?.path));
+  return { origins, selected, bindings: ordered, evidence: fingerprint([version.id, version.item, ordered, identities]) };
+}
+
+export function queueNotice(db: Database, jobId: number, request: LibraryTarget, notice: Notice,
+  guard: () => void, destination: "Plex" | "Podible") {
+  guard();
+  const userId = Number(notice.actor);
+  const claimant = reservations(db, jobId).find(row => row.item === notice.item && row.publisher === request.acquisition &&
+      row.created && Date.parse(row.created) === notice.generation && (row.user === null ? row.request : String(row.user)) === notice.actor);
+  if (!claimant?.request) throw Error("Notice outside the acquisition audience");
+  const id = fingerprint([claimant.request, claimant.work, claimant.format, notice.actor, notice.generation]);
+  const title = request.title;
+  new NotificationOutbox(db, guard).enqueue(id, { title, message: title + " is available" },
+    Number.isSafeInteger(userId) ? [{ id, userId, title, episode: null }] : [],
+    new Date().toISOString(), destination);
+}
+
+export function library(db: Database, jobId: number, settings: AppSettings, clients: VideoClients = {}, check: () => void) {
+  const request = readRequest(db, jobId);
+  const { catalog, demands, active, format, files, extents } = request;
+  const projection: LibraryTarget = {
+    acquisition: request.acquisition, catalog, title: request.title, retained: request.retained,
+    rootId: request.book ? "books" : request.movie ? "movies" : "tv",
+    book: request.book ? { id: request.workId, kind: request.stored === "audio" ? "audio" : "ebook" } : undefined,
+  };
+  const current = () => {
+    check();
+    const latest = readRequest(db, jobId);
+    if (latest.catalog.revision !== catalog.revision || fingerprint(latest.demands) !== fingerprint(demands) ||
+        fingerprint(latest.active) !== fingerprint(active)) throw Error("Changed publication authority");
+    return latest;
+  };
+  const guard = () => {
+    if (!db.inTransaction) throw Error("Library projection requires a fenced transaction");
+  };
+  return {
+    catalog, demands, active, format, files, extents,
+    register(transfer: Transfer, listing: Listing, nativeId: string) {
+      registerTransfer(db, jobId, projection, transfer, listing, nativeId, guard);
+    },
+    async publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[]): Promise<Publication> {
+      const { selected, bindings, evidence } = resolveMembers(db, projection, version, files);
+      const id = fingerprint([destination, version.id, bindings]);
+      // A TV pack has a single storage version, even when the engine stages
+      // and verifies each of its items separately.
+      const output = request.book ? await checkBook(settings.libraryRoot, request, selected)
+        : await publishVideo(db, request, settings, clients, version,
+            versions.filter(v => v.status === "private").map(v => {
+              const member = resolveMembers(db, projection, v, files);
+              if (member.selected.length !== 1) throw Error("Inconsistent video pack");
+              return { item: v.item, file: member.selected[0]!, origin: member.origins[0]! };
+            }), { current, check });
+      current();
+      const proof = JSON.stringify({ id, evidence, output });
+      return { id, destination, version: version.id, bindings, result: output === null
+        ? { kind: "pending" } : { kind: "ready", proof, at: new Date().toISOString() } };
+    },
+    activate(batch: readonly { version: Version; publication: Publication; previous: string | null }[], files: readonly File[]) {
+      guard();
+      const incumbents = current().active;
+      const verified = batch.map(({ version, publication, previous }) => {
+        if ((incumbents.find(v => v.item === version.item)?.id ?? null) !== previous)
+          throw Error("Activation would replace a different version");
+        const { origins, selected, bindings, evidence } = resolveMembers(db, projection, version, files);
+        if (publication.result.kind !== "ready" || publication.version !== version.id ||
+            publication.id !== fingerprint([publication.destination, version.id, bindings]) ||
+            fingerprint(publication.bindings) !== fingerprint(bindings)) throw Error("Publication binding changed");
+        const proof = JSON.parse(publication.result.proof);
+        if (proof.id !== publication.id || proof.evidence !== evidence) throw Error("Stale destination proof");
+        return { version, files: selected, origins, proof: proof.output };
+      });
+      if (!request.book) return activateVideo(db, request, verified);
+      if (verified.length !== 1) throw Error("Expected a single book output");
+      const book = verified[0]!;
+      activateBook(db, request, book.version, book.files, book.origins, book.proof, guard);
+    },
+    notify(notice: Notice) {
+      queueNotice(db, jobId, projection, notice, guard, request.book ? "Podible" : "Plex");
+    },
+  };
+}

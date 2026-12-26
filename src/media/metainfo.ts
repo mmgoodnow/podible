@@ -6,6 +6,12 @@ import { infoHashFromTorrentBytes } from "./torrent";
 // Model-facing tool errors must not expose exceptions from credential-bearing requests.
 export const METAINFO_INSPECTION_FAILED = "Could not inspect this release's torrent file.";
 
+export class AdvertisedHashMismatch extends Error {
+  constructor(readonly actual: string) {
+    super("Indexer metainfo hash does not match its advertised identity");
+  }
+}
+
 const bytesSchema = z.instanceof(Uint8Array);
 const component = (raw: Uint8Array) => {
   const value = new TextDecoder("utf-8", { fatal: true }).decode(raw);
@@ -52,7 +58,7 @@ export function inspectMetainfo(bytes: Uint8Array, advertisedHash?: string | nul
   )
     throw new Error("Noncanonical or ambiguous metainfo dictionary");
   if (advertisedHash && hash !== advertisedHash.toLowerCase())
-    throw new Error("Indexer metainfo hash does not match its advertised identity");
+    throw new AdvertisedHashMismatch(hash);
   const name = component(info.name);
   if (info["name.utf-8"] instanceof Uint8Array) component(info["name.utf-8"]);
   const files = info.files?.map((file) => {

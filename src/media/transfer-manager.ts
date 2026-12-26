@@ -1,4 +1,4 @@
-import type { RejectedRelease } from "@podible/engine/acquisition";
+import type { RejectedRelease } from "@podible/engine/rejections";
 import { assertReadable } from "@podible/engine/observation";
 import { promises as fs } from "node:fs";
 import { ensureRegistration, registrationCustody, submitParts, type PartGroup } from "@podible/engine/parts";

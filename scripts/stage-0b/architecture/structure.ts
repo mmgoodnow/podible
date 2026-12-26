@@ -1,15 +1,24 @@
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { applicationGraph, applicationViolations } from "../../history/application-boundaries";
 import { audit, sources } from "../../history/writers";
+import { discoveryViolations } from "./discovery";
 
-// Supply reviewed production roots when those modules exist. Never classify
-// docs/engine-contract or the test family as production evidence.
 type Roots = {
   values: string[];
+  readerHelpers?: string[];
   readers: Record<string, string[]>;
   composition: string[];
 };
-const current: Roots = { values: [], readers: {}, composition: [] };
+const current: Roots = {
+  values: ["packages/engine/values/evidence.ts", "packages/engine/values/engine.ts", "packages/engine/values/family.ts"],
+  readerHelpers: ["packages/engine/values/reading.ts"],
+  readers: {
+    books: ["packages/engine-readers/books.ts"],
+    movies: ["packages/engine-readers/movies.ts"],
+    tv: ["packages/engine-readers/tv.ts"],
+  },
+  composition: ["src/worker/lifecycle/readers.ts"],
+};
 
 const retired = /^src\/worker\/(?:book-(?:input|selection|progress|registration|recovery)|video-(?:input|attempt|selection|transfer|settlement|import|publication)|ordered-[^/]+|bindings\/(?:books|video|ordered|families))\.ts$/;
 
@@ -38,7 +47,12 @@ export function boundaries(edges: Map<string, Set<string>>, roots: Roots) {
   function register(owner: string, paths: string[]) {
     if (!paths.length) errors.push("missing production roots for " + owner);
     for (const p of paths) {
-      const modules = [...edges.keys()].filter(file => p.endsWith("/") ? file.startsWith(p) : file === p);
+      const modules = [...edges.keys()].filter(file => {
+        // Only the named shared modules may live under the engine without
+        // belonging to the decision layer. Unreviewed helpers stay private.
+        if (owner === "engine" && ["values", "reader-helpers"].includes(owners.get(file) ?? "")) return false;
+        return p.endsWith("/") ? file.startsWith(p) : file === p;
+      });
       if (!modules.length) errors.push("unresolved production root " + p);
       for (const file of modules) {
         if (owners.has(file)) errors.push("overlapping roots for " + file);
@@ -46,8 +60,9 @@ export function boundaries(edges: Map<string, Set<string>>, roots: Roots) {
       }
     }
   }
-  register("engine", ["packages/engine/"]);
   register("values", roots.values);
+  if (roots.readerHelpers) register("reader-helpers", roots.readerHelpers);
+  register("engine", ["packages/engine/"]);
   register("composition", roots.composition);
   if (!Object.keys(roots.readers).length) errors.push("missing production reader registrations");
   for (const [family, paths] of Object.entries(roots.readers)) register("reader/" + family, paths);
@@ -56,10 +71,14 @@ export function boundaries(edges: Map<string, Set<string>>, roots: Roots) {
   // barrels. A helper outside a reviewed root cannot serve as a bridge.
   for (const [from, imports] of edges) {
     const owner = owners.get(from);
+    if (from.startsWith("packages/engine-readers/") && !owner?.startsWith("reader/"))
+      errors.push("unregistered reader module " + from);
     for (const to of imports) {
       const target = owners.get(to);
       if (owner === target) continue;
+      if (target === "reader-helpers" && owner?.startsWith("reader/")) continue;
       if ((owner && owner !== "composition" && target !== "values") ||
+          target === "reader-helpers" ||
           (target?.startsWith("reader/") && owner !== "composition"))
         errors.push(from + " -> " + to);
     }
@@ -72,6 +91,11 @@ export async function inspect() {
   const graph = applicationGraph(process.cwd());
   const writers = await audit(files);
   const layers = boundaries(graph.edges, current);
+  layers.push(...discoveryViolations(files, graph.edges));
+  for (const file of Object.values(current.readers).flat()) {
+    if (!current.composition.some(root => graph.runtime.get(root)?.has(file)))
+      layers.push("composition must load " + file);
+  }
   const { modules, callbacks } = obsolete(files);
   const violations = applicationViolations(graph);
   const failures = writers.filter(row => !row.pass).map(row => row.id + " " + row.detail);

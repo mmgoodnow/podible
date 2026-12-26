@@ -6,6 +6,7 @@ import { applicationGraph } from "../../history/application-boundaries";
 import { audit } from "../../history/writers";
 import { assertData, assertPromptEpisode, assertSelection, assertSharedHost, assertStopped } from "./observations";
 import { boundaries, inspect, obsolete } from "./structure";
+import { checkDiscoveryControls } from "./discovery";
 
 function checkImports() {
   const root = mkdtempSync(join(tmpdir(), "podible-architecture-"));
@@ -37,6 +38,7 @@ function checkImports() {
 
 async function controls() {
   checkImports();
+  checkDiscoveryControls();
   assert.deepEqual(obsolete(new Map([
     ["src/worker/book-selection.ts", ""],
     ["src/worker/copy.ts", "/* type AcquisitionPlan = {} */ export interface AcquisitionPlan {}"],
@@ -95,6 +97,7 @@ async function controls() {
   assertStopped(normal, { stepAttempts: 1, effects: [] });
   assert.throws(() => assertStopped(normal, normal), /bypass/);
   assert.throws(() => assertStopped({ stepAttempts: 0, effects: [] }, normal), /inactive/);
+  assert.throws(() => assertStopped(normal, { stepAttempts: 0, effects: [] }), /never reached/);
   const order = ["model-held", "poll-held", "received", "client-accepted", "release-barriers", "redelivered", "drained"];
   assertPromptEpisode(order);
   const delayed = [...order], duplicate = [...order];
@@ -115,5 +118,5 @@ for (const [label, rows] of Object.entries({ "Old modules": modules, "Old declar
   console.log([label, rows.length, ...(args.includes("--verbose") ? rows : rows.slice(0, 3))].join("  "));
 const blocked = [modules, callbacks, layers, violations, failures].some(rows => rows.length);
 console.log("Static boundaries", blocked ? "BLOCKED" : "clear");
-console.log("Runtime adoption UNPROVEN. Application experiments need the replacement worker.");
+console.log("This scan does not exercise the application. Run the separate Stage 1 demonstration.");
 if (args.includes("--static-gate") && blocked) process.exitCode = 1;

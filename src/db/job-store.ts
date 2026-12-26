@@ -19,7 +19,7 @@ import { bookJobs, familyByStorage, requireFamilyIdentity, type BookFormat, type
 import { seedJobPayload } from "@podible/application/reuse-command";
 import { candidateHistory } from "./lifecycle/decisions";
 import { acquisitionFamily, persistedScope } from "./lifecycle/admission-scope";
-import type { RejectionReason } from "@podible/engine/acquisition";
+import type { RejectionReason } from "@podible/engine/rejections";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
 import { isOperationJob, jobPolicy } from "../job-types";

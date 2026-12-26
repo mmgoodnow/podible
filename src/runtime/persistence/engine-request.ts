@@ -1,0 +1,235 @@
+import type { Database } from "bun:sqlite";
+import { lstatSync, realpathSync } from "node:fs";
+import path from "node:path";
+import { sql, typedAll, typedGet } from "@podible/database";
+import { assertVersionMembership, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
+import { airedNumber } from "@podible/tv/episodes";
+import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
+import type { Change, Demand, File, SequenceExtent, Version } from "@podible/engine/values/engine";
+import { MovieRepo } from "../../movies/repo";
+import { TvRepo } from "../../tv/repo";
+import { fingerprint } from "@podible/lifecycle/rankings";
+
+type Row = {
+  acquisition: string; item: string; work: string; format: string; request: string | null;
+  user: number | null; source: string | null; created: string | null;
+  active: string | null; publisher: string | null;
+};
+export type Origin = { acquisition: string; transfer: string; release: string; offer: string; native: string };
+export type Retained = { file: File; offer: string; path: string; origin: Origin };
+
+function required<T>(rows: readonly T[]): Some<T> {
+  if (!rows.length) throw Error("Empty catalog scope");
+  return rows as Some<T>;
+}
+
+// Never infer consent from the catalog. Only the job's existing reservation
+// and current claimants authorize work, even if other episodes are visible.
+export function reservations(db: Database, jobId: number) {
+  return typedAll(db, sql<Row>`
+    SELECT a.id AS acquisition, i.id AS item, i.work_id AS work, i.format,
+      m.request_id AS request, d.user_id AS user, d.source, d.created_at AS created,
+      p.version_id AS active, p.publisher_id AS publisher
+    FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    JOIN (${sql.raw(attemptDemand)}) m ON m.acquisition_id=a.id
+    JOIN lifecycle_items i ON i.id=m.item_id
+    LEFT JOIN lifecycle_requests d ON d.id=m.request_id
+    LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
+    WHERE j.id=${jobId} AND a.status='open' AND a.reservation_manifest=${sql.raw(reservationManifest)}
+      AND ((j.type='acquire' AND i.id=i.format || ':' || j.book_id AND i.work_id='book:' || j.book_id)
+        OR (j.type='item_lifecycle' AND j.payload_json ->> '$.id'=a.id
+          AND j.payload_json ->> '$.workId'=i.work_id AND j.payload_json ->> '$.action'<>'retire')
+        OR (j.type='movie_acquire' AND i.format='movie' AND EXISTS (
+          SELECT 1 FROM movie_attempt_keys k JOIN movie_target_keys t ON t.id=k.target_id
+          WHERE 'movie:' || k.id=a.id AND i.id=t.scope AND i.work_id='movie:' || t.movie_id))
+        OR (j.type='tv_acquire' AND i.format='tv' AND EXISTS (
+          SELECT 1 FROM tv_attempt_keys k JOIN lifecycle_tv_items t ON t.target_id=k.target_id
+          WHERE 'tv:' || k.id=a.id AND t.item_id=i.id AND i.work_id='tv:' || t.entry_id)))
+    ORDER BY i.id,m.request_id`);
+}
+
+// The managed object may outlive the transfer path. Both must still
+// describe the exact inode and revision observed during inspection.
+export function fileIdentity(file: File, at = file.pathRef) {
+  const stat = lstatSync(at, { bigint: true });
+  const id = fingerprint([String(stat.dev), String(stat.ino), file.pathRef]);
+  const revision = fingerprint([id, String(stat.mtimeNs), file.bytes]);
+  if (!stat.isFile() || stat.size !== BigInt(file.bytes) || file.bytes <= 0 ||
+      realpathSync(path.dirname(at)) !== path.dirname(at) || file.id !== id || file.revision !== revision)
+    throw Error("Changed or unsafe publication source");
+  return [file.id, file.revision, file.pathRef, stat.dev, stat.ino, stat.size, stat.mtimeNs].map(String);
+}
+
+// Feed evaluation needs the incumbent before an acquisition exists. Read
+// the same proof that gates publication. An old or damaged publication is
+// explicitly unknown, never evidence that the item has no current copy.
+export function readActive(db: Database, item: string): Version | undefined | "unverified" {
+  const row = typedGet(db, sql<Pick<Row, "active" | "publisher" | "item" | "format">>`
+    SELECT p.version_id AS active, p.publisher_id AS publisher, i.id AS item, i.format
+    FROM lifecycle_items i JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
+    WHERE i.id=${item}`);
+  if (!row) return;
+  try {
+    return activeVersion(db, row, []);
+  } catch (error) {
+    // SQL failures must abort the transaction, not turn a failed read into
+    // an ignored release. Unavailable files and invalid proof are inconclusive.
+    if (!(error instanceof Error) || error.name === "SQLiteError") throw error;
+    return "unverified";
+  }
+}
+
+// An existing selection needs its original staged reading, the activation
+// that used it and the matching, still present destination. A legacy row
+// alone cannot supply an engine version, its quality or a replacement grant.
+function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "item" | "format">, retained: Retained[]): Version {
+  if (!row.active || !row.publisher) throw Error("Unsupported existing publication");
+  assertVersionMembership(db, row.active);
+  const changes = typedAll(db, sql<{ change: string }>`
+    SELECT c.value AS change FROM jobs j JOIN lifecycle_engine_events e ON e.job_id=j.id
+    JOIN json_each(e.decision,'$.changes') c WHERE j.acquisition_id=${row.publisher}
+      AND c.value ->> '$.kind' IN ('activate','stage-version','record-inspection','record-publication')`)
+    .map(value => JSON.parse(value.change) as Change);
+  const activated = changes.filter(c => c.kind === "activate" && c.item === row.item);
+  const action = activated[0];
+  if (activated.length !== 1 || action?.kind !== "activate") throw Error("Unproven current version");
+  const staged = changes.find(c => c.kind === "stage-version" && c.version.id === action.version);
+  const publication = changes.find(c => c.kind === "record-publication" && c.publication.version === action.version &&
+    c.publication.result.kind === "ready" && action.proofs.includes(c.publication.result.proof));
+  if (staged?.kind !== "stage-version" || staged.version.item !== row.item || publication?.kind !== "record-publication" ||
+      publication.publication.result.kind !== "ready") throw Error("Missing current publication proof");
+  const proof = JSON.parse(publication.publication.result.proof);
+  if (proof.id !== publication.publication.id) throw Error("Publication receipt changed");
+  const active: Version = { ...staged.version, status: "active" };
+  if (row.format === "audio" || row.format === "ebook") {
+    const files = typedAll(db, sql<Origin & { path: string; source: string; size: number; offer: string }>`
+      SELECT c.path, k.source_path AS source, c.size_bytes AS size, t.offer_key AS offer, t.native_id AS native,
+        s.acquisition_id AS acquisition, o.transfer_id AS transfer, o.release_id AS release
+      FROM lifecycle_version_files f JOIN lifecycle_files c ON c.id=f.file_id
+      JOIN asset_file_keys k ON k.inventory_id=f.file_id JOIN assets a ON a.id=k.asset_id
+      JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+      JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
+      JOIN lifecycle_transfers t ON t.id=o.transfer_id
+      WHERE f.version_id=${row.active} AND f.item_id=${row.item} AND f.version_id='book:' || a.manifestation_id
+        AND o.release_id='book:' || a.source_release_id ORDER BY f.sequence`);
+    const bindings = publication.publication.bindings;
+    if (files.length !== bindings.length || proof.output.objects.length !== files.length)
+      throw Error("Incomplete recording");
+    const identities = files.map(({ path, source, size, offer, ...origin }, i) => {
+      const binding = bindings[i]!;
+      if (!source || proof.output.objects[i].path !== path) throw Error("Recording destination changed");
+      const file: File = { id: binding.file, revision: binding.revision, bytes: size,
+        pathRef: source, device: String(lstatSync(path, { bigint: true }).dev) };
+      retained.push({ file, offer, path, origin: { ...origin, offer } });
+      return fileIdentity(file, path);
+    });
+    if (proof.evidence !== fingerprint([action.version, row.item, bindings, identities]))
+      throw Error("Recording identity changed");
+    return active;
+  }
+  if ((row.format !== "movie" && row.format !== "tv") || staged.version.content.kind !== "whole" ||
+      staged.version.content.content.length !== 1) throw Error("Unsupported existing version");
+  const files = typedAll(db, sql<{ path: string; file: string; size: number }>`
+    SELECT c.path, c.id AS file, c.size_bytes AS size
+    FROM lifecycle_versions v JOIN lifecycle_version_files f ON f.version_id=v.id
+    JOIN lifecycle_files c ON c.id=f.file_id
+    WHERE v.id=${row.active} AND v.acquisition_id=${row.publisher} AND f.item_id=${row.item}`);
+  const member = staged.version.content.content[0];
+  const inspection = changes.find(c => c.kind === "record-inspection" && c.inspection.id === member.inspection);
+  const file = inspection?.kind === "record-inspection" && inspection.files.find(f => f.id === member.file && f.revision === member.revision);
+  const { object, link, id } = proof.output;
+  if (files.length !== 1 || !file || row.active !== row.format + ":" + id ||
+      files[0]!.file !== "managed:" + fingerprint([file.id, file.revision]) ||
+      files[0]!.size !== file.bytes || files[0]!.path !== path.basename(object) || realpathSync(link) !== object ||
+      proof.evidence !== fingerprint([action.version, row.item, publication.publication.bindings, [fileIdentity(file, object)]]))
+    throw Error("Existing video destination changed");
+  return active;
+}
+
+function previousExtents(db: Database, jobId: number, items: string[]) {
+  const extents = new Map<string, SequenceExtent>();
+  const rows = typedAll(db, sql<{ value: string }>`
+    SELECT c.value -> '$.extent' AS value FROM lifecycle_acquisition_items m
+    JOIN jobs j ON j.acquisition_id=m.acquisition_id JOIN lifecycle_engine_events e ON e.job_id=j.id
+    JOIN json_each(e.decision,'$.changes') c
+    WHERE m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)})) AND j.id<${jobId}
+      AND c.value ->> '$.kind'='set-extent' AND c.value ->> '$.extent.item'=m.item_id
+    ORDER BY j.id,e.generation,e.turn,c.key`);
+  for (const row of rows) {
+    const extent = JSON.parse(row.value) as SequenceExtent;
+    extents.set(extent.id, extent);
+  }
+  return [...extents.values()];
+}
+
+export function readRequest(db: Database, jobId: number) {
+  const claims = reservations(db, jobId);
+  const { acquisition, work, format: stored } = required(claims)[0];
+  if (claims.some(row => row.work !== work || row.format !== stored)) throw Error("Mismatched acquisition scope");
+  const demands: Demand[] = claims.flatMap(row => row.request && row.created && row.source ? [{
+    id: JSON.stringify([row.request, row.item]), actor: row.user === null ? row.request : String(row.user),
+    source: row.source, generation: Date.parse(row.created), item: row.item,
+    purpose: "library", state: "wanted",
+  }] : []);
+  const ids = [...new Set(claims.map(row => row.item))];
+  if (ids.some(id => !demands.some(d => d.item === id))) throw Error("Missing live demand for a reserved item");
+  const retained: Retained[] = [];
+  const active = ids.flatMap(item => {
+    const row = claims.find(c => c.item === item)!;
+    return row.active && row.publisher !== acquisition ? [activeVersion(db, row, retained)] : [];
+  });
+  const files = retained.map(r => r.file);
+  const extents = stored === "audio" ? previousExtents(db, jobId, ids) : [];
+  const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
+  return { jobId, acquisition, demands, active, files, extents, retained, manifestation,
+    publisher: claims[0]!.publisher, ...projectCatalog(db, work, stored, ids) };
+}
+
+// Feed discovery and acquisitions interpret the same names, item numbers and
+// eligibility dates. Only readRequest above can confer authority to act.
+export function projectCatalog(db: Database, work: string, stored: string, ids: string[]) {
+  const format = stored === "audio" ? "audiobook" : stored;
+  const workId = Number(work.split(":")[1]);
+  const target = Number(ids[0]!.split(":")[1]);
+  const readOnly = () => { throw Error("Attempted a catalog write"); };
+  const movie = stored === "movie" ? new MovieRepo(db, readOnly).movie(workId) : null;
+  const tv = stored === "tv" ? new TvRepo(db, readOnly).entry(workId) : null;
+  const book = stored === "audio" || stored === "ebook"
+    ? typedGet(db, sql<{ title: string; author: string }>`SELECT title,author FROM books WHERE id=${workId}`) : null;
+  const title = movie?.title ?? tv?.title ?? book?.title;
+  if (!title) throw Error("Missing acquisition catalog entry");
+  const names = required([...new Set([title, ...(tv?.aliases ?? []), ...(movie ? [movie.originalTitle] : [])].filter(Boolean))]);
+  const properties: Term[] = [];
+  if (book) properties.push(["author", book.author]);
+  const year = movie?.year ?? tv?.year;
+  if (year) properties.push(["year", String(year)]);
+  const subjects = required(tv ? tv.episodes.map(ep => ({
+    id: ep.key, titles: [ep.title], properties: [] as Term[],
+  })) : [{ id: work, titles: [title], properties }]);
+  const items = ids.map(id => {
+    const episode = tv?.episodes.find(ep => id === "tv:" + target + ":" + ep.id);
+    if (tv && !episode) throw Error("Episode missing from catalog");
+    // A separately requested performance needs evidence for its own
+    // identity. Its title alone cannot authorize the default book grant.
+    const unknown = (book && id !== stored + ":" + workId) || (episode && !episode.airDate);
+    return { id, format, identity: [] as Term[], subject: episode?.key ?? work,
+      ...(unknown && { unknownEligibility: true as const }),
+      ...(episode?.airDate && { eligibleAt: new Date(episode.airDate).toISOString() }) };
+  });
+  const rows = tv?.episodes.flatMap(ep => {
+    const n = airedNumber(ep);
+    if (n?.season == null || n.episode == null) return [];
+    return [{ label: "S" + String(n.season).padStart(2, "0") + "E" + String(n.episode).padStart(2, "0"), subject: ep.key }];
+  }) ?? [];
+  const revision = fingerprint([work, names, properties, subjects, items, rows]);
+  const source = { provider: "catalog", revision };
+  const catalog: Catalog = {
+    work, revision, subjects, items,
+    groups: [{ id: work, source, names, subjects: required(subjects.map(s => s.id)), scope: "work", properties }],
+    numbers: tv ? [{ id: "tvdb:aired", source, group: work, scheme: "aired", rows }] : [],
+    searches: [{ id: work + ":" + format, group: work, subjects: items.map(i => i.subject), text: title }],
+  };
+  return { catalog, format, stored, target, workId, book, movie, tv, title };
+}
+
+export type LibraryRequest = ReturnType<typeof readRequest>;

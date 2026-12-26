@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
-import { choiceSlots } from "./inventory";
+import { choiceSlots, provenFiles } from "./inventory";
+import { attemptDemand, reservationManifest } from "./attempts";
+import { grantRecordingAppend } from "./contributions";
 import { VersionStore } from "./versions";
 
 abstract class Coordination {
@@ -15,6 +17,7 @@ abstract class Coordination {
 type Slot = { offer:string; writer:number|null; release:string|null; transfer:string|null };
 type Choice = { id:string; owner:number; version:string|null; slots:Slot[] };
 type Binding = { id:string; position:number; writer:number; offer:string; release:string; transfer:string };
+type Source = Pick<Binding, "offer" | "release" | "transfer"> & { acquisition: string };
 
 export abstract class ChoiceStore extends Coordination {
   protected abstract assignment(choice:Choice, position:number, binding:Binding):
@@ -54,6 +57,62 @@ export abstract class ChoiceStore extends Coordination {
     return {id,owner:choice.owner,version:choice.version,slots};
   }
 
+  // The original coordinator owns the ordered slots for the lifetime of
+  // this recording. Only a current, independent request for the same item
+  // may add sources, and every old slot must still have its original proof.
+  appendRecording(input: {
+    version: string; item: string; publisher: string; writer: number;
+    prefix: readonly Source[]; additions: readonly Source[];
+  }) {
+    this.writing();
+    const { version, item, publisher, writer, prefix, additions } = input;
+    if (!prefix.length || !additions.length) throw Error("Missing recording sources");
+    return this.db.transaction(() => {
+      const grant = typedGet(this.db, sql<{ owner: number; acquisition: string }>`
+        SELECT coordinator.id AS owner, a.id AS acquisition
+        FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
+        JOIN jobs coordinator ON coordinator.acquisition_id=v.coordinator_id AND coordinator.type='acquire'
+        JOIN jobs j ON j.id=${writer} AND j.type='acquire' AND j.book_id=coordinator.book_id
+        JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open'
+        WHERE p.item_id=${item} AND p.item_id='audio:' || j.book_id AND p.status='active'
+          AND p.version_id=${version} AND p.publisher_id=${publisher}
+          AND a.id<>p.publisher_id AND a.id<>v.coordinator_id
+          AND a.authority='request' AND a.reservation_manifest=${sql.raw(reservationManifest)}
+          AND EXISTS (SELECT 1 FROM (${sql.raw(attemptDemand)}) d
+            WHERE d.acquisition_id=a.id AND d.item_id=p.item_id AND d.request_id IS NOT NULL)`);
+      if (!grant) throw Error("Stale recording extension grant");
+      const prior = typedAll(this.db, sql<Source>`
+        SELECT p.acquisition_id AS acquisition, p.release_id AS release, p.transfer_id AS transfer, t.offer_key AS offer
+        FROM (${sql.raw(provenFiles)}) p JOIN lifecycle_transfers t ON t.id=p.transfer_id
+        WHERE p.version_id=${version} AND p.item_id=${item}
+        GROUP BY p.acquisition_id,p.release_id,p.transfer_id ORDER BY min(p.sequence)`);
+      if (prior.length !== prefix.length || prior.some((p,i) => p.release !== prefix[i]!.release ||
+          p.transfer !== prefix[i]!.transfer || p.offer !== prefix[i]!.offer || p.acquisition !== prefix[i]!.acquisition))
+        throw Error("Changed recording prefix");
+      const owner = grant.owner;
+      const previous = this.get(version);
+      if (!previous && prefix.length === 1) {
+        this.start({id:version,owner,version,offers:[...prefix,...additions].map(p=>p.offer)});
+        this.bind({...prefix[0]!,id:version,writer:owner,position:0});
+      } else {
+        if (previous?.owner !== owner || previous.version !== version || previous.slots.length !== prefix.length ||
+            previous.slots.some((p,i) => p.writer !== owner || p.release !== prefix[i]!.release ||
+              p.transfer !== prefix[i]!.transfer || p.offer !== prefix[i]!.offer)) throw Error("Changed recording choice");
+        typedRun(this.db, dbSql.updateTable("lifecycle_choices").set({parts:prefix.length + additions.length})
+          .where("id","=",version));
+        for (const [i,source] of additions.entries()) typedRun(this.db, dbSql.insertInto("lifecycle_choice_parts")
+          .values({choice_id:version,position:prefix.length+i,offer:source.offer}));
+      }
+      for (const [i,source] of additions.entries()) {
+        const position = prefix.length + i;
+        if (source.acquisition !== grant.acquisition) throw Error("Mismatched recording acquisition");
+        grantRecordingAppend(this.db,{owner,writer,version,publisher,item,position,source});
+        this.bind({...source,id:version,writer:owner,position});
+      }
+      return owner;
+    })();
+  }
+
   // Resolve independently of the slot being checked. An already imported
   // release may have a producer but no longer have a running job.
   transferReceipt(release:string, nativeId:string) {
@@ -81,6 +140,14 @@ export abstract class ChoiceStore extends Coordination {
         AND (EXISTS (
           SELECT 1 FROM jobs j JOIN lifecycle_source_pairs s USING(acquisition_id)
           WHERE j.id=${writer} AND j.type='item_lifecycle' AND s.release_id=${release} AND s.transfer_id=${transfer})
+        OR EXISTS (
+          SELECT 1 FROM jobs j JOIN lifecycle_choices c ON c.owner_job_id=j.id
+          JOIN lifecycle_versions v ON v.id=c.version_id AND v.acquisition_id=j.acquisition_id
+          JOIN lifecycle_version_origins o ON o.version_id=v.id AND o.acquisition_id=j.acquisition_id
+          JOIN lifecycle_source_pairs s ON s.acquisition_id=o.acquisition_id AND s.release_id=o.release_id
+            AND s.transfer_id=o.transfer_id
+          WHERE j.id=${writer} AND j.type='tv_acquire' AND c.id=${id}
+            AND o.part=${position} AND o.release_id=${release} AND o.transfer_id=${transfer})
         OR EXISTS (
           SELECT 1 FROM lifecycle_contributions d JOIN lifecycle_choices c ON c.version_id=d.version_id
           JOIN lifecycle_release_sources r ON r.acquisition_id=d.acquisition_id AND r.release_id=d.release_id

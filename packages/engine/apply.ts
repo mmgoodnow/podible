@@ -1,0 +1,72 @@
+import type { Binding, Change, Decision, Slice } from "./values/engine";
+import type { Id, InputKey } from "./values/evidence";
+
+export function inputKey(key: InputKey) {
+  return JSON.stringify([key.work, key.catalog, key.format, key.reader, key.schema, key.revision,
+    key.kind, ...(key.kind === "files" ? [key.release, key.stage] : [key.batch])]);
+}
+
+function put<T>(rows: readonly T[], row: T, key: (value: T) => string) {
+  const at = rows.findIndex(value => key(value) === key(row));
+  if (at === -1) return [...rows, row];
+  const next = rows.slice();
+  next[at] = row;
+  return next;
+}
+const byId = (row: { id: Id }) => row.id;
+
+export function sameBindings(left: readonly Binding[], right: readonly Binding[]) {
+  return left.length === right.length && left.every(({ index, file, revision }, i) =>
+    right[i].index === index && right[i].file === file && right[i].revision === revision);
+}
+
+// Fold committed records only. No policy, readers or effect execution participate in replay.
+export function change(s: Slice, c: Change): Slice {
+  switch (c.kind) {
+    case "set-demand": return { ...s, demands: put(s.demands, c.demand, byId) };
+    case "set-catalog": return { ...s, catalog: c.catalog };
+    case "set-policy": return { ...s, policy: c.policy };
+    case "set-search": return { ...s, searches: put(s.searches, c.search,
+      r => JSON.stringify([r.endpoint, r.query, [...r.items].sort()])) };
+    case "save-batch": return { ...s, batches: put(s.batches, c.input, r => r.key.batch) };
+    case "save-files": return { ...s, fileLists: put(s.fileLists, c.input,
+      r => JSON.stringify([r.key.release, r.key.stage])) };
+    case "save-reading": return { ...s, readings: put(s.readings, c.reading,
+      r => JSON.stringify([inputKey(r.key.input), r.key.assistance])) };
+    case "set-admission": return { ...s, admissions: put(s.admissions, c.admission, r => r.release) };
+    case "set-capacity": return { ...s, devices: put(s.devices, c.resource, r => r.device) };
+    case "set-extent": return { ...s, extents: put(s.extents, c.extent, byId) };
+    case "set-acquisition": return { ...s, acquisitions: put(s.acquisitions, c.acquisition, byId) };
+    case "set-attempt": return { ...s, attempts: put(s.attempts, c.attempt, byId) };
+    case "record-transfer": return { ...s, transfers: put(s.transfers, c.transfer, byId) };
+    case "record-inspection": return { ...s, inspections: put(s.inspections, c.inspection, byId),
+      files: c.files.reduce((rows, file) => put(rows, file, byId), s.files) };
+    case "record-publication": return { ...s, publications: put(s.publications, c.publication, byId) };
+    case "stage-version": return { ...s, versions: put(s.versions, c.version, byId) };
+    case "activate": {
+      const previous = s.versions.find(v => v.item === c.item && v.status === "active")?.id ?? null;
+      if (previous !== c.previous || !s.versions.some(v => v.id === c.version && v.item === c.item && v.status === "private"))
+        throw Error("Stale activation");
+      return { ...s, versions: s.versions.map(v => v.id === c.version ? { ...v, status: "active" } :
+        v.id === previous ? { ...v, status: "superseded" } : v) };
+    }
+    case "mark-lost":
+    case "retire": return { ...s, versions: s.versions.map(v => v.id !== c.version ? v :
+      { ...v, status: c.kind === "retire" ? "retired" : "lost" }) };
+    case "record-defect": return { ...s, defects: put(s.defects, c.defect, byId) };
+    case "set-notice": return { ...s, notices: put(s.notices, c.notice,
+      r => JSON.stringify([r.actor, r.item, r.generation])) };
+    case "record-receipt": return { ...s, receipts: put(s.receipts, c.receipt, r => r.intent) };
+    case "cancel-intent": return { ...s, intents: s.intents.filter(r => r.id !== c.id) };
+    case "cancel-wake": return { ...s, wakes: s.wakes.filter(r => r.id !== c.id) };
+  }
+}
+
+export function apply(s: Slice, decision: Decision): Slice {
+  if (decision.guards.some(g => !s.guards.some(r =>
+    g.scope === r.scope && g.id === r.id && g.revision === r.revision))) throw Error("Stale decision");
+  const next = decision.changes.reduce(change, s);
+  return { ...next,
+    intents: decision.effects.reduce((rows, intent) => put(rows, intent, byId), next.intents),
+    wakes: decision.wakes.reduce((rows, wake) => put(rows, wake, byId), next.wakes) };
+}

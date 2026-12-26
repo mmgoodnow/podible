@@ -1,4 +1,4 @@
-import { rejectionReasons, type RejectionReason } from "@podible/engine/acquisition";
+import { rejectionReasons, type RejectionReason } from "@podible/engine/rejections";
 
 import type { DecisionCount } from "@podible/application/decision-summary";
 
