@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./engine-decision": "./engine-decision.ts",
+    "./engine-readings": "./engine-readings.ts",
     "./engine-journal": "./engine-journal.ts",
     "./publication-reviews": "./publication-reviews.ts",
     "./test-demands": "./test-demands.ts",

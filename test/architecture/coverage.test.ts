@@ -69,6 +69,13 @@ function books(f:Host) {
   return {bookId,hash,bytes,services:{bookTorrentClient:client,modelProvider:provider},[Symbol.dispose]:indexer.stop};
 }
 
+function reservedOwner(f:Host,item:string) {
+  const owners = f.db.query<{ id:string },[string]>(`
+    SELECT acquisition_id AS id FROM lifecycle_acquisition_items WHERE reserved=1 AND item_id=?`).all(item);
+  expect(owners).toHaveLength(1);
+  return owners[0]!.id;
+}
+
 async function start(f:Host,family:Family) {
   const user = f.user.id;
   const noop = ()=>{};
@@ -76,12 +83,12 @@ async function start(f:Host,family:Family) {
     case "book": {
       const book = books(f);
       const {bookId,services} = book;
-      const request = () => admitBookFormats(forBookAdmission(f.repo),bookId,["ebook"]).jobId;
-      const job = request();
-      return {job,services,items:["ebook:"+bookId],[Symbol.dispose]:book[Symbol.dispose],
+      const request = () => admitBookFormats(forBookAdmission(f.repo),bookId,["ebook"]).acquisitionId;
+      const acquisitionId = request();
+      return {acquisitionId,services,items:["ebook:"+bookId],[Symbol.dispose]:book[Symbol.dispose],
         async join(other:number) {
           f.repo.catalog.recordRequest(bookId,other);
-          expect(request()).toBe(job);
+          expect(request()).toBe(acquisitionId);
         },
         async withdraw() { expect(f.repo.catalog.withdrawRequest(bookId,user)).toBe(true); }};
     }
@@ -92,14 +99,14 @@ async function start(f:Host,family:Family) {
       const request = async (id: number) => (await caller(f, id, services)
         .execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId })).request;
       const first = await request(user);
-      return {job:first.job!.id,services,items:["movie:"+first.targetId],[Symbol.dispose]:noop,
+      return {acquisitionId:reservedOwner(f,"movie:"+first.targetId),services,items:["movie:"+first.targetId],[Symbol.dispose]:noop,
         join:request,withdraw:()=>caller(f, user).execute(movieRequestsRouter.routes.withdraw, {requestId:first.id})};
     }
     case "TV pack": {
       const {tv,keys,request,routes,services} = season(f);
       tv.addPack("season",keys);
       const first = await request(user);
-      return {job:first.acquisitions[0]!.jobId!,services,[Symbol.dispose]:noop,
+      return {acquisitionId:reservedOwner(f,"tv:"+first.targetId+":"+f.repo.tv.wantedEpisodeIds(first.requestId)[0]),services,[Symbol.dispose]:noop,
         items:f.repo.tv.wantedEpisodeIds(first.requestId).map(id=>"tv:"+first.targetId+":"+id),
         join:request,withdraw:()=>caller(f, user).execute(routes.withdraw, {requestId:first.requestId})};
     }
@@ -108,7 +115,7 @@ async function start(f:Host,family:Family) {
       const services = {itemServices:disc.services};
       const request = (id:number)=>caller(f, id, services).execute(itemsRouter.routes.request, album);
       const first = await request(user);
-      return {job:first.jobId!,services,items:itemIds,[Symbol.dispose]:noop,
+      return {acquisitionId:first.acquisitionId,services,items:itemIds,[Symbol.dispose]:noop,
         join:request,withdraw:()=>caller(f, user, services).execute(itemsRouter.routes.withdraw, {requestId:first.requestId})};
     }
   }
@@ -119,7 +126,8 @@ for (const family of families) for (const shared of [true,false]) test(family + 
   : ": settle a lost add after final withdrawal without publishing"),async()=>{
   await using f = await fixture();
   using work = await start(f,family);
-  const {job,services,items} = work;
+  const {acquisitionId,services,items} = work;
+  expect(acquisitionId).toBeString();
   expect(items.length).toBeGreaterThan(0);
   const other = f.repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other",isAdmin:false});
   const client = journeyClient(services);
@@ -141,7 +149,8 @@ for (const family of families) for (const shared of [true,false]) test(family + 
   await expect(until(f,services,()=>false)).rejects.toThrow("Reply lost after admission");
   const pending = holds();
   expect(pending).toHaveLength(1);
-  const operation = f.repo.jobs.getJobExecution(job)!.run_id;
+  const operation = "acquisition:"+acquisitionId;
+  expect(f.repo.operations.get(operation)?.kind).toBe("acquisition");
   await work.withdraw();
   await f.reopen();
   expect(holds()).toEqual(pending);
@@ -160,7 +169,7 @@ for (const family of families) for (const shared of [true,false]) test(family + 
   expect(transfer).toHaveLength(1);
   expect(transfer[0]).toMatchObject({client_id:client.id,native_id:sent[0]!});
   expect(JSON.parse(transfer[0]!.location_json)).toEqual(destination);
-  expect(f.repo.jobs.getJobExecution(job)!.run_id).toBe(operation);
+  expect(f.repo.operations.get(operation)?.input_json).toBe(JSON.stringify({acquisitionId}));
   expect(active(f)).toEqual(shared?[...items].sort():[]);
   for (const item of items) expect(owners(f,item)).toEqual(shared?[other.id]:[]);
   if (shared) {
@@ -246,8 +255,8 @@ function multipartBook(f:Host) {
     return {...source,guid,title:"Piranesi "+guid,mediaType:"ebook"};
   });
   const client = new FakeBookTorrentClient(root,{contents,completeAfterPolls:1});
-  const {jobId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,parts,mediaType:"ebook"});
-  return {jobId,services:{bookTorrentClient:client},items:["ebook:"+bookId],root,
+  const {acquisitionId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,parts,mediaType:"ebook"});
+  return {acquisitionId,services:{bookTorrentClient:client},items:["ebook:"+bookId],root,
     hashes:parts.map(p=>p.infoHash),bytes:parts.map(p=>Object.values(contents[p.infoHash]!)[0]!)};
 }
 
@@ -259,14 +268,14 @@ async function multipartAlbum(f:Host) {
     expect(files.map(file=>file.id).sort()).toEqual(names.map(name=>disc.disc(name).id).sort());
   };
   const services = {itemServices:disc.services};
-  const {jobId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
-  return {jobId:jobId!,services,items:tracks.map(track=>track.id),root:f.root,
+  const {acquisitionId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
+  return {acquisitionId:acquisitionId!,services,items:tracks.map(track=>track.id),root:f.root,
     hashes:names.map(name=>offer(name).transfer.nativeId),bytes:names.map(name=>Buffer.alloc(4096,name))};
 }
 
 for (const family of ["book","synthetic album"]) test(family+": reconcile the second part and wait for the first before publishing",async()=>{
   await using f = await fixture();
-  const {services,jobId,hashes,items,root,bytes} = family==="book" ? multipartBook(f) : await multipartAlbum(f);
+  const {services,acquisitionId,hashes,items,root,bytes} = family==="book" ? multipartBook(f) : await multipartAlbum(f);
   const client = journeyClient(services);
   const add = client.ensureAdded.bind(client), inspect = client.inspect.bind(client);
   const sends:string[] = [];
@@ -294,29 +303,31 @@ for (const family of ["book","synthetic album"]) test(family+": reconcile the se
   await expect(until(f,services,()=>false)).rejects.toThrow("Lost second part");
   expect(sends).toEqual(hashes);
   expect(reservations()).toEqual([0,1]);
-  const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
+  const run = "acquisition:"+acquisitionId;
   await f.reopen();
   expect(reservations()).toEqual([0,1]);
   await until(f,services,()=>secondReady && f.repo.operations.get(run)?.status==="waiting");
   expect(reservations()).toEqual([0,0]);
   expect(active(f)).toEqual([]);
   if (family==="book") {
-    expect(f.repo.assets.findAssetByProducer(jobId,0)).toBeNull();
-    expect(f.repo.assets.findAssetByProducer(jobId,1)).not.toBeNull();
+    const inspected = f.db.query(`SELECT DISTINCT t.native_id FROM lifecycle_engine_events e,
+      json_each(e.decision,'$.changes') c JOIN lifecycle_transfers t ON t.id=c.value->>'$.inspection.transfer'
+      WHERE e.acquisition_id=? AND c.value->>'$.kind'='record-inspection'`).values(acquisitionId);
+    expect(inspected).toEqual([[hashes[1]]]);
     expect(f.repo.assets.editions(Number(items[0]!.split(":")[1])).ebook).toBeFalsy();
   } else expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toEqual([]);
   await f.reopen();
   holdFirst = false;
-  await until(f,services,()=>f.repo.jobs.getJobStatus(jobId)==="succeeded");
+  await until(f,services,()=>f.repo.operations.get(run)?.status==="done");
   await f.reopen();
-  expect(f.repo.jobs.getJobExecution(jobId)!.run_id).toBe(run);
+  expect(f.repo.operations.get(run)?.input_json).toBe(JSON.stringify({acquisitionId}));
   expect(sends).toEqual(hashes);
   expect(active(f)).toEqual([...items].sort());
   expect(f.db.query("SELECT count(DISTINCT version_id) FROM lifecycle_publications WHERE status='active'").values()).toEqual([[1]]);
-  expect(f.db.query(`SELECT c.owner_job_id,p.position,p.writer_job_id FROM lifecycle_choices c
+  expect(f.db.query(`SELECT c.owner_acquisition_id,p.position,p.writer_acquisition_id FROM lifecycle_choices c
     JOIN lifecycle_choice_parts p ON p.choice_id=c.id WHERE c.version_id IN
     (SELECT version_id FROM lifecycle_publications WHERE status='active') ORDER BY p.position`).values())
-    .toEqual(hashes.map((_,i)=>[jobId,i,jobId]));
+    .toEqual(hashes.map((_,i)=>[acquisitionId,i,acquisitionId]));
   const origins = f.db.query<{item_id:string;native_id:string;path:string},[]>(`SELECT s.item_id,t.native_id,f.path
     FROM lifecycle_file_sources s JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
     JOIN lifecycle_files f ON f.id=s.file_id JOIN lifecycle_transfers t ON t.id=o.transfer_id
@@ -361,7 +372,7 @@ test("synthetic album"+partial,async()=>{
   const disc = albumClients(f.root);
   const services = {itemServices:disc.services};
   disc.state.missingEncore = true;
-  const {jobId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
+  const {acquisitionId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
   await expect(until(f,services,()=>false)).rejects.toThrow("Publication not verified");
   await f.reopen();
   expect(active(f)).toEqual([]);
@@ -369,7 +380,7 @@ test("synthetic album"+partial,async()=>{
   expect(submitted).toHaveLength(1);
   for (const item of itemIds) expect(owners(f,item)).toEqual([f.user.id]);
   disc.state.missingEncore = false;
-  await until(f,services,()=>f.repo.jobs.getJobStatus(jobId!)==="succeeded");
+  await until(f,services,()=>f.repo.operations.get("acquisition:"+acquisitionId)?.status==="done");
   expect(active(f)).toEqual(itemIds);
   expect([...disc.published.keys()]).toEqual(submitted);
   expect(disc.registrations).toEqual(["original"]);
@@ -379,8 +390,8 @@ test("book"+partial,async()=>{
   await using f = await fixture();
   using book = books(f);
   const {bookId,services} = book;
-  const jobs = admitBookFormats(forBookAdmission(f.repo),bookId,["ebook","audio"]).jobIds;
-  expect(new Set(jobs).size).toBe(2);
+  const acquisitions = admitBookFormats(forBookAdmission(f.repo),bookId,["ebook","audio"]).acquisitionIds;
+  expect(new Set(acquisitions).size).toBe(2);
   await until(f,services,()=>!!f.repo.assets.editions(bookId).ebook);
   await f.reopen();
   const original = f.repo.assets.editions(bookId).ebook!.manifestation.id;
@@ -402,7 +413,7 @@ async function acquiredDisc(f:Host) {
   const disc = albumClients(f.root);
   const services = {itemServices:disc.services,retentionAdapters:f.adapters};
   const request = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
-  await until(f,services,()=>f.repo.jobs.getJobStatus(request.jobId!)==="succeeded");
+  await until(f,services,()=>f.repo.operations.get("acquisition:"+request.acquisitionId)?.status==="done");
   const canonical = disc.disc("original").path;
   const {nativeId,clientId} = offer("original").transfer;
   const ref = {nativeId,clientId};

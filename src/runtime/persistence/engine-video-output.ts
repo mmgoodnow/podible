@@ -90,7 +90,7 @@ function stage(db: Database, request: LibraryRequest, files: (Member & { probe: 
   for (const [part, origin] of origins.entries())
     inventory.source(request.stored + ":" + id, request.acquisition, origin.transfer, origin.release, part);
   if (origins.length > 1)
-    sealTransfers(db, request.jobId, request.acquisition, request.stored + ":" + id,
+    sealTransfers(db, request.acquisition, request.stored + ":" + id,
       origins.map(o => ({ releaseId: o.release, transferId: o.transfer })), check);
   return id;
 }
@@ -105,8 +105,8 @@ export function videoView(db: Database, family: "movie" | "tv", contentRoot: str
     JOIN ${sql.table(family + "_version_keys")} k ON k.version_id=v.id
     JOIN lifecycle_items i ON i.id=f.item_id JOIN lifecycle_files c ON c.id=f.file_id
     WHERE visible
-      OR EXISTS (SELECT 1 FROM lifecycle_acquisitions a JOIN jobs j ON j.acquisition_id=a.id
-        JOIN lifecycle_engine_events e ON e.job_id=j.id WHERE a.id=v.acquisition_id AND a.status='open')
+      OR EXISTS (SELECT 1 FROM lifecycle_acquisitions a
+        JOIN lifecycle_engine_events e ON e.acquisition_id=a.id WHERE a.id=v.acquisition_id AND a.status='open')
     ORDER BY f.item_id,k.id,f.sequence`);
   const readOnly = () => { throw Error("Read-only video projection"); };
   const movies = new MovieRepo(db, readOnly), tv = new TvRepo(db, readOnly);

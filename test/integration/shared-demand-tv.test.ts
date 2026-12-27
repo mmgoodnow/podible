@@ -52,7 +52,7 @@ function setup(db: Database, root: string) {
   return { repo, user, fixture, requestSeason, rpc, seasonIds, checkDemand };
 }
 
-test("a second viewer joins a TV job and sees progress but not private decisions", async () => {
+test("a second viewer joins a TV acquisition and sees progress but not private decisions", async () => {
   using db = openDatabase(":memory:");
   const { repo, requestSeason, rpc } = setup(db, "/fixture");
   const other = repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
@@ -67,7 +67,7 @@ test("a second viewer joins a TV job and sees progress but not private decisions
   const detail = await rpc("myRequest",second.requestId,"other");
   expect(detail).toMatchObject({ result:{ request:{ acquisitions:[{id:original.id,status:"queued",error:null}] } } });
   expect(JSON.stringify(detail)).not.toContain("private-selection");
-  expect(repo.tv.requestCards(other.id)[0]?.latestJobId).toBe(original.job_id);
+  expect(repo.tv.requestCards(other.id)[0]?.latestAcquisitionId).toBe(original.id);
   expect(repo.tv.acquisitions(first.targetId)).toHaveLength(1);
 });
 

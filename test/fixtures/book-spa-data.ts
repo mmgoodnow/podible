@@ -1,4 +1,3 @@
-import { setJob, seedJob } from "./jobs";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -177,15 +176,11 @@ export async function createBookSpaData() {
     title: "Unloved",
     author: "Peyton Corinne",
   });
-  const failed = repo.jobs.createJob({ type: "acquire", bookId: failedBook.id });
-  setJob(repo.jobs, failed.id, {
-            status: "failed" as const,
-            error:
-              "ProwlarrHTTP429 https://provider.invalid/?apikey=NEVER-EXPOSE-THIS&mam_id=PRIVATE",
-            attempt_count: 1,
-            next_run_at: null,
-            updated_at: failed.updated_at,
-          });
+  const failed = repo.jobs.admit({kind:"book", bookId:failedBook.id, formats:["audio"]}).primary!.acquisition;
+  db.run("UPDATE operations SET status='failed',failure=?,failures=1 WHERE id=?", [
+    "ProwlarrHTTP429 https://provider.invalid/?apikey=NEVER-EXPOSE-THIS&mam_id=PRIVATE",
+    "acquisition:"+failed.id,
+  ]);
 
   for (let index = 1; index <= 50; index++)
     repo.catalog.createBook({

@@ -1,4 +1,5 @@
 import { JobStore } from "../../src/db/job-store";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { settings as settingsStore } from "../../src/runtime/persistence/accounts";
 import { forStartCrossSeedBackfill } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
@@ -200,19 +201,27 @@ test("a late disk probe cannot park or launch an acquisition after its deadline"
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const bookId = repo.catalog.createBook({ title: "Fixture", author: "Test" }).id;
-  const job = repo.jobs.createJob({ type: "acquire", bookId, payload: { bookId }, maxAttempts: 1 });
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
+  const { acquisition } = repo.jobs.admit({ kind: "book", bookId, formats: ["ebook"] }).primary!;
+  const id = "acquisition:" + acquisition.id;
+  // Exercise the last attempt of the independent operation's retry budget.
+  expect(db.run("UPDATE operations SET failures=4 WHERE id=? AND status='ready'", [id]).changes).toBe(1);
   let fenced = false;
   const tick = operationDispatcher({ ...ctx, onLog() {} }, { stallMs: 35, leaseMs: 240,
     async observeDisk() {
       const signal = currentEffects()!.signal;
+      const before = repo.operations.get(id)!;
       await Bun.sleep(340);
-      fenced = signal.aborted && createAdmission(db, new Set())() === null;
+      const after = repo.operations.get(id)!;
+      const competing = repo.operations.claimIndependent(acquisitionWork, id);
+      fenced = signal.reason instanceof StepDeadlineError && competing === null &&
+        before.lease !== null && after.lease === before.lease && after.due_ms > before.due_ms;
       return { state: "known", availableBytes: 0, totalBytes: 100, device: "test", filesystem: "test",
         observedAt: new Date().toISOString(), reason: "test" };
     },
   });
   await expect(tick()).rejects.toThrow(StepDeadlineError);
   expect(fenced).toBe(true);
-  expect(repo.operations.get(id)).toMatchObject({ status: "failed", failure: "operation-stalled", failures: 1 });
+  expect(repo.operations.get(id)).toMatchObject({ status: "failed", failure: "operation-stalled", failures: 5, lease: null });
+  expect(ctx.activeLocks.size).toBe(0);
+  expect(db.query("SELECT 1 FROM lifecycle_engine_events WHERE acquisition_id=?").all(acquisition.id)).toEqual([]);
 });

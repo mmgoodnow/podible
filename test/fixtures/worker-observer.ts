@@ -9,7 +9,9 @@ export function observeJobs() {
   const started: { kind: JobName; id: number }[] = [];
   const invoke = workerInvoker.invoke;
   const spy = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
-    started.push({ kind, id: currentEffects()!.jobId });
+    const id = currentEffects()!.jobId;
+    if (id === undefined) throw Error("Job invoker started without a job");
+    started.push({ kind, id });
     return invoke(kind, operation, dependencies, input);
   });
   return {

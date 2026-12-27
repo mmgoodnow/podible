@@ -12,7 +12,7 @@ import type { FileRecord, ItemScope, Work } from "@podible/engine/item";
 import { familyById, familyByStorage, orderedJobs } from "@podible/application/formats";
 import type { ItemCommand, Selection } from "@podible/application/item-command";
 import { itemCommand, itemJobKey } from "@podible/application/item-command";
-import { reservedJobs } from "./job-links";
+import { reservedAcquisitions } from "./job-links";
 
 type Jobs = Pick<JobStore,"transaction" | "withdrawWork" | "cancelAcquisition" | "admit" | "acquisitionParts" | "familyIdentities">;
 type OrderedChoice = {id:string; writer:number};
@@ -82,7 +82,7 @@ export class ItemJobs {
     }
     if (!seen.size) return [];
     const ids = [...seen].sort();
-    const busy = new Set(reservedJobs(this.db,ids).filter(row=>row.occupied).flatMap(row=>row.items));
+    const busy = new Set(reservedAcquisitions(this.db,ids).filter(row=>row.occupied).flatMap(row=>row.items));
     return feedBatches([...requests.values()],ids.map(id=>({id,busy:busy.has(id)})),false,
       items=>[items.filter(item=>!item.busy),items.filter(item=>item.busy)].filter(group=>group.length));
   }
@@ -96,18 +96,20 @@ export class ItemJobs {
         ...work, family:registration.storageFamily, userId, source:"direct", mode:"exact",
       },new Date().toISOString());
       this.retention.restoreRequestedItems(itemIds);
-      const jobId = this.jobs.admit({...this.admission(work.workId),requestId,userId,reason:"initial"}).primary?.acquisition.jobId ?? null;
-      return { requestId,jobId };
+      const acquisitionId = this.jobs.admit({...this.admission(work.workId),requestId,userId,reason:"initial"}).primary?.acquisition.id ?? null;
+      return { requestId,acquisitionId };
     });
   }
 
+  change(requestId: string, userId: number, action: "upgrade"): {requestId:string;acquisitionId:string|null};
+  change(requestId: string, userId: number, action: "withdraw"): {requestId:string;jobId:number|null};
   change(requestId: string, userId: number, action: "upgrade" | "withdraw") {
     return this.jobs.transaction(() => {
       const { workId } = this.owned(requestId,userId);
       const admission = this.admission(workId);
       if (action !== "withdraw") {
-        const jobId = this.jobs.admit({...admission,requestId,userId,reason:action}).primary?.acquisition.jobId ?? null;
-        return { requestId,jobId };
+        const acquisitionId = this.jobs.admit({...admission,requestId,userId,reason:action}).primary?.acquisition.id ?? null;
+        return { requestId,acquisitionId };
       }
       const plan = this.store.withdraw(requestId,userId);
       for (const {job_id} of typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("job_id")

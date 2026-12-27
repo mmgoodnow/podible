@@ -5,7 +5,7 @@ import { isJobStage, isMachineJob, type JobName } from "../job-types";
 import { currentEffects, StepDeadlineError } from "../runtime/execution-effects";
 import type { JobRow } from "../app-types";
 import type { Database } from "bun:sqlite";
-import type { Transition } from "../db/operations";
+import type { Claim, Transition } from "../db/operations";
 import { operations } from "../runtime/persistence/jobs";
 import { workerJobs } from "./job-connection";
 import type { Admission } from "./operation-admission";
@@ -51,39 +51,20 @@ export function holdJobLease(db: Database, admission: Admission) {
   const ops = operations(db);
   if (claim.kind !== kind || admission.jobId !== jobId || claim.id !== operationId(kind, jobId, generation))
     throw new Error("Invalid operation job link");
-  const controller = new AbortController();
-  const lost = new LostLease("Operation lost exclusive ownership");
-  // Renewal and the final retry must not count as progress or depend on the
-  // handler's signal: an aborted writer can still be performing external I/O.
-  function assertOwned() {
-    const current = ops.get(claim.id);
+  const {assertOwned,signal,stop:release} = holdOperation(ops,claim,()=>{
     const link = jobs.getJobExecution(jobId);
-    if (!reserved() || controller.signal.aborted || current?.status !== "running" ||
-        current.kind !== kind || current.input_json !== claim.input_json || current.lease !== claim.lease || current.due_ms <= Date.now() ||
-        jobs.jobExecutionGeneration(jobId) !== generation || link?.run_id !== claim.id || link.owner_token !== null)
-      throw lost;
-  }
-  assertOwned();
-  const current = ops.get(claim.id)!;
-  if (current.stage !== claim.stage || current.state_json !== claim.state_json || !isJobStage(kind, claim.stage))
-    throw new Error("Invalid operation stage");
+    return reserved() && jobs.jobExecutionGeneration(jobId) === generation &&
+      link?.run_id === claim.id && link.owner_token === null;
+  });
   const job = jobs.getJob(jobId);
-  if (!job || job.type !== claim.kind || !["queued", "running"].includes(job.status))
-    throw new Error("Job is not runnable");
-  const leaseMs = claim.due_ms - claim.updated_ms;
-  const renewMs = Math.max(1, Math.floor(leaseMs / 3));
-  let renewAt = claim.updated_ms + renewMs;
-  const timer = setInterval(() => {
-    try {
-      assertOwned();
-      if (Date.now() < renewAt) return;
-      if (!ops.renew(claim, leaseMs)) throw lost;
-      renewAt = Date.now() + renewMs;
-    } catch {
-      clearInterval(timer);
-      controller.abort(lost);
-    }
-  }, Math.min(2000, renewMs));
+  try {
+    assertOwned();
+    const current = ops.get(claim.id)!;
+    if (current.stage !== claim.stage || current.state_json !== claim.state_json || !isJobStage(kind, claim.stage))
+      throw new Error("Invalid operation stage");
+    if (!job || job.type !== claim.kind || !["queued", "running"].includes(job.status))
+      throw new Error("Job is not runnable");
+  } catch (error) { release(); throw error; }
 
   function finish(next: Transition | "parked" | (() => Transition)) {
     if (next === "parked") return;
@@ -94,7 +75,7 @@ export function holdJobLease(db: Database, admission: Admission) {
   }
 
   function fail(error: unknown) {
-    if (controller.signal.aborted) throw lost;
+    if (signal.aborted) throw signal.reason;
     if (error instanceof LostLease) throw error;
     if (error instanceof PublicationDemandChanged || error instanceof DestinationPending || storagePressure(error)) {
       // A registration may have been pinned since the initial claim. Keep
@@ -128,7 +109,37 @@ export function holdJobLease(db: Database, admission: Admission) {
   selections.set(admission, { job, check: assertOwned });
   function stop() {
     selections.delete(admission);
-    clearInterval(timer);
+    release();
   }
-  return { job, generation, signal: controller.signal, assertOwned, finish, fail, stop };
+  return { job, generation, signal, assertOwned, finish, fail, stop };
+}
+
+// Claims on acquisitions and background jobs share the same renewal and
+// expiry fence. A heartbeat never counts as progress on a stalled effect.
+export function holdOperation(ops: ReturnType<typeof operations>, claim: Claim, valid: () => boolean) {
+  const controller = new AbortController();
+  const lost = new LostLease("Operation lost exclusive ownership");
+  function assertOwned() {
+    const current = ops.get(claim.id);
+    if (controller.signal.aborted || current?.status !== "running" || current.lease !== claim.lease ||
+        current.kind !== claim.kind || current.input_json !== claim.input_json || current.due_ms <= Date.now() || !valid())
+      throw lost;
+  }
+  assertOwned();
+  const leaseMs = claim.due_ms - claim.updated_ms;
+  const renewMs = Math.max(1, Math.floor(leaseMs / 3));
+  let renewAt = claim.updated_ms + renewMs;
+  const timer = setInterval(() => {
+    try {
+      assertOwned();
+      if (Date.now() < renewAt) return;
+      if (!ops.renew(claim, leaseMs)) throw lost;
+      renewAt = Date.now() + renewMs;
+    } catch {
+      clearInterval(timer);
+      controller.abort(lost);
+    }
+  }, Math.min(2000, renewMs));
+
+  return {assertOwned, signal: controller.signal, stop() { clearInterval(timer); }};
 }

@@ -5,7 +5,7 @@ import type { Input, Slice } from "@podible/engine/values/engine";
 import type { Commit } from "@podible/lifecycle/engine-journal";
 import { openDatabase } from "../../src/db";
 import { defaultPolicy } from "../../src/media/lifecycle-policy";
-import { decide } from "../../src/runtime/persistence/engine-decision";
+import { decide } from "@podible/lifecycle/engine-decision";
 import { projectAssignments } from "../../src/runtime/persistence/engine-feed-storage";
 import { acceptFeed } from "../../src/runtime/persistence/engine-intake";
 import { retainedFeed, routeFeed } from "../../src/runtime/persistence/engine-feed";
@@ -46,7 +46,7 @@ function application(db: ReturnType<typeof openDatabase>) {
     decide(db,state,{...input,id:eventId},(_d,_s,commit)=>project(commit),{sourceJobId:source.id,target:String(id)});
   const apply = (commit:Commit) => projectAssignments(db, repo.jobs, "ebook", id, [{item,request:id}], commit);
   const counts = () => [db.query("SELECT id FROM lifecycle_engine_events").all().length,
-    repo.jobs.listJobsByType("acquire").length];
+    db.query("SELECT id FROM lifecycle_acquisitions").all().length];
   return {record,apply,counts};
 }
 
@@ -63,7 +63,7 @@ test("a discovery receipt authorizes only the recorded change once within its sy
     expect(owners).toHaveLength(1);
   }))();
   expect(()=>db.transaction(()=>apply(escaped))()).toThrow("Stale");
-  expect(counts()).toEqual([1,1]);
+  expect(counts()).toEqual([2,1]);
 });
 
 test("a lost reservation rolls back both the decision and its grant, even before the next microtask", () => {
@@ -81,12 +81,12 @@ test("a lost reservation rolls back both the decision and its grant, even before
   expect(()=>db.transaction(()=>apply(escaped))()).toThrow("Stale");
   expect(counts()).toEqual([0,0]);
   db.transaction(()=>record(apply))();
-  expect(counts()).toEqual([1,1]);
+  expect(counts()).toEqual([2,1]);
   db.transaction(()=>record(()=>{throw Error("Reapplied duplicate observation");}))();
   // An owner was opened after this input. Reusing the old snapshot must
-  // fail instead of redirecting the command to an unapproved existing job.
+  // fail instead of redirecting the command to an unapproved existing acquisition.
   expect(()=>db.transaction(()=>record(apply,"late"))()).toThrow("Changed feed owner");
-  expect(counts()).toEqual([1,1]);
+  expect(counts()).toEqual([2,1]);
 });
 
 test("changing a nested admission reason invalidates the saved authorization", () => {
@@ -130,7 +130,7 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
   }
   const first = viewer("first",2);
   const existing = repo.jobs.admit({kind:"tv",requestId:first.requestId,reason:"initial",seasons:true});
-  const owner = existing.primary!.acquisition.jobId;
+  const owner = existing.primary!.acquisition.id;
   const second = viewer("second",3);
   const at = new Date().toISOString();
   repo.releaseInbox.ensureFeed("catalog","test","tv",at);
@@ -141,11 +141,11 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
   const source = repo.jobs.createJob({type:"tv_feed_match",payload:{releaseIds:ids}});
   const route = db.transaction(()=>routeFeed(db,repo.jobs,registrationFor,source.id,ids));
   expect(route()).toBe(false);
-  const jobs = repo.jobs.listJobsByType("tv_acquire");
-  expect(jobs).toHaveLength(2);
-  const other = jobs.find(j => j.id !== owner)!.id;
-  const reservations = () => db.query(`SELECT m.item_id,j.id FROM lifecycle_acquisition_items m
-    JOIN jobs j ON j.acquisition_id=m.acquisition_id WHERE m.reserved=1 ORDER BY m.item_id`).values();
+  const acquisitions = () => db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions ORDER BY id").all();
+  expect(acquisitions()).toHaveLength(2);
+  const other = acquisitions().find(j => j.id !== owner)!.id;
+  const reservations = () => db.query(`SELECT item_id,acquisition_id FROM lifecycle_acquisition_items
+    WHERE reserved=1 ORDER BY item_id`).values();
   const expected = second.episodeIds.map((id,i) => ["tv:"+second.targetId+":"+id,i===2?other:owner]);
   expect(reservations()).toEqual(expected);
   expect(db.query(`SELECT CASE WHEN c.value->>'$.owner' IS NOT NULL THEN 'deliver' ELSE 'open' END
@@ -153,8 +153,8 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
     WHERE c.value->>'$.kind'='assign' ORDER BY c.value->>'$.item'`).values()).toEqual([["deliver"],["deliver"],["open"]]);
   expect(route()).toBe(false);
   expect(reservations()).toEqual(expected);
-  expect(repo.jobs.listJobsByType("tv_acquire")).toHaveLength(2);
-  expect(db.query("SELECT job_id,count(*) FROM lifecycle_engine_deliveries GROUP BY job_id ORDER BY job_id").values())
+  expect(acquisitions()).toHaveLength(2);
+  expect(db.query("SELECT acquisition_id,count(*) FROM lifecycle_engine_deliveries GROUP BY acquisition_id ORDER BY acquisition_id").values())
     .toEqual([[owner,3],[other,3]]);
 });
 

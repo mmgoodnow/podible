@@ -7,7 +7,7 @@ import { bookCandidate } from "./book-ranking";
 import { fingerprint } from "./ranking";
 import { bookFormats } from "@podible/application/formats";
 
-export const queuedSelection = z.object({jobId:z.int().positive(),idempotent:z.boolean(),parts:z.int().positive()});
+export const queuedSelection = z.object({acquisitionId:z.string().min(1),idempotent:z.boolean(),parts:z.int().positive()});
 
 const selected = z.strictObject({
   acquisitionId:z.literal("manual-book"),
@@ -44,8 +44,8 @@ export function queueBookSelection(repo: Pick<JobStore,"transaction"|"admit"> & 
     if (manifestationId ? (!edition || edition.book_id !== bookId || edition.kind !== mediaType || parts.length !== 1) : sequenceInManifestation)
       throw new Error("Invalid book destination");
     const fixedSelection = repo.rankings.save(plan);
-    const job = repo.admit({kind:"book",bookId,formats:[mediaType],selection:{id:fixedSelection,parts}}).primary!;
-    return {jobId:job.acquisition.jobId,idempotent:job.shared,parts:parts.length};
+    const allocation = repo.admit({kind:"book",bookId,formats:[mediaType],selection:{id:fixedSelection,parts}}).primary!;
+    return {acquisitionId:allocation.acquisition.id,idempotent:allocation.shared,parts:parts.length};
   });
 }
 

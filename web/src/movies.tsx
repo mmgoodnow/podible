@@ -286,7 +286,7 @@ function Progress({ request }: { request: MovieRequestView }) {
           better.
         </p>
       )}
-      {request.available && request.job?.status === "failed" && (
+      {request.available && request.acquisition?.status === "failed" && (
         <p className="notice">
           The upgrade failed; your current version is still available. Retry or
           choose another release.
@@ -296,7 +296,7 @@ function Progress({ request }: { request: MovieRequestView }) {
         <p>
           {request.state === "waiting-for-release"
             ? "No matching release has been found yet. Podible is watching incoming indexer releases and will try automatically when one appears. You don't need to do anything."
-            : request.job?.error ??
+            : request.acquisition?.error ??
             request.events.at(-1)?.message ??
             "Your request is queued."}
         </p>

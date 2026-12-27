@@ -12,7 +12,7 @@ import { requests } from "../db/lifecycle/demand";
 import { promoteVideo, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { previewVideo, latestTvJob, recordVideoDecision, sharedVideoHistory, tvAttemptDemand, videoHistory } from "../db/lifecycle/video-attempts";
+import { previewVideo, latestTvAcquisition, recordVideoDecision, sharedVideoHistory, tvAttemptDemand, videoHistory } from "../db/lifecycle/video-attempts";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
 import { originColumns, videoOrigins } from "../db/lifecycle/origins";
@@ -267,9 +267,10 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.target_id=t.id WHERE t.entry_id=${entryId} ORDER BY a.id DESC`);
   }
   showDownloadingAcquisitions(entryId: number) {
-    return typedAll(this.db, sql<{ id: number; job_id: number }>`SELECT a.id,a.job_id FROM ${sql.raw(publicationSql().tvPolicies)} t
-      JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.target_id=t.id WHERE t.entry_id=${entryId} AND a.finished_at IS NULL AND a.job_id IS NOT NULL
-      AND (SELECT stage FROM tv_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1)='downloading'`);
+    return typedAll(this.db, sql<{ id: number }>`SELECT a.id FROM ${sql.raw(publicationSql().tvPolicies)} t
+      JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.target_id=t.id WHERE t.entry_id=${entryId} AND a.finished_at IS NULL
+      AND ((SELECT stage FROM tv_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1)='downloading'
+        OR EXISTS (SELECT 1 FROM lifecycle_engine_events e WHERE e.acquisition_id='tv:'||a.id))`);
   }
 
   showProgressEvents(entryId: number): TvEvent[] {
@@ -591,13 +592,13 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
     const claims = readTvClaims(this.db, { userId }, binding);
     return typedAll(this.db, sql<{
       entryId: number; requestId: number; key: string; title: string; year: number | null; posterUrl: string | null; tmdbId: number | null;
-      evicted: 0 | 1; latestJobId: number | null;
+      evicted: 0 | 1; latestAcquisitionId: number | null;
       seasons: string;
     }>`SELECT t.entry_id AS entryId,r.id AS requestId,e.catalog_key AS key,
       json_extract(e.metadata_json,'$.title') AS title,json_extract(e.metadata_json,'$.year') AS year,
       json_extract(e.metadata_json,'$.posterUrl') AS posterUrl,json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,
       COALESCE(p.desired_presence='evicted',0) OR COUNT(m.episode_id)=0 AS evicted,
-      ${sql.raw(latestTvJob(this.db))} AS latestJobId,
+      ${sql.raw(latestTvAcquisition())} AS latestAcquisitionId,
       json_group_array(DISTINCT n.season) AS seasons
       FROM ${sql.raw(history.tv)} r JOIN tv_target_keys t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${sql.raw(history.wanted)} m ON m.request_id=r.id

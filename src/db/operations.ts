@@ -2,6 +2,7 @@ import { live, Operations, type OperationPolicy, type OperationRows } from "@pod
 import type { Attempt, Reservation } from "@podible/operations/admission";
 import { isJobStage } from "../job-types";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
+import { bookAcquisitions } from "./lifecycle/demand";
 import { retireSyncJobs } from "./job-records";
 import { validExecutionLink } from "./execution-link";
 import { LostLease } from "../runtime/lease";
@@ -180,7 +181,9 @@ export class OperationStore extends Operations {
       .innerJoin("jobs as j", "j.id", "e.job_id")
       .leftJoin(bookReleaseRows(this.db), "r.id", "j.release_id")
       .select("e.run_id")
-      .where(eb => eb.or([eb("j.book_id", "=", bookId), eb("r.book_id", "=", bookId)]));
+      .where(eb => eb.or([eb("j.book_id", "=", bookId), eb("r.book_id", "=", bookId)]))
+      .unionAll(dbSql.selectFrom(bookAcquisitions(bookId).as("grant"))
+        .select(sql<string>`'acquisition:'||acquisition_id`.as("run_id")));
     if (typedGet(this.db, dbSql.selectFrom("operations").select("id").where("id", "in", runs)
       .where("status", "=", "running").limit(1)))
       throw new Error("A worker is still updating this book. Wait for it to stop before removing the book.");

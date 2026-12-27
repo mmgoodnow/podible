@@ -23,7 +23,7 @@ test("A5.1 keep 1080p playable across pages before and after separate 4K verific
   const incumbent = ["movie:" + hd.targetId, "movie:" + f.repo.movies.target(hd.targetId)!.active_version_id, "active"];
   expect(f.selections()).toEqual([incumbent]);
   const before = await moviePages(f, pair, false);
-  expect(before.ops.activeAcquisitions).toMatchObject([{ targetId: uhd.targetId, job: { id: uhd.job!.id } }]);
+  expect(before.ops.activeAcquisitions).toMatchObject([{ targetId: uhd.targetId, acquisition: { id: uhd.acquisition!.id } }]);
   f.movie.addOffer("new-uhd", 3840);
   const observed: string[][] = [];
   f.movie.services.library.verify = async (movie, paths) => {
@@ -33,7 +33,7 @@ test("A5.1 keep 1080p playable across pages before and after separate 4K verific
     expect((await moviePages(f, pair, false)).pending.stage).toBe("publishing");
     return true;
   };
-  await f.run(uhd.job!.id);
+  await f.run("movie", uhd.acquisition!.id);
   const after = await moviePages(f, pair, true);
   expect(after.pending.state).toBe("available");
   expect(after.ops.activeAcquisitions).toEqual([]);
@@ -56,9 +56,9 @@ test("A5.1 reject false 4K readiness after job success scan or failed verificati
   const pair = await hdAndPending4k(f);
   const { uhd } = pair;
   const before = f.selections();
-  await f.run(uhd.job!.id);
+  await f.run("movie", uhd.acquisition!.id, "waiting");
   const missed = await moviePages(f, pair, false);
-  expect(missed.pending).toMatchObject({ job: { status: "succeeded" }, state: "waiting-for-release" });
+  expect(missed.pending).toMatchObject({ acquisition: { status: "queued" }, state: "waiting-for-release" });
   expect(missed.ops.summary.waiting).toBe(1);
   expect(f.selections()).toEqual(before);
   expect(f.movie.stats).toMatchObject({ scans: 1, snatches: 1 });
@@ -73,8 +73,8 @@ test("A5.1 reject false 4K readiness after job success scan or failed verificati
   expect(verification).toHaveBeenCalled();
   expect(f.selections()).toEqual([...before, ["movie:" + uhd.targetId, expect.any(String), "staged"]]);
   const failed = await moviePages(f, pair, false);
-  expect(failed.pending.job?.id).toBe(retry.request.job!.id);
-  expect(failed.ops.incidents.filter(row => row.jobId !== null)).toMatchObject([{ jobId: retry.request.job!.id }]);
+  expect(failed.pending.acquisition?.id).toBe(retry.request.acquisition!.id);
+  expect(failed.ops.incidents).toMatchObject([{ acquisitionId: retry.request.acquisition!.id, jobId: null }]);
   expect(failed.pending.events.some(event => event.stage === "available")).toBe(false);
   expect(f.movie.stats).toMatchObject({ snatches: 2, removals: 0 });
 });
@@ -85,34 +85,37 @@ test("A5.2 agree on mixed episode readiness across viewer and operator reads", a
   const { request } = await f.rpc("tv.request", { tmdbId: 70, seasonNumbers: [1, 2] });
   const { requestId, targetId } = request;
   const [ready, failed, retrying, waiting] = f.repo.tv.requestedEpisodeIds(requestId);
-  for (const a of request.acquisitions) await f.run(a.jobId!);
+  for (const a of request.acquisitions) await f.run("tv", a.id, "waiting");
   const retry = async (episodeId: number) =>
-    (await f.rpc("tv.retryMyRequest", { requestId, episodeId })).request.acquisitions[0]!.jobId!;
+    (await f.rpc("tv.retryMyRequest", { requestId, episodeId })).request.acquisitions[0]!.id;
   f.tv.addRelease("first", ["tvdb:7001"]);
   const published = await retry(ready);
   const live = await f.subscribe("one");
   const change = live();
-  await f.run(published);
+  await f.run("tv", published);
   await change;
   expect(f.selections()).toEqual([[`tv:${targetId}:${ready}`, "tv:" + f.repo.tv.activeEpisodes(targetId)[0]!.version_id, "active"]]);
 
   const failure = await retry(failed);
-  // Configure a one-attempt provider budget before execution. The worker,
-  // not the test, records the outcome, incident and terminal transition.
-  f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [failure]);
+  // Drive the worker through its own retry budget while preserving the
+  // original request. Only advance the acquisition's scheduled wake.
+  const failedRun = "acquisition:tv:" + failure;
   f.tv.services.search = async () => { throw Error("provider private diagnostic"); };
-  await expect(f.tick()).rejects.toThrow();
-  expect(f.repo.jobs.getJobStatus(failure)).toBe("failed");
+  for (let attempt = 0; attempt < 6 && f.repo.operations.get(failedRun)?.status !== "failed"; attempt++) {
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='waiting'", [failedRun]);
+    await expect(f.tick()).rejects.toThrow();
+  }
+  expect(f.repo.operations.get(failedRun)?.status).toBe("failed");
   const pending = await retry(retrying);
-  expect(f.repo.jobs.getJobStatus(pending)).toBe("queued");
+  expect(f.repo.operations.get("acquisition:tv:" + pending)?.status).toBe("ready");
   const { show } = await tvPages(f, "one", requestId, new Map([
     [ready, "ready"], [failed, "failed"], [retrying, "retrying"], [waiting, "waiting"],
   ]));
   expect(show.progress.seasons.flatMap(s => s.episodes).filter(e => e.retryRequestId === requestId)
     .map(e => e.id)).toEqual([failed, waiting]);
   const ops = await f.activity();
-  expect(ops.activeAcquisitions).toMatchObject([{ targetId, scope: expect.stringContaining("Season 1"), job: { id: pending } }]);
-  expect(ops.incidents.filter(i => i.jobId !== null).map(i => i.jobId)).toEqual([failure]);
+  expect(ops.activeAcquisitions).toMatchObject([{ targetId, scope: expect.stringContaining("Season 1"), acquisition: { id: pending } }]);
+  expect(ops.incidents).toMatchObject([{ acquisitionId: failure, jobId: null }]);
   expect(ops.summary.waiting).toBe(1);
   expect(f.tv.sourceAdds).toBe(1);
   expect(calls.mock.calls.map(([, owner]) => owner)).toEqual(expect.arrayContaining([myTvRequestCards, myTvRequest, catalogTvEntry, getTvRequest, operationalView]));
@@ -130,18 +133,18 @@ test("A5.2 share verified episodes without widening either request or marking ga
     ...[a,b,gap,extra].map(ep => [f.two,"tv:" + second.requestId,`tv:${targetId}:${ep}`]),
   ];
   expect(claims()).toEqual(expected);
-  const shared = first.acquisitions[0]!.jobId!;
-  expect(second.acquisitions.map(row => row.jobId)).toContain(shared);
+  const shared = first.acquisitions[0]!.id;
+  expect(second.acquisitions.map(row => row.id)).toContain(shared);
   const pack = f.tv.addPack("shared", ["tvdb:7001","tvdb:7002","tvdb:7000"]);
   const one = await f.subscribe("one"), two = await f.subscribe("two");
   const changed = Promise.all([one(), two()]);
-  await f.run(shared);
+  await f.run("tv", shared);
   await changed;
   f.tv.clearOffers();
-  for (const row of second.acquisitions) await f.run(row.jobId!);
+  for (const row of second.acquisitions) await f.run("tv", row.id, row.id === shared ? "done" : "waiting");
   const remainder = f.repo.tv.acquisitions(targetId).find(row => row.reason === "recovery")!;
   expect(JSON.parse(remainder.decision_json!).batchEpisodeIds).toEqual([gap]);
-  await f.run(remainder.job_id!);
+  await f.run("tv", remainder.id, "waiting");
   const version = f.repo.tv.activeEpisodes(targetId)[0]!.version_id;
   expect(f.selections()).toEqual([a,b].map(ep => [`tv:${targetId}:${ep}`, "tv:" + version, "active"]));
   expect(f.repo.tv.version(version)!.files.map(file => file.episodeIds)).toEqual([[a],[b]]);

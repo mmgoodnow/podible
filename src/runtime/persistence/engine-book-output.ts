@@ -10,7 +10,7 @@ import { AttemptStore, LifecycleStore, VersionStore } from "@podible/lifecycle/s
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { File, Version } from "@podible/engine/values/engine";
 import { BookAssets } from "../../library/book-assets";
-import { AcquisitionParts } from "../../db/lifecycle/parts";
+import { PublicationSources } from "@podible/lifecycle/coordination";
 import { remuxAudio } from "../../library/media";
 import { adoptBookContent } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
@@ -86,23 +86,15 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
   const sources = origins.filter((o,i) => i === 0 || origins[i-1]!.transfer !== o.transfer);
   if (new Set(sources.map(o => o.transfer)).size !== sources.length) throw Error("Non-contiguous recording contribution");
   const earlier = sources.filter(o => o.acquisition !== request.acquisition);
-  const parts = new AcquisitionParts(db, guard);
-  let owner = request.jobId;
+  const parts = new PublicationSources(db, guard);
   if (prefix) {
     if (!request.publisher) throw Error("Unknown recording publisher");
-    owner = parts.appendRecording({version:destination,item:version.item,publisher:request.publisher,writer:request.jobId,
+    parts.appendRecording({version:destination,item:version.item,publisher:request.publisher,writer:request.acquisition,
       prefix:earlier,additions:sources.slice(earlier.length)});
     typedRun(db, dbSql.updateTable("manifestation_keys")
       .set({ preferred_score: PENDING_EDITION_SCORE }).where("id", "=", manifestationId));
   } else {
-    if (sources.length > 1)
-      parts.start({id:destination,owner,version:destination,offers:sources.map(o => o.offer)});
-    for (const [position, source] of sources.entries()) {
-      if (source.acquisition !== request.acquisition) throw Error("Unexpected recording owner");
-      parts.assignSource({id:destination,writer:owner,position,offer:source.offer,transfer:source.transfer,
-        releaseId:Number(source.release.slice(5))},
-        {manifestationId,sequenceInManifestation:position,infoHash:source.native});
-    }
+    parts.sealSources(destination,request.acquisition,sources,version.item);
   }
   let duration = 0;
   const groups = sources.map(source => ({ source, size:0, duration:0, files:[] as {
@@ -124,7 +116,7 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
     assets.addAsset({ bookId, kind: group.files.length === 1 ? "single" : "multi", mime,
       totalSize:group.size,durationMs:kind === "audio" ? group.duration : null,
       sourceReleaseId:Number(group.source.release.slice(5)),manifestationId,sequenceInManifestation:position,
-      producerJobId:owner,producerPart:position,files:group.files });
+      importKey:JSON.stringify(["engine",request.acquisition,version.id,position]),files:group.files });
     new AttemptStore(db).sourceProgress(group.source.release, "imported", null, now);
   }
   if (assets.isManifestationBlocked(manifestationId)) throw Error("Blocked recording source");

@@ -2,7 +2,7 @@
 
 [Acceptance plan](engine-acceptance.md) · [Product outcomes](lifecycle-requirements.md)
 
-This is the pre-replacement map at `29d9b4ea`. The first two tables double as inputs to `bun run acceptance:plan`. It compares the declared jobs and RPC mutations with the checkout, checks the two independent operations and compares the last table with the SQL writer audit. An unclassified or disappeared entry requires review. Record the successor and conversion path before retiring an old entry. A route with two transports must keep both authorization checks.
+This is the pre-replacement map at `29d9b4ea`. The first two tables double as inputs to `bun run acceptance:plan`. It compares the declared jobs and RPC mutations with the checkout, checks the three independent operations and compares the last table with the SQL writer audit. An unclassified or disappeared entry requires review. Record the successor and conversion path before retiring an old entry. A route with two transports must keep both authorization checks.
 
 **How to use this map.** For each row marked **command** or **observation**, run a case that would actually make a lifecycle change. Repeat from the same starting state with the decision step stopped. The host may authenticate, validate, store intake and record external facts. It cannot acquire, activate, replace, notify, retire or change ownership on its own. **Service** rows must keep working independently. A service that also supplies lifecycle evidence sends it through the stated observation boundary. A **remove** row loses its dedicated workflow. Rehearse the conversion of outstanding work, including unknown results and retries, before dropping its wire format.
 
@@ -12,9 +12,8 @@ Current owners are relative to `src/worker` unless qualified. Owner names identi
 
 | Kind | Registered names | Current owner | Destination and obligation |
 |---|---|---|---|
-| Job | `acquire` | bindings/books, book-selection | **Remove** the book planner. Commands cover demand, upgrades, repair and publication. Keep reading and asset generation. |
-| Job | `movie_acquire` `tv_acquire` | bindings/lifecycle, lifecycle/host | **Command** to acquire the authorized items. A continuation can claim only remaining items from a committed activation with current demand. |
-| Job | `item_lifecycle` | bindings/ordered, ordered-input | **Remove** the fixture-only runner. A test family supplies declarations and readings. |
+| Job | `acquire` `movie_acquire` `tv_acquire` `item_lifecycle` | retired names in the job registry | **Remove**. New submissions are rejected. A request goes through the shared decision step even when no acquisition exists yet. |
+| Operation | `acquisition` | operation-dispatcher, bindings/lifecycle | **Command**. Apply the committed reservation and schedule its acquisition ID in one transaction. The operation leases execution. The acquisition owns the decision history and recovery. |
 | Job | `import` | imports, bindings/books | **Observation** of local or downloaded files. Only the engine may approve a version. |
 | Job | `torrent_reuse_backfill` | backfill-operation, bindings/discovery | **Observation** of paged historical offers. Preserve the cursor and cancellation. |
 | Job | `torrent_reuse` | bindings/ordered, src/media/seed-execution | **Command** to register matching bindings with write protection. No change to publication. |

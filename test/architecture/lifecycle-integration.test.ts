@@ -20,15 +20,16 @@ async function capture(db:Database,root:string,scenario:string,results:object) {
   const target=join(process.env.STAGE1_CAPTURE,scenario);
   await mkdir(target,{recursive:true});
   for (const file of ["decisions.jsonl","external.jsonl"]) await copyFile(join(root,file),join(target,file));
-  const committed=db.query(`SELECT job_id,generation,turn,at,event,facts,decision
-    FROM lifecycle_engine_events ORDER BY job_id,generation,turn`).all();
+  const committed=db.query(`SELECT acquisition_id,turn,at,event,facts,decision
+    FROM lifecycle_engine_events ORDER BY acquisition_id,turn`).all();
   await writeFile(join(target,"observations.json"),JSON.stringify({
     scenario,origin:"fresh",bun:Bun.version,committed,ownership:ownership(db),results,
   },null,2));
 }
-const jobs=(db:Database)=>query(db,"SELECT id,type FROM jobs WHERE type IN ('acquire','movie_acquire','tv_acquire') ORDER BY id");
+const acquisitions=(db:Database)=>db.query<{ id: string; status: string }, []>(
+  "SELECT id,status FROM lifecycle_acquisitions ORDER BY id").all();
 
-test("Real request jobs share a decision path, reconcile accepted adds and expose exact playable files",async()=>{
+test("Real requests share a decision path, reconcile accepted adds and expose exact playable files",async()=>{
   await using f=await fixture();
   const {db,repo,settings,root}=f;
   const book={title:"Low Tide",author:"Reed",openLibraryKey:"/works/OL42W"};
@@ -63,21 +64,21 @@ test("Real request jobs share a decision path, reconcile accepted adds and expos
   const volume=await rpc("library.create",{openLibraryKey:book.openLibraryKey});
   const film=await rpc("movies.request",{tmdbId:fixtureMovie.tmdbId});
   const season=await rpc("tv.request",{tmdbId:70,seasonNumbers:[1]});
-  expect(jobs(db)).toHaveLength(4);
+  expect(acquisitions(db)).toHaveLength(4);
   await prepare(root);
   const halted=await stoppedCopy(db,root,"stopped");
-  const actionLog=()=>query(db,"SELECT job_id,turn,json_extract(decision,'$.effects[0].action.kind') FROM lifecycle_engine_events ORDER BY job_id,turn");
+  const actionLog=()=>query(db,"SELECT acquisition_id,turn,json_extract(decision,'$.effects[0].action.kind') FROM lifecycle_engine_events ORDER BY acquisition_id,turn");
   try {
     for(let i=0;i<4;i++) {
       const signal=await worker(root,"crash");
       expect(signal).toBe("SIGKILL");
       expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(i+1);
       await Bun.sleep(780);
-      const pending=query(db,`SELECT job_id || ':' || generation || ':' || (turn+1)
+      const pending=query(db,`SELECT acquisition_id || ':' || (turn+1)
         FROM lifecycle_engine_events e WHERE json_extract(decision,'$.effects[0].action.kind')='add'
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_engine_events later WHERE later.job_id=e.job_id
-          AND later.generation=e.generation AND later.turn>e.turn)`);
-      // A fresh request can win the next lease before an interrupted job.
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_engine_events later WHERE later.acquisition_id=e.acquisition_id
+          AND later.turn>e.turn)`);
+      // A fresh request can win the next lease before an interrupted acquisition.
       // Every outstanding add must reach the decision step before any client call.
       expect(pending.length).toBeGreaterThan(0);
       const paused=await stoppedCopy(db,root,"restart-"+i);
@@ -86,7 +87,7 @@ test("Real request jobs share a decision path, reconcile accepted adds and expos
         expect(paused.some(c=>c.kind==="step" && c.subject===id)).toBe(true);
     }
     await worker(root,"finish");
-  } catch(error) { console.error({jobs:jobs(db),calls:calls(root).slice(-8),actions:actionLog().slice(-15)});throw error; }
+  } catch(error) { console.error({acquisitions:acquisitions(db),calls:calls(root).slice(-8),actions:actionLog().slice(-15)});throw error; }
   const live=calls(root);
   const accepted=live.filter(c=>c.kind==="accepted");
   expect(new Set(accepted.map(c=>c.subject)).size).toBe(4);
@@ -100,16 +101,16 @@ test("Real request jobs share a decision path, reconcile accepted adds and expos
     expect(receipt).toHaveLength(1);
     expect(receipt[0].pid).not.toBe(add.pid);
   }
-  for(const [job] of jobs(db)){
-    const first=(log:typeof live)=>log.filter(c=>c.kind==="step"&&c.subject.startsWith(job+":"));
+  for(const {id:acquisition,status} of acquisitions(db)){
+    const first=(log:typeof live)=>log.filter(c=>c.kind==="step"&&c.subject.startsWith(acquisition+":"));
     const effects=(log:typeof live)=>log.filter(c=>c.kind!=="step").map(c=>c.kind);
-    const actions=actionLog().filter(([id])=>id===job).map(row=>row[2]);
+    const actions=actionLog().filter(([id])=>id===acquisition).map(row=>row[2]);
     expect(actions.filter(x=>x==="add")).toHaveLength(1);
     expect(actions.filter(x=>x==="reconcile")).toHaveLength(1);
     expect(actions.filter(x=>x==="notify")).toHaveLength(1);
     expect(actions).not.toContain("assist");
     assertStopped({stepAttempts:first(live).length,effects:actions.filter((x):x is string=>typeof x==="string")},{stepAttempts:first(halted).length,effects:effects(halted)});
-    expect(repo.jobs.getJobStatus(Number(job))).toBe("succeeded");
+    expect(status).toBe("finished");
   }
   expect(live.filter(x=>["network","model"].includes(x.kind))).toHaveLength(0);
   expect(query(db,"SELECT id FROM lifecycle_transfers")).toHaveLength(4);
@@ -126,10 +127,10 @@ test("Real request jobs share a decision path, reconcile accepted adds and expos
   expect(tvView.request.progress.episodeStates.map((e:{state:string})=>e.state)).toEqual(["ready","ready"]);
   expect(offline).not.toHaveBeenCalled();
   const replays=[];
-  for(const [job] of jobs(db)){
-    const summary=await replay(db,Number(job));
+  for(const {id:acquisition,status} of acquisitions(db)){
+    const summary=await replay(db,acquisition);
     replays.push(summary);
-    console.log(JSON.stringify({summary,actions:actionLog().filter(([id])=>id===job).map(row=>row[2])}));
+    console.log(JSON.stringify({summary,actions:actionLog().filter(([id])=>id===acquisition).map(row=>row[2])}));
   }
   await capture(db,root,"requests",{replays,halted,bookId:volume.book.id,film:film.request.id,
     season:season.request.requestId,episodes:tvView.request.progress.episodeStates});
@@ -160,9 +161,12 @@ test("The incumbent remains readable until the replacement has an exact Plex pro
   expect(await widths()).toEqual([1280]);
   const old=calls(root).find(row=>row.kind==="plex")!.subject;
   const oldLink=join(settings.movies.managedRoot,"views/plex/movies",old.slice(settings.movies.plexViewPath.length));
-  const upgrade=await rpc("requests.checkUpgrade",{requestId:request.id});
+  await rpc("requests.checkUpgrade",{requestId:request.id});
+  const upgrading=acquisitions(db).filter(a=>a.status==="open");
+  expect(upgrading).toHaveLength(1);
+  const upgrade=upgrading[0]!.id;
   const halted=await stoppedCopy(db,root,"upgrade-stop");
-  expect(halted.filter(row=>row.kind==="step" && row.subject.startsWith(upgrade.request.job.id+":")).length).toBeGreaterThan(0);
+  expect(halted.filter(row=>row.kind==="step" && row.subject.startsWith(upgrade+":")).length).toBeGreaterThan(0);
   expect(halted.filter(row=>row.kind!=="step")).toEqual([]);
   await worker(root,"hold");
   expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(2);
@@ -171,12 +175,12 @@ test("The incumbent remains readable until the replacement has an exact Plex pro
   expect(query(db,"SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:event:%'")).toHaveLength(1);
   await Bun.sleep(5100);
   const verification=await stoppedCopy(db,root,"verification-stop");
-  expect(verification.some(row=>row.kind==="step" && row.subject.startsWith(upgrade.request.job.id+":"))).toBe(true);
+  expect(verification.some(row=>row.kind==="step" && row.subject.startsWith(upgrade+":"))).toBe(true);
   expect(verification.filter(row=>row.kind!=="step")).toEqual([]);
   expect(await widths()).toEqual([1280]);
   await worker(root,"finish");
   expect(await widths()).toEqual([1920]);
-  expect(repo.jobs.getJobStatus(upgrade.request.job.id)).toBe("succeeded");
+  expect(acquisitions(db).find(a=>a.id===upgrade)?.status).toBe("finished");
   expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(2);
   expect(query(db,"SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:event:%'")).toHaveLength(1);
   expect(offline).not.toHaveBeenCalled();

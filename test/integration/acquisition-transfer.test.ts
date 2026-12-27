@@ -31,7 +31,7 @@ type NoExtraMethods<T extends never> = T;
 type TransferReadBoundary = NoExtraMethods<
   | Exclude<keyof Watch, "catalog" | "movies" | "tv">
   | Exclude<keyof Sample, "activeBookDownloads" | "bookTorrents" | "bookReleases" | "releaseHealth"
-    | "getJobStatus" | "getJobStatuses" | "readSettings" | "movies" | "tv">
+    | "progress" | "readSettings" | "movies" | "tv">
   | Exclude<keyof Watch["catalog"], "getBookRow" | "claims">
   | Exclude<keyof Watch["movies"], "requestById">
   | Exclude<keyof Watch["tv"], "publishedEpisodeIds" | "showRequests">
@@ -128,7 +128,7 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
     const next = await Promise.all([stream.next(), Bun.sleep(transferIntervalMs + 25)]);
     expect(next[0].value).toEqual({ sample: { bytesDone: 62, sizeBytes: 100, bytesPerSecond: 2, etaSeconds: 19 } });
     expect(calls).toBe(2);
-    repo.jobs.markJobCancelled(batch.job_id!, "fixture stopped");
+    expect(repo.operations.cancel("acquisition:movie:" + batch.id)).toBe(true);
     expect(await readTransfer(forTransferReads(repo), scope, reader)).toBeNull();
     expect(calls).toBe(2);
     repo.jobs.transaction(() => { db.query("DELETE FROM sessions WHERE token_hash=?").run(hashSessionToken("transfer-owner")); });

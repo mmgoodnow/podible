@@ -6,7 +6,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 60;
+export const revision = 61;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
@@ -33,6 +33,8 @@ export function requireCurrentInstallation(db: Database) {
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
   if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
+      !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('lifecycle_engine_events')
+        HAVING sum(name='acquisition_id' AND type='TEXT')=1 AND sum(name='turn')=1 AND sum(name='job_id')=0`) ||
       !typedGet(db, sql`SELECT 1 FROM pragma_table_info('lifecycle_selections') WHERE name='acquisition_id' AND type='TEXT'`) ||
       !typedGet(db, sql`SELECT count(*) FROM pragma_table_xinfo('lifecycle_selected_copies') WHERE name IN ('target_id','acquisition_id') AND type='TEXT' HAVING count(*)=2`) ||
       !typedGet(db, sql`SELECT id FROM pragma_foreign_key_list('lifecycle_version_origins')

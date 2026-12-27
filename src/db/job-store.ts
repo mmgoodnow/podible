@@ -8,14 +8,14 @@ import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
 import { ensureJob, linkJob } from "./job-records";
 import { operationId, operationJobs } from "./operation-jobs";
-import { handoff, pendingRegistration, reservedJobs, transitionWriter } from "./lifecycle/job-links";
+import { handoff, pendingRegistration, reservedAcquisitions, transitionWriter } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
 import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, attachedSources, bookSelection, bookScope, reservation,
+import { assertDiscovery, attachedSources, bookSelection, reservation,
   selectedSources } from "./lifecycle/discovery";
-import { bookJobs, familyByStorage, requireFamilyIdentity, type BookFormat, type FamilyIdentity } from "@podible/application/formats";
+import { bookFormats, bookJobs, requireFamilyIdentity, type BookFormat, type FamilyIdentity } from "@podible/application/formats";
 import { seedJobPayload } from "@podible/application/reuse-command";
 import { candidateHistory } from "./lifecycle/decisions";
 import { acquisitionFamily, persistedScope } from "./lifecycle/admission-scope";
@@ -65,7 +65,7 @@ export class JobStore {
   get familyIdentities() { return this.#families; }
 
   acquisitionFamily(job: JobRow) {
-    return acquisitionFamily(this.db, job, this.#families);
+    return acquisitionFamily(this.db, this.boundAcquisition(job), this.#families, job.type===bookJobs.import ? job.release_id : undefined);
   }
 
   forFamilies(families: readonly FamilyIdentity[]): JobStore {
@@ -181,14 +181,7 @@ export class JobStore {
         throw new Error("Torrent reuse jobs require admission");
     }
     return this.transaction(() => {
-      if (input.type === bookJobs.acquire && input.bookId != null && input.releaseId == null) {
-        const formats = bookScope(JSON.stringify(input.payload) ?? null).media;
-        const receipt = admit(this.db,{kind:"book",bookId:input.bookId,formats,job:input,
-          commandId:input.idempotencyKey && "book-job:"+input.idempotencyKey},this);
-        return this.getJob(receipt.primary!.acquisition.jobId)!;
-      }
-      // Legacy jobs without a demand still need an installed scheduler binding.
-      if (input.type === bookJobs.acquire) familyByStorage(bookJobs.rootId, this.#families);
+      if (input.type === bookJobs.acquire) throw Error("Book acquisitions require admission");
       const now = nowIso();
       const destination = input.releaseId && input.type === bookJobs.import ? splitDestination(input.payload) : null;
       const payload = destination?.options ?? input.payload;
@@ -243,8 +236,8 @@ export class JobStore {
 
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
     const keys = new Map(formats.map(format=>[format+":"+bookId,format]));
-    return reservedJobs(this.db,[...keys.keys()]).filter(row=>row.occupied && row.items.length)
-      .map(({job,items,specific})=>({job:job.jobId,items:items.map(id=>keys.get(id)!),specific}));
+    return reservedAcquisitions(this.db,[...keys.keys()]).filter(row=>row.occupied && row.items.length)
+      .map(({owner,items,specific})=>({acquisition:owner.id,items:items.map(id=>keys.get(id)!),specific}));
   }
 
   hasEditionWork(id:number) {
@@ -357,10 +350,15 @@ export class JobStore {
   readBookActivity(bookId: number) {
     const jobs = this.jobRows(this.jobQuery().where("j.book_id", "=", bookId)
       .where("j.type", "in", ["acquire", "import"]).orderBy("j.id", "desc").limit(12));
-    const active = this.activeBookJobs(bookId);
-    const downloads = this.pendingDownloads(active.map(row => row.id)).filter(row => row.registration_id !== null);
-    return { jobs, activeAcquisition:active.length > 0,
-      activeDownload:downloads.length > 0 };
+    const active = this.bookReservations(bookId, bookFormats);
+    const activeDownload = active.length > 0 && !!typedGet(this.db, sql`
+      SELECT 1 FROM lifecycle_source_pairs p
+      JOIN lifecycle_release_sources s USING(acquisition_id,release_id)
+      JOIN lifecycle_transfers t ON t.id=p.transfer_id
+      WHERE p.acquisition_id IN (SELECT value FROM json_each(${JSON.stringify(active.map(row => row.acquisition))}))
+        AND s.phase IN ('snatched','downloading') AND t.registration_id IS NOT NULL
+      LIMIT 1`);
+    return { jobs, activeAcquisition:active.length > 0, activeDownload };
   }
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
     return this.jobRows(this.jobQuery().where(sql<boolean>`(j.release_id=${releaseId} AND j.type='download') OR

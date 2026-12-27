@@ -23,6 +23,7 @@ export function sameBindings(left: readonly Binding[], right: readonly Binding[]
 // Fold committed records only. No policy, readers or effect execution participate in replay.
 export function change(s: Facts, c: Change): Facts {
   switch (c.kind) {
+    case "admit": return { ...s, allocation: c.allocation };
     case "save-page": return { ...s, pages: put(s.pages ?? [], c.page, byId) };
     case "record-view": return { ...s, views: put(s.views ?? [], c.view, v => v.target) };
     case "assign": {

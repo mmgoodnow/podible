@@ -2,21 +2,16 @@ import { sql, typedAll } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { familyById, familyByStorage, requireFamilyIdentity, type FamilyIdentity } from "@podible/application/formats";
-import { admissionEligibility, admissionGroups, dispatchAdmission, planAdmission, type Resume } from "@podible/engine/demand";
-import { admitOnce, AttemptStore, LifecycleStore, type Owner } from "@podible/lifecycle/store";
-import { ensureJob, linkJob } from "../job-records";
-import { admissionEvidence, type AdmissionInput, type AdmissionJob, type Coverage, type LatestSelection } from "./admission-evidence";
-import { relinquishFailed, reservedJobs } from "./job-links";
+import type { ReservationRequest } from "@podible/engine/values/engine";
+import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
+import { admitOnce, AttemptStore, LifecycleStore, type Owner, type Receipt } from "@podible/lifecycle/store";
+import { scheduleAcquisition } from "./acquisition-schedule";
+import { admissionEvidence, type AdmissionInput, type Coverage } from "./admission-evidence";
+import { reservedAcquisitions } from "./job-links";
 
 export type { VideoInput } from "./admission-evidence";
-export type AdmissionCommand = AdmissionInput & {commandId?:string};
-type AdmissionJobs = {
-  readonly familyIdentities:readonly FamilyIdentity[];
-  latestSelection:LatestSelection;
-  resumeWriters(actions:readonly Resume[]):void;
-  getJobExecution(id:number):{run_id:string}|null;
-  enqueueExecution(id:number,input:AdmissionJob):void;
-};
+export type AdmissionCommand = AdmissionInput & {commandId?:string; signal?:true};
+type Registry = { readonly familyIdentities:readonly FamilyIdentity[] };
 
 // Verify even a replay or join against the persisted work. The registration
 // name and its storage key are different namespaces, never aliases.
@@ -40,10 +35,10 @@ function membership(db:Database,scope:Coverage,registration:FamilyIdentity,regis
   return anchor.id;
 }
 
-export function admit(db:Database, command:AdmissionCommand, jobs:AdmissionJobs) {
-  const registrations = jobs.familyIdentities;
+export function admit(db:Database, command:AdmissionCommand, registry:Registry) {
+  const registrations = registry.familyIdentities;
   const registration = requireFamilyIdentity(familyById(command.family ?? command.kind,registrations));
-  const scope = admissionEvidence[registration.adapter](db,command,jobs.latestSelection.bind(jobs));
+  const scope = admissionEvidence[registration.adapter](db,command);
   const anchor = membership(db,scope,registration,registrations);
   const {receipt,reason,qualification,requiredRequest,search} = scope;
   const digest = createHash("sha256").update(JSON.stringify(receipt?.identity ?? command)).digest("hex");
@@ -51,50 +46,63 @@ export function admit(db:Database, command:AdmissionCommand, jobs:AdmissionJobs)
     const store = new LifecycleStore(db);
     const attempts = new AttemptStore(db);
     const {lookup,existing,missingOwner} = scope.facts();
-    const members = search ? [] : scope.members.map(({id,eligibleAt,eligibility,group}) =>
-      ({id,eligibleAt,eligibility,group,active:store.item(id).active}));
-    const {satisfied,deferred,wholeRoster} = admissionEligibility(members,
-      "requestId" in command && command.requestId !== undefined ? "ensure" : "attempt",reason,Date.now());
-    const groups = search ? new Map([[search,search]]) : new Map(scope.members.map(m=>[m.id,m.group ?? "group"]));
-    const excluded = new Set(deferred);
-    const eligible = [...groups.keys()].filter(id=>!excluded.has(id));
-    const writers = reservedJobs(db,eligible,lookup);
-    const plan = planAdmission<string,Owner>(existing ? [] : eligible,writers,satisfied);
-    if (existing) plan.joined.push(existing);
-    if (missingOwner && plan.needed.length) throw Error(missingOwner);
-    if (!search && !(wholeRoster && plan.joined.length)) relinquishFailed(db,writers,plan.needed);
-    const result = dispatchAdmission(plan,{
-      resume:actions=>jobs.resumeWriters(actions),
-      wholeRoster,
-      partition:needed=>admissionGroups(needed,groups,scope.limit ?? Number.MAX_SAFE_INTEGER),
-      start(batch):Owner {
-        const now = new Date().toISOString();
-        const itemIds = search ? [] : batch;
-        const codec = scope.encode(itemIds);
-        // Reserve first unless the persisted job number is part of the grant.
-        const input = {...codec.input,type:registration.jobs.acquire};
-        let allocated:ReturnType<typeof ensureJob>|undefined;
-        const allocate = () => allocated ??= ensureJob(db,input,input.payload,now);
-        const grant = typeof codec.grant==="function" ? codec.grant(allocate()) : codec.grant;
-        const granted = new Set(grant.itemIds);
-        if (itemIds.length!==grant.itemIds.length || itemIds.some(id=>!granted.has(id)))
-          throw Error("Discovery job changed admission coverage");
-        const {id,key,authority} = grant;
+    const members = search ? [] : scope.members.map(({id,eligibleAt,eligibility,group}) => ({
+      id, active:store.item(id).active,
+      ...(eligibleAt!==undefined && {eligibleAt}), ...(eligibility && {eligibility}), ...(group && {group}),
+    }));
+    const writers = reservedAcquisitions(db, search ? [search] : members.map(m=>m.id), lookup);
+    const request:ReservationRequest = {
+      work:scope.workId,reason,members,
+      ...(command.signal && {signal:command.signal}),
+      intent:"requestId" in command && command.requestId !== undefined ? "ensure" : "attempt",
+      owners:writers.map(({items,footprint,writer})=>({...writer,items,footprint})),
+      ...(search && {search}), ...(existing && {prior:existing.id}), ...(scope.limit!==undefined && {limit:scope.limit}),
+    };
+    const revision = createHash("sha256").update(JSON.stringify(request)).digest("hex");
+    const state = emptySlice([{scope:"owners",id:scope.workId,revision}]);
+    const at = new Date().toISOString();
+    let receipt: Receipt | undefined;
+    decide(db,state,{id:"admission:"+commandId,at,event:{kind:"reserve-items",request}},(_decision,next)=>{
+      const allocation = next.allocation;
+      if (!allocation || allocation.work!==scope.workId || allocation.reason!==reason)
+        throw Error("Missing admission decision");
+      if (missingOwner && allocation.start.length) throw Error(missingOwner);
+      const owners = new Map<string,Owner>(writers.map(row=>[row.owner.id,row.owner]));
+      if (existing) owners.set(existing.id, existing);
+      const joined = allocation.joined.map(id => {
+        const acquisition = owners.get(id);
+        if (!acquisition) throw Error("Unknown reservation owner");
+        return { acquisition,shared:true };
+      });
+      for (const grant of allocation.release) {
+        const reservation = attempts.reservation(grant.id);
+        if (reservation.authority!=="request" || reservation.uncertain)
+          throw Error("Incomplete acquisition authorization");
+        if (grant.finish) attempts.finish(grant.id,at);
+        else attempts.handoff(grant.id,[...grant.items]);
+      }
+      for (const {id} of allocation.resume) scheduleAcquisition(db,id);
+      const created = allocation.start.map(batch=>{
+        const codec = scope.encode([...batch]);
+        const {id,key,authority,itemIds} = codec.grant;
+        const granted = new Set(itemIds);
+        if (batch.length!==granted.size || batch.some(item=>!granted.has(item)))
+          throw Error("Changed admission coverage");
         if (itemIds.length) store.qualify({reason,itemIds},qualification && {
           ...qualification,independent:authority==="independent",
         });
         else if (!requiredRequest) throw Error("Missing acquisition authorization");
-        attempts.start({id,reason,createdAt:now,itemIds,authority,requiredRequest});
-        const row = allocate();
-        if (row.acquisition_id || jobs.getJobExecution(row.id)) throw Error("Conflicting admission job");
-        linkJob(db,row.id,id);
+        attempts.start({id,reason,createdAt:at,itemIds,authority,requiredRequest});
         const decision = codec.decision && JSON.stringify(codec.decision);
         if (decision) attempts.saveDecision(id,decision);
-        codec.project?.(now,decision);
-        jobs.enqueueExecution(row.id,input);
-        return {id,jobId:row.id,key};
-      },
+        codec.project?.(at,decision);
+        scheduleAcquisition(db,id);
+        return {acquisition:key===undefined ? {id} : {id,key},shared:false};
+      });
+      receipt = {commandId,primary:created[0] ?? joined[0],all:[...joined,...created],
+        satisfied:[...allocation.satisfied],deferred:[...allocation.deferred]};
     });
-    return {...result,commandId,satisfied:[...satisfied],deferred};
+    if (!receipt) throw Error("Missing admission receipt");
+    return receipt;
   });
 }

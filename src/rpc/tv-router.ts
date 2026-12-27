@@ -80,5 +80,5 @@ export const tvRouter = defineRouter({
     z.object({ backfillRequestIds: z.array(id).min(1).max(5) }).strict(), jobResult),
   retry: defineMethod(adminMutation,
     "Explicitly re-request/recover TV seasons without deleting current episodes or seed data.",
-    requestParams, jobResult),
+    requestParams, z.object({ acquisitionId: id })),
 });

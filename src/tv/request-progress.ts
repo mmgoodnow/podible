@@ -17,7 +17,7 @@ export function episodeStates(items: TvClaimItem[], statuses: ReadonlyMap<number
   available?: ReadonlySet<number>, now = Date.now()): z.infer<typeof episodeStatesSchema> {
   return items.map(item => {
     const id = item.episode_id;
-    const status = item.job_id === null ? undefined : statuses.get(item.job_id);
+    const status = item.attempt_id === null ? undefined : statuses.get(item.attempt_id);
     if (item.version_id !== null || available?.has(id)) return { id, state: "ready" };
     if (!item.air_date || Date.parse(item.air_date) > now) return { id, state: "upcoming" };
     if (!item.finished_at && jobActive(status))
@@ -85,7 +85,7 @@ function prepareWork({ episodes, items, available, events, acquisitions, jobStat
     scope.set(item.attempt_id, ids);
   }
   const work = acquisitions.filter(a => scope.has(a.id)).map(a => {
-    const status = a.job_id ? jobStatuses.get(a.job_id) : undefined;
+    const status = jobStatuses.get(a.id);
     const last = latestEvents.get(a.id);
     const scoped = tvDecisionProgress(a.decision_json, last?.stage);
     const current = !a.finished_at && jobActive(status);

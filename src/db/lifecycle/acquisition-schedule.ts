@@ -1,0 +1,23 @@
+import type { Database } from "bun:sqlite";
+import type { IndependentWork } from "@podible/operations/store";
+import { OperationStore } from "../operations";
+
+// This row is a timer and a renewable lease. The acquisition owns the
+// reservation, evidence and progress, including any unresolved client add.
+export const acquisitionWork: IndependentWork = {
+  kind: "acquisition", concurrency: 8, leaseMs: 90_000,
+  accepts(row) {
+    const id = row.id.slice("acquisition:".length);
+    return id.length > 0 && row.id === "acquisition:" + id && row.kind === "acquisition" &&
+      row.stage === "run" && row.input_json === JSON.stringify({acquisitionId:id});
+  },
+};
+
+export function scheduleAcquisition(db: Database, acquisitionId: string) {
+  if (!db.inTransaction || !acquisitionId) throw Error("Unfenced acquisition schedule");
+  const ops = new OperationStore(db, () => {});
+  const id = "acquisition:" + acquisitionId;
+  if (ops.enqueue(id, acquisitionWork.kind, "run", {acquisitionId})) return;
+  if (!ops.wake(id) && !ops.retryFailed(acquisitionWork.kind, id))
+    throw Error("Cannot resume a closed acquisition");
+}

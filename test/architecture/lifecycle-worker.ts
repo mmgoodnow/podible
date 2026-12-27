@@ -44,16 +44,15 @@ function traced(...[state,input]:Parameters<typeof original>) {
     // This uses the worker's own connection, so a later transaction rollback
     // cannot conceal early admission or effects.
     const persisted=db.query<{premature:number;owned:number},[string]>(
-      "SELECT decision IS NOT NULL AS premature, job_id IS NOT NULL AS owned FROM lifecycle_engine_events WHERE event_id=?"
+      "SELECT decision IS NOT NULL AS premature, acquisition_id IS NOT NULL AS owned FROM lifecycle_engine_events WHERE event_id=?"
     ).get(input.id);
     record(root,"library-step",JSON.stringify({id:input.id,kind:event.kind,
       premature:Boolean(persisted?.premature),owned:Boolean(persisted?.owned),
       acquisitions:db.query("SELECT id,reason FROM lifecycle_acquisitions ORDER BY id").values()}));
   } else {
-    // A job cursor is optional metadata. Recover it from the row under test
-    // rather than assuming it is encoded in the event ID.
+    // Recover the acquisition and position directly from its saved observation.
     const cursor=db.query<{position:string},[string]>(
-      "SELECT job_id||':'||generation||':'||turn AS position FROM lifecycle_engine_events WHERE event_id=?"
+      "SELECT acquisition_id||':'||turn AS position FROM lifecycle_engine_events WHERE event_id=?"
     ).get(input.id)?.position;
     record(root,"step",cursor ?? input.id);
   }

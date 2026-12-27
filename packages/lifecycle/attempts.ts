@@ -293,12 +293,20 @@ export class AttemptStore {
   }
 
   recordSource(release:Parameters<ReleaseStore["register"]>[0], item:string,
-    sourceReason:"initial"|"upgrade"|"recovery"|"manual", phase:string, at:string, writer?:number) {
+    sourceReason:"initial"|"upgrade"|"recovery"|"manual", phase:string, at:string, writer?:number|string) {
     const releases = new ReleaseStore(this.db);
     let owner = release.id;
     if (writer === undefined) {
       const reason = sourceReason === "manual" ? "initial" : sourceReason;
       this.start({id:owner,reason,createdAt:at,authority:"unknown",itemIds:[item]});
+    } else if (typeof writer === "string") {
+      const row = typedGet(this.db, dbSql.selectFrom("lifecycle_acquisitions as a")
+        .innerJoin("lifecycle_acquisition_items as m", "m.acquisition_id", "a.id")
+        .select("a.id").where("a.id", "=", writer).where("a.status", "=", "open")
+        .where("m.reserved", "=", 1).where("m.item_id", "=", item)
+        .where(sql<boolean>`a.reservation_manifest=${sql.raw(reservationManifest)}`));
+      if (!row || this.authority(row.id)==="unknown") throw Error("Missing release writer");
+      owner = row.id;
     } else {
       const row = typedGet(this.db, dbSql.selectFrom("jobs as j")
         .innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")

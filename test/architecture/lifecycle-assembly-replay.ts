@@ -4,7 +4,7 @@ import type { journal } from "@podible/lifecycle/engine-journal";
 import type { Decision, Event, Facts, Input } from "@podible/engine/values/engine";
 import { assertData } from "../../scripts/stage-0b/architecture/observations";
 
-type Key = { jobId: number; generation: number };
+type Key = { acquisitionId: string };
 type Journey = Key & { rows: ReturnType<ReturnType<typeof journal>["read"]> };
 type LibraryRow = { id: number; state: string; event_id: string; at: string; event: string; decision: string };
 type ReplayInput = { journeys: Journey[]; libraryRows: LibraryRow[]; reverseFeedProfiles: boolean };
@@ -15,17 +15,17 @@ type Summary = { process: number; library: { id: number; original: Decision; rev
 
 export async function assertAssemblyReplay(db: Database, reverseFeedProfiles = false): Promise<Summary> {
   const { journal } = await import("@podible/lifecycle/engine-journal");
-  const keys = db.query<Key, []>(`SELECT DISTINCT job_id AS jobId, generation
-    FROM lifecycle_engine_events WHERE job_id IS NOT NULL ORDER BY job_id, generation`).all();
+  const keys = db.query<Key, []>(`SELECT DISTINCT acquisition_id AS acquisitionId
+    FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL ORDER BY acquisition_id`).all();
   const journeys: Journey[] = keys.map(key => {
-    const rows = journal(db, key.jobId, key.generation).read();
+    const rows = journal(db, key.acquisitionId).read();
     assert(rows.every((r, i) => r.turn === i && r.decision), "Incomplete lifecycle journal");
     return { ...key, rows: rows.map(row => ({ ...row, metainfo: null })) };
   });
   // Decision history is independent of the executor. Exercise every entry,
   // including a library that has never opened an acquisition.
   const libraryRows = db.query<LibraryRow, []>(`SELECT id,state,event_id,at,event,decision
-    FROM lifecycle_engine_events WHERE job_id IS NULL ORDER BY id`).all();
+    FROM lifecycle_engine_events WHERE acquisition_id IS NULL ORDER BY id`).all();
   assert(keys.length || libraryRows.length, "No committed lifecycle history");
   const total = db.query<{ rows: number; ids: number }, []>(`SELECT COUNT(*) AS rows,
     COUNT(DISTINCT event_id) AS ids FROM lifecycle_engine_events`).get()!;
@@ -42,7 +42,7 @@ export async function assertAssemblyReplay(db: Database, reverseFeedProfiles = f
   const summary: Summary = JSON.parse(out);
   assert.equal(summary.process, child.pid);
   assert.notEqual(summary.process, process.pid);
-  assert.deepEqual(summary.journals.map(({ jobId, generation }) => ({ jobId, generation })), keys);
+  assert.deepEqual(summary.journals.map(({ acquisitionId }) => ({ acquisitionId })), keys);
   assert.deepEqual(summary.library.map(({ id }) => id), libraryRows.map(({ id }) => id));
   return summary;
 }
@@ -94,8 +94,8 @@ if (import.meta.main) {
     summary.library.push({ id: row.id, original, reversed });
   }
   assert.equal(expecting.size, 0, "A library instruction did not finish");
-  for (const { jobId, generation, rows } of journeys) {
-    const id = jobId + ":" + generation;
+  for (const { acquisitionId, rows } of journeys) {
+    const id = acquisitionId;
     const replayed: Journey["rows"] = [];
     const activated: string[] = [];
     let listingsRead = 0, adds = 0, delivered = 0;
@@ -140,7 +140,7 @@ if (import.meta.main) {
       assert(state.wakes.some(w => w.why === "retry"), "A known gap has no retry");
       assert.equal(activated.length, 0, "Activated incomplete coverage");
     }
-    summary.journals.push({ jobId, generation, format: state.catalog.items[0].format,
+    summary.journals.push({ acquisitionId, format: state.catalog.items[0].format,
       turns: rows.length, replayed: replayed.length, listingsRead, adds, activated, remainingItems, delivered, phase });
   }
   assert.deepEqual(violations, []);

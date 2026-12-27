@@ -6,7 +6,7 @@ export async function searchReleases(d: { search(request: Search): Promise<void>
   await d.search({ query: input.query.trim(), media: input.media });
 }
 
-export type QueuedSelection = { jobId: number; idempotent: boolean; parts: number };
+export type QueuedSelection = { acquisitionId: string; idempotent: boolean; parts: number };
 type Destination = { manifestationId: number | null; sequenceInManifestation: number | null };
 export type Edition = { label?: string | null; editionNote?: string | null };
 

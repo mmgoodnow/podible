@@ -1,10 +1,10 @@
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { watchDownloads } from "../../src/media/download-observation";
 import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import type { TransferWait } from "../../src/worker/transfer-wait";
+import type { ObservationWait } from "@podible/engine/observation";
 
 export async function observeOne(ctx: {
-  transferWait: Pick<TransferWait, "location">;
+  transferWait: { location(name: string, ref: TorrentSnapshot["ref"], location: TorrentSnapshot["location"]): ObservationWait };
   downloadNetworkAvailable?: () => Promise<boolean>;
   assertOperationActive?: () => void;
 }, name:string,

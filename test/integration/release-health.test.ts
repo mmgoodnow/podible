@@ -1,5 +1,4 @@
 import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
-import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { assessConfirmedNukeReplacement } from "@podible/video/quality";
 import { expect, spyOn, test } from "bun:test";
@@ -13,7 +12,7 @@ import { openDatabase } from "../../src/db";
 import type { JobRow } from "../../src/app-types";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
-import { acquireMovie } from "../fixtures/acquisition-plans";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { feedTask } from "../fixtures/feed-worker";
 import type { ReleaseOffer } from "../../src/media/offers";
 import { defaultVideoQualityPolicy, type VideoQualityPolicy } from "@podible/video/quality";
@@ -34,11 +33,22 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const request = repo.movies.request(user.id, fixtureMovie, policy);
   const fixture = createFixtureMovieServices(root);
   const context = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog: () => {}, movieServices: fixture.services };
-  const run = async (jobId: number) => acquireMovie(context, repo.jobs.getJob(jobId)!, fixture.services);
+  const run = async (acquisitionId:number, host:Parameters<typeof operationDispatcher>[0]=context) => {
+    const id="acquisition:movie:"+acquisitionId;
+    const tick=operationDispatcher(host);
+    for (let turn=0; turn<50; turn++) {
+      const state=repo.operations.get(id);
+      if (!state) throw Error("Missing movie acquisition timer");
+      if (state.status==="done") return;
+      if (state.status==="waiting") repo.operations.wake(id);
+      if (!await tick()) throw Error("Movie acquisition stopped at "+state.status);
+    }
+    throw Error("Movie acquisition never completed");
+  };
   const initial = async (width = 1920) => {
     const offer = fixture.addOffer("original", width);
-    const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial"), { maxAttempts: 1 }).acquisition;
-    await run(acquisition.job_id!);
+    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
+    await run(acquisition.id);
     const versionId = repo.movies.target(request.targetId)!.active_version_id!;
     const file = repo.movies.version(versionId)!.files[0];
     const source = repo.movies.downloads(request.targetId).find((entry) => entry.offer_key === "original")!;
@@ -65,7 +75,7 @@ async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
   s.fixture.clearOffers();
   const offer = s.fixture.addOffer("unrelated-healthy", 1920);
   const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), request.targetId, "initial").acquisition;
-  await s.run(acquisition.job_id!);
+  await s.run(acquisition.id);
   const versionId = s.repo.movies.target(request.targetId)!.active_version_id!;
   const file = path.join(s.root, "objects", s.repo.movies.version(versionId)!.files[0].relativePath);
   return { request, versionId, offer, file };
@@ -97,7 +107,7 @@ test("RSS repairs an unresolved nuke after an empty search without touching unre
     const unrelated = await publishUnrelated(s);
     s.fixture.clearOffers();
     const report = s.report(old.source.id);
-    await s.run(report.replacements[0].jobId);
+    await s.run(report.replacements[0].acquisitionId);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).not.toBeNull();
     expect(s.repo.movies.acquisition(report.replacements[0].acquisitionId)?.finished_at).not.toBeNull();
@@ -119,7 +129,7 @@ test("RSS repairs an unresolved nuke after an empty search without touching unre
       expect(await s.links()).toContain(old.file);
       return true;
     };
-    await s.run(recovery.job_id!);
+    await s.run(recovery.id);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).not.toBe(old.versionId);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
     expect(s.repo.movies.target(unrelated.request.targetId)?.active_version_id).toBe(unrelated.versionId);
@@ -147,12 +157,12 @@ test("nuke repair invalidates only the affected target's prior RSS quality consi
     const seen: number[][] = [];
     await routeRepairOffer(s, releaseId, seen);
     for (const targetId of [s.request.targetId, unrelated.request.targetId])
-      await s.run(s.repo.movies.acquisitions(targetId)[0].job_id!);
+      await s.run(s.repo.movies.acquisitions(targetId)[0].id);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     const unrelatedCount = s.repo.movies.acquisitions(unrelated.request.targetId).length;
     s.fixture.clearOffers();
     const report = s.report(old.source.id);
-    await s.run(report.replacements[0].jobId);
+    await s.run(report.replacements[0].acquisitionId);
     await routeRepairOffer(s, releaseId, seen);
     const repair = s.repo.movies.acquisitions(s.request.targetId)[0];
     expect(repair.reason).toBe("recovery");
@@ -164,7 +174,7 @@ test("nuke repair invalidates only the affected target's prior RSS quality consi
     expect(considered(s.request.targetId)[1].target_revision).toContain(`:nuke:${old.source.id}`);
     expect(considered(unrelated.request.targetId)).toHaveLength(1);
     expect(considered(unrelated.request.targetId)[0].target_revision).not.toContain(":nuke:");
-    await s.run(repair.job_id!);
+    await s.run(repair.id);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).not.toBe(old.versionId);
     expect(s.repo.movies.target(unrelated.request.targetId)?.active_version_id).toBe(unrelated.versionId);
   } finally { await s.close(); }
@@ -183,7 +193,7 @@ test("trusted nuke evidence and autonomous recovery are atomic, authorized and i
     expect(result).toMatchObject({ idempotent: false, evidence: { status: "confirmed-nuked", source: { id: old.source.id } } });
     expect(result.replacements).toHaveLength(1);
     expect(s.repo.movies.acquisition(result.replacements[0].acquisitionId)?.reason).toBe("recovery");
-    expect(s.repo.jobs.getJob(result.replacements[0].jobId)?.type).toBe("movie_acquire");
+    expect(s.repo.operations.get("acquisition:movie:"+result.replacements[0].acquisitionId)?.kind).toBe("acquisition");
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.admin.id)).toMatchObject({ ...result, idempotent: true });
     expect(s.repo.movies.acquisitions(s.request.targetId)).toHaveLength(before + 1);
@@ -210,7 +220,7 @@ test("same-tier verified replacement excludes the nuked source and leaves origin
     const seen: string[][] = [];
     s.fixture.services.decider.select = async (input) => { seen.push(input.offers.map((entry) => entry.key)); return select(input); };
     const report = s.report(old.source.id);
-    await s.run(report.replacements[0].jobId);
+    await s.run(report.replacements[0].acquisitionId);
     const next = s.repo.movies.target(s.request.targetId)!.active_version_id!;
     expect(next).not.toBe(old.versionId);
     expect(s.repo.movies.version(next)!.facts.width).toBe(1920);
@@ -233,7 +243,7 @@ test("failed replacement import retains old selection, old view and durable nuke
     s.fixture.services.decider.inspect = async () => ({ fileIndex: null,
       facts: { identityVerified: false, cut: null, source: "web", proper: false }, reason: "Not the requested feature" });
     const report = s.report(old.source.id);
-    await s.run(report.replacements[0].jobId);
+    await s.run(report.replacements[0].acquisitionId);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(await s.links()).toEqual([old.file]);
     expect(await fs.readFile(old.file, "utf8")).toContain("original");
@@ -250,7 +260,7 @@ test("same-tier replacement cannot retire the old selected movie before exact Pl
     s.fixture.addOffer("replacement", 1920);
     s.fixture.setPlexVerified(false);
     const report = s.report(old.source.id);
-    await expect(s.run(report.replacements[0].jobId)).rejects.toThrow("Plex did not verify");
+    await expect(s.run(report.replacements[0].acquisitionId)).rejects.toThrow("Plex did not verify");
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(await s.links()).toContain(old.file);
     expect(s.repo.movies.publications()).toHaveLength(1);
@@ -274,7 +284,7 @@ test("a candidate reported nuked during Plex verification is fenced at final pro
       }
       return true;
     };
-    await expect(s.run(report.replacements[0].jobId)).rejects.toThrow();
+    await expect(s.run(report.replacements[0].acquisitionId)).rejects.toThrow();
     expect(reported).toBe(true);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(await s.links()).toContain(old.file);
@@ -296,14 +306,14 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
       const source = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "replacement")!;
       followup = s.report(source.id, "Defect confirmed just after promotion");
     } };
-    await acquireMovie(context, s.repo.jobs.getJob(firstReport.replacements[0].jobId)!, s.fixture.services);
+    await s.run(firstReport.replacements[0].acquisitionId,context);
     expect(followup).not.toBeNull();
     const repair = (followup! as ReturnType<typeof s.report>).replacements[0];
-    expect(repair.jobId).not.toBe(firstReport.replacements[0].jobId);
+    expect(repair.acquisitionId).not.toBe(firstReport.replacements[0].acquisitionId);
     expect(repair.shared).toBe(false);
     expect(s.repo.movies.acquisition(repair.acquisitionId)?.finished_at).toBeNull();
     s.fixture.addOffer("healthy-followup", 1920);
-    await s.run(repair.jobId);
+    await s.run(repair.acquisitionId);
     const selected = s.repo.movies.version(s.repo.movies.target(s.request.targetId)!.active_version_id!)!;
     expect(await fs.readFile(path.join(s.root, "objects", selected.files[0].relativePath), "utf8")).toContain("healthy-followup");
     expect(await fs.readFile(old.file, "utf8")).toContain("original");
@@ -311,8 +321,8 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
   } finally { await s.close(); }
 });
 
-async function interruptAfterSelection(s: Awaited<ReturnType<typeof setup>>, acquisitionId: number, jobId: number) {
-  const runId = s.repo.jobs.getJobExecution(jobId)!.run_id;
+async function interruptAfterSelection(s: Awaited<ReturnType<typeof setup>>, acquisitionId: number) {
+  const runId = "acquisition:movie:"+acquisitionId;
   const get = OperationStore.prototype.get;
   // Expire the lease on the first ownership check after the selection commits.
   using check = spyOn(OperationStore.prototype, "get").mockImplementation(function (this: OperationStore, id) {
@@ -323,7 +333,7 @@ async function interruptAfterSelection(s: Awaited<ReturnType<typeof setup>>, acq
     }
     return get.call(this, id);
   });
-  await expect(s.run(jobId)).rejects.toThrow(LostLease);
+  await expect(s.run(acquisitionId)).rejects.toThrow(LostLease);
   expect(s.repo.movies.acquisition(acquisitionId)?.finished_at).toBeNull();
 }
 
@@ -337,15 +347,14 @@ test("cached selection of a newly nuked hash alias is skipped on replay instead 
     const healthy = s.fixture.addOffer("healthy-upgrade", 1920);
     s.fixture.services.search = async () => ({ offers: [{ ...other.offer, key: "new-provider-alias" }, healthy], warnings: [] });
     const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
-    const job = s.repo.jobs.getJob(acquisition.job_id!)!;
-    await interruptAfterSelection(s, acquisition.id, job.id);
+    await interruptAfterSelection(s, acquisition.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBe("new-provider-alias");
     const repair = s.report(bad.id, "Stalled candidate now confirmed defective");
     for (const sibling of repair.replacements) {
-      expect(sibling.jobId).not.toBe(job.id);
-      s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, s.repo.jobs.getJobExecution(sibling.jobId)!.run_id]);
+      expect(sibling.acquisitionId).not.toBe(acquisition.id);
+      s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, "acquisition:movie:"+sibling.acquisitionId]);
     }
-    await s.run(job.id);
+    await s.run(acquisition.id);
     const selected = s.repo.movies.version(s.repo.movies.target(s.request.targetId)!.active_version_id!)!;
     expect(await fs.readFile(path.join(s.root, "objects", selected.files[0].relativePath), "utf8")).toContain("healthy-upgrade");
     expect(s.fixture.stats.snatches).toBe(3);
@@ -360,12 +369,11 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
     const old = await s.initial();
     s.fixture.addOffer("equal-repair", 1920);
     const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
-    const job = s.repo.jobs.getJob(acquisition.job_id!)!;
-    await interruptAfterSelection(s, acquisition.id, job.id);
+    await interruptAfterSelection(s, acquisition.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBeNull();
     const report = s.report(old.source.id);
     expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
-    await s.run(job.id);
+    await s.run(acquisition.id);
     const next = s.repo.movies.target(s.request.targetId)!.active_version_id!;
     expect(next).not.toBe(old.versionId);
     expect(s.repo.movies.downloads(s.request.targetId).some(row => row.offer_key === "equal-repair")).toBe(true);
@@ -380,7 +388,7 @@ test("confirmed nuke recovery does not download a lower-tier candidate", async (
     const old = await s.initial(1920);
     s.fixture.addOffer("lower-quality", 1280);
     const report = s.report(old.source.id);
-    await s.run(report.replacements[0].jobId);
+    await s.run(report.replacements[0].acquisitionId);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(await s.links()).toEqual([old.file]);
@@ -409,7 +417,7 @@ for (const failure of ["identity", "cut", "language"] as const) {
         return result;
       };
       const report = s.report(old.source.id);
-      await s.run(report.replacements[0].jobId);
+      await s.run(report.replacements[0].acquisitionId);
       expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
       expect(await s.links()).toEqual([old.file]);
       expect(s.fixture.stats.removals).toBe(0);
@@ -429,7 +437,7 @@ test("unregistered tracker telemetry is not a confirmed nuke or an equal-tier pu
     const before = s.fixture.stats.snatches;
     s.fixture.addOffer("equal", 1920);
     const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
-    await s.run(acquisition.job_id!);
+    await s.run(acquisition.id);
     expect(s.fixture.stats.snatches).toBe(before);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
   } finally { await s.close(); }
@@ -535,9 +543,9 @@ test("enqueue failure rolls back trusted evidence and report receipt rather than
     const old = await s.initial();
     const command = { reportId: randomUUID(), sourceTorrentId: old.source.id, reason: "Confirmed defective release" };
     const before = s.repo.movies.acquisitions(s.request.targetId);
-    s.db.exec(`CREATE TEMP TRIGGER reject_replacement BEFORE INSERT ON job_executions
-      WHEN EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-        WHERE j.id=NEW.job_id AND j.type='movie_acquire' AND a.reason='recovery')
+    s.db.exec(`CREATE TEMP TRIGGER reject_replacement BEFORE INSERT ON operations
+      WHEN NEW.kind='acquisition' AND EXISTS (SELECT 1 FROM lifecycle_acquisitions a
+        WHERE NEW.id='acquisition:'||a.id AND a.id LIKE 'movie:%' AND a.reason='recovery')
       BEGIN SELECT RAISE(ABORT,'Outbox unavailable'); END`);
     expect(() => reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.admin.id)).toThrow("Outbox unavailable");
     expect(s.repo.movies.acquisitions(s.request.targetId)).toEqual(before);
@@ -547,7 +555,7 @@ test("enqueue failure rolls back trusted evidence and report receipt rather than
     s.db.exec("DROP TRIGGER reject_replacement");
     const retry = reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(s.repo), command, s.admin.id);
     expect(retry.replacements).toHaveLength(1);
-    expect(s.repo.jobs.getJobExecution(retry.replacements[0]!.jobId)).toBeTruthy();
+    expect(s.repo.operations.get("acquisition:movie:"+retry.replacements[0]!.acquisitionId)?.status).toBe("ready");
   } finally { await s.close(); }
 });
 

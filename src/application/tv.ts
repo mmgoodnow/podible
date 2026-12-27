@@ -133,8 +133,8 @@ export function retryMyTvRequest(d: Owned<Recovery & { read(): RequestFacts }> &
   return { request: d.transaction(() => {
     request.restoreDemand();
     request.ensurePresent("User explicitly resumed their TV request");
-    const jobId = request.admitRecovery();
-    if (episodeId !== undefined && jobId === null)
+    const acquisitionId = request.admitRecovery();
+    if (episodeId !== undefined && acquisitionId === null)
       throw new ApplicationError(-32602, "Only missing, aired episodes in this request can be searched");
     return requestView(request.read());
   }) };
@@ -177,11 +177,11 @@ export function retryTv(d: {
 }, { requestId }: RequestId) {
   const request = d.request(requestId);
   if (!request || request.withdrawn) throw new ApplicationError(-32602, "Active TV request not found");
-  return { jobId: d.transaction(() => {
+  return { acquisitionId: d.transaction(() => {
     request.restoreDemand();
     request.ensurePresent("Administrator explicitly re-requested TV seasons");
-    const jobId = request.admitRecovery();
-    if (jobId === null) throw new ApplicationError(-32602, "All aired requested episodes are already available");
-    return jobId;
+    const acquisitionId = request.admitRecovery();
+    if (acquisitionId === null) throw new ApplicationError(-32602, "All aired requested episodes are already available");
+    return acquisitionId;
   }) };
 }

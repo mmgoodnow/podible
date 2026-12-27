@@ -1,6 +1,6 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { AttemptStore, attemptScope } from "./attempts";
+import { AttemptStore, attemptScope, reservationManifest } from "./attempts";
 import { fingerprint } from "./rankings";
 
 export function equalCoverage(expected: readonly string[], actual: readonly string[]) {
@@ -434,6 +434,18 @@ export class VersionStore {
       }))
       .where("item_id", "=", item).where("status", "=", "active")).changes) throw Error("Publication disappeared");
     return false;
+  }
+
+  coordinateRecording(version:string, item:string, writer:string) {
+    if (!typedRun(this.db, sql`UPDATE lifecycle_versions AS v SET coordinator_id=${writer}
+      WHERE v.id=${version} AND v.coordinator_id IS NULL AND v.acquisition_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files WHERE version_id=v.id)
+        AND EXISTS (SELECT 1 FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items m
+          ON m.acquisition_id=a.id AND m.reserved=1 JOIN lifecycle_version_items i ON i.item_id=m.item_id
+          WHERE i.version_id=v.id AND i.item_id=${item} AND a.id=${writer} AND a.status='open'
+            AND a.reservation_manifest=${sql.raw(reservationManifest)})`).changes)
+      throw Error("Invalid recording coordinator");
   }
 
   // A later request can supply another part but cannot reparent the choice.

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { TRPCRouterRecord } from "@trpc/server";
 import { dispatch } from "@podible/application/reuse-command";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { JOB_TYPES, metricsKind } from "../../src/job-types";
 import { jsonMethods } from "../../src/rpc/contracts";
 import { appRouter } from "../../src/trpc";
@@ -30,7 +31,7 @@ async function verifyInventory() {
   const owners = new Set(writes.map(w => w.file.replace(/^packages\/lifecycle\//, "").replace(/\.ts$/, "")));
   const expected = {
     Job: JOB_TYPES,
-    Operation: [metricsKind, dispatch.kind],
+    Operation: [metricsKind, dispatch.kind, acquisitionWork.kind],
     Both: [...json].filter(k => web.has(k)),
     JSON: [...json].filter(k => !web.has(k)),
     tRPC: [...web].filter(k => !json.has(k)),

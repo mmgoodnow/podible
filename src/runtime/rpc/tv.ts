@@ -7,12 +7,11 @@ import type { FamilyIdentity } from "@podible/application/formats";
 import { settings as configuration } from "../persistence/accounts";
 import { testRequests } from "../persistence/books";
 import { retention, tvRetention } from "../persistence/lifecycle";
-import { tv as shows } from "../persistence/video";
+import { tv as shows, videoProgress } from "../persistence/video";
 import { defaultSettings } from "@podible/application/settings";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { z } from "zod";
 import * as operations from "../../application/tv";
-import { failureMessage } from "../../job-outcome";
 import { ensurePresentIntent } from "../../media/retention-service";
 import { seerrInstance } from "../../media/seerr";
 import { tvRouter } from "../../rpc/tv-router";
@@ -44,7 +43,7 @@ function progressReads(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv
   const tv = shows(db);
   const presence = retention(db);
   return {
-    getJobs: jobs.getJobs.bind(jobs),
+    progress: (ids:number[]) => videoProgress(db, "tv", ids),
     retention: methods(presence, "get"),
     tv: {
       ...methods(tv, "target", "entry"),
@@ -70,8 +69,8 @@ function requestFacts(source: ReturnType<typeof progressReads>, request: TvReque
   const acquisitions = decisions ? all : own;
   const relevant = new Set(items.map(i => i.attempt_id));
   const work = all.filter(a => relevant.has(a.id));
-  const jobs = source.getJobs([...new Set([...acquisitions, ...work].flatMap(a => a.job_id ? [a.job_id] : []))]);
-  const jobStatuses = new Map([...jobs].map(([id, job]) => [id, job.status] as const));
+  const progress = source.progress([...new Set([...acquisitions, ...work].map(a => a.id))]);
+  const jobStatuses = new Map([...progress].map(([id, row]) => [id, row.status] as const));
   const ids = new Set(acquisitions.map(a => a.id));
   const events = tv.events(target.id);
   const scope = nativeTvRequestScope(request);
@@ -89,11 +88,11 @@ function requestFacts(source: ReturnType<typeof progressReads>, request: TvReque
       readPublishingEpisodes: detail ? ids => tv.publishingEpisodeIds(ids) : undefined,
     }),
     acquisitions: acquisitions.map(a => {
-      const job = a.job_id ? jobs.get(a.job_id) : null;
+      const current = progress.get(a.id);
       if (decisions && a.decision_json) decisions.set(a.id, JSON.parse(a.decision_json));
       return {
-        id: a.id, jobId: a.job_id, status: job?.status ?? "unknown", reason: a.reason,
-        error: job && (decisions || a.request_id === requestId) ? failureMessage(job) : null,
+        id: a.id, jobId: null, status: current?.status ?? "unknown", reason: a.reason,
+        error: current && (decisions || a.request_id === requestId) ? current.error : null,
       };
     }),
     events: events.filter(event => decisions || (event.acquisitionId !== null && ids.has(event.acquisitionId)))
@@ -157,7 +156,7 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
       restoreDemand: () => { seasons.restoreDemand(targetId, episodes ?? tv.requestedEpisodeIds(requestId)); },
       ensurePresent: (reason: string) => { ensurePresentIntent(intent, { namespace: "tv-target", id: String(targetId) }, reason); },
       admitRecovery: () => jobs.admit({ kind: "tv", requestId, reason: "recovery", seasons: true, episodes })
-        .primary?.acquisition.jobId ?? null,
+        .primary?.acquisition.key ?? null,
     };
   }
   const sync = (payload: { backfillRequestIds?: number[] }) => ({
@@ -212,12 +211,13 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
     bind(routes.requestCards, operations.myTvRequestCards, ({ userId }) => ({
       cards: () => {
         const cards = tv.requestCards(userId, viewerIdentity(itemServices, "tv"));
-        const statuses = jobs.getJobStatuses([...new Set(cards.flatMap(c =>
-          [c.latestJobId, ...c.items.map(item => item.job_id)].filter((id): id is number => id !== null)))]);
-        return cards.map(({ latestJobId, evicted, seasons, items, ...card }) => ({
+        const progress = videoProgress(db,"tv",[...new Set(cards.flatMap(c =>
+          [c.latestAcquisitionId, ...c.items.map(item => item.attempt_id)].filter((id): id is number => id !== null)))]);
+        const statuses = new Map([...progress].map(([id,row])=>[id,row.status]));
+        return cards.map(({ latestAcquisitionId, evicted, seasons, items, ...card }) => ({
           ...card, episodeStates: episodeStates(items, statuses),
           evicted: Boolean(evicted), seasons: z.array(z.number().nullable()).parse(JSON.parse(seasons)),
-          latestStatus: latestJobId === null ? null : statuses.get(latestJobId) ?? "unknown",
+          latestStatus: latestAcquisitionId === null ? null : statuses.get(latestAcquisitionId) ?? "unknown",
         }));
       },
     })),

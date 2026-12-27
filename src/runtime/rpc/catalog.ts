@@ -5,7 +5,7 @@ import type { Database } from "bun:sqlite";
 import { settings } from "../persistence/accounts";
 import { readHomeRecent } from "../persistence/queries";
 import { crossSeed } from "../persistence/transfers";
-import { movies, tv } from "../persistence/video";
+import { movies, tv, videoProgress } from "../persistence/video";
 import { defaultSettings } from "@podible/application/settings";
 import * as operations from "../../application/catalog";
 import { homeDiscovery, homeDiscoverySchema } from "../../media/home-discovery";
@@ -29,6 +29,7 @@ function showProgress(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv"
   return {
     readSettings: config.readSettings.bind(config),
     getJobStatuses: jobs.getJobStatuses.bind(jobs),
+    progress: (ids:number[]) => videoProgress(db,"tv",ids),
     crossSeed: methods(crossSeed(db), "showRegistrations"),
     tv: {
       publishedEpisodeIds: (entryId: number) => shows.publishedEpisodeIds(entryId, binding),
@@ -52,10 +53,9 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
   const acquisitions = tv.showAcquisitions(entry.id).filter(a => relevant.has(a.id));
   const events = tv.showProgressEvents(entry.id);
   const seeds = source.crossSeed.showRegistrations(entry.id);
-  const jobStatuses = source.getJobStatuses([
-    ...acquisitions.flatMap(a => a.job_id === null ? [] : [a.job_id]),
-    ...seeds.flatMap(s => s.registered ? [] : [s.jobId]),
-  ]);
+  const seedStatuses = source.getJobStatuses(seeds.flatMap(s => s.registered ? [] : [s.jobId]));
+  const operations = source.progress(acquisitions.map(a => a.id));
+  const jobStatuses = new Map([...operations].map(([id,row]) => [id,row.status]));
   const requestByEpisode = new Map(items.map(item => [item.episode_id, item.request_id]));
   const prepared = prepareTvRequestProgress({
     episodes: entry.episodes, items, available, events, acquisitions, jobStatuses, requestByEpisode,
@@ -81,7 +81,7 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
     }),
     seeds: seeds.map(s => ({
       title: label(s.title), provider: label(s.provider), reusedBytes: s.reusedBytes, episodeIds: s.episodeIds,
-      registered: Boolean(s.registered), jobStatus: jobStatuses.get(s.jobId),
+      registered: Boolean(s.registered), jobStatus: seedStatuses.get(s.jobId),
     })),
   };
 }

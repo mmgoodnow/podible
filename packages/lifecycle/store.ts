@@ -7,11 +7,12 @@ import { AttemptStore, attemptScope } from "./attempts";
 import { InventoryStore, provenFiles, reservedOrigins } from "./inventory";
 import { equalCoverage, VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
+import { forgetJournals } from "./engine-journal";
 import { RegistrationJournal } from "./registration";
 import { assertEligible, hasDefects } from "./defects";
 export { assertEligible, blockedOffer, hasDefects, evidenceSchema, sourceSchema, stateKey } from "./defects";
 export { ReleaseStore };
-export type Owner = {id:string;jobId:number;key?:number};
+export type Owner = {id:string;key?:number};
 type Allocation = {acquisition:Owner;shared:boolean};
 export type Receipt = {
   commandId:string;
@@ -92,6 +93,7 @@ export class LifecycleStore {
   // A work may have many attempts; none can take another work's bindings with it.
   forgetWork(work: string, scope: { attempts: string[]; requests: string[]; privateReleases: string[] }) {
     this.transaction(() => {
+      forgetJournals(this.db,scope.attempts);
       new VersionStore(this.db).removeWork(work);
       const inventory = new InventoryStore(this.db);
       for (const id of scope.attempts) inventory.detach(id);

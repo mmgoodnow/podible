@@ -46,7 +46,35 @@ export const reservedOrigins = `
 // so a match for every slot also rules out extra or substituted origins.
 const completeChoice = `
   (SELECT count(*) FROM lifecycle_choice_parts WHERE choice_id=c.id)=c.parts
-  AND c.parts=(
+  -- A continued recording spans several acquisitions. Each acquisition
+  -- numbers its own releases, but the choice must still follow file order.
+  AND (c.owner_acquisition_id IS NULL OR v.coordinator_id IS NULL OR
+    (SELECT json_group_array(transfer_id ORDER BY position) FROM lifecycle_choice_parts WHERE choice_id=c.id)
+    = (SELECT json_group_array(transfer_id ORDER BY first_file) FROM (
+        SELECT o.transfer_id,min(f.sequence) AS first_file FROM lifecycle_version_origins o
+        JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
+        JOIN lifecycle_version_files f USING(version_id,item_id,file_id)
+        WHERE o.version_id=v.id GROUP BY o.transfer_id)))
+  AND c.parts=CASE WHEN c.owner_acquisition_id IS NOT NULL THEN (
+    SELECT count(*) FROM lifecycle_choice_parts p
+    JOIN lifecycle_version_origins o ON o.version_id=v.id AND o.acquisition_id=p.writer_acquisition_id
+      AND o.release_id=p.release_id AND o.transfer_id=p.transfer_id
+    JOIN lifecycle_acquisitions a ON a.id=p.writer_acquisition_id AND a.status<>'cancelled'
+    JOIN lifecycle_transfers t ON t.id=o.transfer_id AND t.registration_id IS NOT NULL
+    LEFT JOIN lifecycle_release_sources r ON r.acquisition_id=o.acquisition_id AND r.release_id=o.release_id
+    WHERE p.choice_id=c.id AND p.position BETWEEN 0 AND c.parts-1
+      AND (p.position>0 OR p.writer_acquisition_id=c.owner_acquisition_id)
+      AND a.reservation_manifest=${reservationManifest}
+      AND CASE WHEN r.release_id IS NULL THEN c.owner_acquisition_id=v.acquisition_id
+        AND p.writer_acquisition_id=v.acquisition_id AND p.position=o.part AND p.offer=p.release_id
+        AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
+      ELSE c.owner_acquisition_id=v.coordinator_id AND p.offer=t.offer_key AND r.part=o.part
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources f
+          WHERE f.version_id=v.id AND f.acquisition_id=o.acquisition_id AND f.part=o.part
+            AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items m
+              WHERE m.acquisition_id=a.id AND m.item_id=f.item_id AND m.reserved=1))
+      END
+  ) ELSE (
     SELECT count(DISTINCT p.position) FROM (${choiceSlots}) p
     JOIN lifecycle_version_origins o ON o.version_id=v.id AND o.transfer_id=p.transfer
     WHERE p.choice_id=c.id AND p.position BETWEEN 0 AND c.parts-1 AND p.valid AND p.offer<>'' AND p.release=o.release_id
@@ -58,7 +86,7 @@ const completeChoice = `
             ELSE p.position>0 AND o.part=0 END
           AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
       END
-  )`;
+  ) END`;
 
 // Prove the whole version before narrowing to a file or a contributor.
 // Local imports without a transfer can never authorize torrent operations.

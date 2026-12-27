@@ -24,7 +24,7 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
   const beforeWrite = jobs.writeFence(db);
   const config = settings(db, beforeWrite);
   const movies = films(db, beforeWrite);
-  const views = movieViews(db, jobs);
+  const views = movieViews(db);
   const movieReader = () => {
     const binding = viewerIdentity(itemServices, "movie");
     return (id: number) => views(binding, [id])[0]!;

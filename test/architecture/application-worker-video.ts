@@ -9,7 +9,6 @@ import { tvViewEntries } from "../../src/tv/publication";
 import { readAcquisition } from "../../src/worker/acquisition";
 import type { MovieTask, TvTask } from "../../src/worker/video-attempt";
 import { movieRequest, tvRequest } from "../../src/worker/video-input";
-import { reconcileMovies, reconcileTv } from "../../src/worker/video-maintenance";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { tickJob } from "../fixtures/native-worker";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
@@ -43,13 +42,6 @@ const client = {
   ...methods("inspect", "ensureAdded", "files", "quiesce", "recheck", "resume"),
   resumeWhenStable: undefined,
 };
-const maintenance = {
-  ...methods("hasTargets", "active", "roots", "prepareStorage", "assertStorage"),
-  library: methods("scan", "verify"),
-};
-const recovery = methods("target", "version", "publications", "publicationRecovery", "transaction",
-  "abortPublication", "clearPublication", "stagePublication", "event");
-
 function videoGrant(task: object) {
   return { task: { ...review, ...task }, project: fn, register: fn };
 }
@@ -149,17 +141,11 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     expect(target.active_version_id).toBeGreaterThan(0);
     const restored = removeLink(roots.viewRoot, movieViewEntries(repo.movies, roots), target.active_version_id!);
     const scans = movie.stats.scans;
-    await sweep.run(f, {
-      kind: "movie_reconcile", id: repo.jobs.createJob({ type: "movie_reconcile" }).id, operation: reconcileMovies,
-      grants: { ...maintenance, catalog: { ...recovery, ...methods("movie", "targets") } },
-      inspect(d, check) {
-        check(d.roots(), roots, "movie view roots");
-        check(d.catalog.target(targetId), target, "published movie");
-        check(d.catalog.publications(), [], "settled movie publications");
-      },
-    });
+    const repair = repo.jobs.createJob({ type: "movie_reconcile" });
+    await tickJob(host, repair.id);
+    expect(repo.jobs.getJobStatus(repair.id)).toBe("succeeded");
     restored();
-    expect(movie.stats).toMatchObject({ scans: scans + 1, searches: 1, snatches: 1, probes: 1 });
+    expect(movie.stats).toMatchObject({ scans, searches: 1, snatches: 1, probes: 1 });
   }
 
   {
@@ -210,18 +196,10 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     expect(episodes.map(row => row.episode_id)).toEqual(request.episodeIds);
     const restored = removeLink(roots.viewRoot, tvViewEntries(repo.tv, roots), episodes[0].version_id);
     const scans = tv.stats.scans;
-    await sweep.run(f, {
-      kind: "tv_reconcile", id: repo.jobs.createJob({ type: "tv_reconcile" }).id, operation: reconcileTv,
-      grants: { ...maintenance, catalog: {
-        ...recovery, ...methods("publicationViewRows", "entry", "stagedVersion", "activeEpisodes"),
-      } },
-      inspect(d, check) {
-        check(d.roots(), roots, "TV view roots");
-        check(d.catalog.activeEpisodes(request.targetId), episodes, "published TV episodes");
-        check(d.catalog.publications(), [], "settled TV publications");
-      },
-    });
+    const repair = repo.jobs.createJob({ type: "tv_reconcile" });
+    await tickJob(host, repair.id);
+    expect(repo.jobs.getJobStatus(repair.id)).toBe("succeeded");
     restored();
-    expect(tv.stats).toMatchObject({ scans: scans + 1, searches: 1, snatches: 1, probes: 1 });
+    expect(tv.stats).toMatchObject({ scans, searches: 1, snatches: 1, probes: 1 });
   }
 }

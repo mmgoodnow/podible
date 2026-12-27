@@ -3,13 +3,14 @@ import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { familyIdentity } from "@podible/application/formats";
-import { itemCommand, itemJobKey } from "@podible/application/item-command";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
+import { acquisitionFamily } from "../../src/db/lifecycle/admission-scope";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { openDatabase } from "../../src/db";
 import type { CreateJobInput } from "../../src/db/job-store";
 import type { AdmissionJob } from "../../src/db/lifecycle/admission-evidence";
-import { itemJobs, startJobs } from "../../src/runtime/persistence/jobs";
+import { itemJobs, operations, startJobs } from "../../src/runtime/persistence/jobs";
 import { album, tracks, workId } from "../fixtures/album-family";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { orderedInstallation } from "../fixtures/ordered-album";
@@ -26,19 +27,21 @@ test("empty TV discovery and handed-off import resolve only from their persisted
   const user = repo.identity.upsertUser({provider:"local",providerUserId:"1",username:"viewer"});
   const {requestId} = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
   const search = repo.jobs.admit({kind:"tv",requestId,reason:"initial"}).primary!.acquisition;
-  const job = repo.jobs.getJob(search.jobId)!;
+  expect(db.query("SELECT * FROM jobs").values()).toEqual([]);
+  expect(acquisitionFamily(db,search.id,repo.jobs.familyIdentities).storageFamily).toBe("tv");
+  expect(()=>acquisitionFamily(db,search.id,[])).toThrow("Unsupported");
+  expect(db.run("UPDATE lifecycle_works SET family='unsupported' WHERE family='tv'").changes).toBe(1);
+  expect(()=>acquisitionFamily(db,search.id,repo.jobs.familyIdentities)).toThrow("Unsupported");
   const bookId = repo.catalog.createBook({title:"Book",author:"Author"}).id;
   const releaseId = repo.bookReleases.create({bookId,provider:"fixture",title:"Book",mediaType:"ebook",
     url:"fixture",infoHash:"a".repeat(40),status:"imported"}).id;
   const writer = repo.jobs.createJob({type:"import",bookId,releaseId});
   repo.jobs.transaction(()=>new AttemptStore(db).handoff("book:"+releaseId,["ebook:"+bookId]));
   expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE reserved=1").all()).toEqual([]);
-  for (const [row,storage] of [[job,"tv"],[writer,"books"]] as const) {
-    expect(repo.jobs.acquisitionFamily(row).storageFamily).toBe(storage);
-    expect(()=>repo.jobs.forFamilies([]).acquisitionFamily(row)).toThrow("Unsupported");
-    expect(db.run("UPDATE lifecycle_works SET family='unsupported' WHERE family=?",[storage]).changes).toBe(1);
-    expect(()=>repo.jobs.acquisitionFamily(row)).toThrow("Unsupported");
-  }
+  expect(repo.jobs.acquisitionFamily(writer).storageFamily).toBe("books");
+  expect(()=>repo.jobs.forFamilies([]).acquisitionFamily(writer)).toThrow("Unsupported");
+  expect(db.run("UPDATE lifecycle_works SET family='unsupported' WHERE family='books'").changes).toBe(1);
+  expect(()=>repo.jobs.acquisitionFamily(writer)).toThrow("Unsupported");
 });
 
 test("removing an installed family fences ordinary requests and scheduler admissions without effects", () => {
@@ -72,12 +75,12 @@ test("removing an installed family fences ordinary requests and scheduler admiss
     expect(()=>jobs.transaction(requests[removed.adapter])).toThrow("Unsupported or ambiguous media family");
     expect(checked).toBe(true);
     if (removed.adapter==="book") {
-      expect(()=>jobs.createJob({type:"acquire",payload:{bookId:1}})).toThrow("Unsupported or ambiguous media family");
-      expect(()=>jobs.createJob({type:"acquire",bookId:1,releaseId:1})).toThrow("Unsupported or ambiguous media family");
+      expect(()=>jobs.createJob({type:"acquire",payload:{bookId:1}})).toThrow("Book acquisitions require admission");
+      expect(()=>jobs.createJob({type:"acquire",bookId:1,releaseId:1})).toThrow("Book acquisitions require admission");
       expect(()=>jobs.transaction(()=>{
         const book = repo.catalog.createBook({title:"One",author:"Test",addedByUserId:user.id});
         jobs.createJob({type:"acquire",bookId:book.id,payload:{media:["audio"]}});
-      })).toThrow("Unsupported or ambiguous media family");
+      })).toThrow("Book acquisitions require admission");
     }
     for (const table of ["books","movie_target_keys","tv_target_keys","lifecycle_works","lifecycle_demands",
       "lifecycle_events","lifecycle_acquisitions","lifecycle_acquisition_items","jobs","job_executions","operations"])
@@ -102,8 +105,8 @@ test("admission rejects changed storage identity before joining or replaying any
     const replay = {...command,commandId:"example:"+command.kind};
     const first = repo.jobs.admit(replay);
     expect(first.all.length).toBeGreaterThan(0);
-    expect(repo.jobs.admit(command).all.map(row=>row.acquisition.jobId))
-      .toEqual(first.all.map(row=>row.acquisition.jobId));
+    expect(repo.jobs.admit(command).all.map(row=>row.acquisition.id))
+      .toEqual(first.all.map(row=>row.acquisition.id));
     expect(db.run("UPDATE lifecycle_works SET family=? WHERE family=?",[alias,storage]).changes).toBe(1);
     const before = db.query("SELECT total_changes()").values();
     expect(()=>repo.jobs.admit(command)).toThrow("Unsupported");
@@ -111,6 +114,13 @@ test("admission rejects changed storage identity before joining or replaying any
     expect(db.query("SELECT total_changes()").values()).toEqual(before);
   }
 });
+
+function cancelReservation(db: ReturnType<typeof openDatabase>, id:string) {
+  db.transaction(()=>{
+    expect(operations(db).cancel("acquisition:"+id)).toBe(true);
+    new AttemptStore(db).finish(id,new Date().toISOString(),"cancelled");
+  })();
+}
 
 test("ordered admission requires a proven scoped identity and the exact owner's persisted work", () => {
   using root = mkdtempDisposableSync(join(tmpdir(),"admission-"));
@@ -127,7 +137,7 @@ test("ordered admission requires a proven scoped identity and the exact owner's 
   for (const family of ["book","books","movie","movies","tv","unknown"])
     expect(()=>items.request(1,family,work)).toThrow();
   expect(db.query("SELECT * FROM lifecycle_requests").all()).toEqual([]);
-  const {requestId,jobId} = items.request(1,album.family,work);
+  const {requestId,acquisitionId} = items.request(1,album.family,work);
   const input = {kind:"items",family:album.family,requestId,userId:1,reason:"initial"} as const;
   const before = db.query("SELECT total_changes()").values();
   expect(()=>ordinary.change(requestId,1,"upgrade")).toThrow("Unsupported");
@@ -141,7 +151,7 @@ test("ordered admission requires a proven scoped identity and the exact owner's 
   expect(()=>jobs.admit({...input,itemIds:[tracks[0]!.id,tracks[0]!.id]})).toThrow("Ambiguous");
   expect(db.query("SELECT total_changes()").values()).toEqual(before);
 
-  jobs.markJobCancelled(jobId!);
+  cancelReservation(db, acquisitionId!);
   const one = {...input,itemIds:[tracks[0]!.id],commandId:"recover-one"};
   const receipt = jobs.admit(one);
   expect(jobs.forFamilies([...registrations].reverse()).admit(one)).toEqual(receipt);
@@ -163,8 +173,8 @@ test("ordered feed replay verifies the current owner but shares one receipt acro
   const work = {workId,items:tracks};
   const first = items.request(1,album.family,work);
   const second = items.request(2,album.family,work);
-  expect(second.jobId).toBe(first.jobId);
-  jobs.markJobCancelled(first.jobId!);
+  expect(second.acquisitionId).toBe(first.acquisitionId);
+  cancelReservation(db,first.acquisitionId!);
   const ids = [tracks[0]!.id];
   const feed = {family:album.family,releaseIds:[123]};
   const batches = items.feedRequests(workId,ids);
@@ -175,16 +185,44 @@ test("ordered feed replay verifies the current owner but shares one receipt acro
   const input = {kind:"items",family:album.family,...scope.owner,reason:"initial",recent} as const;
   expect(()=>jobs.admit({...input,recent:{...recent,feed:{...feed,family:"movie"}}})).toThrow("Invalid feed coverage");
   const admitted = jobs.admit(input).primary!;
-  const job = jobs.latestJobByType("item_lifecycle")!;
-  expect(admitted.acquisition.jobId).toBe(job.id);
-  const command = itemCommand.parse(JSON.parse(job.payload_json!));
-  expect(command).toEqual({v:1,action:"initial",workId,id:expect.any(String),feed});
-  expect(db.query("SELECT acquisition_id FROM jobs WHERE id=?").values(job.id)).toEqual([[command.id]]);
-  expect(jobs.jobDedupeKey(job.id)).toBe(itemJobKey(command.id,feed));
+  const {id} = admitted.acquisition;
+  expect(operations(db).get("acquisition:"+id)?.status).toBe("ready");
+  expect(db.query("SELECT decision_json FROM lifecycle_acquisitions WHERE id=?").values(id))
+    .toEqual([[JSON.stringify({feed})]]);
+  expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
+  expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
   const other = batches[0]!.owner.userId===1
     ? {userId:2,requestId:second.requestId} : {userId:1,requestId:first.requestId};
   const replay = {kind:"items",...other,family:album.family,reason:"initial",recent:{workId,ids,feed}} as const;
-  expect(jobs.admit(replay).primary).toEqual({shared:false,acquisition:{id:command.id,jobId:job.id}});
+  expect(jobs.admit(replay).primary).toEqual({shared:false,acquisition:{id}});
   expect(()=>jobs.admit({...replay,userId:3})).toThrow("Active request not found");
   expect(db.query("SELECT count(*) FROM lifecycle_events WHERE event LIKE 'admission:item-feed:%'").values()).toEqual([[1]]);
+});
+
+
+test("withdrawal keeps shared demand and revokes a stale worker lease with the last claim", () => {
+  using root=mkdtempDisposableSync(join(tmpdir(),"withdraw-"));
+  using db=openDatabase(":memory:");
+  const registrations=orderedInstallation(root.path).descriptors.map(familyIdentity);
+  const jobs=startJobs(db,undefined,registrations);
+  const items=itemJobs(db,jobs);
+  const work={workId,items:tracks};
+  const first=items.request(1,album.family,work);
+  const second=items.request(2,album.family,work);
+  const id="acquisition:"+first.acquisitionId;
+  const ops=operations(db);
+  const claim=ops.claimIndependent(acquisitionWork,id)!;
+  expect(claim).toBeDefined();
+  items.change(first.requestId,1,"withdraw");
+  expect(ops.get(id)?.status).toBe("running");
+  expect(second.acquisitionId).toBe(first.acquisitionId);
+  expect(()=>jobs.transaction(()=>jobs.withdrawWork({
+    cancel:new Set([first.acquisitionId!]),reconcile:new Set(),released:[],reviewAt:null,
+  },{ownership:{job:"item_lifecycle",matches:()=>true}}))).toThrow("Stale withdrawal");
+  expect(ops.get(id)?.lease).toBe(claim.lease);
+  items.change(second.requestId,2,"withdraw");
+  expect(ops.get(id)?.status).toBe("cancelled");
+  expect(()=>ops.advance(claim,()=>({to:"done"}))).toThrow("expired or revoked");
+  expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id=?").values(first.acquisitionId)).toEqual([["cancelled"]]);
+  expect(db.query("SELECT id FROM jobs WHERE acquisition_id IS NOT NULL").all()).toEqual([]);
 });

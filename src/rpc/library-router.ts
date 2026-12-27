@@ -129,8 +129,8 @@ export const libraryRouter = defineRouter({
     }),
     z.object({
       book: libraryBookWithPlaybackSchema.nullable(),
-      acquisition_job_id: positiveIntSchema,
-      acquisition_job_ids: z.array(positiveIntSchema),
+      acquisition_id: z.string().min(1).nullable(),
+      acquisition_ids: z.array(z.string().min(1)),
     })
   ),
 
@@ -144,8 +144,8 @@ export const libraryRouter = defineRouter({
       rejectedInfoHashes: optionalStringArraySchema,
     }),
     z.object({
-      jobId: positiveIntSchema,
-      jobIds: z.array(positiveIntSchema),
+      acquisitionId: z.string().min(1).nullable(),
+      acquisitionIds: z.array(z.string().min(1)),
       media: z.array(mediaSchema),
       forceAgent: z.boolean(),
       priorFailure: z.boolean(),

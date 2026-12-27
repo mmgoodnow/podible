@@ -19,7 +19,8 @@ async function worker({host, repo, root}: ReturnType<typeof fixture>) {
   services.discover = async () => [];
   const request = repo.itemJobs.request(user.id, album.family, {workId, items: tracks});
   await drain();
-  expect(repo.jobs.getJobStatus(request.jobId!)).toBe("succeeded");
+  expect(request.acquisitionId).toBeString();
+  expect(repo.operations.get("acquisition:"+request.acquisitionId)).toMatchObject({kind:"acquisition", status:"waiting"});
   services.discover = async () => { throw Error("Unexpected title search"); };
   async function sync() {
     const job = repo.jobs.createJob({type: "indexer_feed_sync"});
@@ -42,10 +43,11 @@ test("S3 registered families share feed discovery", async () => {
     expect(captures()).toEqual(expected);
     await app.drain();
     for (const {id} of matches) expect(repo.jobs.getJobStatus(id)).toBe("succeeded");
-    const job = repo.jobs.latestJobByType("item_lifecycle")!;
-    const {feed} = JSON.parse(job.payload_json!);
-    expect(feed).toEqual({family: album.family, releaseIds: [expect.any(Number)]});
-    expect(repo.releaseInbox.itemOffer(feed.releaseIds[0], album.family)).toEqual({workId, offer: offer("original")});
+    const delivered = db.query<{id:number},[string]>(`SELECT DISTINCT d.release_id AS id
+      FROM lifecycle_engine_deliveries d JOIN lifecycle_acquisition_items m USING(acquisition_id)
+      JOIN lifecycle_items i ON i.id=m.item_id JOIN lifecycle_works w ON w.id=i.work_id WHERE w.family=?`).all(album.family);
+    expect(delivered).toHaveLength(1);
+    expect(repo.releaseInbox.itemOffer(delivered[0]!.id, album.family)).toEqual({workId, offer: offer("original")});
     const active = db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values();
     expect(active.flat()).toEqual(items.map(item => item.itemId).sort());
 

@@ -1,3 +1,4 @@
+import { videoSamples } from "../../src/runtime/persistence/video";
 import { familyIdentity } from "@podible/application/formats";
 import type { FamilyRegistration } from "../../src/media/formats";
 import type { TestStores } from "./stores";
@@ -890,14 +891,13 @@ export function forTranscriptReads({ assets, chapters }: TestStores) {
   };
 }
 
-export function forTransferReads({ jobs, bookTorrents, bookReleases, releaseHealth, settings, movies, tv }: TestStores) {
+export function forTransferReads({ db, jobs, bookTorrents, bookReleases, releaseHealth, settings, movies, tv }: TestStores) {
   return {
     activeBookDownloads: jobs.activeBookDownloads.bind(jobs),
     bookTorrents: { get: bookTorrents.get.bind(bookTorrents), members: bookTorrents.members.bind(bookTorrents) },
     bookReleases: { get: bookReleases.get.bind(bookReleases) },
     releaseHealth: { assertEligible: releaseHealth.assertEligible.bind(releaseHealth) },
-    getJobStatuses: jobs.getJobStatuses.bind(jobs),
-    getJobStatus: jobs.getJobStatus.bind(jobs),
+    progress: (format: "movie" | "tv", ids: number[]) => videoSamples(db, format, ids),
     readSettings: settings.readSettings.bind(settings),
     movies: {
       downloads: movies.downloads.bind(movies),

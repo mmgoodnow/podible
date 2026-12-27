@@ -5,7 +5,7 @@
     "requirement": "If two people request the same item, both can see their request, but Podible only needs to get one copy. Asking twice doesn’t start another download or send another notice.",
     "remaining": "",
     "checks": [
-      "integration/shared-demand-tv.test.ts#a second viewer joins a TV job and sees progress but not private decisions",
+      "integration/shared-demand-tv.test.ts#a second viewer joins a TV acquisition and sees progress but not private decisions",
       "integration/shared-demand-books.test.ts#books keep other readers' demand, stop after the last withdrawal and can be requested again",
       "integration/album-lifecycle.test.ts#repeating an explicit request restores item intent once without replacing the claim or job"
     ],
@@ -32,6 +32,7 @@
     "requirement": "If Alice wants episodes 1–5 and Bob wants 4–8, download 4 and 5 only once. If the first download covers only 1–5, keep looking for 6–8.",
     "remaining": "",
     "checks": [
+      "unit/reservation-admission.test.ts#one request can join an existing batch, retry a publisher and need a new item",
       "unit/lifecycle-feed-commit.test.ts#a feed batch wakes the exact shared TV owner and opens only the unreserved episode",
       "integration/tv-acquisition.test.ts#overlapping TV requests share only covered items; the last interested viewer cancels each batch",
       "integration/tv-acquisition.test.ts#a late viewer does not join a narrowed search for other episodes"
@@ -44,6 +45,7 @@
     "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
     "remaining": "",
     "checks": [
+      "unit/registered-admission.test.ts#withdrawal keeps shared demand and revokes a stale worker lease with the last claim",
       "integration/shared-demand-books.test.ts#last withdrawal stops discovery without losing the book, even across offline conversion",
       "integration/shared-demand-books.test.ts#withdrawal wakes only the last reader's transfer writer, not other observers of the torrent",
       "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
@@ -170,7 +172,7 @@
     "remaining": "",
     "checks": [
       "architecture/lifecycle-assembly.test.ts#Two viewers share one double episode and only the missing episodes need additional transfers",
-      "architecture/lifecycle-assembly.test.ts#The double episode stays playable while a later job searches only for the missing episode",
+      "architecture/lifecycle-assembly.test.ts#The double episode stays playable while a later acquisition searches only for the missing episode",
       "integration/tv-native.test.ts#a publishing batch only marks the episodes actually in its version",
       "unit/media-publication.test.ts#a publication cannot include another batch or silently drop part of an indivisible group",
       "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
@@ -183,6 +185,7 @@
     "requirement": "Test extensibility with a fictional album fixture only. Test ordered tracks, a shared file and a missing track through the usual server and worker. Ship no music catalog, player, workflow or album-specific application logic.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-catalog.test.ts#the normal authenticated items request admits precisely the declared work and format",
       "architecture/lifecycle-assembly.test.ts#A registered ordered work waits for its missing track and plays a shared file once",
       "architecture/lifecycle-assembly.test.ts#A single dispatcher serves the four library formats and an added catalog after the same stop",
       "integration/album-lifecycle.test.ts#partial disc coverage is rejected before staging or publication and can be retried",
@@ -327,6 +330,7 @@
     "requirement": "Before starting a download or replacing a copy, check that the request, manual selection and current best copy haven’t changed since the search or review began. If two upgrades finish together, compare the second with the new winner.",
     "remaining": "",
     "checks": [
+      "unit/reservation-admission.test.ts#the reducer distinguishes available, future, unsettled and replaceable items before reserving",
       "unit/lifecycle-consider.test.ts#An empty scope cannot claim a release and irrelevant retained rows cannot suppress a due search",
       "unit/lifecycle-feed-commit.test.ts#a discovery receipt authorizes only the recorded change once within its synchronous transaction",
       "unit/lifecycle-feed-commit.test.ts#changing a nested admission reason invalidates the saved authorization",
@@ -359,8 +363,9 @@
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-library-events.test.ts#A movie survives a lost add reply and reaches playback with acquisition jobs forbidden",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
-      "architecture/lifecycle-integration.test.ts#Real request jobs share a decision path, reconcile accepted adds and expose exact playable files",
+      "architecture/lifecycle-integration.test.ts#Real requests share a decision path, reconcile accepted adds and expose exact playable files",
       "integration/transfer-manager.test.ts#an eligible pinned retry binds a lost add reply without a second add, but not on conflict",
       "integration/transfer-manager.test.ts#an eligible pinned retry adds only after definitive absence",
       "integration/transfer-manager.test.ts#a client identity mismatch cannot bind or record a pick"
@@ -405,6 +410,9 @@
     "requirement": "While viewed, show useful live progress, rate and ETA where known. Unknown is not zero. A progress estimate cannot declare completion. Keep waiting work cheap when nobody is watching.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-transfer-samples.test.ts#Live progress follows a worker-owned movie transfer only for its requester",
+      "architecture/lifecycle-transfer-samples.test.ts#Live progress follows a worker-owned tv transfer only for its requester",
+      "integration/book-acquisition-activity.test.ts#Book activity follows the acquisition returned by the library without a job",
       "integration/acquisition-transfer.test.ts#movie transfer samples stay scoped to an owned active download, dedupe subscribers, and stop on revocation",
       "integration/tv-native.test.ts#request detail distinguishes stale speed from last reported bytes and excludes earlier attempts"
     ],
@@ -462,6 +470,7 @@
     "requirement": "Keep a new copy private until the destination confirms it can serve the exact files Podible selected. Starting a scan, finding the same title or hearing that an older copy is ready isn’t enough.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-library-events.test.ts#A movie survives a lost add reply and reaches playback with acquisition jobs forbidden",
       "unit/media-publication.test.ts#the publisher must prove exactly the wanted items, once each",
       "unit/media-publication.test.ts#invalid publisher receipts cannot cause writes, even if an obsolete item needs retraction",
       "integration/album-lifecycle.test.ts#a batch acknowledgement cannot stand in for the verified track IDs",
@@ -642,6 +651,7 @@
     "requirement": "Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.",
     "remaining": "",
     "checks": [
+      "integration/retention-execution.test.ts#an active audio acquisition protects the same book's ebook from cleanup",
       "integration/tv-retention-pressure.test.ts#healthy/unknown TV space is a read-only no-op without metadata audits or writes",
       "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",
       "integration/retention-execution.test.ts#unrelated file references do not exhaust the budget; a new consumer still blocks removal",
@@ -729,6 +739,8 @@
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
     "remaining": "",
     "checks": [
+      "unit/admission-command.test.ts#a failed receipt rolls back reservations, scheduler records and request membership",
+      "architecture/lifecycle-library-events.test.ts#A movie survives a lost add reply and reaches playback with acquisition jobs forbidden",
       "integration/indexer-feeds.test.ts#feed second-fanout failure preserves committed pages and rolls back the failed page and cursor before safe replay",
       "integration/indexer-feeds.test.ts#feed cursor failure preserves committed pages and rolls back the failed page and cursor before safe replay",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { dbSql, typedAll } from "@podible/database";
 import type { DownloadView, JobRow, JobStatus } from "../app-types";
+import { hasOpenBookAcquisition } from "../db/lifecycle/demand";
 import { bookDownloads } from "../db/lifecycle/book-attempts";
 
 type WorkStatus = { getJobStatuses(ids: number[]): ReadonlyMap<number, JobStatus> };
@@ -15,6 +16,7 @@ type DownloadRetry = {
 };
 
 export function hasBookWork(db: Database, jobs: WorkStatus, bookId: number, downloadsOnly = false) {
+  if (hasOpenBookAcquisition(db,bookId)) return true;
   const rows = typedAll(db, dbSql.selectFrom("jobs").select(["id", "type"]).where("book_id", "=", bookId));
   const statuses = jobs.getJobStatuses(rows.map(row => row.id));
   return rows.some(({ id, type }) => {

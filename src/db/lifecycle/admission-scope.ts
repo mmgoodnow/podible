@@ -1,37 +1,28 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll, typedGet } from "@podible/database";
-import { bookJobs, familyByStorage, type FamilyAdapter, type FamilyIdentity } from "@podible/application/formats";
-import { videoAcquisitionCommand } from "@podible/application/video-attempt";
-import { itemCommand } from "@podible/application/item-command";
+import { familyByStorage, type FamilyAdapter, type FamilyIdentity } from "@podible/application/formats";
 import { AttemptStore, reservationManifest, retainedVersionFiles } from "@podible/lifecycle/store";
 import type { FileRecord, ItemScope } from "@podible/engine/item";
-import type { JobRow } from "../../app-types";
 
 type Member = {
   attempt:string; request:string|null; item:string; format:string; policy:string; work:string; family:string;
-  source:string|null; intact:number; episode:number|null;
+  intact:number; episode:number|null;
 };
 
-// A job number or payload is not a catalog grant. Match the persisted attempt
-// to its own target, including items released since a checkpoint was taken.
-const ownership: Record<FamilyAdapter,(db:Database,job:JobRow,scope:Member[])=>boolean> = {
-  book(_,job,scope) {
-    const first = scope[0]!;
-    return job.book_id!==null && first.work==="book:"+job.book_id &&
-      scope.every(m=>m.item===m.format+":"+job.book_id && m.policy==="default") &&
-      (job.type===bookJobs.import ? scope.some(m=>m.item===m.source) :
-        job.release_id===null && first.attempt==="discovery:"+job.id);
+// Prove the reservation against its own catalog and adapter keys. The
+// execution timer carries only the acquisition ID and cannot change scope.
+const ownership: Record<FamilyAdapter,(db:Database,scope:Member[])=>boolean> = {
+  book(_,scope) {
+    return scope.every(m=>m.work.startsWith("book:") && m.item===m.format+":"+m.work.slice(5) && m.policy==="default");
   },
-  movie(db,job,scope) {
-    const {acquisitionId} = videoAcquisitionCommand.parse(JSON.parse(job.payload_json ?? "null"));
+  movie(db,scope) {
     const target = typedGet(db,sql<{id:number;movie_id:number;policy_key:string}>`
       SELECT t.id,t.movie_id,t.policy_key FROM movie_attempt_keys k JOIN movie_target_keys t ON t.id=k.target_id
-      WHERE k.id=${acquisitionId}`);
-    return !!target && scope.every(m=>m.attempt==="movie:"+acquisitionId &&
-      m.work==="movie:"+target.movie_id && m.item==="movie:"+target.id && m.policy===target.policy_key);
+      WHERE 'movie:'||k.id=${scope[0]!.attempt}`);
+    return !!target && scope.every(m=>m.work==="movie:"+target.movie_id &&
+      m.item==="movie:"+target.id && m.policy===target.policy_key);
   },
-  tv(db,job,scope) {
-    const {acquisitionId} = videoAcquisitionCommand.parse(JSON.parse(job.payload_json ?? "null"));
+  tv(db,scope) {
     const target = typedGet(db,sql<{id:number;entry_id:number;policy_key:string;request_id:number|null}>`
       SELECT t.id,t.entry_id,t.policy_key,k.request_id FROM tv_attempt_keys k JOIN tv_target_keys t ON t.id=k.target_id
       JOIN lifecycle_acquisitions a ON a.id='tv:'||k.id
@@ -39,35 +30,31 @@ const ownership: Record<FamilyAdapter,(db:Database,job:JobRow,scope:Member[])=>b
         AND (a.decision_json->'$.batchEpisodeIds' IS NULL OR a.reservation_manifest=(
           SELECT json_group_array('tv:'||t.id||':'||value ORDER BY CAST(value AS TEXT))
           FROM json_each(a.decision_json,'$.batchEpisodeIds')))
-      WHERE k.id=${acquisitionId}`);
-    return !!target && scope.every(m=>m.attempt==="tv:"+acquisitionId &&
-      (m.request===null || m.request==="tv:"+target.request_id) &&
+      WHERE a.id=${scope[0]!.attempt}`);
+    return !!target && scope.every(m=>(m.request===null || m.request==="tv:"+target.request_id) &&
       m.work==="tv:"+target.entry_id && m.policy===target.policy_key &&
       m.episode!==null && m.item==="tv:"+target.id+":"+m.episode);
   },
-  ordered(_,job,scope) {
-    const command = itemCommand.parse(JSON.parse(job.payload_json ?? "null"));
-    return scope[0]!.attempt===command.id && scope[0]!.work===command.workId &&
-      (!command.feed || command.feed.family===scope[0]!.family);
+  ordered(_,scope) {
+    // Custom families use the same work membership checked below.
+    return scope.every(m=>m.family===scope[0]!.family);
   },
 };
 
-export function acquisitionFamily(db:Database,job:JobRow,installed:readonly FamilyIdentity[]) {
-  // Discovery can precede a TV reservation. Standalone imports can outlive
-  // their writer. In either case use the linked grant, never a payload item.
+export function acquisitionFamily(db:Database,acquisitionId:string,installed:readonly FamilyIdentity[],importRelease?:number|null) {
   const rows = typedAll(db,sql<Member>`
     WITH grant_scope AS (
       SELECT a.id AS attempt,a.required_request_id AS request,
         a.reservation_manifest IS ${sql.raw(reservationManifest)} AS intact,
         o.media_type||':'||o.book_id AS source
-      FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-      LEFT JOIN lifecycle_release_sources s ON s.acquisition_id=a.id AND s.release_id='book:'||j.release_id
-      LEFT JOIN book_offers o ON o.id=j.release_id AND o.book_id=j.book_id AND s.release_id IS NOT NULL
-      WHERE j.id=${job.id} AND j.type=${job.type} AND j.payload_json IS ${job.payload_json}
-        AND j.book_id IS ${job.book_id} AND j.release_id IS ${job.release_id}
+      FROM lifecycle_acquisitions a
+      LEFT JOIN lifecycle_release_sources s ON s.acquisition_id=a.id AND s.release_id='book:'||${importRelease ?? null}
+      LEFT JOIN book_offers o ON s.release_id='book:'||o.id
+      WHERE a.id=${acquisitionId} AND a.reason IN ('initial','upgrade','recovery')
+        AND ((a.status='open' AND a.authority<>'unknown') OR o.id IS NOT NULL)
     )
     SELECT g.*,i.id AS item,i.format,i.policy_key AS policy,i.work_id AS work,w.family,t.episode_id AS episode
-    FROM grant_scope g LEFT JOIN lifecycle_acquisition_items m ON m.acquisition_id=g.attempt
+    FROM grant_scope g LEFT JOIN lifecycle_acquisition_items m ON m.acquisition_id=g.attempt AND m.reserved=1
     LEFT JOIN lifecycle_request_items r ON m.item_id IS NULL AND r.id=g.request
     JOIN lifecycle_items i ON i.id=coalesce(m.item_id,r.item_id,g.source)
     JOIN lifecycle_works w ON w.id=i.work_id
@@ -76,9 +63,8 @@ export function acquisitionFamily(db:Database,job:JobRow,installed:readonly Fami
   const first = rows[0];
   if (!first?.intact) throw Error("Incomplete acquisition authorization");
   const identity = familyByStorage(first.family,installed);
-  if ((identity.jobs.acquire!==job.type && !("import" in identity.jobs && identity.jobs.import===job.type)) ||
-      rows.some(m=>m.work!==first.work || !identity.formats.some(format=>format===m.format)) ||
-      !ownership[identity.adapter](db,job,rows)) throw Error("Mismatched job acquisition");
+  if (rows.some(m=>m.work!==first.work || !identity.formats.some(format=>format===m.format)) ||
+      !ownership[identity.adapter](db,rows)) throw Error("Mismatched acquisition membership");
   return identity;
 }
 

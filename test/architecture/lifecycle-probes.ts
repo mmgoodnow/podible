@@ -29,11 +29,11 @@ export async function stoppedCopy(db:Database,root:string,tag:string,clock?:numb
   const changes=(d:Database)=>({
     ownership:ownership(d),
     acquisitions:query(d,"SELECT id,reason FROM lifecycle_acquisitions ORDER BY id"),
-    deliveries:query(d,"SELECT * FROM lifecycle_engine_deliveries ORDER BY job_id,release_id"),
+    deliveries:query(d,"SELECT * FROM lifecycle_engine_deliveries ORDER BY acquisition_id,release_id"),
     arrivals:query(d,"SELECT id,feed_id,payload_json FROM release_inbox ORDER BY id"),
-    library:query(d,"SELECT event_id,event,decision FROM lifecycle_engine_events WHERE job_id IS NULL ORDER BY id"),
+    library:query(d,"SELECT event_id,event,decision FROM lifecycle_engine_events WHERE acquisition_id IS NULL ORDER BY id"),
     notices:query(d,"SELECT * FROM app_state WHERE key LIKE 'notifications:delivery:v1:%' ORDER BY key"),
-    decisions:query(d,"SELECT decision FROM lifecycle_engine_events WHERE decision IS NOT NULL ORDER BY job_id,generation,turn"),
+    decisions:query(d,"SELECT decision FROM lifecycle_engine_events WHERE decision IS NOT NULL ORDER BY acquisition_id,turn"),
   });
   const initial=changes(stopDb);
   await worker(stopped,"stop",clock);

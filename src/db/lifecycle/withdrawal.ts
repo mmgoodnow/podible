@@ -1,11 +1,14 @@
-import { dbSql, typedAll, sql } from "@podible/database";
+import { dbSql, typedAll, typedGet, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { withdrawalCommands, type Resume, type WithdrawalPlan } from "@podible/engine/demand";
-import { AttemptStore } from "@podible/lifecycle/store";
+import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import type { AdmissionJob } from "./admission-evidence";
 import type { JobName } from "../../job-types";
 import { executionJoin } from "../execution-link";
 import { reservationWriter, writerFields, type WriterEvidence } from "./job-links";
+
+import { acquisitionWork, scheduleAcquisition } from "./acquisition-schedule";
+import { OperationStore } from "../operations";
 
 type Binding = {
   job: JobName | ((reason: string) => JobName);
@@ -25,7 +28,25 @@ export function applyWithdrawal(db: Database, jobs: {
   createJob(input: AdmissionJob): { id: number };
 }, plan: WithdrawalPlan, service: WithdrawalService) {
   if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
-  const commands = withdrawalCommands(plan, attempt => {
+  const ops = new OperationStore(db, () => {});
+  const attempts = new AttemptStore(db);
+  const commands = withdrawalCommands<string|number>(plan, attempt => {
+    const execution = ops.get("acquisition:"+attempt);
+    if (execution) {
+      const row = typedGet(db, sql<{pending:number}>`
+        SELECT EXISTS(SELECT 1 FROM lifecycle_engine_events e WHERE e.acquisition_id=a.id
+          AND e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish')
+          AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=a.id)) AS pending
+        FROM lifecycle_acquisitions a WHERE a.id=${attempt} AND a.status='open'
+          AND a.authority='request' AND a.reservation_manifest IS ${sql.raw(reservationManifest)}`);
+      if (!row || !acquisitionWork.accepts(execution) || execution.status==="done" || execution.status==="cancelled")
+        throw Error("Invalid withdrawal writer");
+      const proof = attempts.reservation(attempt);
+      if (plan.cancel.has(attempt) && (proof.wanted || proof.uncertain)) throw Error("Stale withdrawal");
+      const pending = !!row.pending || proof.stagedWrites;
+      return {id:attempt,state:execution.status==="failed" ? "failed" : "live",
+        outstanding:pending,pendingOutputs:pending};
+    }
     const binding = service.ownership;
     const rows = typedAll(db, sql<WriterEvidence & { id:number; outputs:number; payload_json:string|null; reason:string; dedupe_key:string|null }>`
       SELECT j.id,j.payload_json,j.dedupe_key,a.reason,
@@ -42,9 +63,15 @@ export function applyWithdrawal(db: Database, jobs: {
     if (pendingOutputs) row.effect = 1;
     return { ...reservationWriter(db,row.id,attempt,row), pendingOutputs };
   });
-  jobs.resumeWriters(commands.resume);
-  for (const id of commands.cancel) jobs.cancelAcquisition(id);
-  const attempts = new AttemptStore(db);
+  for (const {id,action} of commands.resume) {
+    if (typeof id==="string") scheduleAcquisition(db,id);
+    else jobs.resumeWriters([{id,action}]);
+  }
+  for (const id of commands.cancel) {
+    if (typeof id==="number") jobs.cancelAcquisition(id);
+    else if (!ops.cancel("acquisition:"+id) && ops.get("acquisition:"+id)?.status!=="failed")
+      throw Error("Invalid withdrawal writer");
+  }
   const at = new Date().toISOString();
   for (const id of commands.close) attempts.finish(id,at,"cancelled");
   if (commands.repair) service.repair?.();

@@ -1,7 +1,7 @@
 import { catalogWork } from "@podible/application/item-command";
 import type { Work } from "@podible/engine/item";
 
-type Receipt = { requestId: string; jobId: number | null };
+type Receipt = { requestId: string; acquisitionId: string | null };
 type Request = { requestId: string };
 
 export async function requestItems(d: {
@@ -19,12 +19,12 @@ export function upgradeItems(d: RegisteredRequest & { upgradeMine(id: string): R
   return d.upgradeMine(requestId);
 }
 
-export function reuseItems(d: RegisteredRequest & { discoverMine(id: string): Promise<Receipt> }, { requestId }: Request) {
+export function reuseItems(d: RegisteredRequest & { discoverMine(id: string): Promise<{requestId:string; jobId:number|null}> }, { requestId }: Request) {
   d.requireRegisteredFamily(requestId);
   return d.discoverMine(requestId);
 }
 
-export function withdrawItems(d: RegisteredRequest & { withdrawMine(id: string): Receipt }, { requestId }: Request) {
+export function withdrawItems(d: RegisteredRequest & { withdrawMine(id: string): {requestId:string;jobId:number|null} }, { requestId }: Request) {
   d.requireRegisteredFamily(requestId);
   return d.withdrawMine(requestId);
 }

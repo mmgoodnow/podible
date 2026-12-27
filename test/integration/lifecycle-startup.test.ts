@@ -10,7 +10,8 @@ import { initializeApplication, openDatabase } from "../../src/db";
 import { revision } from "../../src/db/lifecycle/installation";
 import { testStores } from "../fixtures/stores";
 import { admitBookFormats } from "../../src/library/service";
-import { bookCheckpoint } from "../../src/worker/book-progress";
+import { acquisitionWork, scheduleAcquisition } from "../../src/db/lifecycle/acquisition-schedule";
+import { acquisitionFamily, persistedScope } from "../../src/db/lifecycle/admission-scope";
 import { application, bridge, previousBook } from "../fixtures/application";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
@@ -164,22 +165,27 @@ function readers(db: Database) {
   return { repo, id:book.id, second:reader("second").id };
 }
 
+function cancel(db: Database, id:string) {
+  db.transaction(() => {
+    expect(testStores(db).operations.cancel("acquisition:"+id)).toBe(true);
+    new AttemptStore(db).finish(id,new Date().toISOString(),"cancelled");
+  })();
+}
+
 test.each(["discovery","specific-discovery"])("restart never infers acquisition intent from a %s job", reason => {
   using f = fixture();
   using db = openDatabase(f.file);
   const {repo, id} = readers(db);
-  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"],{priorFailure:reason==="specific-discovery"}).jobId;
-  const ebook = repo.jobs.admit({kind:"book",bookId:id,formats:["ebook"],reason:"recovery"}).primary!.acquisition.jobId;
-  db.run("UPDATE lifecycle_acquisitions SET reason=? WHERE id=?", [reason,"discovery:"+audio]);
+  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"],{priorFailure:reason==="specific-discovery"}).acquisitionId!;
+  const ebook = repo.jobs.admit({kind:"book",bookId:id,formats:["ebook"],reason:"recovery"}).primary!.acquisition.id;
+  db.run("UPDATE lifecycle_acquisitions SET reason=? WHERE id=?", [reason,audio]);
   db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES ('unrelated:1','discovery','open','then')");
   const saved = (db:Database) => db.query("SELECT * FROM lifecycle_acquisitions ORDER BY id").all();
   const before = saved(db);
   using worker = openDatabase(f.file);
-  const {jobs} = testStores(worker);
-  const job = jobs.getJob(audio)!;
-  expect(() => jobs.assertBookReservation(job)).toThrow("Book search no longer matches its reservation");
-  expect(() => jobs.acquisitionScope(job)).toThrow("Invalid acquisition reason");
-  expect(jobs.acquisitionScope(jobs.getJob(ebook)!).action).toBe("recovery");
+  expect(() => acquisitionFamily(worker,audio,repo.jobs.familyIdentities)).toThrow("Incomplete acquisition authorization");
+  expect(() => persistedScope(worker,audio,{})).toThrow("Invalid acquisition reason");
+  expect(persistedScope(worker,ebook,{}).action).toBe("recovery");
   expect(saved(worker)).toEqual(before);
 });
 
@@ -187,42 +193,40 @@ test("restart does not repair unreadable book jobs or redirect their checkpoints
   using f = fixture();
   using db = openDatabase(f.file);
   const {repo, id} = readers(db);
-  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId;
-  const ebook = admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId;
-  db.run("UPDATE jobs SET payload_json='not JSON' WHERE id=?", [audio]);
-  db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify({bookId:id+1,media:["ebook"]}),ebook]);
-  const before = db.query("SELECT * FROM jobs ORDER BY id").all();
+  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId!;
+  const ebook = admitBookFormats(forBookAdmission(repo),id,["ebook"]).acquisitionId!;
+  db.run("UPDATE operations SET input_json='{}' WHERE id=?", ["acquisition:"+audio]);
+  db.run("UPDATE operations SET input_json=? WHERE id=?", [JSON.stringify({acquisitionId:audio}),"acquisition:"+ebook]);
+  const before = db.query("SELECT * FROM operations ORDER BY id").all();
   using worker = openDatabase(f.file);
-  const {jobs} = testStores(worker);
-  const unreadable = jobs.getJob(audio)!;
-  expect(() => jobs.assertBookReservation(unreadable)).toThrow(SyntaxError);
-  expect(() => jobs.acquisitionScope(unreadable)).toThrow(SyntaxError);
-  expect(() => bookCheckpoint(jobs.getJob(ebook)!,null)).toThrow("Book request changed");
-  expect(worker.query("SELECT * FROM jobs ORDER BY id").all()).toEqual(before);
+  expect(()=>testStores(worker)).toThrow("prevent SQLite worker startup");
+  for (const attempt of [audio,ebook])
+    expect(() => repo.operations.claimIndependent(acquisitionWork,"acquisition:"+attempt)).toThrow("Invalid independent operation");
+  expect(()=>admitBookFormats(forBookAdmission(repo),id)).toThrow("Incomplete acquisition authorization");
+  expect(worker.query("SELECT * FROM operations ORDER BY id").all()).toEqual(before);
 });
 
 test("another reader joins the active format after restart and only searches for missing formats", () => {
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id,second } = readers(db);
-  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId;
+  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId!;
   using worker = openDatabase(f.file);
   const next = testStores(worker);
   next.catalog.recordRequest(id,second);
-  const ebook = admitBookFormats(forBookAdmission(next),id).jobId;
-  expect(JSON.parse(next.jobs.getJob(ebook)!.payload_json!).media).toEqual(["ebook"]);
-  expect(admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId).toBe(audio);
-  expect(admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId).toBe(ebook);
-  expect(repo.jobs.listJobsByType("acquire")).toHaveLength(2);
-  next.jobs.markJobCancelled(audio);
+  const both = admitBookFormats(forBookAdmission(next),id);
+  const ebook = both.acquisitionId!;
+  expect(both.acquisitionIds).toEqual([audio,ebook]);
+  expect(persistedScope(worker,ebook,{}).items.map(item=>item.format)).toEqual(["ebook"]);
+  expect(admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId).toBe(audio);
+  expect(admitBookFormats(forBookAdmission(repo),id,["ebook"]).acquisitionId).toBe(ebook);
+  expect(repo.jobs.listJobsByType("acquire")).toEqual([]);
+  cancel(worker,audio);
   expect(repo.jobs.bookReservations(id,["audio"])).toEqual([]);
-  repo.jobs.retryJob(audio);
-  expect(admitBookFormats(forBookAdmission(next),id,["audio"]).jobId).toBe(audio);
-  next.jobs.markJobCancelled(audio);
-  const replacement = admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId;
+  const replacement = admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId;
   expect(replacement).not.toBe(audio);
-  expect(() => next.jobs.retryJob(audio)).toThrow(/already owns/);
-  expect(repo.jobs.getJob(audio)?.status).toBe("cancelled");
+  expect(()=>next.jobs.transaction(()=>scheduleAcquisition(worker,audio))).toThrow("closed acquisition");
+  expect(repo.operations.get("acquisition:"+audio)?.status).toBe("cancelled");
   expect(repo.catalog.deleteBook(id)).toBe(true);
   expect(worker.query("SELECT id FROM lifecycle_acquisitions").all()).toEqual([]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -232,16 +236,16 @@ test.each(["cooldown","retry"])("another reader joins without bypassing an exist
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id,second } = readers(db);
-  const job = admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId;
-  const run = repo.jobs.getJobExecution(job)!.run_id;
-  const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  const attempt = admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId!;
+  const run = "acquisition:"+attempt;
+  const claim = repo.operations.claimIndependent(acquisitionWork,run)!;
   const deadline = Date.now() + 60_000;
   repo.operations.advance(claim,() => reason === "cooldown"
-    ? {to:"waiting",stage:"wait-provider",deadline}
+    ? {to:"waiting",stage:"run",deadline}
     : {to:"retry",reason:"temporary",limit:2,at:deadline});
   const before = repo.operations.get(run);
   repo.catalog.recordRequest(id,second);
-  expect(admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId).toBe(job);
+  expect(admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId).toBe(attempt);
   expect(repo.operations.get(run)).toEqual(before);
 });
 
@@ -249,35 +253,37 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
-  const search = admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId;
-  const job = repo.jobs.getJob(search)!;
-  repo.jobs.assertBookReservation(job);
-  expect(() => repo.jobs.assertBookReservation({ ...job,payload_json:JSON.stringify({ bookId:id,media:["audio"] }) }))
-    .toThrow(/reservation/);
-  const run = repo.jobs.getJobExecution(search)!.run_id;
-  const claim = () => repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  const search = admitBookFormats(forBookAdmission(repo),id,["ebook"]).acquisitionId!;
+  expect(persistedScope(db,search,{}).items.map(item=>item.id)).toEqual(["ebook:"+id]);
+  expect(() => persistedScope(db,search,{workId:"book:"+(id+1)})).toThrow(/mismatched acquisition coverage/i);
+  const run = "acquisition:"+search;
+  const claim = () => repo.operations.claimIndependent(acquisitionWork,run)!;
   const first = claim();
   repo.operations.advance(first,() => ({ to:"retry",reason:"fixture",limit:1,at:Date.now() }));
   expect(repo.jobs.bookReservations(id,["ebook"])).toEqual([]);
-  repo.jobs.retryJob(search);
+  repo.jobs.transaction(()=>scheduleAcquisition(db,search));
   const retry = claim();
+  expect(()=>repo.operations.advance(first,()=>({to:"done"}))).toThrow(/lease/);
   db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE OF status ON lifecycle_acquisitions
     WHEN NEW.status='finished' BEGIN SELECT RAISE(ABORT,'interrupted handoff'); END`);
   const handoff = () => repo.jobs.transaction(() => {
     const transfer = queueBookSelection(forQueueBookSelection(repo),{bookId:id,mediaType:"ebook",parts:[
       {mediaType:"ebook",title:"Atlas",provider:"fixture",infoHash:"a".repeat(40),url:"https://fixture.invalid/atlas"},
     ]});
-    repo.operations.advance(retry,() => ({to:"done"}));
-    return transfer.jobId;
+    repo.operations.advance(retry,() => {
+      new AttemptStore(db).finish(search,new Date().toISOString());
+      return {to:"done"};
+    });
+    return transfer.acquisitionId;
   });
   expect(handoff).toThrow(/interrupted handoff/);
-  expect(repo.jobs.listJobsByType("acquire").map(job => job.id)).toEqual([search]);
+  expect(db.query("SELECT id FROM lifecycle_acquisitions").values()).toEqual([[search]]);
   expect(repo.operations.get(run)?.status).toBe("running");
-  expect(admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId).toBe(search);
+  expect(admitBookFormats(forBookAdmission(repo),id,["ebook"]).acquisitionId).toBe(search);
   db.exec("DROP TRIGGER interrupt");
   const transfer = handoff();
-  expect(repo.jobs.bookReservations(id,["ebook"]).map(row => row.job)).toEqual([transfer]);
-  expect(admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId).toBe(transfer);
+  expect(repo.jobs.bookReservations(id,["ebook"]).map(row => row.acquisition)).toEqual([transfer]);
+  expect(admitBookFormats(forBookAdmission(repo),id,["ebook"]).acquisitionId).toBe(transfer);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -318,80 +324,93 @@ test("offline conversion resumes a lost book add without duplicating either sear
   const operation = next.operations.get(run)!;
   expect(operation.stage).toBe("register");
   expect(JSON.parse(operation.state_json!)).toEqual({v:1,book:id,selection});
-  expect(next.jobs.bookReservations(id,["ebook"])).toEqual([{job:search,items:["ebook"],specific:false}]);
-  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).jobId).toBe(search);
-  expect(next.jobs.getJobExecution(search)!.run_id).toBe(run);
-  expect(admitBookFormats(forBookAdmission(next),id,["audio"]).jobId).toBe(audio);
-  expect(next.jobs.listJobsByType("acquire")).toHaveLength(2);
+  expect(next.jobs.bookReservations(id,["ebook"])).toEqual([{acquisition:"discovery:"+search,items:["ebook"],specific:false}]);
+  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe("discovery:"+search);
+  expect(next.operations.get("acquisition:discovery:"+search)?.input_json).toBe(JSON.stringify({acquisitionId:"discovery:"+search}));
+  expect(admitBookFormats(forBookAdmission(next),id,["audio"]).acquisitionId).toBe("discovery:"+audio);
+  expect(next.jobs.listJobsByType("acquire")).toEqual([]);
 });
 
 test("a checkpointed format is not reserved by its waiting sibling across restart and retry", () => {
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
+  const [audio,ebook] = admitBookFormats(forBookAdmission(repo),id,["audio","ebook"]).acquisitionIds;
+  const run = "acquisition:"+ebook;
+  const initial = repo.operations.claimIndependent(acquisitionWork,run)!;
   const state = {v:1,book:id};
-  const search = repo.jobs.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio","ebook"]}}).id;
-  const run = repo.jobs.getJobExecution(search)!.run_id;
-  const initial = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
-  repo.operations.checkpoint(initial,state,"select");
-  repo.jobs.transaction(() => new AttemptStore(db).handoff("discovery:"+search,["audio:"+id]));
+  repo.operations.checkpoint(initial,state);
+  const finished = repo.operations.claimIndependent(acquisitionWork,"acquisition:"+audio)!;
+  repo.operations.advance(finished,()=>{
+    new AttemptStore(db).finish(audio!,new Date().toISOString());
+    return {to:"done"};
+  });
   repo.operations.advance(initial,() => ({to:"retry",reason:"fixture",limit:3,at:Date.now()}));
   using worker = openDatabase(f.file);
   const next = testStores(worker);
-  const claim = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  const claim = next.operations.claimIndependent(acquisitionWork,run)!;
   expect(JSON.parse(claim.state_json!)).toEqual(state);
   expect(next.jobs.bookReservations(id,["audio"])).toEqual([]);
-  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).jobId).toBe(search);
-  const replacement = admitBookFormats(forBookAdmission(next),id,["audio"]).jobId;
-  expect(replacement).not.toBe(search);
+  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe(ebook);
+  const replacement = admitBookFormats(forBookAdmission(next),id,["audio"]).acquisitionId!;
+  expect(replacement).not.toBe(audio);
   next.operations.advance(claim,() => ({to:"retry",reason:"fixture",limit:1,at:Date.now()}));
-  next.jobs.retryJob(search);
-  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).jobId).toBe(search);
-  const retry = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
-  next.jobs.assertBookReservation(next.jobs.getJob(search)!);
-  next.operations.checkpoint(retry,{...state,completed:true},"select");
-  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).jobId).toBe(search);
-  next.jobs.markJobCancelled(search);
+  next.jobs.transaction(()=>scheduleAcquisition(worker,ebook!));
+  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe(ebook);
+  const retry = next.operations.claimIndependent(acquisitionWork,run)!;
+  expect(persistedScope(worker,ebook!,{}).items.map(item=>item.format)).toEqual(["ebook"]);
+  next.operations.checkpoint(retry,{...state,completed:true});
+  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe(ebook);
+  cancel(worker,ebook!);
   expect(next.jobs.bookReservations(id,["ebook"])).toEqual([]);
-  expect(() => next.jobs.retryJob(search)).toThrow(/already owns/);
-  expect(next.jobs.getJob(search)?.status).toBe("cancelled");
+  expect(()=>next.jobs.transaction(()=>scheduleAcquisition(worker,ebook!))).toThrow("closed acquisition");
+  expect(next.operations.get(run)?.status).toBe("cancelled");
+  expect(next.jobs.bookReservations(id,["audio"]).map(row=>row.acquisition)).toEqual([replacement]);
 });
 
 test("manual selection retries reserve the format and exclude a competing search retry", () => {
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
-  const search = admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId;
-  repo.jobs.markJobCancelled(search);
-  const {jobId:selection} = queueBookSelection(forQueueBookSelection(repo),{bookId:id,mediaType:"audio",parts:[
+  const search = admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId!;
+  cancel(db,search);
+  const choose = () => queueBookSelection(forQueueBookSelection(repo),{bookId:id,mediaType:"audio",parts:[
     {mediaType:"audio",title:"Atlas",provider:"fixture",infoHash:"a".repeat(40),url:"https://fixture.invalid/atlas"},
-  ]});
-  repo.jobs.markJobCancelled(selection);
-  repo.jobs.retryJob(selection);
-  expect(admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId).toBe(selection);
-  expect(() => repo.jobs.retryJob(search)).toThrow(/already owns/);
-  expect(repo.jobs.getJob(search)?.status).toBe("cancelled");
-  repo.jobs.markJobCancelled(selection);
-  repo.jobs.retryJob(search);
-  expect(() => repo.jobs.retryJob(selection)).toThrow(/already owns/);
-  expect(repo.jobs.getJob(selection)?.status).toBe("cancelled");
+  ]}).acquisitionId;
+  const first = choose();
+  cancel(db,first);
+  const selection = choose();
+  expect(selection).not.toBe(first);
+  expect(choose()).toBe(selection);
+  expect(admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId).toBe(selection);
+  expect(()=>repo.jobs.transaction(()=>scheduleAcquisition(db,search))).toThrow("closed acquisition");
+  expect(repo.operations.get("acquisition:"+search)?.status).toBe("cancelled");
+  cancel(db,selection);
+  expect(admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId).not.toBe(selection);
+  expect(()=>repo.jobs.transaction(()=>scheduleAcquisition(db,selection))).toThrow("closed acquisition");
+  expect(repo.operations.get("acquisition:"+selection)?.status).toBe("cancelled");
 });
 
 test("neither a limited feed batch nor operator exclusions replace a full search", () => {
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
-  const feed = repo.jobs.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio"],feedCandidateIds:[11]}});
-  const directed = admitBookFormats(forBookAdmission(repo),id,["ebook"],{rejectedGuids:["excluded"]}).jobId;
-  const full = admitBookFormats(forBookAdmission(repo),id).jobId;
-  expect(full).not.toBe(feed.id);
-  expect(full).not.toBe(directed);
-  const ebook = admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId;
-  expect(ebook).not.toBe(directed);
-  expect(ebook).not.toBe(full);
-  expect(JSON.parse(repo.jobs.getJob(full)!.payload_json!).media).toEqual(["audio"]);
-  expect(JSON.parse(repo.jobs.getJob(ebook)!.payload_json!).media).toEqual(["ebook"]);
-  expect(admitBookFormats(forBookAdmission(repo),id).jobId).toBe(full);
+  const directed = admitBookFormats(forBookAdmission(repo),id,["ebook"],{rejectedGuids:["excluded"]}).acquisitionId;
+  const full = admitBookFormats(forBookAdmission(repo),id);
+  const audio = full.acquisitionId!;
+  expect(full.acquisitionIds).toHaveLength(2);
+  expect(full.acquisitionIds).not.toContain(directed);
+  const ebook = admitBookFormats(forBookAdmission(repo),id,["ebook"]).acquisitionId!;
+  expect(ebook).not.toBe(audio);
+  expect(persistedScope(db,audio,{}).items.map(m=>m.format)).toEqual(["audio"]);
+  expect(persistedScope(db,ebook,{}).items.map(m=>m.format)).toEqual(["ebook"]);
+  // A delivery can signal only the existing owner. It cannot narrow the
+  // admitted search to one page or attach it to an operator's exclusions.
+  const before = repo.operations.get("acquisition:"+ebook)!;
+  const feed = repo.jobs.admit({kind:"book",bookId:id,formats:["ebook"],signal:true});
+  expect(feed.primary).toEqual({acquisition:{id:ebook},shared:true});
+  expect(repo.operations.get("acquisition:"+ebook)!.wake_seq).toBe(before.wake_seq+1);
+  expect(admitBookFormats(forBookAdmission(repo),id).acquisitionIds).toEqual(full.acquisitionIds);
 });
 
 test("offline conversion preserves search identity and keeps specific performances separate", () => {
@@ -401,11 +420,11 @@ test("offline conversion preserves search identity and keeps specific performanc
   using worker = openDatabase(f.file);
   const db = worker;
   const next = testStores(worker);
-  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).jobId).toBe(ebook);
-  expect(next.jobs.bookReservations(id,["audio"])).toEqual([{job:specific.id,items:["audio"],specific:true}]);
-  const audio = admitBookFormats(forBookAdmission(next),id,["audio"]).jobId;
-  expect(audio).not.toBe(specific.id);
-  expect(audio).not.toBe(cancelled);
+  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe("discovery:"+ebook);
+  expect(next.jobs.bookReservations(id,["audio"])).toEqual([{acquisition:"discovery:"+specific.id,items:["audio"],specific:true}]);
+  const audio = admitBookFormats(forBookAdmission(next),id,["audio"]).acquisitionId;
+  expect(audio).not.toBe("discovery:"+specific.id);
+  expect(audio).not.toBe("discovery:"+cancelled);
   expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id=?").values("discovery:" + cancelled)).toEqual([["cancelled"]]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });

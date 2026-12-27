@@ -42,7 +42,7 @@ async function setup() {
     return ctx(token).execute(router.routes[method] as RpcMethodDefinition, input);
   }
   function count(table: string) { return (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n; }
-  const outbox = () => db.query("SELECT * FROM job_executions").all();
+  const outbox = () => db.query("SELECT * FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:tv:%'").all();
   const refreshJobs = new Set<number>();
   const otherExecutions = () => db.query<{ job_id: number }, []>("SELECT job_id FROM job_executions")
     .all().filter(row => !refreshJobs.has(row.job_id));
@@ -428,11 +428,11 @@ test("legacy season-zero requests remain readable and cover their existing speci
 test("native outbox failure atomically rolls back catalog identity, requests, retention and jobs", async () => {
   const s = await setup();
   try {
-    s.db.exec(`CREATE TRIGGER fail_native_tv_outbox BEFORE INSERT ON job_executions
-      WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
+    s.db.exec(`CREATE TRIGGER fail_native_tv_outbox BEFORE INSERT ON operations
+      WHEN NEW.kind='acquisition' AND NEW.id LIKE 'acquisition:tv:%'
       BEGIN SELECT RAISE(ABORT,'injected native TV outbox failure'); END`);
     await expect(s.call("request", { tmdbId: 70, seasonNumbers: [1] })).rejects.toThrow("outbox failure");
-    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "lifecycle_requests", "lifecycle_request_items", "tv_target_keys", "lifecycle_acquisitions", "retention_resources", "jobs", "job_executions"])
+    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "lifecycle_requests", "lifecycle_request_items", "tv_target_keys", "lifecycle_acquisitions", "retention_resources", "jobs", "job_executions", "operations"])
       expect(s.count(table)).toBe(0);
     s.db.exec("DROP TRIGGER fail_native_tv_outbox");
     await s.call("request", { tmdbId: 70, seasonNumbers: [1] });
@@ -466,9 +466,10 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     expect((await rpc("myRequest", { requestId: 99999 })).error.code).toBe(-32003);
     s.db.query("UPDATE lifecycle_requests SET created_at='2020-01-01T00:00:00.000Z' WHERE id='tv:' || ?").run(first.requestId);
     expect((await rpc("withdraw", { requestId: first.requestId })).result.request.withdrawn).toBe(true);
-    expect(s.repo.jobs.getJobStatus(first.acquisitions[0].jobId) === "cancelled").toBe(true);
-    expect(s.db.query("SELECT * FROM job_executions JOIN operations ON operations.id=run_id WHERE status='cancelled' AND job_id=?").all(first.acquisitions[0].jobId)).toHaveLength(1);
-    expect(s.repo.jobs.getJob(second.acquisitions[0].jobId)!.status).toBe("queued");
+    const firstRun = "acquisition:tv:" + first.acquisitions[0].id;
+    expect(s.repo.operations.get(firstRun)?.status).toBe("cancelled");
+    expect(s.db.query("SELECT * FROM operations WHERE status='cancelled' AND id=?").all(firstRun)).toHaveLength(1);
+    expect(s.repo.operations.get("acquisition:tv:" + second.acquisitions[0].id)?.status).toBe("ready");
     expect(s.repo.tv.activeRequestCount(first.targetId)).toBe(1);
     expect(s.count("tv_episodes")).toBe(5);
     expect(s.repo.retention.get({ namespace: "tv-target", id: String(first.targetId) })?.desiredPresence).toBe("present");
@@ -478,7 +479,7 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     const restored = (await s.call("request", { tmdbId: 70, seasonNumbers: [1] }) as any).request;
     expect(Date.parse(s.repo.tv.requestById(first.requestId)!.created_at)).toBeGreaterThanOrEqual(before);
     expect(restored.requestId).toBe(first.requestId); expect(restored.withdrawn).toBe(false);
-    expect(restored.acquisitions[0].jobId).not.toBe(first.acquisitions[0].jobId);
+    expect(restored.acquisitions[0].id).not.toBe(first.acquisitions[0].id);
   } finally { await s.close(); }
 });
 

@@ -43,9 +43,7 @@ async function setup() {
   const instance = seerrInstance(settings.movies.seerr.url);
   async function poll(jobId: number, context = ctx) {
     // These tests observe fanout, not the separately scheduled acquisitions.
-    for (const job of repo.jobs.listJobsByType("movie_acquire")) {
-      if (job.status === "queued") setJob(repo.jobs, job.id, { next_run_at: new Date(Date.now() + 60_000).toISOString() });
-    }
+    db.run("UPDATE operations SET due_ms=? WHERE kind='acquisition' AND id LIKE 'acquisition:movie:%' AND status IN ('ready','waiting')", [Date.now()+60_000]);
     await tickJob(context, jobId);
     expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
   }
@@ -99,7 +97,8 @@ test("Seerr activation never backfills history; later approvals of new pending r
     ]);
     expect(s.count("movie_request_keys")).toBe(1);
     expect(s.count("movie_attempt_keys")).toBe(1);
-    expect(s.repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
+    expect(s.repo.jobs.listJobsByType("movie_acquire")).toHaveLength(0);
+    expect(s.db.query("SELECT id FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:movie:%'").all()).toHaveLength(1);
     expect(s.feed.calls.movies).toHaveLength(1);
     const user = s.repo.identity.listUsers()[0]!;
     expect(user).toMatchObject({
@@ -194,7 +193,7 @@ test("failed job creation rolls back principal, origin, native request, acquisit
     await s.sync();
     s.feed.records.set(101, seerrRequest(101));
     s.db.exec(
-      "CREATE TRIGGER fail_movie_job BEFORE INSERT ON jobs WHEN NEW.type='movie_acquire' BEGIN SELECT RAISE(ABORT,'injected crash before job'); END",
+      "CREATE TRIGGER fail_movie_job BEFORE INSERT ON operations WHEN NEW.kind='acquisition' AND NEW.id LIKE 'acquisition:movie:%' BEGIN SELECT RAISE(ABORT,'injected crash before job'); END",
     );
     await expect(s.sync()).rejects.toThrow("injected crash");
     for (const table of [

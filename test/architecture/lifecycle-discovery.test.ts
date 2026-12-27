@@ -90,25 +90,28 @@ async function setup(f: Awaited<ReturnType<typeof fixture>>, { includeFuture = f
     i.payload_json->>'$.title' AS title,i.payload_json->>'$.provider' AS provider
     FROM release_inbox i ORDER BY i.id`).all() as {id:number;endpoint:string;seen:string;title:string;provider:string}[];
   const notices = () => sql("SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:pending:%'");
-  const actions = () => sql(`SELECT job_id,generation,turn,at,event->>'$.kind',
-    decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events ORDER BY job_id,generation,turn`);
+  const actions = () => sql(`SELECT acquisition_id,event_id,turn,at,event->>'$.kind',
+    decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events ORDER BY acquisition_id,turn`);
   const origins = () => sql(`SELECT l.value->>'$.title',l.value->>'$.id',p.value->>'$.transport',
     p.value->>'$.entry',p.value->>'$.endpoint',p.value->>'$.firstSeenAt'
     FROM lifecycle_engine_events e JOIN json_each(e.facts,'$.listings') l
-    JOIN json_each(l.value,'$.foundBy') p WHERE e.job_id IS NOT NULL AND p.value->>'$.via'='feed'`);
-  const jobs = () => sql(`SELECT j.id,j.type,o.status,o.due_ms FROM jobs j JOIN job_executions e ON e.job_id=j.id
-    JOIN operations o ON o.id=e.run_id ORDER BY j.id`);
+    JOIN json_each(l.value,'$.foundBy') p WHERE e.acquisition_id IS NOT NULL AND p.value->>'$.via'='feed'`);
+  const operations = () => sql(`SELECT j.id,j.type,o.status,o.due_ms FROM jobs j JOIN job_executions e ON e.job_id=j.id
+    JOIN operations o ON o.id=e.run_id
+    UNION ALL
+    SELECT a.id,o.kind,o.status,o.due_ms FROM lifecycle_acquisitions a JOIN operations o ON o.id='acquisition:' || a.id
+    ORDER BY 1`);
   if (!holdSearch) await start(root)();
   expect(count("search")).toBe(holdSearch ? 0 : 1);
   expect(count("add-request")).toBe(adjacent ? 1 : 0);
-  const waiting = jobs().filter(r => r[1] === "tv_acquire");
+  const waiting = operations().filter(r => r[1] === "acquisition");
   expect(waiting).toHaveLength(1);
   if (!holdSearch) {
     expect(waiting[0]![2]).toBe("waiting");
     expect(Number(waiting[0]![3])).toBeGreaterThan(origin + 1000);
   }
   expect((await view()).availableEpisodes).toBe(0);
-  return { rpc, push, view, sql, inbox, notices, actions, origins, jobs, count, waiting: waiting[0]! };
+  return { rpc, push, view, sql, inbox, notices, actions, origins, operations, count, waiting: waiting[0]! };
 }
 
 async function save(f: Awaited<ReturnType<typeof fixture>>, name: string, observations: object) {
@@ -118,7 +121,7 @@ async function save(f: Awaited<ReturnType<typeof fixture>>, name: string, observ
   await mkdir(target, { recursive: true });
   await writeFile(join(target, "observations.json"), JSON.stringify({ ...observations, replay }, null, 2));
   await copyFile(join(f.root, "external.jsonl"), join(target, "external.jsonl"));
-  const turns = f.db.query(`SELECT id,event_id,job_id,generation,turn,at,event,state,facts,decision
+  const turns = f.db.query(`SELECT id,event_id,acquisition_id,turn,at,event,state,facts,decision
     FROM lifecycle_engine_events ORDER BY id`).all();
   await writeFile(join(target, "journal.json"), JSON.stringify(turns, null, 2));
 }
@@ -152,7 +155,7 @@ for (const intake of ["push", "rss"] as const) test("S02." + intake + " reaches 
       const pid = await start(root, "crash")();
       beforeRestart = calls(root);
       expect(beforeRestart.filter(c => c.kind === "accepted").map(c => [c.pid, c.subject])).toEqual([[pid, hash]]);
-      expect(app.jobs().find(r => r[0] === sync.jobId)?.[2]).toBe("running");
+      expect(app.operations().find(r => r[0] === sync.jobId)?.[2]).toBe("running");
       expect(app.count("indexer-released")).toBe(0);
       expect(app.count("rss-page")).toBe(1);
       expect(app.count("search")).toBe(1);
@@ -160,7 +163,7 @@ for (const intake of ["push", "rss"] as const) test("S02." + intake + " reaches 
       expect(app.notices()).toHaveLength(0);
       expect(app.sql("SELECT item_id FROM lifecycle_publications WHERE status='active'")).toEqual([]);
     } catch (error) {
-      console.error(intake, { jobs: app.jobs(), actions: app.actions(), calls: calls(root), inbox: app.inbox() });
+      console.error(intake, { operations: app.operations(), actions: app.actions(), calls: calls(root), inbox: app.inbox() });
       throw error;
     } finally {
       await writeFile(join(root, "release-indexer"), "continue");
@@ -184,11 +187,11 @@ for (const intake of ["push", "rss"] as const) test("S02." + intake + " reaches 
       const unresolved = app.sql(`SELECT l.value->>'$.listing',json_array_length(l.value,'$.prospects'),
         l.value->>'$.unresolved[0].reason' FROM lifecycle_engine_events e
         JOIN json_each(coalesce(e.event->'$.reading.results',e.event->'$.receipt.result.value.results')) l
-        WHERE e.job_id IS NOT NULL AND l.value->>'$.unresolved[0].reason' IS NOT NULL`);
+        WHERE e.acquisition_id IS NOT NULL AND l.value->>'$.unresolved[0].reason' IS NOT NULL`);
       expect(unresolved).toEqual([[ambiguousOrigins[0]![1], 0, "missing-evidence"]]);
     } else expect(ambiguousOrigins).toEqual([]);
-    expect(app.sql("SELECT facts->>'$.policy.assistance.mode' FROM lifecycle_engine_events WHERE job_id IS NOT NULL AND turn=0")).toEqual([["off"]]);
-    const deliveries = app.sql("SELECT job_id,release_id,source_job_id FROM lifecycle_engine_deliveries");
+    expect(app.sql("SELECT facts->>'$.policy.assistance.mode' FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL AND turn=0")).toEqual([["off"]]);
+    const deliveries = app.sql("SELECT acquisition_id,release_id,source_job_id FROM lifecycle_engine_deliveries");
     expect(deliveries.some(d => d[0] === app.waiting[0] && d[1] === original.id)).toBe(true);
     expect(app.actions().some(r => r[0] === app.waiting[0] && r[4] === "batch")).toBe(true);
     // Advance past the lost worker's lease, well before the scheduled retry.
@@ -215,8 +218,8 @@ for (const intake of ["push", "rss"] as const) test("S02." + intake + " reaches 
     expect(app.count("add-request")).toBe(1);
     expect(app.count("accepted")).toBe(1);
     expect(app.count("model")).toBe(0);
-    expect(app.jobs().every(row => row[2] === "done")).toBe(true);
-    expect(app.jobs().filter(row => row[1] === "tv_feed_match")).toHaveLength(intake === "push" ? 3 : 2);
+    expect(app.operations().every(row => row[2] === "done")).toBe(true);
+    expect(app.operations().filter(row => row[1] === "tv_feed_match")).toHaveLength(intake === "push" ? 3 : 2);
     expect(app.notices()).toHaveLength(1);
     expect(active()).toEqual(published);
     expect((await app.view()).availableEpisodes).toBe(1);
@@ -229,7 +232,7 @@ for (const intake of ["push", "rss"] as const) test("S02." + intake + " reaches 
     expect(times.clockAdvanceMs).toBe(0);
     console.log("S02." + intake, times);
     await save(f, "S02." + intake, { origin, times, waiting: app.waiting, beforeRestart, registrations, published,
-      deliveries, origins: app.origins(), inbox: app.inbox(), actions: app.actions(), jobs: app.jobs(),
+      deliveries, origins: app.origins(), inbox: app.inbox(), actions: app.actions(), operations: app.operations(),
       notices: app.notices(), modelCalls: app.count("model") });
   } finally { setSystemTime(); }
 }, 40_000);
@@ -245,7 +248,7 @@ test("an unaired sibling cannot consume the waiting episode's RSS opportunity", 
     await app.rpc("indexerFeeds.sync");
     await start(f.root)();
     expect(app.inbox().map(r => r.title)).toEqual([sibling.title]);
-    expect(app.jobs().filter(row => row[1] === "tv_feed_match").map(row => row[2])).toEqual(["done"]);
+    expect(app.operations().filter(row => row[1] === "tv_feed_match").map(row => row[2])).toEqual(["done"]);
     expect(app.sql("SELECT * FROM lifecycle_engine_deliveries")).toEqual([]);
     expect(app.count("file-list")).toBe(0);
     expect(app.count("add-request")).toBe(0);
@@ -253,7 +256,7 @@ test("an unaired sibling cannot consume the waiting episode's RSS opportunity", 
     expect(app.notices()).toHaveLength(0);
     expect(offline).not.toHaveBeenCalled();
     expect((await app.view()).availableEpisodes).toBe(0);
-    await save(f, "S02.unaired", { inbox: app.inbox(), jobs: app.jobs(), actions: app.actions(), notices: app.notices() });
+    await save(f, "S02.unaired", { inbox: app.inbox(), operations: app.operations(), actions: app.actions(), notices: app.notices() });
   } finally { setSystemTime(); }
 }, 25_000);
 
@@ -273,13 +276,13 @@ test("a push wakes the same acquisition while the worker's title search is still
     };
     try {
       await wait("search-blocked");
-      expect(app.jobs().find(row => row[0] === app.waiting[0])?.[2]).toBe("running");
+      expect(app.operations().find(row => row[0] === app.waiting[0])?.[2]).toBe("running");
       await app.push(clear);
       await writeFile(join(root, "match-push"), "ready");
       await wait("accepted");
       expect(app.count("search-released")).toBe(0);
     } catch (error) {
-      console.error({ calls: calls(root), jobs: app.jobs(), actions: app.actions() });
+      console.error({ calls: calls(root), operations: app.operations(), actions: app.actions() });
       throw error;
     } finally {
       await writeFile(join(root, "match-push"), "ready");
@@ -295,13 +298,13 @@ test("a push wakes the same acquisition while the worker's title search is still
     expect(flow.find(c => c.kind === "accepted")?.subject).toBe(sourceRow(root, clear).infoHash!);
     expect(app.count("search")).toBe(1);
     expect(app.count("model")).toBe(0);
-    expect(app.sql("SELECT DISTINCT job_id FROM lifecycle_engine_events WHERE job_id IS NOT NULL")).toEqual([[app.waiting[0]!]]);
-    expect(app.sql("SELECT job_id FROM lifecycle_engine_deliveries")).toEqual([[app.waiting[0]!]]);
-    expect(app.jobs().every(row => row[2] === "done")).toBe(true);
+    expect(app.sql("SELECT DISTINCT acquisition_id FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL")).toEqual([[app.waiting[0]!]]);
+    expect(app.sql("SELECT acquisition_id FROM lifecycle_engine_deliveries")).toEqual([[app.waiting[0]!]]);
+    expect(app.operations().every(row => row[2] === "done")).toBe(true);
     expect(app.notices()).toHaveLength(1);
     expect((await app.view()).availableEpisodes).toBe(1);
     expect(offline).not.toHaveBeenCalled();
-    await save(f, "S02.search", { flow, jobs: app.jobs(), origins: app.origins(), actions: app.actions(), notices: app.notices() });
+    await save(f, "S02.search", { flow, operations: app.operations(), origins: app.origins(), actions: app.actions(), notices: app.notices() });
   } finally { setSystemTime(); }
 }, 35_000);
 
@@ -326,12 +329,12 @@ for (const via of ["push", "rss"] as const) test("a new episode starts via " + v
       await app.rpc("indexerFeeds.sync");
     }
     await start(root)();
-    const pending = app.jobs();
+    const pending = app.operations();
     try {
       expect(observed("accepted")).toEqual(hashes);
       expect(calls(root).filter(c => c.kind === "accepted")[1]!.clockMs).toBe(origin + 1000);
       expect(app.count("completed-client")).toBe(0);
-      expect(pending.filter(r => r[1] === "tv_acquire")).toEqual([app.waiting]);
+      expect(pending.filter(r => r[1] === "acquisition")).toEqual([app.waiting]);
       expect(app.actions().some(r => r[5] === "observe-transfer")).toBe(false);
       expect(app.count("search")).toBe(1);
       expect(app.notices()).toHaveLength(0);
@@ -348,11 +351,11 @@ for (const via of ["push", "rss"] as const) test("a new episode starts via " + v
     expect(observed("add-request")).toEqual(hashes);
     expect(app.count("model")).toBe(0);
     expect(app.count("search")).toBe(1);
-    expect(app.jobs().every(row => row[2] === "done")).toBe(true);
+    expect(app.operations().every(row => row[2] === "done")).toBe(true);
     const versions = app.sql("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active'");
     expect(versions).toHaveLength(2);
     expect(offline).not.toHaveBeenCalled();
-    await save(f, "S02.adjacent-" + via, { pending, due, accepted: observed("accepted"), versions, jobs: app.jobs(),
+    await save(f, "S02.adjacent-" + via, { pending, due, accepted: observed("accepted"), versions, operations: app.operations(),
       actions: app.actions(), origins: app.origins(), notices: app.notices() });
   } finally { setSystemTime(); }
 }, 35_000);

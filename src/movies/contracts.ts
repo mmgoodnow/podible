@@ -10,7 +10,7 @@ export const movieRequestViewSchema = z.object({
   available: z.boolean(),
   upgrading: z.boolean(),
   stage: z.enum(movieStages).nullable(),
-  job: z
+  acquisition: z
     .object({
       id: z.number(),
       status: z.enum(["queued", "running", "succeeded", "failed", "cancelled"]),

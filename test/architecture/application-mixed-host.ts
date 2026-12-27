@@ -112,6 +112,7 @@ function connect(f: Awaited<ReturnType<typeof fixture>>, external: ReturnType<ty
     const app = external.start();
     return { ...app, first: session(app.handler, first.token, second.username),
       second: session(app.handler, second.token, first.username),
+      acquisition: (id: string) => app.repo.operations.get("acquisition:" + id)!,
       operation: (job: number) => app.repo.operations.get(app.repo.jobs.getJobExecution(job)!.run_id)! };
   }
   let app = start();

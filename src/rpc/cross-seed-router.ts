@@ -33,7 +33,7 @@ export const crossSeedRouter = defineRouter({
       commandHash: z.string(),
       evidence: z.object({ source: z.object({ id: z.number() }).passthrough() }).passthrough(),
       replacements: z.array(z.object({
-        targetId: z.number(), acquisitionId: z.number(), jobId: z.number(), shared: z.boolean(),
+        targetId: z.number(), acquisitionId: z.number(), shared: z.boolean(),
       })),
       idempotent: z.boolean(),
     })

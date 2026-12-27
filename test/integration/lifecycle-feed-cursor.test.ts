@@ -45,13 +45,16 @@ test("A wanted release on page one reaches a new owner before a later page fails
   expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(0);
   initial = false;
   const delayed = sync();
+  let acquisitionId: string;
   try {
     await Promise.race([blocked.promise, delayed.then(() => { throw Error("Did not fetch page two"); })]);
     expect(repo.releaseInbox.feed(endpoint)!.head_key).toBe(before.head_key);
     expect(await tick()).toBe(true);
-    const jobs = repo.jobs.listJobsByType("movie_acquire");
-    expect(jobs).toHaveLength(1);
-    expect(pendingFeed(db, jobs[0]!.id, 0)).toMatchObject([{ title, endpoint, via: "rss" }]);
+    expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(0);
+    const acquisitions = db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all();
+    expect(acquisitions).toHaveLength(1);
+    acquisitionId = acquisitions[0]!.id;
+    expect(pendingFeed(db, acquisitionId)).toMatchObject([{ title, endpoint, via: "rss" }]);
   } finally {
     resume.resolve();
     await delayed;
@@ -61,9 +64,8 @@ test("A wanted release on page one reaches a new owner before a later page fails
   expect(after.last_success_at).toBe(before.last_success_at);
   expect(after.retry_at).toBeString();
   await f.reopen();
-  const jobs = f.repo.jobs.listJobsByType("movie_acquire");
-  expect(jobs).toHaveLength(1);
-  expect(pendingFeed(f.db, jobs[0]!.id, 0)).toMatchObject([{ title, endpoint, via: "rss" }]);
+  expect(f.repo.jobs.listJobsByType("movie_acquire")).toHaveLength(0);
+  expect(pendingFeed(f.db, acquisitionId)).toMatchObject([{ title, endpoint, via: "rss" }]);
 }, 10_000);
 
 test("Live polling shares an indexer cooldown across formats while another endpoint stays available", async () => {
@@ -116,11 +118,12 @@ test("A scoped performance without a supported owner cannot broaden the base rec
   const item = "audio:" + id;
   expect(db.query(`SELECT c.value->>'$.item', c.value->>'$.reason'
     FROM lifecycle_engine_events d, json_each(d.decision,'$.changes') c
-    WHERE d.job_id IS NULL AND c.value->>'$.kind'='assign'`).values()).toEqual([[item,"initial"]]);
+    WHERE d.acquisition_id IS NULL AND c.value->>'$.kind'='assign'`).values()).toEqual([[item,"initial"]]);
   expect(db.query(`SELECT r.value->>'$.subject', r.value->>'$.reason'
     FROM lifecycle_engine_events d, json_each(d.decision,'$.reasons') r
-    WHERE d.job_id IS NULL AND r.value->>'$.reason'='ineligible'`).values())
+    WHERE d.acquisition_id IS NULL AND r.value->>'$.reason'='ineligible'`).values())
     .toEqual([[item + ":dramatized", "ineligible"]]);
   expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE reserved=1").values()).toEqual([[item]]);
-  expect(repo.jobs.listJobsByType("acquire")).toHaveLength(1);
+  expect(repo.jobs.listJobsByType("acquire")).toHaveLength(0);
+  expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all()).toHaveLength(1);
 });

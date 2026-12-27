@@ -190,7 +190,36 @@ export type Wake = {
      | "no-progress" | "publication-poll" | "seed-commitment" | "retention"
 }
 export type Input = { id: Id, at: Instant, event: Event }
+// A reservation spans items and survives changes of executor. The worker
+// reporting a request supplies a bounded ownership snapshot, including other
+// items held by a shared pack. It cannot select the items to start or resume.
+export type ReservationRequest = {
+  work: Id
+  signal?: true
+  reason: "initial" | "recovery" | "upgrade"
+  intent: "ensure" | "attempt"
+  members: readonly {
+    id: Id, active: Id | null, eligibleAt?: Instant | null, group?: Id
+    eligibility?: "eligible" | "ineligible" | "needs-verification"
+  }[]
+  owners: readonly {
+    id: Id, items: readonly Id[], footprint: readonly Id[]
+    state: "live" | "failed" | "complete" | "cancelled" | "archived"
+    outstanding: boolean
+  }[]
+  search?: Id
+  prior?: Id
+  limit?: number
+}
+export type Allocation = {
+  work: Id, reason: ReservationRequest["reason"]
+  satisfied: readonly Id[], deferred: readonly Id[], joined: readonly Id[]
+  resume: readonly { id: Id, action: "wake" | "retry" | "restart" }[]
+  release: readonly { id: Id, items: readonly Id[], finish: boolean }[]
+  start: readonly (readonly Id[])[]
+}
 export type Event =
+  | { kind: "reserve-items", request: ReservationRequest }
   | { kind: "arrived", page: Page }
   | ({ kind: "view-observed" } & ViewObservation)
   | { kind: "requested" | "withdrawn", demand: Demand }
@@ -205,6 +234,7 @@ export type Event =
   | { kind: "receipt", receipt: Receipt }
   | { kind: "due", wake: Wake }
 export type Reason =
+  | "satisfied" | "joined" | "reserved"
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"
   | "repair" | "repaired"
   | "awaiting-evidence" | "ambiguous" | "conflict" | "excluded" | "gap" | "open-end"
@@ -213,6 +243,7 @@ export type Reason =
   | "unverified" | "not-better" | "defect" | "protected" | "exhausted" | "cancelled"
 
 export interface Facts {
+  allocation?: Allocation
   guards: Some<Guard>
   catalog: CatalogIndex | null
   policy: Policy | null
@@ -249,6 +280,7 @@ export interface Slice extends Facts {
   policy: Policy
 }
 export type Change =
+  | { kind: "admit", allocation: Allocation }
   | { kind: "save-page", page: Page }
   | { kind: "record-view", view: ViewObservation }
   | ({ kind: "assign" } & Assignment)

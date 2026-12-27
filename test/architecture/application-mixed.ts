@@ -10,7 +10,7 @@ import { album, itemIds, offer, tracks, workId } from "../fixtures/album";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { type Mixed, novel, pdf, withMixed } from "./application-mixed-host";
 
-type Claim = { requestId: string; jobId: number };
+type Claim = { requestId: string; acquisitionId: string };
 const film = { tmdbId: fixtureMovie.tmdbId };
 const opening = tracks[0]!.id, encore = tracks[1]!.id;
 const source = offer("original").transfer;
@@ -18,7 +18,7 @@ const source = offer("original").transfer;
 async function requestAll(f: Mixed) {
   const { first, second, repo } = f.app;
   const [book, { request: movie }, { request: tv }, disc] = await Promise.all([
-    first<{ book: { id: number }; acquisition_job_ids: number[] }>("library.create", { openLibraryKey: novel.openLibraryKey }),
+    first<{ book: { id: number }; acquisition_ids: string[] }>("library.create", { openLibraryKey: novel.openLibraryKey }),
     first<{ request: MovieRequestView }>("movies.request", film),
     second<{ request: RequestView }>("tv.request", { tmdbId: 70, seasonNumbers: [1] }),
     first<Claim>("items.request", album),
@@ -28,15 +28,16 @@ async function requestAll(f: Mixed) {
     second<Claim>("items.request", { ...album, catalogId: "single" }),
   ]);
   expect(movie).toMatchObject({ state: "queued", available: false });
-  expect(movie.job?.id).toBeNumber();
+  expect(movie.acquisition?.id).toBeNumber();
   expect(joined.id).not.toBe(movie.id);
-  expect(joined.job!.id).toBe(movie.job!.id);
+  expect(joined.acquisition!.id).toBe(movie.acquisition!.id);
   expect(single.requestId).not.toBe(disc.requestId);
-  expect(single.jobId).toBe(disc.jobId);
+  expect(disc.acquisitionId).toBeString();
+  expect(single.acquisitionId).toBe(disc.acquisitionId);
   const episodes = repo.tv.requestedEpisodes(tv.requestId);
   expect(episodes.map(ep => ep.key)).toEqual(["tvdb:7001", "tvdb:7002", "tvdb:7003"]);
   expect(f.app.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
-  return { bookId: book.book.id, bookJobs: book.acquisition_job_ids, movie, tv, disc, joined, single, episodes };
+  return { bookId: book.book.id, bookAcquisitions: book.acquisition_ids, movie, tv, disc, joined, single, episodes };
 }
 type Requests = Awaited<ReturnType<typeof requestAll>>;
 
@@ -118,7 +119,7 @@ async function checkBook(f: Mixed, r: Requests) {
   expect(f.books.adds).toEqual([f.infoHash]);
   expect(f.books.resumes).toEqual([f.infoHash]);
   expect(f.books.controls).toEqual([]);
-  for (const job of r.bookJobs) expect(f.app.operation(job).status).toBe("done");
+  for (const id of r.bookAcquisitions) expect(f.app.acquisition(id).status).toBe("done");
 }
 
 async function checkVideo(f: Mixed, r: Requests, withdrawn: boolean) {
@@ -188,8 +189,8 @@ export async function serveMixed() {
 async function interruptPublication(f: Mixed, r: Requests) {
   const { publisher } = f.disc.clients;
   const { publish } = publisher;
-  const { db, operation } = f.app;
-  const run = operation(r.disc.jobId).id;
+  const { db, acquisition } = f.app;
+  const run = acquisition(r.disc.acquisitionId).id;
   publisher.publish = async (version, rows) => {
     await publish(version, rows);
     expect(currentEffects()?.runId).toBe(run);
@@ -200,12 +201,18 @@ async function interruptPublication(f: Mixed, r: Requests) {
   };
   await compete(f, true);
   publisher.publish = publish;
-  const saved = operation(r.disc.jobId);
-  expect(saved).toMatchObject({ status: "running", stage: "verify", failures: 0 });
+  const saved = acquisition(r.disc.acquisitionId);
+  expect(saved).toMatchObject({ status: "running", stage: "run", failures: 0 });
   expect(saved.lease).toBeString();
   await f.restart();
-  expect(f.app.operation(r.disc.jobId)).toEqual(saved);
-  return JSON.parse(saved.state_json!).versionId as string;
+  expect(f.app.acquisition(r.disc.acquisitionId)).toEqual(saved);
+  const intent = f.app.db.query<{version:string},[string]>(`
+    SELECT effect.value->>'$.action.version' AS version
+    FROM lifecycle_engine_events e, json_each(e.decision,'$.effects') effect
+    WHERE e.acquisition_id=? AND effect.value->>'$.action.kind'='publish'
+    ORDER BY e.turn DESC LIMIT 1`).get(r.disc.acquisitionId);
+  if (!intent) throw Error("Missing publication decision after lost reply");
+  return intent.version;
 }
 
 async function cleanupDuringWithdrawal(f: Mixed, r: Requests) {
@@ -231,7 +238,7 @@ export async function restartMixed() {
   await withMixed(async f => {
     const r = await requestAll(f);
     const version = await interruptPublication(f, r);
-    const { first, tick, db, operation } = f.app;
+    const { first, tick, db, acquisition } = f.app;
     const { publisher } = f.disc.clients;
     const publications = () => db.query("SELECT item_id,status FROM lifecycle_publications WHERE version_id=? ORDER BY item_id").values(version);
     const staged = itemIds.map(id => [id, "staged"]);
@@ -259,8 +266,8 @@ export async function restartMixed() {
       catalog: [{ itemId: opening, requestIds: [r.single.requestId], ready: false, files: [] }],
     });
     expect(retract).not.toHaveBeenCalled();
-    const pending = operation(r.disc.jobId);
-    expect(pending).toMatchObject({ stage: "verify", failures: 1 });
+    const pending = acquisition(r.disc.acquisitionId);
+    expect(pending).toMatchObject({ stage: "run", failures: 1 });
     // Keep the retry clock parked until the other families and pressure pass finish.
     db.run("UPDATE operations SET due_ms=? WHERE id=?", [Number.MAX_SAFE_INTEGER, pending.id]);
     await finishTransfers(f);
@@ -270,7 +277,7 @@ export async function restartMixed() {
     expect(verify).not.toHaveBeenCalled();
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [pending.id]);
     expect(await tick()).toBe(true);
-    expect(operation(r.disc.jobId)).toMatchObject({ id: pending.id, status: "done" });
+    expect(acquisition(r.disc.acquisitionId)).toMatchObject({ id: pending.id, status: "done" });
     expect(publications()).toEqual([[opening, "active"]]);
     expect(receipts.mock.calls[1]).toEqual([version, [opening, encore]]);
     expect(retract.mock.calls).toEqual([[version, [encore]]]);

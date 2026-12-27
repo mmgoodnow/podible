@@ -12,7 +12,7 @@ import { releaseOfferFromResult } from "../../src/media/release-offer";
 type App = Awaited<ReturnType<typeof scenario>>;
 function observations(app: App, root: string) {
   const rows = app.sql(`SELECT id,event_id,state,event,decision
-    FROM lifecycle_engine_events WHERE job_id IS NULL ORDER BY id`);
+    FROM lifecycle_engine_events WHERE acquisition_id IS NULL ORDER BY id`);
   const serialized = JSON.stringify(rows);
   // Source locators, credentials, real paths and raw titles stay with the host.
   expect(serialized).not.toMatch(/https?:|\.invalid|private-plex-secret|@example\.test|A Fixture Film|A Work/i);
@@ -42,14 +42,14 @@ async function waitingControl(root: string, media: "movie" | "tv", better: Offer
   await waiting.present([{ ...better, incomplete: false }]);
   await requestCopy(waiting, media);
   await worker(other.root, "finish", Date.now());
-  const owner = waiting.sql("SELECT id,acquisition_id FROM jobs WHERE acquisition_id IS NOT NULL");
+  const owner = waiting.sql("SELECT id FROM lifecycle_acquisitions");
   expect(owner).toHaveLength(1);
   expect(waiting.active()).toEqual([]);
   expect(waiting.count("accepted")).toBe(0);
   await presentFeed(other.root, media, [better], "Better");
   await waiting.rpc("indexerFeeds.sync", {});
   await worker(other.root, "finish", Date.now());
-  expect(waiting.sql("SELECT id,acquisition_id FROM jobs WHERE acquisition_id IS NOT NULL")).toEqual(owner);
+  expect(waiting.sql("SELECT id FROM lifecycle_acquisitions")).toEqual(owner);
   const rows = observations(waiting, other.root);
   expect(rows).toHaveLength(1);
   const available = observations(original, root);
@@ -58,7 +58,7 @@ async function waitingControl(root: string, media: "movie" | "tv", better: Offer
   const { state, reading, assignments } = rows[0]!;
   expect(reading.results).toEqual(available[1]!.reading.results);
   expect(state.versions).toEqual([]);
-  expect(assignments).toEqual([{ kind: "assign", owner: String(owner[0]![1]), reason: "initial",
+  expect(assignments).toEqual([{ kind: "assign", owner: String(owner[0]![0]), reason: "initial",
     item: state.claims![0]!.item, key: reading.key.input }]);
   expect(waiting.active()).toEqual(original.active());
   expect(waiting.count("accepted")).toBe(1);

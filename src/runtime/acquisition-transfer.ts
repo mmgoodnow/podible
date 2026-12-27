@@ -16,7 +16,10 @@ type TransferAuthorization = {
   readonly tv: Pick<TvRepo, "showRequests">;
 };
 type TransferReads = BookTransferReads & Parameters<typeof bookDownloadClient>[0]
-  & Pick<JobStore, "getJobStatus" | "getJobStatuses"> & {
+  & {
+    progress(format: "movie" | "tv", ids: number[]): ReadonlyMap<number, {
+      status: string; managed?: AdminTorrentSource["binding"][];
+    }>;
     readSettings(): Parameters<typeof readAdminTorrents>[1] | null;
     readonly movies: Pick<MovieRepo, "requestById" | "latestAcquisition" | "latestTransferStage" | "downloads">;
     readonly tv: Pick<TvRepo, "showDownloadingAcquisitions" | "downloadBindings">;
@@ -91,28 +94,39 @@ export async function readTransfer(repo: TransferReads, scope: Scope, transmissi
   let sources: AdminTorrentSource[];
   let stillCurrent: (() => boolean) | undefined;
   if (scope.media === "movie") {
-    const request = repo.movies.requestById(scope.id);
-    if (!request || request.withdrawn_at !== null) return null;
-    const acquisition = repo.movies.latestAcquisition(request.target_id);
-    if (!acquisition || acquisition.finished_at || acquisition.job_id === null ||
-        !["queued", "running"].includes(repo.getJobStatus(acquisition.job_id) ?? "")) return null;
-    if (repo.movies.latestTransferStage(request.target_id, acquisition.id) !== "downloading") return null;
-    const bindings = repo.movies.downloads(request.target_id, acquisition.id).filter(row => row.ownership_tag === "Podible Movies");
-    const selectedKey = acquisition.decision_json ? JSON.parse(acquisition.decision_json)?.selection?.offerKey : null;
-    const matching = selectedKey ? bindings.filter(row => row.offer_key === selectedKey) : bindings;
-    const binding = matching.length === 1 ? matching[0] : undefined;
-    sources = binding ? [{ media: "movie", binding }] : [];
+    const current = () => {
+      const request = repo.movies.requestById(scope.id);
+      if (!request || request.withdrawn_at !== null) return null;
+      const acquisition = repo.movies.latestAcquisition(request.target_id);
+      if (!acquisition || acquisition.finished_at) return null;
+      const active = repo.progress("movie", [acquisition.id]).get(acquisition.id);
+      if (!active || !["queued", "running"].includes(active.status)) return null;
+      if (active.managed) return active.managed.length === 1 ?
+        { acquisition: acquisition.id, binding: active.managed[0]! } : null;
+      if (repo.movies.latestTransferStage(request.target_id, acquisition.id) !== "downloading") return null;
+      const bindings = repo.movies.downloads(request.target_id, acquisition.id).filter(row => row.ownership_tag === "Podible Movies");
+      const selectedKey = acquisition.decision_json ? JSON.parse(acquisition.decision_json)?.selection?.offerKey : null;
+      const matching = selectedKey ? bindings.filter(row => row.offer_key === selectedKey) : bindings;
+      return matching.length === 1 ? { acquisition: acquisition.id, binding: matching[0]! } : null;
+    };
+    const selected = current();
+    if (!selected) return null;
+    stillCurrent = () => JSON.stringify(current()) === JSON.stringify(selected);
+    sources = [{ media: "movie", binding: selected.binding }];
   } else {
     const current = () => {
       const active = repo.tv.showDownloadingAcquisitions(scope.id);
-      const statuses = repo.getJobStatuses(active.map(a => a.job_id));
-      return active.filter(a => ["queued", "running"].includes(statuses.get(a.job_id) ?? "")).map(a => a.id);
+      const statuses = repo.progress("tv", active.map(a => a.id));
+      const ids = active.filter(a => ["queued", "running"].includes(statuses.get(a.id)?.status ?? "")).map(a => a.id);
+      const tagged = ids.filter(id => !statuses.get(id)?.managed);
+      const bindings = ids.flatMap(id => statuses.get(id)?.managed ?? []);
+      if (tagged.length) bindings.push(...repo.tv.downloadBindings(tagged).map(row => ({ ...row, id: row.torrentId })));
+      return { ids, bindings };
     };
-    const ids = current();
+    const selected = current();
     // One claim can disappear while another still grants access to the show.
-    stillCurrent = () => JSON.stringify(current()) === JSON.stringify(ids);
-    sources = ids.length ? repo.tv.downloadBindings(ids)
-      .map(row => ({ media: "tv", binding: { ...row, id: row.torrentId } })) : [];
+    stillCurrent = () => JSON.stringify(current()) === JSON.stringify(selected);
+    sources = selected.bindings.map(binding => ({ media: "tv", binding }));
   }
   const settings = sources.length ? repo.readSettings() : null;
   if (!settings) return null;

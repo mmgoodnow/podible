@@ -34,17 +34,35 @@ test("the normal authenticated items request admits precisely the declared work 
     const res = await server(new Request("https://podible.invalid/rpc", { method: "POST",
       headers: { authorization: "Bearer " + auth, "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }));
-    return await res.json() as { result?: { jobId: number }; error?: unknown };
+    return await res.json() as { result?: { requestId: string; acquisitionId: string | null }; error?: unknown };
   };
   for (const input of [{ ...albumRequest, catalogId: "unknown" }, { ...albumRequest, family: "movie" },
     { ...albumRequest, workId: "movie:42" }]) expect((await request(input)).error).toBeDefined();
   expect((await request(albumRequest, "bad-token")).error).toBeDefined();
-  const jobs = () => f.db.query("SELECT id FROM jobs WHERE type = 'item_lifecycle'").values();
-  expect(jobs()).toEqual([]);
+  const pending = () => ({
+    owners: f.db.query("SELECT id,status FROM lifecycle_acquisitions").values(),
+    reservations: f.db.query("SELECT acquisition_id,item_id FROM lifecycle_acquisition_items WHERE reserved=1").values(),
+    leases: f.db.query("SELECT id FROM operations WHERE kind='acquisition'").values(),
+    jobs: f.db.query("SELECT id FROM jobs").values(),
+    executions: f.db.query("SELECT job_id FROM job_executions").values(),
+  });
+  expect(pending()).toEqual({ owners: [], reservations: [], leases: [], jobs: [], executions: [] });
   const receipt = await request(albumRequest);
   expect(receipt.error).toBeUndefined();
-  expect(receipt.result?.jobId).toBeGreaterThan(0);
-  expect(jobs()).toEqual([[receipt.result!.jobId]]);
+  expect(receipt.result).not.toHaveProperty("jobId");
+  const id = receipt.result?.acquisitionId;
+  if (!id) throw Error("The authenticated request did not admit its catalog work");
+  const run = "acquisition:" + id;
+  const saved = () => ({ ...pending(), operation: f.repo.operations.get(run) });
+  const before = saved();
+  expect(pending()).toEqual({
+    owners: [[id, "open"]], reservations: [[id, albumCatalog.items[0]!.id]], leases: [[run]],
+    jobs: [], executions: [],
+  });
+  expect(before.operation).toMatchObject({
+    id: run, kind: "acquisition", status: "ready", stage: "run", lease: null,
+    failures: 0, input_json: JSON.stringify({ acquisitionId: id }),
+  });
   expect(f.db.query("SELECT id, work_id, format FROM lifecycle_items WHERE work_id=?").values(albumCatalog.work))
     .toEqual([[albumCatalog.items[0]!.id, albumCatalog.work, albumRegistration.format]]);
   const scope = { family: albumRequest.family };
@@ -53,18 +71,12 @@ test("the normal authenticated items request admits precisely the declared work 
   });
   expect((await request(scope, token, "library.list")).result).toMatchObject({ catalog: [] });
   await f.reopen();
-  const pending = () => {
-    const job = f.repo.jobs.getJob(receipt.result!.jobId);
-    const run = f.repo.jobs.getJobExecution(receipt.result!.jobId)!;
-    return { job, run, operation: f.repo.operations.get(run.run_id) };
-  };
-  const before = pending();
-  expect(before.job).toMatchObject({ status: "queued", attempt_count: 0 });
+  expect(saved()).toEqual(before);
   expect(() => operationDispatcher(f.context)).toThrow("Unsupported");
-  expect(pending()).toEqual(before);
+  expect(saved()).toEqual(before);
 
   // Startup inspects declarations only. No media can be read until the
-  // engine requests it under the job's lease.
+  // engine requests it under the acquisition lease.
   const unexpected = () => { throw Error("Early reader callback"); };
   const declared = { ...albumRegistration, reader: { readListings: unexpected, readFiles: unexpected } };
   const other = { ...albumCatalog, work: "album:unrelated", items: [
@@ -74,5 +86,5 @@ test("the normal authenticated items request admits precisely the declared work 
     catalog: { family: albumRequest.family, entries: [{ catalogId: "other", catalog: other }] },
   }] })).toThrow("Unsupported pending catalog work");
   expect(typeof operationDispatcher({ ...f.context, lifecycleReaders: [declared] })).toBe("function");
-  expect(pending()).toEqual(before);
+  expect(saved()).toEqual(before);
 });

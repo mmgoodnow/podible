@@ -43,7 +43,7 @@ export function episodeDemand(db: Database, userId: number, keys: string[]) {
 export function tvClaimItems(db: Database, binding?: FamilyIdentity<"tv">) {
   return sql`(SELECT r.id AS request_id,r.target_id,r.user_id,r.withdrawn_at,w.entry_id,w.episode_id,
       ep.metadata_json ->> '$.airDate' AS air_date,p.version_id,k.id AS attempt_id,
-      j.id AS job_id,a.reason,a.finished_at
+      a.reason,a.finished_at
     FROM ${sql.raw(requestReads.tv)} r JOIN ${sql.raw(requestReads.wanted)} w ON w.request_id=r.id
     JOIN tv_episodes ep ON ep.id=w.episode_id
     LEFT JOIN ${availableEpisodes(db, binding)} p ON p.target_id=r.target_id AND p.episode_id=w.episode_id
@@ -54,13 +54,12 @@ export function tvClaimItems(db: Database, binding?: FamilyIdentity<"tv">) {
       WHERE m.item_id='tv:' || r.target_id || ':' || w.episode_id AND m.reserved=1
         AND (h.required_request_id IS NULL OR h.required_request_id='tv:' || r.id)
       ORDER BY b.id DESC LIMIT 1)
-    LEFT JOIN lifecycle_acquisitions a ON a.id='tv:' || k.id
-    LEFT JOIN jobs j ON j.acquisition_id=a.id)`;
+    LEFT JOIN lifecycle_acquisitions a ON a.id='tv:' || k.id)`;
 }
 
 export type TvClaimItem = {
   request_id: number; episode_id: number; air_date: string | null; version_id: number | null;
-  attempt_id: number | null; job_id: number | null; reason: string | null; finished_at: string | null;
+  attempt_id: number | null; reason: string | null; finished_at: string | null;
 };
 
 export function readTvClaims(db: Database, scope: { requestId: number } | { requestIds: number[] } | { entryId: number; userId: number } | { userId: number },
@@ -69,7 +68,7 @@ export function readTvClaims(db: Database, scope: { requestId: number } | { requ
     : "requestIds" in scope ? sql`request_id IN (SELECT value FROM json_each(${JSON.stringify(scope.requestIds)}))`
     : sql`user_id=${scope.userId} AND withdrawn_at IS NULL ${"entryId" in scope ? sql`AND entry_id=${scope.entryId}` : sql``}`;
   const rows = typedAll(db, sql<TvClaimItem>`
-    SELECT request_id,episode_id,air_date,version_id,attempt_id,job_id,reason,finished_at
+    SELECT request_id,episode_id,air_date,version_id,attempt_id,reason,finished_at
     FROM ${tvClaimItems(db, binding)} WHERE ${where} ORDER BY episode_id`);
   const claims = new Map<number, TvClaimItem[]>();
   for (const row of rows) {

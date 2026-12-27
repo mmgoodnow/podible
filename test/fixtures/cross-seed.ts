@@ -1,5 +1,5 @@
 import { forMovieAdmission, forQueueCrossSeed, forStateWrite } from "./inputs";
-import { setJob } from "./jobs";
+import { finishFixtureVideo } from "./pressure";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { test, expect } from "bun:test";
@@ -19,7 +19,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { TorrentNotFoundError, type TorrentClient, type DownloadLocation } from "../../src/media/torrent-client";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 
-export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", cancelAcquisitionJob = false, descriptor?: Uint8Array) {
+export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", cancelAcquisition = false, descriptor?: Uint8Array) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-cross-seed-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = testStores(db), settings = repo.settings.ensureSettings();
@@ -33,9 +33,7 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, original, { mode: 0o444 });
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
   publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
-  repo.movies.finishAcquisition(acquisition.id);
-  if (cancelAcquisitionJob) repo.jobs.markJobCancelled(acquisition.job_id!);
-  else setJob(repo.jobs, acquisition.job_id!, { status: "succeeded" });
+  finishFixtureVideo(repo, "movie", acquisition.id, cancelAcquisition ? "cancelled" : "done");
   const files = [{ path: "Pack/renamed.mkv", bytes: Buffer.from(desired) }, ...(sidecar ? [{ path: "Pack/tracker.nfo", bytes: Buffer.from(sidecar) }] : [])];
   const data = Buffer.concat(files.map(file => file.bytes)), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());

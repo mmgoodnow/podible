@@ -29,7 +29,7 @@ export type ReleaseHealthEvidence = z.infer<typeof evidenceSchema>;
 export type ReleaseHealthSource = z.infer<typeof sourceSchema>;
 export type ReleaseNukeReceipt = {
   commandHash: string; evidence: ReleaseHealthEvidence;
-  replacements: Array<{ targetId: number; acquisitionId: number; jobId: number; shared: boolean }>;
+  replacements: Array<{ targetId: number; acquisitionId: number; shared: boolean }>;
 };
 const reportKey = (reportId: string) => `release-health:report:${z.string().uuid().parse(reportId)}`;
 
@@ -209,7 +209,7 @@ export function reportConfirmedReleaseNuke(repo: NukeReportStore, raw: Confirmed
       // A report after promotion must not be consumed by the producing job's final checkpoint.
       const {acquisition,shared} = repo.admit({kind:"movie",targetId,reason:"recovery",exclude:producingAcquisitionId,
         commandId:"release-nuke:"+command.reportId+":"+targetId}).primary!;
-      replacements.push({ targetId, acquisitionId:acquisition.key!,jobId:acquisition.jobId,shared });
+      replacements.push({ targetId, acquisitionId:acquisition.key!,shared });
       repo.movies.event(targetId, acquisition.key!, `release-nuke:${command.reportId}:${targetId}`, "replacing",
         "A release defect was confirmed; finding a replacement while keeping the current movie available");
     }

@@ -678,5 +678,5 @@ export async function planSnatchGroup(
 export function admitBookFormats(repo: Pick<JobStore,"admit">, bookId:number, media:MediaType[] = [...bookFormats],
   options:AutoAcquireOptions = {}) {
   const {primary,all} = repo.admit({kind:"book",bookId,formats:media,options});
-  return {jobId:primary!.acquisition.jobId,jobIds:all.map(row=>row.acquisition.jobId)};
+  return {acquisitionId:primary?.acquisition.id ?? null, acquisitionIds:all.map(row=>row.acquisition.id)};
 }

@@ -1,4 +1,4 @@
-import { failureMessage, jobActive } from "../job-outcome";
+import { jobActive } from "../job-outcome";
 import { movieDownload, movieProgress } from "./acquisition-state";
 import type { JobStore } from "../db/job-store";
 import type { MovieAcquisition, MovieAvailability, MovieRepo } from "./repo";
@@ -18,7 +18,8 @@ export function queueMovieAcquisition(
     decision:manualOffer ? {manualOffer} : feedOffers ? {feedOffers} : undefined}).primary!;
   return {shared,acquisition:repo.movies.acquisition(acquisition.key!)!};
 }
-type RequestReads = Pick<JobStore, "getJob"> & {
+type RequestReads = {
+  progress(id:number): {id:number; status:import("../app-types").JobStatus; error:string|null} | undefined;
   movies: Pick<MovieRepo, "requestById" | "movie" | "acquisitions" | "events" | "downloads"> & {
     target(id: number, read: "availability"): MovieAvailability | null;
   };
@@ -48,7 +49,7 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
   const quality = target.facts_json ? evaluateVideoQuality(policy, JSON.parse(target.facts_json)) : null;
   const available = quality !== null;
   const acquisition = repo.movies.acquisitions(target.id)[0];
-  const job = acquisition?.job_id ? repo.getJob(acquisition.job_id) : null;
+  const operation = acquisition && repo.progress(acquisition.id);
   const events = repo.movies.events(target.id).filter(event => event.stage !== "available" || available);
   const latest = acquisition
     ? [...events].reverse().find(event => event.acquisitionId === acquisition.id ||
@@ -56,28 +57,28 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
     : events.at(-1);
   const progress = movieProgress(latest?.stage ?? null, Boolean(acquisition?.finished_at), acquisition?.decision_json);
   const { decision } = progress;
-  const waiting = progress.waiting && job?.status !== "failed" && job?.status !== "cancelled";
+  const waiting = progress.waiting && operation?.status !== "failed" && operation?.status !== "cancelled";
   const state = request.withdrawn_at
     ? ("withdrawn" as const)
     : available
       ? ("available" as const)
       : !acquisition?.finished_at &&
-          jobActive(job?.status)
-        ? job.status === "running"
+          jobActive(operation?.status)
+        ? operation.status === "running"
           ? ("running" as const)
           : ("queued" as const)
         : waiting
           ? ("waiting-for-release" as const)
-          : job?.status === "failed" ||
-            job?.status === "cancelled" ||
+          : operation?.status === "failed" ||
+            operation?.status === "cancelled" ||
             acquisition?.finished_at ||
             latest?.stage === "blocked"
           ? ("blocked" as const)
-          : job?.status === "running"
+          : operation?.status === "running"
             ? ("running" as const)
             : ("queued" as const);
   const bindings = acquisition && progress.showTransfer && state !== "withdrawn" &&
-    jobActive(job?.status) ? repo.movies.downloads(target.id, acquisition.id) : [];
+    jobActive(operation?.status) ? repo.movies.downloads(target.id, acquisition.id) : [];
   const binding = bindings.find(row => progress.acceptsDownload(row.id));
   return {
     id: request.id,
@@ -90,8 +91,8 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
     upgrading:
       available &&
       Boolean(
-        job &&
-        jobActive(job.status) &&
+        operation &&
+        jobActive(operation.status) &&
         !acquisition?.finished_at,
       ),
     stage:
@@ -99,16 +100,10 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
         ? null
         : state === "waiting-for-release"
           ? ("waiting" as const)
-        : job?.status === "failed" || job?.status === "cancelled"
+        : operation?.status === "failed" || operation?.status === "cancelled"
           ? ("blocked" as const)
           : progress.stage,
-    job: job
-      ? {
-          id: job.id,
-          status: job.status,
-          error: failureMessage(job),
-        }
-      : null,
+    acquisition: operation ?? null,
     quality,
     events: events.map(({ id, stage, createdAt }) => ({ id, stage, createdAt, message: stageText[stage] })),
     decisionNote: available ? verifiedNote(decision?.importDecision?.reason) : null,

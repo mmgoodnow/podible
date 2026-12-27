@@ -7,22 +7,6 @@ import { AcquisitionParts } from "./parts";
 import { AttemptStore, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
 import { jobPolicy, type JobName } from "../../job-types";
 
-// A request-backed replacement only takes the failed writer's overlapping
-// grants. Other members remain reserved for their original request.
-export function relinquishFailed(db:Database, candidates:ReturnType<typeof reservedJobs>, needed:readonly string[]) {
-  const attempts = new AttemptStore(db);
-  for (const {job:{id:attempt},footprint,items,writers:[writer],occupied} of candidates) {
-    const replaced = items.filter(id => needed.includes(id));
-    if (!replaced.length || occupied || writer.state==="complete" || writer.state==="cancelled") continue;
-    if (writer.outstanding || (writer.state !== "failed" && writer.state !== "archived"))
-      throw new Error("Cannot replace unresolved item writer");
-    const reservation = attempts.reservation(attempt);
-    if (reservation.authority !== "request" || reservation.uncertain) throw new Error("Incomplete acquisition authorization");
-    if (replaced.length < footprint.length) attempts.handoff(attempt,replaced);
-    else attempts.finish(attempt,new Date().toISOString());
-  }
-}
-
 // A continuation is not a new grant of demand or file ownership. Snapshot
 // the exact item overlap and the last event the new job could have seen.
 export function installHandoffs(db: Database) {
@@ -75,17 +59,31 @@ function specific(row: Binding) {
   return row.kind === "acquire" ? bookScope(row.payload_json).specific : !!row.directed;
 }
 
-// Read once per writer, including competitors on the unrequested part of a
-// batch. Target-scoped searches can exist before any item has been selected.
-export function reservedJobs(db:Database, ids:readonly string[], lookup:Lookup = {}) {
+// Ownership is read from acquisitions. A timer only establishes liveness.
+// When the committing worker disappears, a pending add still fences a retry.
+type OwnerRow = {
+  id:string; reason:string; authority:string; required_request_id:string|null;
+  status:string|null; footprint:string|null; publisher:number; effect:number;
+  claims:string; specific:number;
+};
+export function reservedAcquisitions(db:Database, ids:readonly string[], lookup:Lookup = {}) {
   const {aliases,request,unscoped,exclude,pinned,directed,reason} = lookup;
   if (directed) return [];
-  const rows = typedAll(db, sql<Binding & {claims:string}>`
-    SELECT ${sql.raw(binding(db))},
+  const rows = typedAll(db, sql<OwnerRow>`
+    SELECT a.id,a.reason,a.authority,a.required_request_id,o.status,
+      CASE WHEN a.reservation_manifest IS ${sql.raw(reservationManifest)} THEN a.reservation_manifest END AS footprint,
+      EXISTS(SELECT 1 FROM lifecycle_publication_intents WHERE publisher_id=a.id) AS publisher,
+      (EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
+       OR EXISTS(SELECT 1 FROM lifecycle_versions v JOIN lifecycle_publications p ON p.version_id=v.id
+          WHERE v.acquisition_id=a.id AND p.status='staged')
+       OR EXISTS(SELECT 1 FROM lifecycle_engine_events e WHERE e.acquisition_id=a.id
+          AND e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish')
+          AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=a.id))) AS effect,
+      a.decision_json->>'$.specific'=1 AS specific,
       (SELECT json_group_array(item_id) FROM (${sql.raw(attemptDemand)}) d
         WHERE d.acquisition_id=a.id AND d.request_id=${request ?? null}) AS claims
-    FROM lifecycle_acquisitions a LEFT JOIN jobs j ON j.acquisition_id=a.id
-    ${sql.raw(executionJoin)}
+    FROM lifecycle_acquisitions a LEFT JOIN operations o ON o.id='acquisition:'||a.id
+      AND o.kind='acquisition' AND o.input_json->>'$.acquisitionId'=a.id
     WHERE a.status='open' AND a.id IN (
       SELECT m.acquisition_id FROM lifecycle_acquisition_items m WHERE m.reserved=1 AND m.item_id IN (
         SELECT sibling.item_id FROM lifecycle_acquisition_items wanted
@@ -95,26 +93,26 @@ export function reservedJobs(db:Database, ids:readonly string[], lookup:Lookup =
       )
       UNION SELECT value FROM json_each(${aliases ? JSON.stringify([...aliases.keys()]) : null})
       UNION SELECT id FROM lifecycle_acquisitions WHERE required_request_id=${request ?? null} AND reservation_manifest='[]'
-    ) ORDER BY j.id ${aliases ? sql`DESC` : sql`ASC`}`);
-  const seen = new Set<string>();
+    ) ORDER BY a.created_at,a.rowid`);
   const requested = new Set(ids);
   return rows.flatMap(row => {
-    const {job,attempt,kind} = row;
-    const key = aliases?.get(attempt);
-    if (job===null && !aliases) return [];
-    if (aliases && (key===undefined || kind !== lookup.kind || seen.has(attempt)))
-      throw new Error("Invalid reservation execution link");
-    seen.add(attempt);
-    const writer = reservationWriter(db,job,attempt,row);
-    if (!row.footprint) throw Error("Incomplete acquisition authorization");
-    const limited = specific(row);
+    const {id, status} = row;
+    const key = aliases?.get(id);
+    if (aliases && key===undefined) throw Error("Invalid acquisition target");
+    if (!status && !aliases && !id.startsWith("discovery:")) return [];
+    if (!status || !row.footprint || row.authority==="unknown")
+      throw Error("Incomplete acquisition authorization");
+    const writer:Writer<string> = { id, outstanding:!!row.publisher || !!row.effect,
+      state:status==="failed" ? "failed" : status==="cancelled" ? "cancelled" :
+        status==="done" ? "complete" : "live" };
+    const limited = !!row.specific;
     if ((exclude !== undefined && key===exclude) || (reason && reason!==row.reason) ||
-        (pinned!==undefined && (pinned ? !limited || pinned!==job : limited))) return [];
+        (pinned!==undefined && (pinned ? !limited || String(pinned)!==id : limited))) return [];
     const footprint:string[] = JSON.parse(row.footprint);
     const covered:string[] = request ? JSON.parse(row.claims) : footprint;
     const bound = request && !footprint.length && row.required_request_id===request;
-    const items = bound || (unscoped && covered.length) ? [...ids] : covered.filter(id=>requested.has(id));
-    return [{job:{id:attempt,jobId:job,key},footprint,items,writers:[writer] as [Writer],
+    const items = bound || (unscoped && covered.length) ? [...ids] : covered.filter(item=>requested.has(item));
+    return [{owner:key===undefined ? {id} : {id,key},footprint,items,writer,
       occupied:ownsReservation(writer),specific:limited,publishing:!!row.publisher}];
   });
 }
@@ -185,13 +183,13 @@ export function transitionWriter(db:Database,run:string,status:string,at:string,
         SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=lifecycle_demands.item_id))`).map(m=>m.item_id));
     if (!items.length) throw Error("Missing acquisition authorization");
   }
-  const others = reservedJobs(db,items,{request});
+  const others = reservedAcquisitions(db,items,{request});
   for (const other of others) {
-    if (other.job.jobId===job || !other.items.length || !other.occupied) continue;
+    if (other.owner.id===attempt || !other.items.length || !other.occupied) continue;
     // A cancelled contender can queue behind an existing publisher for view
     // reconciliation. It must not reclaim the publisher's reservation.
     if (phase==="cancelled" && other.publishing) return;
-    if (other.job.id===attempt || (!specific(row) && !other.specific))
+    if ((!specific(row) && !other.specific))
       throw Error("Another job already owns this item");
   }
   if (release_id!==null) {

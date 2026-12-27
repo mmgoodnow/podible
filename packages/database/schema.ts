@@ -203,6 +203,7 @@ export interface DB {
     "position": number;
     "offer": string;
     "writer_job_id": number | null;
+    "writer_acquisition_id": string | null;
     "release_id": string | null;
     "transfer_id": string | null;
   };
@@ -210,6 +211,7 @@ export interface DB {
   "lifecycle_choices": {
     "id": string;
     "owner_job_id": number | null;
+    "owner_acquisition_id": string | null;
     "version_id": string | null;
     "parts": number;
   };
@@ -229,7 +231,7 @@ export interface DB {
   };
 
   "lifecycle_engine_deliveries": {
-    "job_id": number;
+    "acquisition_id": string;
     "release_id": number;
     "source_job_id": number;
     "event_id": string;
@@ -244,8 +246,7 @@ export interface DB {
     "decision": string | null;
     "facts": string | null;
     "metainfo": Uint8Array | null;
-    "job_id": number | null;
-    "generation": number | null;
+    "acquisition_id": string | null;
     "turn": number | null;
     "source_job_id": number | null;
     "target": string | null;

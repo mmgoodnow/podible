@@ -300,7 +300,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
       bookId: data.failedBook.id,
       media: ["audio"],
     });
-    expect(acquire.jobId).toBeGreaterThan(0);
+    expect(acquire.acquisitionId).toMatch(/^discovery:/);
     expect(
       (await client.book.activity({ bookId: data.failedBook.id }))
         .activeAcquisition,

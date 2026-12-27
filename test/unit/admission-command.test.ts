@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { AttemptStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -11,13 +12,19 @@ test("lost acknowledgement replays the entire split and rejects a changed comman
   const receipt = repo.jobs.admit(command);
   expect(receipt.all).toHaveLength(2);
   for (const {acquisition} of receipt.all) {
-    expect(db.query("SELECT acquisition_id FROM jobs WHERE id=?").values(acquisition.jobId)).toEqual([[acquisition.id]]);
-    repo.jobs.markJobCancelled(acquisition.jobId);
+    const run = "acquisition:"+acquisition.id;
+    expect(repo.operations.get(run)).toMatchObject({kind:"acquisition",status:"ready"});
+    repo.jobs.transaction(()=>{
+      expect(repo.operations.cancel(run)).toBe(true);
+      new AttemptStore(db).finish(acquisition.id,new Date().toISOString(),"cancelled");
+    });
   }
   const restarted = testStores(db);
   expect(restarted.jobs.admit(command)).toEqual(receipt);
   expect(() => restarted.jobs.admit({...command,formats:["audio"]})).toThrow("Admission identity conflict");
-  expect(restarted.jobs.listJobsByType("acquire")).toHaveLength(2);
+  expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
+  expect(db.query("SELECT decision->>'$.changes[0].kind' FROM lifecycle_engine_events WHERE event->>'$.kind'='reserve-items'").values()).toEqual([["admit"]]);
+  expect(db.query("SELECT status FROM operations").values()).toEqual([["cancelled"],["cancelled"]]);
   expect(restarted.jobs.admit({...command,commandId:"request:2"}).all.every(a=>!a.shared)).toBe(true);
 });
 
@@ -28,7 +35,7 @@ test("a failed receipt rolls back reservations, scheduler records and request me
     WHEN NEW.event LIKE 'admission:%' BEGIN SELECT RAISE(ABORT,'receipt failed'); END`);
   const work = {workId:"work",items:[{id:"track",format:"track",policyKey:"default"}]};
   expect(()=>repo.itemJobs.request(42,"test",work)).toThrow("receipt failed");
-  for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_events","jobs","job_executions","operations"])
+  for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_events","lifecycle_engine_events","jobs","job_executions","operations"])
     expect(db.query("SELECT count(*) FROM "+table).values()).toEqual([[0]]);
 });
 
@@ -51,8 +58,8 @@ test("raw item and selected reuse jobs cannot replace admission, even with a pla
 
   const request = repo.itemJobs.request(1,"album",{workId,items:[{id:"track",format:"album-track",policyKey:"standard"}]});
   const before = Date.now();
-  const review = repo.itemJobs.change(request.requestId,1,"withdraw");
-  const job = repo.jobs.getJob(review.jobId!)!;
+  repo.itemJobs.change(request.requestId,1,"withdraw");
+  const job = repo.jobs.latestJobByType("torrent_stewardship_collect")!;
   expect(job.type).toBe("torrent_stewardship_collect");
   const payload = JSON.parse(job.payload_json!);
   expect(payload).toEqual({operationId:expect.any(String)});

@@ -4,7 +4,7 @@ import type { Transition } from "@podible/operations/store";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
-import type { BaseTurn } from "../turn";
+import type { SyncTransactionCallback } from "../../db-transaction";
 import { execute, feedObservation, requireValue } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading } from "@podible/engine/values/evidence";
 import type { Demand, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
@@ -13,6 +13,13 @@ import type { Registration } from "@podible/engine/values/family";
 import type { SequenceExtent } from "@podible/engine/values/engine";
 
 import { restore, some, type FeedOffer, type Session, type Setup } from "./session";
+
+export type AcquisitionTurn = {
+  acquisitionId: string;
+  active(): void;
+  check(): void;
+  transaction<T>(action: SyncTransactionCallback<T>): T;
+};
 
 export type Media = {
   format: string;
@@ -69,7 +76,7 @@ async function observe(action: Parameters<typeof execute>[0], session: Session,
   }
 }
 
-export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
+export async function driveLifecycle(turn:AcquisitionTurn, settings:AppSettings,
   { store, media, current, blocked, readers, pending, watch, cached, retained, decide }:Incoming & {
     retained(setup:Setup): readonly FeedOffer[];
     decide(facts:Facts,input:Input,project:(decision:Decision,next:Facts)=>void): Decision;
@@ -79,7 +86,7 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
     current():Pick<Media,"catalog"|"demands"|"active">;
     blocked(key:string, infoHash:string|null):boolean;
   }):Promise<Transition | {to:"handoff"}> {
-  const id=turn.job.id+":"+turn.generation;
+  const id=turn.acquisitionId;
   const saved=store.read();
   const minimumFree=settings.retention.minimumFreeBytes;
   let prior=saved.length ? restore(id,saved) : undefined;
@@ -95,7 +102,7 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
   }
   const io=providers(settings,initial.source ?? media.format);
   if (!saved.length) {
-    // An unsolicited listing already supplies the evidence a new job would
+    // An unsolicited listing already supplies the evidence an acquisition would
     // otherwise search for. Save it with the original grant, before reading it.
     const delivery=pending();
     const incoming=(delivery.length ? delivery : retained(initial)).slice(0,initial.policy.maxBatch);
@@ -175,7 +182,7 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
           }
         }
         const deadline=Date.parse(wake.at);
-        if (deadline>Date.now()) return {to:"waiting",stage:turn.stage,deadline,
+        if (deadline>Date.now()) return {to:"waiting",stage:"run",deadline,
           state:{turn:session.turn,wake:wake.why}};
         turn.transaction(()=>store.append(session.turn+1,{kind:"due",wake}));
         continue;

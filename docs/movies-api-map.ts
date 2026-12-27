@@ -28,7 +28,6 @@ import type { factsFromVideoProbe } from "@podible/video/facts";
 import type { evaluateVideoQuality, assessVideoUpgrade } from "@podible/video/quality";
 import type { queueMovieAcquisition, movieRequestView } from "../src/movies/service";
 import type { step } from "@podible/engine/step";
-import type { reconcileMovies } from "../src/worker/video-maintenance";
 import type { createOperationRuntime } from "../src/worker/operation-runtime";
 
 // These are the actual implementation types, not copied approximations.
@@ -110,7 +109,6 @@ export interface PrivateMovieApi {
     queueMovieAcquisition: typeof queueMovieAcquisition;
     movieRequestView: typeof movieRequestView;
     step: typeof step;
-    reconcileMovies: typeof reconcileMovies;
   };
   executionRuntime: Awaited<ReturnType<typeof createOperationRuntime>>;
 }

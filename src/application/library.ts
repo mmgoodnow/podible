@@ -185,7 +185,7 @@ export async function inProgressBooks(d: InProgress, { bookIds }: { bookIds?: nu
 }
 
 type Create = Playback & {
-  createOrReuse(key: string): Promise<{ bookId: number; acquisitionJobId: number; acquisitionJobIds: number[] }>;
+  createOrReuse(key: string): Promise<{ bookId: number; acquisitionId: string | null; acquisitionIds: string[] }>;
   book(id: number): LibraryBook | null;
 };
 
@@ -202,8 +202,8 @@ export async function createBook(d: Create, input: { openLibraryKey: string }) {
   const book = d.book(result.bookId);
   return {
     book: book ? withPlayback(d, book) : null,
-    acquisition_job_id: result.acquisitionJobId,
-    acquisition_job_ids: result.acquisitionJobIds,
+    acquisition_id: result.acquisitionId,
+    acquisition_ids: result.acquisitionIds,
   };
 }
 
@@ -215,7 +215,7 @@ type Preferences = {
 };
 type Acquire = {
   hasClaims(): boolean | null;
-  admit(media: MediaType[], options: Preferences & { oneShot: boolean }): { jobId: number; jobIds: number[] };
+  admit(media: MediaType[], options: Preferences & { oneShot: boolean }): { acquisitionId: string | null; acquisitionIds: string[] };
 };
 
 export function acquireBook(d: Acquire, input: BookInput & Partial<Preferences> & { media?: MediaType[] }) {
@@ -229,8 +229,8 @@ export function acquireBook(d: Acquire, input: BookInput & Partial<Preferences> 
     rejectedInfoHashes: input.rejectedInfoHashes ?? [],
   };
   // An explicit search after withdrawal does not resubscribe the reader.
-  const jobs = d.admit(media, { oneShot: !claimed, ...preferences });
-  return { ...jobs, media, ...preferences };
+  const receipt = d.admit(media, { oneShot: !claimed, ...preferences });
+  return { ...receipt, media, ...preferences };
 }
 
 const RELEASE_SEARCH_TTL_MS = 30 * 60 * 1000;

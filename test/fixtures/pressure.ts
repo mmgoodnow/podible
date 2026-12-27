@@ -6,7 +6,7 @@ import { isOperationJob, jobPolicy } from "../../src/job-types";
 import { expect } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { adoptBookContent, bookViewEntries, reconcileBookView } from "../../src/library/book-storage";
-import { setJob } from "../fixtures/jobs";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -23,6 +23,19 @@ import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 export const clientId = "transmission:11111111-1111-4111-8111-111111111111";
 const facts = { identityVerified: true, cut: "theatrical", source: "web" as const, width: 1920, height: 1080,
   videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"], proper: false };
+
+// These fixtures start with an already verified library. Complete the
+// admitted operation under its own lease, together with the owner record.
+export function finishFixtureVideo(repo: TestStores, media: "movie" | "tv", id: number, status: "done" | "cancelled" = "done") {
+  const run = "acquisition:" + media + ":" + id;
+  const claim = repo.operations.claimIndependent(acquisitionWork, run);
+  if (!claim) throw Error("Missing newly admitted operation " + run);
+  repo.operations.advance(claim, () => {
+    (media === "movie" ? repo.movies : repo.tv).finishAcquisition(id);
+    return { to: status };
+  });
+  expect(repo.operations.get(run)).toMatchObject({ kind: "acquisition", status, lease: null });
+}
 
 export async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-execution-")));
@@ -70,8 +83,8 @@ export async function fixture() {
     const { fileId, relativePath, canonical } = files[0]!;
     const versionId = repo.movies.recordVersion(acquisition.id, facts,
       files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
-    publishFixtureMovie(repo.movies, requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
-    setJob(repo.jobs, acquisition.job_id!, { status: "succeeded" });
+    publishFixtureMovie(repo.movies, requested.targetId, versionId, 0);
+    finishFixtureVideo(repo, "movie", acquisition.id);
     const key = { namespace: "movie-target", id: String(requested.targetId) };
     const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
     db.query("UPDATE retention_events SET created_at=? WHERE namespace=? AND resource_id=?").run(old, key.namespace, key.id);

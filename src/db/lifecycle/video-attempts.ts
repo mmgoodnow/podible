@@ -1,8 +1,7 @@
 import { dbSql, typedGet, typedAll, sql, type RawBuilder } from "@podible/database";
 import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
-import { planAdmission } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
-import { reservedJobs } from "./job-links";
+import { reservedAcquisitions } from "./job-links";
 import { formatJobs } from "@podible/application/formats";
 import type { Database } from "bun:sqlite";
 import type { VideoAttempt } from "@podible/application/video-attempt";
@@ -47,10 +46,9 @@ function videoFields(kind: Video) {
 }
 
 export function sharedVideoHistory(kind:Video) {
-  return `(SELECT a.reason,j.id AS job_id${videoFields(kind)}
+  return `(SELECT a.reason,NULL AS job_id${videoFields(kind)}
     FROM ${kind}_attempt_keys k
-    JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
-    LEFT JOIN jobs j ON j.acquisition_id=a.id)`;
+    JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id)`;
 }
 
 export function videoHistory(db: Database, kind: Video) {
@@ -66,28 +64,30 @@ export function videoAttempts<K extends Video>(db: Database, kind: K, filter:
 
 export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: number) {
   const lookup = videoScope(db,kind,targetId);
-  const writers = new Map(reservedJobs(db,[],lookup).map(row=>[row.job.id,row]));
+  const writers = new Map(reservedAcquisitions(db,[],lookup).map(row=>[row.owner.id,row]));
   return lookup.projections.map(({attempt:id,valid,...row})=>{
-    const {job,writers:[writer]} = writers.get(id)!;
-    return {attempt:{...row,job_id:job.jobId} as VideoAttempt<K>,active:writer.state==="live"};
+    const {writer} = writers.get(id)!;
+    return {attempt:{...row,job_id:null} as VideoAttempt<K>,active:writer.state==="live"};
   });
 }
 
 export function previewVideo<K extends Video>(db:Database,kind:K,target:number,request:number|null,episodes?:number[]) {
   const scope = kind+":"+target;
   const ids = episodes?.map(ep=>scope+":"+ep) ?? [scope];
-  const plan = planAdmission(ids,reservedJobs(db,ids,videoScope(db,kind,target,request,!episodes)));
-  return {joined:plan.joined.map(job=>videoAttempts(db,kind,{id:job.key!})[0]!),
-    needed:plan.needed.map(id=>Number(id.split(":").at(-1)))};
+  // Read-only status: list current owners without making an admission decision.
+  const owners=reservedAcquisitions(db,ids,videoScope(db,kind,target,request,!episodes))
+    .filter(row=>row.occupied && row.items.length);
+  const held=new Set(owners.flatMap(row=>row.items));
+  return {joined:owners.map(({owner})=>videoAttempts(db,kind,{id:owner.key!})[0]!),
+    needed:ids.filter(id=>!held.has(id)).map(id=>Number(id.split(":").at(-1)))};
 }
 
-export function latestTvJob(db: Database) {
-  return `coalesce((SELECT j.id FROM (${attemptDemand}) m
+export function latestTvAcquisition() {
+  return `coalesce((SELECT k.id FROM (${attemptDemand}) m
     JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
-    JOIN jobs j ON j.acquisition_id=a.id
-    WHERE m.request_id='tv:' || r.id ORDER BY j.id DESC LIMIT 1),
-    (SELECT j.id FROM tv_attempt_keys k LEFT JOIN jobs j ON j.acquisition_id='tv:' || k.id
-      WHERE k.request_id=r.id ORDER BY k.id DESC LIMIT 1))`;
+    JOIN tv_attempt_keys k ON a.id='tv:'||k.id
+    WHERE m.request_id='tv:' || r.id ORDER BY k.id DESC LIMIT 1),
+    (SELECT k.id FROM tv_attempt_keys k WHERE k.request_id=r.id ORDER BY k.id DESC LIMIT 1))`;
 }
 
 // Translate catalog keys at the boundary. The person who first requested

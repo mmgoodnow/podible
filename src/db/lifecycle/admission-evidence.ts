@@ -2,13 +2,13 @@ import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { DemandStore, type LifecycleStore, type Owner } from "@podible/lifecycle/store";
 import { maxEpisodes } from "@podible/tv/episodes";
-import { bookFormats, bookJobs, type BookFormat, type FamilyAdapter } from "@podible/application/formats";
+import { bookFormats, type BookFormat, type FamilyAdapter } from "@podible/application/formats";
 import { directedSearch, type AutoAcquireOptions } from "@podible/application/book-search";
-import { itemJobKey, type ItemCommand } from "@podible/application/item-command";
-import type { JobRow, JobStatus } from "../../app-types";
+import type { ItemCommand } from "@podible/application/item-command";
+import type { JobStatus } from "../../app-types";
 import type { ensureJob } from "../job-records";
 import { bookReleaseRows } from "./book-attempts";
-import { bookScope, reservation } from "./discovery";
+import { bookScope } from "./discovery";
 import type { Lookup } from "./job-links";
 import { recordDecisionReleases } from "./releases";
 import { videoScope, videoKey } from "./video-attempts";
@@ -24,15 +24,14 @@ export interface AdmissionJob extends JobRecord {
   status?:JobStatus;
   nextRunAt?:string|null;
 }
-export type LatestSelection = (bookId:number,id:string)=>Pick<JobRow,"id"|"status">|undefined;
 export type VideoInput = {reason:Reason;decision?:object} & (
   | {kind:"movie";targetId:number;exclude?:number;requestId?:number}
   | {kind:"tv";requestId:number;episodes?:number[];seasons?:boolean}
 );
-type Book = {kind:"book";bookId:number;formats:readonly BookFormat[];reason?:"recovery";options?:AutoAcquireOptions;
+type Book = {kind:"book";bookId:number;formats:readonly BookFormat[];reason?:Reason;options?:AutoAcquireOptions;
   performance?:{policy:string;edition:string;existing:number|null;required:boolean;decision:object};
   publication?:{edition:number;release:number};
-  selection?:{id:string;parts:readonly {infoHash?:string|null;url:string}[]};job?:AdmissionJob};
+  selection?:{id:string;parts:readonly {infoHash?:string|null;url:string}[]}};
 type Ordered = {kind:"items";family:string;requestId:string;userId:number;reason:Reason;itemIds?:string[];
   recent?:{workId:string;ids:string[];feed:NonNullable<ItemCommand["feed"]>}};
 export type AdmissionInput = ((Book | VideoInput) & {family?:never}) | Ordered;
@@ -43,8 +42,7 @@ type Member = {
 };
 type Grant = {id:string;key?:number;authority?:"independent"|"request";itemIds:readonly string[]};
 type Encoding = {
-  input:Omit<AdmissionJob,"type">;
-  grant:Grant | ((row:{id:number;payload_json:string|null})=>Grant);
+  grant:Grant;
   decision?:object;
   project?(now:string,decision:string|undefined):void;
 };
@@ -68,52 +66,48 @@ export type Coverage = {
 };
 const shared = {exclusive:false,availability:"any"} as const;
 
-function selectionOwner(db:Database,latest:LatestSelection,{selection,bookId,formats}:Book):Owner|undefined {
+function selectionOwner(db:Database,{selection,bookId,formats}:Book):Owner|undefined {
   if (!selection) return;
-  const previous = latest(bookId,selection.id);
+  const previous=typedGet(db,sql<{id:string;status:string}>`
+    SELECT a.id,o.status FROM lifecycle_acquisitions a JOIN operations o ON o.id='acquisition:'||a.id
+    WHERE a.decision_json->>'$.fixedSelection'=${selection.id} AND a.decision_json->>'$.bookId'=${bookId}
+    ORDER BY a.created_at DESC LIMIT 1`);
   if (!previous || previous.status==="failed" || previous.status==="cancelled") return;
-  if (previous.status==="succeeded") {
+  if (previous.status==="done") {
     const sources = typedAll(db,dbSql.selectFrom(bookReleaseRows(db)).select(["info_hash","url"])
       .where("book_id","=",bookId).where("media_type","=",formats[0]!)
       .where("status","not in",["failed","cancelled"]));
     if (!selection.parts.every(part=>sources.some(source=>
       part.infoHash ? source.info_hash===part.infoHash.toLowerCase() : source.url===part.url))) return;
   }
-  return {id:"discovery:"+previous.id,jobId:previous.id};
+  return {id:previous.id};
 }
 
-function book(db:Database,command:Book,latest:LatestSelection):Coverage {
-  const {bookId,job,publication,performance,selection,options} = command;
-  if (job && (job.type!==bookJobs.acquire || job.bookId!==bookId || job.releaseId!=null)) throw Error("Invalid discovery job");
+function book(db:Database,command:Book):Coverage {
+  const {bookId,publication,performance,selection,options} = command;
   const formats = new Set(command.formats.length ? command.formats : bookFormats);
-  const scope = bookScope(JSON.stringify(job?.payload ?? options) ?? null);
+  const scope = bookScope(JSON.stringify(options) ?? null);
   const members = [...formats].map(format=>{
     const id = format+":"+bookId;
-    return {id,format,policyKey:"default",group:job ? undefined : id};
+    return {id,format,policyKey:"default",group:id};
   });
   return {
     workId:"book:"+bookId,members,qualification:shared,
-    reason:command.reason ?? (job?.previousJobId !== undefined ? "recovery" : scope.action),
+    reason:command.reason ?? scope.action,
     facts() {
-      // A continuation needs a new child to validate and persist its item handoff.
-      const directed = job?.previousJobId !== undefined || scope.specific || scope.independent ||
+      const directed = scope.specific || scope.independent ||
         publication || selection || directedSearch(options ?? {});
-      return {existing:selectionOwner(db,latest,command),
+      return {existing:selectionOwner(db,command),
         lookup:{directed:!!directed,pinned:performance ? performance.existing ?? -1 : 0},
         missingOwner:performance?.required ? "Missing audiobook request reservation" : undefined};
     },
     encode(items) {
-      const media = members.filter(m=>items.includes(m.id)).map(m=>m.format);
-      const scheduled = job && items.length!==command.formats.length
-        ? {...job,payload:{...typeof job.payload==="object" && job.payload,media}} : job;
-      const input = scheduled ?? {bookId,
-        idempotencyKey:publication && "book:publish:"+publication.edition,payload:{
-          ...(publication && {oneShot:true,publicationOnly:publication}),
-          ...options,bookId,media,
-          ...(performance && {audioEdition:performance.edition}),
-          ...(selection && {oneShot:true,requireResult:true,fixedSelection:selection.id}),
-        }};
-      return {input,decision:performance?.decision,grant:row=>reservation({...row,book_id:bookId})};
+      const independent = scope.independent || !!(publication || performance || selection);
+      return {
+        grant:{id:"discovery:"+crypto.randomUUID(),itemIds:items,authority:independent ? "independent" : "request"},
+        decision:performance ? {...performance.decision,specific:true} : selection ? {bookId,fixedSelection:selection.id} :
+          publication ? {bookId,publicationOnly:publication,specific:true} : scope.specific ? {bookId,specific:true} : undefined,
+      };
     },
   };
 }
@@ -135,7 +129,6 @@ function movie(db:Database,{targetId:target,requestId,reason,exclude,decision}:E
     encode(itemIds) {
       const key = videoKey(db,"movie",target);
       return {decision,grant:{id:"movie:"+key,key,itemIds},
-        input:{payload:{acquisitionId:key},idempotencyKey:"movie-acquisition:"+key},
         project(now,json) {
           if (json) recordDecisionReleases(db,"movie",key,json);
           typedRun(db, dbSql.insertInto("movie_events").values({
@@ -187,8 +180,7 @@ function tv(db:Database,command:Extract<VideoInput,{kind:"tv"}>):Coverage {
       const key = videoKey(db,"tv",target,requestId);
       const batchEpisodeIds = itemIds.length ? itemIds.map(item=>Number(item.split(":").at(-1))) : undefined;
       return {grant:{id:"tv:"+key,key,itemIds},
-        decision:batchEpisodeIds || decision ? {...decision,batchEpisodeIds,searchGroup} : undefined,
-        input:{payload:{acquisitionId:key},idempotencyKey:"tv-acquire:"+key}};
+        decision:batchEpisodeIds || decision ? {...decision,batchEpisodeIds,searchGroup} : undefined};
     },
   };
 }
@@ -209,21 +201,19 @@ function ordered(db:Database,{requestId,userId,reason,recent,family,itemIds:subs
       return {lookup:{reason:reason==="upgrade" ? reason : undefined}};
     },
     encode(itemIds) {
-      const id = crypto.randomUUID(), feed = recent?.feed;
-      return {grant:{id,itemIds},input:{
-        payload:{v:1,id,workId,action:reason,feed},idempotencyKey:itemJobKey(id,feed)}};
+      return {grant:{id:crypto.randomUUID(),itemIds},decision:recent && {feed:recent.feed}};
     },
   };
 }
 
 // The selected registration determines the decoder. A command cannot change
 // the shape of evidence expected by that registration.
-type Evidence<C extends AdmissionInput = AdmissionInput> = (db:Database,command:C,latest:LatestSelection)=>Coverage;
+type Evidence<C extends AdmissionInput = AdmissionInput> = (db:Database,command:C)=>Coverage;
 function adapter<K extends AdmissionInput["kind"]>(kind:K,read:Evidence<Extract<AdmissionInput,{kind:K}>>):Evidence {
   const matches = (command:AdmissionInput):command is Extract<AdmissionInput,{kind:K}> => command.kind===kind;
-  return (db,command,latest) => {
+  return (db,command) => {
     if (!matches(command)) throw Error("Mismatched admission command");
-    return read(db,command,latest);
+    return read(db,command);
   };
 }
 

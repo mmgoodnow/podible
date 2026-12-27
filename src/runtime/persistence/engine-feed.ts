@@ -1,42 +1,41 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll } from "@podible/database";
 import type { LibraryFormat } from "@podible/application/formats";
-import { emptySlice } from "@podible/engine/step";
 import type { BatchIndex, Decision, Event, Facts, Intent, Receipt, Slice } from "@podible/engine/values/engine";
 import type { Catalog } from "@podible/engine/values/evidence";
 import type { Registration } from "@podible/engine/values/family";
 import { assignFeed, indexTerms, type Commit } from "@podible/lifecycle/engine-journal";
 import { fingerprint } from "@podible/lifecycle/rankings";
-import type { JobStore } from "../../db/job-store";
 import type { FeedOffer } from "../../media/lifecycle-listings";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
 import { arrival, describe, offers, type Offer } from "./engine-intake";
 import { projectCatalog, readActive } from "./engine-request";
 import { aliases, scopes, type Claim } from "./engine-feed-targets";
-import { openOwners, projectAssignments } from "./engine-feed-storage";
+import { openOwners, projectAssignments, type Registry } from "./engine-feed-storage";
 import { signalFeed } from "./engine-feed-signal";
-import { decide } from "./engine-decision";
-import { cachedReading } from "./engine-readings";
+import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
+import { cachedReading } from "@podible/lifecycle/engine-readings";
+import { operations } from "./jobs";
 
 export { wantedFormats } from "./engine-feed-targets";
 export type { FeedOffer } from "../../media/lifecycle-listings";
 
 // An assignment remains pending until the owning worker has durably saved
 // the exact input. A crash before committing cannot lose the observation.
-function pendingIds(db: Database, jobId: number, generation: number) {
+function pendingIds(db: Database, acquisitionId: string) {
   const pending = typedAll(db, sql<{ id: number }>`
     SELECT d.release_id AS id FROM lifecycle_engine_deliveries d
-    WHERE d.job_id=${jobId} AND d.release_id NOT IN (
+    WHERE d.acquisition_id=${acquisitionId} AND d.release_id NOT IN (
       SELECT seen.value FROM lifecycle_engine_events e
       JOIN json_each(coalesce(e.facts->'$.feed.inboxIds',e.facts->'$.inboxIds')) seen
-      WHERE e.job_id=${jobId} AND e.generation=${generation} AND seen.type='integer'
+      WHERE e.acquisition_id=${acquisitionId} AND seen.type='integer'
     ) ORDER BY d.release_id LIMIT 100`);
   return pending.map(row => row.id);
 }
 
-export function pendingFeed(db: Database, jobId: number, generation: number) {
-  return offers(db,pendingIds(db,jobId,generation));
+export function pendingFeed(db: Database, acquisitionId: string) {
+  return offers(db,pendingIds(db,acquisitionId));
 }
 
 // A new request can identify an earlier page without re-polling the indexer.
@@ -93,7 +92,7 @@ function lookup(db:Database, rows:Offer[]) {
 
 // Each accepted page reaches the reducer before any catalog, request or
 // quality lookup. A missing association is still a first-class observation.
-export function routeFeed(db: Database, jobs: JobStore, registrationFor: (format:string)=>Registration,
+export function routeFeed(db: Database, registry: Registry, registrationFor: (format:string)=>Registration,
   sourceJobId: number, ids: number[]) {
   if (!db.inTransaction) throw Error("Unfenced discovery");
   const {rows,input}=arrival(db,ids);
@@ -117,14 +116,14 @@ export function routeFeed(db: Database, jobs: JobStore, registrationFor: (format
     if (!group.works.size) continue;
     const registration=registrationFor(group.media==="audio"?"audiobook":group.media);
     for (const [target,claims] of scopes(db,group.media,[...group.works.keys()])) {
-      const decision=readGroup(db,jobs,registration,group,sourceJobId,target,claims);
+      const decision=readGroup(db,registry,registration,group,sourceJobId,target,claims);
       if (decision.reasons.some(r=>r.reason==="busy" || r.reason==="capacity")) retry=true;
     }
   }
   return retry;
 }
 
-function readGroup(db: Database, jobs: JobStore, registration: Registration, group: Group,
+function readGroup(db: Database, registry: Registry, registration: Registration, group: Group,
   sourceJobId:number, target:number, claims:Claim[]) {
   const {media,ids,listings,revision,index}=group;
   const itemIds=claims.map(c=>c.item);
@@ -147,7 +146,7 @@ function readGroup(db: Database, jobs: JobStore, registration: Registration, gro
       item,...(current[i]==="unverified" && {active:"unverified" as const}),
       owners:owners.filter(o=>o.item===item).map(o=>({
         owner:o.owner,busy:!!o.busy,delivered:!!o.delivered,
-        pendingAfterDelivery:new Set([...pendingIds(db,o.job,o.generation),...ids]).size,
+        pendingAfterDelivery:new Set([...pendingIds(db,o.owner),...ids]).size,
       })),
     })),
   };
@@ -157,10 +156,11 @@ function readGroup(db: Database, jobs: JobStore, registration: Registration, gro
   function project(decision: Decision,_next: Facts,commit:Commit) {
     const assigned=new Set(decision.changes.flatMap(c=>c.kind==="assign"?[c.item]:[]));
     if (!assigned.size) return;
-    const recipients=projectAssignments(db,jobs,media,target,claims.filter(c=>assigned.has(c.item)),commit);
+    const recipients=projectAssignments(db,registry,media,target,claims.filter(c=>assigned.has(c.item)),commit);
     for (const {acquisition} of recipients) {
-      assignFeed(db,acquisition.jobId,commit,ids);
-      signalFeed(db,acquisition.jobId);
+      assignFeed(db,acquisition.id,commit,ids);
+      operations(db).wake("acquisition:"+acquisition.id);
+      signalFeed(db,acquisition.id);
     }
   }
   const reading=cachedReading(db,key);

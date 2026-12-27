@@ -49,7 +49,7 @@ export const recoveryPreviewSchema = z.object({ resources: z.array(recoveryResou
 export const recoveryInventorySchema = recoveryPreviewSchema.extend({ nextAfterTargetId: count.nullable() }).strict();
 export const recoveryResultSchema = z.object({
   key: recoveryKeySchema, status: z.enum(["repaired", "queued", "unchanged", "blocked"]),
-  revision, jobIds: z.array(z.number().int().positive().safe()),
+  revision, jobIds: z.array(z.number().int().positive().safe()), acquisitionIds: z.array(z.string().min(1)).optional(),
   reasons: z.array(recoveryReasonSchema),
 }).strict();
 export type RecoveryResult = z.infer<typeof recoveryResultSchema>;

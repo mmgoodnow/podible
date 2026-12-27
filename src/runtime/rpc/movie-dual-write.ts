@@ -13,7 +13,7 @@ import { bind, type RpcServices } from "./binding";
 export function bindings(db: Database, jobs: JobStore, itemServices?: RpcServices["itemServices"]) {
   const config = settings(db, jobs.writeFence(db));
   const seerrFeed = movieSeerr(db);
-  const views = movieViews(db, jobs);
+  const views = movieViews(db);
   const { routes } = movieDualWriteRouter;
   const sync = (payload: { backfillRequestIds?: number[] }) => ({
     configured: () => {

@@ -23,6 +23,7 @@ db.exec(`CREATE TRIGGER IF NOT EXISTS fixture_hydrated AFTER UPDATE OF descripti
   END`);
 using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
   const id = currentEffects()!.jobId;
+  if (id === undefined) throw Error("Metadata hydration requires a job");
   const payload = JSON.parse(fixture.jobs.getJob(id)!.payload_json ?? "{}");
   const generation = fixture.jobs.jobExecutionGeneration(id);
   if (payload.op === "crash" && !fixture.settings.getJsonState(`crashed:${id}`)) {

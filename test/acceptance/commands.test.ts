@@ -50,21 +50,24 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
         .map(table=>db.query("SELECT count(*) FROM "+table).values()[0]![0]);
       const tv = tvRouter.routes.request;
       const commands=[
-        async()=>{const r=await ctx().execute(libraryRouter.routes.create, {openLibraryKey});expect(new Set(r.acquisition_job_ids).size).toBe(2);expect(r.acquisition_job_ids).toContain(r.acquisition_job_id);return [r.book!.id,...r.acquisition_job_ids.sort()];},
-        async()=>{const {request:r}=await ctx().execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId});return [r.id,r.job!.id];},
+        async()=>{const r=await ctx().execute(libraryRouter.routes.create, {openLibraryKey});expect(new Set(r.acquisition_ids).size).toBe(2);expect(r.acquisition_ids).toContain(r.acquisition_id);return [r.book!.id,...r.acquisition_ids.sort()];},
+        async()=>{const {request:r}=await ctx().execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId});return [r.id,r.acquisition!.id];},
         async()=>{const {request:r}=await ctx().execute(tv, {tmdbId:70,seasonNumbers:[1]});return [r.requestId];},
-        async()=>{const r=await ctx().execute(itemsRouter.routes.request, album);return [r.requestId,r.jobId];},
+        async()=>{const r=await ctx().execute(itemsRouter.routes.request, album);return [r.requestId,r.acquisitionId];},
       ];
       for(const command of commands){
         const before=snapshot();
-        db.exec(`CREATE TEMP TRIGGER lost_job BEFORE INSERT ON job_executions
-          BEGIN SELECT RAISE(ABORT,'lost job'); END`);
-        await expect(command()).rejects.toThrow("lost job");
+        db.exec(`CREATE TEMP TRIGGER lost_schedule BEFORE INSERT ON operations WHEN NEW.kind='acquisition'
+          BEGIN SELECT RAISE(ABORT,'lost operation'); END`);
+        await expect(command()).rejects.toThrow("lost operation");
         restart();
         expect(snapshot()).toEqual(before);
         const ids=await command();
         const committed=snapshot();
-        expect(committed[3]).toBe(Number(before[3])+(command===commands[0]?2:1));
+        const expected=command===commands[0]?2:1;
+        expect(committed[2]).toBe(Number(before[2])+expected);
+        expect(committed.slice(3,5)).toEqual(before.slice(3,5));
+        expect(committed[5]).toBe(Number(before[5])+expected);
         restart();
         expect(await command()).toEqual(ids);
         expect(snapshot()).toEqual(committed);

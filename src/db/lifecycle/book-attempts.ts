@@ -82,12 +82,12 @@ class BookAttempts {
   constructor(private readonly db: Database) { this.store = new AttemptStore(db); }
 
   create({ provider, provider_guid, ...offer }: Omit<BookOffer, "id">, phase: ReleaseStatus, createdAt: string,
-    reason: Parameters<AttemptStore["recordSource"]>[2] = "initial", writer?:number) {
+    reason: Parameters<AttemptStore["recordSource"]>[2] = "initial", writer?:number|string) {
     const row = typedGet(this.db, dbSql.insertInto("book_offers").values(offer).returning("id"));
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;
     const item = offer.media_type + ":" + offer.book_id;
-    if (writer !== undefined && !typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", writer).where("type", "=", "acquire").where("book_id", "=", offer.book_id))) throw Error("Missing release writer");
+    if (typeof writer === "number" && !typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", writer).where("type", "=", "acquire").where("book_id", "=", offer.book_id))) throw Error("Missing release writer");
     this.store.recordSource({id,provider,externalId:provider_guid},item,reason,phase,createdAt,writer);
     return row.id;
   }

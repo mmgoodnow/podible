@@ -29,7 +29,7 @@ function source(db: Database, request: LibraryTarget, offer: string) {
   return rows[0];
 }
 
-export function registerTransfer(db: Database, jobId: number, request: LibraryTarget,
+export function registerTransfer(db: Database, request: LibraryTarget,
   transfer: Transfer, listing: Listing, nativeId: string, guard: () => void) {
   guard();
   if (listing.id !== transfer.release || transfer.authority !== "managed") throw Error("Transfer origin mismatch");
@@ -52,7 +52,7 @@ export function registerTransfer(db: Database, jobId: number, request: LibraryTa
       book_id: book.id, media_type: book.kind,
       info_hash: nativeId, title: listing.title, url: "", size_bytes: listing.bytes ?? null,
       provider, provider_guid: listing.id,
-    }, "downloading", now, "initial", jobId));
+    }, "downloading", now, "initial", request.acquisition));
     release = "book:" + bookOffer;
   }
   inventory.assign(request.acquisition, ref, release ?? offer, now, offer);
@@ -92,11 +92,11 @@ export function resolveMembers(db: Database, request: LibraryTarget, version: Ve
   return { origins, selected, bindings: ordered, evidence: fingerprint([version.id, version.item, ordered, identities]) };
 }
 
-export function queueNotice(db: Database, jobId: number, request: LibraryTarget, notice: Notice,
+export function queueNotice(db: Database, request: LibraryTarget, notice: Notice,
   guard: () => void, destination: "Plex" | "Podible") {
   guard();
   const userId = Number(notice.actor);
-  const claimant = reservations(db, jobId).find(row => row.item === notice.item && row.publisher === request.acquisition &&
+  const claimant = reservations(db, request.acquisition).find(row => row.item === notice.item && row.publisher === request.acquisition &&
       row.created && Date.parse(row.created) === notice.generation && (row.user === null ? row.request : String(row.user)) === notice.actor);
   if (!claimant?.request) throw Error("Notice outside the acquisition audience");
   const id = fingerprint([claimant.request, claimant.work, claimant.format, notice.actor, notice.generation]);
@@ -106,8 +106,8 @@ export function queueNotice(db: Database, jobId: number, request: LibraryTarget,
     new Date().toISOString(), destination);
 }
 
-export function library(db: Database, jobId: number, settings: AppSettings, clients: VideoClients = {}, check: () => void) {
-  const request = readRequest(db, jobId);
+export function library(db: Database, acquisitionId: string, settings: AppSettings, clients: VideoClients = {}, check: () => void) {
+  const request = readRequest(db, acquisitionId);
   const { catalog, demands, active, format, files, extents } = request;
   const projection: LibraryTarget = {
     acquisition: request.acquisition, catalog, title: request.title, retained: request.retained,
@@ -116,7 +116,7 @@ export function library(db: Database, jobId: number, settings: AppSettings, clie
   };
   const current = () => {
     check();
-    const latest = readRequest(db, jobId);
+    const latest = readRequest(db, acquisitionId);
     if (latest.catalog.revision !== catalog.revision || fingerprint(latest.demands) !== fingerprint(demands) ||
         fingerprint(latest.active) !== fingerprint(active)) throw Error("Changed publication authority");
     return latest;
@@ -127,7 +127,7 @@ export function library(db: Database, jobId: number, settings: AppSettings, clie
   return {
     catalog, demands, active, format, files, extents,
     register(transfer: Transfer, listing: Listing, nativeId: string) {
-      registerTransfer(db, jobId, projection, transfer, listing, nativeId, guard);
+      registerTransfer(db, projection, transfer, listing, nativeId, guard);
     },
     async publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[]): Promise<Publication> {
       const { selected, bindings, evidence } = resolveMembers(db, projection, version, files);
@@ -166,7 +166,7 @@ export function library(db: Database, jobId: number, settings: AppSettings, clie
       activateBook(db, request, book.version, book.files, book.origins, book.proof, guard);
     },
     notify(notice: Notice) {
-      queueNotice(db, jobId, projection, notice, guard, request.book ? "Podible" : "Plex");
+      queueNotice(db, projection, notice, guard, request.book ? "Podible" : "Plex");
     },
   };
 }

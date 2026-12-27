@@ -2,29 +2,29 @@ import { sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import type { Decision, Event, Facts, Input } from "@podible/engine/values/engine";
 
-// Every decision has an event identity. The optional job and generation
-// columns locate a running transport; deleting one cannot erase evidence.
+// Execution history belongs to the acquisition. RSS input jobs identify the
+// delivering source only and never own an acquisition or its history.
 export const journalSchema = `
   CREATE TABLE lifecycle_engine_events (
     id INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE,
     at TEXT NOT NULL, event TEXT NOT NULL CHECK(json_valid(event)),
     state TEXT CHECK(json_valid(state)), decision TEXT CHECK(json_valid(decision)),
     facts TEXT CHECK(json_valid(facts)), metainfo BLOB,
-    job_id INTEGER, generation INTEGER, turn INTEGER,
+    acquisition_id TEXT REFERENCES lifecycle_acquisitions(id), turn INTEGER,
     source_job_id INTEGER, target TEXT,
-    UNIQUE(job_id,generation,turn),
-    CHECK((job_id IS NULL AND generation IS NULL AND turn IS NULL)
-      OR (job_id IS NOT NULL AND generation IS NOT NULL AND turn IS NOT NULL))
+    UNIQUE(acquisition_id,turn),
+    CHECK((acquisition_id IS NULL AND turn IS NULL)
+      OR (acquisition_id IS NOT NULL AND turn IS NOT NULL AND turn>=0))
   ) STRICT;
   CREATE INDEX lifecycle_engine_history ON lifecycle_engine_events(source_job_id,target);
   CREATE TABLE lifecycle_engine_deliveries (
-    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions(id),
     release_id INTEGER NOT NULL REFERENCES release_inbox(id),
     source_job_id INTEGER NOT NULL REFERENCES jobs(id),
     event_id TEXT NOT NULL REFERENCES lifecycle_engine_events(event_id),
-    PRIMARY KEY(job_id,release_id)
+    PRIMARY KEY(acquisition_id,release_id)
   ) STRICT;
-  CREATE INDEX lifecycle_engine_dispatch ON lifecycle_engine_deliveries(source_job_id,job_id);
+  CREATE INDEX lifecycle_engine_dispatch ON lifecycle_engine_deliveries(source_job_id,acquisition_id);
   CREATE TABLE lifecycle_engine_terms (
     term TEXT NOT NULL, media TEXT NOT NULL, release_id INTEGER NOT NULL REFERENCES release_inbox(id),
     page TEXT NOT NULL REFERENCES lifecycle_engine_events(event_id),
@@ -36,13 +36,13 @@ export const journalSchema = `
   ) STRICT;`;
 
 export type Origin = { sourceJobId?: number; target?: string };
-type Turn = { jobId:number; generation:number; turn:number; facts?:object; metainfo?:Uint8Array };
+type Turn = { acquisitionId:string; turn:number; facts?:object; metainfo?:Uint8Array };
 export function appendEvent(db: Database, input: Input, origin: Origin = {}, turn?: Turn) {
   if (!db.inTransaction) throw Error("Unfenced engine observation");
   typedRun(db, sql`INSERT INTO lifecycle_engine_events
-    (event_id,at,event,source_job_id,target,job_id,generation,turn,facts,metainfo)
+    (event_id,at,event,source_job_id,target,acquisition_id,turn,facts,metainfo)
     VALUES(${input.id},${input.at},${JSON.stringify(input.event)},${origin.sourceJobId ?? null},${origin.target ?? null},
-      ${turn?.jobId ?? null},${turn?.generation ?? null},${turn?.turn ?? null},
+      ${turn?.acquisitionId ?? null},${turn?.turn ?? null},
       ${turn?.facts ? JSON.stringify(turn.facts) : null},${turn?.metainfo ?? null})`);
 }
 
@@ -74,7 +74,7 @@ export function commitEvent(db: Database, input: Input, facts: Facts, decision: 
   // Only standalone inputs need a replay projection. A stream of related
   // observations already carries its initial facts and ordered deltas.
   const row = typedGet(db, sql<{sourceJobId:number|null;target:string|null}>`
-    UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN job_id IS NULL THEN ${JSON.stringify(facts)} END
+    UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN acquisition_id IS NULL THEN ${JSON.stringify(facts)} END
     WHERE event_id=${input.id} AND at=${input.at} AND event=${JSON.stringify(input.event)} AND decision IS NULL
     RETURNING source_job_id AS sourceJobId,target`);
   if (!row) throw Error("Stale engine decision");
@@ -90,13 +90,13 @@ export function commitEvent(db: Database, input: Input, facts: Facts, decision: 
   }
 }
 
-export function assignFeed(db: Database, jobId: number, commit: Commit, ids: number[]) {
+export function assignFeed(db: Database, acquisitionId: string, commit: Commit, ids: number[]) {
   const authorization=active.get(commit);
   if (!db.inTransaction || !commit.sourceJobId || authorization?.db!==db || !authorization.consumed ||
       authorization.bytes!==JSON.stringify(commit.decision)) throw Error("Unfenced feed assignment");
-  typedRun(db, sql`INSERT INTO lifecycle_engine_deliveries(job_id,release_id,source_job_id,event_id)
-    SELECT ${jobId},value,${commit.sourceJobId},${commit.id} FROM json_each(${JSON.stringify(ids)}) WHERE true
-    ON CONFLICT(job_id,release_id) DO NOTHING`);
+  typedRun(db, sql`INSERT INTO lifecycle_engine_deliveries(acquisition_id,release_id,source_job_id,event_id)
+    SELECT ${acquisitionId},value,${commit.sourceJobId},${commit.id} FROM json_each(${JSON.stringify(ids)}) WHERE true
+    ON CONFLICT(acquisition_id,release_id) DO NOTHING`);
 }
 
 // Both the source row and its arrival stay authoritative. Only keys to
@@ -117,14 +117,32 @@ export function indexReading(db: Database, evidence: string, eventId: string) {
 
 // Running acquisition leases still need an ordered cursor and provider data.
 // Their event IDs are independent of the lease and its retry counter.
-export function journal(db: Database, jobId: number, generation: number) {
+export function journal(db: Database, acquisitionId: string) {
   type Row = {event_id:string;turn:number; at:string; event:string; facts:string|null; metainfo:Uint8Array|null; decision:string|null};
   function append(turn:number,event:Event,facts?:object,metainfo?:Uint8Array) {
-    appendEvent(db,{id:crypto.randomUUID(),at:new Date().toISOString(),event},{},{jobId,generation,turn,facts,metainfo});
+    appendEvent(db,{id:crypto.randomUUID(),at:new Date().toISOString(),event},{},{acquisitionId,turn,facts,metainfo});
   }
   function read(after=-1) {
     return typedAll(db, sql<Row>`SELECT event_id,turn,at,event,facts,metainfo,decision
-      FROM lifecycle_engine_events WHERE job_id=${jobId} AND generation=${generation} AND turn>${after} ORDER BY turn`);
+      FROM lifecycle_engine_events WHERE acquisition_id=${acquisitionId} AND turn>${after} ORDER BY turn`);
   }
   return {append,read};
+}
+
+export function forgetJournals(db:Database,attempts:readonly string[]) {
+  if (!db.inTransaction) throw Error("Unfenced acquisition removal");
+  const owners = JSON.stringify(attempts);
+  // The lease can expire after an irreversible write and before the
+  // receipt. Forgetting that journal would lose the reconciliation key.
+  if (typedGet(db,sql`SELECT 1 FROM lifecycle_engine_events e
+    WHERE e.acquisition_id IN (SELECT value FROM json_each(${owners}))
+    AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=e.acquisition_id)
+    AND (e.decision IS NULL OR e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish')) LIMIT 1`))
+    throw Error("Unresolved acquisition effects prevent removal");
+  typedRun(db,sql`DELETE FROM lifecycle_engine_deliveries
+    WHERE acquisition_id IN (SELECT value FROM json_each(${owners}))`);
+  typedRun(db,sql`DELETE FROM lifecycle_engine_readings WHERE event_id IN (
+    SELECT event_id FROM lifecycle_engine_events WHERE acquisition_id IN (SELECT value FROM json_each(${owners})))`);
+  typedRun(db,sql`DELETE FROM lifecycle_engine_events
+    WHERE acquisition_id IN (SELECT value FROM json_each(${owners}))`);
 }

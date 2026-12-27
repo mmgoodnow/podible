@@ -1,5 +1,5 @@
 import { forStateWrite, forTvAdmission, forTvRetentionService } from "./inputs";
-import { admittedJob } from "./jobs";
+import { finishFixtureVideo } from "./pressure";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -37,7 +37,8 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, options.multi || options.crossSeasonFile ? 4 : 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });
-  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial"), { status: "succeeded" }).acquisition;
+  const { acquisition, shared: reused } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial");
+  expect(reused).toBe(false);
   const seedDir = path.join(settings.tv.managedRoot, "downloads", "season-pack"); await fs.mkdir(seedDir, { recursive: true });
   const files: { id: string; relativePath: string; sizeBytes: number; probe: Record<string, unknown>; episodeIds: number[];
     canonical: string; seed: string; name: string; bytes: Buffer<ArrayBuffer> }[] = [];
@@ -58,7 +59,7 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
     verified:files.flatMap(file=>file.episodeIds.map(id=>"tv:"+request.targetId+":"+id)),
   });
   repo.tv.clearPublication(request.targetId, versionId);
-  repo.tv.finishAcquisition(acquisition.id);
+  finishFixtureVideo(repo, "tv", acquisition.id);
   // Plex cannot render a combined file across seasons. Audit the selected file directly.
   if (!options.crossSeasonFile) await reconcileTvView(repo.tv, roots);
   const views = options.crossSeasonFile ? [] : tvViewEntries(repo.tv, roots).map((entry) => path.join(roots.viewRoot, entry.relativePath));

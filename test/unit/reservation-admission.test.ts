@@ -1,29 +1,46 @@
 import { expect, test } from "bun:test";
-import { dispatchAdmission, planAdmission, type Writer } from "@podible/engine/demand";
+import { planAdmission, type Writer } from "@podible/engine/demand";
+
+import { apply, emptySlice, step } from "@podible/engine/step";
+import type { ReservationRequest } from "@podible/engine/values/engine";
 
 const live: Writer = { id: 1, state: "live", outstanding: false };
 const failed: Writer = { id: 2, state: "failed", outstanding: true };
 const stopped: Writer = { id: 3, state: "cancelled", outstanding: false };
 
 test("allocate once, then group only uncovered items unless approval requires the whole roster", () => {
-  const plan = planAdmission([1,2,3],[{job:1, items:[1], writers:[live]}]);
-  const calls:string[] = [];
-  const effects = {
-    resume() { calls.push("resume"); },
-    start(items:number[]) { calls.push("start:"+items); return items[0]!; },
+  const state = emptySlice([{scope:"owners",id:"show",revision:"1"}]);
+  const request: ReservationRequest = {
+    work:"show",reason:"initial",intent:"ensure",limit:1,
+    members:["a","b","c"].map(id=>({id,active:null})),
+    owners:[{id:"existing",items:["a"],footprint:["a"],state:"live",outstanding:false}],
   };
-  for (const groups of [[[2]],[[2,3],[3]],[[2,3,1]],[[2,3],[]]]) {
-    expect(() => dispatchAdmission(plan,{...effects,partition:()=>groups})).toThrow("Invalid acquisition partition");
-    expect(calls).toEqual([]);
-  }
-  const approved = dispatchAdmission(plan,{...effects,wholeRoster:true});
-  expect(approved.primary).toEqual({acquisition:1,shared:true});
-  expect(calls).toEqual(["resume"]);
-  calls.length = 0;
-  const normal = dispatchAdmission(plan,{...effects,partition:items=>items.map(item=>[item])});
-  expect(normal.all.map(row=>row.acquisition)).toEqual([1,2,3]);
-  expect(normal.primary).toEqual({acquisition:2,shared:false});
-  expect(calls).toEqual(["resume","start:2","start:3"]);
+  const run = (changes:Partial<ReservationRequest>)=>{
+    const input = {id:"receipt",at:"2026-01-01T00:00:00.000Z",event:{kind:"reserve-items" as const,request:{...request,...changes}}};
+    const decision = step(state,input);
+    expect(decision.changes.map(c=>c.kind)).toEqual(["admit"]);
+    expect(decision.effects).toEqual([]);
+    expect(step(state,JSON.parse(JSON.stringify(input)))).toEqual(decision);
+    return apply(state,decision).allocation!;
+  };
+  expect(run({})).toMatchObject({joined:["existing"],start:[["b"],["c"]],resume:[]});
+  expect(run({signal:true})).toMatchObject({joined:["existing"],resume:[{id:"existing",action:"wake"}]});
+  expect(run({reason:"upgrade"})).toMatchObject({joined:["existing"],start:[]});
+  expect(()=>run({limit:0})).toThrow("Invalid acquisition limit");
+  expect(()=>run({members:[request.members[0]!,request.members[0]!]})).toThrow("Invalid reservation snapshot");
+});
+
+test("the reducer distinguishes available, future, unsettled and replaceable items before reserving", () => {
+  const state = emptySlice([{scope:"owners",id:"work",revision:"2"}]);
+  const request:ReservationRequest = {work:"work",intent:"ensure",reason:"initial",
+    members:[{id:"a",active:"v1"},{id:"b",eligibleAt:"2030-01-01",active:null},
+      {id:"c",active:"v2"},{id:"d",active:null},{id:"e",active:null,group:"another"}],
+    owners:[{id:"add",state:"failed",outstanding:true,items:["c"],footprint:["c"]},
+      {id:"failed",state:"failed",outstanding:false,items:["d"],footprint:["d","other"]}]};
+  const allocation=apply(state,step(state,{id:"event",at:"2026-01-01",event:{kind:"reserve-items",request}})).allocation;
+  expect(allocation).toEqual({work:"work",reason:"initial",satisfied:["a","c"],deferred:["b"],
+    joined:["add"],resume:[{id:"add",action:"retry"}],start:[["d"],["e"]],
+    release:[{id:"failed",items:["d"],finish:false}]});
 });
 
 test("one request can join an existing batch, retry a publisher and need a new item", () => {

@@ -1,25 +1,18 @@
-import { underPressure } from "@podible/engine/retention";
-import { familyById, familyByStorage, familyIdentity, orderedJobs } from "@podible/application/formats";
-import { itemCommand } from "@podible/application/item-command";
-import type { AppSettings } from "@podible/application/settings-schema";
+import { familyById, familyIdentity, orderedJobs } from "@podible/application/formats";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../db/job-store";
 import { catalog } from "../runtime/persistence/books";
-import { itemJobs, operations } from "../runtime/persistence/jobs";
+import { operations } from "../runtime/persistence/jobs";
 
 import { workerJobs } from "./job-connection";
 import type { FamilyRegistration } from "../media/formats";
 import type { TransferMetricsAdapters } from "../media/transfer-metrics-collect";
 import { workerRegistrations } from "../runtime/family-host";
 import { lifecycleIdentities } from "../runtime/lifecycle-catalog";
-import { projectContinuation } from "../runtime/persistence/engine-feed-storage";
 import type { Registration } from "@podible/engine/values/family";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { sendPushoverNotification } from "../notify";
-import { isExecutionInterruption } from "../runtime/execution-control";
 import { currentEffects, defaultStallMs, withExecutionEffects } from "../runtime/execution-effects";
-import { dispatchLifecycle } from "./bindings/lifecycle";
-import { consumeSelection } from "./job-operation";
 import { notifyJobFailure } from "./failure";
 import { handlerTurn } from "./handler-turn";
 import { holdJobLease } from "./job-operation";
@@ -61,7 +54,7 @@ export type WorkerStartup = DiscoveryProviders & Parameters<typeof maintenance>[
   lifecycleReaders?: readonly Registration[];
 };
 type Registered = { [K in JobName]: Binding<K> }[JobName];
-const acquisitions = new Set<JobName>(["acquire", "movie_acquire", "tv_acquire", "item_lifecycle"]);
+
 
 function jobBindings(host: WorkerStartup, options: Options, registrations: readonly FamilyRegistration[]) {
   const { db, onLog, modelProvider, itemServices } = host;
@@ -98,9 +91,9 @@ function jobBindings(host: WorkerStartup, options: Options, registrations: reado
   }
   // Fail closed during the integration interval. Keeping this list explicit
   // prevents a lost binding from silently becoming a successful no-op.
-  const deferred = new Set<JobName>(["import", "torrent_reuse", "torrent_reuse_feed"]);
+  const deferred = new Set<JobName>(["import", "torrent_reuse", "torrent_reuse_feed", "acquire", "movie_acquire", "tv_acquire", "item_lifecycle"]);
   for (const kind of JOB_TYPES) {
-    if (Number(routes.has(kind)) + Number(deferred.has(kind)) + Number(acquisitions.has(kind)) !== 1)
+    if (Number(routes.has(kind)) + Number(deferred.has(kind)) !== 1)
       throw Error("Missing or ambiguous operation binding: " + kind);
   }
   function lookup<K extends JobName>(kind: K): Binding<K> {
@@ -137,9 +130,9 @@ function isMaintenance(kind: JobName): kind is MaintenanceKind {
   return jobPolicy[kind].mode === "maintenance";
 }
 
-async function dispatch(db: Database, scoped: JobStore, ops: ReturnType<typeof operations>,
+async function dispatch(scoped: JobStore, ops: ReturnType<typeof operations>,
   lookup: ReturnType<typeof jobBindings>["lookup"], admission: Admission,
-  base: BaseTurn, host: WorkerStartup) {
+  base: BaseTurn) {
   const { kind, claim } = admission;
   function call<K extends JobName>(name: K, turn: Parameters<Binding<K>["select"]>[1]) {
     const selected = lookup(name).select(admission, turn, scoped);
@@ -152,17 +145,7 @@ async function dispatch(db: Database, scoped: JobStore, ops: ReturnType<typeof o
 
   let next: JobResult;
   if (isMachineJob(kind)) {
-    if (kind === "chapter_analysis" || kind === "torrent_reuse_backfill") next = await call(kind, base);
-    else {
-      if (!acquisitions.has(kind))
-        throw Error("Lifecycle route awaiting integration: " + kind);
-      consumeSelection(admission, kind, base.job);
-      const family = scoped.acquisitionFamily(base.job);
-      return dispatchLifecycle(db, base, host.getSettings(), {
-        movie: host.movieServices?.library, tv: host.tvServices?.library,
-        probe: kind === "tv_acquire" ? host.tvServices?.probe : host.movieServices?.probe,
-      }, family, host.lifecycleReaders);
-    }
+    next = await call(kind, base);
   } else if (isMaintenance(kind)) {
     if (!admission.exclusive) throw new Error("Maintenance requires exclusive admission");
     const maintenance = maintenanceReceipts(methods(ops, "checkpoint"), claim, base.active);
@@ -175,49 +158,6 @@ async function dispatch(db: Database, scoped: JobStore, ops: ReturnType<typeof o
   return next === "done" ? { to: "done" as const } : next;
 }
 
-// Only defer an unstarted search. Partial selections, transfers and
-// registrations awaiting acknowledgement must always be reconciled.
-async function deferSearch(admission: Admission, resolveRoot: () => ((settings: AppSettings) => string) | undefined,
-  getSettings: () => AppSettings, observe: typeof observeRetentionDisk) {
-  const { kind, claim } = admission;
-  if (claim.stage !== jobPolicy[kind].stage || claim.failures || claim.state_json !== null) return false;
-  const rootFor = resolveRoot();
-  if (!rootFor) return false;
-  const settings = getSettings();
-  const root = rootFor(settings);
-  if (!root || settings.retention.minimumFreeBytes <= 0) return false;
-  try {
-    const disk = await observe(root);
-    return disk.state !== "unknown" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes);
-  } catch (error) {
-    if (isExecutionInterruption(error)) throw error;
-    return true;
-  }
-}
-
-// Check the installed catalog before the scheduler can take a lease. A
-// successful preflight never substitutes for validating the live reservation.
-function checkPendingFamilies(db: Database, jobs: JobStore, readers: readonly Registration[] = []) {
-  const installed = jobs.familyIdentities;
-  for (const job of jobs.pendingJobs()) {
-    if (job.type === orderedJobs.feed) {
-      const family = feedOwner(job.payload_json);
-      if (family !== null) familyById(family, installed);
-    }
-    if (job.type !== orderedJobs.acquire) continue;
-    const command = itemCommand.parse(JSON.parse(job.payload_json ?? "null"));
-    const stored = itemJobs(db, jobs).family(command.workId);
-    const identity = familyByStorage(stored, installed);
-    if (identity.adapter !== "ordered" || (command.feed && command.feed.family !== identity.family))
-      throw Error("Mismatched acquisition family");
-    const reader = readers.find(r => r.catalog?.family === identity.family);
-    if (reader && !reader.catalog!.entries.some(entry => entry.catalog.work === command.workId))
-      throw Error("Unsupported pending catalog work");
-    if (command.action !== "retire" && jobs.acquisitionFamily(job) !== identity)
-      throw Error("Mismatched acquisition family");
-  }
-}
-
 export function bindJobRunner(host: WorkerStartup, options: Options) {
   const installed = workerRegistrations(host);
   const identities = [...installed.map(familyIdentity), ...lifecycleIdentities(host.lifecycleReaders)];
@@ -225,9 +165,14 @@ export function bindJobRunner(host: WorkerStartup, options: Options) {
   const { db, onLog } = host;
   const getSettings = host.getSettings.bind(host);
   const jobs = workerJobs(db).forFamilies(identities);
-  checkPendingFamilies(db, jobs, host.lifecycleReaders);
+  for (const job of jobs.pendingJobs()) {
+    if (job.type === orderedJobs.feed) {
+      const family = feedOwner(job.payload_json);
+      if (family !== null) familyById(family, identities);
+    }
+  }
   const titles = catalog(db, jobs);
-  const { stallMs, observeDisk } = options;
+  const { stallMs } = options;
   return async function runJobOperation(admission: Admission, copies: Set<string>) {
     const lease = holdJobLease(db, admission);
     const { job, generation } = lease;
@@ -249,15 +194,6 @@ export function bindJobRunner(host: WorkerStartup, options: Options) {
         }
         check();
         const scoped = jobs.guarded(check);
-        if (observeDisk && await deferSearch(admission, () => {
-          if (kind === "acquire") return settings => settings.libraryRoot;
-          if (kind === "movie_acquire") return settings => settings.movies.managedRoot;
-          if (kind === "tv_acquire") return settings => settings.tv.managedRoot;
-        }, getSettings, observeDisk)) {
-          active();
-          return { to: "waiting" as const, stage: claim.stage, deadline: Date.now() + 60_000 };
-        }
-        check();
         const ops = operations(db, scoped.writeFence(db));
         const base: BaseTurn = {
           job, generation, stage: claim.stage, state_json: claim.state_json, active, check,
@@ -267,20 +203,13 @@ export function bindJobRunner(host: WorkerStartup, options: Options) {
             ops.checkpoint(claim, state, stage);
           },
         };
-        return dispatch(db, scoped, ops, lookup, admission, base, host);
+        return dispatch(scoped, ops, lookup, admission, base);
       });
       // An explicitly deferred synchronous writer may reuse the scoped
       // commands only inside the terminal fenced transaction.
       committing = true;
       try {
-        if (typeof next !== "function" && next.to === "handoff") {
-          // Releasing the existing reservation and claiming the uncovered
-          // items must either both commit or leave the old worker resumable.
-          jobs.transaction(() => {
-            lease.finish({to:"done"});
-            projectContinuation(db, jobs, job.id, generation);
-          });
-        } else lease.finish(next);
+        lease.finish(next);
       } finally { committing = false; }
     } catch (error) {
       const result = lease.fail(error);

@@ -14,7 +14,7 @@ export async function createOrReuseBookFromOpenLibrary(
   },
   openLibraryKey: string,
   options: { addedByUserId?: number | null; testOnly?: boolean } = {}
-): Promise<{ bookId: number; acquisitionJobId: number; acquisitionJobIds:number[] }> {
+): Promise<{ bookId: number; acquisitionId: string | null; acquisitionIds: string[] }> {
   const resolved = await resolveOpenLibraryCandidate({ openLibraryKey });
   if (!resolved) {
     throw new Error("Open Library match not found");
@@ -47,8 +47,7 @@ export async function createOrReuseBookFromOpenLibrary(
     });
 
     if (options.testOnly) repo.testRequests.mark("book", book.id, book.id, options.addedByUserId ?? 0);
-    const {jobId,jobIds} = admitBookFormats(repo,book.id);
-    return {bookId:book.id, acquisitionJobId:jobId, acquisitionJobIds:jobIds};
+    return {bookId:book.id, ...admitBookFormats(repo,book.id)};
   });
 
   // Enrichment is optional. The stale metadata worker can retry it independently.

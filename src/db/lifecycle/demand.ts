@@ -15,6 +15,20 @@ export type Request = {
 );
 const prefix = { books: "book:", movies: "movie:", tv: "tv:" };
 
+export function bookAcquisitions(bookId:number) {
+  return dbSql.selectFrom("lifecycle_acquisition_items as m")
+    .innerJoin("lifecycle_items as i","i.id","m.item_id")
+    .select("m.acquisition_id").distinct().where("i.work_id","=","book:"+bookId);
+}
+
+// Book cleanup also rewrites the shared reader view. A reservation for a
+// different format on the same work still protects that view. An expired
+// lease or missing timer is not evidence that the acquisition finished.
+export function hasOpenBookAcquisition(db:Database,bookId:number) {
+  return !!typedGet(db,dbSql.selectFrom("lifecycle_acquisitions").select("id")
+    .where("status","=","open").where("id","in",bookAcquisitions(bookId)).limit(1));
+}
+
 class CatalogDemand {
   private readonly store: DemandStore;
   constructor(private readonly db: Database) { this.store = new DemandStore(db); }
@@ -95,14 +109,11 @@ class CatalogDemand {
   removeBook(bookId: number) {
     const privateReleases = typedAll(this.db, dbSql.selectFrom("book_offers").select("id")
       .where("book_id", "=", bookId)).map(row => "book:" + row.id);
-    const attempts = typedAll(this.db, dbSql.selectFrom("jobs").select("acquisition_id")
-      .distinct().where("type", "=", "acquire").where("book_id", "=", bookId)
-      .where("release_id", "is", null).where("acquisition_id", "is not", null)
-      .$narrowType<{ acquisition_id: string }>()).map(row => row.acquisition_id);
+    const attempts = typedAll(this.db,bookAcquisitions(bookId)).map(row=>row.acquisition_id);
     const requests = typedAll(this.db, dbSql.selectFrom("book_request_keys").select("id")
       .where("book_id", "=", bookId)).map(row => "book:" + row.id);
     new LifecycleStore(this.db).forgetWork("book:" + bookId,{
-      attempts: [...privateReleases, ...attempts],
+      attempts: [...new Set([...privateReleases, ...attempts])],
       requests: ["library:" + bookId, ...requests],
       privateReleases,
     });

@@ -14,11 +14,11 @@ import { reservations } from "./engine-request";
 
 // The existing items transport grants a catalog work, never a destination
 // filename or a release. Supply the same data and effects as the native views.
-export function orderedLibrary(db: Database, jobId: number, settings: AppSettings, family: string,
+export function orderedLibrary(db: Database, acquisitionId: string, settings: AppSettings, family: string,
   readers: readonly Registration[], check: () => void) {
   function current() {
     check();
-    const rows = reservations(db, jobId);
+    const rows = reservations(db, acquisitionId);
     const first = rows[0];
     if (!first || rows.some(r => r.work !== first.work || r.format !== first.format ||
         (r.active && r.publisher !== r.acquisition))) throw Error("Unverified ordered reservation");
@@ -51,7 +51,7 @@ export function orderedLibrary(db: Database, jobId: number, settings: AppSetting
   const media = {
     ...initial,
     register(transfer: Transfer, listing: Listing, nativeId: string) {
-      registerTransfer(db,jobId,target,transfer,listing,nativeId,guard);
+      registerTransfer(db,target,transfer,listing,nativeId,guard);
     },
     async publish(version: Version, files: readonly File[], destination: string): Promise<Publication> {
       const { selected, bindings, evidence } = resolveMembers(db,target,version,files);
@@ -92,10 +92,9 @@ export function orderedLibrary(db: Database, jobId: number, settings: AppSetting
       });
       const store = new LifecycleStore(db,undefined,guard);
       const parts = [...sources.values()];
-      const acquisitionId = initial.acquisition;
       store.stage({ acquisitionId, versionId:version.id, transferId:parts[0]!.transferId,
         releaseId:parts[0]!.releaseId, sources:parts, items:[{itemId:version.item,files:objects}] });
-      sealTransfers(db,jobId,acquisitionId,version.id,parts,guard);
+      sealTransfers(db,acquisitionId,version.id,parts,guard);
       const versions = new VersionStore(db);
       const scope = attemptScope(acquisitionId);
       const {wanted} = store.assertStaged(acquisitionId,version.id);
@@ -103,7 +102,7 @@ export function orderedLibrary(db: Database, jobId: number, settings: AppSetting
         throw Error("Changed ordered publication");
       versions.close(scope,version.id);
     },
-    notify(notice: Notice) { queueNotice(db,jobId,target,notice,guard,"Podible"); },
+    notify(notice: Notice) { queueNotice(db,target,notice,guard,"Podible"); },
   };
   return { current,media };
 }

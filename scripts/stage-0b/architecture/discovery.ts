@@ -12,21 +12,25 @@ const journal = "packages/lifecycle/engine-journal.ts";
 const step = "packages/engine/step.ts";
 const host = "src/worker/lifecycle/host.ts";
 const session = "src/worker/lifecycle/session.ts";
-const gateway = "src/runtime/persistence/engine-decision.ts";
+const gateway = "packages/lifecycle/engine-decision.ts";
+const allocation = "src/db/lifecycle/admission.ts";
+const scheduling = "src/runtime/persistence/acquisition-queue.ts";
+const dispatcher = "src/worker/operation-dispatcher.ts";
+const demand = "packages/engine/demand.ts";
 const intake = "src/runtime/persistence/engine-intake.ts";
 const view = "src/runtime/persistence/engine-view.ts";
 const invoker = "src/worker/invoker.ts";
 const lifecycle = "src/worker/bindings/lifecycle.ts";
 const required = new Map([
-  [route, [intake, matching, targets, reservation, step, journal, gateway]],
+  [route, [intake, matching, targets, reservation, journal, gateway]],
   [intake, [journal]], [binding, [intake]], ["src/http.ts", [intake]],
+  [allocation,[gateway]], [dispatcher,[lifecycle,scheduling]], [scheduling,[reservation]], [step,[demand]],
   [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, host]],
 ]);
-const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle];
+const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling];
 const privateDecisions = /^packages\/engine\/(?:consider|offer|receipts|apply)\.ts$/;
 const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
-// These helpers still have consumers in the old recovery and publication
-// tests. A production import would bring back a second workflow.
+// Retired worker implementations must stay off the production graph.
 const isolated = /^src\/worker\/(?:provider-step|publication-wait|video-maintenance|media-completion)\.ts$/;
 
 // The existing graph includes type imports, re-exports and resolved relative
@@ -41,8 +45,8 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   }
   for (const [file, imports] of edges) for (const dep of imports) {
     if (file === matching || isolated.test(dep) || (file === targets && !allowed.has(dep)) ||
-        (dep === reservation && ![route, invoker].includes(file)) ||
-        (dep === step && ![route, gateway, session, view].includes(file)) ||
+        (dep === reservation && ![route, scheduling].includes(file)) ||
+        (dep === step && ![gateway, session].includes(file)) ||
         (privateDecisions.test(dep) && !file.startsWith("packages/engine/")) ||
         (([admission, reservation, binding, gateway, "src/worker/indexer-feeds.ts"].includes(file) ||
           file.startsWith("src/worker/lifecycle/")) && ranking.test(dep)))
@@ -57,15 +61,21 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     if (file !== journal && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:events|deliveries|terms|readings)\b/i.test(source))
       errors.push(file + " writes the engine journal");
     if (source.includes("lifecycle_engine_feed_decisions")) errors.push(file + " uses the separate feed journal");
-    if (!file.startsWith("packages/engine/") && !edges.get(file)?.has(step) && !edges.get(file)?.has(journal)) continue;
+    if (isolated.test(file)) errors.push("Retired worker " + file);
+    if (!file.startsWith("packages/engine/") && !edges.get(file)?.has(demand) && !edges.get(file)?.has(step) && !edges.get(file)?.has(journal)) continue;
     const scan = createScanner(true, undefined, source);
     let declarations = 0, previous = "";
     while (scan.scan() !== SyntaxKind.EndOfFile) {
       const token = scan.getTokenText();
+      if (file !== step && file !== demand && edges.get(file)?.has(demand) &&
+          ["planAdmission", "admissionEligibility", "admissionGroups", "dispatchAdmission", "reserveItems"].includes(token)) {
+        errors.push(file + " bypasses reservation planning in step");
+        break;
+      }
       if (file === step && previous === "function" && token === "step") declarations++;
       if (file !== gateway && ((edges.get(file)?.has(step) && token === "step") ||
           (edges.get(file)?.has(journal) && token === "commitEvent") ||
-          (previous === "import" && token === "*") || (previous === "export" && token === "*"))) {
+          ((previous === "import" || previous === "export") && token === "*"))) {
         errors.push(file + " bypasses the decision gateway");
         break;
       }
@@ -84,6 +94,13 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     const source = files.get(file);
     if (source && pattern.test(sources.transformSync(source))) errors.push(file + " " + message);
   }
+  reject(allocation, /\b(?:ensureJob|linkJob|enqueueExecution|createJob|jobId|job_executions|dispatchAdmission|planAdmission)\b/,
+    "admission assigned work to a job or planned outside step");
+  reject(scheduling, /\b(?:jobs|JobStore|jobId|job_executions|job_id)\b/, "acquisition scheduling depends on a job");
+  reject(invoker, /\b(?:dispatchLifecycle|driveLifecycle|projectContinuation)\b/, "acquisition dispatched as a job");
+  for (const file of [host, lifecycle, journal, session, "src/runtime/persistence/engine-request.ts"])
+    reject(file, /\b(?:job_id|jobId|job_executions|execution_generation|JobRow|BaseTurn)\b/,
+      "acquisition execution depends on a job");
   reject(matching, /\b(?:active|busy|quality|policy|defaults|coverage|edition|eligibleAt|upgrade|transfer|owners|format|fetch|Bun|process|globalThis)\b/,
     "matching can see more than titles and references");
   reject(targets, /\b(?:lifecycle_(?!(?:works|items|demands|suspensions|tv_items)\b)\w+|jobs|operations|(?:movie|tv)_version_keys|active_version_id|policy_json|facts_json)\b/i,
@@ -110,20 +127,27 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
 export function checkDiscoveryControls() {
   const edges: Graph = new Map([...required].map(([file, deps]) => [file, new Set(deps)]));
   const files = new Map(boundaries.map(f => [f, ""]));
+  edges.set(session,new Set([step]));
+  edges.set(host,new Set([journal]));
+  edges.set(admission, new Set([demand]));
   files.set(step, "export function step() {}");
   assert.deepEqual(discoveryViolations(files, edges), []);
   for (const [from, to] of [[matching, "bun:sqlite"], [matching, "src/public-barrel.ts"],
     [targets, "src/runtime/persistence/engine-request.ts"], [binding, reservation],
     [admission, "packages/video/quality.ts"], [host, "packages/engine/offer.ts"],
-    [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
+    [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
     const graph = new Map(edges).set(from, new Set([...(edges.get(from) ?? []), to]));
     assert.deepEqual(discoveryViolations(files, graph), [from + " -> " + to]);
   }
   for (const [file, source] of [
     [step, "export function step(i: string): void; export function step(i: unknown) {}"],
     [step, "export function step() {} type FeedDecision = unknown"],
-    [route, 'import { step as evaluate } from "@podible/engine/step"'],
+    [session, 'import { step as evaluate } from "@podible/engine/step"'],
     [route, 'import { commitEvent as save } from "@podible/lifecycle/engine-journal"'],
+    [admission, 'import {reserveItems as choose} from "@podible/engine/demand"'],
+    [allocation, 'function project() { ensureJob() }'],
+    [host, 'export const owner = input.jobId'],
+    [invoker, 'dispatchLifecycle(db, job)'],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],
   ] as const) {
     assert.equal(discoveryViolations(new Map(files).set(file, source), edges).length, 1, source);

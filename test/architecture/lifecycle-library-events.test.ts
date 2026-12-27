@@ -3,6 +3,7 @@ import { readFile, readlink, realpath, unlink, writeFile } from "node:fs/promise
 import { join, relative } from "node:path";
 import type { Decision, Event, Facts } from "@podible/engine/values/engine";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
+import { operations } from "../../src/runtime/persistence/jobs";
 import { fixture } from "../fixtures/pressure";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { calls, completeTransfer, presentFeed, sourceRow, type Offering } from "./lifecycle-client";
@@ -20,9 +21,100 @@ const neighbor = film("A Fixture Film 2024 WEB 1080p");
 const episode: Offering = { ...film("A Work S02E01 1080p"), media: "tv" };
 const upgrade = { ...film("A Fixture Film 2024 1080p"), incomplete: true };
 
-type Row = { id: number; job_id: number | null; generation: number | null; event_id: string;
+type Row = { id: number; acquisition_id: string | null; event_id: string;
   state: string | null; event: string; decision: string };
 type Read = { work: string; revision: string; listings: string[] };
+
+test("A movie survives a lost add reply and reaches playback with acquisition jobs forbidden", async () => {
+  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
+  await using f = await fixture();
+  const { root, db, settings } = f;
+  const app = await scenario(f, "movie-no-job");
+  const opened = Date.now() + 1_000;
+  const external = (kind: string) => calls(root).filter(row => row.kind === kind);
+  const film = { tmdbId: fixtureMovie.tmdbId };
+
+  // The triggers live in the on-disk database and therefore guard every
+  // process, including the two workers that take over after the crash.
+  db.exec(`
+    CREATE TRIGGER no_acquisition_job BEFORE INSERT ON jobs
+      BEGIN SELECT RAISE(ABORT, 'This movie must be acquired without a job'); END;
+    CREATE TRIGGER no_acquisition_execution BEFORE INSERT ON job_executions
+      BEGIN SELECT RAISE(ABORT, 'This movie must not depend on a job execution'); END;
+    CREATE TRIGGER require_admission BEFORE INSERT ON lifecycle_acquisitions
+      WHEN NOT EXISTS (SELECT 1 FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+        WHERE e.event->>'$.kind'='reserve-items' AND c.value->>'$.kind'='admit')
+      BEGIN SELECT RAISE(ABORT, 'No committed admission for this acquisition'); END;
+  `);
+  const emptyJobs = () => {
+    expect(app.sql("SELECT id FROM jobs")).toEqual([]);
+    expect(app.sql("SELECT job_id FROM job_executions")).toEqual([]);
+  };
+  emptyJobs();
+  const { request } = await app.rpc("movies.request", film);
+  const available = async () => (await app.rpc("requests.get", { requestId: request.id })).request.available;
+  const owners = () => app.sql("SELECT id,status FROM lifecycle_acquisitions");
+  expect(owners()).toHaveLength(1);
+  const id = String(owners()[0]![0]);
+  expect(owners()).toEqual([[id, "open"]]);
+  const run = "acquisition:" + id;
+  const ops = operations(db);
+  expect(ops.get(run)).toMatchObject({ kind: "acquisition", status: "ready" });
+  expect(app.sql("SELECT acquisition_id,item_id FROM lifecycle_acquisition_items WHERE reserved=1"))
+    .toEqual([[id, expect.stringMatching(/^movie:/)]]);
+  const history = () => app.sql(`SELECT acquisition_id,turn,event_id,decision->>'$.effects[0].action.kind'
+    FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL ORDER BY turn`);
+  expect(await available()).toBe(false);
+  expect(await worker(root, "crash", opened)).toBe("SIGKILL");
+  const accepted = external("accepted");
+  expect(accepted).toHaveLength(1);
+  const claim = ops.get(run);
+  if (!claim?.lease) throw Error("The crashed movie worker did not own an operation");
+  const stale = { ...claim, lease: claim.lease };
+  const pending = history();
+  expect(pending.at(-1)?.[3]).toBe("add");
+  expect(pending.every(([owner, turn], index) => owner === id && index === turn)).toBe(true);
+  expect(app.active()).toEqual([]);
+  expect(await available()).toBe(false);
+  emptyJobs();
+
+  // A rival worker cannot settle a still-owned attempt, even after the
+  // external service recorded the add. After expiry it must reconcile first.
+  await worker(root, "finish", stale.due_ms - 1);
+  expect(history()).toEqual(pending);
+  expect(external("inspect-client")).toEqual([]);
+  expect(app.count("add-request")).toBe(1);
+  await worker(root, "finish", stale.due_ms + 1);
+  const settled = history();
+  expect(settled.slice(0, pending.length)).toEqual(pending);
+  expect(settled[pending.length]?.[3]).toBe("reconcile");
+  expect(settled.every(([owner, turn], index) => owner === id && index === turn)).toBe(true);
+  expect(external("inspect-client").map(c => c.subject)).toEqual([accepted[0]!.subject]);
+  expect(external("inspect-client")[0]!.pid).not.toBe(accepted[0]!.pid);
+  expect(ops.get(run)).toMatchObject({ kind: "acquisition", status: "done", lease: null });
+  let projected = false;
+  expect(() => ops.advance(stale, () => { projected = true; return { to: "done" }; })).toThrow(/lease/i);
+  expect(projected).toBe(false);
+  expect(owners()).toEqual([[id, "finished"]]);
+  expect(app.sql("SELECT native_id FROM lifecycle_transfers")).toEqual([[accepted[0]!.subject]]);
+  expect(app.sql("SELECT publisher_id FROM lifecycle_publications WHERE status='active'")).toEqual([[id]]);
+  expect(await available()).toBe(true);
+  expect((await app.rpc("movies.get", film)).availableCopies.map((c: { width: number }) => c.width)).toEqual([1920]);
+  const { managedRoot, plexViewPath } = settings.movies;
+  const served = external("plex").at(-1)!.subject;
+  const link = join(managedRoot, "views/plex/movies", relative(plexViewPath, served));
+  expect(await readFile(link)).toEqual(await readFile(join(root, "video.mkv")));
+  await worker(root, "finish", stale.due_ms + 10_000);
+  expect(history()).toEqual(settled);
+  expect(app.count("search")).toBe(1);
+  expect(app.count("file-list")).toBe(1);
+  expect(app.count("add-request")).toBe(1);
+  expect(app.notices()).toBe(1);
+  emptyJobs();
+  expect(offline).not.toHaveBeenCalled();
+  const replay = await app.save({ acquisition: id, accepted, served });
+  expect(replay.journals).toMatchObject([{ acquisitionId: id, adds: 1, replayed: settled.length, phase: "satisfied" }]);
+}, 30_000);
 
 test("one RSS page records every arrival and acts promptly before a job exists", async () => {
   using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
@@ -39,7 +131,7 @@ test("one RSS page records every arrival and acts promptly before a job exists",
   const reads = (): Read[] => client("read-listings").map(c => JSON.parse(c.subject));
   const bookings = () => app.sql("SELECT id,reason,status FROM lifecycle_acquisitions ORDER BY id");
   const active = () => app.sql("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id");
-  const history = () => db.query<Row, []>(`SELECT id,job_id,generation,event_id,state,event,decision
+  const history = () => db.query<Row, []>(`SELECT id,acquisition_id,event_id,state,event,decision
     FROM lifecycle_engine_events ORDER BY id`).all().map(row => ({
       ...row, state: row.state ? JSON.parse(row.state) as Facts : null,
       event: JSON.parse(row.event) as Event, decision: JSON.parse(row.decision) as Decision,
@@ -87,13 +179,13 @@ test("one RSS page records every arrival and acts promptly before a job exists",
       expect(bookings()).toEqual(before);
       // Intake has already committed. It survives rollback of the first
       // decision and a restart must use the same input identity.
-      const pages = db.query<Pick<Row, "event_id" | "job_id" | "generation" | "event"> & { decision: string | null }, []>(
-        "SELECT event_id,job_id,generation,event,decision FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived'"
+      const pages = db.query<Pick<Row, "event_id" | "acquisition_id" | "event"> & { decision: string | null }, []>(
+        "SELECT event_id,acquisition_id,event,decision FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived'"
       ).all();
       expect(pages, "Every inbox row must reach the reducer").toHaveLength(1);
       const waiting = pages[0]!;
       arrivalId = waiting.event_id;
-      expect([waiting.job_id, waiting.generation], "An arrival has no acquisition job").toEqual([null, null]);
+      expect(waiting.acquisition_id, "An arrival has no acquisition job").toBeNull();
       expect(waiting.decision, "Intake cannot authorize an effect before step").toBeNull();
       expect(JSON.parse(waiting.event).page.listings.map((l: { id: string }) => l.id),
         "Every inbox row must reach the reducer").toEqual(listingKeys);
@@ -117,7 +209,7 @@ test("one RSS page records every arrival and acts promptly before a job exists",
     const arrivals = events.filter(e => e.event.kind === "arrived");
     expect(arrivals, "Every inbox row must reach the reducer").toHaveLength(1);
     const arrival = arrivals[0]!;
-    expect([arrival.job_id, arrival.generation], "An arrival has no acquisition job").toEqual([null, null]);
+    expect(arrival.acquisition_id, "An arrival has no acquisition job").toBeNull();
     expect(arrival.state?.catalog).toBeNull();
     expect(arrival.state?.acquisitions).toEqual([]);
     if (arrival.event.kind !== "arrived") throw Error("Missing source page");
@@ -125,10 +217,10 @@ test("one RSS page records every arrival and acts promptly before a job exists",
     expect(arrival.event.page.listings.map(l => l.id), "Every inbox row must reach the reducer").toEqual(listingKeys);
     expect(arrival.decision.effects.map(e => e.action.kind)).toEqual(["lookup"]);
     const lookup = events.find(e => e.event.kind === "receipt" && e.event.receipt.intent === arrival.decision.effects[0]!.id)!;
-    expect(lookup.job_id).toBeNull();
+    expect(lookup.acquisition_id).toBeNull();
     expect(lookup.decision.reasons.map(r => [r.subject, r.reason]).sort(), "Every inbox row must reach the reducer")
       .toEqual(listingKeys.map((key, i) => [key, i ? "matched" : "unmatched"]).sort());
-    expect(events.some(e => e.job_id === null && e.decision.reasons.some(r =>
+    expect(events.some(e => e.acquisition_id === null && e.decision.reasons.some(r =>
       r.subject === original[0] && r.reason === "not-better")), "The tie must have an explicit decision").toBe(true);
     expect(app.count("search")).toBe(originalSearches);
     expect(client("file-list").slice(1).map(c => c.subject)).toEqual([listingKeys[2]!]);
@@ -228,7 +320,7 @@ test("one RSS page records every arrival and acts promptly before a job exists",
     const repair = history().filter(e => e.id > last);
     const fixes = repair.flatMap(e => e.decision.effects.filter(i => i.action.kind === "repair-view"));
     expect(fixes).toHaveLength(1);
-    expect(repair.every(e => e.job_id === null && e.generation === null)).toBe(true);
+    expect(repair.every(e => e.acquisition_id === null)).toBe(true);
     const missing = repair.find(e => e.event.kind === "view-observed" && e.event.view === "missing")!;
     expect(missing.event).toMatchObject({ mount: "verified", content: "present", wanted: true, blocked: false });
     expect(missing.decision.effects).toEqual(fixes);
@@ -279,7 +371,7 @@ test("Only a distinct movie title permits an add when the other film's year is "
   const readings = app.sql(`SELECT event->>'$.receipt.result.value.key.input.work',
     json_array_length(event,'$.receipt.result.value.results[0].prospects'),
     event->>'$.receipt.result.value.results[0].unresolved[0].reason'
-    FROM lifecycle_engine_events WHERE job_id IS NULL AND event->>'$.receipt.result.kind'='listings-read'
+    FROM lifecycle_engine_events WHERE acquisition_id IS NULL AND event->>'$.receipt.result.kind'='listings-read'
     ORDER BY 1`);
   expect(readings).toEqual([first, second].map(m => ["movie:" + m.movieId, 0, "missing-evidence"]));
   expect(app.sql("SELECT id FROM lifecycle_acquisitions")).toEqual([]);

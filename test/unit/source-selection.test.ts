@@ -1,12 +1,11 @@
-import { forSourcePolicy } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
-import { CandidateHistory, searchSources, replacementAvailable } from "@podible/engine/choices";
-import { RejectedRelease } from "@podible/engine/acquisition";
-import { openDatabase } from "../../src/db";
-import { testStores } from "../fixtures/stores";
-import { rankOffers } from "../../src/worker/ordered-selection";
-import { sourceMember, sourcePolicy } from "../../src/worker/selection";
-import { discoverReleases } from "../../src/worker/provider-step";
+import { CandidateHistory, candidatePolicy, discover, inventory, rankReviewed, searchSources, replacementAvailable } from "@podible/engine/choices";
+import { nextProviderDelay } from "@podible/application/providers";
+import { RejectedRelease } from "@podible/engine/rejections";
+
+function sourceMember(row: {key:string; infoHash:string; url:string}) {
+  return {key:row.key,hash:row.infoHash,url:row.url};
+}
 
 const stalled = {key:"original",infoHash:"abc",url:"https://fixture.test/current"};
 const backup = {key:"backup",infoHash:"def",url:"https://fixture.test/next"};
@@ -17,17 +16,14 @@ test("a partial replacement page returns its cooldown without suspending the att
     allowed:true,position:0,current:[sourceMember(stalled)],remaining:[],
     members:(row:typeof backup) => [sourceMember(row)],eligible:() => false,
     async search() {
-      const {selections:choices,retryInMs} = await discoverReleases({
-        deferProvider:() => { throw Error("must not suspend"); },
-      },{
-        probe:true,
-        search:async () => ({offers:[backup]}),
-        async review({offers},complete) {
-          expect(complete).toBe(false);
-          return {selections:offers,deferred:[{provider:"other",retryAt:new Date(0).toISOString()}]};
-        },
+      return discover({
+        search: async () => ({ offers: [backup], deferred: [{retryAt:6000}, {retryAt:14000}] }),
+        review: async ({ offers, deferred }) => ({
+          picked: true,
+          result: {choices:offers, retryInMs:nextProviderDelay(deferred,5000)!, retain:() => { throw Error("must not retain"); }},
+        }),
+        wait: async () => { throw Error("must not suspend"); },
       });
-      return {choices,retryInMs,retain:() => { throw Error("must not retain"); }};
     },
   });
   expect(found).toEqual({retryInMs:1000});
@@ -58,37 +54,32 @@ test("a missing registration widens only the affected, substitutable feed search
   expect(searchSources({kind:"fixed",offer:stalled},history,eligible)).toEqual([{kind:"fixed",offers:[stalled]}]);
 });
 
-test("only a complete unfiltered first search may use fresh acquisition decisions", async () => {
-  using db = openDatabase(":memory:");
-  const history = new CandidateHistory([]);
-  const policy = sourcePolicy(forSourcePolicy(testStores(db)),history,()=>{});
-  const fresh = (position:number,complete:boolean,rows = [backup]) =>
-    policy.review(rows,{position,complete},async ({offers},allowed) => {
-      expect(offers).toEqual([backup]);
-      return allowed;
-    });
-  expect(await fresh(0,true)).toBe(true);
-  expect(await fresh(0,false)).toBe(false);
-  expect(await fresh(1,true)).toBe(false);
-  history.exclude([stalled.key]);
-  expect(await fresh(0,true,[stalled,backup])).toBe(false);
+test("an incomplete search must retry missing sources before a negative decision", async () => {
+  const waits:number[] = [];
+  const rows = await discover({
+    search:async wave => wave ? {offers:[backup]} : {offers:[stalled],deferred:["slow"]},
+    review:async batch => ({picked:batch.offers.includes(backup),result:batch.offers}),
+    async wait(failures, wave) {
+      expect(failures).toEqual(["slow"]);
+      waits.push(wave);
+    },
+  });
+  expect(waits).toEqual([0]);
+  expect(rows).toEqual([backup]);
 });
 
 test("a replacement review cannot add the stalled transfer back through discovery", async () => {
-  using db = openDatabase(":memory:");
-  const policy = sourcePolicy(forSourcePolicy(testStores(db)),new CandidateHistory([]),()=>{});
+  const policy = candidatePolicy(new CandidateHistory([]), () => false);
   const saved:string[] = [];
   const found = await replacementAvailable({
     allowed:true,position:0,current:[sourceMember(stalled)],remaining:[],
     members:(offer:typeof backup) => [sourceMember(offer)],eligible:policy.eligible,
     async search(distinct,first) {
       expect(first).toBe(1);
-      return policy.review([backup],{position:0,complete:true,distinct},async (pool,allowed) => {
-        expect(allowed).toBe(false);
-        pool.discovered([alias]);
-        expect(() => pool.resolve({offer:alias,review:"invented"})).toThrow("unknown release");
-        return {choices:[alias,backup],retain(rows:typeof backup[]) { saved.push(...rows.map(row => row.key)); }};
-      });
+      const pool = inventory([backup], row => policy.eligible(row) && distinct(sourceMember(row)));
+      pool.discovered([alias]);
+      expect(() => pool.resolve({offer:alias,review:"invented"})).toThrow("unknown release");
+      return {choices:[alias,backup],retain(rows:typeof backup[]) { saved.push(...rows.map(row => row.key)); }};
     },
   });
   expect(found).toBe(true);
@@ -100,14 +91,13 @@ test("item indexes refer to the screened batch and cannot restore an excluded pa
     release:{id:key,externalId:key,provider:"fixture"},
     transfer:{id:key,clientId:"fixture",nativeId:infoHash},
   }));
-  const rank = (index:number) => rankOffers({workId:"work",action:"initial",items:[]},{
-    sources:{listings:offers=>offers.map(row=>row.id)},
-    rank(_,offers,evidence) {
-      expect(evidence).toEqual(["backup"]);
-      expect(offers.map(row => row.id)).toEqual(["backup"]);
-      return [[index]];
-    },
-  },rows,new CandidateHistory([]),1,part => part.hash?.toLowerCase() !== "abc");
-  expect(rank(0)).toEqual([{parts:[rows[1]]}]);
-  expect(()=>rank(1)).toThrow("unknown index");
+  const history = new CandidateHistory([]);
+  history.exclude([], ["abc"]);
+  const selected = rows.filter(r => !history.excludes(r.release.id, r.transfer.nativeId));
+  const rank = (index:number) => rankReviewed(selected, selected.map(row => [row.release]), offers => {
+    expect(offers.map(row => row.id)).toEqual(["backup"]);
+    return [[index]];
+  });
+  expect(rank(0)).toEqual([rows[1]]);
+  expect(()=>rank(1)).toThrow("unreviewed release group");
 });

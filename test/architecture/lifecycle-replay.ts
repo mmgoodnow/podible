@@ -32,12 +32,8 @@ async function isolated(variant: Variation, bytes: string): Promise<Capture> {
 
 // The journal must contain both the original choice and the resulting metadata.
 // Verify that external receipt before asking any child process to replay a choice.
-export async function replay(db: Database, jobId: number) {
-  const generation = db.query<{generation: number | null}, [number]>(
-    "SELECT MAX(generation) AS generation FROM lifecycle_engine_events WHERE job_id=?"
-  ).get(jobId)?.generation;
-  assert(generation != null, "Missing committed lifecycle journey");
-  const rows = journal(db, jobId, generation).read();
+export async function replay(db: Database, acquisitionId: string) {
+  const rows = journal(db, acquisitionId).read();
   assert(rows.length && rows.every((r, i) => r.turn === i && r.decision), "Incomplete lifecycle journal");
   const turn = rows.findIndex(row => {
     const event: Event = JSON.parse(row.event);
@@ -58,7 +54,7 @@ export async function replay(db: Database, jobId: number) {
   assert.deepEqual(result.input.members, actual.files.map((f, index) => ({ index, bytes: f.size })));
 
   // Event replay does not access the client, filesystem or raw torrent data.
-  const input: ReplayInput = { id: jobId + ":" + generation, turn, rows: rows.map(r => ({ ...r, metainfo: null })) };
+  const input: ReplayInput = { id: acquisitionId, turn, rows: rows.map(r => ({ ...r, metainfo: null })) };
   const wire = JSON.stringify(input);
   const variants = ["original", "unplugged", "reversed", "renamed", "permuted", "excluded"] as const;
   const captures = await Promise.all(variants.map(v => isolated(v, wire)));
@@ -68,6 +64,6 @@ export async function replay(db: Database, jobId: number) {
   assertSelection(runs);
   const processes = captures.map(r => r.observation.process);
   assert.equal(new Set(processes).size, variants.length, "Reused a lifecycle replay process");
-  return { format: runs.original.format, jobId, generation, turns: rows.length, replayed: captures[1].replayed,
+  return { format: runs.original.format, acquisitionId, turns: rows.length, replayed: captures[1].replayed,
     variants: [...variants], releases: Object.fromEntries(variants.map((v, i) => [v, captures[i].release])), processes };
 }

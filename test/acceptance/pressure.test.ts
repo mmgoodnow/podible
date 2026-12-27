@@ -1,4 +1,5 @@
-import { forScreenWithdrawal } from "../fixtures/inputs";
+import { admitBookFormats } from "../../src/library/service";
+import { forBookAdmission, forScreenWithdrawal } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect,test } from "bun:test";
 import { link,unlink } from "node:fs/promises";
@@ -53,8 +54,8 @@ test("repeated requests through the app restore a staged movie or acquire one mi
         .execute(moviesRouter.routes.request, { tmdbId: 101 });
       const [a,b] = await Promise.all([rpc(),rpc()]);
       expect(a.request.id).toBe(movie.requested.requestId);
-      writer=a.request.job!.id;
-      expect(b.request.job!.id).toBe(writer);
+      writer=a.request.acquisition!.id;
+      expect(b.request.acquisition!.id).toBe(writer);
     }
     f.adapters.afterCheckpoint=async name=>{if(name===boundary) await request();};
     const cleanup=f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
@@ -63,11 +64,13 @@ test("repeated requests through the app restore a staged movie or acquire one mi
     if(boundary==="finished") await request();
     await f.reopen();
     expect(writer).toBeDefined();
-    for(let i=0;i<10 && f.repo.jobs.getJobStatus(writer!)!=="succeeded";i++) {
-      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.jobs.getJobExecution(writer!)!.run_id]);
+    const run = "acquisition:movie:" + writer;
+    const operation = () => f.repo.operations.get(run);
+    for(let i=0;i<10 && operation()?.status!=="done";i++) {
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
       await tick();
     }
-    expect(f.repo.jobs.getJobStatus(writer!),boundary+": "+f.repo.jobs.getJob(writer!)?.error).toBe("succeeded");
+    expect(operation()?.status,boundary+": "+operation()?.failure).toBe("done");
     const active=f.repo.movies.target(movie.requested.targetId)!.active_version_id;
     expect(active).not.toBeNull();
     expect(active===movie.versionId).toBe(boundary==="file-staged");
@@ -126,7 +129,11 @@ test("book grace, shared links and active work prevent cleanup",async()=>{
   let started = false;
   f.adapters.observeDisk = async root=>{
     if (!started) {
-      f.repo.jobs.createJob({type:"acquire",bookId:book.id,payload:{bookId:book.id,media:["ebook"]}});
+      const { acquisitionId } = admitBookFormats(forBookAdmission(f.repo),book.id,["ebook"],{priorFailure:true});
+      expect(acquisitionId).toBeString();
+      expect(f.repo.operations.get("acquisition:"+acquisitionId)).toMatchObject({kind:"acquisition",status:"ready"});
+      expect(f.db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1")
+        .values(acquisitionId)).toEqual([[item]]);
       started = true;
     }
     return observe(root);

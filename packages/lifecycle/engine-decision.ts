@@ -2,7 +2,9 @@ import type { Database } from "bun:sqlite";
 import { apply, step } from "@podible/engine/step";
 import { rememberReading } from "./engine-readings";
 import type { Facts, Input, Decision } from "@podible/engine/values/engine";
-import { appendEvent, commitEvent, recorded, type Commit, type Origin } from "@podible/lifecycle/engine-journal";
+import { appendEvent, commitEvent, recorded, type Commit, type Origin } from "./engine-journal";
+
+export { emptySlice } from "@podible/engine/step";
 
 // One append, decision and projection boundary for every observation.
 // A duplicate input may inspect its original decision but cannot project

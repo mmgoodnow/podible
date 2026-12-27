@@ -4,12 +4,12 @@ import type { FamilyIdentity } from "@podible/application/formats";
 import type { JobStore } from "../../db/job-store";
 import { movieRequestView } from "../../movies/service";
 import { retention } from "../persistence/lifecycle";
-import { movies, tv } from "../persistence/video";
+import { movies, tv, videoProgress } from "../persistence/video";
 
-export function movieViews(db: Database, jobs: JobStore) {
+export function movieViews(db: Database) {
   const film = movies(db);
   const reads = {
-    getJob: jobs.getJob.bind(jobs),
+    progress: (id:number) => videoProgress(db, "movie", [id]).get(id),
     movies: methods(film, "requestById", "movie", "acquisitions", "events", "downloads"),
   };
   return (binding: FamilyIdentity<"movie">, ids: number[]) => {

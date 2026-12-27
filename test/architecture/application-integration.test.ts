@@ -3,8 +3,6 @@ import { renameSync } from "node:fs";
 import { join } from "node:path";
 import type { output } from "zod";
 import * as identities from "@podible/application/formats";
-import * as acquisition from "@podible/engine/acquisition";
-import * as activation from "@podible/engine/activation";
 import * as demand from "@podible/engine/demand";
 import * as feeds from "@podible/engine/feed";
 import * as engine from "@podible/engine/step";
@@ -15,7 +13,6 @@ import type { RecoveryResource, RecoveryResult } from "../../src/media/recovery-
 import * as cleanup from "../../src/media/retention-execution";
 import * as reuse from "../../src/media/seed-queue";
 import type { catalogPage } from "../../src/rpc/library-router";
-import { currentEffects } from "../../src/runtime/execution-effects";
 import { workerInvoker } from "../../src/worker/invoker";
 import { album, offer, workId, recentPage } from "../fixtures/album";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -74,10 +71,8 @@ function webReads({ book, filmRequest, show, episodes }: LibraryRequests, lost?:
 test("A4.1 trace registered admission discovery feeds execution and publication for every family", async () => {
   await withLibrary(async app => {
     const { f, disc, movie, tv, books } = app;
-    using admission = spyOn(demand, "dispatchAdmission");
+    using admission = spyOn(demand, "reserveItems");
     using polls = spyOn(feeds, "pollFeed");
-    using subjects = spyOn(acquisition, "acquisitionSubject");
-    using verified = spyOn(activation, "destinationResult");
     const [book, albumEntry, film, show] = app.families.descriptors;
     using editions = spyOn(book.policy, "coverage");
     using tracks = spyOn(albumEntry.policy, "coverage");
@@ -85,19 +80,9 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     using episodes = spyOn(show.policy, "coverage");
     using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
     using search = spyOn(disc.clients.indexer, "search").mockResolvedValueOnce([]);
-    const stages = new Map<number, Set<string>>();
-    const drive = acquisition.drive;
-    using program = spyOn(acquisition, "drive").mockImplementation((work, observe) =>
-      drive(work, stage => {
-        const id = currentEffects()!.jobId;
-        if (!stages.has(id)) stages.set(id, new Set());
-        stages.get(id)!.add(stage);
-        observe?.(stage);
-      }));
-
     const { items } = await app.request();
     const ids = items.map(i => i.itemId).sort();
-    expect(admission.mock.calls.flatMap(([plan]) => plan.needed).sort()).toEqual(ids);
+    expect(admission.mock.results.flatMap(r => r.type === "return" ? r.value.start.flat() : []).sort()).toEqual(ids);
     await app.drain();
     expect(search).toHaveBeenCalledTimes(1);
     expect(disc.registrations).toEqual([]);
@@ -111,54 +96,63 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     expect([...books.adds].sort()).toEqual(app.releases.map(r => r.infoHash).sort());
     for (const provider of [movie, tv]) expect(provider.stats).toMatchObject({ searches: 1, snatches: 1, scans: 1 });
 
-    const scopes = subjects.mock.results.flatMap(result => result.type === "return" ? [result.value] : []);
+    const scopes = f.db.query<{ family: string; item: string }, []>(`
+      SELECT DISTINCT w.family, m.item_id AS item FROM lifecycle_acquisition_items m
+      JOIN lifecycle_items i ON i.id=m.item_id JOIN lifecycle_works w ON w.id=i.work_id
+      JOIN lifecycle_engine_events e ON e.acquisition_id=m.acquisition_id WHERE e.decision IS NOT NULL`).all();
     for (const [entry, observed] of [[book, editions], [albumEntry, tracks], [film, cuts], [show, episodes]] as const) {
       const { family } = entry;
       const expected = items.filter(i => i.family === family).map(i => i.itemId).sort();
-      const actual = scopes.filter(s => s.family.family === family).flatMap(s => s.items);
+      const actual = scopes.filter(s => s.family === family).map(s => s.item);
       expect([...new Set(actual)].sort()).toEqual(expected);
       expect(observed.mock.calls.flatMap(([scope]) => scope.items.map(item => item.id)).sort()).toEqual(expected);
     }
-    const bindings = verified.mock.results.flatMap(r =>
-      r.type === "return" && r.value.status === "ready" ? r.value.bindings.map(b => b.itemId) : []);
-    expect([...new Set(bindings)].sort()).toEqual(ids);
-    const published = f.db.query<{ item_id: string; native_id: string; id: number; type: string }, []>(`
-      SELECT p.item_id,t.native_id,j.id,j.type FROM lifecycle_publications p
+    const published = f.db.query<{ item_id: string; native_id: string; id: string; status: string }, []>(`
+      SELECT p.item_id,t.native_id,p.publisher_id AS id,op.status FROM lifecycle_publications p
       JOIN lifecycle_version_origins o USING(version_id) JOIN lifecycle_transfers t ON t.id=o.transfer_id
-      JOIN jobs j ON j.acquisition_id=p.publisher_id WHERE p.status='active' ORDER BY p.item_id`).all();
+      JOIN operations op ON op.id='acquisition:'||p.publisher_id AND op.kind='acquisition'
+      WHERE p.status='active' ORDER BY p.item_id`).all();
     expect(published.map(row => row.item_id)).toEqual(ids);
     for (const row of published) {
       const item = items.find(i => i.itemId === row.item_id)!;
       expect(row.native_id).toBe(item.hash);
-      expect(row.type).toBe(registry.familyById(item.family, app.families.descriptors).jobs.acquire);
-      // Some clients can observe completion without a separate resume.
-      expect([...stages.get(row.id)!].filter(stage => stage !== "resume"))
-        .toEqual(["select", "register", "observe", "inspect", "claim", "publish"]);
+      expect(row.status).toBe("done");
+      const actions = f.db.query<{ kind: string }, [string]>(`
+        SELECT effect.value->>'$.action.kind' AS kind FROM lifecycle_engine_events e,
+          json_each(e.decision, '$.effects') effect WHERE e.acquisition_id=? ORDER BY e.turn`)
+        .all(row.id).map(action => action.kind);
+      const required = ["read-listings", "get-file-list", "add", "inspect", "publish"];
+      let index = -1;
+      for (const action of required) {
+        index = actions.indexOf(action, index + 1);
+        expect(index).toBeGreaterThanOrEqual(0);
+      }
     }
   });
 
   await withPendingFeed(async (app, items, queue) => {
     const { f } = app;
     using matcher = spyOn(engine, "step");
-    using admission = spyOn(demand, "dispatchAdmission");
+    using admission = spyOn(demand, "reserveItems");
     await app.drain();
-    const matched = f.db.query<{source_job_id: number}, []>("SELECT DISTINCT source_job_id FROM lifecycle_engine_events WHERE job_id IS NULL AND event->>'$.kind'='arrived'").all().map(row => row.source_job_id);
+    const matched = f.db.query<{source_job_id: number}, []>("SELECT DISTINCT source_job_id FROM lifecycle_engine_events WHERE acquisition_id IS NULL AND event->>'$.kind'='arrived'").all().map(row => row.source_job_id);
     expect(matched.sort()).toEqual(queue.map(j => j.id).sort());
     expect(matcher.mock.calls.filter(([, input]) => input.event.kind === "arrived").length)
       .toBeGreaterThanOrEqual(matched.length);
     for (const job of queue) expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
-    expect(admission.mock.calls.flatMap(([plan]) => plan.needed).sort()).toEqual(items.map(i => i.itemId).sort());
+    expect(admission.mock.results.flatMap(r => r.type === "return" ? r.value.start.flat() : []).sort()).toEqual(items.map(i => i.itemId).sort());
 
     // Each track has a consideration, but the two tracks share one acquisition.
     // Follow the actual retained offer, matching job and acquisition to its bytes.
     const origins = () => f.db.query<{
-      item: string; source: number; feed: string; acquire: string; job: number; version: string; advertised: string; native: string;
+      item: string; source: number; feed: string; acquire: string; acquisition: string; version: string; advertised: string; native: string;
     }, []>(`
-      WITH matches AS (SELECT DISTINCT release_id, source_job_id, job_id FROM lifecycle_engine_deliveries)
-      SELECT p.item_id item, m.source_job_id source, source.type feed, j.type acquire, j.id job, p.version_id version,
+      WITH matches AS (SELECT DISTINCT release_id, source_job_id, acquisition_id FROM lifecycle_engine_deliveries)
+      SELECT p.item_id item, m.source_job_id source, source.type feed, w.family acquire, m.acquisition_id acquisition, p.version_id version,
         coalesce(i.payload_json ->> '$.infoHash', i.payload_json ->> '$.offer.transfer.nativeId') advertised, t.native_id native
       FROM matches m JOIN release_inbox i ON i.id=m.release_id JOIN jobs source ON source.id=m.source_job_id
-      JOIN jobs j ON j.id=m.job_id JOIN lifecycle_publications p ON p.publisher_id=j.acquisition_id
+      JOIN lifecycle_publications p ON p.publisher_id=m.acquisition_id
+      JOIN lifecycle_items li ON li.id=p.item_id JOIN lifecycle_works w ON w.id=li.work_id
       JOIN lifecycle_version_origins o USING(version_id) JOIN lifecycle_transfers t ON t.id=o.transfer_id
       WHERE p.status='active' ORDER BY p.item_id`).all();
     const saved = origins();
@@ -166,12 +160,12 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     for (const { itemId, family, hash } of items) {
       const { jobs } = registry.familyById(family, app.families.descriptors);
       expect(saved.find(row => row.item === itemId)).toEqual({
-        item: itemId, source: expect.any(Number), feed: jobs.feed, acquire: jobs.acquire, job: expect.any(Number),
+        item: itemId, source: expect.any(Number), feed: jobs.feed, acquire: family, acquisition: expect.any(String),
         version: expect.any(String), advertised: hash, native: hash,
       });
     }
     expect([...new Set(saved.map(row => row.source))].sort()).toEqual(matched);
-    expect(new Set(saved.map(row => row.job)).size).toBe(5);
+    expect(new Set(saved.map(row => row.acquisition)).size).toBe(5);
 
     await f.reopen();
     admission.mockClear();
@@ -241,7 +235,7 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       const { db } = app.f;
       const tick = app.worker();
       using match = spyOn(engine, "step");
-      using admission = spyOn(demand, "dispatchAdmission");
+      using admission = spyOn(demand, "reserveItems");
       for (const job of queue) {
         const entry = app.families.descriptors.find(e => e.jobs.feed === job.type)!;
         db.run("UPDATE operations SET due_ms=CASE WHEN input_json ->> '$.jobId'=? THEN 0 ELSE ? END",
@@ -253,8 +247,8 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       }
       expect(match).not.toHaveBeenCalled();
       expect(admission).not.toHaveBeenCalled();
-      expect(db.query("SELECT job_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
-      expect(db.query("SELECT id FROM lifecycle_engine_events WHERE job_id IS NULL AND decision IS NOT NULL").values()).toEqual([]);
+      expect(db.query("SELECT acquisition_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
+      expect(db.query("SELECT id FROM lifecycle_engine_events WHERE acquisition_id IS NULL AND decision IS NOT NULL").values()).toEqual([]);
       expect(db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([]);
       expect(db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
     });
@@ -406,11 +400,13 @@ test("A4.3 trace identity recovery reuse and cleanup through each registered fam
     expect(recovery.results.map(r => [r.key, r.status])).toEqual(targets.map(key => [key, "queued"]));
     await f.reopen();
     expect(await app.serve()<typeof recovery>("recovery.recover", command)).toEqual(recovery);
-    const reservations = f.db.query(`SELECT m.item_id,j.type FROM lifecycle_acquisition_items m
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id JOIN jobs j ON j.acquisition_id=a.id
+    const reservations = f.db.query(`SELECT m.item_id,w.family FROM lifecycle_acquisition_items m
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
+      JOIN operations op ON op.id='acquisition:'||a.id AND op.kind='acquisition'
+      JOIN lifecycle_items i ON i.id=m.item_id JOIN lifecycle_works w ON w.id=i.work_id
       WHERE a.status='open' AND m.reserved=1 ORDER BY m.item_id`).values();
     expect(reservations).toEqual(items.map(({ itemId, family }) =>
-      [itemId, registry.familyById(family, app.families.descriptors).jobs.acquire]).sort());
+      [itemId, family]).sort());
     expect(receipts()).toEqual(saved);
   });
 

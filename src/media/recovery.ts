@@ -120,6 +120,7 @@ export class RecoveryService {
         if (this.quickFence(fresh) !== fresh.fence)
           return blocked(reason("stale-revision", "Targeted recovery fence changed; no action was taken."));
         const jobIds: number[] = [];
+        const acquisitionIds: string[] = [];
         const missingSelected = fresh.resource.canonical.files.filter(file => file.selected && file.presence === "missing").map(file => file.id);
         if (command.action === "queue-acquisition" && missingSelected.length) {
           this.repo.contentLoss.invalidate(key, fresh.resource.targetRevision, missingSelected, operationId, this.registrations);
@@ -136,18 +137,18 @@ export class RecoveryService {
           for (const [index,input] of fresh.commands.entries()) {
             const queued = this.repo.admit({...input,
               commandId:"recovery:"+operationId+":"+recoveryDigest(command.key)+":"+index}).all;
-            if (!queued.length) throw Error("Recovery admission produced no job");
-            jobIds.push(...queued.map(row => row.acquisition.jobId));
+            if (!queued.length) throw Error("Recovery admission produced no acquisition");
+            acquisitionIds.push(...queued.map(row => row.acquisition.id));
           }
         }
         const mount = observeRecoveryMount(this.repo,fresh.mount!.root,fresh.policy!.mount);
         if (mount.state!=="verified" || JSON.stringify(mount.evidence)!==JSON.stringify(fresh.mount!.evidence))
           throw Error("Recovery mount changed before acknowledgement");
         const result = {
-          key, revision, jobIds, status: action === "repair-view" ? "repaired" : "queued",
+          key, revision, jobIds, acquisitionIds, status: action === "repair-view" ? "repaired" : "queued",
           reasons: [reason(command.action === "repair-view" ? "view-repaired" : "acquisition-queued",
             command.action === "repair-view" ? "Missing declarative links repaired using surviving selected owned content; Plex indexing was not verified."
-              : "Existing requests retained; recovery acquisition and job command committed together. No network/download was performed by this command.")],
+              : "Existing requests were kept. Recovery was scheduled without starting a download.")],
         } satisfies RecoveryResult;
         store.record(operationId, result);
         return result;

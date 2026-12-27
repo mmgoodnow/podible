@@ -3,7 +3,7 @@ import {
   forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
   forSelectedCopyOffer, forStateRead, forTvAdmission,
 } from "../fixtures/inputs";
-import { setJob } from "../fixtures/jobs";
+import { finishFixtureVideo } from "../fixtures/pressure";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -375,8 +375,7 @@ test("later imports inherit source copies and reconsider a skipped reuse plan on
     expect(second!.jobId).not.toBe(first!.jobId);
     expect(queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(f.repo), f.command.scope, acquisition.id, primary.key)[0]?.jobId).toBe(second!.jobId);
     f.command = second!.command;
-    f.repo.movies.finishAcquisition(acquisition.id);
-    setJob(f.repo.jobs, acquisition.job_id!, { status: "succeeded" });
+    finishFixtureVideo(f.repo, "movie", acquisition.id);
     expect((await execute(f, second!)).outcome?.kind).toBe("seeding");
     expect(f.repo.crossSeed.receipts()).toHaveLength(2);
     const previousRevision = f.repo.crossSeed.contentRevision(f.command.scope);
@@ -713,8 +712,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
       verified: request.episodeIds.map(id => "tv:" + request.targetId + ":" + id)
     });
     f.repo.tv.clearPublication(request.targetId, oldVersion);
-    f.repo.tv.finishAcquisition(oldAcquisition.id);
-    setJob(f.repo.jobs, oldAcquisition.job_id!, { status: "succeeded" });
+    finishFixtureVideo(f.repo, "tv", oldAcquisition.id);
     const feed = f.repo.releaseInbox.ensureFeed("tv-concurrent-reuse", "Other tracker", "tv", new Date().toISOString());
     const [releaseId] = f.repo.releaseInbox.ingest(feed.id, [{ ...f.repo.releaseInbox.entries([f.command.releaseId!])[0]!.result,
       mediaType: "tv", guid: "tv-concurrent-copy" }], new Date().toISOString());
@@ -788,8 +786,7 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "abcdefgh", { mode: 0o444 });
     const version = f.repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: 8, probe: {} }]);
     publishFixtureMovie(f.repo.movies, request.targetId, version, f.repo.movies.target(request.targetId)!.revision);
-    f.repo.movies.finishAcquisition(acquisition.id);
-    setJob(f.repo.jobs, acquisition.job_id!, { status: "succeeded" });
+    finishFixtureVideo(f.repo, "movie", acquisition.id);
     const secondCommand = crossSeedCommandSchema.parse({ ...f.command, operationId: randomUUID(), scope: { media: "movie", targetId: request.targetId } });
     const first = queueCrossSeed(forQueueCrossSeed(f.repo), f.command), second = queueCrossSeed(forQueueCrossSeed(f.repo), secondCommand);
     const client = f.adapters.client!(f.command.scope), ensureAdded = client.ensureAdded.bind(client);
@@ -917,8 +914,7 @@ test("TV reuse reads its own canonical pool and leaves episode publication uncha
     f.repo.tv.promotePublication(request.targetId, version, revision, {
       verified: request.episodeIds.map(id => "tv:" + request.targetId + ":" + id)
     });
-    f.repo.tv.clearPublication(request.targetId, version); f.repo.tv.finishAcquisition(acquisition.id);
-    setJob(f.repo.jobs, acquisition.job_id!, { status: "succeeded" });
+    f.repo.tv.clearPublication(request.targetId, version); finishFixtureVideo(f.repo, "tv", acquisition.id);
     const published = f.repo.tv.activeEpisodes(request.targetId);
     const entry = f.repo.releaseInbox.entries([f.command.releaseId!])[0]!;
     const now = new Date().toISOString(), feed = f.repo.releaseInbox.ensureFeed("tv-reuse", "Other tracker", "tv", now);
@@ -996,8 +992,7 @@ test("feed retry rematches the reduced scope after live eviction", async () => {
     await fs.mkdir(path.dirname(path.join(f.root, "objects", relativePath)), { recursive: true });
     await fs.writeFile(path.join(f.root, "objects", relativePath), "ijklmnop", { mode: 0o444 });
     f.repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath, sizeBytes: 8, probe: {} }]);
-    f.repo.movies.finishAcquisition(acquisition.id);
-    setJob(f.repo.jobs, acquisition.job_id!, { status: "succeeded" });
+    finishFixtureVideo(f.repo, "movie", acquisition.id);
     const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] }, maxAttempts: 1 });
     let matches = 0;
     const context: WorkerHost = { ...f.ctx, movieFeedMatcher: async ({ targets }) => {

@@ -2,8 +2,8 @@ import type { Database } from "bun:sqlite";
 import { sql, typedGet } from "@podible/database";
 import type { BatchKey, ListingReading } from "@podible/engine/values/evidence";
 import type { Input } from "@podible/engine/values/engine";
-import { fingerprint } from "@podible/lifecycle/rankings";
-import { indexReading } from "@podible/lifecycle/engine-journal";
+import { fingerprint } from "./rankings";
+import { indexReading } from "./engine-journal";
 
 // The ordered listing revision covers full neighbor and query context.
 // Delivery IDs are provenance. Only deterministic readings are reused.

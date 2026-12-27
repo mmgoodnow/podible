@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { reportStalledOperations } from "./operation-metrics";
 
 type Effects = {
-  jobId: number; runId: string; stepName: string; signal: AbortSignal;
+  jobId?: number; runId: string; stepName: string; signal: AbortSignal;
   check(): void; progress(): void; phase(name: string): void;
 };
 type Phase = { name: string; startedAt: number; finishedAt?: number };
@@ -53,7 +53,7 @@ export function validateStallMs(timeoutMs: number) {
 
 /** timeoutMs limits inactivity, not runtime. Never race a still-running callback. */
 export async function withExecutionEffects<T>(input: {
-  jobId: number; runId: string; stepName: string; signal: AbortSignal; timeoutMs?: number;
+  jobId?: number; runId: string; stepName: string; signal: AbortSignal; timeoutMs?: number;
 }, handler: () => T | Promise<T>): Promise<T> {
   const { timeoutMs } = input;
   if (timeoutMs !== undefined) validateStallMs(timeoutMs);

@@ -6,7 +6,7 @@ import type { JobStore } from "../../db/job-store";
 import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import { identity as accounts, settings } from "../persistence/accounts";
 import { catalog as books } from "../persistence/books";
-import { movies as film, tv as shows } from "../persistence/video";
+import { movies as film, tv as shows, videoSamples } from "../persistence/video";
 import { downloadBindings } from "./book-inputs";
 import { canWatchTransfer, transferSamples } from "../acquisition-transfer";
 import { transferScope, type AcquisitionTransferScope } from "../acquisition-transfer-contracts";
@@ -29,7 +29,8 @@ function bindSampleReads(db: Database, jobs: JobStore): SampleReads {
   const config = settings(db);
   return {
     ...downloadBindings(db),
-    ...methods(jobs, "activeBookDownloads", "getJobStatus", "getJobStatuses"),
+    ...methods(jobs, "activeBookDownloads"),
+    progress: (format, ids) => videoSamples(db, format, ids),
     readSettings: config.readSettings.bind(config),
     movies: methods(film(db), "requestById", "latestAcquisition", "latestTransferStage", "downloads"),
     tv: methods(shows(db), "showDownloadingAcquisitions", "downloadBindings"),

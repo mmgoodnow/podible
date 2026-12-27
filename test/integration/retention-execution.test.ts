@@ -47,6 +47,35 @@ test("ambiguous cleanup policies fail before choosing or executing a removal", a
   expect(f.repo.retention.removals.forJob(job.id)).toEqual([]);
 });
 
+test("an active audio acquisition protects the same book's ebook from cleanup",async()=>{
+  await using f = await fixture();
+  const {book,item,file} = await addEdition(f);
+  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  const observe=f.adapters.observeDisk!;
+  let owner:string|undefined;
+  f.adapters.observeDisk=async root=>{
+    owner ??= f.repo.jobs.admit({kind:"book",bookId:book.id,formats:["audio"]}).primary!.acquisition.id;
+    return observe(root);
+  };
+  await operationDispatcher({...f.context,retentionAdapters:f.adapters})();
+  expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
+  expect(owner).toBeDefined();
+  expect(f.repo.operations.get("acquisition:"+owner)?.status).toBe("ready");
+  expect(await Bun.file(file).exists()).toBe(true);
+  expect(f.repo.retention.journal.selection(item)).not.toBeNull();
+  expect(f.repo.catalog.hasActiveBookWork(book.id)).toBe(true);
+  expect(f.repo.retention.journal.bookBusy(book.id)).toBe(true);
+  const other=f.repo.catalog.createBook({title:"Another book",author:"A writer"});
+  expect(f.repo.retention.journal.bookBusy(other.id)).toBe(false);
+  expect(f.repo.catalog.hasActiveBookWork(other.id)).toBe(false);
+  f.repo.jobs.transaction(()=>{
+    f.repo.operations.cancel("acquisition:"+owner);
+    new AttemptStore(f.db).finish(owner!,new Date().toISOString(),"cancelled");
+  });
+  expect(f.repo.retention.journal.bookBusy(book.id)).toBe(false);
+  expect(f.repo.catalog.hasActiveBookWork(book.id)).toBe(false);
+});
+
 test.each([false,true])("book pressure survives restart with returning demand: %s",async returning=>{
   await using f = await fixture();
   const {book,item,version,file,link} = await addEdition(f);

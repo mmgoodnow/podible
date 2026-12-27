@@ -96,10 +96,12 @@ test("one gateway commits decisions and only the shared feed route delivers them
       expect(file).toBe("media/release-inbox.ts");
   }
   const route = "runtime/persistence/engine-feed.ts";
-  const gateway = "runtime/persistence/engine-decision.ts";
-  expect(owners.commitEvent).toEqual([gateway]);
+  const gateway = await Bun.file(path.join(src, "../packages/lifecycle/engine-decision.ts")).text();
+  expect(owners.commitEvent).toBeUndefined();
+  expect(gateway.match(/\bcommitEvent\s*\(/g)).toHaveLength(1);
+  expect(gateway.match(/\bstep\s*\(/g)).toHaveLength(1);
   expect(owners.assignFeed).toEqual([route]);
-  expect(owners.step).toEqual([gateway]);
+  expect(owners.step).toBeUndefined();
   expect(owners.driveLifecycle.sort()).toEqual(["worker/bindings/lifecycle.ts", "worker/lifecycle/host.ts"]);
   expect(owners.beginRetirementPass).toEqual(["media/torrent-retirement-worker.ts"]);
 });

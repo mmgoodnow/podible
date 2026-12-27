@@ -1,7 +1,7 @@
 import { forQueueAudioEditionRequest, forQueueCrossSeed, forTvAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { dispatchUntil, prepareUpgrade } from "./upgrade";
-import * as discovery from "../../src/worker/provider-step";
+import * as engine from "@podible/engine/step";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
@@ -233,10 +233,11 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
       observe?.(stage);
     }));
   }) : undefined;
-  const discover = discovery.discoverReleases;
-  using searches = spyOn(discovery, 'discoverReleases').mockImplementation((...args) => {
-    trace("discover");
-    return discover(...args);
+  const step = engine.step;
+  using searches = spyOn(engine, "step").mockImplementation((state, input) => {
+    const decision = step(state, input);
+    if (decision.effects.some(effect => effect.action.kind === "search")) trace("discover");
+    return decision;
   });
   let deferred = false;
   const probing = new AsyncLocalStorage<boolean>();
@@ -336,7 +337,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     WHERE status='waiting' AND stage='observe-transfer'
       AND json_extract(state_json,'$.members[0].nativeId')=?`).values(failed);
   await dispatchUntil(f,services,() => waiting().length === 1);
-  expect(searches).toHaveBeenCalled();
+  expect(searches.mock.results.some(r => r.type === "return" && r.value.effects.some(e => e.action.kind === "search"))).toBe(true);
   const first = waiting();
   expect(adds).toEqual([failed]);
   expect(inventory(f).files).toEqual([]);
@@ -441,7 +442,7 @@ async function requestAgain(f: Host, family: typeof journeys[number]["family"], 
       break;
     }
     case "synthetic album":
-      expect(repo.itemJobs.request(userId, album.family, { workId, items:tracks }).jobId).toBeNull();
+      expect(repo.itemJobs.request(userId, album.family, { workId, items:tracks }).acquisitionId).toBeNull();
   }
 }
 
@@ -462,7 +463,7 @@ function claims(f: Host, userId: number) {
 }
 
 for (const { family, run } of journeys) test(family + ": recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand", async () => {
-  using dispatch = spyOn(demand,"dispatchAdmission");
+  using dispatch = spyOn(demand,"reserveItems");
   // Observe the production generator, including resumed turns, without driving
   // it ourselves or replacing any of the ports that perform the work.
   const stages = new Set<string>();
@@ -510,7 +511,7 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   let interrupted: readonly activation.PublicationBinding[] | undefined;
   using destination = interruptPublication(f,bindings => { interrupted = bindings; });
   const { nativeId, items } = await run(f);
-  expect(dispatch.mock.results.some(result=>result.type==="return" && result.value.primary?.shared===false)).toBe(true);
+  expect(dispatch.mock.results.some(result=>result.type==="return" && result.value.start.length > 0)).toBe(true);
   for (const stage of ["observe", "inspect", "claim", "publish"]) expect(stages).toContain(stage);
 
   // Entry into a shared program isn't enough: the shared effects must have

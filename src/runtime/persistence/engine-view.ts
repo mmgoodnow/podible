@@ -3,14 +3,13 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll } from "@podible/database";
-import { emptySlice } from "@podible/engine/step";
 import type { Event, Receipt } from "@podible/engine/values/engine";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { observeRecoveryMount, observeRecoveryView, recoveryIdentity, recoveryStat,
   repairRecoveryView, type RecoveryMount } from "../../media/recovery-filesystem";
 import { withKeyedMutex } from "../keyed-mutex";
 import { settings as settingsStore } from "./accounts";
-import { decide } from "./engine-decision";
+import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
 import { readViewSource } from "./engine-request";
 import { videoView } from "./engine-video-output";
 

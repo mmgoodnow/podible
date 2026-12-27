@@ -1,3 +1,4 @@
+import type { Allocation, ReservationRequest } from "./values/engine";
 import type { LibraryItemRef } from "./item";
 import { requestGraceEnd } from "./retention";
 
@@ -46,22 +47,22 @@ export function allocateItems<Id, Job>(ids: readonly Id[], reservations: Iterabl
 
 // A failed search need not run again. An owner that already touched the
 // client or the publisher, however, cannot be replaced by another search.
-export type Writer = {
-  id: number;
+export type Writer<Owner = number> = {
+  id: Owner;
   state: "live" | "failed" | "complete" | "cancelled" | "archived";
   outstanding: boolean;
   retained?: boolean;
 };
-export type Admission<Id, Job> = {
+export type Admission<Id, Job, Owner = number> = {
   job: Job;
   items: readonly Id[];
   // A viewer may only request one item, but a retry affects the entire pack.
   footprint?: readonly string[];
-  writers: readonly Writer[];
+  writers: readonly Writer<Owner>[];
 };
-export type Resume = { id: number; action: "wake" | "retry" | "restart" };
+export type Resume<Owner = number> = { id: Owner; action: "wake" | "retry" | "restart" };
 
-export function resumeAction(writer: Writer): Resume["action"] | "complete" | "unavailable" {
+export function resumeAction(writer: Writer<unknown>): Resume["action"] | "complete" | "unavailable" {
   if (writer.state === "live") return "wake";
   if (writer.state === "complete") return "complete";
   if (writer.state === "failed" && writer.outstanding) return "retry";
@@ -69,7 +70,7 @@ export function resumeAction(writer: Writer): Resume["action"] | "complete" | "u
   return "unavailable";
 }
 
-export function ownsReservation(writer: Writer) {
+export function ownsReservation(writer: Writer<unknown>) {
   const action = resumeAction(writer);
   return action === "wake" || action === "retry" || action === "restart";
 }
@@ -97,10 +98,10 @@ export function admissionEligibility(members: readonly {
 
 /** Allocate by item, resume by writer. One worker can own many items and
  * one item can require several workers. Never wake just part of a choice. */
-export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly Admission<Id, Job>[],
+export function planAdmission<Id, Job, Owner = number>(ids: readonly Id[], candidates: readonly Admission<Id, Job, Owner>[],
   satisfied?: ReadonlySet<Id>) {
-  const live: Admission<Id,Job>[] = [];
-  const pending: Admission<Id,Job>[] = [];
+  const live: Admission<Id,Job,Owner>[] = [];
+  const pending: Admission<Id,Job,Owner>[] = [];
   const scope = new Set(ids.filter(id => !satisfied?.has(id)));
   for (const row of candidates) {
     const actions = row.writers.map(resumeAction);
@@ -129,7 +130,7 @@ export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly 
     }
     joined.push(row);
   }
-  const actions = new Map<number, Resume>();
+  const actions = new Map<Owner, Resume<Owner>>();
   for (const { writers } of joined) for (const writer of writers) {
     const action = resumeAction(writer);
     if (action === "complete" || action === "unavailable") continue;
@@ -156,29 +157,37 @@ export function admissionGroups(needed:readonly string[], groups:ReadonlyMap<str
   return result;
 }
 
-// Run inside the same transaction that read the reservations. A named
-// approval covers a whole roster, never a smaller job inferred after joining.
-export function dispatchAdmission<Id, Job>(
-  plan: ReturnType<typeof planAdmission<Id,Job>>,
-  effects: {
-    wholeRoster?: boolean;
-    partition?(needed:readonly Id[]): readonly Id[][];
-    resume?(actions: readonly Resume[]): void;
-    start(needed:Id[]): Job;
-  },
-) {
-  const start = plan.needed.length && !(effects.wholeRoster && plan.joined.length);
-  const batches = start ? effects.partition?.([...plan.needed]) ?? [plan.needed] : [];
-  if (start && effects.partition) {
-    const remaining = new Set(plan.needed);
-    if ((effects.wholeRoster && batches.length !== 1) ||
-        batches.some(batch => !batch.length || batch.some(item => !remaining.delete(item))) || remaining.size)
-      throw Error("Invalid acquisition partition");
-  }
-  if (plan.actions.length) effects.resume?.(plan.actions);
-  const joined = plan.joined.map(acquisition => ({acquisition,shared:true}));
-  const created = batches.map(batch => ({acquisition:effects.start(batch),shared:false}));
-  return { primary:created[0] ?? joined[0], all:[...joined,...created] };
+// Allocate in the reducer. A named approval covers the whole roster, so
+// joining just one existing owner must never start a smaller substitute.
+export function reserveItems(request: ReservationRequest, at: number): Allocation {
+  const {members, owners, work, intent, reason, search, prior, limit} = request;
+  const groups = search ? new Map([[search, search]]) :
+    new Map(members.map(m => [m.id, m.group ?? "group"]));
+  if (!work || !groups.size || (!search && groups.size !== members.length) ||
+      new Set(owners.map(o => o.id)).size !== owners.length) throw Error("Invalid reservation snapshot");
+  const {satisfied, deferred, wholeRoster} = admissionEligibility(members, intent, reason, at);
+  const excluded = new Set(deferred);
+  const eligible = [...groups.keys()].filter(id => !excluded.has(id));
+  const plan = planAdmission<string, string, string>(prior ? [] : eligible, owners.map(o => ({
+    job: o.id, items: o.items, footprint: o.footprint, writers: [o],
+  })), satisfied);
+  if (prior) plan.joined.push(prior);
+  const start = wholeRoster && plan.joined.length ? [] :
+    admissionGroups(plan.needed, groups, limit ?? Number.MAX_SAFE_INTEGER);
+  const needed = new Set(start.flat());
+  const release = search ? [] : owners.flatMap(owner => {
+    if (owner.state !== "failed" && owner.state !== "archived") return [];
+    const items = owner.items.filter(item => needed.has(item));
+    if (!items.length) return [];
+    if (owner.outstanding || items.some(id => !owner.footprint.includes(id)))
+      throw Error("Cannot replace unresolved item writer");
+    return [{id: owner.id, items, finish: items.length === owner.footprint.length}];
+  });
+  // A second claimant adds no evidence and must preserve a provider cooldown
+  // or retry deadline. Newly delivered evidence can wake the existing owner.
+  const resume = plan.actions.filter(action => action.action !== "wake" || request.signal);
+  return {work, reason, satisfied: [...satisfied], deferred, joined: plan.joined,
+    resume, release, start: search ? start.map(() => []) : start};
 }
 
 export type Authority = "request" | "independent" | "both" | "unknown";
@@ -226,10 +235,10 @@ export function withdrawalPlan(items: readonly ClaimHistory[], reservations: rea
 export type WithdrawalPlan = ReturnType<typeof withdrawalPlan>;
 
 // A publisher must settle its own writes. Validate every writer before stopping any.
-export function withdrawalCommands(plan: WithdrawalPlan, owner: (attempt: string) => Writer & { pendingOutputs?:boolean }) {
-  const cancel: number[] = [], close: string[] = [], resume: Resume[] = [];
-  const seen = new Set<number>();
-  const claim = (id: number) => {
+export function withdrawalCommands<Identity = number>(plan: WithdrawalPlan, owner: (attempt: string) => Writer<Identity> & { pendingOutputs?:boolean }) {
+  const cancel: Identity[] = [], close: string[] = [], resume: Resume<Identity>[] = [];
+  const seen = new Set<Identity>();
+  const claim = (id: Identity) => {
     if (seen.has(id)) throw new Error("Conflicting withdrawal writers");
     seen.add(id);
     return id;

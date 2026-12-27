@@ -494,7 +494,7 @@ function pageHistory(db:Database) {
   expect(db.query("SELECT id FROM jobs WHERE type='movie_feed_match' ORDER BY id").values())
     .toEqual(pages.map(p=>[p.job]));
   expect(db.query("SELECT id FROM lifecycle_acquisitions").values()).toEqual([]);
-  expect(db.query("SELECT job_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
+  expect(db.query("SELECT acquisition_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
   return {rows,pages};
 }
 

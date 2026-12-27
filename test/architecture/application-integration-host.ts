@@ -160,7 +160,7 @@ function prepare(f: Host, feedOnly: boolean) {
     const { request: filmRequest } = await rpc<{ request: { id: number; targetId: number } }>("movies.request", { tmdbId: fixtureMovie.tmdbId });
     const { request: show } = await rpc<{ request: { targetId: number; requestId: number } }>(
       "tv.request", { tmdbId: 70, seasonNumbers: [1] });
-    const ordered = await rpc<{ requestId: string; jobId: number }>("items.request", album);
+    const ordered = await rpc<{ requestId: string; acquisitionId: string | null }>("items.request", album);
     const episodes = f.repo.tv.requestedEpisodeIds(show.requestId);
     const items = [
       ...releases.map(r => ({ family: "book", itemId: r.mediaType + ":" + book.id, hash: r.infoHash })),

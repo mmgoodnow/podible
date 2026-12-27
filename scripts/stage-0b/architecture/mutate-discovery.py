@@ -6,12 +6,13 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
+JOBLESS = ("./test/architecture/lifecycle-library-events.test.ts", "A movie survives a lost add reply")
 MOVIE = ("./test/architecture/lifecycle-feed-upgrades.test.ts", "RSS movie evidence reaches the engine")
 MIXED = ("./test/architecture/lifecycle-library-events.test.ts", "one RSS page records every arrival")
 TARGETS = "src/runtime/persistence/engine-feed-targets.ts"
 ROUTE = "src/runtime/persistence/engine-feed.ts"
 INTAKE = "src/runtime/persistence/engine-intake.ts"
-GATEWAY = "src/runtime/persistence/engine-decision.ts"
+GATEWAY = "packages/lifecycle/engine-decision.ts"
 JOURNAL = "packages/lifecycle/engine-journal.ts"
 
 
@@ -56,6 +57,12 @@ def main():
             dest = folder / modules.parent.relative_to(ROOT)
             if dest.is_dir():
                 subprocess.run(["cp", "-a", modules, dest], check=True)
+        run(folder, JOBLESS)
+        schedule = "attempts.start({id,reason,createdAt:at,itemIds,authority,requiredRequest});"
+        mutate(folder, "src/db/lifecycle/admission.ts", schedule,
+               'try { db.run("INSERT INTO jobs DEFAULT VALUES"); } catch (e) { console.error(e); throw e; }' + schedule,
+               JOBLESS, "This movie must be acquired without a job")
+        print("Blocked reintroducing an acquisition job", flush=True)
         run(folder, MOVIE)
         run(folder, MIXED)
         print("Clean movie upgrade and mixed page passed", flush=True)
@@ -75,9 +82,9 @@ def main():
         print("Blocked dropping the unmatched listing", flush=True)
         anchor = 'if (!db.inTransaction) throw Error("Unfenced engine observation");'
         mutate(folder, JOURNAL, anchor, anchor + """
-          if (input.event.kind==="arrived") turn={jobId:origin.sourceJobId!,generation:0,turn:0};""",
+          if (input.event.kind==="arrived") turn={acquisitionId:db.query("SELECT id FROM lifecycle_acquisitions ORDER BY id LIMIT 1").get().id,turn:999};""",
                MIXED, "An arrival has no acquisition job")
-        print("Blocked forcing a job onto an arrival", flush=True)
+        print("Blocked forcing acquisition ownership onto an arrival", flush=True)
         call = "const decision=step(state,input);"
         mutate(folder, GATEWAY, call, """
           if (input.event.kind==="arrived")

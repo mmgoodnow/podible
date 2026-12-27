@@ -24,28 +24,19 @@ function required<T>(rows: readonly T[]): Some<T> {
   return rows as Some<T>;
 }
 
-// Never infer consent from the catalog. Only the job's existing reservation
+// Never infer consent from the catalog. Only the acquisition reservation
 // and current claimants authorize work, even if other episodes are visible.
-export function reservations(db: Database, jobId: number) {
+export function reservations(db: Database, acquisitionId: string) {
   return typedAll(db, sql<Row>`
     SELECT a.id AS acquisition, i.id AS item, i.work_id AS work, i.format,
       m.request_id AS request, d.user_id AS user, d.source, d.created_at AS created,
       p.version_id AS active, p.publisher_id AS publisher
-    FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    FROM lifecycle_acquisitions a
     JOIN (${sql.raw(attemptDemand)}) m ON m.acquisition_id=a.id
     JOIN lifecycle_items i ON i.id=m.item_id
     LEFT JOIN lifecycle_requests d ON d.id=m.request_id
     LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
-    WHERE j.id=${jobId} AND a.status='open' AND a.reservation_manifest=${sql.raw(reservationManifest)}
-      AND ((j.type='acquire' AND i.id=i.format || ':' || j.book_id AND i.work_id='book:' || j.book_id)
-        OR (j.type='item_lifecycle' AND j.payload_json ->> '$.id'=a.id
-          AND j.payload_json ->> '$.workId'=i.work_id AND j.payload_json ->> '$.action'<>'retire')
-        OR (j.type='movie_acquire' AND i.format='movie' AND EXISTS (
-          SELECT 1 FROM movie_attempt_keys k JOIN movie_target_keys t ON t.id=k.target_id
-          WHERE 'movie:' || k.id=a.id AND i.id=t.scope AND i.work_id='movie:' || t.movie_id))
-        OR (j.type='tv_acquire' AND i.format='tv' AND EXISTS (
-          SELECT 1 FROM tv_attempt_keys k JOIN lifecycle_tv_items t ON t.target_id=k.target_id
-          WHERE 'tv:' || k.id=a.id AND t.item_id=i.id AND i.work_id='tv:' || t.entry_id)))
+    WHERE a.id=${acquisitionId} AND a.status='open' AND a.reservation_manifest=${sql.raw(reservationManifest)}
     ORDER BY i.id,m.request_id`);
 }
 
@@ -100,8 +91,8 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   if (!row.active || !row.publisher) throw Error("Unsupported existing publication");
   assertVersionMembership(db, row.active);
   const changes = typedAll(db, sql<{ change: string }>`
-    SELECT c.value AS change FROM jobs j JOIN lifecycle_engine_events e ON e.job_id=j.id
-    JOIN json_each(e.decision,'$.changes') c WHERE j.acquisition_id=${row.publisher}
+    SELECT c.value AS change FROM lifecycle_engine_events e
+    JOIN json_each(e.decision,'$.changes') c WHERE e.acquisition_id=${row.publisher}
       AND c.value ->> '$.kind' IN ('activate','stage-version','record-inspection','record-publication')`)
     .map(value => JSON.parse(value.change) as Change);
   const activated = changes.filter(c => c.kind === "activate" && c.item === row.item);
@@ -163,15 +154,15 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   return active;
 }
 
-function previousExtents(db: Database, jobId: number, items: string[]) {
+function previousExtents(db: Database, acquisitionId: string, items: string[]) {
   const extents = new Map<string, SequenceExtent>();
   const rows = typedAll(db, sql<{ value: string }>`
     SELECT c.value -> '$.extent' AS value FROM lifecycle_acquisition_items m
-    JOIN jobs j ON j.acquisition_id=m.acquisition_id JOIN lifecycle_engine_events e ON e.job_id=j.id
+    JOIN lifecycle_engine_events e ON e.acquisition_id=m.acquisition_id
     JOIN json_each(e.decision,'$.changes') c
-    WHERE m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)})) AND j.id<${jobId}
+    WHERE m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)})) AND e.acquisition_id<>${acquisitionId}
       AND c.value ->> '$.kind'='set-extent' AND c.value ->> '$.extent.item'=m.item_id
-    ORDER BY j.id,e.generation,e.turn,c.key`);
+    ORDER BY e.id,c.key`);
   for (const row of rows) {
     const extent = JSON.parse(row.value) as SequenceExtent;
     extents.set(extent.id, extent);
@@ -179,8 +170,8 @@ function previousExtents(db: Database, jobId: number, items: string[]) {
   return [...extents.values()];
 }
 
-export function readRequest(db: Database, jobId: number) {
-  const claims = reservations(db, jobId);
+export function readRequest(db: Database, acquisitionId: string) {
+  const claims = reservations(db, acquisitionId);
   const { acquisition, work, format: stored } = required(claims)[0];
   if (claims.some(row => row.work !== work || row.format !== stored)) throw Error("Mismatched acquisition scope");
   const demands: Demand[] = claims.flatMap(row => row.request && row.created && row.source ? [{
@@ -196,9 +187,9 @@ export function readRequest(db: Database, jobId: number) {
     return row.active && row.publisher !== acquisition ? [activeVersion(db, row, retained)] : [];
   });
   const files = retained.map(r => r.file);
-  const extents = stored === "audio" ? previousExtents(db, jobId, ids) : [];
+  const extents = stored === "audio" ? previousExtents(db, acquisitionId, ids) : [];
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
-  return { jobId, acquisition, demands, active, files, extents, retained, manifestation,
+  return { acquisition, demands, active, files, extents, retained, manifestation,
     publisher: claims[0]!.publisher, ...projectCatalog(db, work, stored, ids) };
 }
 

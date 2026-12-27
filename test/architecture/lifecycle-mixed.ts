@@ -11,6 +11,6 @@ await withLibrary(async app => {
     await mkdir(dir, { recursive: true });
   external(root, "finish");
   const { ordered } = await app.request();
-  console.log("Queued audiobook, ebook, movie, TV and fictional album. Album job", ordered.jobId);
+  console.log("Queued audiobook, ebook, movie, TV and fictional album. Album acquisition", ordered.acquisitionId);
   await app.drain();
 });

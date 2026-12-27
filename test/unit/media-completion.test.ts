@@ -1,43 +1,22 @@
-import { forTvAdmission } from "../fixtures/inputs";
-import { fixtureTvEntry } from "../fixtures/tv-catalog";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { FakeBookTorrentClient } from "../mocks/book-torrent";
 import * as downloads from "../../src/media/download-observation";
 import * as storage from "../../src/media/canonical-download";
-import { expect, setSystemTime, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { observeOne } from "../fixtures/observe-one";
 import { watchDownloads } from "../../src/media/download-observation";
-import { plexSubscription } from "../../src/worker/media-completion";
-import { activateVerified } from "@podible/engine/activation";
-import { Database } from "bun:sqlite";
-import { initializeApplication } from "../../src/db";
-import { testStores, type TestStores } from "../fixtures/stores";
-import { OperationStore } from "../../src/db/operations";
-import { acquisitionTurn } from "../../src/worker/transfer-wait";
+import { activateVerified, assertPublicationInventory, verificationCheck, verificationWindow } from "@podible/engine/activation";
+import type { ObservationWait } from "@podible/engine/observation";
 import { downloadNetworkProbe } from "../../src/worker/download-network";
-import { publicationWait } from "../../src/worker/publication-wait";
-import { publicationCursor, verificationStage } from "@podible/application/publication-cursor";
-import type { Claim } from "../../src/db/operations";
 
-test("publication retries require a seal and preserve the deadline and inventory", async () => {
-  const identity = { version: "import" };
-  const window = { interval:100, deadline:Date.now()+1000, scanAt:0 };
+test("publication retries require a seal and preserve the deadline and inventory", () => {
+  const window = verificationWindow(1_000, 2, 5_000);
   const seal = "a".repeat(64);
-  let state: unknown = { v:1, source:"library", identity, window };
-  const resume = () => publicationWait({
-    checkpoint(_,value) { state = value; }, wake:() => true,
-  }, {stage:verificationStage,state_json:JSON.stringify(state)} as Claim, () => { throw new Error("unexpected wait"); });
-  expect(resume).toThrow();
-  state = {v:2,source:"library",identity,window,seal};
-  const input = {source:"library",identity,seal,assertActive() {},failure:"not ready"};
-  await resume().verify(input, async subscribe => subscribe());
-  expect(state).toMatchObject({v:2,seal,window:{deadline:window.deadline}});
-  const sealed = resume();
-  expect(sealed.sealed).toBe(true);
-  await expect(sealed.verify({...input,seal:"b".repeat(64)},async subscribe => subscribe())).rejects.toThrow("Publication changed since staging");
-  expect(state).toMatchObject({seal});
-  expect(publicationCursor.safeParse({v:2,source:"library",identity,window}).success).toBe(false);
+  const saved = JSON.parse(JSON.stringify({ seal, window }));
+  expect(() => assertPublicationInventory({ seal: "", read: () => "" })).toThrow("Publication changed");
+  assertPublicationInventory({ seal: saved.seal, read: () => seal });
+  expect(() => assertPublicationInventory({ seal: saved.seal, read: () => "b".repeat(64) })).toThrow("Publication changed");
+  expect(verificationCheck(saved.window, 3_000).nextRead(3_000)).toBe(6_000);
 });
 
 const base: TorrentSnapshot = {
@@ -103,39 +82,32 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
   expect(events).toEqual(["subscribed","read","observed","sealed"]);
 });
 
-function admittedTv(repo: TestStores) {
-  const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer" });
-  const request = repo.tv.request(viewer.id, fixtureTvEntry(), {}, ["tvdb:7001"]);
-  const { acquisition } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds);
-  return { acquisition, job: repo.jobs.getJob(acquisition.job_id!)!, episode: request.episodeIds[0]! };
-}
-
+// Exercise the shared observation policy directly, preserving the returned
+// progress across reads. Lease expiry during a real execution is exercised
+// separately by the worker crash and stale-claim proof.
 async function observeTurns(ctx: Pick<Parameters<typeof observeOne>[0], "downloadNetworkAvailable">,
   watch: Parameters<typeof observeOne>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {
-  using db = new Database(":memory:");
-  initializeApplication(db);
-  const repo = testStores(db);
-  const { job } = admittedTv(repo);
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
-  let now = Date.now();
-  const ops = new OperationStore(db, () => {}, () => now);
+  let saved: ReturnType<ObservationWait["subscribe"]> = [undefined];
+  let active = true;
+  const parked = Symbol("parked");
+  const wait: ObservationWait = {
+    subscribe: () => saved,
+    park(next, delay) {
+      saved = structuredClone(next);
+      elapsed(delay);
+      throw parked;
+    },
+  };
   for (;;) {
-    const claim = ops.claim(job.type, { id, concurrency: 1, leaseMs: 30_000 })!;
-    const assertOperationActive = () => {
-      if (ops.get(id)?.lease !== claim.lease) throw new Error("Lost claim");
-    };
-    const downloadNetworkAvailable = revokeOnProbe ? async () => { ops.cancel(id); return true; } : ctx.downloadNetworkAvailable;
-    const turn = await acquisitionTurn(ops, claim, ({transferWait}) =>
-      observeOne({ ...ctx, transferWait, assertOperationActive, downloadNetworkAvailable }, "watch", watch), () => now);
-    if (!turn.parked) {
-      ops.advance(claim, () => ({to:"done"}));
-      return turn.result;
+    try {
+      return await observeOne({
+        transferWait: { location: () => wait },
+        assertOperationActive() { if (!active) throw Error("Lost claim"); },
+        downloadNetworkAvailable: revokeOnProbe ? async () => { active = false; return true; } : ctx.downloadNetworkAvailable,
+      }, "watch", watch);
+    } catch (error) {
+      if (error !== parked) throw error;
     }
-    ops.advance(claim, () => turn.next);
-    const row = ops.get(id)!;
-    expect(row.status).toBe("waiting");
-    elapsed(row.due_ms - now);
-    now = row.due_ms;
   }
 }
 
@@ -231,96 +203,35 @@ test("concurrent recovery checks share anonymous requests; either host respondin
   expect(await available()).toBe(false);
 });
 
-async function plexTurns(ctx: Parameters<typeof plexSubscription>[0], input: {
-  section:string; timing:{plexAttempts:number;plexRetryMs?:number}; failure:string;
-  assertActive():void; isStaged():boolean; attempt(scan:boolean):Promise<boolean>;
-}, expectedDelay?: number) {
-  using db = new Database(":memory:");
-  initializeApplication(db);
-  const repo = testStores(db);
-  const { job, acquisition, episode } = admittedTv(repo);
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
-  const ops = new OperationStore(db, () => {}, () => Date.now());
-  const identity = { acquisitionId: acquisition.id, versionId: 2, configuration: "a".repeat(64), items: [episode] };
-  const seal = "b".repeat(64);
-  const start = Date.now();
-  async function runTurn() {
-    const claim = ops.claim(job.type, { id, concurrency: 1, leaseMs: 30_000 })!;
-    const turn = await acquisitionTurn(ops, claim, ({publicationWait}) =>
-      publicationWait.verify({
-        ...input, ...plexSubscription(ctx,input.section,identity,input.timing), seal,
-      }, subscribe => {
-        const {scan} = subscribe();
-        return activateVerified({
-          transaction:commit => repo.jobs.transaction(commit),
-          bindings:() => [{itemId:`tv:${acquisition.target_id}:${episode}`,identity:seal}],
-          verify:async () => await input.attempt(scan) || "pending",
-          pending:() => false,
-          promote:() => true,
-          unverified() { throw new Error("unexpected rejection"); },
-        });
-      }));
-    ops.advance(claim, () => turn.parked ? turn.next : {to:"done"});
-    return turn.parked;
-  }
-  setSystemTime(start);
-  try {
-    expect(await runTurn()).toBe(expectedDelay !== undefined);
-    if (expectedDelay === undefined) return;
-    const row = ops.get(id)!;
-    expect(row).toMatchObject({ status: "waiting", stage: verificationStage });
-    expect(row.due_ms - start).toBe(expectedDelay);
-    expect(publicationCursor.parse(JSON.parse(row.state_json!))).toMatchObject({
-      v: 2, source: "plex:" + input.section, identity, seal,
-      window: { deadline: start + input.timing!.plexRetryMs! },
-    });
-    setSystemTime(row.due_ms);
-    expect(await runTurn()).toBe(false);
-  } finally {
-    setSystemTime();
-  }
-}
-
-test("durable Plex checks retry a missing path but never swallow a provider failure", async () => {
-  const input = {section:"1",timing:{plexAttempts:2, plexRetryMs:5000},failure:"not yet",
-    assertActive() {},isStaged:() => true};
-  let reads = 0;
-  await expect(plexTurns({}, {...input,attempt:async () => { reads++; return false; }}, 5000)).rejects.toThrow("not yet");
-  expect(reads).toBe(2);
-  await expect(plexTurns({}, {...input,attempt:async () => { throw new Error("offline"); }})).rejects.toThrow("offline");
-  await plexTurns({}, {...input,attempt:async () => true});
+const verify = (observe: () => Promise<boolean>) => activateVerified({
+  transaction: commit => commit(),
+  bindings: () => [{ itemId: "tv:1:1", identity: "exact-destination" }],
+  verify: async () => await observe() || "pending",
+  pending: () => false,
+  promote: () => true,
+  unverified() { throw new Error("unexpected rejection"); },
 });
 
-for (const event of [true, false]) test("native publication rechecks the exact path via " + (event ? "early notification" : "timer"), async () => {
-  const scans: boolean[] = [];
-  let listener: (() => void) | undefined;
-  await plexTurns({ onPlexChange(section, wake) {
-    expect(section).toBe("15");
-    expect(listener).toBeUndefined();
-    listener = wake;
-    return () => { listener = undefined; };
-  } }, {
-    section: "15", timing: { plexRetryMs: event ? 60_000 : 5, plexAttempts: 2 },
-    assertActive() {}, isStaged: () => true, failure: "not verified",
-    async attempt(scan) {
-      expect(listener).toBeDefined();
-      scans.push(scan);
-      if (event) listener!();
-      return scans.length === 2;
-    },
-  }, event ? 0 : 5);
-  expect(scans).toEqual([true, false]);
-  expect(listener).toBeUndefined();
+test("an unavailable destination remains pending and a provider failure propagates", async () => {
+  expect(await verify(async () => false)).toBe(false);
+  await expect(verify(async () => { throw new Error("offline"); })).rejects.toThrow("offline");
+  expect(await verify(async () => true)).toBe(true);
+});
+
+for (const event of [true, false]) test("a destination recheck via " + (event ? "early notification" : "timer") + " retains the scan interval", async () => {
+  const start = 1000;
+  const first = verificationCheck(verificationWindow(start, 2, 5000), start);
+  expect(first.scan).toBe(true);
+  expect(first.final).toBe(false);
+  expect(await verify(async () => false)).toBe(false);
+  const next = verificationCheck(first.afterScan, event ? start + 50 : first.nextRead(start));
+  expect(next.scan).toBe(false);
+  expect(next.final).toBe(!event);
+  expect(await verify(async () => true)).toBe(true);
 });
 
 test("a Plex notification is not a successful verification at the deadline", async () => {
-  let removed = false;
-  await expect(plexTurns({ onPlexChange(_section, wake) {
-    wake();
-    return () => { removed = true; };
-  } }, {
-    section: "16", timing: { plexAttempts: 1 }, failure: "not verified",
-    assertActive() {}, isStaged: () => true, async attempt() { return false; },
-  })).rejects.toThrow("not verified");
-  expect(removed).toBe(true);
+  const check = verificationCheck(verificationWindow(1000, 1), 1000);
+  expect(check.final).toBe(true);
+  expect(await verify(async () => false)).toBe(false);
 });

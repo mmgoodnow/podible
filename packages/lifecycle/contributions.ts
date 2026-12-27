@@ -103,32 +103,6 @@ export const contributionOffer = `coalesce((SELECT substr(alias.release_id,7)
     AND alias.transfer_id=d.transfer_id AND alias.release_id GLOB 'offer:*'),
   (SELECT offer_key FROM lifecycle_transfers WHERE id=d.transfer_id))`;
 
-// Appending preserves the choice coordinator, while the additional release
-// remains attributable to the new acquisition that actually supplied it.
-export function grantRecordingAppend(db: Database, input: {
-  owner: number; writer: number; version: string; publisher: string; item: string; position: number;
-  source: { acquisition: string; transfer: string; release: string; offer: string };
-}) {
-  if (!db.inTransaction) throw Error("Recording extension requires a transaction");
-  const {owner,writer,version,publisher,item,position,source} = input;
-  if (typedRun(db, sql`
-    INSERT INTO lifecycle_contributions
-      (job_id,part,version_id,position,acquisition_id,transfer_id,release_id,purpose,review_first)
-    SELECT ${owner},${position},${version},${position},s.acquisition_id,s.transfer_id,s.release_id,'selection',0
-    FROM lifecycle_source_pairs s JOIN lifecycle_release_sources r USING(acquisition_id,release_id)
-    JOIN lifecycle_transfers t ON t.id=s.transfer_id AND t.registration_id IS NOT NULL
-    JOIN jobs j ON j.id=${writer} AND j.acquisition_id=s.acquisition_id AND j.type='acquire'
-    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open'
-    JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.reserved=1 AND m.item_id=${item}
-    JOIN lifecycle_publications p ON p.item_id=m.item_id AND p.status='active' AND p.publisher_id=${publisher}
-    JOIN lifecycle_choices c ON c.version_id=p.version_id AND c.owner_job_id=${owner}
-    JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id AND slot.position=${position}
-    WHERE p.version_id=${version} AND slot.writer_job_id IS NULL AND slot.offer=${source.offer}
-      AND s.acquisition_id=${source.acquisition} AND s.release_id=${source.release}
-      AND s.transfer_id=${source.transfer} AND t.offer_key=slot.offer AND r.phase NOT IN ('cancelled','failed')`).changes !== 1)
-    throw Error("Unbound recording extension");
-}
-
 export function grantDestination(db:Database, grant:{
   writer:number; part:number; acquisition:string; release:string; item:string; version:string|null; native:string; position:number|null;
   purpose:"allocate"|"report"|"selection"|"specific"|"repair"; request:number|null; review:boolean;

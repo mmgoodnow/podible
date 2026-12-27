@@ -79,13 +79,14 @@ export async function videoFixture() {
   }
   const tick = operationDispatcher({ ...f.context, movieServices: movie.services, tvServices: tv.services,
     downloadNetworkAvailable: async () => true, onAcquisitionChange: () => events.notify() });
-  async function run(id: number) {
+  async function run(media: "movie" | "tv", id: number, status: "done" | "waiting" = "done") {
+    const runId = "acquisition:" + media + ":" + id;
     for (let turn = 0; turn < 20; turn++) {
-      if (repo.jobs.getJobStatus(id) === "succeeded") return;
+      if (repo.operations.get(runId)?.status === status) return;
       repo.operations.signalTransfers();
       if (!await tick()) await Bun.sleep(5);
     }
-    expect(repo.jobs.getJob(id)).toMatchObject({ id, status: "succeeded" });
+    expect(repo.operations.get(runId)).toMatchObject({ id: runId, kind: "acquisition", status });
   }
   const selections = () => db.query("SELECT item_id,version_id,status FROM lifecycle_publications ORDER BY item_id,status").values();
   const activity = () => rpc("adminWeb.ops", { includeJobs: true }, "admin");
@@ -127,7 +128,7 @@ export async function tvPages(f: VideoFixture, user: string, requestId: number, 
 export async function hdAndPending4k(f: VideoFixture) {
   f.movie.addOffer("original-hd", 1920);
   const { request: hd } = await f.rpc("movies.request", { ...film, version: { resolution: 1080 } });
-  await f.run(hd.job!.id);
+  await f.run("movie", hd.acquisition!.id);
   const { request: uhd } = await f.rpc("movies.request", { ...film, version: { resolution: 2160 } });
   expect(uhd.targetId).not.toBe(hd.targetId);
   expect(uhd).toMatchObject({ state: "queued", available: false, quality: null });

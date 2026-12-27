@@ -6,6 +6,7 @@ import { fixture } from "../fixtures/pressure";
 import type { Offering } from "./lifecycle-client";
 import { albumRequest, albumOffers, albumCatalog } from "../fixtures/album-family/lifecycle";
 import { LifecycleStore } from "@podible/lifecycle/store";
+import { PublicationSources } from "@podible/lifecycle/coordination";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { book, part, scenario } from "./lifecycle-library";
 import { stoppedCopy } from "./lifecycle-probes";
@@ -50,7 +51,38 @@ test("An open recording grows from three downloads to four after restart and kee
     expect(app.count("accepted")).toBe(5);
     expect(app.notices()).toBe(2);
     const item="audio:"+bookId;
-    expect(new LifecycleStore(f.db).reuseFiles([item]).get(item)).toHaveLength(4);
+    const store=new LifecycleStore(f.db);
+    const confirmed=store.reuseFiles([item]).get(item);
+    expect(confirmed).toHaveLength(4);
+    // The same URL now joins two distinct acquisitions. Falsely attributing
+    // the fourth part to the first writer must invalidate the entire proof.
+    const slots=f.db.query<{id:string;owner:string;writer:string},[string]>(`
+      SELECT c.id,c.owner_acquisition_id AS owner,p.writer_acquisition_id AS writer
+      FROM lifecycle_publications a JOIN lifecycle_choices c ON c.version_id=a.version_id
+      JOIN lifecycle_choice_parts p ON p.choice_id=c.id
+      WHERE a.item_id=? AND a.status='active' AND c.owner_job_id IS NULL AND p.writer_job_id IS NULL
+      ORDER BY p.position`).all(item);
+    expect(slots).toHaveLength(4);
+    const last=slots[3]!;
+    expect(slots.slice(0,3).every(s=>s.writer===last.owner)).toBe(true);
+    expect(last.writer).not.toBe(last.owner);
+    const reassign=f.db.query("UPDATE lifecycle_choice_parts SET writer_acquisition_id=? WHERE choice_id=? AND position=3");
+    f.db.transaction(()=>{
+      expect(reassign.run(last.owner,last.id).changes).toBe(1);
+      expect(()=>store.reuseFiles([item])).toThrow("Missing active files or origins");
+      reassign.run(last.writer,last.id);
+      // Every original transfer is still there. Reversing two slots alone
+      // must nevertheless break the ordered source proof.
+      const move=f.db.query("UPDATE lifecycle_choice_parts SET position=? WHERE choice_id=? AND position=?");
+      const swap=()=>{
+        for (const [from,to] of [[1,4],[2,1],[4,2]] as const)
+          expect(move.run(to,last.id,from).changes).toBe(1);
+      };
+      swap();
+      expect(()=>store.reuseFiles([item])).toThrow("Missing active files or origins");
+      swap();
+    })();
+    expect(store.reuseFiles([item]).get(item)).toEqual(confirmed);
     expect(offline).not.toHaveBeenCalled();
     await app.save({before,after,unchangedUrl:true});
   } finally {
@@ -186,11 +218,11 @@ test("A single dispatcher serves the four library formats and an added catalog a
     app.rpc("tv.request",{tmdbId:70,seasonNumbers:[1]}),
     app.rpc("items.request",albumRequest),
   ]);
-  const jobs=app.sql("SELECT id FROM jobs WHERE type IN ('acquire','movie_acquire','tv_acquire','item_lifecycle')");
-  expect(jobs).toHaveLength(5);
+  const acquisitions=app.sql("SELECT id FROM lifecycle_acquisitions");
+  expect(acquisitions).toHaveLength(5);
   const stopped=await stoppedCopy(f.db,f.root,"stopped");
   expect(stopped.every(c=>c.kind==="step")).toBe(true);
-  for (const [id] of jobs) expect(stopped.some(c=>c.subject.startsWith(id+":"))).toBe(true);
+  for (const [id] of acquisitions) expect(stopped.some(c=>c.subject.startsWith(id+":"))).toBe(true);
   expect(app.active()).toEqual([]);
   await app.run("crash");
   await app.run();
@@ -203,13 +235,13 @@ test("A single dispatcher serves the four library formats and an added catalog a
   expect((await app.rpc("requests.get",{requestId:film.id})).request.available).toBe(true);
   expect((await app.rpc("tv.myRequest",{requestId:show.requestId})).request.availableEpisodes).toBe(3);
   expect((await app.rpc("library.list",{family:albumRequest.family})).catalog[0].ready).toBe(true);
-  for (const [id] of jobs) {
+  for (const [id] of acquisitions) {
     const actions=app.turns().filter(row=>row[0]===id).map(row=>row[2]);
     for (const action of ["read-listings","get-file-list","add","inspect","publish","notify"])
       expect(actions).toContain(action);
     expect(actions).not.toContain("assist");
   }
-  await app.save({jobs:jobs.length,stopped});
+  await app.save({acquisitions:acquisitions.length,stopped});
   expect(offline).not.toHaveBeenCalled();
 },60000);
 
@@ -242,7 +274,7 @@ test("Two viewers share one double episode and only the missing episodes need ad
   await app.save({viewer1:3,viewer2:4,afterWithdrawal:4});
 },60000);
 
-test("The double episode stays playable while a later job searches only for the missing episode",async()=>{
+test("The double episode stays playable while a later acquisition searches only for the missing episode",async()=>{
   await using f=await fixture();
   using offline=spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
   const app=await scenario(f,"partial");
@@ -256,7 +288,7 @@ test("The double episode stays playable while a later job searches only for the 
   expect(prior).toHaveLength(2);
   expect(app.count("accepted")).toBe(1);
   const scopes=app.sql(`SELECT json_extract(facts,'$.catalog.items') FROM lifecycle_engine_events
-    WHERE job_id IS NOT NULL AND turn=0 ORDER BY job_id`).map(([value])=>
+    WHERE acquisition_id IS NOT NULL AND turn=0 ORDER BY acquisition_id`).map(([value])=>
       (JSON.parse(String(value)) as {subject:string}[]).map(item=>item.subject));
   expect(scopes).toEqual([["tvdb:7001","tvdb:7002","tvdb:7003"],["tvdb:7003"]]);
   await app.present([pack,episode("S01E03")]);
@@ -279,8 +311,9 @@ test("A registered ordered work waits for its missing track and plays a shared f
   const app=await scenario(f,"ordered",true);
   await app.tones(2);
   await app.present([recordings[0]!]);
-  const {jobId}=await app.rpc("items.request",albumRequest);
-  expect(jobId).toBeNumber();
+  const {acquisitionId}=await app.rpc("items.request",albumRequest);
+  expect(acquisitionId).toBeString();
+  expect(app.sql("SELECT id FROM lifecycle_acquisitions")).toEqual([[acquisitionId]]);
   await app.run("crash");
   await app.run();
   expect(app.active()).toEqual([]);
@@ -331,16 +364,16 @@ test("A changed prefix or withdrawn recording grant cannot append an already ver
   const active=f.db.query<{version:string;publisher:string},[string]>(
     "SELECT version_id AS version,publisher_id AS publisher FROM lifecycle_publications WHERE status='active' AND item_id=?"
   ).get(item)!;
-  const sources=f.db.query<{writer:number;acquisition:string;release:string;transfer:string;offer:string},[string]>(`
-    SELECT j.id AS writer,s.acquisition_id AS acquisition,s.release_id AS release,s.transfer_id AS transfer,t.offer_key AS offer
-    FROM lifecycle_source_pairs s JOIN jobs j USING(acquisition_id) JOIN lifecycle_transfers t ON t.id=s.transfer_id
+  const sources=f.db.query<{acquisition:string;release:string;transfer:string;offer:string},[string]>(`
+    SELECT s.acquisition_id AS acquisition,s.release_id AS release,s.transfer_id AS transfer,t.offer_key AS offer
+    FROM lifecycle_source_pairs s JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id JOIN lifecycle_transfers t ON t.id=s.transfer_id
     JOIN lifecycle_acquisition_items m USING(acquisition_id)
     LEFT JOIN lifecycle_choice_parts p ON p.release_id=s.release_id AND p.transfer_id=s.transfer_id
-    WHERE m.item_id=? AND s.release_id LIKE 'book:%' ORDER BY j.id,p.position`).all(item);
+    WHERE m.item_id=? AND s.release_id LIKE 'book:%' ORDER BY p.position IS NULL,p.position`).all(item);
   expect(sources).toHaveLength(4);
-  const {writer,...added}=sources[3]!;
-  const append=(prefix:typeof sources)=>f.db.transaction(()=>f.repo.jobs.acquisitionParts.appendRecording({
-    ...active,item,writer,prefix,additions:[added],
+  const added=sources[3]!;
+  const append=(prefix:typeof sources)=>f.db.transaction(()=>new PublicationSources(f.db,()=>{}).appendRecording({
+    ...active,item,writer:added.acquisition,prefix,additions:[added],
   }))();
   const prefix=sources.slice(0,3);
   expect(()=>append([...prefix].reverse())).toThrow("Changed recording prefix");

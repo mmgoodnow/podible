@@ -79,12 +79,12 @@ async function indexerAndMovie(sweep: Sweep) {
   const job = repo.jobs.latestJobByType("movie_feed_match")!;
   const { releaseIds: [id] }: { releaseIds: [number] } = JSON.parse(job.payload_json!);
   expect(repo.releaseInbox.entries([id])[0]!.result.url).toContain(secret);
-  await checkDelivery(sweep, f, "movie_feed_match", job.id, id, "movie_acquire");
+  await checkDelivery(sweep, f, "movie_feed_match", job.id, id, "movie");
   expect(repo.movies.currentAcquisition(targetId)).toBeTruthy();
 }
 
 async function checkDelivery(sweep: Sweep, f: Fixture, kind: "movie_feed_match" | "tv_feed_match" | "book_feed_match",
-  id: number, release: number, job: string) {
+  id: number, release: number, format: string) {
   let expired!: () => boolean;
   await sweep.run(f, {
     kind, id, operation: deliverFeed, input: "match", grants: { deliver: fn },
@@ -92,12 +92,13 @@ async function checkDelivery(sweep: Sweep, f: Fixture, kind: "movie_feed_match" 
   });
   expect(expired).toThrow(LostLease);
   const rows = f.db.query(`
-    SELECT j.type, d.release_id, f.state, f.event, f.decision FROM lifecycle_engine_deliveries d
-    JOIN jobs j ON j.id=d.job_id JOIN lifecycle_engine_events f ON f.event_id=d.event_id AND f.source_job_id=d.source_job_id
-    JOIN json_each(f.decision,'$.changes') c ON c.value->>'$.kind'='assign' AND f.job_id IS NULL
-    WHERE d.source_job_id=?`).values(id);
+    SELECT i.format, d.release_id, f.state, f.event, f.decision FROM lifecycle_engine_deliveries d
+    JOIN lifecycle_engine_events f ON f.event_id=d.event_id AND f.source_job_id=d.source_job_id
+    JOIN json_each(f.decision,'$.changes') c ON c.value->>'$.kind'='assign' AND f.acquisition_id IS NULL
+    JOIN lifecycle_acquisition_items m ON m.acquisition_id=d.acquisition_id AND m.item_id=c.value->>'$.item'
+    JOIN lifecycle_items i ON i.id=m.item_id WHERE d.source_job_id=?`).values(id);
   expect(rows).toHaveLength(1);
-  expect(rows[0]!.slice(0, 2)).toEqual([job, release]);
+  expect(rows[0]!.slice(0, 2)).toEqual([format, release]);
   expect(JSON.stringify(rows)).not.toContain(secret);
   expect(JSON.parse(String(rows[0]![4])).changes.filter((c: {kind: string}) => c.kind==="assign")).toEqual([
     { kind: "assign", item: expect.any(String), reason: "initial", key: expect.any(Object) },
@@ -112,7 +113,7 @@ async function television(sweep: Sweep) {
   const { targetId } = repo.tv.request(viewer(f), entry, settings.movies.qualityPolicy, [entry.episodes[0]!.key]);
   const id = ingest(f, "tv", entry.title + " S02E01 1080p");
   const job = repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds: [id] } });
-  await checkDelivery(sweep, f, "tv_feed_match", job.id, id, "tv_acquire");
+  await checkDelivery(sweep, f, "tv_feed_match", job.id, id, "tv");
   expect(repo.tv.acquisitions(targetId)).toHaveLength(1);
 }
 
@@ -123,8 +124,8 @@ async function bookMatch(sweep: Sweep) {
   repo.catalog.recordRequest(bookId, viewer(f));
   const id = ingest(f, "audio", novel.title + " Aster English M4B");
   const job = repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds: [id] } });
-  await checkDelivery(sweep, f, "book_feed_match", job.id, id, "acquire");
-  expect(repo.jobs.latestJobByType("acquire")!.book_id).toBe(bookId);
+  await checkDelivery(sweep, f, "book_feed_match", job.id, id, "audio");
+  expect(f.db.query("SELECT item_id FROM lifecycle_acquisition_items").values()).toEqual([["audio:" + bookId]]);
 }
 
 function retainedBook({ repo, root }: Fixture) {

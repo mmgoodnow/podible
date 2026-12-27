@@ -3,6 +3,7 @@ import type { Id, ListingReading, Some } from "./values/evidence";
 import { change, inputKey, sameBindings } from "./apply";
 import { bestClaim, collect, compareId, contribution, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
+import { reserveItems } from "./demand";
 
 export { apply } from "./apply";
 
@@ -58,6 +59,15 @@ export function step(state: Facts, input: Input): Decision {
   function setAttempt(attempt: Attempt) { record({ kind: "set-attempt", attempt }); }
   function setAcquisition(acquisition: Acquisition) { record({ kind: "set-acquisition", acquisition }); }
 
+  if (event.kind === "reserve-items") {
+    const allocation = reserveItems(event.request, Date.parse(input.at));
+    record({ kind: "admit", allocation });
+    for (const item of allocation.satisfied) why(item, "satisfied");
+    for (const item of allocation.deferred) why(item, "ineligible");
+    for (const owner of allocation.joined) why(owner, "joined");
+    for (const batch of allocation.start) why(allocation.work, "reserved", batch);
+    return finish();
+  }
   if (event.kind === "receipt") {
     const { receipt } = event;
     const action = s.intents.find(i => i.id === receipt.intent)?.action;

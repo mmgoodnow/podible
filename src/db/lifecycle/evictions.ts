@@ -1,6 +1,7 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { VersionStore } from "@podible/lifecycle/store";
+import { hasOpenBookAcquisition } from "./demand";
 import { executionJoin, liveExecution } from "../execution-link";
 
 // Retaining version history must not make an evicted file readable again.
@@ -25,7 +26,7 @@ export class BookRemovalInventory {
   }
 
   bookBusy(book:number) {
-    return !!typedGet(this.db, sql`SELECT 1 FROM lifecycle_transfer_custody WHERE work_id='book:'||${book}
+    return hasOpenBookAcquisition(this.db,book) || !!typedGet(this.db, sql`SELECT 1 FROM lifecycle_transfer_custody WHERE work_id='book:'||${book}
       UNION ALL SELECT 1 FROM jobs j ${sql.raw(executionJoin)}
       WHERE j.book_id=${book} AND (${sql.raw(liveExecution(this.db))}) IS NOT 0 LIMIT 1`);
   }
