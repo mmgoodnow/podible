@@ -1,8 +1,43 @@
 import { expect, test } from "bun:test";
 import { AttemptStore } from "@podible/lifecycle/store";
+import { admitBookFormats } from "../../src/library/service";
 import { openDatabase } from "../../src/db";
+import { libraryRouter } from "../../src/rpc/library-router";
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+
+test("ordinary book requests fill missing formats and explicit attempts can revisit a published edition", async () => {
+  using db = openDatabase(":memory:");
+  const repo = testStores(db);
+  const viewer = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
+  const book = repo.catalog.createBook({title:"One",author:"Test",addedByUserId:viewer.id});
+  const edition = repo.assets.addManifestation({bookId:book.id,kind:"audio"});
+  repo.assets.addAsset({bookId:book.id,manifestationId:edition.id,kind:"single",mime:"audio/mp4",
+    totalSize:8,files:[{path:"/fixture/one.m4b",size:8,start:0,end:8,durationMs:1000}]});
+
+  expect(admitBookFormats(repo.jobs,book.id,["audio"])).toEqual({acquisitionId:null,acquisitionIds:[]});
+  const missing = admitBookFormats(repo.jobs,book.id);
+  expect(missing.acquisitionIds).toHaveLength(1);
+  expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE reserved=1").values()).toEqual([["ebook:"+book.id]]);
+  expect(admitBookFormats(repo.jobs,book.id)).toEqual(missing);
+
+  const rpc = rpcContext(repo,rpcToken(repo,viewer.id));
+  for (const request of [
+    () => rpc.execute(libraryRouter.routes.acquire,{bookId:book.id,media:["audio"]}),
+    () => admitBookFormats(repo.jobs,book.id,["audio"],{forceAgent:true}),
+    () => admitBookFormats(repo.jobs,book.id,["audio"],{priorFailure:true}),
+  ]) {
+    const {acquisitionId} = await request();
+    expect(acquisitionId).toBeString();
+    expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1")
+      .values(acquisitionId)).toEqual([["audio:"+book.id]]);
+    repo.jobs.transaction(()=>{
+      expect(repo.operations.cancel("acquisition:"+acquisitionId)).toBe(true);
+      new AttemptStore(db).finish(acquisitionId!,new Date().toISOString(),"cancelled");
+    });
+  }
+});
 
 test("lost acknowledgement replays the entire split and rejects a changed command", () => {
   using db = openDatabase(":memory:");

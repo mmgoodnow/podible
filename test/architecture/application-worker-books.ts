@@ -8,7 +8,6 @@ import * as service from "../../src/library/service";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
-import * as transfers from "../../src/media/transfer-manager";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { readAcquisition } from "../../src/worker/acquisition";
 import { bookImport, bookRequest, type BookTask } from "../../src/worker/book-input";
@@ -226,19 +225,19 @@ async function withdraw(check: Inspect) {
   expect(repo.registrations.state(identity).users).toHaveLength(1);
   expect(repo.catalog.withdrawRequest(bookId, reader!.id)).toBe(true);
   expect(repo.operations.get(run)).toMatchObject({ stage: "settle-add", status: "ready" });
-  using observation = spyOn(transfers, "inspectPinnedDownload");
+  using observation = spyOn(client, "inspect");
   await observeAcquisition(host, id, check, { task: methods("validate", "pinned", "bind"), project: fn },
     { identity, admissionFormat: media });
   expect(observation).toHaveBeenCalledTimes(1);
-  check(observation.mock.calls[0]![0], {
-    client: { id: client.id, inspect: fn }, records: { torrent: fn }, canonical: false,
-    layout: {
-      rootId: "books", downloadRoot: client.root, owner: "Podible Books",
-      contentRoot: join(f.settings.libraryRoot, ".podible", "content"),
-    },
-    location: { rootId: "books", relativePath: infoHash },
-    metadata: { infoHash, files: [{ path: "complete.pdf", size: pdf.length }] },
-  }, "settlement observation");
+  const ref = { clientId: client.id, nativeId: infoHash };
+  check(observation.mock.calls[0]![0], ref, "settlement lookup");
+  const result = observation.mock.results[0];
+  if (result?.type !== "return") throw Error("Missing settlement observation");
+  const observed = await result.value;
+  check(observed.ref, ref, "settlement reference");
+  check(observed.location, { rootId: "books", relativePath: infoHash }, "settlement location");
+  expect(observed.sizeBytes).toBe(pdf.length);
+  expect(await client.files(ref)).toEqual([{ index: 0, path: join(client.root, infoHash, "complete.pdf") }]);
   expect(repo.operations.get(run)).toMatchObject({ status: "cancelled", lease: null });
   expect(repo.bookReleases.byInfoHash(infoHash)).toMatchObject({ book_id: bookId, status: "cancelled" });
   expect(repo.registrations.state(identity).users).toEqual([]);

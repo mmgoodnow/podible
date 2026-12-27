@@ -1,12 +1,9 @@
-import { RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow, ReleaseRow } from "../../src/app-types";
-import { importReleaseFromPath, prepareBookImport } from "../../src/library/importer";
-import { bookManualSelectionKey, finalizeBookPublication } from "../../src/library/quality-state";
+import { importReleaseFromPath } from "../../src/library/importer";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import type { TestStores } from "./stores";
-import { forBookDownloadClient, forFinalizeBookPublication } from "./inputs";
-import { bookImportStages, importRelease } from "../../src/worker/imports";
+import { forBookDownloadClient } from "./inputs";
 import { publication } from "./book-publication";
 
 // Construct the pre-existing partial edition between two real acquisition
@@ -24,34 +21,12 @@ export async function publishFirstPart(repo: TestStores, client: TorrentClient, 
   const writer = publication(repo, release, root);
   const asset = () => repo.assets.findAssetByProducer(job.id, 0);
   writer.publishedAsset = asset;
-  const key = bookManualSelectionKey(release.book_id, release.media_type);
-  const stages = bookImportStages({
-    active, asset, log() {},
-    blocked: hash => repo.releaseHealth.isOfferBlocked({key:"",infoHash:hash}),
-    clientId: hash => repo.bookTorrents.get(hash)?.client_id ?? null,
-    download: (id, hash) => {
-      if (id !== release.id || hash !== release.info_hash) throw Error("Wrong first part");
-      return download.getImportSource(hash, active);
-    },
-    prepare: async (expected, path, options) => {
-      active();
-      if (!path || expected.id !== release.id || options.producerJobId !== job.id || options.producerPart !== 0)
-        throw Error("Wrong first part producer");
-      const prepared = await prepareBookImport({catalog: writer.catalog}, release, path, root, options);
-      return async () => (await importReleaseFromPath(writer, release, prepared, root, options)).assetId;
-    },
-    imported: id => id === release.id && repo.bookReleases.get(id)?.status === "imported",
-    finish: id => finalizeBookPublication({
-      ...forFinalizeBookPublication(repo),
-      getJsonState<T>(requested: string) {
-        if (requested !== key) throw Error("Wrong edition choice");
-        return repo.settings.getJsonState<T>(key);
-      },
-    }, id, active),
-  }, {id: job.id, type: job.type});
-  const inspected = await stages.inspect({release: importRelease(release), payload});
-  if (inspected instanceof RejectedRelease) throw inspected;
-  const version = await stages.claim(inspected);
-  if (version === "done" || version instanceof RejectedRelease) throw Error("Missing first part");
-  await stages.publish(version);
+  if (repo.releaseHealth.isOfferBlocked({key:"",infoHash:release.info_hash})) throw Error("Blocked first part");
+  const { basePath, selectedPaths } = await download.getImportSource(release.info_hash, active);
+  // Write the real first asset into the already reserved edition. No selection
+  // or publication is granted to this incomplete recording.
+  await importReleaseFromPath(writer, release, basePath, root, {
+    producerJobId: job.id, producerPart: 0, manifestationId: payload.manifestationId,
+    sequenceInManifestation: 0, selectedPaths, assertActive: active,
+  });
 }

@@ -1,6 +1,5 @@
-import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { admittedJob } from "../fixtures/jobs";
+import { forMovieAdmission } from "../fixtures/inputs";
+import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
@@ -37,7 +36,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   const backdropUrl = "https://image.tmdb.org/t/p/w1280/wide.jpg";
   const tv = repo.tv.requestSeasons(owner.id, { ...fixtureTvEntry(), posterUrl, backdropUrl }, settings.movies.qualityPolicy, [1]);
   repo.tv.upsertEntry({ ...fixtureTvEntry(), posterUrl });
-  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial" }).primary!), { status: "succeeded" }).acquisition;
   const fileId = randomUUID();
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [tv.episodeIds[0]!] }]);
   repo.tv.stagePublication(tv.targetId, version, 0);

@@ -1,9 +1,10 @@
+import { episodeBatches } from "@podible/tv/episodes";
 import {
   forCrossSeedOffer, forReadSelection, forRecoveryService, forRunCopyDispatch, forScreenWithdrawal,
-  forSelectedCopies, forStateRead, forStateWrite, forTvAdmission,
+  forSelectedCopies, forStateRead, forStateWrite,
 } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
-import { admittedJob } from "../fixtures/jobs";
+import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
 import { expect, spyOn, test } from "bun:test";
 import { TvRepo } from "../../src/tv/repo";
 import { Database } from "bun:sqlite";
@@ -25,7 +26,6 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import * as torrentUse from "../../src/media/torrent-use";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { acquireTv } from "../fixtures/acquisition-plans";
-import { tvAcquisitionBatch, queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-input";
 import { withdrawTvRequest } from "../../src/tv/service";
 import type { TvFeedMatcher } from "../../src/tv/feed";
 import { PlexTvLibrary } from "../../src/tv/plex";
@@ -54,7 +54,7 @@ function overlappingJobs(file: string) {
   function reserve(username: string, keys: string[]) {
     const user = repo.identity.upsertUser({provider:"local",providerUserId:username,username});
     const request = repo.tv.request(user.id,catalog(),defaultVideoQualityPolicy,keys);
-    return queueTvSeasons(forTvAdmission(repo),request.requestId)[0]!.acquisition;
+    return storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).all[0]!).acquisition;
   }
   const pack = reserve("tv-acquisition", ["tvdb:201","tvdb:202"]);
   db.run("UPDATE lifecycle_acquisitions SET status='cancelled', finished_at=created_at WHERE id=?", ["tv:"+pack.id]);
@@ -79,10 +79,10 @@ async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], in
     repo.tv.requestSeasons(user.id, input, defaultVideoQualityPolicy, [nativeSeason]);
   const fixture = fixtureServices(root);
   const context: WorkerHost = { get db() { return repo.db; }, getSettings: () => repo.settings.ensureSettings(), onLog() {}, tvServices: fixture.services };
-  const enqueue = (reason: "initial" | "recovery" = "initial") => admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, reason), { maxAttempts: 1 }).acquisition;
+  const enqueue = (reason: "initial" | "recovery" = "initial") => admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason }).primary!), { maxAttempts: 1 }).acquisition;
   return {
     continuation() {
-      const { shared, acquisition } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "recovery");
+      const { shared, acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery" }).primary!);
       expect(shared).toBe(true);
       expect(acquisition.reason).toBe("recovery");
       expect(JSON.parse(acquisition.decision_json!).batchEpisodeIds).toEqual([request.episodeIds[1]!]);
@@ -105,7 +105,7 @@ for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown"
   test("TV transfer withdrawal after restart: " + scenario, async () => {
     const s = await setup(["tvdb:201","tvdb:202"]);
     try {
-      const [batch] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+      const [batch] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
       const {client} = s.fixture.services;
       const offer = s.fixture.addRelease("attached", ["tvdb:201","tvdb:202"], { stalled:true });
       const location = { rootId:"tv", relativePath:"existing" };
@@ -152,13 +152,13 @@ test("overlapping TV requests share only covered items; the last interested view
   const s = await setup(["tvdb:201", "tvdb:202"]);
   try {
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
-    const [pack] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
-    const joined = queueTvSeasons(forTvAdmission(s.repo),second.requestId);
+    const joined = s.repo.jobs.admit({ kind: "tv", requestId: second.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     expect(joined.map(q => q.shared)).toEqual([true,false]);
     expect(joined[0]!.acquisition.id).toBe(pack!.acquisition.id);
     expect(JSON.parse(joined[1]!.acquisition.decision_json!).batchEpisodeIds).toEqual([second.episodeIds[1]!]);
-    expect(queueTvSeasons(forTvAdmission(s.repo),second.requestId).every(q => q.shared)).toBe(true);
+    expect(s.repo.jobs.admit({ kind: "tv", requestId: second.requestId, reason: "initial", seasons: true }).all.every(q => q.shared)).toBe(true);
     s.reopen();
     withdrawTvRequest(forScreenWithdrawal(s.repo),s.request.requestId);
     for (const { acquisition } of joined) expect(s.repo.jobs.getJobStatus(acquisition.job_id!)).toBe("queued");
@@ -197,8 +197,8 @@ test("a request for one episode cannot restart a failed pack overlapping another
     const second = request("second", keys[1]!);
     expect(s.repo.tv.allocate(first.targetId, first.requestId, first.episodeIds)).toMatchObject({ joined: [{ id: live.id }], needed: [] });
     expect(s.repo.tv.allocate(second.targetId, second.requestId, first.episodeIds)).toEqual({ joined: [], needed: first.episodeIds });
-    expect(() => queueTvSeasons(forTvAdmission(s.repo), second.requestId)).toThrow("Overlapping acquisition reservations");
-    expect(() => queueTvAcquisition(forTvAdmission(s.repo), second.requestId)).toThrow("Overlapping acquisition reservations");
+    expect(() => s.repo.jobs.admit({ kind: "tv", requestId: second.requestId, reason: "initial", seasons: true })).toThrow("Overlapping acquisition reservations");
+    expect(() => s.repo.jobs.admit({ kind: "tv", requestId: second.requestId, reason: "initial" })).toThrow("Overlapping acquisition reservations");
     expect(s.repo.jobs.getJobStatus(pack.job_id!)).toBe("failed");
     expect(s.repo.jobs.getJobStatus(live.job_id!)).toBe("queued");
     expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(2);
@@ -210,7 +210,7 @@ test.each(["verify-publication", "adding"])("a new TV season request retries the
   const keys = entry.episodes.map(ep => ep.key);
   const s = await setup(keys, entry, 2);
   try {
-    const { acquisition } = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId)[0]!;
+    const { acquisition } = storedTvAttempt(s.repo, s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all[0]!);
     const job = acquisition.job_id!;
     const run = s.repo.jobs.getJobExecution(job)!.run_id;
     s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
@@ -242,7 +242,7 @@ test.each(["verify-publication", "adding"])("a new TV season request retries the
     expect(s.repo.tv.allocate(joined.targetId, joined.requestId, joined.episodeIds).joined).toMatchObject([{ id: acquisition.id }]);
     expect(s.repo.jobs.getJobStatus(job)).toBe("failed");
     expect(s.repo.tv.reservations(joined.targetId, joined.requestId)).toEqual([]);
-    expect(queueTvSeasons(forTvAdmission(s.repo), joined.requestId)).toMatchObject([
+    expect(s.repo.jobs.admit({ kind: "tv", requestId: joined.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row))).toMatchObject([
       { shared: true, acquisition: { id: acquisition.id, job_id: job } },
     ]);
     expect(s.repo.jobs.getJobStatus(job)).toBe("queued");
@@ -264,10 +264,10 @@ test.each(["verify-publication", "adding"])("a new TV season request retries the
 test.each(["queued","verifying"])("shared TV batch publishes only wanted episodes after restart and withdrawal while %s", async phase => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
-    const [pack] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
     const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202"]);
-    expect(queueTvSeasons(forTvAdmission(s.repo),second.requestId)).toMatchObject([{ shared:true,acquisition:{id:pack!.acquisition.id} }]);
+    expect(s.repo.jobs.admit({ kind: "tv", requestId: second.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row))).toMatchObject([{ shared:true,acquisition:{id:pack!.acquisition.id} }]);
     if (phase === "queued") withdrawTvRequest(forScreenWithdrawal(s.repo),s.request.requestId);
     s.reopen();
     s.fixture.addPack("shared",["tvdb:201","tvdb:202"]);
@@ -304,10 +304,10 @@ test("a parked TV publication rechecks only wanted episodes after a stale wake a
     const settings = s.repo.settings.ensureSettings();
     settings.tv.plexSectionId = "16";
     s.repo.settings.updateSettings(settings);
-    const [pack] = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId);
+    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const other = s.repo.identity.upsertUser({provider:"local", providerUserId:"other", username:"other", isAdmin:false});
     const second = s.repo.tv.request(other.id, catalog(), defaultVideoQualityPolicy, ["tvdb:202"]);
-    expect(queueTvSeasons(forTvAdmission(s.repo), second.requestId)).toMatchObject([{shared:true, acquisition:{id:pack!.acquisition.id}}]);
+    expect(s.repo.jobs.admit({ kind: "tv", requestId: second.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row))).toMatchObject([{shared:true, acquisition:{id:pack!.acquisition.id}}]);
     const job = pack!.acquisition.job_id!;
     const run = s.repo.jobs.getJobExecution(job)!.run_id;
     s.fixture.addPack("shared", ["tvdb:201", "tvdb:202"]);
@@ -377,7 +377,7 @@ test("a parked TV publication rechecks only wanted episodes after a stale wake a
 test("a shared TV search retries after cooldown without reviewing or replaying an empty partial response", async () => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
-    const [pack] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const run = s.repo.jobs.getJobExecution(pack!.acquisition.job_id!)!.run_id;
     s.fixture.addPack("recovered", ["tvdb:201","tvdb:202"]);
     const search = s.fixture.services.search;
@@ -402,17 +402,17 @@ test("a shared TV search retries after cooldown without reviewing or replaying a
 test("a late viewer does not join a narrowed search for other episodes", async () => {
   const s = await setup(["tvdb:201","tvdb:202","tvdb:203"]);
   try {
-    const [pack] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
     s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
     withdrawTvRequest(forScreenWithdrawal(s.repo),s.request.requestId);
     const search = s.fixture.services.search;
-    let joined: ReturnType<typeof queueTvSeasons> | undefined;
+    let joined: ReturnType<typeof storedTvAttempt>[] | undefined;
     s.fixture.services.search = async (...args) => {
       if (!joined) {
         const third = s.repo.identity.upsertUser({ provider:"local",providerUserId:"third",username:"third",isAdmin:false });
         const late = s.repo.tv.request(third.id,catalog(),defaultVideoQualityPolicy,["tvdb:201"]);
-        joined = queueTvSeasons(forTvAdmission(s.repo),late.requestId);
+        joined = s.repo.jobs.admit({ kind: "tv", requestId: late.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
       }
       return search(...args);
     };
@@ -432,7 +432,7 @@ test("legacy unbatched TV publication preserves a job for an episode added durin
     s.fixture.services.library.verify = async () => {
       const extended = s.repo.tv.request(viewer, catalog(), defaultVideoQualityPolicy, ["tvdb:201", "tvdb:202"]);
       expect(extended.requestId).toBe(requestId);
-      queueTvSeasons(forTvAdmission(s.repo), requestId);
+      s.repo.jobs.admit({ kind: "tv", requestId, reason: "initial", seasons: true });
       return true;
     };
     await acquireTv(s.context, s.repo.jobs.getJob(initial.job_id!)!, s.fixture.services);
@@ -453,7 +453,7 @@ test.each(["interrupted","combined"])("partial TV publication hands off uncovere
   const keys = ["tvdb:201","tvdb:202","tvdb:203"];
   const s = await setup(keys);
   try {
-    const [pack] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
     const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,keys.slice(1));
     const combined = scenario === "combined";
@@ -542,7 +542,7 @@ test.each(["interrupted","combined"])("partial TV publication hands off uncovere
 test("last withdrawal while verifying leaves durable view cleanup, not a published or deleted pack", async () => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
-    const [pack] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     s.fixture.addPack("withdrawn",["tvdb:201","tvdb:202"]);
     s.fixture.services.library.verify = async () => {
       withdrawTvRequest(forScreenWithdrawal(s.repo),s.request.requestId);
@@ -670,7 +670,7 @@ test("saved alternatives cannot widen a feed after an unsupported release", asyn
   try {
     const first = s.fixture.addRelease("incoming",["tvdb:201"]);
     const outside = s.fixture.addRelease("outside",["tvdb:201"]);
-    const a = admittedJob(s.repo.jobs,queueTvSeasons(forTvAdmission(s.repo),s.request.requestId)[0]!,{maxAttempts:2}).acquisition;
+    const a = admittedJob(s.repo.jobs,storedTvAttempt(s.repo, s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all[0]!),{maxAttempts:2}).acquisition;
     const history = () => s.repo.jobs.candidateHistory(a.job_id!,"tv:"+a.id);
     const scope = {media:"tv" as const,targetId:s.request.targetId};
     s.repo.tv.decision(a.id,{feedOffers:[first]});
@@ -1169,7 +1169,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       for (const [i, episode] of entry.episodes.entries()) {
         s.fixture.clearOffers();
         s.fixture.addPack(`selected-single-${i}`, [episode.key], { bytes: [singleBytes[i]!] });
-        const { acquisition } = queueTvAcquisition(forTvAdmission(s.repo), s.request.requestId, "initial", [s.request.episodeIds[i]!]);
+        const { acquisition } = storedTvAttempt(s.repo, s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", episodes: [s.request.episodeIds[i]!] }).primary!);
         await until(runtime, () => s.repo.jobs.getJob(acquisition.job_id!)?.status === "succeeded",
           () => JSON.stringify(s.repo.jobs.getJob(acquisition.job_id!)), publicationWaitMs);
       }
@@ -1555,10 +1555,10 @@ test("explicit multi-season acquisition queues every batch once; a no-match seas
   const s = await setup(entry.episodes.map(ep => ep.key), entry);
   try {
     s.fixture.addPack("second-season", entry.episodes.slice(2).map(ep => ep.key));
-    const queued = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId);
+    const queued = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     expect(queued).toHaveLength(2);
     expect(new Set(queued.map(q => q.acquisition.id)).size).toBe(2);
-    expect(queueTvSeasons(forTvAdmission(s.repo), s.request.requestId).map(q => q.acquisition.id).sort()).toEqual(queued.map(q => q.acquisition.id).sort());
+    expect(s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row)).map(q => q.acquisition.id).sort()).toEqual(queued.map(q => q.acquisition.id).sort());
     const decider = s.fixture.services.decider;
     s.fixture.services.decider = entry => {
       const original = decider(entry);
@@ -1580,11 +1580,11 @@ test("explicit multi-season acquisition queues every batch once; a no-match seas
 test("season fan-out is transactional and splits large seasons without losing episode intent", async () => {
   const entry = seasonCatalog(130), s = await setup(entry.episodes.map(ep => ep.key), entry);
   try {
-    const queued = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId);
+    const queued = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     expect(queued.map(q => JSON.parse(q.acquisition.decision_json!).batchEpisodeIds.length)).toEqual([64,64,2]);
     const scopes = queued.flatMap(q => JSON.parse(q.acquisition.decision_json!).batchEpisodeIds);
     expect(new Set(scopes).size).toBe(130);
-    expect(queueTvSeasons(forTvAdmission(s.repo), s.request.requestId).every(q => q.shared)).toBe(true);
+    expect(s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.every(q => q.shared)).toBe(true);
     expect(s.repo.tv.requestedEpisodes(s.request.requestId)).toHaveLength(130);
   } finally { await s.close(); }
 });
@@ -1602,7 +1602,7 @@ test("SQLite starts another season while the first download is pending, then ver
       const observed=await inspect(ref);
       return s.fixture.stats.snatches<2 ? {...observed,complete:false,state:"downloading",bytesDone:0} : observed;
     };
-    const queued=queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const queued=s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     let searches=0;
     const search=s.fixture.services.search;
     s.fixture.services.search=async(...args)=>{ searches++; return search(...args); };
@@ -1631,7 +1631,7 @@ test("parallel batches wait for a shared large pack and reuse all remaining memb
     };
     let searches=0;const search=s.fixture.services.search;
     s.fixture.services.search=async(...args)=>{searches++;return search(...args);};
-    const queued=queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const queued=s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     runtime=await testWorker(s.context);
     await until(runtime,()=>queued.every(q=>s.repo.jobs.getJob(q.acquisition.job_id!)?.status==="succeeded"),
       ()=>JSON.stringify(queued.map(q=>s.repo.jobs.getJob(q.acquisition.job_id!))), publicationWaitMs);
@@ -1651,7 +1651,7 @@ test("simultaneous TV batches with stale directory intents register one canonica
     const viewer = s.repo.identity.upsertUser({provider:"local",providerUserId:"second",username:"second"});
     const second = s.repo.tv.request(viewer.id,entry,{...defaultVideoQualityPolicy,audioLanguages:["en"]},[entry.episodes[1]!.key]);
     expect(second.targetId).not.toBe(s.request.targetId);
-    const queued = [s.request,second].flatMap(request => queueTvSeasons(forTvAdmission(s.repo),request.requestId));
+    const queued = [s.request,second].flatMap(request => s.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row)));
     expect(queued).toHaveLength(2);
     expect(queued[0]!.acquisition.id).not.toBe(queued[1]!.acquisition.id);
     await prepareVideoStorage(forStateWrite(s.repo), s.roots.contentRoot);
@@ -1719,7 +1719,7 @@ test("SQLite keeps one writer when two batches share a canonical pack across res
     client.resumeWhenStable = undefined;
     client.resume = async () => { starts++; };
     client.sealDownload = async () => { seals++; };
-    const jobs = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId).map(q => q.acquisition.job_id!);
+    const jobs = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row)).map(q => q.acquisition.job_id!);
     const runs = jobs.map(job => s.repo.jobs.getJobExecution(job)!.run_id);
     const tick = () => operationDispatcher(s.context)();
     for (let i=0; i<4; i++) await tick();
@@ -1756,7 +1756,7 @@ test.each(["complete","stalled","withdrawn","removed","cancel-during-match"] as 
   entry.episodes.forEach((ep,i) => { ep.numbering[0]!.season = i + 1; });
   const s = await setup(entry.episodes.map(ep => ep.key),entry);
   try {
-    const [first,second] = queueTvSeasons(forTvAdmission(s.repo),s.request.requestId);
+    const [first,second] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const {services} = s.fixture;
     const offer = s.fixture.addPack("in-flight",entry.episodes.map(ep => ep.key));
     const bytes = await services.fetchMetainfo(offer);
@@ -1827,7 +1827,7 @@ test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack 
   entry.episodes.forEach((ep, i) => { ep.numbering[0]!.season = i + 1; });
   const s = await setup(entry.episodes.map(ep => ep.key), entry);
   try {
-    const [first, second] = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId);
+    const [first, second] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     const siblingOffer = s.fixture.addPack("owned-sibling", [entry.episodes[kind === "unrelated" ? 0 : 1]!.key]);
     const bytes = await s.fixture.services.fetchMetainfo(siblingOffer);
     const location = { rootId: "tv", relativePath: "owned-sibling" };
@@ -1928,7 +1928,7 @@ test("a rejected TV torrent remains eligible for a different episode range and i
       offer: input.excludedOfferKeys?.includes(offer.key) ? null : offer,
       reason: "Fixture simulates selecting a misleading release",
     }) });
-    const [first, second] = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId);
+    const [first, second] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     await acquireTv(s.context, s.repo.jobs.getJob(first!.acquisition.job_id!)!, s.fixture.services);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     expect(s.repo.tv.episodeRejections(s.request.targetId, [s.request.episodeIds[0]!])).toEqual([{ offer_key: offer.key, native_id: offer.infoHash! }]);
@@ -1982,7 +1982,7 @@ test("large-series execution is bounded by season without truncating durable req
         return { ...await original.select(input), matchingOffers: [copy] };
       } };
     };
-    const batches = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId);
+    const batches = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     expect(batches.map(({ acquisition }) => JSON.parse(acquisition.decision_json!).batchEpisodeIds)).toEqual([
       s.request.episodeIds.slice(0, 64), s.request.episodeIds.slice(64, 65),
       s.request.episodeIds.slice(65, 129), s.request.episodeIds.slice(129),
@@ -2002,9 +2002,9 @@ test("large-series execution is bounded by season without truncating durable req
     expect(s.fixture.stats.snatches).toBe(1);
     expect(s.fixture.inspections.every(call => call.ids.length <= 64)).toBe(true);
     expect(await assertOwnedViews(s)).toHaveLength(130);
-    expect(tvAcquisitionBatch([])).toEqual([]);
+    expect(episodeBatches([])).toEqual([]);
     const all = s.repo.tv.requestedEpisodes(s.request.requestId);
-    expect(tvAcquisitionBatch([...all].reverse()).map(ep => ep.id)).toEqual(all.slice(0, 64).map(ep => ep.id));
+    expect(episodeBatches([...all].reverse()).map(batch => batch.map(ep => ep.id))).toEqual(batches.map(({ acquisition }) => JSON.parse(acquisition.decision_json!).batchEpisodeIds));
   } finally { await s.close(); }
 }, 20_000);
 
@@ -2207,7 +2207,7 @@ test("a failed operation retries delayed Plex without regenerating its plan, the
     await until(runtime, () => s.repo.jobs.getJobStatus(initial.job_id!) === "succeeded", () => "waiting for recorded-version replay");
     const missing = s.repo.tv.missingEpisodes(s.request.requestId);
     expect(missing.map(ep => ep.key)).toEqual(["tvdb:202"]);
-    const recovery = queueTvSeasons(forTvAdmission(s.repo), s.request.requestId, "recovery");
+    const recovery = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "recovery", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
     expect(recovery).toHaveLength(1);
     expect(JSON.parse(recovery[0]!.acquisition.decision_json!).batchEpisodeIds).toEqual([missing[0]!.id]);
     await until(runtime, () => {
@@ -2460,7 +2460,7 @@ test("a second acquisition joining a stalled pack after registration prevents th
         const viewer = s.repo.identity.upsertUser({ provider: "local", providerUserId: "sibling", username: "sibling" });
         const request = s.repo.tv.request(viewer.id, catalog(), { ...defaultVideoQualityPolicy, audioLanguages: ["en"] },
           ["tvdb:201", "tvdb:202"]);
-        const sibling = admittedJob(s.repo.jobs,queueTvAcquisition(forTvAdmission(s.repo),request.requestId,"initial",request.episodeIds),{
+        const sibling = admittedJob(s.repo.jobs,storedTvAttempt(s.repo, s.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: request.episodeIds }).primary!),{
           next_run_at:new Date(Date.now()+60_000).toISOString(),
         }).acquisition;
         expect(sibling.id).not.toBe(acquisition.id);

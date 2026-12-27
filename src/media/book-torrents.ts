@@ -1,10 +1,8 @@
-import type { BookCatalog } from "../library/book-catalog";
 import type { BookReleases } from "../library/book-releases";
 import type { ReleaseHealthRepo } from "./release-health";
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { isBookBundle } from "@podible/books/files";
 import { InventoryStore, provenConsumers } from "@podible/lifecycle/store";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
@@ -12,13 +10,11 @@ import { z } from "zod";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
-import { scopedDownloadClient, type DownloadDescriptor, type DownloadStep, type PinnedDownload } from "./transfer-manager";
 import { scopedDownloadControls } from "./transfer-controls";
-import type { MediaType } from "../app-types";
 import type { inspectMetainfo } from "./metainfo";
 import { adoptReservedMembers, inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
-import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
+import { bookContentRoot } from "../library/book-storage";
 import { registeredMember, sealObservedDownload, verifyCompletion, type SealedSource } from "./download-observation";
 import { resolveDownloadMembers, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable } from "../db/torrent-records";
@@ -209,16 +205,6 @@ type BindingLookup = {
 type MemberCheck = Pick<BindingLookup, "bookTorrents"> & {
   readonly releaseHealth: Pick<ReleaseHealthRepo, "assertEligible">;
 };
-type DownloadObservation = {
-  readonly bookTorrents: Pick<BookTorrentsRepo, "get" | "layout">;
-  reuseTorrent(ref: TorrentRef): ReturnType<TorrentRecordsRepo["get"]>;
-};
-type DownloadPreparation = DownloadObservation & {
-  readonly bookTorrents: Pick<BookTorrentsRepo, "reserve" | "reclaimOrphan">;
-  readonly bookReleases: Pick<BookReleases, "forHash">;
-  readonly catalog: Pick<BookCatalog, "getBookRow">;
-  readonly releaseHealth: Pick<ReleaseHealthRepo, "assertEligible" | "isOfferBlocked">;
-};
 type MemberInventory = BindingLookup & MemberCheck & { readonly bookTorrents: Pick<BookTorrentsRepo, "members"> };
 const locationFor = (binding: BookTorrentBinding): DownloadLocation => ({
   rootId: binding.root_id,
@@ -242,7 +228,7 @@ function directoryFor(binding: BookTorrentBinding) {
   return path.join(binding.root_path, binding.relative_path);
 }
 
-async function managedRoot(libraryRoot: string) {
+export async function managedBookRoot(libraryRoot: string) {
   if (!path.isAbsolute(libraryRoot))
     throw new Error("Book library root must be absolute");
   await fs.mkdir(libraryRoot, { recursive: true });
@@ -289,7 +275,7 @@ async function readOwnership(file: string): Promise<unknown | null> {
   return JSON.parse(await fs.readFile(file, "utf8"));
 }
 
-async function validateDirectory(binding: BookTorrentBinding, create = false) {
+export async function validateDirectory(binding: BookTorrentBinding, create = false) {
   const directory = directoryFor(binding);
   const validate = async (entry: string) => {
     const stat = await fs.lstat(entry);
@@ -341,7 +327,7 @@ async function validateDirectory(binding: BookTorrentBinding, create = false) {
   return directory;
 }
 
-async function validateDownloadTree(
+export async function validateDownloadTree(
   directory: string,
   metadata: ReturnType<typeof inspectMetainfo>,
   contentRoot: string,
@@ -380,186 +366,9 @@ function clientFor(binding: BookTorrentBinding, override?: TorrentClient) {
   return client;
 }
 
-// The caller holds the registration lock until the observation commits.
-export function bookAddObservation(repo: DownloadObservation, open: () => PinnedDownload["client"], bookId: number,
-  intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
-  active: () => void, files: () => import("./torrent-client").TorrentManifest) {
-  const current = () => {
-    active();
-    const row = repo.bookTorrents.get(intent.infoHash);
-    if (!row || row.book_id !== bookId || row.client_id !== intent.clientId ||
-        row.root_token !== intent.rootToken || row.root_path !== intent.rootPath)
-      throw new Error("Interrupted book registration changed ownership");
-    return row;
-  };
-  return {
-    validate() { current(); },
-    async pinned() {
-      const binding = current();
-      await validateDirectory(binding);
-      current();
-      const client = open();
-      if (client.id !== intent.clientId) throw Error("Book torrent belongs to another client instance");
-      return {
-        layout:bookLayout(binding),client,location:locationFor(binding),
-        metadata:{infoHash:intent.infoHash,files:files()},canonical:repo.bookTorrents.layout(binding)==="canonical",
-        records:{torrent:(clientId:string,nativeId:string) => {
-          if (clientId !== intent.clientId || nativeId !== intent.infoHash) throw Error("Book registration changed");
-          return repo.reuseTorrent({clientId,nativeId});
-        }},
-      };
-    },
-  };
-}
-
 function bookLayout(binding:BookTorrentBinding) {
   return {rootId:binding.root_id,downloadRoot:binding.root_path,owner:"Podible Books",
     contentRoot:bookContentRoot(path.resolve(binding.root_path,"../.."))};
-}
-
-type AddOptions = {
-  assertWanted?: () => void;
-  offerKey?: string;
-  beforeAdd?: (binding: BookTorrentBinding) => void;
-  priorRelease?: {id:number; retained:boolean};
-  bookTorrentClient?: TorrentClient;
-  assertActive?: () => void;
-  currentMetainfo?: () => Uint8Array;
-};
-
-export async function prepareBookDownload<T>(
-  repo: DownloadPreparation,
-  settings: {libraryRoot:string},
-  bookId: number,
-  {bytes:metainfo,metadata}: DownloadDescriptor,
-  options: AddOptions,
-  commit: (binding: BookTorrentBinding) => T,
-  media: MediaType,
-): Promise<DownloadStep<T>> {
-  if (
-    metadata.files.some(
-      (file) =>
-        file.path.split("/")[0]?.normalize("NFC").toLowerCase() ===
-        ".podible-book-torrent.json",
-    )
-  )
-    throw new Error("Metainfo collides with the book torrent ownership marker");
-  const assertActive = () => {
-    options.assertActive?.();
-    repo.releaseHealth.assertEligible(options.offerKey ?? "", metadata.infoHash);
-  };
-  assertActive();
-  let binding = repo.bookTorrents.get(metadata.infoHash);
-  let priorReservation = !!binding;
-  const {priorRelease} = options;
-  if (!binding && (priorRelease || repo.bookReleases.forHash(metadata.infoHash).length))
-    throw new Error("Cannot share a book transfer without an exact binding");
-  if (!binding) {
-    const { rootPath, rootToken } = await managedRoot(settings.libraryRoot);
-    const client =
-      options.bookTorrentClient ?? managedBookTransmission(rootPath);
-    assertActive();
-    // Another caller may have reserved this hash while the root was opening.
-    priorReservation = !!repo.bookTorrents.get(metadata.infoHash);
-    binding = repo.bookTorrents.reserve({
-      infoHash: metadata.infoHash,
-      bookId,
-      clientId: client.id,
-      rootPath,
-      rootToken,
-      offerKey: options.offerKey,
-      layout: client.capabilities.canonicalDownloads ? "canonical" : metadata.files,
-    });
-  }
-  const reserved = binding;
-  const client = clientFor(reserved, options.bookTorrentClient);
-  const canonical = repo.bookTorrents.layout(reserved) === "canonical";
-  const libraryRoot = path.resolve(reserved.root_path, "../..");
-  const layout = bookLayout(reserved);
-  const location = locationFor(reserved);
-  const current = () => {
-    const row = repo.bookTorrents.get(metadata.infoHash);
-    if (!row || row.registrationId !== reserved.registrationId || row.transferId !== reserved.transferId ||
-        row.client_id !== reserved.client_id || row.root_token !== reserved.root_token ||
-        row.root_path !== reserved.root_path) throw new Error("Book torrent ownership changed");
-    return row;
-  };
-  let owner = reserved;
-  const shared = () => owner.releaseIds.some(id => !priorRelease?.retained || id !== priorRelease.id);
-  const validateConsumers = () => {
-    const siblings = repo.bookReleases.forHash(metadata.infoHash);
-    if (siblings.some(row => row.book_id !== bookId)) throw new Error("Book torrent belongs to another book");
-    if (siblings.some(row => row.media_type !== media)) {
-      if (!isBookBundle(metadata.files.map(file => path.extname(file.path).toLowerCase())))
-        throw new Error("Infohash belongs to another book format");
-      if (siblings.length !== owner.releaseIds.length || siblings.some(row => !owner.releaseIds.includes(row.id)))
-        throw new Error("Cannot share a book transfer without an exact binding");
-    }
-    if (owner.book_id !== bookId && (owner.releaseIds.length || repo.catalog.getBookRow(owner.book_id)))
-      throw new Error(`Torrent intent already belongs to book ${owner.book_id}`);
-    if (priorRelease && !owner.releaseIds.includes(priorRelease.id))
-      throw new Error("Retained book registration changed ownership");
-  };
-  const unchanged = () => {
-    const fresh = current();
-    if (fresh.book_id !== owner.book_id || fresh.releaseIds.length !== owner.releaseIds.length ||
-        owner.releaseIds.some(id => !fresh.releaseIds.includes(id)))
-      throw new Error("Shared book registration changed during inspection");
-    validateConsumers();
-    return fresh;
-  };
-  return {
-    client: scopedDownloadClient(client,{
-      active:assertActive,
-      inspect(ref) {
-        if (ref.clientId !== reserved.client_id || ref.nativeId !== reserved.info_hash) throw Error("Book registration changed");
-      },
-      approve({ref,location}) {
-        if (location.rootId !== reserved.root_id || location.relativePath !== reserved.relative_path ||
-            ref.nativeId !== reserved.info_hash || unchanged().book_id !== bookId)
-          throw Error("Book registration changed");
-      },
-    }), metadata, metainfo, assertActive, acquisitionId: bookId, offerKey: options.offerKey ?? "",
-    currentMetainfo: options.currentMetainfo ?? (() => metainfo),
-    blocked: () => repo.releaseHealth.isOfferBlocked({key:options.offerKey ?? "",infoHash:metadata.infoHash}),
-    intent: { location, canonicalDownload: canonical },
-    layout,
-    async checkStorage() {
-      options.assertWanted?.();
-      owner = current();
-      validateConsumers();
-      await validateDirectory(owner, !shared() && owner.book_id === bookId);
-      if (canonical && !shared()) await prepareBookStorage(libraryRoot);
-    },
-    reservation: {
-      admission: "book-add:" + media,
-      assertWritable() {
-        options.assertWanted?.();
-        unchanged();
-      },
-      evidence: () => ({prior:priorReservation,shared:shared(),consumers:owner.releaseIds.length,sameOwner:owner.book_id===bookId}),
-      validateTree: () => validateDownloadTree(directoryFor(owner), metadata, layout.contentRoot),
-    },
-    beforeAdd() {
-      options.assertWanted?.();
-      owner = unchanged();
-      if (owner.book_id !== bookId) owner = repo.bookTorrents.reclaimOrphan(owner, bookId);
-      options.beforeAdd?.(owner);
-    },
-    records: {
-      torrent: (clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
-      bindDownload() {
-        if (unchanged().book_id !== bookId) throw new Error("Missing book transfer");
-        return owner.registrationId;
-      },
-    },
-    recordPick: () => commit(owner),
-    reject(reason,_proof,detail) {
-      if (reason === "capacity") throw new Error(detail);
-      assertActive();
-      throw new Error("Book registration rejected");
-    },
-  };
 }
 
 function downloadBinding(repo: BindingLookup, hash:string, releaseId?:number) {

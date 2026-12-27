@@ -13,7 +13,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import * as importer from "../../src/library/importer";
-import { bookManualSelectionKey } from "../../src/library/quality-state";
+import { bookManualSelectionKey } from "../../src/library/quality-intent";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { runSearch, admitBookFormats } from "../../src/library/service";
 import * as service from "../../src/library/service";

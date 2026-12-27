@@ -1,6 +1,5 @@
-import { forStateWrite, forTvAdmission, forTvRetentionService } from "./inputs";
+import { forStateWrite, forTvRetentionService } from "./inputs";
 import { finishFixtureVideo } from "./pressure";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -37,7 +36,7 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, options.multi || options.crossSeasonFile ? 4 : 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });
-  const { acquisition, shared: reused } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial");
+  const { acquisition, shared: reused } = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!;
   expect(reused).toBe(false);
   const seedDir = path.join(settings.tv.managedRoot, "downloads", "season-pack"); await fs.mkdir(seedDir, { recursive: true });
   const files: { id: string; relativePath: string; sizeBytes: number; probe: Record<string, unknown>; episodeIds: number[];
@@ -50,8 +49,8 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, bytes); await fs.copyFile(canonical, seed);
     files.push({ id, relativePath, sizeBytes: bytes.length, probe: {}, episodeIds, canonical, seed, name, bytes });
   }
-  repo.tv.bindDownload(acquisition.id, { clientId, nativeId: torrentHash }, { rootId: "tv", relativePath: "season-pack" }, "verified-season-pack");
-  const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true,
+  repo.tv.bindDownload(acquisition.key!, { clientId, nativeId: torrentHash }, { rootId: "tv", relativePath: "season-pack" }, "verified-season-pack");
+  const versionId = repo.tv.recordVersion(acquisition.key!, { identityVerified: true,
     source: { ref: { clientId, nativeId: torrentHash }, offerKey: "verified-season-pack" } },
     files.map(({ id, relativePath, sizeBytes, probe, episodeIds }) => ({ id, relativePath, sizeBytes, probe, episodeIds })));
   repo.tv.stagePublication(request.targetId, versionId, 0);
@@ -59,7 +58,7 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
     verified:files.flatMap(file=>file.episodeIds.map(id=>"tv:"+request.targetId+":"+id)),
   });
   repo.tv.clearPublication(request.targetId, versionId);
-  finishFixtureVideo(repo, "tv", acquisition.id);
+  finishFixtureVideo(repo, "tv", acquisition.key!);
   // Plex cannot render a combined file across seasons. Audit the selected file directly.
   if (!options.crossSeasonFile) await reconcileTvView(repo.tv, roots);
   const views = options.crossSeasonFile ? [] : tvViewEntries(repo.tv, roots).map((entry) => path.join(roots.viewRoot, entry.relativePath));

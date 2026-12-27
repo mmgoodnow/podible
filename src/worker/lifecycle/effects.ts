@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, realpath, statfs } from "node:fs/promises";
 import path from "node:path";
+import { assertReadable } from "@podible/engine/observation";
 import type { Action, Admission, BatchIndex, Event, File, Publication, Receipt, Transfer, Version } from "@podible/engine/values/engine";
 import type { Discovery as Origin, FileEntry, Listing } from "@podible/engine/values/evidence";
 import type { Providers } from "./providers";
@@ -11,7 +12,7 @@ import type { ReleaseOffer } from "../../media/release-offer";
 import { feedOrigin, listing as describeListing } from "../../media/lifecycle-listings";
 import { AdvertisedHashMismatch, inspectMetainfo } from "../../media/metainfo";
 import { TorrentNotFoundError } from "../../media/torrent-client";
-import { downloadDirectory } from "../../media/transfer-manager";
+import { downloadDirectory } from "../../media/storage-paths";
 
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
@@ -36,6 +37,7 @@ async function observeListings(rows: readonly { offer:ReleaseOffer; origin:Origi
   const { catalog, reader, schema } = setup;
   const { io } = boundary;
   const offers = new Map<string,ReleaseOffer>();
+  const context = new Map(prior?.offers.map(o=>[o.key,o]));
   const fresh = new Map<string,Listing>();
   const earlier = new Map(prior?.listings.map(l=>[l.id,l]));
   for (const {offer:o,origin} of rows) {
@@ -45,7 +47,9 @@ async function observeListings(rows: readonly { offer:ReleaseOffer; origin:Origi
     const next=describeListing(o,some(foundBy));
     if (old && old.revision!==next.revision) throw Error("Changed release under an existing key");
     fresh.set(o.key,next);
-    offers.set(o.key,o);
+    // A replayed RSS row can omit the hash verified during reconciliation.
+    const known = (offers.get(o.key) ?? context.get(o.key))?.infoHash;
+    offers.set(o.key,!o.infoHash && known ? {...o,infoHash:known} : o);
   }
   // Include the most recent neighbors for a new feed observation, with
   // no time window to fill. Never discard an incoming row to fit a neighbor.
@@ -56,7 +60,6 @@ async function observeListings(rows: readonly { offer:ReleaseOffer; origin:Origi
   const revision = digest(listings);
   const key = {work:catalog.work,catalog:catalog.revision,format:catalog.items[0].format,reader,schema,
     kind:"listings" as const,batch:batchId ?? "feed:"+revision,revision};
-  const context = new Map(prior?.offers.map(o=>[o.key,o]));
   for (const [id,o] of offers) context.set(id,o);
   const input:BatchIndex = {key,listings:some(listings.map(({id,revision,bytes})=>({
     id,source:{source:requireValue(context.get(id)).provider,externalId:id,revision},
@@ -150,6 +153,9 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const location={rootId:io.rootId,relativePath:placement.target};
       const directory=downloadDirectory({downloadRoot:io.root,rootId:io.rootId},location);
       const ref={clientId:io.client.id,nativeId:meta.infoHash};
+      const admission=requireValue(state.admissions.find(a=>a.release===release));
+      let denied=admission.approval==="denied";
+      const blocked=()=>denied ||= boundary.blocked(release,meta.infoHash);
       const seedOnly = "protection" in selected ? selected.protection === "read-only" :
         "access" in selected && selected.access.kind === "read-only";
       const conflict = {result:{kind:"invalid",reason:"conflict"}} as const;
@@ -171,7 +177,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           await assertPrivateLayout(directory,meta.files);
         }
         check();
-        if (boundary.blocked(release,meta.infoHash)) throw Error("Release no longer eligible");
+        if (blocked()) throw Error("Release no longer eligible");
         const added=await io.client.ensureAdded({metainfo:requireValue(descriptors.get(release)),location,...(seedOnly && {seedOnly:true})});
         if (added.nativeId!==ref.nativeId || added.clientId!==ref.clientId) throw Error("Unexpected client receipt");
       }
@@ -186,24 +192,31 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           row.location.relativePath!==location.relativePath || row.location.rootId!==location.rootId ||
           (!seedOnly && (row.integrityError || row.seedOnly)) || (row.sizeBytes!==null && row.sizeBytes!==meta.size))
         throw Error("Transfer identity or destination mismatch");
+      assertReadable(row);
       let mismatch=false;
       if (seedOnly) {
         await assertPrivateLayout(directory,meta.files);
-        const seed=await verifySeed(io.client,row,meta.size,meta.files,action.kind!=="observe-transfer",check);
+        const seed=await verifySeed(io.client,row,meta.size,meta.files,action.kind!=="observe-transfer",check,blocked);
         check();
         if (!seed) return conflict;
         if (seed==="piece-mismatch") mismatch=true;
         else row=seed;
       } else if (!row.complete && row.state==="inactive" && action.kind!=="observe-transfer") {
         check();
-        await io.client.resume(ref);
+        if (!blocked()) await io.client.resume(ref);
       }
+      // A denied add can still have happened. Keep custody and journal the
+      // new admission alongside this receipt, including the verified hash.
+      const facts:Discovery|undefined=blocked()?{
+        offers:[{...offer(release),infoHash:meta.infoHash}],listings:[],devices:[],
+        admissions:[{...admission,approval:"denied"}],
+      }:undefined;
       const complete=!mismatch && row.complete && row.state==="seeding";
       const value:Transfer={ id:"torrent:"+ref.clientId+":"+ref.nativeId, release, placement,
         authority:"managed",bindings:[],protection:seedOnly?"read-only":"isolated-writes",
-        state:mismatch?"error":complete?"seeding":row.state==="checking"?"checking":"receiving",
+        state:mismatch?"error":denied && row.state==="inactive"?"stopped":complete?"seeding":row.state==="checking"?"checking":"receiving",
         members:meta.files.map((_,index)=>({index,complete})),obligation:"unknown",seededSeconds:0 };
-      return {result:{kind:"transfer",value}};
+      return {result:{kind:"transfer",value},facts};
     }
     case "inspect": {
       const transfer=requireValue(state.transfers.find(t=>t.id===action.transfer && t.release===action.release));

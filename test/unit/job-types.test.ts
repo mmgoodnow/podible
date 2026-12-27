@@ -1,4 +1,4 @@
-import { forBookAdmission, forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
+import { forBookAdmission, forMovieAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
 import { mkdtempDisposableSync } from "node:fs";
@@ -9,7 +9,6 @@ import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { admitBookFormats } from "../../src/library/service";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { albumClients } from "../fixtures/album";
@@ -38,7 +37,7 @@ test("every execution job type is accepted and visible through the admin jobs AP
       queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial");
     } else if (type === "tv_acquire") {
       const tv = repo.tv.request(admin.id, fixtureTvEntry(), {}, ["tvdb:7001"]);
-      queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial", tv.episodeIds);
+      repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds });
     } else if (type === "acquire") {
       const book = repo.catalog.createBook({ title: "Fixture", author: "Writer", addedByUserId: admin.id });
       admitBookFormats(forBookAdmission(repo), book.id, ["audio"]);

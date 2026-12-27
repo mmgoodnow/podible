@@ -9,9 +9,8 @@ import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { startJobs } from "../../src/runtime/persistence/jobs";
 import { movies, tv } from "../../src/runtime/persistence/video";
-import bencode from "bencode";
-import { inspectMetainfo } from "../../src/media/metainfo";
-import { commitRegistration } from "../../src/media/transfer-manager";
+import { transferAction } from "../fixtures/transfer-action";
+import { settleRegistration } from "../../src/media/torrent-use";
 import type { SyncTransactionCallback } from "../../src/db-transaction";
 
 async function fixture() {
@@ -46,28 +45,44 @@ for (const domain of ["books", "movies", "tv"] as const) test(`${domain} transac
 test("registration uses IMMEDIATE for admission and binding but releases SQL ownership during client I/O", async () => {
   const f = await fixture();
   try {
-    const metainfo = bencode.encode({ info: { name: "sample", length: 1, "piece length": 16384, pieces: Buffer.alloc(20) } });
-    const identity = { clientId: `transmission:${randomUUID()}`, nativeId: inspectMetainfo(metainfo).infoHash };
+    await using transfer = await transferAction();
+    const identity = transfer.ref;
     const phases: string[] = [];
     const repo = testStores(f.db, () => {
       if (!f.db.inTransaction) return;
       expect(() => f.writer.query("INSERT INTO app_state VALUES('competitor','true','fixture')").run()).toThrow("database is locked");
     });
-    await commitRegistration(forRegistration(repo), {
-      identity, operationId: randomUUID(), prior: "fresh", mode: "download",
-      location: { rootId: "tv", relativePath: "sample" }, metainfo: () => metainfo,
-      assertActive() {},
-      pin() { expect(f.db.inTransaction).toBe(true); phases.push("pin"); },
-      client: { id: identity.clientId, async ensureAdded() {
-        expect(f.db.inTransaction).toBe(false);
-        await Bun.sleep(1);
-        f.writer.query("INSERT INTO app_state VALUES('outside-sql','true','fixture')").run();
-        phases.push("add");
-        return identity;
-      } },
+    const operationId = randomUUID();
+    const key = {clientId:identity.clientId,infoHash:identity.nativeId};
+    const journal = forRegistration(repo);
+    const token = journal.transaction(() => {
+      expect(f.db.inTransaction).toBe(true);
+      phases.push("pin");
+      return journal.registrations.admit(key,operationId);
+    });
+    transfer.client.beforeAdd = hash => {
+      expect(hash).toBe(key.infoHash);
+      expect(f.db.inTransaction).toBe(false);
+      f.writer.query("INSERT INTO app_state VALUES('outside-sql','true','fixture')").run();
+      phases.push("add");
+    };
+    await transfer.send();
+    const seen = await transfer.client.inspect(identity);
+    expect(() => settleRegistration(journal,key,seen.ref,{operationId,token,
+      bind() {
+        f.db.query("INSERT INTO app_state VALUES('uncommitted-binding','true','fixture')").run();
+        throw Error("Failed pick");
+      },
+    })).toThrow("Failed pick");
+    expect(f.db.query("SELECT 1 FROM app_state WHERE key='uncommitted-binding'").get()).toBeNull();
+    expect(repo.registrations.state(key).users).toMatchObject([{token,operationId}]);
+    const recovered = await transfer.client.inspect(identity);
+    settleRegistration(journal,key,recovered.ref,{operationId,token,
       bind() { expect(f.db.inTransaction).toBe(true); phases.push("bind"); },
     });
     expect(phases).toEqual(["pin", "add", "bind"]);
+    expect(repo.registrations.state(key).users).toEqual([]);
+    expect(transfer.client.adds).toEqual([identity.nativeId]);
     expect(f.db.query("SELECT 1 FROM app_state WHERE key='competitor'").get()).toBeNull();
     expect(f.db.inTransaction).toBe(false);
   } finally { await f.close(); }

@@ -1,7 +1,6 @@
-import { forMovieAdmission, forRecoveryService, forStateWrite, forTvAdmission } from "../fixtures/inputs";
+import { forMovieAdmission, forRecoveryService, forStateWrite } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { admittedJob } from "../fixtures/jobs";
+import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, spyOn, test } from "bun:test";
@@ -67,7 +66,7 @@ async function fixture(distinctIds = false) {
     const request = kind === "movies" ? requestedMovie : requestedTv;
     const acquisition = kind === "movies"
       ? admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial"), { status: "succeeded" }).acquisition
-      : admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial"), { status: "succeeded" }).acquisition;
+      : admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!), { status: "succeeded" }).acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, canonical = path.join(roots(kind).contentRoot, relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "verified fixture bytes");
     const file = { id, relativePath, sizeBytes: 22, probe: {} };

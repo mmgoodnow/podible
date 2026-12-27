@@ -1,5 +1,4 @@
-import { forStateWrite, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { forStateWrite } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -43,16 +42,16 @@ async function fixture() {
   async function makeVersion(coverage: number[][], options: { pack?: true; ordinary?: true; fault?: SourceFault } = {}) {
     const sourceRoot = path.join(root, randomUUID());
     await fs.mkdir(sourceRoot);
-    const acquisition = queueTvAcquisition(forTvAdmission(repo), requestId, options.pack && !options.ordinary ? "upgrade" : "initial").acquisition;
-    if (options.pack) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: revision(), fingerprint, episodeIds: coverage.flat() } });
+    const acquisition = repo.jobs.admit({ kind: "tv", requestId, reason: options.pack && !options.ordinary ? "upgrade" : "initial" }).primary!.acquisition;
+    if (options.pack) repo.tv.decision(acquisition.key!, { seasonPromotion: { season: 1, revision: revision(), fingerprint, episodeIds: coverage.flat() } });
     const ref = { clientId: options.fault === "foreign-client" ? `transmission:${randomUUID()}` : clientId,
       nativeId: createHash("sha1").update(sourceRoot).digest("hex") };
     const offerKey = `offer:${ref.nativeId}`;
     const location = { rootId: "tv" as const, relativePath: path.basename(sourceRoot) };
     // This attempt is never the recorded source, even when it is the only binding.
-    repo.tv.bindDownload(acquisition.id, { clientId, nativeId: createHash("sha1").update(`${sourceRoot}-sibling`).digest("hex") },
+    repo.tv.bindDownload(acquisition.key!, { clientId, nativeId: createHash("sha1").update(`${sourceRoot}-sibling`).digest("hex") },
       { ...location, relativePath: `${location.relativePath}-sibling` }, "sibling-offer");
-    const torrentId = options.fault === "unbound" ? null : repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
+    const torrentId = options.fault === "unbound" ? null : repo.tv.bindDownload(acquisition.key!, ref, location, offerKey);
     const files = [], manifestFiles: TvSource["manifest"]["files"] = [];
     for (const [index, episodeIds] of coverage.entries()) {
       const name = `episode-${index + 1}.mkv`, sourcePath = path.join(sourceRoot, name);
@@ -68,10 +67,10 @@ async function fixture() {
       offerKey, title: "Fixture", provider: "fixture", manifest: { infoHash: ref.nativeId, name: "Fixture",
         size: manifestFiles.reduce((sum, file) => sum + file.size, 0), files: manifestFiles } };
     const plan = { files: coverage.map((episodeIds, index) => ({ fileIndex: options.fault === "wrong-index" ? 99 : index, episodeIds })) };
-    const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true, plan,
+    const versionId = repo.tv.recordVersion(acquisition.key!, { identityVerified: true, plan,
       ...(options.fault === "legacy" ? {} : { source }) }, files);
-    repo.tv.finishAcquisition(acquisition.id);
-    return { versionId, acquisitionId: acquisition.id, torrentId, source, files };
+    repo.tv.finishAcquisition(acquisition.key!);
+    return { versionId, acquisitionId: acquisition.key!, torrentId, source, files };
   }
 
   const revision = () => repo.tv.target(targetId)!.revision;

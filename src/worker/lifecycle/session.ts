@@ -55,7 +55,7 @@ export function restore(id:string, rows:Row[], prior?:Session): Session {
     if (row.turn!==turn || (!row.decision && index!==rows.length-1)) throw Error("Incomplete engine journal");
     const event:Event = JSON.parse(row.event);
     const result = event.kind === "receipt" ? event.receipt.result : undefined;
-    if (event.kind==="batch" || result?.kind==="discovery") {
+    if (event.kind==="batch" || result?.kind==="discovery" || (result?.kind==="transfer" && row.facts)) {
       const incoming:Discovery | undefined = turn === 0 ? setup.feed : JSON.parse(row.facts!);
       if (!incoming) throw Error("Missing discovery observation");
       // A retry or feed might supply only the missing pieces. Retain the

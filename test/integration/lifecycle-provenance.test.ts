@@ -1,5 +1,4 @@
-import { forReusableTvSources, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { forReusableTvSources } from "../fixtures/inputs";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync } from "node:fs";
 import { mkdtempDisposable } from "node:fs/promises";
@@ -14,7 +13,7 @@ import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cr
 import { readTvRetentionInventory } from "../../src/media/tv-retention-query";
 import { testStores } from "../fixtures/stores";
 import { reusableTvSources } from "../../src/tv/source-reuse";
-import { seedJob, admittedJob } from "../fixtures/jobs";
+import { storedTvAttempt, seedJob, admittedJob } from "../fixtures/jobs";
 
 function pack(db: Database) {
   const repo = testStores(db);
@@ -44,7 +43,7 @@ function pack(db: Database) {
 
   function adopt(index: number, offerKey: string, evidence: object = {}) {
     const file = files[index]!;
-    const { acquisition } = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), requestId, "initial", file.episodeIds), { status: "succeeded" });
+    const { acquisition } = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: file.episodeIds }).primary!), { status: "succeeded" });
     const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
     const source = { ref, location, offerKey, manifest, title: "Pack", provider: "fixture", ...evidence };
     const versionId = repo.tv.recordVersion(acquisition.id, {

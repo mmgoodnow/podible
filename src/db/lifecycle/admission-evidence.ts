@@ -4,6 +4,7 @@ import { DemandStore, type LifecycleStore, type Owner } from "@podible/lifecycle
 import { maxEpisodes } from "@podible/tv/episodes";
 import { bookFormats, type BookFormat, type FamilyAdapter } from "@podible/application/formats";
 import { directedSearch, type AutoAcquireOptions } from "@podible/application/book-search";
+import type { ReservationRequest } from "@podible/engine/values/engine";
 import type { ItemCommand } from "@podible/application/item-command";
 import type { JobStatus } from "../../app-types";
 import type { ensureJob } from "../job-records";
@@ -29,6 +30,7 @@ export type VideoInput = {reason:Reason;decision?:object} & (
   | {kind:"tv";requestId:number;episodes?:number[];seasons?:boolean}
 );
 type Book = {kind:"book";bookId:number;formats:readonly BookFormat[];reason?:Reason;options?:AutoAcquireOptions;
+  intent?:ReservationRequest["intent"];
   performance?:{policy:string;edition:string;existing:number|null;required:boolean;decision:object};
   publication?:{edition:number;release:number};
   selection?:{id:string;parts:readonly {infoHash?:string|null;url:string}[]}};
@@ -52,6 +54,7 @@ type Facts = {
   missingOwner?:string;
 };
 export type Coverage = {
+  intent:ReservationRequest["intent"];
   workId:string;
   members:Member[];
   reason:Reason;
@@ -87,6 +90,7 @@ function book(db:Database,command:Book):Coverage {
   const {bookId,publication,performance,selection,options} = command;
   const formats = new Set(command.formats.length ? command.formats : bookFormats);
   const scope = bookScope(JSON.stringify(options) ?? null);
+  const directed = !!(scope.specific || scope.independent || publication || selection || directedSearch(options ?? {}));
   const members = [...formats].map(format=>{
     const id = format+":"+bookId;
     return {id,format,policyKey:"default",group:id};
@@ -94,11 +98,10 @@ function book(db:Database,command:Book):Coverage {
   return {
     workId:"book:"+bookId,members,qualification:shared,
     reason:command.reason ?? scope.action,
+    intent:directed || performance ? "attempt" : command.intent ?? "attempt",
     facts() {
-      const directed = scope.specific || scope.independent ||
-        publication || selection || directedSearch(options ?? {});
       return {existing:selectionOwner(db,command),
-        lookup:{directed:!!directed,pinned:performance ? performance.existing ?? -1 : 0},
+        lookup:{directed,pinned:performance ? performance.existing ?? -1 : 0},
         missingOwner:performance?.required ? "Missing audiobook request reservation" : undefined};
     },
     encode(items) {
@@ -120,6 +123,7 @@ function movie(db:Database,{targetId:target,requestId,reason,exclude,decision}:E
     throw Error("Unknown active movie request");
   const id = "movie:"+target;
   return {
+    intent:requestId === undefined ? "attempt" : "ensure",
     workId:"movie:"+row.movie_id,members:[{id,format:"movie",policyKey:row.policy_key,
       eligibility:requestId === undefined || reason !== "initial" ? undefined : movieEligibility(db,target)}],
     reason,qualification:shared,
@@ -168,7 +172,7 @@ function tv(db:Database,command:Extract<VideoInput,{kind:"tv"}>):Coverage {
   };
   const searchGroup = seasons ? crypto.randomUUID() : undefined;
   return {
-    workId:"tv:"+request.entry_id,members:selected.map(member),reason,qualification:shared,
+    intent:"ensure",workId:"tv:"+request.entry_id,members:selected.map(member),reason,qualification:shared,
     // Unscoped discovery is bound to the requester, not a reservation of every episode.
     search:unscoped ? "tv:"+target : undefined,anchor:episodes[0] && member(episodes[0]),
     requiredRequest:unscoped || reason==="upgrade" ? "tv:"+requestId : undefined,
@@ -194,7 +198,7 @@ function ordered(db:Database,{requestId,userId,reason,recent,family,itemIds:subs
   if ((subset && reason==="upgrade") || ids.some(id=>!owned.has(id)))
     throw Error(recent ? "Invalid feed coverage" : "Invalid request coverage");
   return {
-    workId,members:ids.map(id=>({id})),reason,
+    intent:"ensure",workId,members:ids.map(id=>({id})),reason,
     // The receipt belongs to the work and members, not the person whose claim authorized this turn.
     receipt:recent && {prefix:"item-feed:",identity:recent},
     facts() {

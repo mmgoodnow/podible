@@ -284,7 +284,8 @@ export function step(state: Facts, input: Input): Decision {
     // must never be repaired by a download, regardless of which poll or
     // reconciliation first established the mismatch.
     const mismatch = t.protection === "read-only" && t.state === "error";
-    if (!mismatch && (t.state !== "seeding" ||
+    const denied = s.admissions.some(a => a.release === release && a.approval === "denied");
+    if (!denied && !mismatch && (t.state !== "seeding" ||
         !expected.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)))) {
       if (event.kind === "due" && event.wake.id === identity("transfer-poll", t.id))
         return finish({ kind: "observe-transfer", transfer: t.id });
@@ -294,10 +295,11 @@ export function step(state: Facts, input: Input): Decision {
     }
     for (const wake of s.wakes) if (wake.subject === t.id && wake.why === "transfer-poll")
       record({ kind: "cancel-wake", id: wake.id });
-    if (mismatch) {
+    if (mismatch || denied) {
+      const reason = denied ? "unapproved" : "conflict";
       for (const a of receiving) if (a.release === release)
-        setAttempt({ ...a, phase: "rejected", reason: "conflict" });
-      why(release, "conflict", [t.id]);
+        setAttempt({ ...a, phase: "rejected", reason });
+      why(release, reason, [t.id]);
       continue;
     }
     const observed = fileReading(s, release, "observed");

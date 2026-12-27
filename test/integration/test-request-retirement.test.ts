@@ -1,6 +1,5 @@
-import { forMovieAdmission, forRequestTvSelection, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { admittedJob } from "../fixtures/jobs";
+import { forMovieAdmission, forRequestTvSelection } from "../fixtures/inputs";
+import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, spyOn, test } from "bun:test";
@@ -202,7 +201,7 @@ for (const kind of ["movie", "tv"] as const) {
       for (const name of ["b", "c"]) {
         const hash = name.repeat(40);
         const a = kind === "movie" ? admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial"), { status: "succeeded" }).acquisition
-          : admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), requestId, "initial", repo.tv.wantedEpisodeIds(requestId)),
+          : admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: repo.tv.wantedEpisodeIds(requestId) }).primary!),
             { status: "succeeded" }).acquisition;
         const torrent = repo[media].bindDownload(a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
         if (kind === "movie" && name === "b" && (scenario === "converted" || movieFaults.includes(scenario))) {

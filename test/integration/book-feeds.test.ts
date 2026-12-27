@@ -1,3 +1,5 @@
+import { routeFeed } from "../../src/runtime/persistence/engine-feed";
+import { registrationFor } from "../../src/worker/lifecycle/readers";
 import { pollIndexers, feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
@@ -603,43 +605,42 @@ test("busy book feed matching survives a SQLite restart and consumes retained of
   }
 }, 15_000);
 
-test("book routing rejects invented targets, category crossover and missing evidence before creating work", async () => {
-  const f = setup();
-  try {
-    const book = f.book(),
-      ids = f.ingest([release("one")]);
-    for (const match of [
-      {
-        bookId: book.id + 5,
-        media: "audio" as const,
-        releaseIndexes: [0],
-        reason: "Unknown book",
-      },
-      {
-        bookId: book.id,
-        media: "ebook" as const,
-        releaseIndexes: [0],
-        reason: "Wrong category",
-      },
-      {
-        bookId: book.id,
-        media: "audio" as const,
-        releaseIndexes: [8],
-        reason: "Unknown release",
-      },
-      {
-        bookId: book.id,
-        media: "audio" as const,
-        releaseIndexes: [0],
-        reason: "",
-      },
-    ]) {
-      f.ctx.bookFeedMatcher = async () => [match];
-      await expect(feedTask(f.ctx, f.job(ids))).rejects.toThrow();
+test("book routing rejects invented targets, category crossover and missing evidence before creating work", () => {
+  for (const fault of ["invented target", "wrong category", "unknown release", "missing evidence", "valid"]) {
+    const f = setup();
+    try {
+      const book = f.book();
+      const ids = f.ingest([release(fault === "missing evidence" ? "Part 1.5 M4B" : "M4B")]);
+      const job = f.job(ids);
+      const registration = registrationFor("audiobook");
+      let reads = 0;
+      // Corrupt just the reader's references, retaining the real catalog,
+      // request, listing batch, decision and reservation transaction.
+      const read: typeof registration.reader.readListings = input => {
+        reads++;
+        const reading = registration.reader.readListings(input);
+        const row = reading.results[0];
+        if (fault === "missing evidence") {
+          expect(row.unresolved.some(issue => issue.reason === "missing-evidence")).toBe(true);
+          return reading;
+        }
+        expect(row.prospects).toHaveLength(1);
+        const item = fault === "invented target" ? "audio:" + (book.id + 5) :
+          fault === "wrong category" ? "ebook:" + book.id : "audio:" + book.id;
+        return { ...reading, results: [{ ...row, listing: fault === "unknown release" ? "unknown" : row.listing,
+          prospects: [{ ...row.prospects[0]!, item }] }] };
+      };
+      const route = f.db.transaction(() => routeFeed(f.db, f.repo.jobs,
+        () => ({ ...registration, reader: { ...registration.reader, readListings: read } }), job.id, ids));
+      if (fault === "unknown release") expect(route).toThrow("Receipt does not match reserved action read-listings");
+      else route();
+      expect(reads).toBe(1);
+      expect(f.db.query("SELECT item_id FROM lifecycle_acquisition_items").values())
+        .toEqual(fault === "valid" ? [["audio:" + book.id]] : []);
+      expect(f.db.query("SELECT id FROM lifecycle_acquisitions").all()).toHaveLength(fault === "valid" ? 1 : 0);
+    } finally {
+      f.close();
     }
-    expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(0);
-  } finally {
-    f.close();
   }
 });
 

@@ -1,5 +1,5 @@
-import { forStateWrite, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { storedTvAttempt } from "../fixtures/jobs";
+import { forStateWrite } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -39,7 +39,7 @@ async function setup() {
   const sourceRoot = path.join(root, "downloads");
   await fs.mkdir(sourceRoot);
   const makeVersion = async (coverage: number[][]) => {
-    const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial").acquisition;
+    const acquisition = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!).acquisition;
     const files = [];
     for (const episodeIds of coverage) {
       const fileId = randomUUID();

@@ -1,5 +1,5 @@
-import { forStateWrite, forTorrentRetirement, forTvAdmission } from "./inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { storedTvAttempt } from "./jobs";
+import { forStateWrite, forTorrentRetirement } from "./inputs";
 import { promises as fs } from "node:fs";
 import { expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -51,7 +51,7 @@ export async function packFixture() {
     const metainfo = bencode.encode({ info: { name, files: payloads.map(file => ({ length: file.data.length, path: [file.name] })),
       "piece length": 16384, pieces: createHash("sha1").update(Buffer.concat(payloads.map(file => file.data))).digest() } });
     const manifest = inspectMetainfo(metainfo), ref = { clientId, nativeId: manifest.infoHash }, offerKey = `offer:${name}`;
-    const { acquisition } = queueTvAcquisition(forTvAdmission(repo), requestId, replacement ? "upgrade" : "initial");
+    const { acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: replacement ? "upgrade" : "initial" }).primary!);
     const expectedRevision = revision();
     if (replacement) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: expectedRevision, fingerprint: "a".repeat(64), episodeIds } });
     const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);

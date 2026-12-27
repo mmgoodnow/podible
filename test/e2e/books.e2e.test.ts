@@ -1,4 +1,3 @@
-import { forRegisterBookDownload } from "../fixtures/inputs";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +15,7 @@ import { defaultSettings } from "@podible/application/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { registerBookDownload } from "../fixtures/register-book";
+import { storedBookTorrent } from "../fixtures/book-transfer";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 
@@ -311,7 +310,7 @@ describe("books e2e", () => {
       expect(feedXml.includes(`/stream/m/${manifestation!.id}.`)).toBe(true);
 
       const book2 = repo.catalog.createBook({ title: "Dune 2", author: "Frank Herbert" });
-      await registerBookDownload(forRegisterBookDownload(repo),repo.settings.ensureSettings(),book2.id,reconcileTorrent,{bookTorrentClient},binding=>binding,"ebook");
+      await storedBookTorrent(repo,libraryRoot,book2.id,reconcileTorrent,bookTorrentClient);
       await bookTorrentClient.resume({clientId:bookTorrentClient.id,nativeId:reconcileHash});
       const completed=repo.bookReleases.create({
         bookId: book2.id,

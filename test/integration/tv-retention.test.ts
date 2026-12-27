@@ -1,7 +1,6 @@
-import { forScreenWithdrawal, forTvAdmission } from "../fixtures/inputs";
+import { forScreenWithdrawal } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { setJob, admittedJob } from "../fixtures/jobs";
+import { storedTvAttempt, setJob, admittedJob } from "../fixtures/jobs";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -100,7 +99,7 @@ test("TV cleanup ignores completed history but guards a returning job", async ()
   const jobId = f.db.transaction(() => {
     let last = 0;
     for (let i = 0; i < 105; i++) {
-      const { acquisition } = admittedJob(f.repo.jobs, queueTvAcquisition(forTvAdmission(f.repo), f.request.requestId, "initial"), { status: "succeeded" });
+      const { acquisition } = admittedJob(f.repo.jobs, storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.request.requestId, reason: "initial" }).primary!), { status: "succeeded" });
       last = acquisition.job_id!;
       f.repo.tv.finishAcquisition(acquisition.id);
     }
@@ -185,7 +184,7 @@ test("TV cleanup protects the view while a library rebuild is queued", async () 
 
 test("TV cleanup distinguishes terminal failure from a real retry", async () => {
   await using f = await fixture();
-  const { acquisition } = admittedJob(f.repo.jobs, queueTvAcquisition(forTvAdmission(f.repo), f.request.requestId, "recovery"), { status: "failed" });
+  const { acquisition } = admittedJob(f.repo.jobs, storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.request.requestId, reason: "recovery" }).primary!), { status: "failed" });
   expect(acquisition.finished_at).toBeNull();
   const queued = await f.queue();
   f.repo.jobs.retryJob(acquisition.job_id!);
@@ -262,7 +261,7 @@ test("season cleanup preserves another season in the same request, version and s
   check(true);
   expect(repo.tv.missingEpisodes(request.requestId)).toEqual([]);
   expect(repo.tv.feedInventory(false).get(scope.targetId)!.demand[0]!.episodeIds).toEqual(survivor.episodeIds);
-  expect(() => queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", [request.episodeIds[0]!])).toThrow("outside");
+  expect(() => repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: [request.episodeIds[0]!] })).toThrow("outside");
   const next = { ...catalog.episodes[3]!, key: "tvdb:7005", numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null }],
     refs: [{ provider: "tvdb" as const, id: "7005", source: "fixture" }] };
   repo.tv.request(f.user.id, { ...catalog, episodes: [...catalog.episodes, next] }, defaultVideoQualityPolicy, [next.key]);

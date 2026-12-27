@@ -24,7 +24,7 @@ export async function runSearchBatch(settings: AppSettings, request: SearchReque
 }
 
 export function admitBookFormats(repo: Pick<JobStore,"admit">, bookId:number, media:MediaType[] = [...bookFormats],
-  options:AutoAcquireOptions = {}) {
-  const {primary,all} = repo.admit({kind:"book",bookId,formats:media,options});
+  options:AutoAcquireOptions = {}, intent:"ensure" | "attempt" = "ensure") {
+  const {primary,all} = repo.admit({kind:"book",bookId,formats:media,options,intent});
   return {acquisitionId:primary?.acquisition.id ?? null, acquisitionIds:all.map(row=>row.acquisition.id)};
 }

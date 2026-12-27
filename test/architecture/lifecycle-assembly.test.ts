@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import * as openLibrary from "../../src/library/openlibrary";
 import { fixture } from "../fixtures/pressure";
-import type { Offering } from "./lifecycle-client";
+import { calls, sourceRow, type Offering } from "./lifecycle-client";
 import { albumRequest, albumOffers, albumCatalog } from "../fixtures/album-family/lifecycle";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { PublicationSources } from "@podible/lifecycle/coordination";
@@ -30,8 +30,41 @@ test("An open recording grows from three downloads to four after restart and kee
     await app.present([part(3),part(1),part(2)]);
     const volume=await app.rpc("library.create",{openLibraryKey:book.openLibraryKey});
     const bookId=volume.book.id;
-    await app.run("crash");
+    const item="audio:"+bookId;
+    const hashes=[1,2,3].map(i=>sourceRow(f.root,part(i)).infoHash!);
+    const submissions=(kind:string)=>calls(f.root).filter(c=>c.kind===kind && hashes.includes(c.subject)).map(c=>c.subject);
+    const registered=()=>f.db.query<{hash:string;id:number},[string]>(`
+      SELECT t.native_id AS hash,t.registration_id AS id FROM lifecycle_transfers t
+      JOIN lifecycle_source_pairs p ON p.transfer_id=t.id
+      JOIN lifecycle_acquisition_items i ON i.acquisition_id=p.acquisition_id
+      WHERE i.item_id=? AND t.registration_id IS NOT NULL ORDER BY t.registration_id`).all(item);
+    // Lose each add reply. An ebook can be submitted between audio parts.
+    // The last accepted part exists only in the client until the next worker
+    // reconciles it. Every earlier registration must survive that restart.
+    let prefix:ReturnType<typeof registered>=[];
+    for(let attempt=0;attempt<4;attempt++) {
+      await app.run("crash");
+      const latest=calls(f.root).filter(c=>c.kind==="accepted").at(-1)!;
+      if (!hashes.includes(latest.subject)) continue;
+      const accepted=submissions("accepted");
+      expect(accepted).toEqual(hashes.slice(0,accepted.length));
+      expect(submissions("add-request")).toEqual(accepted);
+      const rows=registered();
+      expect(rows.map(r=>r.hash)).toEqual(accepted.slice(0,-1));
+      for (const {hash} of rows) expect(submissions("inspect-client")).toContain(hash);
+      expect(rows.slice(0,prefix.length)).toEqual(prefix);
+      expect(app.active()).not.toContain(item);
+      prefix=rows;
+    }
+    expect(prefix.map(r=>r.hash)).toEqual(hashes.slice(0,2));
     await app.run();
+    const complete=registered();
+    expect(complete.map(r=>r.hash)).toEqual(hashes);
+    expect(complete.slice(0,2)).toEqual(prefix);
+    await app.run();
+    expect(registered()).toEqual(complete);
+    expect(submissions("add-request")).toEqual(hashes);
+    expect(submissions("accepted")).toEqual(hashes);
     const audio=async()=> (await app.rpc("library.get",{bookId})).book.playback.audio;
     const url=(await audio()).streamUrl;
     expect(app.active()).toEqual(["audio:"+bookId,"ebook:"+bookId]);
@@ -50,7 +83,6 @@ test("An open recording grows from three downloads to four after restart and kee
     expect(after).toEqual([1,2,3,4]);
     expect(app.count("accepted")).toBe(5);
     expect(app.notices()).toBe(2);
-    const item="audio:"+bookId;
     const store=new LifecycleStore(f.db);
     const confirmed=store.reuseFiles([item]).get(item);
     expect(confirmed).toHaveLength(4);

@@ -119,7 +119,8 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
       JOIN asset_file_keys k ON k.inventory_id=f.file_id JOIN assets a ON a.id=k.asset_id
       JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
       JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
-      JOIN lifecycle_transfers t ON t.id=o.transfer_id
+      JOIN lifecycle_transfers t ON t.id=o.transfer_id AND t.client_id<>'' AND t.native_id<>''
+        AND t.id='torrent:' || t.client_id || ':' || t.native_id
       WHERE f.version_id=${row.active} AND f.item_id=${row.item} AND f.version_id='book:' || a.manifestation_id
         AND o.release_id='book:' || a.source_release_id ORDER BY f.sequence`);
     const bindings = publication.publication.bindings;

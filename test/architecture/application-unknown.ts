@@ -1,4 +1,5 @@
-import { forScreenWithdrawal, forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
+import { forScreenWithdrawal } from "../fixtures/inputs";
 import { expect } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +14,6 @@ import { currentEffects } from "../../src/runtime/execution-effects";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { LostLease } from "../../src/runtime/lease";
 import { testStores } from "../fixtures/stores";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { album, albumIntegrations, day, itemIds, offer, tracks, workId } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
@@ -122,7 +122,7 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
     const { repo } = f.app;
     const { requestId } = repo.tv.request(f.users[index]!, catalog(), repo.settings.ensureSettings().movies.qualityPolicy, keys);
     return {
-      job: queueTvAcquisition(forTvAdmission(repo), requestId).acquisition.job_id!,
+      job: storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial" }).primary!).acquisition.job_id!,
       available: () => f.app.repo.tv.missingEpisodes(requestId).length === 0,
       withdraw: () => withdrawMediaRequest(forScreenWithdrawal(f.app.repo), "tv", requestId),
     };

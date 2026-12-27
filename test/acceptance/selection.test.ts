@@ -1,4 +1,4 @@
-import { forBookAdmission, forTvAdmission } from "../fixtures/inputs";
+import { forBookAdmission } from "../fixtures/inputs";
 import {expect,test,spyOn} from "bun:test";
 import {join} from "node:path";
 import {openDatabase} from "../../src/db";
@@ -6,7 +6,6 @@ import { testStores } from "../fixtures/stores";
 import {defaultVideoQualityPolicy} from "@podible/video/quality";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import * as service from "../../src/library/service";
-import {queueTvSeasons} from "../../src/tv/acquisition-input";
 import {movieLibrary} from "../fixtures/movie-library";
 import {catalog,fixtureServices} from "../fixtures/tv-services";
 import {threeVolumes} from "../fixtures/three-volumes";
@@ -43,7 +42,7 @@ test("invented primary releases cannot download and bad optional copies never ve
       offer:invented?bad:real,reason:"fixture",matchingOffers:[bad],
     })});
     const request=f.repo.tv.request(f.reader.id,entry,defaultVideoQualityPolicy,keys);
-    queueTvSeasons(forTvAdmission(f.repo),request.requestId);
+    f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true });
     const tick=operationDispatcher({db: f.repo.db,getSettings:()=>f.settings,tvServices:tv.services});
     if (invented) await expect(tick()).rejects.toThrow("unknown release");
     else await tick();

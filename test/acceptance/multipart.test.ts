@@ -1,11 +1,10 @@
-import { forBookAdmission, forPreferredAudioManifestationsForBooks, forTvAdmission } from "../fixtures/inputs";
+import { forBookAdmission, forPreferredAudioManifestationsForBooks } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { provenFiles } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import * as service from "../../src/library/service";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { threeVolumes } from "../fixtures/three-volumes";
@@ -150,7 +149,7 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     f.reopen();
     f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.jobs.getJobExecution(owner)!.run_id]);
     const request = f.repo.tv.request(f.reader.id,entry,defaultVideoQualityPolicy,keys);
-    const batches = queueTvSeasons(forTvAdmission(f.repo),request.requestId);
+    const batches = f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).all;
     expect(batches).toHaveLength(1);
     await drain();
     expect(f.client.adds).toEqual(f.hashes);
@@ -186,7 +185,7 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     const episodes = f.repo.tv.activeEpisodes(request.targetId);
     expect(episodes).toHaveLength(10);
     const mappings = f.db.query(`SELECT item_id,file_id,native_id FROM (${provenFiles})
-      WHERE version_acquisition_id=? ORDER BY item_id`).values("tv:"+batches[0]!.acquisition.id);
+      WHERE version_acquisition_id=? ORDER BY item_id`).values(batches[0]!.acquisition.id);
     expect(mappings).toHaveLength(10);
     expect(new Set(mappings.map(row=>row[1])).size).toBe(10);
     expect(mappings.map(row=>[row[0],row[2]])).toEqual(request.episodeIds

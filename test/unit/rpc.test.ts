@@ -1,10 +1,10 @@
-import { forRegisterBookDownload, forTorrentCache } from "../fixtures/inputs";
+import { forTorrentCache } from "../fixtures/inputs";
 import { rpcContext } from "../fixtures/rpc";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { model } from "../fixtures/model";
 import { processImportJob } from "../fixtures/acquisition-plans";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { registerBookDownload } from "../fixtures/register-book";
+import { storedBookTorrent } from "../fixtures/book-transfer";
 import { manualSnatch } from "../fixtures/snatch";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -1666,8 +1666,8 @@ describe("json-rpc handler", () => {
     if (owned) {
       await audioDownload(repo, book.id, client);
     } else {
-      const binding = await registerBookDownload(forRegisterBookDownload(repo), repo.settings.ensureSettings(), book.id,
-        bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)), { bookTorrentClient: client }, binding => binding, "audio");
+      const binding = await storedBookTorrent(repo, repo.settings.ensureSettings().libraryRoot, book.id,
+        bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)), client);
       Object.assign(client.records.get(binding.info_hash)!.snapshot,
         { state: "downloading", bytesDone: 500, downloadBytesPerSecond: 100 });
       const release = repo.bookReleases.create({

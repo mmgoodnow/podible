@@ -1,5 +1,14 @@
 import path from "node:path";
 import { z } from "zod";
+import type { DownloadLocation } from "@podible/engine/observation";
+
+export function downloadDirectory(layout: { downloadRoot: string; rootId: string }, location: DownloadLocation) {
+  const root = path.resolve(layout.downloadRoot);
+  const directory = path.resolve(root, location.relativePath);
+  if (location.rootId !== layout.rootId || !directory.startsWith(root + path.sep))
+    throw new Error("Download escaped its managed root");
+  return directory;
+}
 
 export const storageRelativePath = z.string().min(1).refine(value => !path.isAbsolute(value) &&
   !/[\\\x00-\x1f\x7f]/.test(value) && value.split("/").every(part => part && part !== "." && part !== ".."));

@@ -1,4 +1,4 @@
-import { forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { join } from "node:path";
 import type { WorkerHost } from "../fixtures/native-worker";
@@ -12,7 +12,6 @@ import { fixtureServices, fixturePieceBytes, catalog } from "../fixtures/tv-serv
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 import { model } from "../fixtures/model";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { album, albumClients, itemIds, offer } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
@@ -74,7 +73,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       for (const [i,ep] of entry.episodes.entries()) {
         tv.clearOffers();
         tv.addPack("single-" + i, [ep.key], { bytes:[bytes[i]!] });
-        const work = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", [request.episodeIds[i]!]);
+        const work = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: [request.episodeIds[i]!] }).primary!);
         await finish(services, work.acquisition.job_id!);
       }
       repo.settings.setJsonState(TV_SEASON_PACK_PROMOTION_PILOT, [request.targetId]);

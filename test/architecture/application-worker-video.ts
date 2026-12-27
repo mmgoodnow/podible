@@ -1,10 +1,10 @@
-import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
+import { forMovieAdmission } from "../fixtures/inputs";
 import { expect } from "bun:test";
 import { lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { movieViewEntries } from "../../src/movies/publication";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { tvViewEntries } from "../../src/tv/publication";
 import { readAcquisition } from "../../src/worker/acquisition";
 import type { MovieTask, TvTask } from "../../src/worker/video-attempt";
@@ -157,7 +157,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     const request = repo.tv.request(user.id, catalog(), settings.movies.qualityPolicy, ["tvdb:201"]);
     const hash = tv.addRelease("sweep-episode", ["tvdb:201"]).infoHash;
     if (!hash) throw Error("Missing fixture episode hash");
-    const { acquisition } = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds);
+    const { acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: request.episodeIds }).primary!);
     const id = acquisition.job_id!;
     let expired!: () => void;
     await sweep.run<{ task: TvTask; project: typeof tvRequest }>(f, {

@@ -1,10 +1,12 @@
 import {
   forBookAdmission, forBookDownloadClient, forBookMember, forQueueAudioEditionRequest,
-  forQueueBookSelection, forReadBookTransfers, forRegisterBookDownload,
+  forQueueBookSelection, forReadBookTransfers,
 } from "../fixtures/inputs";
 import { publication } from "../fixtures/book-publication";
 import { downloadObservation } from "../../src/media/download-observation";
-import { bookMember } from "../../src/media/book-torrents";
+import { bookMember, validateDirectory, validateDownloadTree } from "../../src/media/book-torrents";
+import { inspectMetainfo } from "../../src/media/metainfo";
+import { transferAction } from "../fixtures/transfer-action";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
@@ -26,13 +28,12 @@ import { RtorrentClient } from "../../src/rtorrent";
 import {
   bookDownloadClient,
 } from "../../src/media/book-torrents";
-import { registerBookDownload } from "../fixtures/register-book";
+import { storedBookTorrent } from "../fixtures/book-transfer";
 import {
   managedBookTransmission,
   managedTransmission,
   prepareTransmission,
 } from "../../src/media/managed-transmission";
-import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { testWorker } from "../fixtures/native-worker";
 import { processImportJob } from "../fixtures/acquisition-plans";
@@ -54,16 +55,6 @@ const metainfo = (name = "book.mp3") =>
     },
   });
 
-function registerAudio(
-  repo: TestStores,
-  settings: ReturnType<typeof defaultSettings>,
-  id: number,
-  bytes: Uint8Array,
-  options: Parameters<typeof registerBookDownload>[4],
-) {
-  return registerBookDownload(forRegisterBookDownload(repo), settings, id, bytes, options, binding => binding, "audio");
-}
-
 async function fixture() {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "book-transport-")),
@@ -75,10 +66,7 @@ async function fixture() {
   const client = new MockBookTorrentClient(
     path.join(root, ".podible", "downloads"),
   );
-  const reserve = () =>
-    registerAudio(repo, settings, book.id, metainfo(), {
-      bookTorrentClient: client,
-    });
+  const reserve = () => storedBookTorrent(repo, root, book.id, metainfo(), client);
   return {
     root,
     db,
@@ -128,7 +116,7 @@ test("a confirmed book defect blocks advertised and derived aliases, resume and 
       expect(f.client.adds).toEqual([binding.info_hash]);
       expect(f.client.resumes).toEqual([]);
     }
-    await expect(f.reserve()).rejects.toThrow("confirmed defective");
+    expect(() => f.repo.releaseHealth.assertEligible("",binding.info_hash)).toThrow("confirmed defective");
     const downloads = bookDownloadClient(forBookDownloadClient(f.repo), f.client);
     const watch = downloadObservation([bookMember(forBookMember(f.repo),binding,()=>{},()=>{},f.client)]);
     watch.record((await watch.read())[0]!,0);
@@ -314,7 +302,7 @@ test("new managed book torrents reserve canonical bytes before add and import wi
     expect((await fs.stat(canonical)).ino).toBe(before.ino);
     expect((await fs.stat(canonical)).nlink).toBe(1);
     expect(plan.files[0]!.relativePath).toBe(path.relative(contentRoot, canonical));
-    expect((await f.reserve()).info_hash).toBe(binding.info_hash);
+    expect(f.repo.bookTorrents.get(binding.info_hash)?.registrationId).toBe(binding.registrationId);
     expect(f.client.adds).toHaveLength(1);
   } finally { await f.close(); }
 });
@@ -364,15 +352,12 @@ test("books share the durable private engine identity without adopting movie own
 test("resuming a durable intent keeps its original root despite settings changes", async () => {
   const f = await fixture();
   try {
-    const first = await f.reserve();
-    const second = await registerAudio(
-      f.repo,
-      { ...f.settings, libraryRoot: path.join(f.root, "changed") },
-      f.book.id,
-      metainfo(),
-      { bookTorrentClient: f.client },
-    );
-    expect(second).toEqual(first);
+    const { binding:first } = await f.attach();
+    f.repo.settings.ensureSettings();
+    f.repo.settings.updateSettings({ ...f.settings, libraryRoot: path.join(f.root, "changed") });
+    const second = f.repo.bookTorrents.get(first.info_hash)!;
+    expect(second).toMatchObject({registrationId:first.registrationId,root_path:first.root_path,root_token:first.root_token});
+    expect(await validateDirectory(second)).toBe(path.join(first.root_path,first.info_hash));
     expect(f.client.adds).toHaveLength(1);
     expect(await fs.stat(first.root_path)).toBeTruthy();
     expect(
@@ -386,25 +371,15 @@ test("resuming a durable intent keeps its original root despite settings changes
 test("ownership rejects cross-book or changed-client retries before touching the engine", async () => {
   const f = await fixture();
   try {
-    await f.reserve();
-    const other = f.repo.catalog.createBook({
-      title: "Different book",
-      author: "Other",
+    const first = await f.reserve();
+    const retry = (bookId:number, clientId:string) => f.repo.bookTorrents.reserve({
+      bookId,clientId,infoHash:first.info_hash,rootPath:first.root_path,rootToken:first.root_token,
+      layout:f.repo.bookTorrents.layout(first),
     });
-    await expect(
-      registerAudio(f.repo, f.settings, other.id, metainfo(), {
-        bookTorrentClient: f.client,
-      }),
-    ).rejects.toThrow("already belongs");
-    const replacement = new MockBookTorrentClient(
-      f.client.root,
-      "transmission:replacement",
-    );
-    await expect(
-      registerAudio(f.repo, f.settings, f.book.id, metainfo(), {
-        bookTorrentClient: replacement,
-      }),
-    ).rejects.toThrow("another client");
+    const other = f.repo.catalog.createBook({ title: "Different book", author: "Other" });
+    expect(() => retry(other.id,f.client.id)).toThrow("already belongs");
+    const replacement = new MockBookTorrentClient(f.client.root,"transmission:replacement");
+    expect(() => retry(f.book.id,replacement.id)).toThrow("another client");
     expect(replacement.adds).toHaveLength(0);
     expect(f.client.adds).toHaveLength(1);
     expect(f.client.controls).toHaveLength(0);
@@ -440,15 +415,7 @@ test("book deletion retains an ownership tombstone and never removes a seeding t
 test("unsafe metainfo and symlinked roots are rejected before an external add", async () => {
   const f = await fixture();
   try {
-    await expect(
-      registerAudio(
-        f.repo,
-        f.settings,
-        f.book.id,
-        metainfo("../escape.mp3"),
-        { bookTorrentClient: f.client },
-      ),
-    ).rejects.toThrow("Unsafe metainfo");
+    expect(() => inspectMetainfo(metainfo("../escape.mp3"))).toThrow("Unsafe metainfo");
     const outside = path.join(f.root, "outside");
     await fs.mkdir(outside);
     await fs.symlink(outside, path.join(f.root, ".podible"));
@@ -489,13 +456,9 @@ test("delete and re-add reclaims only an orphaned owned torrent without another 
       author: f.book.author,
     });
     expect(book.id).not.toBe(f.book.id);
-    const reclaimed = await registerAudio(
-      f.repo,
-      f.settings,
-      book.id,
-      metainfo(),
-      { bookTorrentClient: f.client },
-    );
+    const owned = await f.client.inspect(record.snapshot.ref);
+    expect(owned.location).toEqual({rootId:binding.root_id,relativePath:binding.relative_path});
+    const reclaimed = f.repo.bookTorrents.reclaimOrphan(binding,book.id);
     expect(reclaimed).toMatchObject({
       info_hash: binding.info_hash,
       book_id: book.id,
@@ -530,18 +493,14 @@ test("delete and re-add reclaims only an orphaned owned torrent without another 
   }
 });
 
-test("orphan reclamation refuses a missing torrent and does not create a replacement", async () => {
+test("a missing orphan is observed as absent without changing ownership or adding a replacement", async () => {
   const f = await fixture();
   try {
     const { binding } = await f.attach();
     f.repo.catalog.deleteBook(f.book.id);
-    const book = f.repo.catalog.createBook({ title: "Readded", author: "Same" });
     f.client.records.clear();
-    await expect(
-      registerAudio(f.repo, f.settings, book.id, metainfo(), {
-        bookTorrentClient: f.client,
-      }),
-    ).rejects.toThrow(TorrentNotFoundError);
+    const member = bookMember(forBookMember(f.repo),binding,()=>{},()=>{},f.client);
+    expect(await downloadObservation([member]).read()).toEqual([null]);
     expect(f.repo.bookTorrents.get(binding.info_hash)?.book_id).toBe(f.book.id);
     expect(f.client.adds).toHaveLength(1);
   } finally {
@@ -550,32 +509,20 @@ test("orphan reclamation refuses a missing torrent and does not create a replace
 });
 
 test("execution fencing prevents both initial adds and retry-side resume effects", async () => {
-  const f = await fixture();
-  try {
-    await expect(
-      registerAudio(f.repo, f.settings, f.book.id, metainfo(), {
-        bookTorrentClient: f.client,
-        assertActive() {
-          throw new Error("Execution revoked");
-        },
-      }),
-    ).rejects.toThrow("Execution revoked");
-    expect(f.client.adds).toHaveLength(0);
-    const binding = await f.reserve();
-    const resumes = f.client.resumes.length;
-    await expect(
-      registerAudio(f.repo, f.settings, f.book.id, metainfo(), {
-        bookTorrentClient: f.client,
-        assertActive() {
-          throw new Error("Execution revoked");
-        },
-      }),
-    ).rejects.toThrow("Execution revoked");
-    expect(f.client.resumes).toHaveLength(resumes);
-    expect(f.repo.bookTorrents.get(binding.info_hash)).toEqual(binding);
-  } finally {
-    await f.close();
-  }
+  await using f = await transferAction();
+  const revoked = () => { throw Error("Execution revoked"); };
+  f.host.check = revoked;
+  await expect(f.send()).rejects.toThrow("Execution revoked");
+  expect(f.client.adds).toEqual([]);
+  f.host.check = () => {};
+  f.client.failAddReplyOnce = true;
+  await expect(f.send()).rejects.toThrow("Lost add acknowledgment");
+  f.lost();
+  f.host.check = revoked;
+  await expect(f.feed.reply()).rejects.toThrow("Execution revoked");
+  expect(f.client.adds).toEqual([f.ref.nativeId]);
+  expect(f.client.resumes).toEqual([]);
+  expect(f.feed.session().state.transfers).toEqual([]);
 });
 
 test("unmarked nonempty download roots are not adopted or changed", async () => {
@@ -602,11 +549,11 @@ test("a persisted intent refuses a replacement root or unowned torrent directory
     await fs.rm(marker);
     const foreign = path.join(directory, "foreign.mp3");
     await fs.writeFile(foreign, "preserve me");
-    await expect(f.reserve()).rejects.toThrow("nonempty and unowned");
+    await expect(validateDirectory(binding,true)).rejects.toThrow("nonempty and unowned");
     expect(await fs.readFile(foreign, "utf8")).toBe("preserve me");
     await fs.rename(binding.root_path, binding.root_path + "-original");
     await fs.mkdir(binding.root_path);
-    await expect(f.reserve()).rejects.toThrow("root identity changed");
+    await expect(validateDirectory(binding)).rejects.toThrow("root identity changed");
     expect(await fs.readdir(binding.root_path)).toHaveLength(0);
     expect(f.client.adds).toHaveLength(1);
   } finally {
@@ -617,13 +564,13 @@ test("a persisted intent refuses a replacement root or unowned torrent directory
 test("retries reject symlinks before resuming an owned torrent", async () => {
   const f = await fixture();
   try {
-    await f.reserve();
+    const binding = await f.reserve();
     const record = [...f.client.records.values()][0]!;
     const outside = path.join(f.root, "outside.mp3");
     await fs.writeFile(outside, "do not overwrite");
     await fs.symlink(outside, record.files[0]!.path);
     const resumes = f.client.resumes.length;
-    await expect(f.reserve()).rejects.toThrow(
+    await expect(validateDownloadTree(await validateDirectory(binding),inspectMetainfo(metainfo()),bookContentRoot(f.root))).rejects.toThrow(
       "Unsafe managed book download file",
     );
     expect(f.client.resumes).toHaveLength(resumes);

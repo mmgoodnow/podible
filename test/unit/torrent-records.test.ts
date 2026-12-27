@@ -1,5 +1,5 @@
-import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { storedTvAttempt } from "../fixtures/jobs";
+import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -74,7 +74,7 @@ function screenAcquisitions(repo: TestStores) {
     anime: false, source: "fixture", relations: [], episodes: [{ key: "tvdb:10", title: "Episode", airDate: null,
       runtimeMinutes: null, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null, source: "fixture" }] }] }, {}, ["tvdb:10"]);
   return { movie: queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition,
-    tv: queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial").acquisition };
+    tv: storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial" }).primary!).acquisition };
 }
 
 test("book facade writes only the common identity and association, preserving pinned roots on replay", () => {

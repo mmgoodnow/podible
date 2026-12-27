@@ -1,43 +1,23 @@
-import { forPrepareBookDownload, forRegistration } from "../fixtures/inputs";
-import { expect, test } from "bun:test";
-import { prepareBookDownload } from "../../src/media/book-torrents";
-import { inspectMetainfo } from "../../src/media/metainfo";
+import { expect, spyOn, test } from "bun:test";
 import type { TorrentGuard, TorrentRef, TorrentSnapshot } from "../../src/media/torrent-client";
 import { scopedDownloadControls, scopedSeedClient } from "../../src/media/transfer-controls";
-import { commitRegistration, registerLibraryDownload } from "../../src/media/transfer-manager";
-import { threeVolumes } from "../fixtures/three-volumes";
+import { transferAction } from "../fixtures/transfer-action";
 
-test("a scoped client cannot spend a lost add's hold outside the locked download decision", async () => {
-  using f = threeVolumes();
-  const {torrentBytes:metainfo,infoHash} = f.parts[0]!;
-  const identity = {clientId:f.client.id,nativeId:infoHash};
-  const users = () => f.repo.registrations.state({clientId:identity.clientId,infoHash}).users;
-  let sends = 0, picks = 0;
-  f.client.beforeAdd = () => { sends++; };
+test("lost add recovery cannot spend the original intent on another dispatch", async () => {
+  await using f = await transferAction();
+  using add = spyOn(f.client,"ensureAdded");
   f.client.failAddReplyOnce = true;
-  const prepare = () => prepareBookDownload(forPrepareBookDownload(f.repo),f.settings,f.book.id,
-    {bytes:metainfo,metadata:inspectMetainfo(metainfo)}, {bookTorrentClient:f.client}, () => { picks++; }, "ebook");
-  const step = await prepare();
-  if ("history" in step) throw Error("Expected a new book registration");
-  await expect(registerLibraryDownload(forRegistration(f.repo),step)).rejects.toThrow("Lost add acknowledgment");
-  expect(users()).toHaveLength(1);
-  expect(picks).toBe(0);
-  const {client,intent:{location}} = step;
-  expect(Object.keys(client).sort()).toEqual(["capabilities","ensureAdded","id","inspect"]);
-  await expect(client.ensureAdded({location,metainfo})).rejects.toThrow("approved download dispatch");
-  await expect(commitRegistration(forRegistration(f.repo),{
-    identity,operationId:users()[0]!.operationId,prior:"fresh",mode:"download",location,
-    client,metainfo:()=>metainfo,assertActive() {},bind() { throw Error("Unexpected second binding"); },
-  })).rejects.toThrow("approved download dispatch");
-  expect(sends).toBe(1);
-  expect(users()).toHaveLength(1);
-  f.reopen();
-  const retry = await prepare();
-  if ("history" in retry) throw Error("Expected reconciliation");
-  await registerLibraryDownload(forRegistration(f.repo),retry);
-  expect(sends).toBe(1);
-  expect(picks).toBe(1);
-  expect(users()).toEqual([]);
+  await expect(f.send()).rejects.toThrow("Lost add acknowledgment");
+  expect(f.feed.session().state.transfers).toHaveLength(0);
+  f.lost();
+  // A second call with the obsolete add must fail the physical preflight.
+  await expect(f.send()).rejects.toThrow("Unexpected existing registration");
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(f.feed.session().state.transfers).toHaveLength(0);
+  await f.feed.reply();
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(f.feed.session().state.transfers).toHaveLength(1);
+  expect(f.feed.session().state.intents.filter(i=>i.action.kind==="add")).toHaveLength(1);
 });
 
 test("projected seal checks ownership at the last provider read and fences the reply", async () => {

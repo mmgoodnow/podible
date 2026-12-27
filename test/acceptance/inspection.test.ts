@@ -1,9 +1,7 @@
-import { forTvAdmission } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
@@ -61,7 +59,7 @@ test("a completed torrent with a short file or substituted path cannot publish i
       return members;
     };
     const request = series.repo.tv.request(series.reader.id,entry,defaultVideoQualityPolicy,keys);
-    queueTvSeasons(forTvAdmission(series.repo),request.requestId);
+    series.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true });
     const tick = operationDispatcher({db: series.repo.db,getSettings:()=>series.settings,tvServices:tv.services});
     await expect(tick()).rejects.toThrow("declared canonical regular object");
     expect(changed).toBe(true);

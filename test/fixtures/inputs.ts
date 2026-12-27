@@ -219,35 +219,6 @@ export function forFinalizeAudioEdition({ jobs, assets, bookReleases }: TestStor
   };
 }
 
-export function forFinalizeBookPublication({ assets, jobs, settings, bookReleases }: TestStores) {
-  const parts = jobs.acquisitionParts;
-  const reviews = assets.reviews;
-  return {
-    assets: {
-      reviews: { get: reviews.get.bind(reviews), finish: reviews.finish.bind(reviews) },
-      getManifestation: assets.getManifestation.bind(assets),
-      editions: assets.editions.bind(assets),
-      listAssetsByManifestation: assets.listAssetsByManifestation.bind(assets),
-      getAssetFiles: assets.getAssetFiles.bind(assets),
-      producerForAsset: assets.producerForAsset.bind(assets),
-      editionPublisher: assets.editionPublisher.bind(assets),
-      isManifestationBlocked: assets.isManifestationBlocked.bind(assets),
-      stageSelection: assets.stageSelection.bind(assets),
-      settleSelection: assets.settleSelection.bind(assets),
-    },
-    transaction: jobs.transaction.bind(jobs),
-    getJsonState: settings.getJsonState.bind(settings),
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-    getJob: jobs.getJob.bind(jobs),
-    acquisitionParts: {
-      source: parts.source.bind(parts),
-      destination: parts.destination.bind(parts),
-      localOutput: parts.localOutput.bind(parts),
-      proof: parts.proof.bind(parts),
-    },
-  };
-}
-
 export function forGetBookTranscriptStatus({ assets, jobs, chapters }: TestStores) {
   return {
     assets: { editions: assets.editions.bind(assets), getAssetFiles: assets.getAssetFiles.bind(assets) },
@@ -338,24 +309,6 @@ export function forPreferredAudioManifestationsForBooks({ catalog, assets }: Tes
   return {
     catalog: { listAllBooks: catalog.listAllBooks.bind(catalog), getBookRow: catalog.getBookRow.bind(catalog) },
     assets: { editions: assets.editions.bind(assets), getAssetFiles: assets.getAssetFiles.bind(assets) },
-  };
-}
-
-export function forPrepareBookDownload({ bookTorrents, reuse, bookReleases, catalog, releaseHealth }: TestStores) {
-  return {
-    bookTorrents: {
-      get: bookTorrents.get.bind(bookTorrents),
-      layout: bookTorrents.layout.bind(bookTorrents),
-      reserve: bookTorrents.reserve.bind(bookTorrents),
-      reclaimOrphan: bookTorrents.reclaimOrphan.bind(bookTorrents),
-    },
-    reuseTorrent: reuse.reuseTorrent,
-    bookReleases: { forHash: bookReleases.forHash.bind(bookReleases) },
-    catalog: { getBookRow: catalog.getBookRow.bind(catalog) },
-    releaseHealth: {
-      isOfferBlocked: releaseHealth.isOfferBlocked.bind(releaseHealth),
-      assertEligible: releaseHealth.assertEligible.bind(releaseHealth),
-    },
   };
 }
 
@@ -532,10 +485,6 @@ export function forRecoveryService({
 
 export function forRefreshFeedOffer({ releaseInbox }: TestStores) {
   return { releaseInbox: { entries: releaseInbox.entries.bind(releaseInbox) } };
-}
-
-export function forRegisterBookDownload(s: TestStores) {
-  return { ...forPrepareBookDownload(s), ...forRegistration(s) };
 }
 
 export function forRegistration({ jobs, registrations }: TestStores) {
@@ -735,37 +684,6 @@ export function forStageAudioEdition({ jobs, assets }: TestStores) {
   };
 }
 
-export function forStageBookRepair({ assets, jobs, settings, bookReleases, bookTorrents }: TestStores) {
-  const reviews = assets.reviews;
-  return {
-    assets: {
-      reviews: { get: reviews.get.bind(reviews), stage: reviews.stage.bind(reviews) },
-      getManifestation: assets.getManifestation.bind(assets),
-      editions: assets.editions.bind(assets),
-      setManifestationPreference: assets.setManifestationPreference.bind(assets),
-    },
-    transaction: jobs.transaction.bind(jobs),
-    getJsonState: settings.getJsonState.bind(settings),
-    getJob: jobs.getJob.bind(jobs),
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-    bookTorrents: { get: bookTorrents.get.bind(bookTorrents) },
-  };
-}
-
-export function forStageInitialBook({ assets, jobs, settings }: TestStores) {
-  const reviews = assets.reviews;
-  return {
-    assets: {
-      reviews: { get: reviews.get.bind(reviews), stage: reviews.stage.bind(reviews) },
-      getManifestation: assets.getManifestation.bind(assets),
-      editions: assets.editions.bind(assets),
-      setManifestationPreference: assets.setManifestationPreference.bind(assets),
-    },
-    transaction: jobs.transaction.bind(jobs),
-    getJsonState: settings.getJsonState.bind(settings),
-  };
-}
-
 export function forStartCrossSeedBackfill({ jobs, settings }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),
@@ -895,10 +813,6 @@ export function forTransferReads({ db, jobs, bookTorrents, bookReleases, release
       downloadBindings: tv.downloadBindings.bind(tv),
     },
   };
-}
-
-export function forTvAdmission({ tv, jobs }: TestStores) {
-  return { tv: { acquisition: tv.acquisition.bind(tv) }, admit: jobs.admit.bind(jobs) };
 }
 
 export function forTvRetentionService({ settings, jobs, tvRetention, tv, retention }: TestStores) {

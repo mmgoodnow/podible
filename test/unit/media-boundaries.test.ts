@@ -43,7 +43,7 @@ test("only startup and upgrades can probe the lifecycle installation", async () 
 
 test("engine decisions do not import format workflows or application storage", async () => {
   const units = ["formats", "feed-identity", "download-lifecycle",
-    "transfer-controls", "transfer-manager", "file-inventory", "publication"];
+    "transfer-controls", "storage-paths", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
     ...["step", "apply", "offer", "receipts", "parts", "observation", "choices", "item", "feed", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
@@ -72,8 +72,10 @@ test("only inventory writes claims, the release store saves book releases and pu
   expect(releases).toEqual(["db/lifecycle/book-attempts.ts"]);
   expect(promotions.sort()).toEqual(["movies/publication.ts", "tv/publication.ts"]);
   for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
-  for (const file of ["library/quality-state.ts","library/audio-editions.ts"])
-    expect(await Bun.file(path.join(src,file)).text()).toContain("activateSelection(");
+  expect(await Bun.file(path.join(src,"library/quality-state.ts")).exists()).toBe(false);
+  expect(await Bun.file(path.join(src,"library/audio-editions.ts")).text()).toContain("activateSelection(");
+  const books = await Bun.file(path.join(src, "runtime/persistence/engine-library.ts")).text();
+  expect(books).toContain("activateBook(");
   for (const file of ["library/importer.ts", "media/publication.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<[^\n]+>)?\(/);
   expect(await Bun.file(path.join(src, "media/publication.ts")).text()).toContain("publishProjection");

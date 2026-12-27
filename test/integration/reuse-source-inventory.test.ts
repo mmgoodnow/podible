@@ -1,6 +1,6 @@
-import { forCrossSeedPlan, forMovieAdmission, forStateWrite, forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
+import { forCrossSeedPlan, forMovieAdmission, forStateWrite } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { damageOrigin } from "../fixtures/origin-damage";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -33,7 +33,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: i, absolute: i, source: "fixture" }],
     })) };
   const requested = repo.tv.request(user.id, entry, settings.movies.qualityPolicy, entry.episodes.map(ep => ep.key));
-  const acquisition = queueTvAcquisition(forTvAdmission(repo), requested.requestId, "initial").acquisition;
+  const { acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: requested.requestId, reason: "initial" }).primary!);
   const contentRoot = path.join(root, "objects"), downloadRoot = path.join(root, "downloads"), sourceRoot = path.join(downloadRoot, "pack");
   await prepareVideoStorage(forStateWrite(repo), contentRoot); await fs.mkdir(sourceRoot, { recursive: true });
   const payloads = [Buffer.from("AAAA"), Buffer.from("BBBBB"), Buffer.from("CCCCCC")];

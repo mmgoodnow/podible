@@ -1,4 +1,5 @@
-import { forBookAdmission, forMovieAdmission, forScreenWithdrawal, forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
+import { forBookAdmission, forMovieAdmission, forScreenWithdrawal } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { openDatabase } from "../../src/db";
@@ -6,7 +7,6 @@ import { testStores, type TestStores } from "../fixtures/stores";
 import { admitBookFormats } from "../../src/library/service";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
@@ -24,7 +24,7 @@ function request(repo:TestStores, family:string) {
   }
   if (family==="tv" || family==="unscoped") {
     const tv = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
-    return {admit:()=>queueTvAcquisition(forTvAdmission(repo),tv.requestId,"initial",family==="tv" ? tv.episodeIds : undefined).acquisition.job_id!,
+    return {admit:()=>storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: family==="tv" ? tv.episodeIds : undefined }).primary!).acquisition.job_id!,
       withdraw:()=>withdrawMediaRequest(forScreenWithdrawal(repo),"tv",tv.requestId)};
   }
   const work = {workId:"album:1",items:[{id:"track",format:"album-track",policyKey:"standard"}]};

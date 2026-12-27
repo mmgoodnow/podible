@@ -1,4 +1,4 @@
-import { forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
 import { JobStore } from "../../src/db/job-store";
 import { movieLibrary } from "../fixtures/movie-library";
 import { testStores } from "../fixtures/stores";
@@ -10,7 +10,6 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { fixture } from "../fixtures/pressure";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 
 test.each(["invalid-files","capacity","interrupted split"])("restart after a saved pack replacement fails: %s", async scenario => {
   const reason = scenario === "interrupted split" ? "invalid-files" : scenario;
@@ -31,7 +30,7 @@ test.each(["invalid-files","capacity","interrupted split"])("restart after a sav
     const fetch = services.fetchMetainfo;
     services.fetchMetainfo = async offer => offer.key === second.key ? descriptor : fetch(offer);
   }
-  const parent = queueTvSeasons(forTvAdmission(f.repo),request.requestId)[0]!.acquisition;
+  const parent = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).all[0]!).acquisition;
   const id = parent.job_id!;
   f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?",[id]);
   const reasons = () => f.repo.activityReads.decisions([id]).get(id)?.flatMap(row=>row.reason ?? []);

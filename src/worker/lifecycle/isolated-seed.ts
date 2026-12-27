@@ -54,7 +54,7 @@ export async function assertPrivateLayout(directory: string, manifest: TorrentMa
 }
 
 export async function verifySeed(client: Providers["client"], seen: TorrentSnapshot, size: number,
-  manifest: TorrentManifest, initial: boolean, check: () => void): Promise<TorrentSnapshot | "piece-mismatch" | null> {
+  manifest: TorrentManifest, initial: boolean, check: () => void, blocked: () => boolean): Promise<TorrentSnapshot | "piece-mismatch" | null> {
   const { ref, location, registrationDigest } = seen;
   function protectedRegistration(row: TorrentSnapshot) {
     return row.ref.clientId === ref.clientId && row.ref.nativeId === ref.nativeId &&
@@ -74,6 +74,7 @@ export async function verifySeed(client: Providers["client"], seen: TorrentSnaps
   // A paused add can still be waiting for the initial piece check. Request it
   // at most once per add/reconciliation, then let the normal transfer poll run.
   if (initial && seen.state === "inactive" && !verified(seen)) {
+    if (blocked()) return seen;
     if (!client.recheck) return null;
     check();
     await client.recheck(ref);
@@ -89,10 +90,11 @@ export async function verifySeed(client: Providers["client"], seen: TorrentSnaps
       seen.verifiedBytes >= 0 && seen.verifiedBytes < size) return "piece-mismatch";
   if (!verified(seen)) return null;
   if (seen.state === "inactive") {
+    if (blocked()) return seen;
     if (!client.resumeSeedOnly) return null;
     await client.resumeSeedOnly(ref, row => {
       check();
-      if (row.state !== "inactive" || !verified(row)) throw Error("Seed changed before start");
+      if (blocked() || row.state !== "inactive" || !verified(row)) throw Error("Seed changed before start");
     });
     seen = await client.inspect(ref, manifest);
     if (!verified(seen)) return null;

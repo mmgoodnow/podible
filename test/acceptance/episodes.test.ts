@@ -1,12 +1,10 @@
 import {
   forEnsurePresentIntent, forRecoveryService, forRequestTvSelection, forScreenWithdrawal,
-  forTvAdmission,
 } from "../fixtures/inputs";
 import { expect, test, setSystemTime } from "bun:test";
 import { join } from "node:path";
 import { requestTvSelection, withdrawTvRequest } from "../../src/tv/service";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { realpath, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -70,7 +68,7 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   function request(viewer:number,episodes:string[]) {
     const result=f.repo.tv.request(viewer,entry,defaultVideoQualityPolicy,episodes);
     ensurePresentIntent(forEnsurePresentIntent(f.repo),{namespace:"tv-target",id:String(result.targetId)},"Viewer requested episodes");
-    queueTvSeasons(forTvAdmission(f.repo),result.requestId);
+    f.repo.jobs.admit({ kind: "tv", requestId: result.requestId, reason: "initial", seasons: true });
     return result;
   }
   const alice=request(f.user.id,keys.slice(0,3));

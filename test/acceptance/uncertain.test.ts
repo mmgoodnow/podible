@@ -1,10 +1,9 @@
-import { forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
@@ -21,7 +20,10 @@ test("a lost movie or season add waits for the original folder across restarts",
       const keys = ["tvdb:201","tvdb:202"];
       const offer = kind === "movie" ? s.fixture.addOffer("film",1280) : tv.addPack("season",keys);
       const job = kind === "movie" ? s.enqueue("initial",4).job_id! :
-        queueTvSeasons(forTvAdmission(s.repo),s.repo.tv.request(s.user.id,catalog(),defaultVideoQualityPolicy,keys).requestId)[0]!.acquisition.job_id!;
+        storedTvAttempt(s.repo, s.repo.jobs.admit({
+          kind: "tv", requestId: s.repo.tv.request(s.user.id, catalog(), defaultVideoQualityPolicy, keys).requestId,
+          reason: "initial", seasons: true,
+        }).all[0]!).acquisition.job_id!;
       const run = s.repo.jobs.getJobExecution(job)!.run_id;
       const {services,stats} = kind === "movie" ? s.fixture : tv;
       const {client} = services;

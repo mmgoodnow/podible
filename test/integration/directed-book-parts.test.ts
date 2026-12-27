@@ -1,12 +1,11 @@
 import {
-  forFinalizeAudioEdition, forFinalizeBookPublication, forQueueAudioEditionRequest,
+  forFinalizeAudioEdition, forQueueAudioEditionRequest,
   forReadAudioEditionStatus,
 } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as service from "../../src/library/service";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus } from "../../src/library/audio-editions";
-import { finalizeBookPublication } from "../../src/library/quality-state";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { model } from "../fixtures/model";
@@ -110,7 +109,11 @@ for (const media of ["audio", "ebook"] as const) {
     } else {
       if (media === "audio")
         await expect(finalizeAudioEdition(forFinalizeAudioEdition(f.repo), owner, candidate)).rejects.toThrow("ordered parts");
-      else expect(await finalizeBookPublication(forFinalizeBookPublication(f.repo), candidate, ()=>{})).toBe("retained");
+      else {
+        expect(f.repo.jobs.retryJob(owner).status).toBe("queued");
+        await d.tick();
+        expect(f.repo.assets.getManifestationWithContainers(candidate)).toBeNull();
+      }
       expect(d.visible()).toBeUndefined();
     }
     expect(f.repo.assets.listAssetsByManifestation(candidate)).toHaveLength(1);
@@ -134,7 +137,10 @@ for (const media of ["audio", "ebook"] as const) {
       expect(f.repo.jobs.getJobStatus(owner)).toBe("cancelled");
       expect(f.signal(1)).toBe(0);
       if (media === "audio") await finalizeAudioEdition(forFinalizeAudioEdition(f.repo), owner, candidate);
-      else await finalizeBookPublication(forFinalizeBookPublication(f.repo), candidate, ()=>{});
+      else {
+        await d.tick();
+        expect(f.repo.jobs.getJobStatus(owner)).toBe("cancelled");
+      }
       expect(f.repo.assets.findAssetByProducer(owner, 1)).toBeNull();
       expect(d.visible()).toBeUndefined();
       return;

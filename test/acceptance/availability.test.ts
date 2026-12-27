@@ -1,6 +1,6 @@
 import {
   forGetBookTranscriptStatus, forMovieAdmission, forReconcileBookStorage, forStateRead,
-  forTranscriptReads, forTvAdmission,
+  forTranscriptReads,
 } from "../fixtures/inputs";
 import { expect, test,spyOn } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -8,7 +8,6 @@ import { threeVolumes } from "../fixtures/three-volumes";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { acquisitionLatencyPrometheus } from "../../src/media/acquisition-latency";
 import { PlexMovieLibrary } from "../../src/media/plex-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -166,7 +165,7 @@ test("movie and episode batch latency include Plex verification and survive rest
   const season=f.repo.tv.request(f.user.id,show,defaultVideoQualityPolicy,keys);
   const hashes=[movie.addOffer("film",1920),tv.addPack("episodes",keys)].map(o=>o.infoHash!);
   queueMovieAcquisition(forMovieAdmission(f.repo),film.targetId,"initial");
-  queueTvSeasons(forTvAdmission(f.repo),season.requestId);
+  f.repo.jobs.admit({ kind: "tv", requestId: season.requestId, reason: "initial", seasons: true });
   const metric=(media:string,stat:string,phase="complete_to_ready")=>{
     const prefix='podible_acquisition_latency_seconds_'+stat+'{media="'+media+'",phase="'+phase+'"} ';
     return Number(acquisitionLatencyPrometheus(forStateRead(f.repo)).split("\n").find(line=>line.startsWith(prefix))?.slice(prefix.length));

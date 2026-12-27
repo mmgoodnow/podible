@@ -1,6 +1,5 @@
-import { forReusableTvSources, forTvAdmission } from "../fixtures/inputs";
-import { admittedJob } from "../fixtures/jobs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { forReusableTvSources } from "../fixtures/inputs";
+import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { randomUUID, createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -24,7 +23,7 @@ async function fixture() {
     episodes: [1, 2].map((episode) => ({ key: `tvdb:${episode}`, title: `Episode ${episode}`, airDate: "2020-01-01", runtimeMinutes: 24,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode, absolute: episode }] })),
   }, defaultVideoQualityPolicy, ["tvdb:1", "tvdb:2"]);
-  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial"), { maxAttempts: 1 }).acquisition;
+  const acquisition = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!), { maxAttempts: 1 }).acquisition;
   const metainfo = new Uint8Array(bencode.encode({ announce: "https://tracker.invalid/private-passkey",
     info: { name: "season", files: [1, 2].map((episode) => ({ length: 1, path: [`episode-${episode}.mkv`] })),
       "piece length": 16384, pieces: createHash("sha1").update("ab").digest() } }));

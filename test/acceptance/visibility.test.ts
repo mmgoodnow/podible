@@ -1,11 +1,10 @@
-import { forTvAdmission } from "../fixtures/inputs";
+import { storedTvAttempt } from "../fixtures/jobs";
 import { rpcContext } from "../fixtures/rpc";
 import {expect,test} from "bun:test";
 import {join} from "node:path";
 import {hashSessionToken} from "../../src/auth";
 import {createPodibleFetchHandler} from "../../src/http";
 import {adminWebRouter} from "../../src/rpc/admin-web-router";
-import {queueTvAcquisition} from "../../src/tv/acquisition-input";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import {releaseOfferFromResult} from "../../src/media/release-offer";
 import {defaultVideoQualityPolicy} from "@podible/video/quality";
@@ -30,7 +29,7 @@ test("the feed explains a rejected pack without blaming another listing reviewed
     url:"https://fixture.invalid/other"}],now);
   const offer={...releaseOfferFromResult(result),inboxId:first};
   pack.key=offer.key;
-  const {acquisition}=queueTvAcquisition(forTvAdmission(repo),request.requestId,"recovery",request.episodeIds);
+  const {acquisition}=storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: request.episodeIds }).primary!);
   const job=acquisition.job_id!;
   repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
   for(const id of [first,second]) repo.releaseInbox.consider(id!,"tv",request.targetId,"1",job,"private");
@@ -61,7 +60,7 @@ test("a picked feed pack names the series and records one decision across Activi
   const [inboxId]=repo.releaseInbox.ingest("tv",[result],now);
   const offer={...releaseOfferFromResult(result),inboxId};
   pack.key=offer.key;
-  const {acquisition}=queueTvAcquisition(forTvAdmission(repo),request.requestId,"recovery",request.episodeIds);
+  const {acquisition}=storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: request.episodeIds }).primary!);
   repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
   repo.releaseInbox.consider(inboxId!,"tv",request.targetId,"1",acquisition.job_id!,"private-token");
   const inspect=tv.services.client.inspect;

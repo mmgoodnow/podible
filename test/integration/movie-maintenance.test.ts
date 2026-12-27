@@ -1,6 +1,5 @@
-import { forJobLockKeys, forMovieAdmission, forMovieRequestView, forTvAdmission } from "../fixtures/inputs";
+import { forJobLockKeys, forMovieAdmission, forMovieRequestView } from "../fixtures/inputs";
 import { historicalWriter, setJob } from "../fixtures/jobs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -551,7 +550,7 @@ test("two SQLite workers serialize the same item and share writer slots across a
     const book = a.catalog.createBook({ title: "Book", author: "Author" });
     a.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
     const tv = a.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
-    queueTvAcquisition(forTvAdmission(a), tv.requestId, "initial", tv.episodeIds);
+    a.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds });
     const itemId = "album:1:track";
     const initial = b.itemJobs.request(user.id, "album", {
       workId: "album:1", items: [{ id: itemId, format: "album-track", policyKey: "standard" }],

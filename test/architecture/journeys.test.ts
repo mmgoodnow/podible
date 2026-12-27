@@ -1,4 +1,11 @@
-import { forQueueAudioEditionRequest, forQueueCrossSeed, forTvAdmission } from "../fixtures/inputs";
+import { forBookAdmission, forQueueCrossSeed } from "../fixtures/inputs";
+import { scenario, book } from "./lifecycle-library";
+import { calls } from "./lifecycle-client";
+import { albumRequest } from "../fixtures/album-family/lifecycle";
+import { journal } from "@podible/lifecycle/engine-journal";
+import type { Decision } from "@podible/engine/values/engine";
+import * as effects from "../../src/worker/lifecycle/effects";
+import { assertAssemblyReplay } from "./lifecycle-assembly-replay";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { dispatchUntil, prepareUpgrade } from "./upgrade";
 import * as engine from "@podible/engine/step";
@@ -12,11 +19,7 @@ import { formatJobs } from "@podible/application/formats";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as library from "../../src/library/service";
-import * as selection from "../../src/worker/selection";
-import * as plans from "../../src/worker/download-plan";
-import * as transfers from "../../src/media/transfer-manager";
 import * as reusePlanning from "../../src/media/reuse-plan";
-import * as seedExecution from "../../src/media/seed-execution";
 import { basename, join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import { LostLease } from "../../src/runtime/lease";
@@ -26,17 +29,10 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { workerInvoker } from "../../src/worker/invoker";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import * as acquisition from "@podible/engine/acquisition";
 import * as candidates from "@podible/engine/choices";
-import * as demand from "@podible/engine/demand";
 import * as activation from "@podible/engine/activation";
 import * as observation from "@podible/engine/observation";
-import * as downloads from "../../src/media/download-observation";
-import * as parts from "@podible/engine/parts";
-import { queueAudioEditionRequest } from "../../src/library/audio-editions";
-import { moviesRouter } from "../../src/rpc/movies-router";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { album, offer, tracks, workId } from "../fixtures/album";
 import { fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
@@ -220,19 +216,6 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     routes.add(JSON.stringify({driven:!!driven,path}));
     paths.set(effect,routes);
   }
-  const drive = acquisition.drive;
-  const generators = new Set<string>();
-  using driver = process.env.PODIBLE_TRACE_DIR ? spyOn(acquisition,"drive").mockImplementation((work,observe) => {
-    trace("drive");
-    const active:{site?:string} = {};
-    return instrumentation.architectureGenerators.run(active,()=>drive(work,stage=>{
-      if (!active.site) throw Error("Transition without an observed yield site: "+stage);
-      generators.add(stage+" @ "+active.site);
-      active.site = undefined;
-      sequence.push("stage:"+stage);
-      observe?.(stage);
-    }));
-  }) : undefined;
   const step = engine.step;
   using searches = spyOn(engine, "step").mockImplementation((state, input) => {
     const decision = step(state, input);
@@ -259,31 +242,35 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   const services: Partial<WorkerHost> = ports;
   const writer = family === "book" ? f.repo.jobs.listJobsByType("acquire")[0]!.id : null;
   const client = journeyClient(services);
-  // A checkpoint constructed only for restoration is not evidence of selection.
-  // Attribute only rows actually written by save, across both database reopens.
-  const choices = () => f.db.query<{ sequence:number; item_id:string }, []>(
-    "SELECT sequence,item_id FROM lifecycle_events WHERE event='candidate-selected' ORDER BY sequence").all();
-  const saved = new Set<number>();
-  const checkpoint = selection.selectionCheckpoint;
-  using selections = spyOn(selection,"selectionCheckpoint").mockImplementation((...args) => {
-    const result = checkpoint(...args);
-    const save = result.save;
-    result.save = (...params) => {
-      const previous = choices().length;
-      save(...params);
-      if (choices().length > previous) trace("select");
-      for (const row of choices().slice(previous)) saved.add(row.sequence);
-    };
+  // Observe the durable selection and the corresponding call at the live
+  // effect boundary. A restored plan without a committed intent cannot add.
+  const registering = new AsyncLocalStorage<{ registration: string; selection: string[] }>();
+  const sends: { registration:string; selection:string[] }[] = [];
+  const confirmed:string[] = [];
+  const execute = effects.execute;
+  using commands = spyOn(effects, "execute").mockImplementation(async (action, session, boundary) => {
+    if (action.kind !== "add" && action.kind !== "reconcile") return execute(action,session,boundary);
+    const intent = session.last!.effects[0]!;
+    const original = action.kind === "add" ? intent.id : action.original;
+    const saved = f.db.query<{ decision:string }, [string]>(`SELECT decision FROM lifecycle_engine_events
+      WHERE decision->>'$.effects[0].id'=?`).get(original);
+    if (!saved) throw Error("Transfer without a committed decision");
+    const decision: Decision = JSON.parse(saved.decision);
+    const add = decision.effects[0]!.action;
+    if (add.kind !== "add") throw Error("Unexpected transfer intent");
+    expect(add.placement).toEqual(action.placement);
+    if (action.kind === "add") expect(add).toEqual(action);
+    const registration = add.expected.revision;
+    const selection = decision.changes.flatMap(c => c.kind === "set-attempt" &&
+      c.attempt.phase === "adding" && c.attempt.release === add.release ? [c.attempt.item] : []).sort();
+    if (action.kind === "add" && selection.length) trace("select");
+    const result = await registering.run({registration,selection}, () => execute(action,session,boundary));
+    if (result.result.kind === "transfer") {
+      expect(result.result.value.id).toBe("torrent:"+add.placement.client+":"+registration);
+      confirmed.push(registration);
+    }
     return result;
   });
-  // Follow the async call into the external client, not just a call to the
-  // low-level registration primitive that can skip admission and layout.
-  const registering = new AsyncLocalStorage<string>();
-  const register = transfers.registerLibraryDownload;
-  using downloads = spyOn(transfers,"registerLibraryDownload").mockImplementation((store,input) =>
-    registering.run(input.metadata.infoHash, () => register(store,input)));
-  const sends: { registration:string | undefined; selection:(string | null)[] }[] = [];
-  let priorChoices = 0;
   const promoted: string[][] = [];
   const activate = activation.activateVerified;
   using publications = spyOn(activation,"activateVerified").mockImplementation(input =>
@@ -320,12 +307,9 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   const add = client.ensureAdded.bind(client);
   client.ensureAdded = async input => {
     trace("add");
-    const rows = choices();
-    sends.push({
-      registration:registering.getStore(),
-      selection:[...new Set(rows.slice(priorChoices).map(row => saved.has(row.sequence) ? row.item_id : null))].sort(),
-    });
-    priorChoices = rows.length;
+    const sent = registering.getStore();
+    if (!sent) throw Error("Client add outside the engine effect");
+    sends.push(sent);
     const ref = await add(input);
     accepted(ref.nativeId);
     return ref;
@@ -395,10 +379,6 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;
     expect(readFileSync(resolve(root,row.path))).toEqual(bytes[items.indexOf(String(item))]!);
   }
-  // The lost reply rejects, so only reconciliation can return the alternate.
-  const registrations = await Promise.allSettled(downloads.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
-  const confirmed = registrations.flatMap(r =>
-    r.status === "fulfilled" && "ref" in r.value ? [r.value.ref.nativeId] : []);
   expect({ sends, confirmed, promoted }).toEqual({
     sends:[failed,alternate].map(registration => ({ registration, selection:[...items].sort() })),
     confirmed:[failed,alternate],
@@ -413,38 +393,10 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
       paths.set(effect,new Set(rows.map(row=>JSON.stringify({...JSON.parse(row.evidence),complete}))));
     }
     writeFileSync(join(process.env.PODIBLE_TRACE_DIR,family+"-"+(late?"late":"saved")+".json"),
-      JSON.stringify({sequence,generators:[...generators].sort(),
+      JSON.stringify({sequence,
         ...Object.fromEntries([...paths].map(([key,set])=>[key,[...set].sort().map(s=>JSON.parse(s))]))}),{flag:"wx"});
   }
 }, 15000);
-
-// Submit known catalog identities. The public TV selector rejects whole
-// available seasons, so exercise admission below that catalog check.
-async function requestAgain(f: Host, family: typeof journeys[number]["family"], userId: number, items: string[]) {
-  const { repo } = f;
-  switch (family) {
-    case "book": {
-      const bookId = Number(items[0]!.split(":")[1]);
-      expect(queueAudioEditionRequest(forQueueAudioEditionRequest(repo), bookId, "narrated", userId).status).toBe("ready");
-      break;
-    }
-    case "movie": {
-      const { request } = await rpcContext(repo, rpcToken(repo, userId))
-        .execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
-      expect(request.available).toBe(true);
-      break;
-    }
-    case "TV pack": {
-      const entry = repo.tv.entries()[0]!;
-      const request = repo.tv.requestSeasons(userId, entry, repo.settings.ensureSettings().movies.qualityPolicy, [1]);
-      expect(repo.tv.missingEpisodes(request.requestId)).toEqual([]);
-      expect(queueTvSeasons(forTvAdmission(repo), request.requestId)).toEqual([]);
-      break;
-    }
-    case "synthetic album":
-      expect(repo.itemJobs.request(userId, album.family, { workId, items:tracks }).acquisitionId).toBeNull();
-  }
-}
 
 function inventory(f: Host) {
   return {
@@ -462,133 +414,106 @@ function claims(f: Host, userId: number) {
     AND p.status='active' ORDER BY d.item_id`).all(userId);
 }
 
-for (const { family, run } of journeys) test(family + ": recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand", async () => {
-  using dispatch = spyOn(demand,"reserveItems");
-  // Observe the production generator, including resumed turns, without driving
-  // it ourselves or replacing any of the ports that perform the work.
-  const stages = new Set<string>();
-  const drive = acquisition.drive;
-  using program = spyOn(acquisition, "drive").mockImplementation((work, observe) =>
-    drive(work, stage => {
-      stages.add(stage);
-      observe?.(stage);
-    }));
-  // A family calling the right helpers on its own is still a second workflow.
-  // Require both real side effects to originate in the ports the engine received.
-  const executing = new AsyncLocalStorage<"attach"|"observe">();
-  const acquire = acquisition.acquire;
-  using requests = spyOn(acquisition,"acquire").mockImplementation(facts => {
-    const {transfer} = facts;
-    return acquire({...facts,transfer:{
-      attach:(...args) => executing.run("attach",()=>transfer.attach(...args)),
-      download:(...args) => executing.run("observe",()=>transfer.download(...args)),
-    }});
-  });
-  using registration = spyOn(parts, "ensureRegistration");
-  const register = plans.registerGroup;
-  using groups = spyOn(plans,"registerGroup").mockImplementation((repo,group) => {
-    expect(executing.getStore()).toBe("attach");
-    return register(repo,group);
-  });
-  using submitted = spyOn(transfers,"submitDownloads");
-  const observing = new AsyncLocalStorage<boolean>();
-  const watch = downloads.watchDownloads;
-  using watches = spyOn(downloads,"watchDownloads").mockImplementation(input => {
-    expect(executing.getStore()).toBe("observe");
-    return observing.run(true,() => watch(input));
-  });
-  const sealed = new Set<unknown>();
-  const seal = downloads.sealObservedDownload;
-  using seals = spyOn(downloads,"sealObservedDownload").mockImplementation(async (...args) => {
-    const receipt = await seal(...args);
-    if (observing.getStore()) sealed.add(args[3]);
-    return receipt;
-  });
-  using download = spyOn(observation, "observeTransfers");
+// Kill the real worker first after the client accepts the add, then after
+// the destination has proven every file but before the activation commits.
+for (const { family } of journeys) test(family + ": recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand", async () => {
   await using f = await pressure.fixture();
-  // Expire the real claim after destination proof, before promotion. Let the
-  // production lease fence stop the writer and the dispatcher reclaim it.
-  let interrupted: readonly activation.PublicationBinding[] | undefined;
-  using destination = interruptPublication(f,bindings => { interrupted = bindings; });
-  const { nativeId, items } = await run(f);
-  expect(dispatch.mock.results.some(result=>result.type==="return" && result.value.start.length > 0)).toBe(true);
-  for (const stage of ["observe", "inspect", "claim", "publish"]) expect(stages).toContain(stage);
-
-  // Entry into a shared program isn't enough: the shared effects must have
-  // reconciled the actual transfer and verified the exact published coverage.
-  const registrations = await Promise.allSettled(registration.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
-  expect(groups.mock.calls.length).toBeGreaterThanOrEqual(2);
-  expect(submitted.mock.calls.length).toBe(groups.mock.calls.length);
-  for (const [i,[repo,group]] of submitted.mock.calls.entries()) {
-    expect(repo).toBe(groups.mock.calls[i]![0]);
-    expect(group).toBe(groups.mock.calls[i]![1]);
+  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected network request"));
+  const app = await scenario(f, "recover-copy-" + family, family === "synthetic album");
+  const { repo, db, root } = f;
+  const other = repo.identity.upsertUser({ provider:"local", providerUserId:"second", username:"second", isAdmin:false });
+  const users = [f.user.id, other.id];
+  const episodeKeys = ["tvdb:7001", "tvdb:7002"];
+  const tv = app.tv.entry();
+  tv.episodes = tv.episodes.filter(e => episodeKeys.includes(e.key));
+  app.tv.setEntry(tv);
+  const bookId = family === "book" ? repo.catalog.createBook(book).id : undefined;
+  if (family === "synthetic album")
+    await app.present([{ media:"audio", title:"Sunburst Tracks 1-3 of 3 M4B", path:"Sunburst Tracks 1-3 of 3.m4b", file:"audio.m4b" }]);
+  async function request(person: number) {
+    if (bookId) {
+      repo.catalog.recordRequest(bookId, users[person]!);
+      return library.admitBookFormats(forBookAdmission(repo), bookId, ["audio"]);
+    }
+    if (family === "movie") return app.rpc("movies.request", { tmdbId:fixtureMovie.tmdbId }, person);
+    if (family === "synthetic album") return app.rpc("items.request", albumRequest, person);
+    // A repeat of an already available season is valid at the admission
+    // boundary even when the public selector hides the available season.
+    if (!app.active().length) return app.rpc("tv.request", { tmdbId:70, seasonNumbers:[1] }, person);
+    const selected = repo.tv.requestSeasons(users[person]!, repo.tv.entries()[0]!, f.settings.movies.qualityPolicy, [1]);
+    expect(repo.tv.missingEpisodes(selected.requestId)).toEqual([]);
+    expect(repo.jobs.admit({ kind:"tv", requestId:selected.requestId, reason:"initial", seasons:true }).all).toEqual([]);
   }
-  const lost = registrations.findIndex(r => r.status === "rejected" && r.reason.message === "Lost register response");
-  expect(lost).toBeGreaterThanOrEqual(0);
-  const { identity } = registration.mock.calls[lost]![0];
-  expect(identity.nativeId).toBe(nativeId);
-  const recovered = registrations.flatMap(r => r.status === "fulfilled" && r.value.existing ? [r.value.ref] : []);
-  expect(recovered).toContainEqual(identity);
-  const binding = f.repo.reuse.reuseTorrent(identity);
-  expect(binding?.id).toBeGreaterThan(0);
-  expect(JSON.parse(binding!.location_json)).toMatchObject({rootId:expect.any(String),relativePath:expect.any(String)});
-  const snapshots = await Promise.allSettled(download.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
-  expect(watches.mock.calls.length).toBeGreaterThan(0);
-  expect(download.mock.calls.length).toBe(watches.mock.calls.length);
-  for (const [i,[input]] of download.mock.calls.entries()) {
-    const watch = watches.mock.calls[i]![0];
-    expect(input.parts).toBe(watch.parts);
-    expect(input.wait).toBe(watch.wait);
-  }
-  const completed = snapshots.flatMap(r => {
-    if (r.status !== "fulfilled" || !r.value || typeof r.value !== "object" ||
-        !("kind" in r.value) || r.value.kind !== "complete" || !("rows" in r.value) || !Array.isArray(r.value.rows)) return [];
-    return r.value.rows.filter(row => row.complete).map(row => {
-      if (!("ref" in row)) throw Error("Completed transfer lacks client identity");
-      expect(sealed.has(row)).toBe(true);
-      return row.ref;
-    });
-  });
-  expect(completed).toContainEqual(expect.objectContaining({ clientId:identity.clientId, nativeId }));
-  const proofs = destination.mock.results.flatMap(result =>
-    result.type === "return" && result.value.status === "ready" ? [result.value.bindings] : []);
-  if (!interrupted) throw Error("Publication never reached the interruption point");
-  expect(proofs[0]).toBe(interrupted);
-  expect(proofs[1]).toEqual(interrupted);
-  const verified = proofs.slice(1).flatMap(bindings => bindings.map(b => b.itemId));
-  expect([...new Set(verified)].sort()).toEqual([...items].sort());
-
+  await request(0);
+  const requested = db.query<{item:string},[]>(
+    "SELECT DISTINCT item_id AS item FROM lifecycle_acquisition_items WHERE reserved=1 ORDER BY item_id")
+    .all().map(row => row.item);
+  if (bookId) expect(requested).toEqual(["audio:"+bookId]);
+  expect(requested).toHaveLength(family === "TV pack" ? 2 : 1);
+  const acquisitions = db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions").all();
+  expect(acquisitions).toHaveLength(1);
+  const { id } = acquisitions[0]!;
+  const decisions = () => journal(db,id).read().flatMap(row => row.decision ? [JSON.parse(row.decision) as Decision] : []);
+  const effects = () => decisions().flatMap(d => d.effects);
+  const activeChanges = () => decisions().flatMap(d => d.changes.filter(c => c.kind === "activate"));
+  await app.run("crash");
+  const add = effects().at(-1)!;
+  const accepted = calls(root).filter(c => c.kind === "accepted");
+  expect(accepted).toHaveLength(1);
+  const { subject: nativeId, pid } = accepted[0]!;
+  expect(add.action).toMatchObject({ kind:"add", expected:{revision:nativeId} });
+  expect(app.active()).toEqual([]);
+  expect(inventory(f).transfers).toEqual([]);
+  await app.run("crash-before-activation");
+  const interrupted = calls(root).filter(c => c.kind === "interrupted-activation");
+  expect(interrupted).toHaveLength(1);
+  expect(activeChanges()).toEqual([]);
+  expect(app.active()).toEqual([]);
+  const intent = effects().filter(e => e.action.kind === "reconcile");
+  expect(intent).toHaveLength(1);
+  expect(intent[0]!.action).toMatchObject({original:add.id});
+  const observations = calls(root).filter(c => c.kind === "inspect-client" && c.subject === nativeId);
+  expect(observations).toHaveLength(1);
+  expect(observations[0]!.pid).not.toBe(pid);
+  expect(inventory(f).transfers).toEqual([[nativeId]]);
+  await app.run();
+  expect(activeChanges()).toEqual(JSON.parse(interrupted[0]!.subject));
+  expect(activeChanges().map(c => c.item).sort()).toEqual(requested);
+  expect(app.active()).toEqual(requested);
+  expect(effects().filter(e => e.action.kind === "add")).toEqual([add]);
+  expect(effects().filter(e => e.action.kind === "inspect")).toHaveLength(1);
+  expect(app.count("add-request")).toBe(1);
+  expect(app.count("accepted")).toBe(1);
+  expect(app.sql("SELECT item_id FROM lifecycle_publications WHERE status='staged'")).toEqual([]);
   const before = inventory(f);
-  if (family === "book") {
-    const jobs = f.repo.jobs.listJobsByType("acquire");
-    expect(jobs).toHaveLength(1);
-    expectBookWriter(f,jobs[0]!.id,[nativeId]);
-  }
-  expect(before.transfers).toEqual([[nativeId]]);
-  expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toHaveLength(1);
-  expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
-  expect([...new Set(before.files.map(row => row[0]))]).toEqual([...items].sort());
-  const original = claims(f, f.user.id);
-  expect(original.map(row => row.item_id)).toEqual([...items].sort());
-  const other = f.repo.identity.upsertUser({ provider:"local", providerUserId:"second", username:"second", isAdmin:false });
-  const adds = registration.mock.calls.length;
-  const polls = download.mock.calls.length;
-  using network = spyOn(globalThis, "fetch");
-  await requestAgain(f, family, f.user.id, items);
-  expect(claims(f, f.user.id)).toEqual(original);
-  expect(claims(f, other.id)).toEqual([]);
+  expect([...new Set(before.files.map(row => row[0]))]).toEqual(requested);
+  const origins = app.sql(`SELECT p.item_id,t.native_id FROM lifecycle_publications p
+    JOIN lifecycle_version_origins v USING(version_id)
+    JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active' ORDER BY p.item_id`);
+  expect(origins).toEqual(requested.map(item => [item,nativeId]));
+  const { journals } = await assertAssemblyReplay(db);
+  expect(journals).toHaveLength(1);
+  expect(journals[0]).toMatchObject({ acquisitionId: id, adds: 1, phase: "satisfied" });
+  expect(journals[0]!.replayed).toBe(journals[0]!.turns);
+  expect([...journals[0]!.activated].sort()).toEqual(requested);
+  const original = claims(f,f.user.id);
+  expect(original.map(c => c.item_id)).toEqual(requested);
+  expect(claims(f,other.id)).toEqual([]);
+  const attempts = app.count("inspect-client");
+  await request(0);
   expect(inventory(f)).toEqual(before);
-  await requestAgain(f, family, other.id, items);
+  await request(1);
+  await app.run();
   await f.reopen();
-  expect(claims(f, f.user.id)).toEqual(original);
-  const shared = claims(f, other.id);
-  expect(shared.map(row => row.item_id)).toEqual([...items].sort());
-  expect(new Set([...original, ...shared].map(row => row.id)).size).toBe(2);
+  expect(claims(f,f.user.id)).toEqual(original);
+  const shared = claims(f,other.id);
+  expect(shared.map(c => c.item_id)).toEqual(requested);
+  expect(new Set([...original,...shared].map(c => c.id)).size).toBe(2);
   expect(inventory(f)).toEqual(before);
-  expect(network).not.toHaveBeenCalled();
-  expect(registration).toHaveBeenCalledTimes(adds);
-  expect(download).toHaveBeenCalledTimes(polls);
-}, 15000);
+  expect(calls(root).filter(c => c.kind === "add-request")).toHaveLength(1);
+  expect(calls(root).filter(c => c.kind === "inspect-client")).toHaveLength(attempts);
+  expect(offline).not.toHaveBeenCalled();
+}, 45_000);
 
 async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number, bytes: Buffer[], files:string[]) {
   const { downloadRoot } = await storagePaths(f.settings, formatJobs[media].rootId);
@@ -677,9 +602,14 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   using program = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
     const call = () => invoke(kind, operation, dependencies, input);
     if (kind !== "torrent_reuse") return call();
-    expect(Object.is(operation, seedExecution.executeSeed)).toBe(true);
-    const request = input as Parameters<typeof seedExecution.executeSeed>[1];
-    if (!("commandHash" in request)) throw Error("Missing seed command");
+    // The saved command must authorize this particular registration.
+    const request: unknown = input;
+    if (!request || typeof request !== "object" || !("commandHash" in request) ||
+        typeof request.commandHash !== "string") throw Error("Missing seed command");
+    expect(currentEffects()?.jobId).toBe(seed.jobId);
+    const saved = f.db.query<{hash:string}, [number]>(
+      "SELECT value_json->>'$.commandHash' AS hash FROM lifecycle_reuse_operations WHERE job_id=?").get(seed.jobId);
+    expect(saved?.hash).toBe(request.commandHash);
     hashes.push(request.commandHash);
     return executing.run(String(currentEffects()!.jobId), call);
   });
@@ -857,7 +787,7 @@ for (const { family } of journeys) test(family + ": keep the original through in
   const bytes = original.map(path => readFileSync(path));
   const prove = activation.destinationResult;
   const proofs: (readonly activation.PublicationBinding[])[] = [];
-  using registration = spyOn(parts,"ensureRegistration");
+  using registration = spyOn(effects,"execute");
   using destination = spyOn(activation,"destinationResult").mockImplementation((bindings,evidence) => {
     const result = prove(bindings,evidence);
     if (result.status === "ready") {
@@ -883,7 +813,7 @@ for (const { family } of journeys) test(family + ": keep the original through in
   expect(original.map(path => readFileSync(path))).toEqual(bytes);
   await run();
   expect(proofs[1]).toEqual(proofs[0]);
-  expect(registration.mock.calls.map(([input]) => input.identity.nativeId)).toEqual([nativeId]);
+  expect(registration.mock.calls.flatMap(([action]) => action.kind === "add" ? [action.expected.revision] : [])).toEqual([nativeId]);
   await f.reopen();
   if (family === "book") expectBookWriter(f,job,[nativeId]);
   const after = inventory(f);

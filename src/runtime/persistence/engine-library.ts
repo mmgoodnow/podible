@@ -24,7 +24,8 @@ function source(db: Database, request: LibraryTarget, offer: string) {
       t.offer_key AS offer,t.native_id AS native
     FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id
     WHERE p.acquisition_id=${request.acquisition} AND t.offer_key=${offer}
-      AND t.registration_id IS NOT NULL`);
+      AND t.registration_id IS NOT NULL AND t.client_id<>'' AND t.native_id<>''
+      AND t.id='torrent:' || t.client_id || ':' || t.native_id`);
   if (rows.length > 1) throw Error("Ambiguous release origin");
   return rows[0];
 }

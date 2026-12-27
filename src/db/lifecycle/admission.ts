@@ -54,7 +54,7 @@ export function admit(db:Database, command:AdmissionCommand, registry:Registry) 
     const request:ReservationRequest = {
       work:scope.workId,reason,members,
       ...(command.signal && {signal:command.signal}),
-      intent:"requestId" in command && command.requestId !== undefined ? "ensure" : "attempt",
+      intent:scope.intent,
       owners:writers.map(({items,footprint,writer})=>({...writer,items,footprint})),
       ...(search && {search}), ...(existing && {prior:existing.id}), ...(scope.limit!==undefined && {limit:scope.limit}),
     };

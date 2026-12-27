@@ -1,6 +1,4 @@
-import { forTvAdmission } from "../inputs";
-import { admittedJob } from "../jobs";
-import { queueTvAcquisition } from "../../../src/tv/acquisition-input";
+import { storedTvAttempt, admittedJob } from "../jobs";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -54,7 +52,7 @@ export function createPackJob(repo: TestStores) {
     defaultVideoQualityPolicy,
     entry.episodes.slice(0, 8).map((e) => e.key),
   );
-  const { acquisition } = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial"), { maxAttempts: 1 });
+  const { acquisition } = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!), { maxAttempts: 1 });
   return repo.jobs.getJob(acquisition.job_id!)!;
 }
 export function packServices(lab: Lab): TvServices {

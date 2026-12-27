@@ -1,7 +1,7 @@
+import { storedTvAttempt } from "../fixtures/jobs";
 import {
-  forMovieAdmission, forSettingsRead, forStewardshipBindingPage, forTorrentStewardship, forTvAdmission,
+  forMovieAdmission, forSettingsRead, forStewardshipBindingPage, forTorrentStewardship,
 } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
@@ -60,7 +60,7 @@ test("title projection uses one bounded catalog read", () => {
     const a = queueMovieAcquisition(forMovieAdmission(f.repo), movie.targetId, "initial").acquisition;
     const movieTorrent = f.repo.movies.bindDownload(a.id, { clientId, nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "movie" }, "fixture");
     const tv = f.repo.tv.requestSeasons(user.id, { ...fixtureTvEntry(), title: "A named series" }, f.settings.movies.qualityPolicy, [1]);
-    const b = queueTvAcquisition(forTvAdmission(f.repo), tv.requestId, "initial").acquisition;
+    const b = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial" }).primary!).acquisition;
     const tvTorrent = f.repo.tv.bindDownload(b.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "tv", relativePath: "tv" }, "fixture");
     const queries = spyOn(f.db, "query");
     try {

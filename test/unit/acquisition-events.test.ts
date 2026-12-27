@@ -1,11 +1,11 @@
+import { storedTvAttempt } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
+import { forMovieAdmission } from "../fixtures/inputs";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
@@ -95,7 +95,7 @@ test("native publications share one stream; reconnect wakes all but a timeline u
   for (const episode of entry.episodes) episode.airDate = "2020-01-01";
   const tv = repo.tv.request(user.id, entry, policy, entry.episodes.slice(1).map(ep => ep.key));
   const [stale, episode, ...pack] = tv.episodeIds;
-  const admit = (items: number[]) => queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial", items).acquisition;
+  const admit = (items: number[]) => storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: items }).primary!).acquisition;
   const runs: string[] = [];
   for (const acquisition of [
     admit([stale!]), queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition,

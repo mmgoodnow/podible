@@ -1,6 +1,5 @@
-import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
+import { forMovieAdmission } from "../fixtures/inputs";
 import { expireCurrentLease, feedTask, type FeedHost } from "../fixtures/feed-worker";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { RecentWorkMatches } from "../../src/media/feed-identity";
@@ -40,14 +39,14 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
     const request = repo.tv.request(user.id, { key: "tvdb:123", tvdbId: 123, tmdbId: null, title: "Fixture TV", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: "tvdb:1234", title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
         numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.settings.ensureSettings().movies.qualityPolicy, ["tvdb:1234"]);
-    const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial").acquisition;
-    const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...file, episodeIds: request.episodeIds }]);
+    const acquisition = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
+    const version = repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, [{ ...file, episodeIds: request.episodeIds }]);
     const revision = repo.tv.target(request.targetId)!.revision;
     repo.tv.stagePublication(request.targetId, version, revision);
     repo.tv.promotePublication(request.targetId, version, revision, {
       verified: request.episodeIds.map(id => "tv:" + request.targetId + ":" + id)
     });
-    repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.id);
+    repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.key!);
   }
   const now = new Date().toISOString();
   repo.releaseInbox.ensureFeed("fixture", "Fixture", media, now);

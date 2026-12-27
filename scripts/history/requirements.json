@@ -5,6 +5,7 @@
     "requirement": "If two people request the same item, both can see their request, but Podible only needs to get one copy. Asking twice doesn’t start another download or send another notice.",
     "remaining": "",
     "checks": [
+      "unit/admission-command.test.ts#ordinary book requests fill missing formats and explicit attempts can revisit a published edition",
       "integration/shared-demand-tv.test.ts#a second viewer joins a TV acquisition and sees progress but not private decisions",
       "integration/shared-demand-books.test.ts#books keep other readers' demand, stop after the last withdrawal and can be requested again",
       "integration/album-lifecycle.test.ts#repeating an explicit request restores item intent once without replacing the claim or job"
@@ -289,6 +290,12 @@
     "requirement": "First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.",
     "remaining": "",
     "checks": [
+      "integration/transfer-manager.test.ts#a block during add records custody without starting or accepting the transfer",
+      "integration/transfer-manager.test.ts#a block during lost reply records custody without starting or accepting the transfer",
+      "integration/transfer-manager.test.ts#a blocked read-only add never starts the seed",
+      "integration/transfer-manager.test.ts#a blocked read-only lost reply never starts the seed",
+      "integration/transfer-manager.test.ts#a blocked read-only poll never starts the seed",
+      "integration/transfer-manager.test.ts#a blocked read-only recheck never starts the seed",
       "unit/movie-quality.test.ts#wrong identity/cut/language, unknown facts and device incompatibility cannot be scored into an upgrade",
       "unit/lifecycle-feed-commit.test.ts#movie catalog keeps shared aliases and invalidates readings only on relevant ambiguity",
       "unit/engine-readers.test.ts#a shared movie title needs independent title evidence in listings and files",
@@ -403,6 +410,8 @@
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
     "remaining": "",
     "checks": [
+      "integration/transfer-manager.test.ts#reconciliation cannot re-add an absent torrent or adopt a different client",
+      "integration/transfer-manager.test.ts#two simultaneous calls on the same reservation cannot send two adds",
       "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "architecture/lifecycle-book-upgrades.test.ts#A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources",
       "architecture/lifecycle-library-events.test.ts#A movie survives a lost add reply and reaches playback with acquisition jobs forbidden",
@@ -423,6 +432,7 @@
     "requirement": "One requested edition can require three torrents. One season torrent can satisfy ten episode requests. Remember exactly which files and torrents supply each item, and coordinate retries so they don’t start competing downloads.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-assembly.test.ts#An open recording grows from three downloads to four after restart and keeps the original stream",
       "architecture/lifecycle-book-upgrades.test.ts#A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources",
       "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "unit/lifecycle-coverage.test.ts#a partial upgrade keeps the old version until a later batch supplies the missing position",
@@ -486,6 +496,10 @@
     "requirement": "Before controlling a torrent, check that Podible manages it and what else relies on it. Don’t pause a season pack to fix one episode while another viewer still needs the rest. If the torrent or its file links can’t be identified, leave it running and flag it for review.",
     "remaining": "",
     "checks": [
+      "integration/transfer-manager.test.ts#a stale lease cannot resume a transfer after the client accepts it",
+      "integration/transfer-evidence.test.ts#reconciling a lost add refuses storage without resuming or accepting it",
+      "integration/transfer-evidence.test.ts#reconciling a lost add refuses completed-storage without resuming or accepting it",
+      "integration/transfer-evidence.test.ts#reconciling a lost add refuses piece-mismatch without resuming or accepting it",
       "integration/transfer-manager.test.ts#a late join, resumed progress or loss of ownership revokes a stale pause",
       "integration/transfer-manager.test.ts#a replayed resume reads current state and cannot start a seed-only or damaged download",
       "integration/transfer-group.test.ts#withdrawal during a group read cannot start sibling imports or resume a torrent"
@@ -515,6 +529,9 @@
     "requirement": "Keep a new copy private until the destination confirms it can serve the exact files Podible selected. Starting a scan, finding the same title or hearing that an older copy is ready isn’t enough.",
     "remaining": "",
     "checks": [
+      "integration/book-quality.test.ts#one-part publication checks the actual output again after restart: empty client",
+      "integration/book-quality.test.ts#one-part publication checks the actual output again after restart: different client",
+      "integration/book-quality.test.ts#a complete-looking book cannot publish with missing or changed ownership: changed during review",
       "architecture/lifecycle-library-events.test.ts#A movie survives a lost add reply and reaches playback with acquisition jobs forbidden",
       "unit/media-publication.test.ts#the publisher must prove exactly the wanted items, once each",
       "unit/media-publication.test.ts#invalid publisher receipts cannot cause writes, even if an obsolete item needs retraction",

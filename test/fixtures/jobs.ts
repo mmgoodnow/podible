@@ -1,6 +1,17 @@
+import type { Receipt } from "@podible/lifecycle/store";
+import type { TestStores } from "./stores";
 import type { Database } from "bun:sqlite";
 import type { JobLifecycle } from "../../src/db/job-status";
 import type { JobStore } from "../../src/db/job-store";
+
+/** Resolve an admission receipt for tests that inspect the persisted TV attempt. */
+export function storedTvAttempt({ tv }: Pick<TestStores, "tv">, { acquisition, shared }: Receipt["all"][number]) {
+  const { id, key } = acquisition;
+  if (key === undefined || id !== "tv:" + key) throw Error("Expected a TV admission");
+  const row = tv.acquisition(key);
+  if (!row) throw Error("Missing admitted TV acquisition");
+  return { acquisition: row, shared };
+}
 
 export function setJob(repo: JobStore, id: number, state: Partial<JobLifecycle>) {
   const row = { ...repo.getJob(id)!, ...state };

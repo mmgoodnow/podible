@@ -72,6 +72,10 @@ function traced(...[state,input]:Parameters<typeof original>) {
   if(mode==="stop")throw new Error("Stopped before lifecycle decision");
   const decision=original(state,input);
   assertData(decision);
+  if (mode==="crash-before-activation" && decision.changes.some(c=>c.kind==="activate")) {
+    record(root,"interrupted-activation",JSON.stringify(decision.changes.filter(c=>c.kind==="activate")));
+    process.kill(process.pid,"SIGKILL");
+  }
   if (mode==="crash-before-extension" && decision.changes.some(c=>c.kind==="activate" && c.previous!==null))
     process.kill(process.pid,"SIGKILL");
   if (process.env.STAGE1_CAPTURE)

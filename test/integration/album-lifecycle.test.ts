@@ -9,7 +9,6 @@ import type { Database } from "bun:sqlite";
 import { application } from "../fixtures/application";
 import { expect, spyOn, test } from "bun:test";
 import * as downloads from "../../src/media/download-observation";
-import * as transfers from "../../src/media/transfer-manager";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
 import { tmpdir } from "node:os";
@@ -1212,7 +1211,7 @@ test("a crash after the final confirmed add resumes the group without registerin
   using f = fixture("fresh");
   const {job} = await startMultipart(f,"confirmed");
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-  using register = spyOn(transfers,"registerLibraryDownload");
+  using register = spyOn(f.services.client, "ensureAdded");
   await f.restart().run(job);
   expect(register).not.toHaveBeenCalled();
   expect(f.registrations).toEqual(parts);

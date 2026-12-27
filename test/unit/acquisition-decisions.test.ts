@@ -1,16 +1,14 @@
-import { forBookSearch, forRegisterBookDownload, forStateRead, forStateTransaction } from "../fixtures/inputs";
+import { forBookSearch, forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { registerBookDownload } from "../fixtures/register-book";
+import { storedBookTorrent } from "../fixtures/book-transfer";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bestReusableVersion } from "../../src/worker/video-publication";
-import { recoveryProbes } from "../../src/tv/acquisition-input";
 import { CandidateHistory } from "@podible/engine/choices";
 import { selectionCheckpoint } from "../../src/worker/selection";
-import { RejectedRelease } from "@podible/engine/acquisition";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
@@ -246,7 +244,7 @@ test.each([false, true])("managed review cannot publish by fallback or select an
   const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(request, { preconnect: fetch.preconnect }));
   try {
     const torrent = bencode.encode({ info: { name: "Dune Frank Herbert.pdf", length: 10, "piece length": 16384, pieces: Buffer.alloc(20) } });
-    const binding = await registerBookDownload(forRegisterBookDownload(repo), config, book.id, torrent, { bookTorrentClient: client },binding=>binding,"audio");
+    const binding = await storedBookTorrent(repo, config.libraryRoot, book.id, torrent, client);
     const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert PDF",
       mediaType: "ebook", url: offer.url, infoHash: binding.info_hash, status: "downloaded" });
     repo.bookTorrents.attach(binding.info_hash, release.id);
@@ -276,43 +274,4 @@ test("movie reuse requires proven eligibility and ranks tier before preference, 
   const unverified = { id: 1, quality: { ...version(1, 5, 10).quality, eligibility: "needs-verification" as const } };
   expect(bestReusableVersion([unverified])).toBeNull();
   expect(bestReusableVersion([unverified, version(2, 1, 100), version(3, 2, 0), version(5, 2, 3), version(4, 2, 3)])).toBe(4);
-});
-
-test("stalled packs probe distinct boundaries and split only still missing requested episodes", () => {
-  expect(recoveryProbes([])).toEqual([]);
-  expect(recoveryProbes([1, 2])).toEqual([1, 2]);
-  expect(recoveryProbes([1, 2, 3, 4, 5])).toEqual([1, 5, 3]);
-  const history = new CandidateHistory([{offer:new RejectedRelease("stalled","pack","hash"),action:"next"}]);
-  expect(history.splitAfterStall("splittable",[3, 4],new Set([1, 4]))).toBeUndefined();
-  expect(history.splitAfterStall("splittable",[2, 3, 4, 5],new Set([1, 2, 4, 5]))?.groups).toEqual([[2, 4], [5]]);
-});
-
-test("replaying a rejected choice keeps its original decision and leaves the next search intact", () => {
-  const release = new RejectedRelease("stalled","manual","ABC");
-  const history = new CandidateHistory([{offer:release,action:"stop"}]);
-  expect(history.record(release,"next",() => { throw Error("Overwrote the saved choice"); })).toBe("stop");
-  expect(history.entries).toEqual([release]);
-});
-
-test("prior exclusions do not manufacture failures and only one independent split is allowed", () => {
-  const history = new CandidateHistory([]);
-  history.exclude(["prior"],["ABC"]);
-  const items = ["first","second"];
-  const missing = new Set(items);
-  expect(history.excludes("alias","abc")).toBe(true);
-  expect(history.downloadFailed("prior")).toBe(false);
-  expect(history.splitAfterStall("splittable",items,missing)).toBeUndefined();
-  const stall = new RejectedRelease("stalled","current","DEF");
-  history.record(stall,"next");
-  history.record(stall,"next");
-  expect(history.excludedTransfers).toEqual(["abc","def"]);
-  expect(history.downloadFailed("current")).toBe(true);
-  expect(history.downloadFailed("prior")).toBe(false);
-  for (const scope of ["fixed","already-split"] as const)
-    expect(history.splitAfterStall(scope,items,missing)).toBeUndefined();
-  expect(history.splitAfterStall("splittable",items,missing)).toEqual({
-    stalled:[{key:"current",hash:"def"}],groups:[["first"],["second"]],
-  });
-  history.record(new RejectedRelease("capacity","alternate","GHI"),"next");
-  expect(history.splitAfterStall("splittable",items,missing)).toBeUndefined();
 });

@@ -2,7 +2,7 @@ import { forBuildManifestationChapters, forCrossSeedOffer, forReadSelection } fr
 import { expect, test } from "bun:test";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { streamAudioManifestation } from "../../src/library/media";
-import { bookManualSelectionKey } from "../../src/library/quality-state";
+import { bookManualSelectionKey } from "../../src/library/quality-intent";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { crossSeedOffer } from "../../src/media/cross-seed";
 import { readSelection } from "../../src/media/selected-copies";

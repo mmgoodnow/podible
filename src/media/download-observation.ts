@@ -3,7 +3,7 @@ import { recoverMissingTorrentSource, type RecoveryWait } from "./recovery-sourc
 import { inspectIfPresent, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import { type DownloadClaim, downloadLocation, pauseIfUnneeded, recheckDownload, resumeDownload } from "./transfer-controls";
-import { downloadDirectory } from "./transfer-manager";
+import { downloadDirectory } from "./storage-paths";
 import { inspectCanonicalDownload, readCanonicalDownload, sealCanonicalDownload } from "./canonical-download";
 import { assertDownloadIdentity, downloadComplete, matchesTorrent } from "./download-lifecycle";
 import { RejectedRelease } from "@podible/engine/rejections";

@@ -1,5 +1,4 @@
-import { forMovieAdmission, forTvAdmission } from "./inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { forMovieAdmission } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { randomUUID } from "node:crypto";
@@ -25,12 +24,12 @@ export function publishRailTv(repo: TestStores, db: Database, userId: number, ex
   entry.episodes = entry.episodes.map(ep => ({ ...ep, key: ep.key.replace("700", String(externalId)), airDate }));
   const request = repo.tv.requestSeasons(userId, { ...entry, key: `tvdb:${externalId}`, tmdbId: externalId, tvdbId: externalId, title,
     posterUrl: `https://image.tmdb.org/t/p/w342/${externalId}.jpg` }, repo.settings.ensureSettings().movies.qualityPolicy, [1]);
-  const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial").acquisition;
+  const acquisition = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
   const fileId = randomUUID();
-  const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId,
+  const version = repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, [{ id: fileId,
     relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [request.episodeIds[0]!] }]);
   repo.tv.stagePublication(request.targetId, version, 0); repo.tv.promotePublication(request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
-  repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.id);
+  repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.key!);
   const key = `tv-published:${request.targetId}:${version}`;
   repo.tv.event(request.targetId, null, key, "available", "Episode identity and file paths verified in Plex");
   db.query("UPDATE tv_events SET created_at=? WHERE event_key=?").run(date, key);

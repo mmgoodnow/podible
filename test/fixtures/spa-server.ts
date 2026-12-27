@@ -1,8 +1,8 @@
-import { forMovieAdmission, forScheduleBookCopies, forTorrentCache, forTvAdmission } from "./inputs";
+import { forMovieAdmission, forScheduleBookCopies, forTorrentCache } from "./inputs";
 import { dispatch } from "@podible/application/reuse-command";
 import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { seedJob, admittedJob } from "./jobs";
+import { storedTvAttempt, seedJob, admittedJob } from "./jobs";
 import { manualSnatch } from "./snatch";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -26,7 +26,6 @@ import { observedFiles } from "../../src/media/observed-files";
 import { factsFromVideoProbe } from "@podible/video/facts";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import type { TvCatalogEntry } from "../../src/tv/types";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { tvShadowInputSchema } from "../../src/tv/shadow-types";
 import { createHash } from "node:crypto";
 import { safeReturnPath } from "../../src/redirects";
@@ -181,13 +180,13 @@ if (process.env.TV_FIXTURE) {
       episodes: catalog.episodes.map((episode, index) => ({ ...episode, key: `tvdb:${2001 + index}`, airDate: "2020-01-01",
         numbering: [{ scheme: "tvdb:aired", season: index + 1, episode: 1, absolute: null, source: "fixture:aired" }] })) };
     const withGaps = repo.tv.request(owner.id, missingCatalog, settings.movies.qualityPolicy, missingCatalog.episodes.map(ep => ep.key));
-    const batch = queueTvAcquisition(forTvAdmission(repo), withGaps.requestId, "initial", [withGaps.episodeIds[0]!]).acquisition;
+    const batch = repo.jobs.admit({ kind: "tv", requestId: withGaps.requestId, reason: "initial", episodes: [withGaps.episodeIds[0]!] }).primary!.acquisition;
     const ref = { clientId: "transmission:11111111-1111-4111-8111-111111111111", nativeId: "a".repeat(40) };
     const location = { rootId: "tv", relativePath: "fixture-download" };
     const directory = path.join(settings.tv.managedRoot, "downloads", location.relativePath);
     await fs.mkdir(directory, { recursive: true });
-    const torrentId = repo.tv.bindDownload(batch.id, ref, location, "fixture-transfer");
-    repo.tv.event(withGaps.targetId, batch.id, "tv-browser-downloading", "downloading", "Downloading fixture release");
+    const torrentId = repo.tv.bindDownload(batch.key!, ref, location, "fixture-transfer");
+    repo.tv.event(withGaps.targetId, batch.key!, "tv-browser-downloading", "downloading", "Downloading fixture release");
     let downloadedGiB = 0;
     acquisitionTransmission = { clientId: ref.clientId, rpc: { async call(method, args) {
       if (method !== "torrent-get" || !Array.isArray(args?.ids) || !args.ids.includes(ref.nativeId)) return { torrents: [] };
@@ -200,7 +199,7 @@ if (process.env.TV_FIXTURE) {
       message: null, observedAt: new Date().toISOString() });
     advanceTvFixture = gib => { downloadedGiB = gib; };
   }
-  const acquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), native.requestId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: native.requestId, reason: "initial" }).primary!), { status: "succeeded" }).acquisition;
   const probe = { format: { duration: "1440" }, streams: [
     { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, color_transfer: "bt709" },
     { codec_type: "audio", tags: { language: "jpn" } },

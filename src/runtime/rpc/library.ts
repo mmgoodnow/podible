@@ -270,7 +270,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
         admit: (media, options) => admitBookFormats({ admit }, bookId, media, {
           oneShot: options.oneShot, forceAgent: options.forceAgent, priorFailure: options.priorFailure,
           rejectedUrls, rejectedGuids: options.rejectedGuids, rejectedInfoHashes: options.rejectedInfoHashes,
-        }),
+        }, "attempt"),
       },
       present: result => ({ ...result, rejectedUrls }),
     })),

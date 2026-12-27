@@ -7,7 +7,7 @@ import { initializeApplication } from "../../src/db";
 import { testStores, type TestStores } from "../fixtures/stores";
 import { downloadAddId, withRegistrationLock } from "../../src/media/torrent-use";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { commitRegistration } from "../../src/media/transfer-manager";
+import { settleRegistration } from "../../src/media/torrent-use";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 
 function fixture() {
@@ -17,14 +17,13 @@ function fixture() {
   const scope = { jobId: 1, runId: randomUUID(), stepName: "add", signal: new AbortController().signal };
   const users = () => repo.registrations.state(ref).users;
   const identity = { clientId: ref.clientId, nativeId: ref.infoHash };
-  function register(store: TestStores, sibling: number, add?: () => Promise<never>) {
-    return commitRegistration(forRegistration(store), {
-      identity, operationId: downloadAddId(ref, "TV", sibling, "sample"),
-      mode: "download", location: { rootId: "tv", relativePath: "sample" }, metainfo: () => metainfo,
-      prior: add ? "fresh" : identity, requirePriorHold: true,
-      client: { id: ref.clientId, ensureAdded: add ?? (async () => { throw Error("Unexpected add"); }) },
-      assertActive() {}, bind() {},
-    });
+  async function register(store: TestStores, sibling: number, add?: () => Promise<never>) {
+    const operationId = downloadAddId(ref,"TV",sibling,"sample");
+    if (add) {
+      store.jobs.transaction(() => store.registrations.admit(ref,operationId));
+      return add();
+    }
+    return settleRegistration(forRegistration(store),ref,identity,{operationId,requirePriorHold:true,bind() {}});
   }
   return { db, repo, ref, scope, users, register };
 }

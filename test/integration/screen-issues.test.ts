@@ -1,5 +1,3 @@
-import { forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -36,13 +34,13 @@ async function runUntil(runtime: Awaited<ReturnType<typeof startRuntime>>, condi
 
 function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequestResult) {
   const { targetId, requestId, episodeIds } = request;
-  const { acquisition } = queueTvAcquisition(forTvAdmission(s.repo), requestId, "initial", episodeIds);
+  const { acquisition } = s.repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: episodeIds }).primary!;
   const claim = s.repo.operations.claim("tv_acquire", { leaseMs: 30_000, concurrency: 1 })!;
   const files = episodeIds.map(episode => ({
     id: "file-" + episode, relativePath: "private/" + episode + ".mkv", sizeBytes: 5, probe: {}, episodeIds: [episode],
   }));
-  const version = s.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files);
-  s.repo.tv.finishAcquisition(acquisition.id);
+  const version = s.repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, files);
+  s.repo.tv.finishAcquisition(acquisition.key!);
   s.repo.operations.advance(claim, () => ({ to: "done" }));
   return (episode: number) => s.repo.jobs.transaction(() => {
     const revision = s.repo.tv.target(targetId)!.revision;

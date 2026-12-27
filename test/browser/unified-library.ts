@@ -1,5 +1,4 @@
-import { forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import assert from "node:assert/strict";
@@ -44,13 +43,13 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
       ...entry, key: `tvdb:${800 + index}`, tvdbId: 800 + index, tmdbId: 800 + index, title,
       posterUrl: `${art}${index + 7}.svg`,
     }, policy, [1]);
-    const acquisition = queueTvAcquisition(forTvAdmission(repo), requested.requestId, "initial").acquisition;
+    const acquisition = repo.jobs.admit({ kind: "tv", requestId: requested.requestId, reason: "initial" }).primary!.acquisition;
     const id = randomUUID();
-    const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
+    const version = repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
     repo.tv.stagePublication(requested.targetId, version, 0);
     repo.tv.promotePublication(requested.targetId, version, 0, {verified:["tv:"+requested.targetId+":"+requested.episodeIds[0]!]});
     repo.tv.clearPublication(requested.targetId, version);
-    repo.tv.finishAcquisition(acquisition.id);
+    repo.tv.finishAcquisition(acquisition.key!);
     repo.tv.event(requested.targetId, null, `tv-published:${requested.targetId}:${version}`, "available", "Episode identity and file paths verified in Plex");
   }
   repo.tv.requestSeasons(reader.id, { ...fixtureTvEntry(), key: "tvdb:900", tvdbId: 900, tmdbId: 900, title: "The Next Chapter" }, policy, [2]);

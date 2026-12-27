@@ -1,4 +1,4 @@
-import { forCreateOrphanRetirementFence, forRegisterBookDownload, forSettingsRead } from "../fixtures/inputs";
+import { forCreateOrphanRetirementFence, forSettingsRead } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -8,7 +8,9 @@ import path from "node:path";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { registerBookDownload } from "../fixtures/register-book";
+import { bookFiles } from "../fixtures/book-transfer";
+import { forRegistration } from "../fixtures/inputs";
+import { reservedAddId, settleRegistration, withRegistrationLock } from "../../src/media/torrent-use";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
 import { createOrphanRetirementFence } from "../../src/media/torrent-retirement-admission";
@@ -24,12 +26,25 @@ async function producerFixture() {
   const metainfo = bencode.encode({ info: { name: "book.mp3", length: 4, "piece length": 16384, pieces: Buffer.alloc(20) } });
   const states = () => (db.query("SELECT value_json FROM lifecycle_admissions").all() as { value_json: string }[])
     .map(row => JSON.parse(row.value_json));
-  const add = (id: number, runId = randomUUID()) => withExecutionEffects(
-    { jobId: id, runId, stepName: "register", signal: new AbortController().signal },
-    () => registerBookDownload(forRegisterBookDownload(repo), settings, id, metainfo, { bookTorrentClient: client }, binding => binding, "audio"),
+  const {binding,ref,location} = await bookFiles(repo,root,book.id,metainfo,client);
+  const key = {clientId:client.id,infoHash:ref.nativeId};
+  // The historical registration journal still guards retirement for
+  // imported transfers. Drive each operation explicitly in these tests.
+  const hold = (runId:string, first:boolean) => withExecutionEffects(
+    { jobId: book.id, runId, stepName: "register", signal: new AbortController().signal },
+    () => withRegistrationLock(key,async () => {
+      const operationId = reservedAddId(key,"book-add:audio");
+      const token = repo.jobs.transaction(() => repo.registrations.admit(key,operationId));
+      if (first) await client.ensureAdded({metainfo,location});
+      const observed = await client.inspect(ref);
+      settleRegistration(forRegistration(repo),key,observed.ref,{token,operationId,bind() {}});
+      return binding;
+    }),
   );
+  const add = (runId:string = randomUUID()) => hold(runId,true);
+  const observe = (runId:string = randomUUID()) => hold(runId,false);
   const fence = createOrphanRetirementFence(forCreateOrphanRetirementFence(repo), { globalMaintenanceHeld: () => true, readIdentityDigest: () => "a".repeat(64) });
-  return { repo, book, client, settings, states, add, fence,
+  return { repo, book, client, settings, states, add, observe, fence,
     binding: (hash: string) => stewardshipBinding(forSettingsRead(repo), "books", { ...repo.bookTorrents.get(hash)! }, client.id)!,
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
@@ -39,7 +54,7 @@ test("a lost add reply keeps retirement blocked even after another run observes 
   try {
     s.client.beforeAdd = () => expect(s.states()[0]!.users).toHaveLength(1);
     s.client.failAddReplyOnce = true;
-    await expect(s.add(s.book.id)).rejects.toThrow("Lost add acknowledgment");
+    await expect(s.add()).rejects.toThrow("Lost add acknowledgment");
     expect(s.states()[0]!.users).toHaveLength(1);
     const ambiguous = structuredClone(s.states()[0]!.users[0]);
     s.client.beforeAdd = () => { throw new Error("Repeated add after lost reply"); };
@@ -53,7 +68,7 @@ test("a lost add reply keeps retirement blocked even after another run observes 
       expect(new Set(users.map((user: { operationId: string }) => user.operationId)).size).toBe(2);
       return inspect(ref);
     };
-    const row = await s.add(s.book.id);
+    const row = await s.observe();
     expect(observed).toBe(true);
     expect(s.states()[0]!.users).toEqual([ambiguous]);
     expect(s.states()[0]!.useRevision).toBeGreaterThan(1);
@@ -72,7 +87,7 @@ test("the original run reconciles a lost add reply without another add or early 
   try {
     const run = randomUUID();
     s.client.failAddReplyOnce = true;
-    await expect(s.add(s.book.id, run)).rejects.toThrow("Lost add acknowledgment");
+    await expect(s.add(run)).rejects.toThrow("Lost add acknowledgment");
     const users = s.states()[0]!.users;
     expect(users).toHaveLength(1);
     s.client.beforeAdd = () => { throw new Error("Repeated add during recovery"); };
@@ -83,7 +98,7 @@ test("the original run reconciles a lost add reply without another add or early 
       observations.push(ref.nativeId);
       return inspect(ref);
     };
-    const row = await s.add(s.book.id, run);
+    const row = await s.observe(run);
     expect(observations).toContain(row.info_hash);
     expect(s.states()[0]!.users).toEqual([]);
     expect(s.client.adds).toEqual([row.info_hash]);
@@ -107,11 +122,11 @@ test("same-book registrations serialize and block retirement after deletion unti
       return original(input);
     };
     const runA = randomUUID(), runB = randomUUID();
-    const a = s.add(s.book.id, runA);
+    const a = s.add(runA);
     pending.push(a);
     await Promise.race([enteredA.promise, a]);
     const [userA] = s.states()[0]!.users;
-    const b = s.add(s.book.id, runB);
+    const b = s.observe(runB);
     pending.push(b);
     // Preparation may yield before joining the lock. Keep A blocked until B queues.
     const deadline = performance.now() + 1000;
@@ -139,12 +154,12 @@ test("same-book registrations serialize and block retirement after deletion unti
     const after = s.fence.inspect(binding), operation = randomUUID();
     expect(after).toMatchObject({ completeInventory: true, domainBindings: 0, activeConsumers: 0 });
     const claim = s.fence.claim(binding, operation, after);
-    const next = s.repo.catalog.createBook({ title: "New demand", author: "Fixture" });
-    await expect(s.add(next.id)).rejects.toThrow(/retir/i);
+    s.repo.catalog.createBook({ title: "New demand", author: "Fixture" });
+    await expect(s.observe()).rejects.toThrow(/retir/i);
     expect(() => s.repo.settings.updateSettings(s.settings)).toThrow("unresolved");
     s.fence.finish(binding, operation, claim, "retired");
     s.repo.settings.updateSettings(s.settings);
-    await expect(s.add(next.id)).rejects.toThrow(/retir/i);
+    await expect(s.observe()).rejects.toThrow(/retir/i);
     expect(adds).toBe(1);
     expect(s.client.resumes).toEqual([]);
     expect(s.client.adds).toHaveLength(1);

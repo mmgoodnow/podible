@@ -1,5 +1,6 @@
+import { storedTvAttempt } from "../fixtures/jobs";
 import {
-  forJobCreation, forRefreshFeedOffer, forScreenWithdrawal, forStateRead, forTvAdmission,
+  forJobCreation, forRefreshFeedOffer, forScreenWithdrawal, forStateRead,
 } from "../fixtures/inputs";
 import { expireCurrentLease, feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -14,7 +15,6 @@ import { testStores } from "../fixtures/stores";
 import { ReleaseIndexerError, type ReleaseOffer } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
 import type { TvFeedMatcher } from "../../src/tv/feed";
-import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-input";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
 import { appSettingsSchema } from "../../src/rpc/schemas";
@@ -91,7 +91,7 @@ async function waitOnBusyTarget(f: Fixture) {
   };
 }
 function publish(f: Fixture, episodeIds: number[]) {
-  const a = queueTvAcquisition(forTvAdmission(f.repo), f.requested.requestId, "initial").acquisition;
+  const a = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.requested.requestId, reason: "initial" }).primary!).acquisition;
   const versionId = f.repo.tv.recordVersion(a.id, { identityVerified: true, source: "web" }, [{ id: `content-${a.id}`,
     relativePath: `files/${a.id}.mkv`, sizeBytes: 42, probe: { streams: [] }, episodeIds }]);
   const revision = f.repo.tv.target(f.requested.targetId)!.revision;
@@ -206,7 +206,7 @@ test("RSS allocates a shared episode once and keeps it for the remaining viewer"
   expect(f.receipts()).toHaveLength(2);
   const other = job.request_id === second.requestId ? f.requested.requestId : second.requestId;
   withdrawTvRequest(forScreenWithdrawal(f.repo),job.request_id!);
-  expect(queueTvSeasons(forTvAdmission(f.repo),other)).toMatchObject([{shared:true,acquisition:{id:job.id}}]);
+  expect(f.repo.jobs.admit({ kind: "tv", requestId: other, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(f.repo, row))).toMatchObject([{shared:true,acquisition:{id:job.id}}]);
   expect(f.repo.jobs.getJobStatus(job.job_id!)).toBe("queued");
   withdrawTvRequest(forScreenWithdrawal(f.repo),other);
   expect(f.repo.jobs.getJobStatus(job.job_id!)).toBe("cancelled");
@@ -214,12 +214,12 @@ test("RSS allocates a shared episode once and keeps it for the remaining viewer"
 
 test("a partial overlap defers a whole RSS receipt until both episodes can be considered", () => fixture(async f => {
   const both = f.repo.tv.request(f.users[1]!.id,f.input,f.settings.movies.qualityPolicy,["tvdb:101","tvdb:102"]);
-  const first = queueTvAcquisition(forTvAdmission(f.repo),f.requested.requestId,"initial",[both.episodeIds[0]!]).acquisition;
+  const first = f.repo.jobs.admit({ kind: "tv", requestId: f.requested.requestId, reason: "initial", episodes: [both.episodeIds[0]!] }).primary!.acquisition;
   const resume = await waitOnBusyTarget(f);
   expect(f.acquisitions()).toHaveLength(1);
-  f.repo.tv.finishAcquisition(first.id);
+  f.repo.tv.finishAcquisition(first.key!);
   await resume();
-  const dispatched = f.acquisitions().filter(a => a.id !== first.id);
+  const dispatched = f.acquisitions().filter(a => a.id !== first.key!);
   const items = dispatched.flatMap(a => JSON.parse(a.decision_json!).feedEvidence.requestedEpisodeIds);
   expect(items.sort()).toEqual([...both.episodeIds].sort());
   expect(f.receipts()).toHaveLength(2);
@@ -421,9 +421,9 @@ test("receipt insertion failure rolls back acquisition, immutable evidence, job 
 }));
 
 test("busy targets defer without receipts, then dispatch after durable waiting", () => fixture(async f => {
-  const active = queueTvAcquisition(forTvAdmission(f.repo), f.requested.requestId).acquisition;
+  const active = f.repo.jobs.admit({ kind: "tv", requestId: f.requested.requestId, reason: "initial" }).primary!.acquisition;
   const resume = await waitOnBusyTarget(f);
-  f.repo.tv.finishAcquisition(active.id);
+  f.repo.tv.finishAcquisition(active.key!);
   await resume();
   expect(f.acquisitions()).toHaveLength(2);
   expect(f.receipts()).toHaveLength(2);
@@ -462,7 +462,7 @@ test("feed dispatch reaches later seasons and batches before consuming receipts"
   expect(f.receipts()).toHaveLength(4);
   await feedTask(f.ctx,job,f.matches);
   expect(scopes()).toHaveLength(3);
-  expect(queueTvSeasons(forTvAdmission(f.repo),request.requestId).every(q => q.shared)).toBe(true);
+  expect(f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).all.every(q => q.shared)).toBe(true);
 }));
 
 for (const manualFirst of [false, true]) {
@@ -475,12 +475,12 @@ for (const manualFirst of [false, true]) {
       numbering: [{ ...template.numbering[0]!, season: i < 64 ? 1 : 2, episode: i < 64 ? i + 1 : 1 }] }));
     const request = f.repo.tv.request(f.users[0]!.id, entry, f.settings.movies.qualityPolicy, entry.episodes.map(ep => ep.key));
     const scope = (a: { decision_json: string | null }) => JSON.parse(a.decision_json!).batchEpisodeIds as number[];
-    if (manualFirst) queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "recovery", [request.episodeIds[64]!]);
+    if (manualFirst) f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: [request.episodeIds[64]!] });
     await feedTask(f.ctx, f.job(f.ingest(release("S01E02"),release("S01"))), f.matches);
     const rss = f.repo.tv.acquisitions(request.targetId).find(a => JSON.parse(a.decision_json!).feedOffers)!;
     expect(scope(rss)).toEqual(request.episodeIds.slice(0, 64));
     expect(f.receipts()).toHaveLength(2);
-    const manual = queueTvSeasons(forTvAdmission(f.repo), request.requestId, "recovery");
+    const manual = f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", seasons: true }).all.map(row => storedTvAttempt(f.repo, row));
     expect(manual.find(work => work.acquisition.id === rss.id)?.shared).toBe(true);
     const other = manual.find(work => work.acquisition.id !== rss.id)!;
     expect(scope(other.acquisition)).toEqual(request.episodeIds.slice(64));

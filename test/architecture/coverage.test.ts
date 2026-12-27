@@ -1,4 +1,4 @@
-import { forBookAdmission, forQueueBookSelection, forTvAdmission } from "../fixtures/inputs";
+import { forBookAdmission, forQueueBookSelection } from "../fixtures/inputs";
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { join, resolve } from "node:path";
@@ -10,7 +10,6 @@ import { itemsRouter } from "../../src/rpc/items-router";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import type { DownloadLocation, TorrentSnapshot } from "../../src/media/torrent-client";
 import type { WorkerHost } from "../fixtures/native-worker";
 import { addEdition, fixture } from "../fixtures/pressure";
@@ -359,7 +358,7 @@ test("TV pack"+partial,async()=>{
   expect(f.repo.tv.missingEpisodes(requestId).map(ep=>ep.key)).toEqual([keys[1]!]);
   const retained = f.db.query("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active'").values();
   const second = tv.addRelease("second",[keys[1]!]);
-  queueTvSeasons(forTvAdmission(f.repo),requestId);
+  f.repo.jobs.admit({ kind: "tv", requestId, reason: "initial", seasons: true });
   await until(f,services,()=>active(f).length===2);
   expect(f.repo.tv.activeEpisodes(targetId)).toHaveLength(2);
   expect(await visible()).toMatchObject({requestedEpisodes:2,availableEpisodes:2});

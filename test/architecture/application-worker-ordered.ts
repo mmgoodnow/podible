@@ -1,9 +1,10 @@
 import { itemCommand } from "@podible/application/item-command";
 import { seedJobPayload } from "@podible/application/reuse-command";
-import { reuseDigest } from "@podible/application/reuse-digest";
-import { expect } from "bun:test";
+import { seedCommandHash } from "../../src/media/cross-seed-state";
+import { expect, spyOn } from "bun:test";
 import { join } from "node:path";
-import { executeSeed } from "../../src/media/seed-execution";
+import * as effects from "../../src/worker/lifecycle/effects";
+import { tickJob } from "../fixtures/native-worker";
 import { readAcquisition } from "../../src/worker/acquisition";
 import { orderedRequest } from "../../src/worker/ordered-input";
 import { orderedCandidates } from "../../src/worker/ordered-selection";
@@ -96,32 +97,21 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
     jobId: job.id, origin: "acquisition-search",
     command: { grant: { requestId, userId: user.id, workId, version }, offer: { transfer } },
   });
-  await sweep.run(f, {
-    kind: "torrent_reuse", id: job.id, operation: executeSeed,
-    input: { stage: "plan", state: null, key: "release:mirror-a", hash: mirrorHash, commandHash: receipt.commandHash, transfer },
-    grants: {
-      ...methods("active", "configuration", "clientId"),
-      live: {
-        ...methods("current", "saved", "blocked", "layout", "outcome", "incompatible", "torrent", "controls", "observe", "record"),
-        pollMs: undefined, maxPolls: undefined,
-        planning: methods("supported", "optimistic", "prefiltered", "approved", "inUse", "excluded", "claimed",
-          "fetch", "candidate", "qualify", "stage", "register", "deferProvider", "deferRegistration", "registration"),
-      },
-    },
-    inspect(d, check, hostile) {
-      if (!("live" in d) || !d.live) throw Error("Missing live reuse");
-      const { live } = d;
-      const { planning } = live;
-      if (!planning?.approved) throw Error("Missing reuse approval");
-      check(d.configuration(), reuseDigest(storage), "reuse storage identity");
-      check(Reflect.apply(live.current, { workId: "other" }, ["other"]), [file], "approved source files");
-      check(live.saved(), null, "prior registration");
-      check(live.outcome(), undefined, "prior outcome");
-      check(planning.approved(), true, "approved mirror");
-      check(planning.claimed(transfer), false, "mirror availability");
-      if (hostile) expect(() => live.controls()).toThrow("Seed registration changed");
-    },
+  // Only a committed, read-only add may register the approved mirror.
+  // Until the worker supports that operation this probe must stay red.
+  expect(receipt.commandHash).toBe(seedCommandHash(receipt.command));
+  using dispatched = spyOn(effects, "execute");
+  await tickJob(host, job.id);
+  const adds = dispatched.mock.calls.flatMap(([action, session]) =>
+    action.kind === "add" ? [{ action, intent: session.last?.effects[0] }] : []);
+  expect(adds).toHaveLength(1);
+  const { action, intent } = adds[0]!;
+  expect(intent?.action).toEqual(action);
+  expect(action).toMatchObject({
+    release: "release:mirror-a", expected: { revision: mirrorHash }, placement: { client: transfer.clientId },
+    access: { kind: "read-only", existing: [{ index: 0, file: file.id, revision: expect.any(String) }] },
   });
+  expect(repo.crossSeed.seedReceipt(operationId)?.commandHash).toBe(receipt.commandHash);
   expect(searches).toBe(1);
   expect(clients.registrations).toEqual(["original", "mirror-a"]);
   expect(clients.records.get(transfer.id)).toMatchObject({ seedOnly: true, state: "seeding" });

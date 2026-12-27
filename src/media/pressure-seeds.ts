@@ -2,7 +2,7 @@ import {lstatSync,realpathSync} from "node:fs";
 import path from "node:path";
 import type {ItemServices} from "./item-family";
 import {readCanonicalDownload} from "./canonical-download";
-import {downloadDirectory} from "./transfer-manager";
+import {downloadDirectory} from "./storage-paths";
 import {retentionDigest} from "./retention-filesystem";
 import {completeDaemonRecord} from "./torrent-retirement-transmission";
 import {retirementDigest} from "./torrent-retirement-evidence";

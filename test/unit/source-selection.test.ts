@@ -101,3 +101,43 @@ test("item indexes refer to the screened batch and cannot restore an excluded pa
   expect(rank(0)).toEqual([rows[1]]);
   expect(()=>rank(1)).toThrow("unreviewed release group");
 });
+
+test("stalled packs split distinct groups of only still missing requested episodes", () => {
+  const history = new CandidateHistory([{ offer: new RejectedRelease("stalled", "pack", "hash"), action: "next" }]);
+  const missing = new Set([1, 2, 3, 4, 5]);
+  expect(history.splitAfterStall("splittable", [], missing)).toBeUndefined();
+  expect(history.splitAfterStall("splittable", [1, 2], missing)?.groups).toEqual([[1], [2]]);
+  expect(history.splitAfterStall("splittable", [1, 2, 3, 4, 5], missing)?.groups).toEqual([[1, 2, 3], [4, 5]]);
+  expect(history.splitAfterStall("splittable", [3, 4], new Set([1, 4]))).toBeUndefined();
+  expect(history.splitAfterStall("splittable", [2, 3, 4, 5], new Set([1, 2, 4, 5]))?.groups).toEqual([[2, 4], [5]]);
+});
+
+test("replaying a rejected choice keeps its original decision and leaves the next search intact", () => {
+  const release = new RejectedRelease("stalled","manual","ABC");
+  const history = new CandidateHistory([{offer:release,action:"stop"}]);
+  expect(history.record(release,"next",() => { throw Error("Overwrote the saved choice"); })).toBe("stop");
+  expect(history.entries).toEqual([release]);
+});
+
+test("prior exclusions do not manufacture failures and only one independent split is allowed", () => {
+  const history = new CandidateHistory([]);
+  history.exclude(["prior"],["ABC"]);
+  const items = ["first","second"];
+  const missing = new Set(items);
+  expect(history.excludes("alias","abc")).toBe(true);
+  expect(history.downloadFailed("prior")).toBe(false);
+  expect(history.splitAfterStall("splittable",items,missing)).toBeUndefined();
+  const stall = new RejectedRelease("stalled","current","DEF");
+  history.record(stall,"next");
+  history.record(stall,"next");
+  expect(history.excludedTransfers).toEqual(["abc","def"]);
+  expect(history.downloadFailed("current")).toBe(true);
+  expect(history.downloadFailed("prior")).toBe(false);
+  for (const scope of ["fixed","already-split"] as const)
+    expect(history.splitAfterStall(scope,items,missing)).toBeUndefined();
+  expect(history.splitAfterStall("splittable",items,missing)).toEqual({
+    stalled:[{key:"current",hash:"def"}],groups:[["first"],["second"]],
+  });
+  history.record(new RejectedRelease("capacity","alternate","GHI"),"next");
+  expect(history.splitAfterStall("splittable",items,missing)).toBeUndefined();
+});

@@ -34,8 +34,9 @@ const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|consolida
 const familyLiteral = /^["'`](?:book|movie|tv|audio|audiobook|ebook|mp3|m4b|epub|pdf|season|season-pack|episode|1080p|720p|tvdb:aired)["'`]$/i;
 const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
 const retiredBookWorkflow = /\b(?:assessBookUpgrade|assessBookQuality|bookQualityAssessmentSchema|reviewBookCandidate|stageBookUpgrade|finalizeBookUpgrade|currentBookQualityBaseline|planSnatchGroup|bookAutomaticUpgradeAllowed|chooseBookPublications|selectPreferredAudioManifestation)\b/;
-// Retired worker implementations must stay off the production graph.
-const isolated = /^src\/worker\/(?:provider-step|publication-wait|video-maintenance|media-completion)\.ts$/;
+// Keep retired orchestration off the production graph, including relocated entry points.
+const retiredWorkflow = /\b(?:stageInitialBook|stageBookRepair|finalizeBookPublication|queueTvAcquisition|queueTvSeasons|queueTvPackFallback|registerLibraryDownload|inspectPinnedDownload|submitDownloads|executeSeed)\b/;
+const isolated = /^src\/(?:worker\/(?:provider-step|publication-wait|video-maintenance|media-completion)|library\/quality-state|tv\/acquisition-input|media\/(?:transfer-manager|seed-execution))\.ts$/;
 
 // The existing graph includes type imports, re-exports and resolved relative
 // paths. No helper, even an apparently innocuous barrel, can widen the
@@ -65,7 +66,9 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     if (file !== journal && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:events|deliveries|terms|readings)\b/i.test(source))
       errors.push(file + " writes the engine journal");
     if (source.includes("lifecycle_engine_feed_decisions")) errors.push(file + " uses the separate feed journal");
-    if (isolated.test(file)) errors.push("Retired worker " + file);
+    if (isolated.test(file)) errors.push("Retired workflow " + file);
+    if (retiredWorkflow.test(source) && !file.endsWith(".sql"))
+      reject(file, retiredWorkflow, "uses a retired workflow");
     if (file === "src/library/quality-agent.ts") errors.push("Retired book reviewer " + file);
     if (retiredBookWorkflow.test(source) && !file.endsWith(".sql"))
       reject(file, retiredBookWorkflow, "uses the retired book upgrade workflow");
@@ -167,7 +170,15 @@ export function checkDiscoveryControls() {
     [host, 'export const owner = input.jobId'],
     [invoker, 'dispatchLifecycle(db, job)'],
     ["src/library/quality-agent.ts", "export function review() {}"],
-    ["src/library/quality-state.ts", "export function finalizeBookUpgrade() {}"],
+    ["src/library/quality-state.ts", ""],
+    ["src/tv/acquisition-input.ts", ""],
+    ["src/media/transfer-manager.ts", ""],
+    ["src/media/seed-execution.ts", ""],
+    ["src/library/relocated.ts", "export function finalizeBookUpgrade() {}"],
+    ["src/library/relocated.ts", "export function finalizeBookPublication() {}"],
+    ["src/tv/relocated.ts", "export function queueTvSeasons() {}"],
+    ["src/media/relocated.ts", "export function registerLibraryDownload() {}"],
+    ["src/media/relocated.ts", "export function executeSeed() {}"],
     ["src/db/lifecycle/book-versions.ts", "export const winner = chooseBookPublications(db, id)"],
     ["src/runtime/persistence/engine-book-output.ts", "if (assessCompatibleUpgrade(copy)) publish(copy)"],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],

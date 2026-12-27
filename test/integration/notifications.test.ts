@@ -1,5 +1,5 @@
-import { forMovieAdmission, forRequestTvSelection, forTvAdmission } from "../fixtures/inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { storedTvAttempt } from "../fixtures/jobs";
+import { forMovieAdmission, forRequestTvSelection } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import path from "node:path";
@@ -197,7 +197,7 @@ test("TV notices match exact episode membership, keep remaining watches, and nev
     const three = repo.tv.requestNativeSelection(laterOwner.id, show, policy, [2], [], [later]);
     const roots = tvRoots(f.root, "/plex/tv");
     const prepare = async (request: typeof one) => {
-      const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds).acquisition;
+      const acquisition = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: request.episodeIds }).primary!).acquisition;
       const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...await f.file(), episodeIds: request.episodeIds }]);
       repo.tv.finishAcquisition(acquisition.id);
       return { repo: repo.tv, roots, targetId: request.targetId, versionId, library: verified };
@@ -237,9 +237,9 @@ test("a TV publication batches notice and watch statements across recipients and
     repo.tv.requestNativeSelection(later.id, show, policy, [2], [], [future]);
     for (const watcher of watchers) expect(repo.notifications.setWatch(watcher.id, title, true)).toBe("watching");
 
-    const acquisition = queueTvAcquisition(forTvAdmission(repo), request.requestId, "initial", request.episodeIds).acquisition;
+    const acquisition = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: request.episodeIds }).primary!.acquisition;
     const files = await Promise.all(request.episodeIds.map(async id => ({ ...await f.file(), episodeIds: [id] })));
-    const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files);
+    const versionId = repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, files);
     const query = spyOn(f.db, "query");
     try {
       await publishTvVersion({ repo: repo.tv, roots: tvRoots(f.root, "/plex/tv"), targetId: request.targetId, versionId, library: verified });

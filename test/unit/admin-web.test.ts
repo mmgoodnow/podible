@@ -1,8 +1,7 @@
 import {
-  forMovieAdmission, forMovieRequestView, forStateWrite, forTorrentCache, forTvAdmission,
+  forMovieAdmission, forMovieRequestView, forStateWrite, forTorrentCache,
 } from "../fixtures/inputs";
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { manualSnatch } from "../fixtures/snatch";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -10,7 +9,7 @@ import { bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { AdminWebOps } from "../../src/rpc/admin-web-router";
-import { setJob } from "../fixtures/jobs";
+import { storedTvAttempt, setJob } from "../fixtures/jobs";
 import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -576,7 +575,7 @@ describe("operational facts from the execution authority", () => {
       const request = f.repo.tv.request(f.user.id, { key: `tvdb:${n}`, tvdbId: n, tmdbId: null, title: `Series ${n}`, aliases: [], year: 2020, anime: false,
         episodes: [{ key: `tvdb:${n}01`, title: "Episode", airDate: date, runtimeMinutes: 30,
           numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null }] }], relations: [] }, {}, [`tvdb:${n}01`]);
-      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial");
+      const { acquisition } = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!);
       f.setLifecycle(acquisition.job_id!, { status: n === 301 ? "running" : "succeeded" });
       if (n === 301) currentEntryId = request.entryId;
       if (n === 302) f.repo.tv.finishAcquisition(acquisition.id);
@@ -600,7 +599,7 @@ describe("operational facts from the execution authority", () => {
     const request = f.repo.tv.request(f.user.id, input, {}, input.episodes.map(ep => ep.key));
     const members = f.repo.tv.requestedEpisodes(request.requestId);
     const batches = members.map(ep => {
-      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial", [ep.id]);
+      const { acquisition } = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: [ep.id] }).primary!);
       f.setLifecycle(acquisition.job_id!, { status: "queued", next_run_at: new Date(NOW + 30000).toISOString() });
       return acquisition;
     });
@@ -634,7 +633,7 @@ describe("operational facts from the execution authority", () => {
         numbering: [{ scheme: "tvdb:aired", season: 1, episode, absolute: null }] }));
       const request = f.repo.tv.request(owner ? f.user.id : foreign.id, { key: `tvdb:${number}`, tvdbId: number, tmdbId: null,
         title: `Activity TV ${number}`, aliases: [], year: 2020, anime: false, episodes, relations: [] }, {}, episodes.map(episode => episode.key));
-      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial");
+      const { acquisition } = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!);
       f.setLifecycle(acquisition.job_id!, { status: "running" });
       if (published) {
         const fileId = randomUUID();
@@ -675,7 +674,7 @@ describe("operational facts from the execution authority", () => {
       }));
       const request = f.repo.tv.request(f.user.id, { key: `tvdb:${n}`, tvdbId: n, tmdbId: null,
         title: `Activity TV ${n}`, aliases: [], year: 2020, anime: false, episodes, relations: [] }, {}, episodes.map(ep => ep.key));
-      const { acquisition } = queueTvAcquisition(forTvAdmission(f.repo), request.requestId, "initial", request.episodeIds);
+      const { acquisition } = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: request.episodeIds }).primary!);
       f.setLifecycle(acquisition.job_id!, { status: "running" });
     };
     const measure = async () => {

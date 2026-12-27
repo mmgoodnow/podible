@@ -7,7 +7,7 @@ import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import type { TorrentRecordsRepo } from "../db/torrent-records";
 import { assertSeedMembers, verifySeedLayout } from "./seed-layout-evidence";
-import { downloadDirectory } from "./transfer-manager";
+import { downloadDirectory } from "./storage-paths";
 import { readCanonicalDownload, finalizedCanonicalObject } from "./canonical-download";
 import { inspectDownloadMembers } from "./download-members";
 import { validateDaemonBinding, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";

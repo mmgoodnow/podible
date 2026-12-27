@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
-import { bookManualSelectionKey } from "../../src/library/quality-state";
+import { bookManualSelectionKey } from "../../src/library/quality-intent";
 import { IndexerGateway } from "../../src/media/indexer-gateway";
 import type { MediaType } from "../../src/app-types";
 import { AUTOBRR_ID_PREFIX } from "../../src/media/autobrr";

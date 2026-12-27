@@ -1,6 +1,5 @@
-import { forMovieAdmission, forTorrentStewardship, forTvAdmission } from "./inputs";
-import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { admittedJob } from "./jobs";
+import { forMovieAdmission, forTorrentStewardship } from "./inputs";
+import { storedTvAttempt, admittedJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -49,7 +48,7 @@ repo.movies.bindDownload(movieAcquisition.id, { clientId, nativeId: "a".repeat(4
 const movieDirectory = path.join(settings.movies.managedRoot, "downloads", "movie"); await fs.mkdir(movieDirectory, { recursive: true });
 rows.push(daemonRow("a".repeat(40), movieDirectory, "Movies", { error: 3 }));
 const tv = repo.tv.requestSeasons(member.id, { ...fixtureTvEntry(), title: "Northern Lights" }, settings.movies.qualityPolicy, [1]);
-const tvAcquisition = admittedJob(repo.jobs, queueTvAcquisition(forTvAdmission(repo), tv.requestId, "initial"), { status: "succeeded" }).acquisition;
+const tvAcquisition = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial" }).primary!), { status: "succeeded" }).acquisition;
 repo.tv.bindDownload(tvAcquisition.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "tv", relativePath: "tv" }, "fixture");
 const tvDirectory = path.join(settings.tv.managedRoot, "downloads", "tv"); await fs.mkdir(tvDirectory, { recursive: true });
 rows.push(daemonRow("b".repeat(40), tvDirectory, "TV"));
