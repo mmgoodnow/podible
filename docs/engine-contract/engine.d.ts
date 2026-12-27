@@ -138,7 +138,9 @@ export type Action =
   | { kind: "reconcile", original: Id, placement: Placement }
   | { kind: "observe-transfer" | "stop-transfer" | "remove-registration", transfer: Id }
   | { kind: "inspect", release: Id, expected?: FileKey, transfer?: Id }
-  | { kind: "publish" | "check-publication" | "hide", version: Id, destination: Id, bindings: Some<Binding> }
+  | { kind: "publish" | "check-publication", version: Id, destination: Id, bindings: Some<Binding>,
+      handoff?: { items: Some<Id>, remainingItems: Some<Id> } }
+  | { kind: "hide", version: Id, destination: Id, bindings: Some<Binding> }
   | { kind: "notify", notice: Notice }
   | { kind: "measure", device: Id }
   | { kind: "unlink", file: File }

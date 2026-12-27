@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { emptySlice, step } from "@podible/engine/step";
+import { defaultVideoQualityPolicy, videoReadingProfile, type VideoQualityPolicy } from "@podible/video/quality";
 import { defaultPolicy } from "../../src/media/lifecycle-policy";
 import type { Basis, Catalog, FileEntry, FileInput, Listing, ListingInput, Terms } from "../../packages/engine/values/evidence";
 import { registrationFor, registrations } from "../../src/worker/lifecycle/readers";
@@ -193,13 +194,15 @@ for (const [format, label, quality1, quality2] of [
     expect([...forward.results]).toEqual([...listings(b, a).results].reverse());
     const ids = format === "tv" ? ["item-a", "item-b"] : ["item-a"];
     expect(forward.results[0].prospects.map(p => p.item)).toEqual(ids);
-    expect(forward.results.map(r => r.prospects[0]?.quality)).toEqual([[[label, quality1]], [[label, quality2]]]);
+    const terms = (value: string): Terms => label === "resolution"
+      ? [[label, value], ["unlabeled-resolution", value]] : [[label, value]];
+    expect(forward.results.map(r => r.prospects[0]?.quality)).toEqual([terms(quality1), terms(quality2)]);
     for (const stage of ["declared", "observed"] as const) {
       const reading = format === "tv" ? files(stage, file("Orchard.S01E01.1080p.mkv", 7),
         file("Orchard.S01E02.1080p.mkv", 3))
         : files(stage, file("Orchard." + quality1 + (format === "movie" ? ".mkv" : ""), 7));
       expect(reading.bundles.map(b => b.item)).toEqual(ids);
-      expect(reading.bundles.map(b => b.quality)).toEqual(ids.map(() => [[label, quality1]]));
+      expect(reading.bundles.map(b => b.quality)).toEqual(ids.map(() => terms(quality1)));
       expect(reading.bundles.map(b => b.coverage.kind === "whole" && b.coverage.content[0].index))
         .toEqual(format === "tv" ? [7, 3] : [7]);
       expect(reading.conflicts).toEqual([]);
@@ -305,7 +308,8 @@ test("a shorter movie name within a shared title is not independent evidence", (
 
 // Exercise the actual reader and the same pre-acquisition decision as RSS.
 // Previous evidence comes from a separately read file, never the new title.
-function replacement(format: "audiobook" | "ebook", original: string, candidate: string, labels: Terms = []) {
+function replacement(format: "audiobook" | "ebook" | "movie" | "tv", original: string, candidate: string, labels: Terms = [],
+  policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const scope = catalog(format);
   const reg = registrationFor(format);
   const {files, listings} = fixture(format, scope);
@@ -317,7 +321,7 @@ function replacement(format: "audiobook" | "ebook", original: string, candidate:
   const decision = step({
     ...emptySlice([{scope:"catalog",id:scope.work,revision:scope.revision}]),
     catalog: { work:scope.work, revision:scope.revision, fields:reg.fields, items:scope.items, queries:[] },
-    policy: defaultPolicy(scope, reg),
+    policy: defaultPolicy(scope, reg, format === "movie" || format === "tv" ? videoReadingProfile(policy) : undefined),
     claims: [{item,owners:[]}],
     demands: [{id:"request",actor:"reader",generation:1,source:"direct",item,purpose:"library",state:"wanted"}],
     versions: [{id:"prior",item,status:"active",edition:prior.edition,quality:prior.quality,
@@ -377,4 +381,63 @@ test("an illustrated or layout-dependent PDF cannot be replaced on container pre
   }).bundles[0]!;
   expect(unmarked.edition).toContainEqual(["layoutFormat","pdf"]);
   expect(unmarked.observed).toEqual([]);
+});
+
+for (const format of ["movie", "tv"] as const) {
+  const stem = format === "movie" ? "Orchard 2024" : "Orchard S01E01";
+  test(format + " inherits release labels without inventing measurements or losing contradictions", () => {
+    const scope = catalog(format);
+    const reg = registrationFor(format);
+    const read = (title: string, path: string, labels: Terms = []) => reg.reader.readFiles({
+      key: { format, work: scope.work, catalog: scope.revision, schema: reg.schema,
+        reader: reg.readerVersion, kind: "files", stage: "observed", release: "A", revision: "1" },
+      listing: listing("A", title, labels), title, catalog: scope, neighbors: [],
+      files: [file(path, 7, [["resolution", "1080p"], ["probe-resolution", "1080p"]])],
+    });
+    const title = stem + " 1080p WEB-DL Director's Cut REPACK";
+    const bundle = read(title, stem + ".mkv").bundles[0]!;
+    expect(bundle.edition).toContainEqual(["cut", "director"]);
+    expect(bundle.quality).toContainEqual(["source", "web"]);
+    expect(bundle.quality).toContainEqual(["source-resolution", "web/1080p"]);
+    expect(bundle.quality).toContainEqual(["proper", "yes"]);
+    expect(bundle.quality).not.toContainEqual(["unlabeled-resolution", "1080p"]);
+    expect(bundle.observed).toEqual([["resolution", "1080p"], ["probe-resolution", "1080p"]]);
+    expect(bundle.cites).toContainEqual({ kind: "text", span: { text: { in: "release" }, start: 0, end: title.length } });
+    const structured = read(stem, stem + ".mkv", [["source", "web"]]).bundles[0]!;
+    expect(structured.quality).toContainEqual(["source", "web"]);
+    expect(structured.observed).not.toContainEqual(["source", "web"]);
+    expect(read(stem, stem + ".mkv", [["source", "unrecognized"]]).bundles).toEqual([]);
+    expect(structured.cites).toContainEqual({ kind: "label", listing: "A", field: "source" });
+    for (const conflict of ["Blu-Ray", "extended", "720p"]) {
+      const rejected = read(title, stem + "." + conflict + ".mkv");
+      expect(rejected.bundles).toEqual([]);
+      expect(rejected.conflicts[0]).toMatchObject({ reason: "contradictory-labels", indices: [7] });
+    }
+  });
+  test(format + " respects the saved tier order and cannot silently change cuts on upgrade", () => {
+    const low = stem + " WEB 720p.mkv";
+    const normal = stem + " 1080p";
+    expect(replacement(format, low, normal)).toEqual(["upgrade"]);
+    for (const resolution of [720, 1080] as const) {
+      const named = stem + " WEB " + resolution + "p";
+      const web = { source: "web", resolution } as const, unknown = { source: "unknown", resolution: 1080 } as const;
+      for (const preferWeb of [true, false]) {
+        const policy = { ...defaultVideoQualityPolicy, tiers: preferWeb ? [unknown, web] : [web, unknown] };
+        expect(replacement(format, normal + ".mkv", named, [], policy)).toEqual(preferWeb ? ["upgrade"] : []);
+        expect(replacement(format, named + ".mkv", normal, [], policy)).toEqual(preferWeb ? [] : ["upgrade"]);
+      }
+    }
+    expect(replacement(format, normal + ".mkv", stem + " WEB 1080p")).toEqual(["upgrade"]);
+    expect(replacement(format, stem + " WEB 1080p.mkv", normal)).toEqual([]);
+    expect(replacement(format, low, normal + " Extended")).toEqual([]);
+    expect(replacement(format, stem + " Extended 720p.mkv", normal)).toEqual([]);
+    expect(replacement(format, stem + " Extended 720p.mkv", normal + " Extended")).toEqual(["upgrade"]);
+  });
+}
+
+test("movie title tokens are not release evidence", () => {
+  const scope = catalog("movie");
+  scope.groups = [{ ...scope.groups[0], names: ["Madame Web"] }];
+  const result = fixture("movie", scope).listings(listing("A", "Madame.Web.2024.1080p"));
+  expect(result.results[0].prospects[0]!.quality).toEqual([["resolution", "1080p"], ["unlabeled-resolution", "1080p"]]);
 });

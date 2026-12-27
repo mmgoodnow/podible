@@ -6,12 +6,14 @@ import { discoveryViolations } from "./discovery";
 type Roots = {
   values: string[];
   readerHelpers?: string[];
+  sharedReaders?: Record<string, string[]>;
   readers: Record<string, string[]>;
   composition: string[];
 };
 const current: Roots = {
   values: ["packages/engine/values/evidence.ts", "packages/engine/values/engine.ts", "packages/engine/values/family.ts"],
   readerHelpers: ["packages/engine/values/reading.ts"],
+  sharedReaders: { "packages/engine-readers/video.ts": ["movies", "tv"] },
   readers: {
     books: ["packages/engine-readers/books.ts"],
     movies: ["packages/engine-readers/movies.ts"],
@@ -62,6 +64,7 @@ export function boundaries(edges: Map<string, Set<string>>, roots: Roots) {
   }
   register("values", roots.values);
   if (roots.readerHelpers) register("reader-helpers", roots.readerHelpers);
+  for (const file of Object.keys(roots.sharedReaders ?? {})) register("reader/shared", [file]);
   register("engine", ["packages/engine/"]);
   register("composition", roots.composition);
   if (!Object.keys(roots.readers).length) errors.push("missing production reader registrations");
@@ -77,6 +80,7 @@ export function boundaries(edges: Map<string, Set<string>>, roots: Roots) {
       const target = owners.get(to);
       if (owner === target) continue;
       if (target === "reader-helpers" && owner?.startsWith("reader/")) continue;
+      if (target === "reader/shared" && roots.sharedReaders?.[to]?.some(name => owner === "reader/" + name)) continue;
       if ((owner && owner !== "composition" && target !== "values") ||
           target === "reader-helpers" ||
           (target?.startsWith("reader/") && owner !== "composition"))

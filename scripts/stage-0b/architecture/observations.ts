@@ -2,7 +2,7 @@
 // serialization. The stage-0B controls exercise the assertions only.
 import assert from "node:assert/strict";
 import type { Decision } from "@podible/engine/values/engine";
-import type { Profile } from "../../../docs/engine-contract/evidence";
+import type { Profile, Terms } from "../../../docs/engine-contract/evidence";
 
 export function assertData(value: unknown, stack = new Set<object>()) {
   if (value === null || typeof value === "string" || typeof value === "boolean" || Number.isFinite(value)) return;
@@ -36,6 +36,7 @@ type Selection = {
   rejected: string[];
   rawOffers: string[];
   savedProspects: string[];
+  offerTerms: { A: Terms; B: Terms };
   hooks: string[];                 // all reader, model and family calls after the checkpoint
   decision: Pick<Decision, "effects">;
   dispatched: string[];            // actual release IDs passed to the metadata client
@@ -46,8 +47,6 @@ type Replays = Record<"original" | "unplugged" | "reversed" | "renamed" | "permu
 export function assertSelection(runs: Replays) {
   const base = runs.original;
   assert(base.snapshot && base.format && base.loadedReaders.length, "missing original checkpoint or readers");
-  assert.equal(base.profile.tiers.length, 2, "expected two quality tiers");
-  assert.notDeepEqual(base.profile.tiers[0], base.profile.tiers[1], "identical tiers");
   assert(runs.renamed.format && runs.renamed.format !== base.format, "format was never renamed");
   const reverse = { ...base.profile, tiers: [...base.profile.tiers].reverse() };
   for (const variant of ["original", "unplugged", "reversed", "renamed", "permuted", "excluded"] as const) {
@@ -61,8 +60,13 @@ export function assertSelection(runs: Replays) {
       assert.deepEqual(run.loadedReaders, [], "concrete readers still loaded");
     }
     if (variant !== "renamed") assert.equal(run.format, base.format, "unexpected format change");
-    assert.deepEqual(run.profile, variant === "reversed" || variant === "excluded" ? reverse : base.profile,
-      "wrong profile for variation");
+    const reversed = variant === "reversed" || variant === "excluded";
+    assert.deepEqual(run.profile, reversed ? reverse : base.profile, "wrong profile for variation");
+    assert.deepEqual(run.offerTerms, base.offerTerms, "saved release terms changed");
+    const tier = (terms: Terms) => run.profile.tiers.findIndex(row =>
+      row.every(([field, value]) => terms.some(([k, v]) => k === field && v === value)));
+    const a = tier(run.offerTerms.A), b = tier(run.offerTerms.B);
+    assert(a >= 0 && b >= 0 && (reversed ? b < a : a < b), "expected distinct ordered tiers for both offers");
     assert.deepEqual(run.rejected, variant === "excluded" ? ["B"] : [], "incorrect rejection set");
     assert.deepEqual(run.rawOffers, variant === "permuted" ? ["B", "A"] : ["A", "B"], "provider dropped or reordered a release");
     assert.deepEqual([...run.savedProspects].sort(), ["A", "B"], "reader dropped an alternative");

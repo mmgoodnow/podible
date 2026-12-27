@@ -53,17 +53,16 @@ export function moviePlayback(db:Database, target:number) {
     WHERE t.id=${target}`);
   if (!row) return null;
   const facts = videoFactsSchema.parse(JSON.parse(row.facts_json));
-  let evidence: "candidate" | "published-without-source" = "candidate";
-  if (!facts.source && row.publisher) {
+  if (row.publisher) {
     try {
       const { proof } = playbackRecord(db, { ...row, publisher:row.publisher });
-      if (row.active === "movie:" + proof.output.id) evidence = "published-without-source";
+      if (row.active !== "movie:" + proof.output.id) return null;
     } catch (error) {
       if (!(error instanceof Error) || error.name === "SQLiteError") throw error;
       return null;
     }
   }
-  return { profile:videoProfile(JSON.parse(row.policy_json), evidence), terms:videoTerms(facts) };
+  return { profile:videoProfile(JSON.parse(row.policy_json)), terms:videoTerms(facts) };
 }
 
 export function recordMovieVersion(db: Database, target: { id: number; movie_id: number },

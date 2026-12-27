@@ -3,7 +3,7 @@ import { sql, typedAll } from "@podible/database";
 import { libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { reservationManifest } from "@podible/lifecycle/store";
 import { scopes } from "./engine-feed-targets";
-import { consumeAssignments, type Commit } from "@podible/lifecycle/engine-journal";
+import { consumeAssignments, publicationHandoff, type Commit } from "@podible/lifecycle/engine-journal";
 import { admit } from "../../db/lifecycle/admission";
 
 export type Registry = Parameters<typeof admit>[2];
@@ -60,18 +60,24 @@ export function projectAssignments(db: Database, registry: Registry, media: Libr
 export function projectContinuation(db: Database, registry: Registry, acquisitionId: string) {
   if (!db.inTransaction) throw Error("Unfenced continuation");
   const rows = typedAll(db, sql<{item: string; format: string; work: string; target: number}>`
+    WITH authorized AS MATERIALIZED (
+      SELECT a.id,${sql.raw(publicationHandoff)} AS handoff FROM lifecycle_acquisitions a
+      WHERE a.id=${acquisitionId} AND a.status='finished' AND a.authority='request'
+        AND a.required_request_id IS NULL AND a.reservation_manifest=${sql.raw(reservationManifest)}
+    )
     SELECT i.id AS item, i.format, i.work_id AS work, CAST(substr(i.id,instr(i.id,':')+1) AS INTEGER) AS target
-    FROM lifecycle_engine_events e JOIN lifecycle_acquisitions a ON a.id=e.acquisition_id
+    FROM lifecycle_engine_events e JOIN authorized a ON a.id=e.acquisition_id
     JOIN json_each(e.decision,'$.changes') c
     JOIN json_each(c.value,'$.acquisition.remainingItems') part
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.item_id=part.value AND m.reserved=1
     JOIN lifecycle_items i ON i.id=m.item_id
     WHERE e.acquisition_id=${acquisitionId} AND c.value->>'$.kind'='set-acquisition'
       AND c.value->>'$.acquisition.phase'='satisfied'
-      AND a.status='finished' AND a.authority='request' AND a.required_request_id IS NULL
-      AND a.reservation_manifest=${sql.raw(reservationManifest)}
-      AND EXISTS (SELECT 1 FROM lifecycle_publications p JOIN json_each(e.decision,'$.changes') activation
-        ON activation.value->>'$.kind'='activate' AND activation.value->>'$.item'=p.item_id
+      AND (a.handoff -> '$.remainingItems')=(c.value -> '$.acquisition.remainingItems')
+      AND (a.handoff -> '$.items')=(
+        SELECT json_group_array(p.item_id ORDER BY p.item_id)
+        FROM lifecycle_publications p JOIN json_each(e.decision,'$.changes') activation
+          ON activation.value->>'$.kind'='activate' AND activation.value->>'$.item'=p.item_id
         WHERE p.publisher_id=a.id AND p.status='active')
     ORDER BY i.id`);
   const media = libraryFormats.find(format => format === rows[0]?.format);

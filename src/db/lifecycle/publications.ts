@@ -4,6 +4,7 @@ import { requestReads } from "./request-reads";
 import { videoMembers } from "./video-members";
 import type { Database } from "bun:sqlite";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
+import { videoQualityPolicySchema } from "@podible/video/quality";
 import { executionJoin, liveExecution } from "../execution-link";
 
 type Family = "movie" | "tv";
@@ -63,14 +64,20 @@ export function pendingPublications(db: Database, family: Family) {
 export function publicationScope(db: Database, family: Family, work: number, key: string, policy: string, at: string, userId: number) {
   const table = family + ("_target_keys");
   const column = family === "movie" ? "movie_id" : "entry_id";
-  // Keep the original target and its policy key when loading older rows.
-  // More than one historical target may differ only by the retired setting.
-  const prior = typedGet(db, sql<{ id: number }>`
-    SELECT t.id FROM ${sql.table(table)} t
-    WHERE t.${sql.ref(column)}=${work} AND json_remove(t.policy_json,'$.minimumPreferenceGain')=${policy}
+  // Compare decoded policies while keeping the original key and all its
+  // links. Older TV targets may have an opaque policy, so keep exact matches.
+  const canonical = (raw: string) => {
+    const parsed = videoQualityPolicySchema.safeParse(JSON.parse(raw));
+    return parsed.success ? JSON.stringify(parsed.data) : raw;
+  };
+  const requested = canonical(policy);
+  const prior = typedAll(db, sql<{ id: number; policy: string }>`
+    SELECT t.id,json_remove(t.policy_json,'$.minimumPreferenceGain') AS policy FROM ${sql.table(table)} t
+    WHERE t.${sql.ref(column)}=${work}
     ORDER BY EXISTS(SELECT 1 FROM ${sql.raw(requestReads[family])} r
-      WHERE r.target_id=t.id AND r.user_id=${userId} AND r.withdrawn_at IS NULL) DESC,t.id LIMIT 1`);
-  if (prior) return prior;
+      WHERE r.target_id=t.id AND r.user_id=${userId} AND r.withdrawn_at IS NULL) DESC,t.id`)
+    .find(t => canonical(t.policy) === requested);
+  if (prior) return { id: prior.id };
   const row = typedGet(db, sql<{ id: number }>`
     INSERT INTO ${sql.table(table)}(${sql.ref(column)},policy_key,policy_json,created_at) VALUES(${work},${key},${policy},${at})
     ON CONFLICT(${sql.ref(column)},policy_key) DO UPDATE SET policy_key=excluded.policy_key RETURNING id

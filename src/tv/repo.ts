@@ -1,4 +1,5 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
+import { videoQualityPolicySchema } from "@podible/video/quality";
 import type { FamilyIdentity } from "@podible/application/formats";
 import { assertPublicationLinks, availableEpisodes, checkSharedLinks, publicationSql, readTvClaims } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
@@ -38,7 +39,8 @@ import {
 
 function tvPolicyJson(value: unknown) {
   const { minimumPreferenceGain: _retired, ...requirements } = z.record(z.string(), z.unknown()).parse(value);
-  return json(requirements);
+  const policy = videoQualityPolicySchema.safeParse(requirements);
+  return json(policy.success ? policy.data : requirements);
 }
 
 function json(value: unknown): string {

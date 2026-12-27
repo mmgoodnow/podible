@@ -365,8 +365,8 @@ function MovieRequestPanel({ request }: { request: MovieRequestView }) {
             <p>{request.decisionNote ?? "No release selected yet."}</p>
             {request.quality && (
               <p className="muted">
-                Policy eligibility: {request.quality.eligibility}. Quality tier:{" "}
-                {(request.quality.tier ?? 0) + 1}.{" "}
+                Policy eligibility: {request.quality.eligibility}.{" "}
+                {request.quality.tier !== null && <>Quality tier: {request.quality.tierCount - request.quality.tier} of {request.quality.tierCount}.{" "}</>}
                 {request.quality.reasons.join("; ")}
               </p>
             )}

@@ -167,6 +167,54 @@ body:has(.settings-page) { background: var(--paper); }
 .settings-page .settings-row legend { padding-inline: 0.35rem; font-weight: bold; }
 .settings-page .settings-row-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.65rem; }
 .settings-page .settings-row-actions button { padding: 0.4rem 0.65rem; font-size: 0.88rem; }
+.settings-page .settings-tiers {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  container-type: inline-size;
+}
+.settings-page .settings-tier {
+  display: grid;
+  grid-template-columns: 3.25rem minmax(0, 1fr) minmax(0, 1.25fr) auto;
+  gap: .5rem;
+  align-items: center;
+  padding-block: .45rem;
+  border-top: 1px solid var(--settings-rule);
+}
+.settings-page .settings-tier[data-dragging] {
+  position: relative;
+  z-index: 1;
+  background: var(--settings-tint);
+  box-shadow: 0 3px 12px #243a2c26;
+}
+.settings-page .settings-tier .settings-field { display: block; padding: 0; border: none; }
+.settings-page .settings-tier .settings-field-copy { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.settings-page .settings-tier-grip {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  min-height: 44px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--settings-secondary);
+  font-variant-numeric: tabular-nums;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.settings-page .settings-tier-grip:active { cursor: grabbing; }
+.settings-page .settings-tier-actions { display: flex; gap: .35rem; }
+.settings-page .settings-tier-actions button { min-width: 42px; min-height: 42px; padding: .35rem .55rem; }
+.settings-page .settings-tier-actions button:not(:last-child) { font-size: 1.15rem; }
+@container (max-width: 29rem) {
+  .settings-page .settings-tier { grid-template-columns: 2.75rem minmax(0, 1fr) minmax(0, 1.25fr); gap: .35rem; }
+  .settings-page .settings-tier select { padding-inline: .25rem; }
+  .settings-page .settings-tier-actions { grid-column: 2 / -1; justify-self: end; }
+}
 .settings-page .settings-advanced summary { cursor: pointer; font-weight: bold; }
 .settings-page .settings-advanced[open] summary { margin-bottom: 0.75rem; }
 .settings-page .settings-facts {

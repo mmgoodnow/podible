@@ -21,6 +21,7 @@ export const movieRequestViewSchema = z.object({
     .object({
       eligibility: z.enum(["eligible", "ineligible", "needs-verification"]),
       tier: z.number().nullable(),
+      tierCount: z.number().int().positive(),
       preferenceScore: z.number(),
       reasons: z.array(z.string()),
       breakdown: z.array(

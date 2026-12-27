@@ -145,11 +145,17 @@ for (const row of state.policy.profiles) assert.deepEqual(row.profile, profile);
 const comparable: Decision = JSON.parse(JSON.stringify(decision, (key, value) =>
   key === "format" && variant === "renamed" && value === "opaque-format" ? format :
   key === "release" ? alias(value) : value));
+function offerTerms(listing: string) {
+  const prospect = reading.results.find(row => row.listing === listing)?.prospects[0];
+  assert(prospect, "missing saved prospect");
+  return [...prospect.edition, ...prospect.quality];
+}
 const capture: Capture = {
   replayed, release: dispatched[0],
   observation: { snapshot, process: process.pid, format: state.catalog.items[0].format, profile,
     loadedReaders: Object.keys(require.cache).filter(p => readerModule.test(p)), hooks,
     rejected: state.admissions.filter(a => a.approval === "denied").map(a => alias(a.release)),
+    offerTerms: { A: offerTerms(first.id), B: offerTerms(second.id) },
     rawOffers, savedProspects: reading.results.filter(r => r.prospects.length).map(r => alias(r.listing)),
     decision: comparable, dispatched: dispatched.map(alias) },
 };

@@ -139,7 +139,7 @@ try {
     .getByRole("button", { name: "Check for upgrade", exact: true })
     .click();
   console.log("Movie browser: requested upgrade");
-  await page.getByText(/Quality tier: 4/).waitFor();
+  await page.getByText(/Quality tier: 2 of 7/).waitFor();
   await page
     .getByRole("heading", { name: "Ready to watch in Plex", exact: true })
     .waitFor();

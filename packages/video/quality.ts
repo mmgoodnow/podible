@@ -19,12 +19,13 @@ function languageCode(value: string): string | null {
     return null;
   }
 }
-export const videoQualityPolicySchema = z
+const policyShape = z
   .object({
+    tierVersion: z.literal(2).optional(),
     tiers: z
       .array(
         z.object({
-          source: sourceSchema,
+          source: z.union([sourceSchema, z.literal("unknown")]),
           resolution: z.union([
             z.literal(480),
             z.literal(720),
@@ -43,14 +44,40 @@ export const videoQualityPolicySchema = z
     minimumPreferenceGain: z.number().int().positive().optional(),
     preferProper: z.boolean().default(true),
   })
-  .strict()
-  .transform(({ minimumPreferenceGain: _retired, ...policy }) => policy);
-export type VideoQualityPolicy = z.infer<typeof videoQualityPolicySchema>;
+  .strict();
+export type VideoQualityPolicy = Omit<z.infer<typeof policyShape>, "minimumPreferenceGain">;
+type Tiers = VideoQualityPolicy["tiers"];
+
+// The old settings editor couldn't express an unknown source. Only the
+// shipped defaults and their generated single-resolution variants allowed
+// it implicitly. Once saved, even removing every Unknown row is explicit.
+function upgradeOldTiers(tiers: Tiers): Tiers {
+  const same = (rows: Tiers) => rows.length === tiers.length && rows.every((row, i) =>
+    row.source === tiers[i]!.source && row.resolution === tiers[i]!.resolution);
+  const defaults = defaultVideoQualityPolicy.tiers;
+  if (same(defaults.filter(t => t.source !== "unknown"))) return structuredClone(defaults);
+  const resolution = tiers[0]!.resolution;
+  if (same((["hdtv", "web", "bluray"] as const).map(source => ({ source, resolution }))))
+    return [{ source: "unknown", resolution }, ...tiers];
+  return tiers;
+}
+
+export const videoQualityPolicySchema = policyShape.transform(
+  ({ minimumPreferenceGain: _retired, tierVersion, ...policy }): VideoQualityPolicy => ({
+    tierVersion: 2,
+    ...policy,
+    tiers: tierVersion ? policy.tiers : upgradeOldTiers(policy.tiers),
+  }),
+);
+
 export const defaultVideoQualityPolicy: VideoQualityPolicy = {
+  tierVersion: 2,
   tiers: [
+    { source: "unknown", resolution: 720 },
     { source: "hdtv", resolution: 720 },
     { source: "web", resolution: 720 },
     { source: "bluray", resolution: 720 },
+    { source: "unknown", resolution: 1080 },
     { source: "web", resolution: 1080 },
     { source: "bluray", resolution: 1080 },
   ],
@@ -93,7 +120,7 @@ export function videoTerms(raw: VideoFacts): Terms {
   const facts = videoFactsSchema.parse(raw);
   const terms: Term[] = [];
   if (facts.identityVerified) terms.push(["identity", "verified"]);
-  if (facts.cut) terms.push(["cut", facts.cut]);
+  terms.push(["cut", cutName(facts.cut)]);
   if (facts.videoCodec) terms.push(["codec", facts.videoCodec]);
   if (facts.dynamicRange) terms.push(["range", facts.dynamicRange]);
   if (facts.proper) terms.push(["proper", "yes"]);
@@ -102,56 +129,80 @@ export function videoTerms(raw: VideoFacts): Terms {
   if (facts.width && facts.height) {
     const size = resolution(facts.width, facts.height) + "p";
     terms.push(["resolution", size]);
-    if (facts.source) terms.push(["source-resolution", facts.source + "/" + size]);
+    terms.push(sourceTier(facts.source, size));
   }
   return terms;
 }
 
 export function resolutionTiers(policy: VideoQualityPolicy, resolution: VideoQualityPolicy["tiers"][number]["resolution"]) {
+  const matching = policy.tiers.filter(tier => tier.resolution === resolution);
+  if (matching.length) return matching;
+  // For a new resolution, preserve the user's source order and whitelist.
   return [...new Set(policy.tiers.map(tier => tier.source))].map(source => ({ source, resolution }));
 }
 
-export function videoProfile(raw: VideoQualityPolicy, evidence: "candidate" | "published-without-source" = "candidate"): Profile {
+// Absence is a distinct tier, never a wildcard and never a source label.
+// With the source still unknown, an explicit label can emerge in the file list.
+function sourceTier(source: VideoFacts["source"] | "unknown", size: string): Term {
+  return !source || source === "unknown" ? ["unlabeled-resolution", size] : ["source-resolution", source + "/" + size];
+}
+
+// Old published versions can lack the derived tier and ordinary cut.
+// Project them for comparison without rewriting the original reading.
+export function publishedVideoTerms({edition, quality}: {edition: Terms; quality: Terms}) {
+  if (!edition.some(([key]) => key === "cut")) edition = [...edition, ["cut", "normal"]];
+  const size = quality.find(([key]) => key === "resolution")?.[1];
+  if (size && !quality.some(([key]) => key === "source-resolution" || key === "unlabeled-resolution")) {
+    const source = quality.find(([key]) => key === "source")?.[1];
+    quality = [...quality, sourceTier(videoFactsSchema.shape.source.parse(source ?? null), size)];
+  }
+  return { edition, quality };
+}
+
+function cutName(cut: string | null) {
+  const name = cut?.trim().toLowerCase() ?? "normal";
+  if (/^director(?:['’]?s)?(?: cut)?$/.test(name)) return "director";
+  return name.replace(/ (?:edition|cut)$/, "");
+}
+
+export function videoProfile(raw: VideoQualityPolicy): Profile {
   const policy = videoQualityPolicySchema.parse(raw);
-  const tiers = [...policy.tiers].reverse();
-  // A resolution-only request retains the default source list. Never use
-  // an unknown source to satisfy a custom source restriction.
-  const unlabeled = evidence === "published-without-source" &&
-    [defaultVideoQualityPolicy.tiers, resolutionTiers(defaultVideoQualityPolicy, tiers[0]!.resolution)]
-      .some(defaults => JSON.stringify(policy.tiers) === JSON.stringify(defaults));
+  // Saved rows run from least to most preferred. Preserve their exact order.
+  const pairs = [...policy.tiers].reverse().map(t => sourceTier(t.source, t.resolution + "p"));
+  const sizes = [...new Set(policy.tiers.map(t => t.resolution))];
+  const exclude = sizes.flatMap(size => sourceSchema.options
+    .filter(source => !policy.tiers.some(t => t.source === source && t.resolution === size))
+    .map(source => sourceTier(source, size + "p")));
   const require: Terms[] = [
     [["identity", "verified"]],
     policy.allowedCodecs.map(codec => ["codec", codec]),
-    tiers.map(t => unlabeled ? ["resolution", t.resolution + "p"] : ["source-resolution", t.source + "/" + t.resolution + "p"]),
+    sizes.map(size => ["resolution", size + "p"]),
+    pairs,
   ];
-  if (policy.cut) require.push([["cut", policy.cut]]);
+  if (policy.cut) require.push([["cut", cutName(policy.cut)]]);
   if (!policy.allowHdr) require.push([["range", "sdr"]]);
   if (policy.audioLanguages.length) require.push(policy.audioLanguages.map(code => ["language", language(code)]));
   return {
-    tiers: tiers.map(t => [["source", t.source], ["resolution", t.resolution + "p"]]),
+    tiers: pairs.map(pair => [pair]),
     prefer: [["proper", "yes"], ...[...new Set(policy.preferredCodecs)].map(code => ["codec", code] as const)],
-    require, exclude: [],
+    require, exclude,
   };
 }
 
-// Native file inspection supplies technical facts. A quoted release name
-// may guide discovery, but a label cannot satisfy a required measurement.
-const measured = ([field, value]: Term): Term => ["probe-" + field, value];
+const technical = (field: string) => ["resolution", "codec", "language", "range"].includes(field);
+const measured = (term: Term): Term => technical(term[0]) ? ["probe-" + term[0], term[1]] : term;
 
 export function videoReadingProfile(raw: VideoQualityPolicy): Profile {
-  const profile = videoProfile(raw, "published-without-source");
-  // Source and cut labels alone cannot establish a requested edition. The
-  // reader separately establishes identity from the catalog and numbering.
-  const sizes = new Set(profile.tiers.flatMap(row => row.filter(t => t[0] === "resolution").map(t => t[1])));
+  const profile = videoProfile(raw);
+  // The reader establishes identity from the catalog. Source and cut are
+  // release labels. Only technical requirements require probe evidence.
   return {
-    tiers: [...sizes].map(size => [["resolution", size]]),
-    prefer: profile.prefer.map(term => term[0] === "codec" ? measured(term) : term),
+    ...profile, prefer: profile.prefer.map(measured),
     require: profile.require!.filter(group => group[0]![0] !== "identity").map(group => group.map(measured)),
-    exclude: [],
   };
 }
 
 export function videoMeasurements(facts: VideoFacts): Terms {
-  const terms = videoTerms(facts).filter(([field]) => field !== "identity" && field !== "proper");
+  const terms = videoTerms(facts).filter(([field]) => technical(field));
   return [...terms.filter(([field]) => field === "resolution"), ...terms.map(measured)];
 }

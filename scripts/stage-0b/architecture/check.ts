@@ -31,6 +31,15 @@ function checkImports() {
       "packages/engine/barrel.ts -> packages/books/read.ts",
       "src/worker/shortcut.ts -> packages/books/read.ts",
     ]);
+    const helper = "packages/engine-readers/labels.ts";
+    const shared = { ...roots, readers: { ...roots.readers, movies: ["packages/movies/"] },
+      sharedReaders: { [helper]: ["movies"] } };
+    write(helper, 'export const read = () => 1;');
+    write("packages/movies/read.ts", 'import "../engine-readers/labels";');
+    write("packages/books/read.ts", 'import "../engine-readers/labels";');
+    const violations = boundaries(applicationGraph(root).edges, shared);
+    assert(violations.includes("packages/books/read.ts -> " + helper));
+    assert(!violations.some(v => v.startsWith("packages/movies/read.ts ->")));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -52,6 +61,7 @@ async function controls() {
   const profile = { tiers: [[["quality", "high"]], [["quality", "low"]]], prefer: [], exclude: [] } as const;
   const reverse = { ...profile, tiers: [...profile.tiers].reverse() };
   const selection = (release: string) => ({
+    offerTerms: { A: profile.tiers[0], B: profile.tiers[1] },
     profile, process: 2, format: "tv", loadedReaders: [], rejected: [],
     snapshot: "same-checkpoint", rawOffers: ["A", "B"], savedProspects: ["A", "B"], hooks: [] as string[],
     dispatched: [release], decision: {
@@ -66,6 +76,9 @@ async function controls() {
   };
   runs.permuted.rawOffers.reverse();
   assertSelection(runs);
+  assert.throws(() => assertSelection({ ...runs, original: {
+    ...runs.original, offerTerms: { A: profile.tiers[0], B: profile.tiers[0] },
+  } }), /distinct ordered tiers/);
   assert.throws(() => assertSelection({ ...runs, reversed: selection("A") }), /wrong profile/);
   assert.throws(() => assertSelection({ ...runs, reversed: { ...selection("A"), profile: reverse } }), /wrong next action/);
   assert.throws(() => assertSelection({ ...runs, excluded: runs.reversed }), /rejection set/);

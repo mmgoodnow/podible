@@ -105,7 +105,7 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
           ? ("blocked" as const)
           : progress.stage,
     acquisition: operation ?? null,
-    quality,
+    quality: quality && { ...quality, tierCount: policy.tiers.length },
     events: events.map(({ id, stage, createdAt }) => ({ id, stage, createdAt, message: stageText[stage] })),
     decisionNote: available ? verifiedNote(decision?.importDecision?.reason) : null,
     download: movieDownload(binding?.observation_json),

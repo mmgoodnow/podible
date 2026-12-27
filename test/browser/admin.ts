@@ -300,10 +300,10 @@ async function verify() {
   await saveSettings.click();
   await page.getByText("Settings saved.", { exact: true }).waitFor();
   const grouped = (await rpc("settings.get")).result;
-  const [firstTier, secondTier, ...otherTiers] = saved.movies.qualityPolicy.tiers;
+  const [best, second, ...rest] = [...saved.movies.qualityPolicy.tiers].reverse();
   assert.deepEqual(grouped, { ...otherEdit, agents: { ...saved.agents, apiKey: "", editionPreference },
     torznab: [{ name: "Fixture Torznab", baseUrl: torznabUrl, apiKey: "torznab-replacement-fixture", categories: { audio: "3030,3040" } }],
-    movies: { ...saved.movies, qualityPolicy: { ...saved.movies.qualityPolicy, tiers: [secondTier, firstTier, ...otherTiers] } },
+    movies: { ...saved.movies, qualityPolicy: { ...saved.movies.qualityPolicy, tiers: [second, best, ...rest].reverse() } },
     retention: { minimumFreeBytes: 2.5 * 1024 ** 3 },
   });
   await openSettings("Indexers");

@@ -1,14 +1,11 @@
-import type { Catalog, Field, LabelEvidence, NumberTable, Term } from "../engine/values/evidence";
+import type { Catalog, Field, LabelEvidence, NumberTable } from "../engine/values/evidence";
 import type { Registration } from "../engine/values/family";
 import { hasName, identityFields, profile, reader, type Match, type Source } from "../engine/values/reading";
 
+import { videoFields, describeVideo } from "./video";
+
 const fields: Field[] = [
-  ...identityFields("spoken", "language"),
-  { key: "resolution", values: "name", evidence: "either", use: ["quality"] },
-  { key: "source", values: "name", evidence: "either", use: ["quality"] },
-  { key: "proper", values: "name", evidence: "label", use: ["quality"] },
-  ...["resolution", "codec", "language", "range", "cut", "source-resolution"].map((field): Field =>
-    ({ key: "probe-" + field, values: "name", evidence: "observed", use: ["quality"] })),
+  ...identityFields("spoken", "language"), ...videoFields,
 ];
 
 function lookup(tables: readonly NumberTable[], label: string, source: Source, start: number, end: number): LabelEvidence {
@@ -31,10 +28,6 @@ function episodes(catalog: Catalog, source: Source) {
   const tables = catalog.numbers.filter(t => (scoped.length ? scoped : groups).some(g => g.id === t.group));
   const aired = catalog.numbers.filter(t => t.scheme === "aired" || t.scheme === "special");
   const overall = catalog.numbers.filter(t => t.scheme === "series" || t.scheme === "release");
-  const inferred: Term[] = [];
-  const resolution = /(?:^|[ ._(-])(\d{3,4}p)(?:[ ._)-]|$)/i.exec(name)?.[1];
-  if (resolution) inferred.push(["resolution", resolution.toLowerCase()]);
-  if (/(?:^|[ ._(-])(?:proper|repack)(?:[ ._)-]|$)/i.test(name)) inferred.push(["proper", "yes"]);
   const matches: Match[] = [];
   const add = (first: LabelEvidence, second?: LabelEvidence) => {
     const possible = first.possibilities.filter(a => !second || second.possibilities.some(b => b.subject === a.subject));
@@ -94,11 +87,11 @@ function episodes(catalog: Catalog, source: Source) {
     const issue = add(lookup(scheme, number[1]!, source, end - number[1]!.length, end));
     if (issue) return issue;
   }
-  return { matches, inferred };
+  return describeVideo(catalog, source, matches);
 }
 
 export const tv: Registration = {
-  format: "tv", fields, schema: "1", readerVersion: "tv-3",
+  format: "tv", fields, schema: "1", readerVersion: "tv-4",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("tv", fields, episodes),
 };

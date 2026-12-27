@@ -9,7 +9,7 @@ import { fingerprint } from "@podible/lifecycle/rankings";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { movieLink } from "@podible/movies/plex";
 import { tvdbAiredNumber, tvLink } from "@podible/tv/plex";
-import { videoMeasurements } from "@podible/video/quality";
+import { videoFactsSchema, videoMeasurements } from "@podible/video/quality";
 import { isVideoExtension, playableVideoMember } from "@podible/video/containers";
 import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
 import { stagePublication, promoteVideo, clearPublication } from "../../db/lifecycle/publications";
@@ -81,7 +81,7 @@ function privateVersion(db: Database, request: LibraryRequest, item: string) {
 }
 
 type Member = { item: string; file: File; origin: Origin };
-function stage(db: Database, request: LibraryRequest, files: (Member & { probe: VideoProbe })[], check: () => void) {
+function stage(db: Database, request: LibraryRequest, version: Version, files: (Member & { probe: VideoProbe })[], check: () => void) {
   const prior = files.map(({item, file}) => {
     const existing = privateVersion(db, request, item);
     if (existing && existing.file !== "managed:" + objectFor(file).id) throw Error("Video membership changed");
@@ -90,7 +90,13 @@ function stage(db: Database, request: LibraryRequest, files: (Member & { probe: 
   if (new Set(prior).size !== 1) throw Error("Inconsistent video pack membership");
   if (prior[0]) return prior[0];
   const now = new Date().toISOString();
-  const facts = JSON.stringify(factsFromVideoProbe(files[0]!.probe, { identityVerified: true, cut: null, source: null, proper: null }));
+  // Only the approved version can supply release labels. The stream
+  // information still comes exclusively from the matching file probe.
+  const term = (key: string) => [...version.edition, ...version.quality].find(t => t[0] === key)?.[1];
+  const labels = { identityVerified: true, cut: term("cut") ?? null,
+    source: videoFactsSchema.shape.source.parse(term("source") ?? null), proper: term("proper") === "yes" || null };
+  const member = files.find(m => m.item === version.item)!;
+  const facts = JSON.stringify(factsFromVideoProbe(member.probe, labels));
   const acquisition = Number(request.acquisition.split(":")[1]);
   // One origin per transfer/release pair, one physical row per object.
   // Multiple logical episodes may point to the same physical file.
@@ -189,7 +195,7 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
     checkObject(file, object);
     const id = db.transaction(() => {
       guard.current();
-      return prepared.length ? stage(db, request, prepared, guard.check) : privateVersion(db, request, version.item)?.id;
+      return prepared.length ? stage(db, request, version, prepared, guard.check) : privateVersion(db, request, version.item)?.id;
     }).immediate();
     // A staged pack may contain items whose publish intents have not been
     // issued yet. Only preserve their links if an earlier effect made them.

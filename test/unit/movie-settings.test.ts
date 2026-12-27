@@ -55,3 +55,38 @@ test("old preference thresholds do not fork a viewer's movie or TV target", () =
     expect(request({ ...base, preferredCodecs: ["hevc"] }).targetId).not.toBe(first.targetId);
   }
 });
+
+test("older video defaults gain explicit Unknown tiers once without duplicating movie or TV targets", () => {
+  const settings = defaultSettings();
+  const current = settings.movies.qualityPolicy;
+  const {tierVersion: _version, ...legacy} = current;
+  legacy.tiers = legacy.tiers.filter(t => t.source !== "unknown");
+  const read = (policy: typeof current) => parseSettings(JSON.stringify({
+    ...settings, movies: {...settings.movies, qualityPolicy: policy},
+  })).movies.qualityPolicy;
+  expect(read(legacy)).toEqual(current);
+  const namedOnly = { ...current, tiers: legacy.tiers };
+  expect(read(namedOnly)).toEqual(namedOnly);
+  const restricted = [legacy.tiers[1]!, legacy.tiers[3]!];
+  expect(read({...legacy, tiers: restricted}).tiers).toEqual(restricted);
+  const oldSize = legacy.tiers.slice(0,3).map(t => ({...t, resolution: 2160 as const}));
+  expect(read({...legacy, tiers: oldSize}).tiers).toEqual([{source:"unknown", resolution:2160}, ...oldSize]);
+
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const repo = testStores(db);
+  const user = repo.identity.upsertUser({provider:"local",providerUserId:"viewer",username:"viewer"});
+  for (const family of ["movie", "tv"] as const) {
+    const request = (policy: typeof current) => family === "movie" ? repo.movies.request(user.id, fixtureMovie, policy)
+      : repo.tv.request(user.id, fixtureTvEntry(), policy, ["tvdb:7001"]);
+    const first = request(current);
+    const table = family + "_target_keys";
+    db.run("UPDATE " + table + " SET policy_json=?,policy_key='historical'", [JSON.stringify(legacy)]);
+    db.run("UPDATE lifecycle_items SET policy_key='historical' WHERE format=?", [family]);
+    expect(request(current)).toEqual(first);
+    expect(db.query("SELECT policy_key FROM " + table).values()).toEqual([["historical"]]);
+    expect(request(namedOnly).targetId).not.toBe(first.targetId);
+    expect(request({...current, tiers: [...current.tiers].reverse()}).targetId).not.toBe(first.targetId);
+    expect(request(current)).toEqual(first);
+  }
+});

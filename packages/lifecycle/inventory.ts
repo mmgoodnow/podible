@@ -1,6 +1,7 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
+import { publicationHandoff } from "./engine-journal";
 import { reservationManifest } from "./attempts";
 import { ReleaseStore } from "./releases";
 import { RegistrationJournal, torrentLocation, type TorrentOwnership } from "./registration";
@@ -29,18 +30,19 @@ export const choiceSlots = `
         SELECT 1 FROM lifecycle_release_sources input WHERE input.release_id=p.release_id OR input.acquisition_id=j.acquisition_id) THEN p.release_id
       WHEN s.release_id IS NOT NULL THEN ${contributionOffer} END`;
 
-// One writer reserves the union. Each additional contributor reserves
-// exactly the items served by its own files, not the entire edition.
+// A contributor proves exactly the items supplied by its own files. The
+// coordinating writer accounts for the entire version, including shared files.
+const suppliedItems = `(SELECT json_group_array(DISTINCT s.item_id ORDER BY s.item_id)
+  FROM lifecycle_file_sources s WHERE s.version_id=v.id AND (a.id=v.acquisition_id OR s.acquisition_id=a.id))`;
+
 export const reservedOrigins = `
   SELECT o.version_id,o.acquisition_id FROM lifecycle_version_origins o
   JOIN lifecycle_versions v ON v.id=o.version_id
   JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
   WHERE (a.id=v.acquisition_id OR (a.reason='item-part' AND a.status='finished'))
     AND a.reservation_manifest=${reservationManifest}
-    AND a.reservation_manifest=(
-      SELECT json_group_array(DISTINCT s.item_id ORDER BY s.item_id) FROM lifecycle_file_sources s
-      WHERE s.version_id=v.id AND (a.id=v.acquisition_id OR s.acquisition_id=a.id)
-    )`;
+    AND (a.reservation_manifest=${suppliedItems} OR
+      (a.id=v.acquisition_id AND (${publicationHandoff} -> '$.items')=${suppliedItems}))`;
 
 // Both sets must have the declared size. Each slot has a unique transfer,
 // so a match for every slot also rules out extra or substituted origins.

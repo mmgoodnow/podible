@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { AppSettings, TorznabSource } from "@podible/application/settings-schema";
 import { numericSetting, settingAt, type SettingsDraft } from "./settings-draft";
 
@@ -160,27 +160,16 @@ export function SettingsGroup({ title, note, children }: { title: string; note?:
   </section>;
 }
 
-function Rows<T>({ field, label, singular, empty, create, ordered, children }: {
-  field: Field<T[]>; label: string; singular: string; empty: string; create(): T; ordered?: boolean;
+function Rows<T>({ field, label, singular, empty, create, children }: {
+  field: Field<T[]>; label: string; singular: string; empty: string; create(): T;
   children(row: T, change: (row: T) => void, index: number): ReactNode;
 }) {
-  const move = (index: number, target: number) => {
-    const rows = [...field.value];
-    [rows[index], rows[target]] = [rows[target]!, rows[index]!];
-    field.set(rows, label);
-  };
   return <div className="settings-rows">
     {!field.value.length && <p className="settings-empty">{empty}</p>}
     {field.value.map((row, index) => <fieldset className="settings-row" key={index}>
       <legend>{singular} {index + 1}</legend>
       <Grid>{children(row, next => field.set(field.value.map((entry, at) => at === index ? next : entry), label), index)}</Grid>
       <div className="settings-row-actions">
-        {ordered && <>
-          <button type="button" className="secondary" aria-label={`Move ${singular.toLowerCase()} ${index + 1} up`}
-            disabled={index === 0} onClick={() => move(index, index - 1)}>Move up</button>
-          <button type="button" className="secondary" aria-label={`Move ${singular.toLowerCase()} ${index + 1} down`}
-            disabled={index === field.value.length - 1} onClick={() => move(index, index + 1)}>Move down</button>
-        </>}
         <button type="button" className="secondary" aria-label={`Remove ${singular.toLowerCase()} ${index + 1}`}
           onClick={() => field.set(field.value.filter((_, at) => at !== index), label)}>Remove</button>
       </div>
@@ -298,7 +287,7 @@ export function AcquisitionSettings({ form }: { form: SettingsForm }) {
   </>;
 }
 
-const tierSources = [["web", "WEB"], ["bluray", "Blu-ray"], ["hdtv", "HDTV"], ["dvd", "DVD"], ["cam", "CAM"]] as const;
+const tierSources = [["web", "WEB"], ["bluray", "Blu-ray"], ["hdtv", "HDTV"], ["dvd", "DVD"], ["cam", "CAM"], ["unknown", "Unknown"]] as const;
 const tierResolutions = [[480, "480p"], [720, "720p"], [1080, "1080p"], [2160, "2160p"]] as const;
 
 export function SeerrSettings({ form }: { form: SettingsForm }) {
@@ -310,6 +299,104 @@ export function SeerrSettings({ form }: { form: SettingsForm }) {
       <NumberField label="Seerr movie sync interval (minutes)" field={seerr.field("pollIntervalMinutes")} help="How often Podible checks Seerr for new movie requests." />
     </Grid>
   </SettingsGroup>;
+}
+
+type Tiers = AppSettings["movies"]["qualityPolicy"]["tiers"];
+type TierDrag = { pointer: number; from: number; start: number; height: number; y: number; delta: number };
+
+function QualityTiers({ form, field }: { form: SettingsForm; field: Field<Tiers> }) {
+  const list = useRef<HTMLOListElement>(null);
+  const [drag, setDrag] = useState<TierDrag>();
+  const [announcement, announce] = useState("");
+  // The policy stores the least preferred pair first. Only the view uses rank order.
+  const ranked = [...field.value].reverse();
+  const last = ranked.length - 1;
+  const save = (rows: Tiers) => field.set([...rows].reverse(), "Quality tiers");
+  const move = (from: number, to: number) => {
+    if (from === to || to < 0 || to > last) return;
+    const rows = [...ranked];
+    rows.splice(to, 0, ...rows.splice(from, 1));
+    save(rows);
+    list.current?.children[to]?.querySelector<HTMLButtonElement>(".settings-tier-grip")?.focus();
+    announce(`Tier ${from + 1} moved to position ${to + 1} of ${rows.length}.`);
+  };
+  const target = (drag: TierDrag, delta: number) =>
+    Math.max(0, Math.min(last, drag.from + Math.round(delta / drag.height)));
+  const over = drag && target(drag, drag.delta);
+
+  // With touch scrolling disabled on the grip, let long lists scroll at the viewport edges.
+  useEffect(() => {
+    if (!drag) return;
+    const step = drag.y < 50 ? -10 : drag.y > window.innerHeight - 80 ? 10 : 0;
+    if (!step || (step < 0 ? over === 0 : over === last)) return;
+    const frame = requestAnimationFrame(() => {
+      const before = window.scrollY;
+      window.scrollBy(0, step);
+      const amount = window.scrollY - before;
+      if (amount) setDrag(current => current && { ...current, delta: current.delta + amount });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [drag, last, over]);
+
+  return <div className="settings-rows">
+    {!ranked.length && <p className="settings-empty">At least one quality tier is required.</p>}
+    <ol className="settings-tiers" aria-label="Quality tiers" ref={list}>
+      {ranked.map((tier, position) => {
+        const rank = position + 1, index = last - position;
+        const change = (next: Tiers[number]) => save(ranked.map((row, at) => at === position ? next : row));
+        const active = drag?.from === position;
+        let shift = 0;
+        if (drag && over !== undefined) {
+          if (active) shift = Math.max(-position * drag.height, Math.min((last - position) * drag.height, drag.delta));
+          else if (position > drag.from && position <= over) shift = -drag.height;
+          else if (position < drag.from && position >= over) shift = drag.height;
+        }
+        return <li className="settings-tier" key={position} data-dragging={active || undefined}
+          style={shift ? { transform: `translateY(${shift}px)` } : undefined}>
+          <button type="button" className="settings-tier-grip" aria-label={`Drag tier ${rank}`}
+            aria-keyshortcuts="ArrowUp ArrowDown" title="Drag or use the arrow keys to reorder"
+            onPointerDown={event => {
+              if (!event.isPrimary || event.button !== 0) return;
+              event.currentTarget.setPointerCapture(event.pointerId);
+              setDrag({ pointer: event.pointerId, from: position, start: event.pageY,
+                height: event.currentTarget.parentElement!.getBoundingClientRect().height, y: event.clientY, delta: 0 });
+            }}
+            onPointerMove={event => {
+              if (event.pointerId === drag?.pointer) setDrag({ ...drag, y: event.clientY, delta: event.pageY - drag.start });
+            }}
+            onPointerUp={event => {
+              if (event.pointerId !== drag?.pointer) return;
+              setDrag(undefined);
+              move(drag.from, target(drag, event.pageY - drag.start));
+            }}
+            onLostPointerCapture={() => setDrag(undefined)}
+            onKeyDown={event => {
+              if (event.key === "Escape") setDrag(undefined);
+              if (drag || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+              event.preventDefault();
+              move(position, position + (event.key === "ArrowUp" ? -1 : 1));
+            }}>
+            <svg width="16" height="22" viewBox="0 0 16 22" fill="currentColor" aria-hidden="true">
+              {[4, 11, 18].map(y => <g key={y}><circle cx="4" cy={y} r="1.8" /><circle cx="12" cy={y} r="1.8" /></g>)}
+            </svg>
+            {rank}
+          </button>
+          <SelectField label="Resolution" help={`Video resolution for tier ${rank}.`}
+            field={rowField(form, field.path, index, "resolution", tier.resolution, resolution => change({ ...tier, resolution }))} options={tierResolutions} />
+          <SelectField label="Source" help={`Release source for tier ${rank}.`}
+            field={rowField(form, field.path, index, "source", tier.source, source => change({ ...tier, source }))} options={tierSources} />
+          <div className="settings-tier-actions">
+            <button type="button" className="secondary" aria-label={`Move tier ${rank} up`} disabled={position === 0} onClick={() => move(position, position - 1)}>↑</button>
+            <button type="button" className="secondary" aria-label={`Move tier ${rank} down`} disabled={position === last} onClick={() => move(position, position + 1)}>↓</button>
+            <button type="button" className="settings-text-button" aria-label={`Remove tier ${rank}`} onClick={() => save(ranked.filter((_, at) => position !== at))}>Remove</button>
+          </div>
+        </li>;
+      })}
+    </ol>
+    <span className="visually-hidden" role="status">{announcement}</span>
+    {field.issue && <p className="settings-field-error">{field.issue}</p>}
+    <button type="button" className="secondary" onClick={() => save([...ranked, { source: "web", resolution: 1080 }])}>Add tier</button>
+  </div>;
 }
 
 export function QualitySettings({ form }: { form: SettingsForm }) {
@@ -324,16 +411,8 @@ export function QualitySettings({ form }: { form: SettingsForm }) {
         <CheckField label="Allow HDR" field={quality.field("allowHdr")} help="Include high dynamic range releases when choosing a copy." />
       </Grid>
     </SettingsGroup>
-    <SettingsGroup title="Quality tiers" note="List allowed source and resolution pairs from lowest to highest quality.">
-      <Rows field={tiers} label="Quality tiers" singular="Tier" empty="At least one quality tier is required." ordered
-        create={() => ({ source: "web", resolution: 1080 })}>
-        {(tier, change, index) => <>
-          <SelectField label="Source" help="Release type for this tier."
-            field={rowField(form, tiers.path, index, "source", tier.source, source => change({ ...tier, source }))} options={tierSources} />
-          <SelectField label="Resolution" help="Video resolution for this tier."
-            field={rowField(form, tiers.path, index, "resolution", tier.resolution, resolution => change({ ...tier, resolution }))} options={tierResolutions} />
-        </>}
-      </Rows>
+    <SettingsGroup title="Quality tiers" note="List allowed tiers for new requests, best first. Drag a handle or use the arrows to reorder. Unknown means Podible couldn’t identify the source.">
+      <QualityTiers form={form} field={tiers} />
     </SettingsGroup>
   </>;
 }

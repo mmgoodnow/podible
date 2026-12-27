@@ -35,6 +35,23 @@ export const journalSchema = `
     evidence TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES lifecycle_engine_events(event_id)
   ) STRICT;`;
 
+// Only the engine's first committed publish command can authorize a subset.
+// Check the sealed reservation against the disjoint union. UNION ALL keeps a
+// duplicate, overlap, or substituted item from passing as complete coverage.
+export const publicationHandoff = `(
+  SELECT grant_json FROM (
+    SELECT e.decision -> '$.effects[0].action.handoff' AS grant_json
+    FROM lifecycle_engine_events e
+    WHERE e.acquisition_id=a.id AND e.decision ->> '$.effects[0].action.kind'='publish'
+    ORDER BY e.turn LIMIT 1
+  ) WHERE json_type(grant_json,'$.items')='array' AND json_array_length(grant_json,'$.items')>0
+    AND json_type(grant_json,'$.remainingItems')='array' AND json_array_length(grant_json,'$.remainingItems')>0
+    AND a.reservation_manifest=(SELECT json_group_array(value ORDER BY value) FROM (
+      SELECT value FROM json_each(grant_json,'$.items')
+      UNION ALL SELECT value FROM json_each(grant_json,'$.remainingItems')
+    ))
+)`;
+
 export type Origin = { sourceJobId?: number; target?: string };
 type Turn = { acquisitionId:string; turn:number; facts?:object; metainfo?:Uint8Array };
 export function appendEvent(db: Database, input: Input, origin: Origin = {}, turn?: Turn) {

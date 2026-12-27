@@ -4,7 +4,7 @@ import path from "node:path";
 import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
 import { playbackRecord } from "../../db/lifecycle/playback-record";
 import { attemptDemand, reservationManifest } from "@podible/lifecycle/store";
-import { videoReadingProfile } from "@podible/video/quality";
+import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
 import type { Change, Demand, File, Inspection, SequenceExtent, Version } from "@podible/engine/values/engine";
@@ -191,7 +191,7 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
     if (!media.inspections.some(i => i.id === inspection.inspection.id)) media.inspections.push(inspection.inspection);
     if (!media.files.some(f => f.id === file.id)) media.files.push({ ...file, pathRef: object });
   }
-  return active;
+  return { ...active, ...publishedVideoTerms(active) };
 }
 
 export function previousExtents(db: Database, acquisitionId: string | null, items: string[]) {
@@ -322,6 +322,10 @@ export function projectCatalog(db: Database, work: string, stored: string, ids: 
   const policy = (movie || tv) && typedGet(db, sql<{ policy_json: string }>`
     SELECT policy_json FROM ${sql.table(movie ? "movie_target_keys" : "tv_target_keys")} WHERE id=${target}`);
   const profile = policy ? videoReadingProfile(JSON.parse(policy.policy_json)) : undefined;
+  // A reading can leave a required edition unresolved until the file list.
+  // Use the target profile for both the catalog identity and the final gate.
+  const identity = profile?.require?.flat().filter(([key]) => key === "cut");
+  if (identity?.length) for (const item of items) item.identity = identity;
   const ambiguousNames = movie ? ambiguousMovieNames(db,movie,names) : [];
   const itemSets = [...seasons].map(([season, members]) => ({ id: work + ":season:" + season, items: required(members) }));
   const revision = fingerprint([work, names, properties, subjects, items, rows, ...itemSets, ...ambiguousNames, ...(profile ? [profile] : [])]);

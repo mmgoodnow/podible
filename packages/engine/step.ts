@@ -398,21 +398,27 @@ export function step(state: Facts, input: Input): Decision {
       s.versions.some(v => v.item === item && v.status === "active" && v.content.kind === "whole"));
   if (versions.length && (!unresolved.length || handoff || keep)) {
     const destination = "library";
+    // A partial publication must explain the entire reservation before any
+    // file is exposed. Reuse this same partition when closing the acquisition.
+    const partition = handoff ? {
+      items: nonempty(versions.map(v => v.item).sort(compareId)), remainingItems: nonempty(unresolved),
+    } : undefined;
     const activations: Change[] = [];
     for (const v of versions) {
       const bindings = nonempty<Binding>(versionBindings(v));
       const publication = s.publications.find(p => p.version === v.id && p.destination === destination &&
         sameBindings(p.bindings, bindings));
-      if (!publication) return finish({ kind: "publish", destination, version: v.id, bindings });
+      const target = { destination, version: v.id, bindings, ...(partition && { handoff: partition }) };
+      if (!publication) return finish({ kind: "publish", ...target });
       if (publication.result.kind !== "ready")
-        return poll(v.id, "publication-poll", { kind: "check-publication", destination, version: v.id, bindings });
+        return poll(v.id, "publication-poll", { kind: "check-publication", ...target });
       const previous = s.versions.find(old => old.item === v.item && old.status === "active")?.id ?? null;
       activations.push({ kind: "activate", item: v.item, version: v.id, previous, proofs: [publication.result.proof] });
     }
     for (const c of activations) record(c);
     if (handoff) why(owner.id, atLimit ? "exhausted" : "gap", unresolved);
     setAcquisition({ ...owner, phase: "satisfied", revision: input.id,
-      ...(handoff && { remainingItems: unresolved }) });
+      ...(partition && { remainingItems: partition.remainingItems }) });
     return notify(owner);
   }
 

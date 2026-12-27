@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { copyFile, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { LifecycleStore } from "@podible/lifecycle/store";
 import { fixture } from "../fixtures/pressure";
 import { bindSchedule } from "../../src/worker";
 import { scheduleTick } from "../../src/application/periodic";
@@ -27,7 +28,8 @@ function remux(root: string, title: string, file: string, input = "video.mkv") {
 }
 
 type Copy = { item: string; version: string; owner: string; transfer: string; hash: string; path: string };
-async function season(f: Awaited<ReturnType<typeof fixture>>, name: string, includeFinale = true, startAt720p = false) {
+async function season(f: Awaited<ReturnType<typeof fixture>>, name: string,
+  finale: "available" | "missing" | "future" = "available", startAt720p = false) {
   const { db, root, settings, repo } = f;
   const app = await scenario(f, name);
   // The episode bytes are different, and each one must end up at its own
@@ -40,12 +42,12 @@ async function season(f: Awaited<ReturnType<typeof fixture>>, name: string, incl
   }) : singles;
   for (const [i,episode] of originals.entries())
     await copyFile(join(root,episode.file),join(root,episodes[i]+".mkv"));
-  if (!includeFinale) {
+  if (finale === "future") {
     const entry = app.tv.entry();
     entry.episodes.find(ep => ep.numbering.some(n=>n.episode===3))!.airDate = "2999-01-01";
     app.tv.setEntry(entry);
   }
-  const offered = includeFinale ? [originals[1]!,originals[2]!,originals[0]!] : [originals[1]!,originals[0]!];
+  const offered = finale === "available" ? [originals[1]!,originals[2]!,originals[0]!] : [originals[1]!,originals[0]!];
   await app.present(offered);
   const { request } = await app.rpc("tv.request", { tmdbId: 70, seasonNumbers: [1] });
   const items = repo.tv.requestedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
@@ -96,7 +98,7 @@ async function season(f: Awaited<ReturnType<typeof fixture>>, name: string, incl
     expect(app.count("rss-page")).toBe(pages + 1);
     expect(app.count("search")).toBe(searches);
   };
-  return { app, active, before, object, metadata, plex, poll, assertPlayback, request };
+  return { app, active, before, object, metadata, plex, poll, assertPlayback, request, items };
 }
 
 test("RSS consolidates three 1080p episode transfers into one verified season pack without churn", async () => {
@@ -134,7 +136,7 @@ test("RSS consolidates three 1080p episode transfers into one verified season pa
     expect(after[i]!.version).not.toBe(copy.version);
     expect((await readFile(object(copy))).equals(await readFile(join(f.root, singles[i]!.file)))).toBe(true);
   }
-  await poll(pack("A Work S01E01-E03 WEB 1080p", [0, 1, 2]), "Another");
+  await poll(pack("A Work S01E01-E03 1080p", [0, 1, 2]), "Another");
   await assertPlayback(after);
   expect(app.count("accepted")).toBe(4);
   expect(app.count("add-request")).toBe(4);
@@ -192,7 +194,7 @@ for (const sameSize of [false,true]) test(
   expect(access).toEqual(sameSize ? ["read-only","isolated-writes"] : ["isolated-writes"]);
   expect(app.count("seed-start")).toBe(0);
   expect(app.count("prefill")).toBe(0);
-  await poll(pack("A Work S01E01-E03 WEB 1080p", [0, 1, 2]),"Another");
+  await poll(pack("A Work S01E01-E03 1080p", [0, 1, 2]),"Another");
   await assertPlayback(after,packFiles);
   expect(app.count("add-request")).toBe(4);
   expect(app.count("file-list")).toBe(metadata+1);
@@ -205,7 +207,7 @@ for (const higher of [false, true]) test(higher ?
   "A complete pack fills a missing finale and consolidates earlier episodes in one add", async () => {
   await using f = await fixture();
   using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
-  const { app, active, before, poll, assertPlayback } = await season(f, higher ? "tv-pack-upgrade-finale" : "tv-pack-finale", false, higher);
+  const { app, active, before, poll, assertPlayback } = await season(f, higher ? "tv-pack-upgrade-finale" : "tv-pack-finale", "future", higher);
   expect(before).toHaveLength(2);
   const entry = app.tv.entry();
   entry.episodes.find(ep => ep.numbering.some(n=>n.episode===3))!.airDate = "2020-01-03";
@@ -230,6 +232,116 @@ for (const higher of [false, true]) test(higher ?
   expect(app.count("prefill")).toBe(0);
   expect(offline).not.toHaveBeenCalled();
   await app.save({before,after});
+},45_000);
+
+test("Two available singles publish before an already aired finale and only the missing episode resumes through RSS", async () => {
+  await using f = await fixture();
+  using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected live network request"));
+  const {app,active,before,items,poll,assertPlayback,plex} = await season(f,"tv-two-singles-handoff","missing");
+  const scopes = () => app.sql(`SELECT acquisition_id, json_extract(facts,'$.catalog.items')
+    FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL AND turn=0 ORDER BY acquisition_id`)
+    .map(([owner,encoded]) => ({owner:String(owner),items:(JSON.parse(String(encoded)) as {id:string}[]).map(i=>i.id)}));
+  const pending = () => app.sql(`SELECT i.item_id FROM lifecycle_acquisitions a
+    JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id WHERE a.status='open' AND i.reserved=1`).flat();
+  const initial = scopes();
+  expect(initial.map(s=>s.items)).toEqual([items,[items[2]]]);
+  expect(pending()).toEqual([items[2]]);
+  expect(app.sql(`SELECT c.value ->> '$.acquisition.remainingItems'
+    FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.changes') c
+    WHERE c.value ->> '$.kind'='set-acquisition' AND c.value ->> '$.acquisition.remainingItems' IS NOT NULL`))
+    .toEqual([[JSON.stringify([items[2]])]]);
+  expect(before.map(copy=>copy.owner)).toEqual([initial[0]!.owner,initial[0]!.owner]);
+  expect(before[0]!.version).toBe(before[1]!.version);
+  const store = new LifecycleStore(f.db);
+  function proof(copies:Copy[]) {
+    const files = store.reuseFiles(copies.map(c=>c.item));
+    const sources = store.versionSources(copies[0]!.version,copies[0]!.owner);
+    expect(sources).toHaveLength(copies.length);
+    for (const copy of copies) {
+      const selected = files.get(copy.item)!;
+      expect(selected).toMatchObject([{path:copy.path}]);
+      expect(sources.find(s=>s.source.transferId===copy.transfer))
+        .toMatchObject({source:{infoHash:copy.hash},fileIds:[selected[0]!.id]});
+    }
+    return sources;
+  }
+  const originalSources = proof(before);
+  const {owner,version} = before[0]!;
+  const published = before.map(copy=>copy.item);
+  const granted = f.db.query<{handoff:string},[string]>(`
+    SELECT decision ->> '$.effects[0].action.handoff' AS handoff FROM lifecycle_engine_events
+    WHERE acquisition_id=? AND decision ->> '$.effects[0].action.kind' IN ('publish','check-publication')`).all(owner);
+  expect(granted).toHaveLength(2);
+  for (const {handoff} of granted) {
+    const grant = JSON.parse(handoff);
+    expect(grant.items).toEqual(published);
+    expect(grant.remainingItems).toEqual([items[2]]);
+  }
+  // Every false grant must invalidate the *whole* source proof, even when
+  // asking for a single unchanged episode. Never damage a real publication.
+  function rejected(mutate:()=>void) {
+    const rollback = Error("Restore original handoff");
+    try {
+      f.db.transaction(() => {
+        mutate();
+        expect(()=>store.versionSources(version,owner)).toThrow("Unrelated staged source");
+        for (const copy of before) expect(()=>store.reuseFiles([copy.item])).toThrow("Missing active files or origins");
+        throw rollback;
+      })();
+    } catch (error) { if (error!==rollback) throw error; }
+    expect(proof(before)).toEqual(originalSources);
+  }
+  // Keep the second grant intact. It cannot retroactively authorize the first.
+  const changeGrant = f.db.query(`UPDATE lifecycle_engine_events SET decision=CASE
+    WHEN ?1 IS NULL THEN json_remove(decision,'$.effects[0].action.handoff')
+    ELSE json_set(decision,'$.effects[0].action.handoff',json(?1)) END
+    WHERE id=(SELECT id FROM lifecycle_engine_events WHERE acquisition_id=?2
+      AND decision ->> '$.effects[0].action.kind'='publish' ORDER BY turn LIMIT 1)`);
+  for (const handoff of [
+    null,
+    {items:"malformed",remainingItems:[items[2]]},
+    {items:[items[0],"renamed"],remainingItems:[items[2]]},
+    {items:[items[0],items[0]],remainingItems:[items[2]]},
+    {items:published,remainingItems:[items[0],items[2]]},
+    {items:published,remainingItems:["unreserved"]},
+    {items:[items[0],items[2]],remainingItems:[items[1]]},
+  ]) rejected(()=>expect(changeGrant.run(handoff && JSON.stringify(handoff),owner).changes).toBe(1));
+  rejected(()=>{
+    // The held files and issued grant still agree, but a different reserved
+    // member was dropped. A valid subset cannot excuse a damaged reservation.
+    expect(f.db.query(`UPDATE lifecycle_acquisition_items SET reserved=0
+      WHERE acquisition_id=? AND item_id=? AND reserved=1`).run(owner,items[2]!).changes).toBe(1);
+  });
+  await assertPlayback(before);
+  const searches = app.count("search");
+  // Each run starts a new worker with a fresh SQLite connection.
+  await app.run();
+  await assertPlayback(before);
+  expect(proof(before)).toEqual(originalSources);
+  expect(pending()).toEqual([items[2]]);
+  expect(app.count("add-request")).toBe(2);
+  expect(app.count("file-list")).toBe(2);
+  const finale = singles[2]!;
+  await poll(finale,"Finale","crash");
+  await assertPlayback(before);
+  expect(proof(before)).toEqual(originalSources);
+  await app.run();
+  const after = active();
+  expect(after.slice(0,2)).toEqual(before);
+  expect(after[2]).toMatchObject({item:items[2],owner:initial[1]!.owner,hash:sourceRow(f.root,finale).infoHash});
+  await assertPlayback(after);
+  expect(proof(before)).toEqual(originalSources);
+  proof([after[2]!]);
+  expect(scopes()).toEqual(initial);
+  expect(pending()).toEqual([]);
+  expect(app.count("search")).toBe(searches);
+  expect(app.count("file-list")).toBe(3);
+  expect(app.count("add-request")).toBe(3);
+  expect(calls(f.root).filter(call=>call.kind==="accepted").map(call=>call.subject).sort())
+    .toEqual(after.map(c=>c.hash).sort());
+  expect(plex()).toHaveLength(3);
+  expect(offline).not.toHaveBeenCalled();
+  await app.save({before,after,scopes:initial});
 },45_000);
 
 test("Partial or lower quality season packs cannot displace working episodes", async () => {

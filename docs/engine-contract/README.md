@@ -110,6 +110,8 @@ The audiobook default is `gap-free`. Other ordered formats default to `require-e
 
 The original acquisition may finish when playback starts. Ordinary discovery can trigger an extension later. An unknown ending alone schedules no recurring search for a hypothetical next part.
 
+For independent items the engine can publish a verified subset and continue searching for the rest. The first publish command records both lists in `handoff`. Storage checks that the files cover exactly the selected items and that both lists together cover the original reservation exactly once. Only the remaining items pass to the next acquisition. For example, two separate episodes can play while a third is missing. A gap inside an ordered recording still blocks that recording.
+
 ### Comparing a replacement with what already plays
 
 A higher-quality recording can arrive in one file or in parts. The engine checks the replacement on its own. If parts 1–3 already play, new parts 1 and 3 cannot borrow part 2 from the previous recording. All three must be verified together before playback switches. An extension of the same recording can keep the existing files.
@@ -124,6 +126,8 @@ Compare the resulting library in this order.
 2. Prefer higher absolute quality, comparing the weakest item first. The first matching tier wins. Within a tier, each preferred property outranks all later ones combined. A copy has the same rank regardless of what arrived earlier.
 3. Prefer fewer distinct transfers. A single release can replace several equivalent parts. A complete set can replace separate transfers at equal quality when all known members are wanted, eligible and verified together. A partial set or an unknown membership list grants no such preference.
 4. Prefer fewer new bytes, then fewer changes. Keep an equivalent incumbent. Resolve a fresh tie by stable release identity after accounting for ordered positions.
+
+Movie and TV profiles use the exact order of the saved source and resolution pairs. The settings page shows the most preferred pair first. Unknown matches only a release without a source label at that resolution. The default order prefers 1080p WEB over 1080p Unknown, then 720p WEB. Moving 720p WEB above 1080p Unknown reverses that comparison for new requests. Existing requests retain their saved profiles. A source restriction still needs matching evidence. An unlabeled cut defaults to the normal edition. A request for a different cut needs an explicit label. Conflicting listing and file labels block selection. File probes establish resolution, codec, dynamic range and audio languages.
 
 Use bounded alternatives when comparing overlapping covers. Execute only the next action, then reconsider the plan with the new evidence. A new episode can start immediately. When the finale and a full pack arrive together, compare both against the same existing episodes.
 

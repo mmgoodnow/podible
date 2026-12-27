@@ -133,6 +133,8 @@ test("a verified subset activates once and hands off only the missing independen
   const first = drive(s, [{ id: "double", contributions: [{ item: "1" }, { item: "2" }] }]);
   const acquisition = first.s.acquisitions[0];
   expect(acquisition).toMatchObject({ phase: "satisfied", remainingItems: ["3"] });
+  const grants = first.actions.filter(isPublish).map(a => a.handoff);
+  expect(grants).toEqual(Array(2).fill({ items: ["1", "2"], remainingItems: ["3"] }));
   expect(first.ready.map(v => v.item)).toEqual(["1", "2"]);
   expect([...first.ready.map(v => v.item), ...acquisition.remainingItems!].sort()).toEqual(["1", "2", "3"]);
   expect(first.s.notices.map(n => n.actor)).toEqual(["a"]);

@@ -1,13 +1,13 @@
-import type { Catalog, Citation, Coverage, Description, Field, FileEntry, FileReading, Finding,
+import type { Catalog, Citation, Coverage, Description, Field, FileEntry, FileInput, FileReading, Finding,
   Identification, Issue, Listing, ListingReading, Profile, Some, Term, Terms, TextRef } from "./evidence";
 import type { Reader } from "./family";
 
 // Pure constructors shared by the readers. Only the resulting evidence crosses to the engine.
-export type Source = { text: string; ref: TextRef; terms: Terms; file?: FileEntry };
+export type Source = { text: string; ref: TextRef; terms: Terms; file?: FileEntry; release?: Pick<FileInput, "title" | "listing"> };
 export type Match = { subject: string; identification?: Identification };
 type Parts = { positions: Some<number>; total?: number };
-export type Reading = { matches: readonly Match[]; inferred: Terms; part?: Parts };
-type Interpretation = Reading | Issue;
+export type Reading = { matches: readonly Match[]; inferred: Terms; part?: Parts; cites?: readonly Citation[] };
+type Interpretation = Reading | Issue | { issue: Issue; cites: readonly Citation[] };
 
 // A printed range is evidence for exactly these positions, including when
 // they all refer to one physical member. A range alone never states an end.
@@ -66,8 +66,9 @@ function asSource(value: Listing | FileEntry): Source {
 
 export function reader(format: string, fields: readonly Field[],
   parse: (catalog: Catalog, source: Source) => Interpretation, groupKeys: readonly string[] = []): Reader {
-  function describe(catalog: Catalog, value: Listing | FileEntry, observed: boolean) {
+  function describe(catalog: Catalog, value: Listing | FileEntry, observed: boolean, release?: Source["release"]) {
     const source = asSource(value);
+    if (release) source.release = release;
     const { text, ref } = source;
     const cites: [Citation, ...Citation[]] = [{ kind: "text", span: { text: ref, start: 0, end: text.length } }];
     const descriptions: Description[] = [];
@@ -78,7 +79,9 @@ export function reader(format: string, fields: readonly Field[],
       conflicts.push({ reason: "unsafe-member", cites });
       return result;
     }
-    const parsed = parse(catalog, source);
+    const finding = parse(catalog, source);
+    if (typeof finding !== "string" && finding.cites) cites.push(...finding.cites);
+    const parsed = typeof finding !== "string" && "issue" in finding ? finding.issue : finding;
     if (typeof parsed === "string") {
       if (parsed === "ambiguous-number" || parsed === "missing-evidence" || (parsed === "unknown-title" && !source.file)) {
         unresolved.push({ reason: parsed, cites, alternatives: [] });
@@ -146,7 +149,7 @@ export function reader(format: string, fields: readonly Field[],
       const conflicts: FileReading["conflicts"][number][] = [];
       const unresolved: FileReading["unresolved"][number][] = [];
       for (const file of input.files) {
-        const row = describe(input.catalog, file, input.key.stage === "observed");
+        const row = describe(input.catalog, file, input.key.stage === "observed", { title: input.title, listing: input.listing });
         const content = [{ index: file.index, role: "primary" }] as const;
         for (const d of row.descriptions) bundles.push({ ...d, coverage: coverage(d, content, row.part, groupKeys) });
         for (const finding of row.conflicts) conflicts.push({ ...finding, indices: [file.index] });

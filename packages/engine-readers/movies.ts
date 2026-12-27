@@ -1,14 +1,11 @@
-import type { Field, Term } from "../engine/values/evidence";
+import type { Field } from "../engine/values/evidence";
 import type { Registration } from "../engine/values/family";
 import { identityFields, profile, reader, titles, words } from "../engine/values/reading";
 
+import { videoFields, describeVideo } from "./video";
+
 const fields: Field[] = [
-  ...identityFields("year", "cut", "spoken", "language"),
-  { key: "resolution", values: "name", evidence: "either", use: ["quality"] },
-  { key: "source", values: "name", evidence: "either", use: ["quality"] },
-  { key: "proper", values: "name", evidence: "label", use: ["quality"] },
-  ...["resolution", "codec", "language", "range", "cut", "source-resolution"].map((field): Field =>
-    ({ key: "probe-" + field, values: "name", evidence: "observed", use: ["quality"] })),
+  ...identityFields("year", "spoken", "language"), ...videoFields,
 ];
 
 // Find whole titles using the same normalization as titles(). In a collision,
@@ -26,7 +23,7 @@ function occurrences(text: string, names: readonly string[]) {
 }
 
 export const movie: Registration = {
-  format: "movie", fields, schema: "1", readerVersion: "movies-3",
+  format: "movie", fields, schema: "1", readerVersion: "movies-4",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("movie", fields, (catalog, source) => {
     const name = source.text.split(/[\\/]/).pop()!;
@@ -47,12 +44,7 @@ export const movie: Registration = {
         .some(span => !ambiguous.some(a => a.start <= span.start && a.end >= span.end));
     });
     if (!matches.length) return "missing-evidence";
-    const inferred: Term[] = [];
     const year = /(?:^|[ ._(-])((?:19|20)\d\d)(?:[ ._)-]|$)/.exec(name)?.[1];
-    if (year) inferred.push(["year", year]);
-    const resolution = /(?:^|[ ._(-])(\d{3,4}p)(?:[ ._)-]|$)/i.exec(name)?.[1];
-    if (resolution) inferred.push(["resolution", resolution.toLowerCase()]);
-    if (/(?:^|[ ._(-])(?:proper|repack)(?:[ ._)-]|$)/i.test(name)) inferred.push(["proper", "yes"]);
-    return { matches, inferred };
+    return describeVideo(catalog, source, matches, year ? [["year", year]] : []);
   }),
 };

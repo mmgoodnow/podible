@@ -1,6 +1,7 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { copyFile, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import type { Terms } from "@podible/engine/values/evidence";
 import type { Decision, Event, Facts } from "@podible/engine/values/engine";
 import { fixture } from "../fixtures/pressure";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -54,8 +55,9 @@ async function waitingControl(root: string, media: "movie" | "tv", better: Offer
   expect(rows).toHaveLength(1);
   const available = observations(original, root);
   expect(available.map(r => r.state.versions.find(v => v.status === "active")?.quality)).toEqual(
-    ["720p", "720p", "720p", "1080p"].map(width => [
-      ["resolution", width], ["probe-resolution", width], ["probe-codec", "h264"], ["probe-language", ""],
+    ["720p", "720p", "720p", "1080p"].map((width): Terms => [
+      ["resolution", width], ...(width === "720p" ? [["source", "web"], ["source-resolution", "web/720p"]] as const : [["unlabeled-resolution", width]] as const),
+      ["probe-resolution", width], ["probe-codec", "h264"], ["probe-language", ""],
     ]));
   const { state, reading, assignments } = rows[0]!;
   expect(reading.results).toEqual(available[1]!.reading.results);
@@ -86,8 +88,8 @@ for (const media of ["movie", "tv"] as const) test(
       const title = (media === "movie" ? "A Fixture Film 2024 " : "A Work S02E01 ") + suffix;
       return { title, path: title + ".mkv", media, file, visible: false };
     };
-    const first = { ...offer("720p", "small.mkv"), visible: true };
-    const equal = offer("WEB 720p", "small.mkv");
+    const first = { ...offer("WEB 720p", "small.mkv"), visible: true };
+    const equal = offer("WEB-DL 720p", "small.mkv");
     const better = { ...offer("1080p", "video.mkv"), incomplete: true };
     const weaker = offer("BluRay 720p", "small.mkv");
     const accepted = () => calls(root).filter(c => c.kind === "accepted").map(c => c.subject);
@@ -251,4 +253,106 @@ for (const media of ["movie", "tv"] as const) test(
     } finally {
       setSystemTime();
     }
+  }, 40_000);
+
+for (const media of ["movie", "tv"] as const) test(
+  "RSS " + media + " upgrades an unknown source once at the same resolution and preserves the cut", async () => {
+    using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
+    await using f = await fixture();
+    const { root } = f;
+    const app = await scenario(f, "rss-source-" + media);
+    const offer = (suffix: string, visible = false): Offering => {
+      const title = (media === "movie" ? "A Fixture Film 2024 " : "A Work S02E01 ") + suffix;
+      return { title, path: title + ".mkv", media, file: "video.mkv", visible };
+    };
+    const baseline = offer("1080p", true);
+    const upgrade = offer("WEB 1080p");
+    const tie = offer("1080p WEB-DL");
+    const alternate = offer("Director's Cut BluRay 1080p");
+    await app.present([baseline, upgrade, tie, alternate]);
+    await requestCopy(app, media);
+    await app.run();
+    const active = () => app.sql("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active'");
+    const old = active();
+    expect(old).toHaveLength(1);
+    const poll = async (row: Offering, provider: string) => {
+      await presentFeed(root, media, [row], provider);
+      await app.rpc("indexerFeeds.sync", {});
+      await app.run();
+    };
+    await poll(upgrade, "Labeled");
+    const selected = active();
+    expect(selected).toHaveLength(1);
+    expect(selected[0]![0]).toBe(old[0]![0]);
+    expect(selected[0]![1]).not.toBe(old[0]![1]);
+    await poll(tie, "Equivalent");
+    await poll(alternate, "Alternate");
+    // TV refuses a new request for a season that is already in Plex.
+    if (media === "movie") await requestCopy(app, media);
+    await app.run();
+    expect(active()).toEqual(selected);
+    const reads = observations(app, root);
+    expect(reads.map(r => r.assignments.length)).toEqual([1, 0, 0]);
+    for (const {state} of reads.slice(1)) {
+      const version = state.versions.find(v => v.status === "active")!;
+      expect(version.quality).toContainEqual(["source", "web"]);
+      expect(version.edition).toContainEqual(["cut", "normal"]);
+    }
+    expect(calls(root).filter(c => c.kind === "accepted").map(c => c.subject))
+      .toEqual([baseline, upgrade].map(row => sourceRow(root, row).infoHash!));
+    expect(app.count("file-list")).toBe(2);
+    expect(app.sql("SELECT id FROM lifecycle_acquisitions")).toHaveLength(2);
+    expect(offline).not.toHaveBeenCalled();
+    await app.save({old, selected});
+  }, 40_000);
+
+for (const media of ["movie", "tv"] as const) test(
+  "RSS " + media + " honors a saved preference for 720p WEB over 1080p Unknown", async () => {
+    using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
+    await using f = await fixture();
+    const app = await scenario(f, "rss-custom-tiers-" + media);
+    const settings = await app.rpc("settings.get", {});
+    const tiers = settings.movies.qualityPolicy.tiers;
+    const from = tiers.findIndex((t: {resolution: number; source: string}) => t.resolution === 1080 && t.source === "unknown");
+    const to = tiers.findIndex((t: {resolution: number; source: string}) => t.resolution === 720 && t.source === "web");
+    expect(from).toBeGreaterThan(to);
+    expect(to).toBeGreaterThanOrEqual(0);
+    tiers.splice(to, 0, ...tiers.splice(from, 1));
+    await app.rpc("settings.update", { settings });
+    expect((await app.rpc("settings.get", {})).movies.qualityPolicy.tiers).toEqual(tiers);
+    const offer = (suffix: string, file: string, visible = false): Offering => {
+      const title = (media === "movie" ? "A Fixture Film 2024 " : "A Work S02E01 ") + suffix;
+      return { title, path: title + ".mkv", media, file, visible };
+    };
+    const first = offer("1080p", "video.mkv", true);
+    const better = offer("WEB 720p", "small.mkv");
+    const worse = offer("1080p REPACK", "video.mkv");
+    await app.present([first, better, worse]);
+    await requestCopy(app, media);
+    await app.run();
+    const active = () => app.sql("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active'");
+    const before = active();
+    expect(before).toHaveLength(1);
+    for (const row of [better, worse]) {
+      await presentFeed(f.root, media, [row], row === better ? "Preferred" : "Lower");
+      await app.rpc("indexerFeeds.sync", {});
+      // The Plex fixture checks the bytes of the preferred 720p file.
+      await app.run("baseline");
+    }
+    const after = active();
+    expect(after).toHaveLength(1);
+    expect(after[0]![0]).toBe(before[0]![0]);
+    expect(after[0]![1]).not.toBe(before[0]![1]);
+    expect(calls(f.root).filter(c => c.kind === "accepted").map(c => c.subject))
+      .toEqual([first, better].map(row => sourceRow(f.root, row).infoHash!));
+    const reads = observations(app, f.root);
+    expect(reads.map(row => row.assignments.length)).toEqual([1, 0]);
+    expect(reads[1]!.reasons[0]?.reason).toBe("not-better");
+    if (media === "movie") {
+      const { request } = await requestCopy(app, media);
+      expect(request.quality).toMatchObject({ tier: to + 1, tierCount: tiers.length });
+    }
+    expect(app.count("file-list")).toBe(2);
+    expect(offline).not.toHaveBeenCalled();
+    await app.save({before, after});
   }, 40_000);

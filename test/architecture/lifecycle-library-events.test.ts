@@ -13,13 +13,13 @@ import { stoppedCopy, worker } from "./lifecycle-probes";
 const film = (title: string, file = "video.mkv"): Offering => ({
   media: "movie", title, path: title + ".mkv", file, visible: false,
 });
-const initial = { ...film("A Fixture Film 2024 720p", "small.mkv"), visible: true };
+const initial = { ...film("A Fixture Film 2024 WEB 720p", "small.mkv"), visible: true };
 const unknown = film("A Related Film 2024 1080p");
-const tie = film("A Fixture Film 2024 WEB 720p", "small.mkv");
-const otherTie = film("A Fixture Film 2024 BluRay 720p", "small.mkv");
+const tie = film("A Fixture Film 2024 WEB-DL 720p", "small.mkv");
+const otherTie = film("A Fixture Film 2024 720p WEB-DL", "small.mkv");
 const neighbor = film("A Fixture Film 2024 WEB 1080p");
 const episode: Offering = { ...film("A Work S02E01 1080p"), media: "tv" };
-const upgrade = { ...film("A Fixture Film 2024 1080p"), incomplete: true };
+const upgrade = { ...film("A Fixture Film 2024 1080p WEB-DL"), incomplete: true };
 
 type Row = { id: number; acquisition_id: string | null; event_id: string;
   state: string | null; event: string; decision: string };
