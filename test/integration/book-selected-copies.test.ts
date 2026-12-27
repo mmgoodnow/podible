@@ -1,6 +1,6 @@
 import { forQueueBookSelection, forRunCopyDispatch, forSelectedCopies } from "../fixtures/inputs";
 import { publication } from "../fixtures/book-publication";
-import { queueBookSelection } from "../../src/media/book-selection";
+import { queueBookSelection, readBookSelection } from "../../src/media/book-selection";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -13,7 +13,8 @@ import { initializeApplication } from "../../src/db";
 import { AcquisitionParts } from "../../src/db/lifecycle/parts";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
-import * as service from "../../src/library/service";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { selectionPin } from "../../src/runtime/persistence/engine-request";
 import { BookAssets } from "../../src/library/book-assets";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { importReleaseFromPath } from "../../src/library/importer";
@@ -142,31 +143,38 @@ test.each(["part","media","primary media","URL","hash","size","inbox","alternati
   "mismatched %s evidence is rejected before torrent addition", async mismatch => {
   const f = await fixture();
   try {
+    const bookId = f.book.id, item = "ebook:" + bookId;
+    const current = f.repo.assets.addManifestation({bookId, kind:"ebook"});
+    f.repo.assets.addAsset({bookId, manifestationId:current.id, kind:"single", mime:"application/pdf",
+      totalSize:10, files:[{path:"current.pdf",start:0,end:9,size:10,durationMs:0}]});
     using allocate = spyOn(BookAssets.prototype,"ensureManifestation");
-    const plan = service.planSnatchGroup;
-    using corrupt = spyOn(service,"planSnatchGroup").mockImplementation((repo,downloads,request,runtime) => {
-      const first = request.parts[0]!;
-      switch (mismatch) {
-        case "part": first.selected = f.result("wrong-part"); break;
-        case "media": first.alternatives[0]!.mediaType = "audio"; break;
-        case "primary media": first.selected.mediaType = "audio"; break;
-        case "URL": first.selected.url = f.copy.url; break;
-        case "hash": first.selected.infoHash = "a".repeat(40); break;
-        case "size": first.selected.sizeBytes = 11; break;
-        case "inbox": first.inboxId = undefined; break;
-        case "alternative": first.alternatives[0] = f.result("unreviewed"); break;
-        case "second part": request.parts[1]!.selected.title = "Another book"; break;
-        case "order": request.parts.reverse(); break;
-      }
-      return plan(repo,downloads,request,runtime);
+    const { acquisitionId } = queueBookSelection(forQueueBookSelection(f.repo), {
+      bookId: f.book.id, mediaType: "ebook", parts: [f.primary, f.result("second")],
     });
-    const group = mismatch === "second part" || mismatch === "order"
-      ? f.automatic("rss",[f.primary,f.result("second")],[f.copy,f.result("second-copy")])
-      : f.automatic("rss");
-    await expect(group.run()).rejects.toThrow("does not belong");
-    expect(corrupt).toHaveBeenCalledTimes(1);
+    const { id } = f.db.query<{id:string}, [string]>(
+      "SELECT decision_json->>'$.fixedSelection' AS id FROM lifecycle_acquisitions WHERE id=?").get(acquisitionId)!;
+    const plan = readBookSelection(f.repo, id, bookId, "ebook");
+    expect(plan.selection.parts.map(p => p.guid)).toEqual(["primary","second"]);
+    expect(selectionPin(f.db, item)).toEqual({pin:{kind:"edition", id:"book:" + current.id}});
+    // A saved choice authorizes exactly those parts, in that order. It
+    // cannot acquire extra copy or inbox associations after admission.
+    const parts = plan.selection.parts, first = parts[0]!;
+    switch (mismatch) {
+      case "part": first.guid = "wrong-part"; break;
+      case "media": Object.assign(plan.selection, {matchingCopies:[[{...f.copy,mediaType:"audio"}],[]]}); break;
+      case "primary media": first.mediaType = "audio"; break;
+      case "URL": first.url = f.copy.url; break;
+      case "hash": first.infoHash = "a".repeat(40); break;
+      case "size": first.sizeBytes = 11; break;
+      case "inbox": Object.assign(first, {inboxId: 7}); break;
+      case "alternative": Object.assign(plan.selection, {matchingCopies:[[f.result("unreviewed")],[]]}); break;
+      case "second part": parts[1]!.title = "Another book"; break;
+      case "order": parts.reverse(); break;
+    }
+    f.db.run("UPDATE lifecycle_rankings SET plan_json=? WHERE ranking_id=?", [JSON.stringify(plan), id]);
+    expect(() => selectionPin(f.db, item)).toThrow("Book selection changed");
     expect(allocate).not.toHaveBeenCalled();
-    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(0);
+    expect(f.repo.assets.listManifestationsByBook(bookId).map(m => m.id)).toEqual([current.id]);
     expect(f.client.adds).toHaveLength(0);
     expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
     expect(f.repo.jobs.listJobsByType("download")).toHaveLength(0);
@@ -210,8 +218,9 @@ test("ordered book parts retain only their own equivalent candidates; manual sna
         .map(copy => copy.offer.url)).toEqual([copies[index]!.url]);
     }
     const manual = f.result("manual");
-    const {jobId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId:f.book.id,mediaType:"ebook",parts:[manual]});
-    await processAcquireJob(f.context,f.repo.jobs.getJob(jobId)!);
+    const {acquisitionId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId:f.book.id,mediaType:"ebook",parts:[manual]});
+    expect(acquisitionId).toBeTruthy();
+    expect(await operationDispatcher(f.context)()).toBe(true);
     const release = f.repo.bookReleases.byProviderGuid(manual.provider,manual.guid!)!;
     expect(f.repo.selections.keys(release.media_type,release.id)).toEqual([]);
     expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(0);

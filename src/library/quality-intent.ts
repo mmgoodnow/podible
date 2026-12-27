@@ -1,11 +1,10 @@
 import { z } from "zod";
-import { bookQualityAssessmentSchema } from "@podible/books/quality";
 
 import type { MediaType } from "../app-types";
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
-export function bookAutomaticUpgradeAllowed(repo: { getJsonState(key: string): unknown }, bookId: number, media: MediaType): boolean {
-  return repo.getJsonState(bookManualSelectionKey(bookId, media)) === null;
+export function hasManualBookSelection(repo: { getJsonState(key: string): unknown }, bookId: number, media: MediaType): boolean {
+  return repo.getJsonState(bookManualSelectionKey(bookId, media)) !== null;
 }
 
 export const repairSchema = z.object({
@@ -17,7 +16,6 @@ export const repairSchema = z.object({
   status: z.enum(["staged", "active", "retained"]), reason: z.string().nullable(),
 });
 
-export const baselineSchema = z.object({ id: z.number().int().positive(), fingerprint: z.string(), facts: z.unknown() });
 export const selection = z.object({
   jobId: z.number().int().positive(),
   offers: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(2),
@@ -27,9 +25,9 @@ const publication = z.object({
   candidateId: z.number().int().positive(), parts: z.number().int().positive(),
   status: z.enum(["staged", "active", "retained"]), reason: z.string().nullable(),
 });
-export const intentSchema = z.union([
-  publication.extend({ baseline: baselineSchema, preflight: bookQualityAssessmentSchema, assessment: bookQualityAssessmentSchema.nullable() }),
-  publication.extend({ baseline: z.null(), preflight: z.null(), assessment: z.null(),
-    manual: z.literal(true).optional(), selection: selection.optional() }).refine(intent => !intent.selection || intent.selection.offers.length === intent.parts),
-]);
-export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
+// The existing ledger stores first imports under "upgrade" too. Fail
+// closed on old replacement records so they cannot become first imports.
+export const initialSchema = publication.extend({
+  baseline: z.null(), preflight: z.null(), assessment: z.null(),
+  manual: z.literal(true).optional(), selection: selection.optional(),
+}).refine(intent => !intent.selection || intent.selection.offers.length === intent.parts);

@@ -21,10 +21,11 @@ function review<E extends PolicyEvidence>(family: ItemPolicy<E>, evidence: E, fi
   const item = scope.items[0]!;
   const ranked = family.rank(scope, offers, evidence.rank);
   const parts = ranked[0]!.map(index => offers[index]!);
+  const release = family.assess(item, parts, { phase: "release" }, evidence.assess);
   const grade = family.assess(item, parts, { phase: "imported", files }, evidence.assess);
   const assignments = family.coverage(scope, files, evidence.coverage);
   const destination = family.publication(item.id, "3", evidence.publication);
-  return { ranked, grade, assignments, destination };
+  return { ranked, release, grade, assignments, destination };
 }
 
 test("registered album uses the same policy calls for both tracks on a single recording", () => {
@@ -43,15 +44,14 @@ test("book formats keep distinct items and explicit part order", () => {
   const result = review(bookFamily, {
     catalog: ["audio"] as const,
     rank: { query: "Title", results: [{ title: "Title epub" }, { title: "Title audiobook" }] },
-    assess: { improvement: "better", reason: "complete edition", requirements: {
-      work: "compatible", language: "compatible", translation: "not-applicable", narration: "compatible",
-      abridgement: "compatible", edition: "compatible",
-    } } as const,
+    assess: { initial: [{ id: "other", mediaType: "audio", infoHash: null }] } as const,
     coverage: { explicit: true },
     publication: { id: 7, title: "Title", author: "Author" },
   }, parts);
   expect(result).toMatchObject({
-    ranked: [[1], [0]], grade: { eligibility: "eligible" }, destination: "Author/Title",
+    ranked: [[1], [0]], destination: "Author/Title",
+    // Listing evidence can justify inspection but cannot certify the imported files.
+    release: { eligibility: "needs-verification" }, grade: { eligibility: "ineligible" },
     assignments: [{ itemId: "audio:7", fileIds: ["B.mp3", "A.mp3"] }],
   });
 });

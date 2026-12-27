@@ -1,13 +1,12 @@
 import {
-  forFinalizeAudioEdition, forFinalizeBookUpgrade, forQueueAudioEditionRequest,
+  forFinalizeAudioEdition, forFinalizeBookPublication, forQueueAudioEditionRequest,
   forReadAudioEditionStatus,
 } from "../fixtures/inputs";
-import { reviewBookCandidate } from "../../src/library/quality-agent";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as service from "../../src/library/service";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus } from "../../src/library/audio-editions";
-import { finalizeBookUpgrade } from "../../src/library/quality-state";
+import { finalizeBookPublication } from "../../src/library/quality-state";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { model } from "../fixtures/model";
@@ -111,7 +110,7 @@ for (const media of ["audio", "ebook"] as const) {
     } else {
       if (media === "audio")
         await expect(finalizeAudioEdition(forFinalizeAudioEdition(f.repo), owner, candidate)).rejects.toThrow("ordered parts");
-      else expect(await finalizeBookUpgrade(forFinalizeBookUpgrade(f.repo), (book,facts)=>reviewBookCandidate(f.settings,undefined,book,facts), candidate, ()=>{})).toBe("retained");
+      else expect(await finalizeBookPublication(forFinalizeBookPublication(f.repo), candidate, ()=>{})).toBe("retained");
       expect(d.visible()).toBeUndefined();
     }
     expect(f.repo.assets.listAssetsByManifestation(candidate)).toHaveLength(1);
@@ -135,7 +134,7 @@ for (const media of ["audio", "ebook"] as const) {
       expect(f.repo.jobs.getJobStatus(owner)).toBe("cancelled");
       expect(f.signal(1)).toBe(0);
       if (media === "audio") await finalizeAudioEdition(forFinalizeAudioEdition(f.repo), owner, candidate);
-      else await finalizeBookUpgrade(forFinalizeBookUpgrade(f.repo), (book,facts)=>reviewBookCandidate(f.settings,undefined,book,facts), candidate, ()=>{});
+      else await finalizeBookPublication(forFinalizeBookPublication(f.repo), candidate, ()=>{});
       expect(f.repo.assets.findAssetByProducer(owner, 1)).toBeNull();
       expect(d.visible()).toBeUndefined();
       return;

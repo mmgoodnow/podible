@@ -4,7 +4,7 @@ import { sourceOrigin } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import type { Insertable } from "@podible/database";
 import type { AssetRow, ManifestationRow } from "../../app-types";
-import { chooseBookPublications } from "./book-editions";
+import { readBookEditions } from "./book-editions";
 import type { DB } from "@podible/database/schema";
 import { bindBookSources } from "./file-proofs";
 
@@ -63,17 +63,24 @@ export class BookVersions {
 
   remove(edition: ManifestationRow) {
     this.store.remove("book:" + edition.id);
-    if (edition.preferred_score >= 0) this.publish(edition);
   }
 
-  sourceChanged(item: Item, releaseId: number, failed: boolean) {
-    if (this.store.sourceChanged(itemId(item),"book:"+releaseId,failed)) this.publish(item);
-  }
-
-  publish(item: Item) {
-    const winner = chooseBookPublications(this.db, item.book_id)[item.kind]?.manifestation.id;
-    const id = itemId(item);
-    const version = winner == null ? null : "book:" + winner;
-    return this.store.publish(id,version,null,"refresh");
+  // A local file can fill an empty slot. Only explicit publication may replace
+  // a selection, and a failed or withdrawn copy never elects its successor.
+  refresh(edition: ManifestationRow, added = false) {
+    const id = itemId(edition), version = "book:" + edition.id;
+    const active = typedGet(this.db, dbSql.selectFrom("lifecycle_publications")
+      .select("version_id").where("item_id", "=", id).where("status", "=", "active"));
+    if (active && active.version_id !== version) return;
+    if (!active && (!added || typedGet(this.db, dbSql.selectFrom("lifecycle_publications")
+      .select("version_id").where("item_id", "=", id)))) return;
+    const visible = readBookEditions(this.db, edition.book_id).options.filter(({manifestation: row}) =>
+      row.kind === edition.kind && row.preferred_score >= 0);
+    if (active) {
+      if (!visible.some(row => row.manifestation.id === edition.id)) this.store.unpublish(id,version);
+      else this.store.publish(id,version,null,"refresh");
+    } else if (visible.length === 1 && visible[0]!.manifestation.id === edition.id) {
+      this.store.publish(id,version);
+    }
   }
 }

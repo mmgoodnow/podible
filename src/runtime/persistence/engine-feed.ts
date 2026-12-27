@@ -10,7 +10,7 @@ import type { FeedOffer } from "../../media/lifecycle-listings";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
 import { arrival, describe, offers, type Offer } from "./engine-intake";
-import { projectCatalog, readActive } from "./engine-request";
+import { projectCatalog, readActive, selectionPin } from "./engine-request";
 import { aliases, scopes, type Claim } from "./engine-feed-targets";
 import { openOwners, projectAssignments, type Registry } from "./engine-feed-storage";
 import { signalFeed } from "./engine-feed-signal";
@@ -140,6 +140,7 @@ function readGroup(db: Database, registry: Registry, registration: Registration,
     demands:claims.flatMap(c=>c.demand && c.created && c.source ? [{
       id:JSON.stringify([c.demand,c.item]),actor:c.actor===null?c.demand:String(c.actor),item:c.item,
       generation:Date.parse(c.created),source:c.source,purpose:"library" as const,state:"wanted" as const,
+      ...selectionPin(db,c.item),
     }] : []),
     versions:current.flatMap(v=>v && v!=="unverified"?[v]:[]),
     claims:claims.map(({item},i)=>({

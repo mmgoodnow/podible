@@ -5,12 +5,12 @@ import { preferredBookFiles } from "@podible/books/files";
 import { agreesWithAdvertisedPart, bestBookOffer, bookManifestation, clamp01, editionCandidates, plainBookName,
   rankSearchResults, singleBookFile, supportsFormat } from "@podible/books/selection";
 import { resolveMatchingCopies } from "@podible/engine/rules";
-import { Agent, tool } from "@openai/agents";
+import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
 import type { AgentOutputType, JsonSchemaDefinition, ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
 
 import { TEXT_AGENT_MODEL } from "../ai-models";
-import { runBookAgent } from "./quality-agent";
+import { meterAgentProvider } from "../agent-usage";
 import type { ImportInspectionFile } from "./importer";
 import type { BookAssets } from "./book-assets";
 import type { BookReleases } from "./book-releases";
@@ -156,6 +156,22 @@ function determineTrigger(
   if (options.priorFailure) return "prior_failure";
   if (confidence < LOW_CONFIDENCE_THRESHOLD) return "low_confidence";
   return "none";
+}
+
+async function runBookAgent<T>(
+  settings: AppSettings, workflow: "book-selection" | "book-import",
+  modelProvider: ModelProvider | undefined, run: (runner: Runner, signal: AbortSignal) => Promise<T>,
+) {
+  const provider = modelProvider ? null : new OpenAIProvider({ apiKey: settings.agents.apiKey.trim(), useResponses: true });
+  try {
+    const runner = new Runner({
+      modelProvider: modelProvider ?? meterAgentProvider(provider!, workflow),
+      tracingDisabled: true, traceIncludeSensitiveData: false,
+    });
+    return await run(runner, AbortSignal.timeout(Math.max(1000, Math.trunc(settings.agents.timeoutMs || 30000))));
+  } finally {
+    if (provider) await provider.close().catch(() => undefined);
+  }
 }
 
 async function selectionOutput<T extends { confidence: number; reason: string }, O extends AgentOutputType>(

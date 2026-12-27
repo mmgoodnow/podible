@@ -4,11 +4,11 @@ import { builtinIdentities, type FamilyIdentity } from "@podible/application/for
 import { verifiedSelection } from "./availability";
 import { fileManifest, lostVersionFiles } from "@podible/lifecycle/store";
 import type { AssetRow, ManifestationRow } from "../../app-types";
-import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
+import { PENDING_EDITION_SCORE, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
 import { blockedFile } from "./release-evidence";
 import { hiddenVersions } from "./evictions";
 
-// Asset readers and election must exclude the same unavailable versions.
+// Asset readers and first imports must exclude the same unavailable versions.
 export function availableVersion(version:"v.id" | "'book:' || manifestation_id" | "'book:' || a.manifestation_id") {
   return `${version} NOT IN (${hiddenVersions})
     AND NOT EXISTS (SELECT 1 FROM ${lostVersionFiles} lost WHERE lost.version_id=${version})`;
@@ -111,19 +111,6 @@ function bookEditionOptions(db: Database, ids: readonly number[], selections?: R
     manifestation.duration_ms = containers.reduce((total, asset) => total + (asset.duration_ms ?? 0), 0) || null;
   }
   return [...choices.values()];
-}
-
-function preferred(candidates: ManifestationWithContainers[]) {
-  const audio = selectPreferredAudioManifestation(candidates);
-  const ebookAsset = selectPreferredDownloadableEbookAsset(candidates
-    .filter(entry => entry.manifestation.kind === "ebook").flatMap(entry => entry.containers));
-  const ebook = candidates.find(entry => entry.manifestation.id === ebookAsset?.manifestation_id) ?? null;
-  return { audio, ebook, ebookAsset };
-}
-
-// Only the writer elects a new version. Conversion calls this before installation.
-export function chooseBookPublications(db: Database, bookId: number) {
-  return preferred(bookEditionOptions(db, [bookId]));
 }
 
 function projectEditions(options: ReturnType<typeof bookEditionOptions>) {

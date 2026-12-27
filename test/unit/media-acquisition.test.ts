@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
-import { bookAutomaticUpgradeAllowed, bookManualSelectionKey } from "../../src/library/quality-intent";
+import { hasManualBookSelection, bookManualSelectionKey } from "../../src/library/quality-intent";
 import { rankedGroups } from "@podible/engine/choices";
 import { assignPart, completeParts, ownsPart, readPartSnapshot, resumeParts, submitParts } from "@podible/engine/parts";
 
@@ -161,11 +161,11 @@ test("compare the former feed admission rules across presence, demand and manual
   for (const media of ["audio", "ebook"] as const) for (const manual of bits)
     for (const canReview of bits) for (const imported of bits) {
       const settings = { getJsonState: (key: string) => manual && key === bookManualSelectionKey(1, media) ? 1 : null };
-      expect(bookAutomaticUpgradeAllowed(settings, 1, media)).toBe(!manual);
-      expect(bookAutomaticUpgradeAllowed(settings, 1, media === "audio" ? "ebook" : "audio")).toBe(true);
+      expect(hasManualBookSelection(settings, 1, media)).toBe(manual);
+      expect(hasManualBookSelection(settings, 1, media === "audio" ? "ebook" : "audio")).toBe(false);
       const admitted = admitItem({ item: { media, id: 1 }, evicted: false,
         claims: [{ source: "library", userId: null, createdAt: "2026-01-01" }],
-      }, { available: imported, allowReplacement: () => canReview && bookAutomaticUpgradeAllowed(settings, 1, media) });
+      }, { available: imported, allowReplacement: () => canReview && !hasManualBookSelection(settings, 1, media) });
       expect(!!admitted).toBe(!imported || (canReview && !manual));
     }
 });

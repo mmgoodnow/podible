@@ -1,5 +1,4 @@
 import { bookImport } from "./files";
-import { assessBookQuality } from "./quality";
 import { rankSearchResults } from "./selection";
 
 type Format = Parameters<typeof bookImport>[0];
@@ -63,8 +62,7 @@ export const bookFamily = {
       .map(({ result }) => [result.index]);
   },
   assess(item: Item, parts: readonly { id: string }[], inspection: { phase: "release" | "imported" },
-    assessment: Parameters<typeof assessBookQuality>[0] | { initial: readonly Omit<EditionPart,"seeders">[] }) {
-    if (!("initial" in assessment)) return assessBookQuality(assessment);
+    assessment: { initial: readonly Omit<EditionPart,"seeders">[] }) {
     // An intact listing can authorize inspection, never prove the downloaded files.
     const { initial } = assessment;
     const complete = inspection.phase === "release" && parts.length > 0 && parts.length === initial.length &&

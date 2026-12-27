@@ -1,7 +1,6 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { SourceStore } from "@podible/lifecycle/contributions";
-import { BookVersions } from "../db/lifecycle/book-versions";
-import { bookPublicationGuard } from "../db/lifecycle/book-editions";
+import { assertEligible, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import type { InferResult } from "@podible/database";
 import { z } from "zod";
@@ -104,14 +103,11 @@ export class BookReleases {
       const phase = state.parse(status);
       const now = nowIso();
       const previous = this.requireRelease(releaseId);
-      const publication = (previous.status === "failed") !== (phase === "failed")
-        ? bookPublicationGuard(this.db, previous.book_id, previous.media_type) : null;
+      if (previous.status === "failed" && phase !== "failed")
+        assertEligible(this.db, "", previous.info_hash);
       attempts.progress(id(releaseId), phase, error ?? null, now);
-      if (publication) {
-        new BookVersions(this.db).sourceChanged({ book_id: previous.book_id, kind: previous.media_type },
-          releaseId, phase === "failed");
-        publication.verify();
-      }
+      if (phase === "failed" && previous.status !== "failed")
+        new VersionStore(this.db).withdrawSource("book:" + releaseId);
       return this.requireRelease(releaseId);
     });
   }

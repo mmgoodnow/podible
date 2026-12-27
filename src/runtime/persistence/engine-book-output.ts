@@ -75,12 +75,17 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
   // The playback URL belongs to the manifestation. An append preserves
   // its identity and every prior asset, offset and source. The transaction
   // remains invisible until all new objects have been attributed.
-  const prefix = request.retained.length;
-  if (prefix && (kind !== "audio" || version.content.kind !== "parts" || files.length <= prefix ||
+  // Reusing any earlier source is an append. A complete replacement has
+  // its own sources and gets its own playback URL, leaving the old copy intact.
+  const append = origins.some(origin => origin.acquisition !== request.acquisition);
+  const prefix = append ? request.retained.length : 0;
+  if (append && (!prefix || !request.manifestation || kind !== "audio" || version.content.kind !== "parts" || files.length <= prefix ||
       request.retained.some((r, i) => r.file.id !== files[i]?.id || r.file.revision !== files[i]?.revision ||
-        r.path !== objects[i]?.path || r.origin.release !== origins[i]?.release)))
+        r.path !== objects[i]?.path || r.origin.release !== origins[i]?.release ||
+        r.origin.transfer !== origins[i]?.transfer || r.origin.acquisition !== origins[i]?.acquisition) ||
+      origins.slice(prefix).some(origin => origin.acquisition !== request.acquisition)))
     throw Error("Recording extension changed previously published files");
-  const manifestationId = request.manifestation ??
+  const manifestationId = append ? request.manifestation! :
     assets.ensureManifestation(key, { bookId, kind, preferredScore: PENDING_EDITION_SCORE }).id;
   const destination = "book:" + manifestationId;
   const sources = origins.filter((o,i) => i === 0 || origins[i-1]!.transfer !== o.transfer);

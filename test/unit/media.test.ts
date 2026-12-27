@@ -17,10 +17,10 @@ import {
   streamAudioAsset,
   streamAudioManifestation,
 } from "../../src/library/media";
-import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
+import { selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
 import { selectPreferredEpubAsset } from "../../src/library/chapter-analysis";
 import { testStores, type TestStores } from "../fixtures/stores";
-import type { AssetRow, ManifestationRow } from "../../src/app-types";
+import type { AssetRow } from "../../src/app-types";
 
 function setupRepo(): { db: Database; repo: TestStores } {
   const db = new Database(":memory:");
@@ -65,24 +65,6 @@ function asset(overrides: Partial<AssetRow>): AssetRow {
     manifestation_id: null,
     sequence_in_manifestation: 0,
     import_note: null,
-    created_at: "2026-01-01T00:00:00.000Z",
-    updated_at: "2026-01-01T00:00:00.000Z",
-    ...overrides,
-  };
-}
-
-function manifestation(overrides: Partial<ManifestationRow>): ManifestationRow {
-  return {
-    id: 1,
-    book_id: 1,
-    kind: "audio",
-    label: null,
-    edition_note: null,
-    selection_note: null,
-    language: null,
-    duration_ms: 1000,
-    total_size: 100,
-    preferred_score: 0,
     created_at: "2026-01-01T00:00:00.000Z",
     updated_at: "2026-01-01T00:00:00.000Z",
     ...overrides,
@@ -155,64 +137,54 @@ async function createChapterMarkerEpub(filePath: string): Promise<void> {
 }
 
 describe("manifestation selection", () => {
-  test("prefers a single-container m4b audio manifestation over a multi mp3 one", () => {
-    const chosen = selectPreferredAudioManifestation([
-      {
-        manifestation: manifestation({ id: 100, kind: "audio" }),
-        containers: [asset({ id: 1, kind: "multi", mime: "audio/mpeg", duration_ms: 5000, manifestation_id: 100 })],
-      },
-      {
-        manifestation: manifestation({ id: 101, kind: "audio" }),
-        containers: [asset({ id: 2, kind: "single", mime: "audio/mp4", duration_ms: 4000, manifestation_id: 101 })],
-      },
-    ]);
-    expect(chosen?.manifestation.id).toBe(101);
+  function library() {
+    const { db, repo } = setupRepo();
+    const { id: bookId } = repo.catalog.createBook({title:"Title",author:"Author"});
+    const edition = (kind: "audio" | "ebook" = "audio") => repo.assets.addManifestation({bookId, kind}).id;
+    const add = (manifestationId: number, mime = "audio/mpeg", sequenceInManifestation = 0) =>
+      repo.assets.addAsset({bookId,manifestationId,mime,sequenceInManifestation,kind:"single",totalSize:10,
+        durationMs:100,files:[{path:`part-${manifestationId}-${sequenceInManifestation}`,size:10,start:0,end:9,durationMs:100}]}).id;
+    return { repo, edition, add, selected: () => repo.assets.editions(bookId).audio,
+      [Symbol.dispose]() { db.close(); } };
+  }
+
+  test("adding an M4B does not displace a published MP3", () => {
+    using f = library();
+    const original = f.edition();
+    f.add(original);
+    f.add(f.edition(), "audio/mp4");
+    expect(f.selected()?.manifestation.id).toBe(original);
   });
 
   test("ignores ebook manifestations entirely", () => {
-    const chosen = selectPreferredAudioManifestation([
-      {
-        manifestation: manifestation({ id: 100, kind: "ebook" }),
-        containers: [asset({ id: 1, kind: "single", mime: "application/epub+zip" })],
-      },
-    ]);
-    expect(chosen).toBeNull();
+    using f = library();
+    f.add(f.edition("ebook"), "application/epub+zip");
+    expect(f.selected()).toBeNull();
   });
 
-  test("uses preferred_score as the dominant tiebreak", () => {
-    const chosen = selectPreferredAudioManifestation([
-      {
-        manifestation: manifestation({ id: 100, kind: "audio", preferred_score: 0 }),
-        containers: [asset({ id: 1, kind: "single", mime: "audio/mp4", duration_ms: 4000 })],
-      },
-      {
-        // Worse-scoring container, but a much higher preferred_score.
-        manifestation: manifestation({ id: 101, kind: "audio", preferred_score: 1000 }),
-        containers: [asset({ id: 2, kind: "multi", mime: "audio/mpeg", duration_ms: 1000 })],
-      },
-    ]);
-    expect(chosen?.manifestation.id).toBe(101);
+  test("raising a score or deleting another edition cannot replace the selected recording", () => {
+    using f = library();
+    const original = f.edition(), other = f.edition();
+    f.add(original);
+    f.add(other);
+    const third = f.add(f.edition());
+    f.repo.assets.setManifestationPreference(other, 1000);
+    expect(f.selected()?.manifestation.id).toBe(original);
+    expect(f.repo.assets.deleteAsset(third)).toBe(true);
+    expect(f.selected()?.manifestation.id).toBe(original);
   });
 
   test("a two-container manifestation is selectable and reports both containers", () => {
-    const chosen = selectPreferredAudioManifestation([
-      {
-        manifestation: manifestation({ id: 100, kind: "audio" }),
-        containers: [
-          asset({ id: 1, kind: "single", mime: "audio/mpeg", duration_ms: 30 * 60_000, sequence_in_manifestation: 0 }),
-          asset({ id: 2, kind: "single", mime: "audio/mpeg", duration_ms: 45 * 60_000, sequence_in_manifestation: 1 }),
-        ],
-      },
-    ]);
-    expect(chosen?.containers.length).toBe(2);
-    expect(chosen?.containers.map((c) => c.id)).toEqual([1, 2]);
+    using f = library();
+    const original = f.edition();
+    const first = f.add(original), second = f.add(original, "audio/mpeg", 1);
+    expect(f.selected()?.containers.map(c => c.id)).toEqual([first, second]);
   });
 
   test("an empty-containers manifestation is excluded", () => {
-    const chosen = selectPreferredAudioManifestation([
-      { manifestation: manifestation({ id: 100, kind: "audio" }), containers: [] },
-    ]);
-    expect(chosen).toBeNull();
+    using f = library();
+    f.edition();
+    expect(f.selected()).toBeNull();
   });
 });
 

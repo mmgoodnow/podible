@@ -9,7 +9,10 @@ import type { Change, Demand, File, SequenceExtent, Version } from "@podible/eng
 import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
-import { fingerprint } from "@podible/lifecycle/rankings";
+import { fingerprint, RankingStore } from "@podible/lifecycle/rankings";
+import { bookManualSelectionKey } from "../../library/quality-intent";
+import { readBookSelection } from "../../media/book-selection";
+import { releaseOfferFromResult } from "../../media/release-offer";
 
 type Row = {
   acquisition: string; item: string; work: string; format: string; request: string | null;
@@ -170,6 +173,31 @@ function previousExtents(db: Database, acquisitionId: string, items: string[]) {
   return [...extents.values()];
 }
 
+// Project the same manual choice for discovery, on restart and just before
+// publication. Never copy credentials from the saved search into a decision.
+export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
+  const [format, id] = item.split(":");
+  if (format !== "audio" && format !== "ebook") return {};
+  const key = bookManualSelectionKey(Number(id), format);
+  const choice = typedGet(db, sql<{id: string; selection: string | null; held: number}>`
+    SELECT p.version_id AS id, s.value_json IS NOT NULL AND s.value_json <> 'null' AS held,
+      (SELECT a.decision_json->>'$.fixedSelection' FROM lifecycle_acquisitions a
+       JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
+       WHERE m.item_id=p.item_id AND a.decision_json->>'$.fixedSelection' IS NOT NULL
+         AND ((a.status='open' AND m.reserved=1) OR a.id=p.publisher_id)
+       ORDER BY a.created_at DESC,a.id DESC LIMIT 1) AS selection
+    FROM lifecycle_publications p LEFT JOIN app_state s ON s.key=${key}
+    WHERE p.item_id=${item} AND p.status='active'`);
+  if (!choice?.selection && !choice?.held) return {};
+  if (choice.selection) {
+    const plan = readBookSelection({rankings:new RankingStore(db)}, choice.selection, Number(id), format);
+    if (plan.selection.parts.length === 1)
+      return {pin:{kind:"release", id:releaseOfferFromResult(plan.selection.parts[0]!).key}};
+  }
+  // A saved edition or ordered group cannot be superseded by a single offer.
+  return {pin: {kind: "edition", id: choice.id}};
+}
+
 export function readRequest(db: Database, acquisitionId: string) {
   const claims = reservations(db, acquisitionId);
   const { acquisition, work, format: stored } = required(claims)[0];
@@ -177,7 +205,7 @@ export function readRequest(db: Database, acquisitionId: string) {
   const demands: Demand[] = claims.flatMap(row => row.request && row.created && row.source ? [{
     id: JSON.stringify([row.request, row.item]), actor: row.user === null ? row.request : String(row.user),
     source: row.source, generation: Date.parse(row.created), item: row.item,
-    purpose: "library", state: "wanted",
+    purpose: "library", state: "wanted", ...selectionPin(db, row.item),
   }] : []);
   const ids = [...new Set(claims.map(row => row.item))];
   if (ids.some(id => !demands.some(d => d.item === id))) throw Error("Missing live demand for a reserved item");

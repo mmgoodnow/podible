@@ -138,7 +138,7 @@ test("a stale decision cannot be applied against different authority", () => {
   expect(() => apply({ ...s, guards: [{ ...s.guards[0], revision: "changed" }] }, decision)).toThrow("Stale");
 });
 
-test("verified upgrades preserve the incumbent through both proofs and send no new notice", () => {
+function withIncumbents() {
   const setup = initial();
   const input = { ...key("observed"), stage: "observed" as const, release: "previous" };
   setup.versions = items.map((item, index): Version => ({
@@ -146,6 +146,11 @@ test("verified upgrades preserve the incumbent through both proofs and send no n
     content: { kind: "whole", content: [{ index, file: "old" + index, revision: "r", role: "primary",
       inspection: "previous", reading: { input, assistance: { kind: "off" } }, bundle: "old" + item }] },
   }));
+  return setup;
+}
+
+test("verified upgrades preserve the incumbent through both proofs and send no new notice", () => {
+  const setup = withIncumbents();
   const added = reply(declared(found(setup)), files("declared"), "add");
   const checking = reply(added, { kind: "transfer", value: transfer }, "inspect");
   const privateCopies = reply(inspected(checking), files("observed"), "publish");
@@ -155,4 +160,41 @@ test("verified upgrades preserve the incumbent through both proofs and send no n
   expect(ready.versions.filter(v => v.status === "superseded").map(v => v.id)).toEqual(["oldone", "oldtwo"]);
   expect(ready.versions.filter(v => v.status === "active")).toHaveLength(2);
   expect(ready.notices).toBeEmpty();
+});
+
+test("all simultaneous pins constrain selection, including a late pin before activation", () => {
+  const setup = withIncumbents();
+  setup.demands = setup.demands.flatMap(d => [
+    {...d, pin:{kind:"release" as const,id:"A"}},
+    {...d, id:d.id+"other",actor:"other",pin:{kind:"release" as const,id:"B"}},
+  ]);
+  const stopped = reply(found(setup),{kind:"listings-read",value:reading});
+  expect(stopped.attempts).toEqual([]);
+  expect(stopped.versions).toEqual(setup.versions);
+
+  const allowed = withIncumbents();
+  const added = reply(declared(found(allowed)), files("declared"), "add");
+  const checked = reply(added,{kind:"transfer",value:transfer},"inspect");
+  const staged = reply(inspected(checked),files("observed"),"publish");
+  const late = next(staged,{kind:"requested",demand:{...allowed.demands[0],id:"other",actor:"other",pin:{kind:"release",id:"B"}}});
+  const result = reply(late,proof(late));
+  expect(result.versions.filter(v=>v.status==="active")).toEqual([...allowed.versions]);
+  expect(result.versions.some(v=>v.status==="superseded")).toBe(false);
+});
+
+test.each(["declared","observed"] as const)("a pinned edition cannot change in the %s file list", stage => {
+  const setup = withIncumbents();
+  setup.demands = setup.demands.map(d => ({...d,pin:{kind:"edition",id:"selected"}}));
+  const listings = structuredClone(reading);
+  for (const prospect of listings.results[0].prospects) prospect.edition=[["edition","selected"]];
+  const requested = reply(found(setup), {kind:"listings-read",value:listings},"get-file-list");
+  const declared = reply(requested,{kind:"file-list",input:{key:key("declared"),members}},"read-files");
+  const proposed = files("declared");
+  if (proposed.kind!=="files-read") throw Error();
+  if (stage==="observed") for (const b of proposed.value.bundles) b.edition=[["edition","selected"]];
+  const result = stage==="declared" ? reply(declared,proposed)
+    : reply(inspected(reply(reply(declared,proposed,"add"),{kind:"transfer",value:transfer},"inspect")),files("observed"));
+  expect(result.versions).toEqual(setup.versions);
+  expect(result.attempts.every(a=>a.phase==="rejected")).toBe(true);
+  expect(result.intents.some(i=>i.action.kind==="publish")).toBe(false);
 });

@@ -133,7 +133,7 @@
       "architecture/lifecycle-assembly.test.ts#One complete pack beats five individual releases and plays shuffled files in recording order",
       "architecture/lifecycle-assembly.test.ts#A changed prefix or withdrawn recording grant cannot append an already verified part",
       "integration/library-inventory.test.ts#multipart books require every part, but a complete alternative keeps the title available",
-      "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives",
+      "architecture/lifecycle-book-upgrades.test.ts#A complete compatible audiobook replaces MP3 with M4B through RSS and retains the old files",
       "integration/book-quality.test.ts#a finishing multipart sibling cannot publish the incomplete upgrade or displace its recovery on restart",
       "integration/book-quality.test.ts#multipart book recovery has one owner after a lost add reply: interrupted-handoff"
     ],
@@ -316,7 +316,15 @@
       "architecture/lifecycle-feed-upgrades.test.ts#RSS movie evidence reaches the engine before any upgrade, preserves playback and skips weaker releases",
       "architecture/lifecycle-feed-upgrades.test.ts#RSS tv evidence reaches the engine before any upgrade, preserves playback and skips weaker releases",
       "integration/movie-acquisition.test.ts#movie acquisition publishes, upgrades without losing old bytes, and retains equal-quality versions",
-      "integration/book-quality.test.ts#book upgrades require every semantic requirement; format preference cannot override uncertainty or equal quality",
+      "architecture/lifecycle-book-upgrades.test.ts#A complete compatible audiobook replaces MP3 with M4B through RSS and retains the old files",
+      "architecture/lifecycle-book-upgrades.test.ts#Incompatible or uncertain editions do not displace a working audiobook",
+      "architecture/lifecycle-book-upgrades.test.ts#A compatible EPUB replaces a PDF through RSS while the original file survives",
+      "integration/book-publication-reads.test.ts#higher-scored M4B and EPUB additions preserve the selected MP3 and PDF until explicit publication",
+      "integration/book-quality.test.ts#a retired upgrade grant cannot authorize a manual or initial book publication",
+      "unit/engine-readers.test.ts#a container gain requires the same positively identified recording on both sides",
+      "unit/engine-readers.test.ts#ebook language, edition and translation evidence survive a PDF to EPUB upgrade",
+      "unit/engine-readers.test.ts#an illustrated or layout-dependent PDF cannot be replaced on container preference alone",
+      "unit/lifecycle-coverage.test.ts#replacing a whole item requires a verified identity and a complete stated extent",
       "integration/book-quality.test.ts#user-reported wrong-file repair can replace a held manual edition without equating it to the invalid original"
     ],
     "proof": [
@@ -334,7 +342,11 @@
       "unit/lifecycle-consider.test.ts#An empty scope cannot claim a release and irrelevant retained rows cannot suppress a due search",
       "unit/lifecycle-feed-commit.test.ts#a discovery receipt authorizes only the recorded change once within its synchronous transaction",
       "unit/lifecycle-feed-commit.test.ts#changing a nested admission reason invalidates the saved authorization",
-      "integration/book-quality.test.ts#manual choices and concurrent incumbent changes fence both staging and promotion",
+      "architecture/lifecycle-book-upgrades.test.ts#A manual selection made while an upgrade is in flight wins",
+      "architecture/lifecycle-book-upgrades.test.ts#A pending ordered choice blocks an automatic replacement",
+      "architecture/lifecycle-book-upgrades.test.ts#An existing manual edition hold prevents automatic replacement before download",
+      "architecture/lifecycle-book-upgrades.test.ts#A changed incumbent survives a competing audiobook upgrade after restart",
+      "unit/lifecycle-step.test.ts#all simultaneous pins constrain selection, including a late pin before activation",
       "integration/album-lifecycle.test.ts#a changed incumbent invalidates an upgrade across restart without publishing it"
     ],
     "proof": [
@@ -350,7 +362,8 @@
     "checks": [
       "integration/decision-history.test.ts#wrong-file review follows the asset producer across jobs on the same acquisition",
       "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
-      "integration/book-quality.test.ts#defective earlier part reported during review prevents upgrade"
+      "integration/book-quality.test.ts#defective stored contributions cannot return through retry or fallback",
+      "architecture/lifecycle-book-upgrades.test.ts#A newly confirmed defect in an earlier part blocks a replacement"
     ],
     "proof": [
       "acceptance/replacement.test.ts#diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",
@@ -457,8 +470,8 @@
     "checks": [
       "unit/media-publication.test.ts#physical proof accepts a hardlink even if realpath returns its peer, not a symlinked parent",
       "unit/media-publication.test.ts#an equal-sized replacement or symlink during review cannot inherit the original proof",
-      "integration/book-quality.test.ts#bad file sizes never invoke the reviewer or activate a candidate",
-      "integration/book-quality.test.ts#same-size canonical replacement during the awaited reviewer cannot activate an upgrade"
+      "architecture/lifecycle-book-upgrades.test.ts#A truncated file cannot activate an audiobook replacement",
+      "architecture/lifecycle-book-upgrades.test.ts#A same-size file swap cannot activate an audiobook replacement"
     ],
     "proof": [
       "acceptance/inspection.test.ts#a completed torrent with a short file or substituted path cannot publish in any family"
@@ -486,7 +499,7 @@
     "checks": [
       "integration/movie-acquisition.test.ts#Plex infrastructure failure retains the current version and does not reacquire unrelated releases",
       "integration/album-lifecycle.test.ts#an interrupted batch retries only the item confirmed absent at the publisher",
-      "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives"
+      "architecture/lifecycle-book-upgrades.test.ts#A complete compatible audiobook replaces MP3 with M4B through RSS and retains the old files"
     ],
     "proof": [
       "acceptance/availability.test.ts#Plex finding the old path cannot publish a new copy before or after restart",

@@ -1,11 +1,11 @@
 import { RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow, ReleaseRow } from "../../src/app-types";
 import { importReleaseFromPath, prepareBookImport } from "../../src/library/importer";
-import { bookManualSelectionKey, finalizeBookUpgrade } from "../../src/library/quality-state";
+import { bookManualSelectionKey, finalizeBookPublication } from "../../src/library/quality-state";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import type { TestStores } from "./stores";
-import { forBookDownloadClient, forFinalizeBookUpgrade } from "./inputs";
+import { forBookDownloadClient, forFinalizeBookPublication } from "./inputs";
 import { bookImportStages, importRelease } from "../../src/worker/imports";
 import { publication } from "./book-publication";
 
@@ -41,14 +41,13 @@ export async function publishFirstPart(repo: TestStores, client: TorrentClient, 
       return async () => (await importReleaseFromPath(writer, release, prepared, root, options)).assetId;
     },
     imported: id => id === release.id && repo.bookReleases.get(id)?.status === "imported",
-    finish: id => finalizeBookUpgrade({
-      ...forFinalizeBookUpgrade(repo),
-      catalog: writer.catalog,
+    finish: id => finalizeBookPublication({
+      ...forFinalizeBookPublication(repo),
       getJsonState<T>(requested: string) {
         if (requested !== key) throw Error("Wrong edition choice");
         return repo.settings.getJsonState<T>(key);
       },
-    }, async () => { throw Error("Incomplete editions must not be reviewed"); }, id, active),
+    }, id, active),
   }, {id: job.id, type: job.type});
   const inspected = await stages.inspect({release: importRelease(release), payload});
   if (inspected instanceof RejectedRelease) throw inspected;

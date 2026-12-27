@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { emptySlice, step } from "@podible/engine/step";
+import { defaultPolicy } from "../../src/media/lifecycle-policy";
 import type { Basis, Catalog, FileEntry, FileInput, Listing, ListingInput, Terms } from "../../packages/engine/values/evidence";
 import { registrationFor, registrations } from "../../src/worker/lifecycle/readers";
 import { albumCatalog, albumOffers, albumRegistration } from "../fixtures/album-family/lifecycle";
@@ -280,4 +282,80 @@ test("a shorter movie name within a shared title is not independent evidence", (
   expect(listings(listing("b", "The.Orchard.AKA.Orchard.2020")).results[0].prospects).toHaveLength(1);
   scope.groups = [{ ...scope.groups[0], ambiguousNames: ["Orchard"] }];
   expect(listings(listing("c", "The.Orchard.2020")).results[0].prospects).toHaveLength(1);
+});
+
+// Exercise the actual reader and the same pre-acquisition decision as RSS.
+// Previous evidence comes from a separately read file, never the new title.
+function replacement(format: "audiobook" | "ebook", original: string, candidate: string, labels: Terms = []) {
+  const scope = catalog(format);
+  const reg = registrationFor(format);
+  const {files, listings} = fixture(format, scope);
+  const prior = files("observed", file(original)).bundles[0]!;
+  const reading = listings(listing("replacement", candidate, labels));
+  const at = "2026-04-01T00:00:00.000Z";
+  const item = prior.item;
+  const input = { ...reading.key.input, stage:"observed" as const, kind:"files" as const, release:"prior" };
+  const decision = step({
+    ...emptySlice([{scope:"catalog",id:scope.work,revision:scope.revision}]),
+    catalog: { work:scope.work, revision:scope.revision, fields:reg.fields, items:scope.items, queries:[] },
+    policy: defaultPolicy(scope, reg),
+    claims: [{item,owners:[]}],
+    demands: [{id:"request",actor:"reader",generation:1,source:"direct",item,purpose:"library",state:"wanted"}],
+    versions: [{id:"prior",item,status:"active",edition:prior.edition,quality:prior.quality,
+      content:{kind:"whole",content:[{file:"old",revision:"1",role:"primary",index:0,inspection:"old",
+        bundle:prior.id,reading:{input,assistance:{kind:"off"}}}]}}],
+  }, {id:"arrival",at,event:{kind:"batch",reading,input:{key:reading.key.input,listings:[
+    {id:"replacement",source:{source:"fixture",externalId:"replacement",revision:"1"}},
+  ]}}});
+  return decision.changes.filter(c=>c.kind==="assign").map(c=>c.reason);
+}
+
+test("a container gain requires the same positively identified recording on both sides", () => {
+  const stem = "Orchard English Unabridged Edition 1 Narrated by Alice";
+  const current = stem + ".mp3";
+  expect(replacement("audiobook",current,stem+" M4B")).toEqual(["upgrade"]);
+  for (const proposed of [
+    stem.replace("Alice","Bob"), stem.replace("English","Spanish"), stem.replace("Unabridged","Abridged"),
+    stem.replace("Edition 1","Edition 2"), stem.replace("Alice","Unknown"), stem.replace("English",""),
+    stem.replace("Unabridged",""), stem.replace("Edition 1",""), stem.replace("Narrated by Alice",""),
+    stem+" GraphicAudio", stem+" Spanish", stem+" Edition 2", stem+" Part 1", stem+" MP3", "Orchard",
+  ]) expect(replacement("audiobook",current,proposed+" M4B"), proposed).toEqual([]);
+  expect(replacement("audiobook","Orchard.mp3",stem+" M4B")).toEqual([]);
+  expect(replacement("audiobook",current,stem+" M4B",[["narrator","Bob"]])).toEqual([]);
+  expect(replacement("audiobook",current,stem+" MP3")).toEqual([]);
+});
+
+test("ebook language, edition and translation evidence survive a PDF to EPUB upgrade", () => {
+  const stem = "Orchard English Edition 1 Translated by Robin";
+  const current = stem + ".pdf";
+  expect(replacement("ebook",current,stem+" EPUB")).toEqual(["upgrade"]);
+  for (const proposed of [stem.replace("Robin","Rene"),stem.replace("Translated by Robin",""),
+    stem.replace("English","Spanish"),stem.replace("Edition 1","Edition 2"),stem+" Illustrated",stem+" Adapted by Jean"])
+    expect(replacement("ebook",current,proposed+" EPUB"),proposed).toEqual([]);
+  expect(replacement("ebook","Orchard.pdf","Orchard EPUB")).toEqual([]);
+});
+
+test("a language in the work name cannot identify the language of the recording",()=>{
+  const scope = catalog("audiobook");
+  scope.groups[0].names = ["The English Patient"];
+  const read = fixture("audiobook",scope).listings(listing("one","The English Patient Edition 1 Narrated by Alice MP3"));
+  expect(read.results[0].prospects[0]!.edition).not.toContainEqual(["language","en"]);
+});
+
+test("an illustrated or layout-dependent PDF cannot be replaced on container preference alone", () => {
+  const stem = "Orchard English Edition 1";
+  for (const marker of ["Cookbook","Fixed Layout","Illustrated","Graphic Novel"]) {
+    const original = stem+" "+marker+".pdf";
+    expect(replacement("ebook",original,stem+" EPUB")).toEqual([]);
+    expect(replacement("ebook",original,stem+" "+marker+" EPUB")).toEqual([]);
+  }
+  const registration = registrationFor("ebook");
+  const scope = catalog("ebook");
+  const unmarked = registration.reader.readFiles({
+    key:{format:"ebook",work:scope.work,catalog:scope.revision,schema:registration.schema,
+      reader:registration.readerVersion,kind:"files",release:"prior",revision:"1",stage:"observed"},
+    catalog:scope,title:stem+" Cookbook PDF",files:[file(stem+".pdf")],neighbors:[],
+  }).bundles[0]!;
+  expect(unmarked.edition).toContainEqual(["layoutFormat","pdf"]);
+  expect(unmarked.observed).toEqual([]);
 });

@@ -301,3 +301,38 @@ test("an incomplete ordered item never becomes the remainder of a whole-item han
   expect(first.ready).toHaveLength(0);
   expect(first.actions.some(isPublish)).toBe(false);
 });
+
+test("replacing a whole item requires a verified identity and a complete stated extent", () => {
+  const original = drive(initial(),[{id:"incumbent",contributions:[{item:"item",language:"en",encoding:"a"}]}]);
+  expect(original.ready).toHaveLength(1);
+  const replacement = (offers: Offer[]) => {
+    const state = initial();
+    state.policy.profiles = [{item:"item",profile:{
+      tiers:[[["encoding","b"]],[["encoding","a"]]],prefer:[],exclude:[],minimumGain:1,
+    }}];
+    return drive({...state,versions:original.ready,files:original.s.files},offers,"replacement");
+  };
+  const segment = (pos:number, end?:number) => {
+    const offer = part("section-"+pos,[pos],end);
+    offer.contributions[0].encoding = "b";
+    offer.contributions[0].language = "en";
+    return offer;
+  };
+  const open = replacement([segment(1),segment(2)]);
+  expect(open.adds).toEqual([]);
+  expect(open.ready).toEqual(original.ready);
+  const incomplete = replacement([segment(1,3),segment(3,3)]);
+  expect(incomplete.ready).toEqual(original.ready);
+  expect(incomplete.actions.some(isPublish)).toBe(false);
+  for (const stage of ["declared","observed"] as const) {
+    const second = segment(2,2);
+    second[stage] = [{...second.contributions[0],language:"es"}];
+    const changed = replacement([segment(1,2),second]);
+    expect(changed.ready).toEqual(original.ready);
+    expect(changed.actions.some(isPublish)).toBe(false);
+    expect(changed.adds.includes(second.id)).toBe(stage==="observed");
+  }
+  const complete = replacement([segment(1,2),segment(2,2)]);
+  expect(complete.ready[0].content).toMatchObject({kind:"parts",availability:"complete"});
+  expect(complete.s.versions.find(v=>v.id===original.ready[0].id)?.status).toBe("superseded");
+});

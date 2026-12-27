@@ -15,6 +15,23 @@ function score(profile: Profile, terms: Terms) {
 
 type Evaluation = Pick<Slice, "catalog" | "policy" | "versions">;
 
+// A join field which also identifies the item must be established on both
+// sides of a substitution. Joining additional positions can tolerate a missing
+// label, but replacing the existing files cannot use absence as agreement.
+function replacementIdentity(s: Evaluation, previous: Version, claim: Bundle | Prospect) {
+  if (claim.coverage.kind === "parts" && claim.coverage.end.kind !== "stated") return false;
+  const required = s.catalog.fields.filter(f => f.use.includes("identity") && f.use.includes("join"));
+  if (!required.length) return true;
+  const before = previous.edition, after = claim.edition;
+  if (!before.every(t => has(after, t)) || !after.every(t => has(before, t))) return false;
+  return required.every(field => {
+    const matches = after.filter(t => t[0] === field.key);
+    return matches.length === 1 && !!matches[0]![1].trim() &&
+      previous.edition.filter(t => t[0] === field.key).length === 1 &&
+      (field.evidence !== "observed" || has(claim.observed, matches[0]!));
+  });
+}
+
 export function grade(s: Evaluation, claim: Bundle | Prospect, final = false): number | undefined {
   const item = s.catalog.items.find(i => i.id === claim.item);
   const profile = s.policy.profiles.find(p => p.item === claim.item)?.profile;
@@ -34,6 +51,7 @@ export function grade(s: Evaluation, claim: Bundle | Prospect, final = false): n
     return rank;
   }
   if (previous) {
+    if (!replacementIdentity(s, previous, claim)) return;
     const current = score(profile, [...previous.edition, ...previous.quality]);
     if (!current || rank <= current || rank - current < profile.minimumGain) return;
   }
@@ -75,14 +93,24 @@ export function bestClaim<T extends Prospect | Bundle>(s: Evaluation, claims: re
   }).sort((a, b) => b.rank - a.rank || compareId(a.claim.id, b.claim.id))[0];
 }
 
+// Recheck every live pin as the evidence changes. A listing cannot authorize
+// a different edition in the file list. One claimant cannot override another.
+function permitsChoice(s: Slice, release: Id, claim: Description) {
+  return s.demands.every(({state, item, pin}) => {
+    if (state !== "wanted" || item !== claim.item || !pin) return true;
+    if (pin.kind === "release") return pin.id === release;
+    const editions = claim.edition.filter(([key]) => key === "edition");
+    return editions.length === 1 && editions[0]![1] === pin.id;
+  });
+}
+
 // The reason for opening or waking work must be a contribution the same
 // item could actually use during selection. Admission is checked separately
 // once the physical resource and placement are known.
 export function contribution(s: Slice, row: ListingReading["results"][number], item: Id) {
   if (row.conflicts.some(c => !c.item || c.item === item)) return;
   const choice = bestClaim(s, row.prospects, item);
-  if (!choice || s.demands.some(d => d.state === "wanted" && d.item === item && d.pin &&
-    (d.pin.kind === "release" ? d.pin.id !== row.listing : !has(choice.claim.edition, ["edition", d.pin.id])))) return;
+  if (!choice || !permitsChoice(s, row.listing, choice.claim)) return;
   return choice.claim;
 }
 
@@ -144,7 +172,7 @@ export function validDeclared(s: Slice, { release, item, candidate }: Attempt) {
       expected.coverage.kind === "whole" ? b.id === expected.id :
       b.coverage.kind === "parts" && expected.coverage.kind === "parts" && b.coverage.group === expected.coverage.group &&
         sameEdition(s, expected, b);
-    return covered && grade(s, b) !== undefined && members.some(m => m.role === "primary") &&
+    return covered && permitsChoice(s, release, b) && grade(s, b) !== undefined && members.some(m => m.role === "primary") &&
       members.every(m => declared.files.members.some(f => f.index === m.index && f.bytes > 0));
   });
 }
@@ -167,7 +195,7 @@ export function verified(s: Slice, attempt: Attempt): Checked[] {
   const result: Checked[] = [];
   for (const choice of compatibleBundles(reading, item)) {
     const rank = grade(s, choice, true);
-    if (rank === undefined) continue;
+    if (rank === undefined || !permitsChoice(s, release, choice)) continue;
     const coverage = choice.coverage;
     const expected = accepted.some(bundle => {
       if (!compatibleClaim(s, bundle, choice)) return false;

@@ -182,17 +182,6 @@ export function forCrossSeedPlan(s: TestStores) {
   };
 }
 
-export function forCurrentBookQualityBaseline({ assets, bookReleases }: TestStores) {
-  return {
-    assets: {
-      editions: assets.editions.bind(assets),
-      listAssetsByManifestation: assets.listAssetsByManifestation.bind(assets),
-      getAssetFiles: assets.getAssetFiles.bind(assets),
-    },
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-  };
-}
-
 export function forEnsurePresentIntent({ jobs, retention }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),
@@ -230,7 +219,7 @@ export function forFinalizeAudioEdition({ jobs, assets, bookReleases }: TestStor
   };
 }
 
-export function forFinalizeBookUpgrade({ assets, jobs, settings, bookReleases, catalog }: TestStores) {
+export function forFinalizeBookPublication({ assets, jobs, settings, bookReleases }: TestStores) {
   const parts = jobs.acquisitionParts;
   const reviews = assets.reviews;
   return {
@@ -256,7 +245,6 @@ export function forFinalizeBookUpgrade({ assets, jobs, settings, bookReleases, c
       localOutput: parts.localOutput.bind(parts),
       proof: parts.proof.bind(parts),
     },
-    catalog: { getBookRow: catalog.getBookRow.bind(catalog) },
   };
 }
 
@@ -764,7 +752,7 @@ export function forStageBookRepair({ assets, jobs, settings, bookReleases, bookT
   };
 }
 
-export function forStageBookUpgrade({ assets, jobs, settings, bookReleases }: TestStores) {
+export function forStageInitialBook({ assets, jobs, settings }: TestStores) {
   const reviews = assets.reviews;
   return {
     assets: {
@@ -772,12 +760,9 @@ export function forStageBookUpgrade({ assets, jobs, settings, bookReleases }: Te
       getManifestation: assets.getManifestation.bind(assets),
       editions: assets.editions.bind(assets),
       setManifestationPreference: assets.setManifestationPreference.bind(assets),
-      listAssetsByManifestation: assets.listAssetsByManifestation.bind(assets),
-      getAssetFiles: assets.getAssetFiles.bind(assets),
     },
     transaction: jobs.transaction.bind(jobs),
     getJsonState: settings.getJsonState.bind(settings),
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
   };
 }
 

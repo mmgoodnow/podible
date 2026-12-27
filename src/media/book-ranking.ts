@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { bookQualityAssessmentSchema } from "@podible/books/quality";
 import { registrationCacheRef } from "../db/registration-cache";
 import { fingerprint, rankings, rankingId } from "./ranking";
 import { releaseOfferFromResult } from "./release-offer";
@@ -46,7 +45,6 @@ export const pinned = z.strictObject({
   }).optional(),
   approved: z.strictObject({
     position: z.number().int().nonnegative(),
-    assessment: bookQualityAssessmentSchema.nullable(),
     submitted: z.array(z.strictObject({
       part: z.number().int().nonnegative(), key: z.string().min(1),
       releaseId: z.number().int().positive(), cache: registrationCacheRef,

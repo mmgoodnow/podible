@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll } from "@podible/database";
-import { InventoryStore, ReleaseStore } from "@podible/lifecycle/store";
+import { assertEligible, InventoryStore, ReleaseStore } from "@podible/lifecycle/store";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { Catalog, Listing, Some } from "@podible/engine/values/evidence";
 import type { Binding, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
@@ -153,6 +153,9 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
         if ((incumbents.find(v => v.item === version.item)?.id ?? null) !== previous)
           throw Error("Activation would replace a different version");
         const { origins, selected, bindings, evidence } = resolveMembers(db, projection, version, files);
+        // A report may have invalidated a source since inspection. Check
+        // every contribution again under the same transaction as activation.
+        for (const source of origins) assertEligible(db, source.offer, source.native);
         if (publication.result.kind !== "ready" || publication.version !== version.id ||
             publication.id !== fingerprint([publication.destination, version.id, bindings]) ||
             fingerprint(publication.bindings) !== fingerprint(bindings)) throw Error("Publication binding changed");

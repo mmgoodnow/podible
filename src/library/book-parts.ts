@@ -63,12 +63,3 @@ export function bookPartWriters(repo:Reader, intent:Publication,
   });
   return {kind:"mapped",writers,choice:{...choice,publisher}} as const;
 }
-
-// A request returning after file commit must follow the actual writers.
-// Their status decides whether to resume inspection or only publication.
-export function importedBookWriters(repo:Reader & {assets:Pick<BookAssets,"listAssetsByManifestation">}, intent:Publication) {
-  const assets = repo.assets.listAssetsByManifestation(intent.candidateId);
-  if (assets.length !== intent.parts) return;
-  const parts = bookPartWriters(repo,intent,assets);
-  if (parts.kind === "mapped") return parts.writers;
-}

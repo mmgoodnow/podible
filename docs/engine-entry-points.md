@@ -31,6 +31,8 @@ Current owners are relative to `src/worker` unless qualified. Owner names identi
 | Operation | `dispatch-selected-copies` | copy-clock, operations | **Remove** independent admission. Preserve outstanding reuse receipts and route saved alternatives to the step. |
 | Operation | `torrent_metrics_collect` | metrics-operation, operations | **Service** for sampled telemetry. A completion or error becomes a separate observation. |
 
+For book upgrades, the reader reports identity and format evidence. The shared step applies the current preferences and manual choices. Publishing checks the source files and makes the approved version playable. Appending a part preserves the existing stream and its ordered prefix. Replacing a recording creates a separate stream and retains the old files. Neither model review nor an asset refresh can authorize an upgrade.
+
 ## RPC writes
 
 **Both** means JSON-RPC and tRPC. Current owners are modules in `src/runtime/rpc`. The check compares transport membership as well as operation names.

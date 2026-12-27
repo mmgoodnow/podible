@@ -30,6 +30,7 @@ const required = new Map([
 const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling];
 const privateDecisions = /^packages\/engine\/(?:consider|offer|receipts|apply)\.ts$/;
 const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
+const retiredBookWorkflow = /\b(?:assessBookUpgrade|assessBookQuality|bookQualityAssessmentSchema|reviewBookCandidate|stageBookUpgrade|finalizeBookUpgrade|currentBookQualityBaseline|planSnatchGroup|bookAutomaticUpgradeAllowed|chooseBookPublications|selectPreferredAudioManifestation)\b/;
 // Retired worker implementations must stay off the production graph.
 const isolated = /^src\/worker\/(?:provider-step|publication-wait|video-maintenance|media-completion)\.ts$/;
 
@@ -62,6 +63,9 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
       errors.push(file + " writes the engine journal");
     if (source.includes("lifecycle_engine_feed_decisions")) errors.push(file + " uses the separate feed journal");
     if (isolated.test(file)) errors.push("Retired worker " + file);
+    if (file === "src/library/quality-agent.ts") errors.push("Retired book reviewer " + file);
+    if (retiredBookWorkflow.test(source) && !file.endsWith(".sql"))
+      reject(file, retiredBookWorkflow, "uses the retired book upgrade workflow");
     if (!file.startsWith("packages/engine/") && !edges.get(file)?.has(demand) && !edges.get(file)?.has(step) && !edges.get(file)?.has(journal)) continue;
     const scan = createScanner(true, undefined, source);
     let declarations = 0, previous = "";
@@ -112,6 +116,9 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   for (const file of [admission, reservation])
     reject(file, /\b(?:satisfactoryMovie|evaluateVideoQuality|minimumGain|grade|rankOffers|bestClaim)\b/,
       "admission is making a quality decision");
+  for (const file of ["engine-book-output", "engine-video-output", "engine-ordered-output", "engine-library", "engine-request"])
+    reject("src/runtime/persistence/" + file + ".ts", /\b(?:rankOffers|bestClaim|grade|minimumGain|assessCompatibleUpgrade|acceptCandidate)\b/,
+      "persistence is deciding whether to upgrade");
   reject(binding, /\b(?:bookFeedEvidence|movieFeedEvidence|tvFeedEvidence|workFeedEvidence|retainedFeedEvidence|matchBookFeed|matchMovieFeed|matchTvFeed|admit)\b/,
     "old feed workflow or direct admission");
   for (const file of ["packages/engine/consider.ts", "src/runtime/persistence/engine-remainder.ts",
@@ -148,6 +155,10 @@ export function checkDiscoveryControls() {
     [allocation, 'function project() { ensureJob() }'],
     [host, 'export const owner = input.jobId'],
     [invoker, 'dispatchLifecycle(db, job)'],
+    ["src/library/quality-agent.ts", "export function review() {}"],
+    ["src/library/quality-state.ts", "export function finalizeBookUpgrade() {}"],
+    ["src/db/lifecycle/book-versions.ts", "export const winner = chooseBookPublications(db, id)"],
+    ["src/runtime/persistence/engine-book-output.ts", "if (assessCompatibleUpgrade(copy)) publish(copy)"],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],
   ] as const) {
     assert.equal(discoveryViolations(new Map(files).set(file, source), edges).length, 1, source);

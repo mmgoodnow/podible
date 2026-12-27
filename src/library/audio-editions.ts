@@ -110,14 +110,6 @@ export function stageAudioEdition(repo: Update & {assets:Pick<BookAssets,"getMan
   if (!request.candidate) repo.saveDiscoveryDecision(jobId, { ...request, candidate: { id, count } });
 }
 
-export function audioEditionPart(repo: Decision & Assignment, jobId: number, id: number | null, index: number | null) {
-  const request = getRequest(repo, jobId);
-  const candidate = request.candidate;
-  if (!candidate || candidate.id !== id || index === null || index < 0 || index >= candidate.count)
-    throw new Error("Audiobook part does not belong to this edition request");
-  return { part:repo.acquisitionParts.requestedParts(jobId,id)[index] };
-}
-
 export async function finalizeAudioEdition(
   repo: Parameters<typeof bookPartWriters>[0] &
     Update & Assignment & Pick<JobStore,"transaction" | "latestDiscovery"> & {

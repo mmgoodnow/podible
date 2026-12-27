@@ -9,7 +9,6 @@ import { availableVersion, bookPublicationGuard, isBookEditionBlocked, readBookE
 import { NotificationOutbox } from "../notifications/outbox";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
-import { blockedFile } from "../db/lifecycle/release-evidence";
 import { Database } from "bun:sqlite";
 import { nowIso } from "../db";
 import { immediateTransaction } from "../db-transaction";
@@ -130,15 +129,16 @@ export class BookAssets {
       const add = claimAssetFiles(this.db, asset.id, input.files, now);
       versions.editContainer(manifestation, asset, { add });
 
+      this.updateEdition(manifestation, versions, true);
       typedRun(this.db, dbSql.updateTable("books").set({
-          updated_at: now,
-          duration_ms: sql<number | null>`COALESCE(${manifestation.preferred_score === PENDING_EDITION_SCORE ? null : input.durationMs ?? null}, duration_ms)`,
-        }).where("id", "=", input.bookId));
-
-      this.updateEdition(manifestation, versions);
-      // Edits to a previously visible edition must not introduce blocked files.
+        updated_at: now,
+        duration_ms: sql<number | null>`COALESCE((SELECT m.duration_ms FROM manifestation_keys m
+          JOIN lifecycle_publications p ON p.version_id=m.version_id AND p.status='active'
+          WHERE m.id=${manifestation.id} AND p.item_id='audio:'||m.book_id), duration_ms)`,
+      }).where("id", "=", input.bookId));
+      // A report may have invalidated an earlier part since it was added.
       if (publication) {
-        if (add.some(id => blockedFile(this.db,id)))
+        if (this.isManifestationBlocked(manifestation.id))
           throw new Error("Book contains a confirmed defective release");
         publication.verify();
       }
@@ -280,7 +280,7 @@ export class BookAssets {
         throw new Error("Book contains a confirmed defective release");
       const publication = bookPublicationGuard(this.db, manifestation.book_id, manifestation.kind);
       this.preference(manifestationId,score);
-      if (score >= 0 || publication.previous === manifestationId) versions.publish(manifestation);
+      versions.refresh(manifestation);
       publication.verify();
     });
   }
@@ -329,11 +329,11 @@ export class BookAssets {
     return { manifestation: option.manifestation, containers };
   }
 
-  private updateEdition(edition: ManifestationRow, versions: BookVersions) {
+  private updateEdition(edition: ManifestationRow, versions: BookVersions, added = false) {
     typedRun(this.db, sql`UPDATE manifestation_keys SET (duration_ms,total_size,updated_at)=(
       SELECT CASE WHEN SUM(duration_ms)>0 THEN SUM(duration_ms) END,COALESCE(SUM(total_size),0),${nowIso()}
       FROM assets WHERE manifestation_id=${edition.id}) WHERE id=${edition.id}`);
-    if (edition.preferred_score >= 0) versions.publish(edition);
+    if (edition.preferred_score >= 0) versions.refresh(edition, added);
   }
 
   pruneEmptyManifestationIfUnreferenced(manifestationId: number): boolean {

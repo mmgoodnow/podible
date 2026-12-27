@@ -340,19 +340,14 @@ export class VersionStore {
     for (const {id} of sources) attempts.cover(id,[to],"evidence");
   }
 
-  sourceChanged(item:string, release:string, failed:boolean) {
-    const sources = dbSql.selectFrom("lifecycle_file_sources as s")
-      .innerJoin("lifecycle_release_sources as r", join => join
-        .onRef("r.acquisition_id", "=", "s.acquisition_id").onRef("r.part", "=", "s.part"))
-      .select("s.version_id").where("r.release_id", "=", release);
-    if (failed) typedRun(this.db, dbSql.deleteFrom("lifecycle_publications")
-      .where("status", "=", "active").where("item_id", "<>", item).where("version_id", "in", sources));
-    // Reconsider a failed incumbent or a newly available vacant slot, never an alternate.
-    const affected = dbSql.selectFrom(sources.where("s.item_id", "=", item).as("s"))
-      .leftJoin("lifecycle_publications as p", join => join.on("p.item_id", "=", item).on("p.status", "=", "active"))
-      .select("s.version_id").limit(1);
-    return !!typedGet(this.db, failed ? affected.whereRef("p.version_id", "=", "s.version_id")
-      : affected.where("p.version_id", "is", null));
+  // Withdraw only the published mappings that use this failed source.
+  // Other versions are never candidates for promotion during a source update.
+  withdrawSource(release: string) {
+    typedRun(this.db, sql`DELETE FROM lifecycle_publications
+      WHERE status='active' AND (version_id,item_id) IN (
+        SELECT s.version_id,s.item_id FROM lifecycle_file_sources s
+        JOIN lifecycle_release_sources r ON r.acquisition_id=s.acquisition_id AND r.part=s.part
+        WHERE r.release_id=${release})`);
   }
 
   invalidate(selections:readonly {item:string;version:string}[],files:string[],at:string) {
