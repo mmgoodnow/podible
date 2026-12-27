@@ -126,15 +126,21 @@ export function parseSettings(value: string): AppSettings {
   const parsedAuthPlex =
     parsedAuth.plex && typeof parsedAuth.plex === "object" ? (parsedAuth.plex as Partial<AppSettings["auth"]["plex"]>) : {};
   const parsedAgents = (parsed.agents && typeof parsed.agents === "object" ? parsed.agents : {}) as Partial<AppSettings["agents"]>;
-  const movies = parsed.movies && typeof parsed.movies === "object" && !Array.isArray(parsed.movies)
-    ? Object.fromEntries(Object.entries(parsed.movies).filter(([key]) =>
-        key !== "downloadGroupId" && key !== "automaticUpgrades" && key !== "crossSeedPreference"))
-    : parsed.movies;
+  // Older installations kept the migration connection inside the comparison settings.
+  const movies: Record<string, unknown> = parsed.movies ?? {};
+  const tv: Record<string, unknown> = parsed.tv ?? {};
+  const legacy = movies.shadow;
+  if (legacy && typeof legacy === "object" && !("radarrUrl" in movies || "radarrApiKey" in movies)) {
+    if ("radarrUrl" in legacy) movies.radarrUrl = legacy.radarrUrl;
+    if ("radarrApiKey" in legacy) movies.radarrApiKey = legacy.radarrApiKey;
+  }
+  for (const key of ["shadow", "downloadGroupId", "automaticUpgrades", "crossSeedPreference"]) delete movies[key];
+  for (const key of ["lookbackDays", "maxCasesPerSync", "pathMappings"]) delete tv[key];
   return resolveLibraryStorage({
     ...defaults,
     ...parsed,
     movies: movieSettingsSchema.parse(movies ?? {}),
-    tv: tvSettingsSchema.parse(parsed.tv ?? {}),
+    tv: tvSettingsSchema.parse(tv),
     retention: retentionPolicySchema.parse(parsed.retention ?? {}),
     prowlarr: prowlarrSettingsSchema.parse(parsed.prowlarr ?? {}),
     torznab: Array.isArray(parsed.torznab) ? parsed.torznab : defaults.torznab,

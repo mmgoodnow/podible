@@ -48,10 +48,6 @@ export const jobPolicy = {
   screen_issue_diagnosis: job("handler", "diagnose", 1, "none"),
   tv_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["tv-seerr:", "tv-native:"] }),
   movie_dual_write_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["movie-seerr:"] }),
-  tv_shadow_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["tv-shadow:"] }),
-  movie_shadow_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["movie-shadow-sync:"] }),
-  tv_shadow_evaluate: job("handler", "evaluate", 2, "none"),
-  movie_shadow_evaluate: job("handler", "evaluate", 2, "none"),
   indexer_feed_sync: job("handler", "ingest", 1, "none", { priority: "arrival", periodic: ["indexer-feeds:"] }),
   tv_feed_match: job("handler", "match", 1, "none", { priority: "arrival" }),
   movie_feed_match: job("handler", "match", 1, "none", { priority: "arrival" }),
@@ -67,7 +63,8 @@ export const JOB_TYPES = Object.freeze(Object.keys(jobPolicy) as JobName[]);
 
 // The independent clock keeps its persisted kind. Past jobs remain queryable, never dispatchable.
 export const metricsKind = "torrent_metrics_collect";
-export const READABLE_JOB_TYPES = Object.freeze([...JOB_TYPES, metricsKind] as const);
+export const retiredComparisons = ["movie_shadow_sync", "movie_shadow_evaluate", "tv_shadow_sync", "tv_shadow_evaluate"] as const;
+export const READABLE_JOB_TYPES = Object.freeze([...JOB_TYPES, metricsKind, ...retiredComparisons] as const);
 export type ReadableJobType = typeof READABLE_JOB_TYPES[number];
 
 export type MachineJob = {

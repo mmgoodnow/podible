@@ -126,14 +126,6 @@ Old native-movie executions from another client identity fail closed rather
 than silently being replayed against Transmission. Local non-Docker developers
 can use `bun run scripts/container.ts` with `transmission-daemon` installed.
 
-### Radarr shadow mode
-
-See [movie-shadow.md](movie-shadow.md) for the independent read-only observer,
-admin audit UI and settings. Observation does not create native acquisition requests.
-The independent [Seerr feed](movie-seerr.md) and explicit requests use the native
-acquisition path. Cross-seeding and automated action on shadow disagreements are
-not implemented.
-
 ## Verification and Limits
 
 On 2026-11-02 the full local live-agent run passed: three real Prowlarr searches,

@@ -14,10 +14,8 @@ import { settingsRouter } from "./settings-router";
 import { searchRouter, snatchRouter } from "./search-router";
 import { systemRouter } from "./system-router";
 import { moviesRouter, movieRequestsRouter } from "./movies-router";
-import { movieShadowRouter } from "./movie-shadow-router";
 import { movieDualWriteRouter } from "./movie-dual-write-router";
 import { indexerFeedsRouter } from "./indexer-feeds-router";
-import { tvShadowRouter } from "./tv-shadow-router";
 import { retentionRouter } from "./retention-router";
 import { tvRouter } from "./tv-router";
 import { adminWebRouter } from "./admin-web-router";
@@ -50,10 +48,8 @@ const rootRouter = defineRouter({
   movies: moviesRouter,
   issues: issuesRouter,
   requests: movieRequestsRouter,
-  movieShadow: movieShadowRouter,
   movieDualWrite: movieDualWriteRouter,
   indexerFeeds: indexerFeedsRouter,
-  tvShadow: tvShadowRouter,
   retention: retentionRouter,
   recovery: recoveryRouter,
   stewardship: stewardshipRouter,

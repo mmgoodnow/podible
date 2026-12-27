@@ -26,7 +26,7 @@ test("expire only old, successful, payload-free native syncs in bounded pages", 
     schedule("tv-native:50", "tv_sync", { source: "manual" }),
     schedule("manual:3"),
     schedule("tv-native:51", "tv_sync", undefined, "failed"),
-    schedule("tv-shadow:99", "tv_shadow_evaluate"),
+    schedule("tv-native:99", "tv_feed_match"),
     schedule("tv-native:52"),
   ];
   const retry = repo.jobs.createJob({ type: "tv_sync", idempotencyKey: "tv-native:55" });
@@ -57,12 +57,40 @@ test("expire only old, successful, payload-free native syncs in bounded pages", 
 test("a domain reference blocks the entire sync cleanup transaction", () => {
   using db = new Database(":memory:");
   const { repo, schedule } = fixture(db);
-  const a = schedule("movie-shadow-sync:1", "movie_shadow_sync");
-  const b = schedule("tv-shadow:2", "tv_shadow_sync");
+  const a = schedule("movie-seerr:1", "movie_dual_write_sync");
+  const b = schedule("tv-seerr:2", "tv_sync");
   db.exec("CREATE TABLE retained(job_id INTEGER REFERENCES jobs(id))");
   db.query("INSERT INTO retained VALUES (?)").run(b.id);
   expect(() => repo.operations.pruneSyncHistory(Date.now() + 100)).toThrow("FOREIGN KEY");
   expect(repo.jobs.getJobStatus(a.id)).toBe("succeeded");
   expect(repo.jobs.getJobStatus(b.id)).toBe("succeeded");
   expect(db.query("PRAGMA foreign_key_check").get()).toBeNull();
+});
+
+test("startup retires only unfinished comparisons, preserving history and request sync", () => {
+  using db = new Database(":memory:");
+  const { repo } = fixture(db);
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name LIKE '%_shadow_%'").all()).toEqual([]);
+  const current = repo.jobs.createJob({ type: "tv_sync" });
+  const cases = [
+    ["movie_shadow_sync", "ready"], ["movie_shadow_evaluate", "running"],
+    ["tv_shadow_sync", "waiting"], ["tv_shadow_evaluate", "failed"], ["tv_shadow_sync", "done"],
+  ] as const;
+  const ids = cases.map(([kind, status]) => {
+    const jobId = Number(db.run("INSERT INTO jobs(type,created_at) VALUES(?,?)", [kind, new Date().toISOString()]).lastInsertRowid);
+    const run = "job:" + kind + ":" + jobId + ":0";
+    db.run("INSERT INTO operations(id,kind,stage,input_json,status,lease,due_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?)",
+      [run, kind, kind.endsWith("sync") ? "sync" : "evaluate", JSON.stringify({ v: 1, jobId, generation: 0 }),
+        status, status === "running" ? "old-lease" : null, Date.now() + 60000, Date.now()]);
+    db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [jobId, run]);
+    return jobId;
+  });
+  for (let restart = 0; restart < 2; restart++) {
+    const { jobs } = testStores(db);
+    expect(ids.map(id => jobs.getJob(id)?.status)).toEqual(["cancelled", "cancelled", "cancelled", "failed", "succeeded"]);
+    expect(jobs.getJobStatus(current.id)).toBe("queued");
+    expect(jobs.listActivityJobs().map(job => job.id)).toEqual([current.id]);
+    expect(() => jobs.retryJob(ids[3]!)).toThrow("Historical job");
+    expect(db.query("SELECT id FROM operations WHERE lease IS NOT NULL").all()).toEqual([]);
+  }
 });

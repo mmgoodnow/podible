@@ -6,7 +6,7 @@ import { fixtureMovie } from "../fixtures/movie-services";
 
 const fixture = Bun.spawn([process.execPath, "run", "test/fixtures/spa-server.ts"], {
   stdout: "pipe", stderr: "inherit", env: { ...process.env, PORT: "0", TV_FIXTURE: "1", TV_SEARCH_FIXTURE: "",
-    SHADOW_FIXTURE: "", ADMIN_FIXTURE: "", AUTH_FIXTURE: "", FIXTURE_TLS_KEY: "", FIXTURE_TLS_CERT: "" },
+    FEED_FIXTURE: "", ADMIN_FIXTURE: "", AUTH_FIXTURE: "", FIXTURE_TLS_KEY: "", FIXTURE_TLS_CERT: "" },
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 try {

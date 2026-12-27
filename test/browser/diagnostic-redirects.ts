@@ -5,7 +5,7 @@ import path from "node:path";
 
 // The diagnostic APIs are covered by diagnostic-api.test.ts; this suite covers their retired URLs.
 const server = Bun.spawn([process.execPath, "run", "test/fixtures/spa-server.ts"], {
-  stdout: "pipe", stderr: "inherit", env: { ...process.env, PORT: "0", SHADOW_FIXTURE: "1", TV_FIXTURE: "1",
+  stdout: "pipe", stderr: "inherit", env: { ...process.env, PORT: "0", FEED_FIXTURE: "1", TV_FIXTURE: "1",
     ADMIN_FIXTURE: "", AUTH_FIXTURE: "", FIXTURE_TLS_KEY: "", FIXTURE_TLS_CERT: "" },
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;

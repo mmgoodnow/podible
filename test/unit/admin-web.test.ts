@@ -739,7 +739,7 @@ describe("operational facts from the execution authority", () => {
   test("recent diagnostics are lazy, bounded, normalized and include TV/feed job types", async () => {
     await using f = await fixture();
     for (let n = 0; n < 35; n++) f.job({ type: n % 2 ? "tv_feed_match" : "indexer_feed_sync" }, { status: "succeeded", error: null });
-    f.job({ type: "tv_shadow_sync" }, { status: "failed", error: `Error ${secretUrl} ${ownerToken}` });
+    f.job({ type: "tv_sync" }, { status: "failed", error: `Error ${secretUrl} ${ownerToken}` });
     let reads = 0;
     const original = f.repo.jobs.listRecentJobs.bind(f.repo.jobs);
     f.repo.jobs.listRecentJobs = (limit) => { reads++; return original(limit); };
@@ -748,32 +748,11 @@ describe("operational facts from the execution authority", () => {
     const result = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(reads).toBe(1);
     expect(result.diagnostics.recentJobs).toHaveLength(30);
-    expect(result.diagnostics.recentJobs[0]!.type).toBe("tv_shadow_sync");
+    expect(result.diagnostics.recentJobs[0]!.type).toBe("tv_sync");
     expect(result.diagnostics.recentJobs.some((job) => job.type === "tv_feed_match")).toBe(true);
     expect(JSON.stringify(result)).not.toContain(providerKey);
     expect(JSON.stringify(result)).not.toContain(ownerToken);
     expect(JSON.stringify(result)).not.toContain("payload_json");
-  });
-
-  test("failed comparisons name the show and distinguish audit impact from acquisition", async () => {
-    await using f = await fixture();
-    const catalog = { ...fixtureTvEntry(), title: "The Daily Show" };
-    const entry = f.repo.tv.upsertEntry(catalog);
-    const { caseId } = f.repo.tvShadow.capture({ entry, observation: {
-      key: "fixture:daily-show", entry, episodeKeys: [entry.episodes[0]!.key],
-      releaseTitle: "Private source title", sourcePaths: [], libraryPath: null,
-      observedAt: new Date(NOW).toISOString(), sonarr: { outcome: "imported", messages: [] },
-    }, episodeIds: [entry.episodes[0]!.id], policy: defaultVideoQualityPolicy,
-      source: "unavailable", files: [], warnings: [] });
-    const job = f.job({ type: "tv_shadow_evaluate", payload: { caseId } }, { status: "failed", error: `Invalid mapping ${secretUrl}` });
-    f.repo.tvShadow.attachJob(caseId, job.id);
-    const before = f.db.query("SELECT total_changes() AS n").get();
-    const result = await f.ctx().execute(f.router.routes.ops, {});
-    expect(result.incidents).toContainEqual(expect.objectContaining({ title: "The Daily Show: Sonarr comparison",
-      code: "comparison-failed", detail: expect.stringContaining("does not change downloads or your Plex library") }));
-    expect(JSON.stringify(result)).not.toContain(secretUrl);
-    expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
-    expect(f.repo.tv.targets()).toEqual([]);
   });
 
   test("scheduled book cards retain the action and use exact saved provider waits when available", async () => {

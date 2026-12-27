@@ -9,16 +9,14 @@ Reflow scheduling, public API and UI belong to their respective application laye
 
 ```ts
 import { SeerrTvClient, selectedSeerrTvSeasons, TvUpstreamError } from "../src/tv/upstream";
-import { SonarrCatalog, SonarrObserver } from "../src/tv/sonarr";
+import { SonarrCatalog } from "../src/tv/sonarr";
 
 const feed = new SeerrTvClient(settings.movies.seerr);
 const connection = {
   url: settings.tv.sonarrUrl,
   apiKey: settings.tv.sonarrApiKey,
-  lookbackDays: settings.tv.lookbackDays,
 };
 const catalog = new SonarrCatalog(connection);
-const observer = new SonarrObserver(connection);
 ```
 
 `SeerrTvClient` imports/extends `movies/seerr.ts` settings and request schemas;
@@ -38,13 +36,6 @@ optional injected `TvFetcher` for tests.
 - `catalog.get(key)`: `Promise<TvCatalogEntry>` for an exact TVDB/TMDB/local key.
 - `catalog.resolve({tvdbId?, tmdbId?, sonarrSeriesId?})`: exact external-ID lookup.
 - `catalog.resolveSeerr(request)`: uses that request's explicit external IDs/association.
-- `observer.observe()`: `Promise<SonarrObservation[]>`, comparison evidence only.
-
-`SonarrObservation` contains `key`, `entry`, `episodeKeys`, `releaseTitle`,
-`sourcePaths`, `libraryPath`, `observedAt`, and
-`sonarr: { outcome: "imported" | "blocked", messages: string[] }`.
-Observation keys include the Sonarr instance, endpoint and upstream record ID.
-Paths are diagnostic evidence, not authorization to ingest content.
 
 ## Seerr Baseline And Cursor Ownership
 
@@ -117,22 +108,13 @@ unresolved metadata does not fall back to a similarly titled series.
 
 ## Bounds And Failures
 
-Seerr scans are capped at 100 pages / 10,000 scanned rows. Each Sonarr history
-and queue scan is capped at 10 pages / 1,000 rows; history stops once a complete
-page predates the configured lookback. Short/inconsistent, repeated or misdirected
-pages fail rather than reporting a successful truncated scan. Catalog array
-limits are 10,000 series and 50,000 episodes for a series.
-
-Sonarr history supplies imported events (`downloadFolderImported`); queue supplies
-completed transfers/import-blocked or import-pending records. A queue pack without
-an explicit episode association is not evidence for every episode in a season.
-Catalog reads are deduplicated per series during one observation pass.
+Seerr scans are capped at 100 pages or 10,000 rows. Sonarr catalog limits are
+10,000 series and 50,000 episodes per series.
 
 HTTP methods are GET only. API keys travel only in `X-Api-Key` headers; redirects
 are refused. URLs reject credentials, queries and fragments. Transport/configuration,
 HTTP and validation errors do not retain raw exceptions, URLs, bodies or headers.
 Server credentials use ECMAScript private fields, not serializable settings fields.
-Observation diagnostics redact URLs, configured keys and credential-like values.
 
 `TvUpstreamError` exposes `provider`, `status`, `retryable`, and `retryAfterMs`.
 HTTP 429/408/5xx and transport timeouts/outages are retryable. `Retry-After` accepts
@@ -157,8 +139,6 @@ on `develop`. This adapter targets `/api/v3`, not the distinct Sonarr v5 API.
 - [Sonarr series resource](https://github.com/Sonarr/Sonarr/blob/main/src/Sonarr.Api.V3/Series/SeriesResource.cs).
 - [Sonarr series GET and TVDB filter](https://github.com/Sonarr/Sonarr/blob/main/src/Sonarr.Api.V3/Series/SeriesController.cs).
 - [Sonarr episode GET by series](https://github.com/Sonarr/Sonarr/blob/main/src/Sonarr.Api.V3/Episodes/EpisodeController.cs).
-- [Sonarr history GET and included resources](https://github.com/Sonarr/Sonarr/blob/main/src/Sonarr.Api.V3/History/HistoryController.cs).
-- [Sonarr queue GET and supported sort keys](https://github.com/Sonarr/Sonarr/blob/main/src/Sonarr.Api.V3/Queue/QueueController.cs).
 - [Seerr request filtering/sorting and joined seasons](https://github.com/seerr-team/seerr/blob/develop/server/routes/request.ts).
 - [Seerr explicit season request schema](https://github.com/seerr-team/seerr/blob/develop/server/entity/SeasonRequest.ts).
 - [Seerr request status constants](https://github.com/seerr-team/seerr/blob/develop/server/constants/media.ts).

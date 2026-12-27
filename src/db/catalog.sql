@@ -238,13 +238,6 @@ CREATE TABLE movie_request_origins(
   PRIMARY KEY(instance,external_request_id)
 );
 
-CREATE TABLE movie_shadow_cases (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  input_hash TEXT NOT NULL UNIQUE, input_json TEXT NOT NULL,
-  job_id INTEGER REFERENCES jobs(id), result_json TEXT, review_json TEXT,
-  created_at TEXT NOT NULL
-);
-
 CREATE TABLE "movie_target_keys" (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   movie_id INTEGER NOT NULL REFERENCES movies(id),
@@ -535,12 +528,6 @@ CREATE TABLE tv_request_origins (
   PRIMARY KEY(instance,external_request_id,entry_id)
 );
 
-CREATE TABLE tv_shadow_cases (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  input_hash TEXT NOT NULL UNIQUE, input_json TEXT NOT NULL,
-  job_id INTEGER REFERENCES jobs(id), result_json TEXT, created_at TEXT NOT NULL
-);
-
 CREATE TABLE "tv_target_keys" (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   entry_id INTEGER NOT NULL REFERENCES tv_entries(id),
@@ -719,10 +706,6 @@ CREATE UNIQUE INDEX tv_key_by_attempt ON tv_attempt_keys('tv:' || id);
 CREATE UNIQUE INDEX ux_sessions_token_hash ON sessions(token_hash);
 
 CREATE UNIQUE INDEX ux_users_provider_user ON users(provider, provider_user_id);
-
-CREATE TRIGGER tv_shadow_input_immutable BEFORE UPDATE OF input_hash,input_json,created_at ON tv_shadow_cases
-BEGIN SELECT RAISE(ABORT, 'TV shadow evidence is immutable'); END;
-
 
 CREATE VIEW lifecycle_seed_consumers AS
     SELECT DISTINCT k.id AS file_id, x.transfer_id

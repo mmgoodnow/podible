@@ -6,6 +6,8 @@ This is the pre-replacement map at `29d9b4ea`. The first two tables double as in
 
 **How to use this map.** For each row marked **command** or **observation**, run a case that would actually make a lifecycle change. Repeat from the same starting state with the decision step stopped. The host may authenticate, validate, store intake and record external facts. It cannot acquire, activate, replace, notify, retire or change ownership on its own. **Service** rows must keep working independently. A service that also supplies lifecycle evidence sends it through the stated observation boundary. A **remove** row loses its dedicated workflow. Rehearse the conversion of outstanding work, including unknown results and retries, before dropping its wire format.
 
+The Sonarr and Radarr comparison services have been retired. They have no successor. On startup, unfinished comparisons are cancelled and their job records remain readable. Catalog lookups, Seerr request sync and migration previews keep their existing responsibilities.
+
 ## Jobs and independent operations
 
 Current owners are relative to `src/worker` unless qualified. Owner names identify the modules to examine, including callers of the shared stores.
@@ -27,7 +29,6 @@ Current owners are relative to `src/worker` unless qualified. Owner names identi
 | Job | `torrent_stewardship_collect` | bindings/maintenance, src/media/torrent-stewardship-worker | **Observation** of tracker health, seed time and custody. Decisions about removal and test cleanup go through the engine. |
 | Job | `chapter_analysis` `cover_generation` `metadata_hydration` | bindings/library | **Service** for version-bound enrichment. Changed catalog evidence can be observed independently. |
 | Job | `screen_issue_diagnosis` | bindings/diagnosis | **Service** for diagnosis. A trusted scoped report can trigger repair without this service. |
-| Job | `tv_shadow_sync` `movie_shadow_sync` `tv_shadow_evaluate` `movie_shadow_evaluate` | bindings/sync | **Service** for isolated comparison. No authority over the live copy. |
 | Operation | `dispatch-selected-copies` | copy-clock, operations | **Remove** independent admission. Preserve outstanding reuse receipts and route saved alternatives to the step. |
 | Operation | `torrent_metrics_collect` | metrics-operation, operations | **Service** for sampled telemetry. A completion or error becomes a separate observation. |
 
@@ -58,7 +59,6 @@ For book upgrades, the reader reports identity and format evidence. The shared s
 | Both | `retention.evict` `tvRetention.evict` | retention, tv-retention | **Command** for eviction. Reserving space cannot directly unpublish content. |
 | Both | `settings.update` `adminWeb.selectPlexServer` | settings, admin-web | **Observation** of changed settings or destination. Re-evaluate saved facts and stale proofs. |
 | Both | `adminWeb.prepareMigrationRehearsal` `adminWeb.advanceMigrationRehearsal` | admin-web | **Service** for isolated conversion rehearsal only. |
-| Both | `tvShadow.retry` `tvShadow.sync` `movieShadow.retry` `movieShadow.sync` `movieShadow.review` | shadow | **Service** for comparison and verdicts. |
 | Both | `library.rehydrate` `library.requestTranscription` `openlibrary.setCover` `notifications.setWatch` | library, openlibrary, notifications | **Service** for enrichment and subscriptions. Delivery failure cannot restart acquisition. |
 | JSON | `auth.beginAppLogin` `auth.exchange` `auth.logout` | auth | **Service** for identity and session control. |
 

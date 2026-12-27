@@ -94,17 +94,16 @@ function ActivityProblem({ incident, onRetried }: { incident: Ops["incidents"][n
   };
   const retryable = (incident.jobId !== null || !!incident.copyDispatchId) && ["manual-retry", "cancelled"].includes(incident.recovery);
   const correction = problemAction(incident.code);
-  const comparison = incident.code === "comparison-failed";
   const mapping = incident.code === "tv-season-mapping" && incident.jobId === null;
   return <article className="activity-item problem" aria-label={incident.title}>
     <div className="activity-item-heading"><h3><WorkTitle title={incident.title} href={incident.href} /></h3>
-      <span className="activity-badge">{mapping ? "Episode mapping needed" : comparison ? "Comparison stopped" : retryable ? "Stopped" : "Needs attention"}</span></div>
+      <span className="activity-badge">{mapping ? "Episode mapping needed" : retryable ? "Stopped" : "Needs attention"}</span></div>
     <p>{incident.detail}</p>
     <p>{mapping ? "Podible researches episode correspondences and retries automatically. There is no need to retry the download." : <Recovery recovery={incident.recovery} nextWakeAt={incident.nextWakeAt} />}</p>
     {correction && <div className="actions">{correction.href.startsWith("#") ? <a className="button" href={correction.href}>{correction.label}</a>
       : <Link className="button" href={correction.href}>{correction.label}</Link>}</div>}
     {retryable && !correction && <div className="actions"><button disabled={retry.isPending} onClick={requestRetry}>
-      {retry.isPending ? "Requesting retry..." : comparison ? "Retry comparison" : incident.copyDispatchId ? "Retry cross-seeding" : "Retry"}</button></div>}
+      {retry.isPending ? "Requesting retry..." : incident.copyDispatchId ? "Retry cross-seeding" : "Retry"}</button></div>}
     {retry.error && <p role="alert">Could not confirm the retry: {retry.error.message}. Check the refreshed status before trying again.</p>}
     <ReleaseHistory decisions={incident.decisions} />
     {!mapping && <details><summary>Technical details</summary><p>{incident.code}{incident.jobId ? ` / job #${incident.jobId}` : ""}</p>

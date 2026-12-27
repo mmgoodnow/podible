@@ -25,8 +25,8 @@ test("migration inventories preserve unknowns, source numbering and paging witho
   } });
   try {
     const settings = defaultSettings();
-    settings.movies.shadow.radarrUrl = `${server.url.origin}/radarr`;
-    settings.movies.shadow.radarrApiKey = "private-key";
+    settings.movies.radarrUrl = `${server.url.origin}/radarr`;
+    settings.movies.radarrApiKey = "private-key";
     settings.tv.sonarrUrl = `${server.url.origin}/sonarr`;
     settings.tv.sonarrApiKey = "other-private-key";
     const first = await previewLibraryMigration(settings, { source: "radarr", limit: 2 });
@@ -49,8 +49,8 @@ test("migration inventories preserve unknowns, source numbering and paging witho
 
 test("migration refuses redirects, invalid schemas and oversized responses without exposing upstream secrets", async () => {
   const settings = defaultSettings();
-  settings.movies.shadow.radarrUrl = "https://upstream.invalid/base";
-  settings.movies.shadow.radarrApiKey = "private-key";
+  settings.movies.radarrUrl = "https://upstream.invalid/base";
+  settings.movies.radarrApiKey = "private-key";
   for (const response of [new Response(null, { status: 302, headers: { Location: "https://elsewhere.invalid/" } }),
     new Response("private-key", { status: 401 }), Response.json([{ id: 1, title: "Bad", statistics: { episodeFileCount: -1 } }]),
     new Response("x".repeat(16 * 1024 * 1024 + 1))]) {
@@ -68,8 +68,8 @@ test("migration refuses redirects, invalid schemas and oversized responses witho
 test("joint scan preserves partial failure and uses exact IDs without claiming file availability or exposing upstream fields", async () => {
   const settings = defaultSettings();
   settings.storageRoot = process.cwd();
-  settings.movies.shadow.radarrUrl = "https://radarr.invalid/base";
-  settings.movies.shadow.radarrApiKey = "test-key";
+  settings.movies.radarrUrl = "https://radarr.invalid/base";
+  settings.movies.radarrApiKey = "test-key";
   settings.tv.sonarrUrl = "https://sonarr.invalid";
   settings.tv.sonarrApiKey = "other-key";
   const seen: string[] = [];

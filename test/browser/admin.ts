@@ -11,7 +11,7 @@ const certificate = Bun.spawnSync(["openssl", "req", "-x509", "-newkey", "rsa:20
 assert.equal(certificate.exitCode, 0, "Unable to generate local TLS fixture certificate");
 const server = Bun.spawn([process.execPath, "run", "test/fixtures/spa-server.ts"], {
   stdout: "pipe", stderr: "inherit",
-  env: { ...process.env, PORT: "0", ADMIN_FIXTURE: "1", TV_FIXTURE: "", SHADOW_FIXTURE: "", AUTH_FIXTURE: "",
+  env: { ...process.env, PORT: "0", ADMIN_FIXTURE: "1", TV_FIXTURE: "", FEED_FIXTURE: "", AUTH_FIXTURE: "",
     FIXTURE_TLS_KEY: key, FIXTURE_TLS_CERT: cert },
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;

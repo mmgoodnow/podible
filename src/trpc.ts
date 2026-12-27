@@ -13,10 +13,8 @@ import { publicFailureMessage } from "./rpc/public-error";
 import type { RpcContext } from "./http/rpc-context";
 import { moviesRouter, movieRequestsRouter } from "./rpc/movies-router";
 import { issuesRouter } from "./rpc/issues-router";
-import { movieShadowRouter } from "./rpc/movie-shadow-router";
 import { movieDualWriteRouter } from "./rpc/movie-dual-write-router";
 import { indexerFeedsRouter } from "./rpc/indexer-feeds-router";
-import { tvShadowRouter } from "./rpc/tv-shadow-router";
 import { retentionRouter } from "./rpc/retention-router";
 import { tvRouter } from "./rpc/tv-router";
 import { settingsRouter } from "./rpc/settings-router";
@@ -174,7 +172,6 @@ export const appRouter = t.router({
     "backfill", "retry",
   ),
   retention: web(retentionRouter, "status", "audit", "preview", "evict"),
-  tvShadow: web(tvShadowRouter, "status", "list", "get", "sync", "retry"),
   indexerFeeds: web(indexerFeedsRouter, "releases", "status", "sync"),
   book: web(bookWebRouter,
     "audioEditionRequests", "requestAudioEdition", "diagnostics", "activity",
@@ -198,7 +195,6 @@ export const appRouter = t.router({
     }),
   }),
   movieDualWrite: web(movieDualWriteRouter, "status", "list", "sync", "backfill"),
-  movieShadow: web(movieShadowRouter, "status", "list", "get", "sync", "retry", "review"),
   movies: web(moviesRouter, "status", "search", "get", "pageExtras", "request"),
   requests: t.router({
     list: forward(movieRequestsRouter.routes.list, { input: z.union([z.strictObject({}), familyPage]) }),

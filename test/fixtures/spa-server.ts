@@ -1,5 +1,4 @@
 import { historicalBookDispatch } from "./historical-reuse";
-import { describe } from "@podible/engine/values/preference";
 import { forMovieAdmission, forScheduleBookCopies, forTorrentCache } from "./inputs";
 import { dispatch } from "@podible/application/reuse-command";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -23,11 +22,7 @@ import { testWorker } from "./native-worker";
 import { fixtureMovie } from "./movie-services";
 import { seerrInstance } from "../../src/media/seerr";
 import { tvSeerrFeedKey, tvSeerrMappingKey } from "../../src/tv/sync";
-import { observedFiles } from "../../src/media/observed-files";
-import { factsFromVideoProbe } from "@podible/video/facts";
-import { videoProfile, videoTerms } from "@podible/video/quality";
 import type { TvCatalogEntry } from "../../src/tv/types";
-import { tvShadowInputSchema } from "../../src/tv/shadow-types";
 import { createHash } from "node:crypto";
 import { safeReturnPath } from "../../src/redirects";
 import { seedTransferMetricsFixture } from "./transfer-metrics";
@@ -59,8 +54,8 @@ if (process.env.ADMIN_FIXTURE) {
   settings.auth.plex = { ...settings.auth.plex, ownerToken: "admin-fixture-owner-secret", machineId: "fixture-mendel" };
   settings.agents.apiKey = "admin-fixture-agent-secret";
   settings.rtorrent.url = "http://admin-fixture.invalid/RPC2";
-  settings.movies.shadow.radarrUrl = "https://radarr-fixture.invalid/radarr";
-  settings.movies.shadow.radarrApiKey = "admin-fixture-provider-secret";
+  settings.movies.radarrUrl = "https://radarr-fixture.invalid/radarr";
+  settings.movies.radarrApiKey = "admin-fixture-provider-secret";
   await fs.mkdir(settings.libraryRoot);
   await fs.mkdir(path.join(settings.movies.managedRoot,"objects"),{recursive:true});
   repo.settings.updateSettings(settings);
@@ -141,17 +136,13 @@ if (process.env.ADMIN_FIXTURE) {
     title: "Tom and Jerry", tmdbId: 340782, tvdbId: 72860, approvedSeasons: [1, 2, 3], catalogSeasons: [0, 1940, 1950, 1960],
     reason: "Synthetic unresolved provider mapping", firstSeenAt: new Date().toISOString(), lastAttemptAt: new Date().toISOString() }]);
 }
-if (process.env.SHADOW_FIXTURE) {
+if (process.env.FEED_FIXTURE) {
   settings.prowlarr={url:"https://fixture-prowlarr.invalid",apiKey:"fixture-private-key"};
-  settings.movies.shadow.enabled = true;
-  settings.movies.shadow.radarrUrl = "http://radarr:7878";
   repo.settings.updateSettings(settings);
   const now=new Date().toISOString();
   repo.releaseInbox.ensureFeed("rss-fixture","Fixture indexer","movie",now);
   repo.releaseInbox.succeed("rss-fixture","head","Earlier releases are outside the available feed history.",now);
   repo.releaseInbox.fail("rss-fixture",{provider:"Fixture indexer",kind:"unavailable",status:429,retryAt:Date.now()+60_000,message:"Indexer Fixture indexer is temporarily unavailable (HTTP 429)."},now);
-  const { caseId } = repo.movieShadow.capture({ observation: { key: "fixture:history:1", movie: fixtureMovie, releaseTitle: "A Fixture Film 2024", sourcePaths: [], observedAt: new Date().toISOString(), radarr: { outcome: "imported", messages: [] } }, policy: settings.movies.qualityPolicy, files: [], source: "unavailable", warnings: ["Source is missing or has moved"] });
-  repo.movieShadow.finish(caseId, { decision: "unobservable", selectedFile: null, reason: "No source files remain", facts: null, quality: null, probes: [], probeErrors: [], model: "fixture", evaluatedAt: new Date().toISOString() });
 }
 let advanceTvFixture: ((gib: number) => void) | undefined;
 let acquisitionTransmission: AdminTransmissionReader | undefined;
@@ -159,8 +150,7 @@ if (process.env.TV_FIXTURE) {
   settings.movies.seerr = { ...settings.movies.seerr, url: "https://fixture-seerr.invalid", apiKey: "tv-fixture-seerr-private" };
   settings.agents.apiKey = "tv-fixture-agent-private";
   settings.tv = { ...settings.tv, sonarrUrl: "https://fixture-sonarr.invalid/sonarr", sonarrApiKey: "tv-fixture-sonarr-private",
-    managedRoot: path.join(root, "tv-managed"), plexSectionId: "19", plexViewPath: "/fixture/plex/tv",
-    pathMappings: [{ remoteRoot: "/tv-fixture", localRoot: root }] };
+    managedRoot: path.join(root, "tv-managed"), plexSectionId: "19", plexViewPath: "/fixture/plex/tv" };
   repo.settings.updateSettings(settings);
   const now = new Date().toISOString(), instance = seerrInstance(settings.movies.seerr.url);
   repo.settings.setJsonState(tvSeerrFeedKey(instance), { baselineId: 726, cursor: now });
@@ -200,12 +190,11 @@ if (process.env.TV_FIXTURE) {
       message: null, observedAt: new Date().toISOString() });
     advanceTvFixture = gib => { downloadedGiB = gib; };
   }
-  const acquisition = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: native.requestId, reason: "initial" }).primary!), { status: "succeeded" }).acquisition;
+  const acquisition = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: native.requestId, reason: "initial" }).primary!).acquisition;
   const probe = { format: { duration: "1440" }, streams: [
     { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, color_transfer: "bt709" },
     { codec_type: "audio", tags: { language: "jpn" } },
   ] };
-  const facts = factsFromVideoProbe(probe, { identityVerified: true, source: "web", cut: null, proper: null });
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{
     id: "tv-browser-content", relativePath: "files/tv-browser-native.mkv", sizeBytes: 10, probe, episodeIds: [native.episodeIds[0]!],
   }]);
@@ -217,19 +206,6 @@ if (process.env.TV_FIXTURE) {
   seedTvCrossSeed(repo, native.targetId, "Fixture Sequel 01 WEB", ["tv-browser-content"]);
   repo.tv.decision(acquisition.id, { plan: { files: [{ name: "native-selected-file.mkv", episodeIds: [native.episodeIds[0]!] }] }, reason: "Fixture first episode available; future intent retained" });
   repo.tv.event(native.targetId, acquisition.id, "tv-browser-event", "retained", "One native episode available; future episode intent retained");
-  await fs.writeFile(path.join(root, "tv-audit.mkv"), "synthetic TV audit evidence");
-  const observation = { key: "sonarr:fixture:queue:1:entry:anidb:200", sourceKey: "sonarr:fixture:queue:1", entry: catalog,
-    episodeKeys: ["tvdb:1002"], releaseTitle: "Fixture Sequel 02 WEB 1080p", observedAt: now,
-    sourcePaths: ["/tv-fixture/tv-audit.mkv"], libraryPath: null,
-    sonarr: { outcome: "blocked" as const, messages: ["Fixture Sonarr import blocked"] } };
-  const captured = repo.tvShadow.capture(tvShadowInputSchema.parse({ observation, entry: repo.tv.entry(native.entryId)!, episodeIds: [native.episodeIds[1]!],
-    policy: settings.movies.qualityPolicy, ...await observedFiles(observation, settings.tv.pathMappings) }));
-  const auditJob = seedJob(repo.jobs, { type: "tv_shadow_evaluate", payload: { caseId: captured.caseId }, status: "succeeded", idempotencyKey: "tv-browser-audit" });
-  repo.tvShadow.attachJob(captured.caseId, auditJob.id);
-  repo.tvShadow.finish(captured.caseId, auditJob.id, { decision: "import", reason: "Fixture independent episode and probe evidence agrees",
-    files: [{ index: 0, name: "tv-audit.mkv", episodeIds: [native.episodeIds[1]!], facts,
-      quality: describe(videoProfile(settings.movies.qualityPolicy), videoTerms(facts)), reason: "Exact provider episode maps to the observed file" }],
-    unmappedEpisodeIds: [], probes: [{ index: 0, name: "tv-audit.mkv", probe }], probeErrors: [], model: "fixture", evaluatedAt: now });
 }
 const fixture = createFixtureMovieServices(root);
 let acquisitionEvents = new AcquisitionEvents();
@@ -239,7 +215,6 @@ const runtime = queueOnly ? null : await testWorker({
     db: repo.db,
     getSettings: () => repo.settings.ensureSettings(),
     movieServices: fixture.services,
-    movieShadowServices: { observe: async () => [], inspect: fixture.services.decider.inspect, probe: fixture.services.probe },
     indexerFeedSources: async () => [],
     onAcquisitionChange: () => acquisitionEvents.notify(),
     onLog() {},
@@ -249,7 +224,7 @@ const user = repo.identity.upsertUser({
   provider: "local",
   providerUserId: "spa-fixture",
   username: "reader",
-  isAdmin: Boolean(process.env.SHADOW_FIXTURE || process.env.TV_FIXTURE || process.env.ADMIN_FIXTURE),
+  isAdmin: Boolean(process.env.FEED_FIXTURE || process.env.TV_FIXTURE || process.env.ADMIN_FIXTURE),
 });
 repo.identity.createSession(
   user.id,

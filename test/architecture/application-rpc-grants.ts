@@ -17,7 +17,6 @@ import * as jobs from "../../src/application/jobs";
 import * as library from "../../src/application/library";
 import { refreshLibrary } from "../../src/application/library-refresh";
 import * as dual from "../../src/application/movie-dual-write";
-import * as shadow from "../../src/application/shadow";
 import * as movies from "../../src/application/movies";
 import * as notifications from "../../src/application/notifications";
 import * as openlibrary from "../../src/application/openlibrary";
@@ -136,12 +135,6 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "movieDualWrite.list": [dual.listMovieFeed, methods("origins")],
     "movieDualWrite.status": [dual.movieFeedStatus, methods("feed latestSync")],
     "movieDualWrite.sync": [dual.syncMovieFeed, methods("configured enqueue")],
-    "movieShadow.get": [shadow.getMovieShadowCase, methods("readCase")],
-    "movieShadow.list": [shadow.listCases, methods("cases")],
-    "movieShadow.retry": [shadow.retryMovieShadow, methods("caseExecution")],
-    "movieShadow.review": [shadow.reviewMovieShadow, methods("readCase recordReview")],
-    "movieShadow.status": [shadow.shadowStatus, methods("configuration latestSync")],
-    "movieShadow.sync": [shadow.syncMovieShadow, methods("enabled enqueueSync")],
     "movies.get": [movies.getMovie, methods("saved fetchMovie myRequests available")],
     "movies.pageExtras": [movies.moviePageExtras, methods("extras")],
     "movies.request": [movies.requestMovie, methods("saved fetchMovie transaction qualityPolicy claim")],
@@ -200,11 +193,6 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "tvRetention.audit": [seasons.auditSeason, methods("audit")],
     "tvRetention.evict": [seasons.evictSeason, methods("revalidateAndQueue")],
     "tvRetention.preview": [seasons.previewSeasons, methods("preview")],
-    "tvShadow.get": [shadow.getTvShadowCase, methods("readCase")],
-    "tvShadow.list": [shadow.listCases, methods("cases")],
-    "tvShadow.retry": [shadow.retryTvShadow, methods("caseExecution")],
-    "tvShadow.status": [shadow.shadowStatus, methods("configuration latestSync")],
-    "tvShadow.sync": [shadow.syncTvShadow, methods("sonarrConfigured enqueueSync")],
   };
 }
 
@@ -232,7 +220,6 @@ const defaults: Record<string, object> = {
   "library.series": { seriesKey: undefined, limit: undefined },
   "library.transcriptStatus": { manifestationId: undefined },
   "movieDualWrite.list": { limit: 50 },
-  "movieShadow.list": { limit: 50, includeHistory: false },
   "openlibrary.covers": { limit: undefined },
   "openlibrary.search": { limit: undefined },
   "recovery.inventory": { afterTargetId: 0, limit: 20 },
@@ -243,7 +230,6 @@ const defaults: Record<string, object> = {
   "tv.list": { limit: 25 },
   "tvRetention.audit": { scheme: "tvdb:aired" },
   "tvRetention.evict": { scheme: "tvdb:aired" },
-  "tvShadow.list": { limit: 25, includeHistory: false },
 };
 
 // Operations receive just the parsed sample, except for private wire fields

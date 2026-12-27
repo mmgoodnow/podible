@@ -430,28 +430,22 @@ export function PlexPublishingSettings({ form }: { form: SettingsForm }) {
 }
 
 export function VideoIntegrations({ form }: { form: SettingsForm }) {
-  const root = fields(form), movies = root.group("movies"), tv = root.group("tv"), shadow = movies.group("shadow");
+  const root = fields(form), movies = root.group("movies"), tv = root.group("tv");
   return <>
     <SettingsGroup title="Movie and TV metadata">
       <SecretField label="TMDB access token" field={movies.field("tmdbAccessToken")} help="Authorizes movie and TV catalog lookups." />
     </SettingsGroup>
-    <SettingsGroup title="Radarr observation" note="Read Radarr history for comparison and existing-library previews.">
+    <SettingsGroup title="Radarr" note="Preview an existing movie library before migration.">
       <Grid>
-        <EndpointField label="Radarr URL" field={shadow.field("radarrUrl")} help="Address of the Radarr instance to observe." />
-        <SecretField label="Radarr API key" field={shadow.field("radarrApiKey")} help="Authorizes reading Radarr imports and library records." />
-        <NumberField label="Radarr poll interval (minutes)" field={shadow.field("pollIntervalMinutes")} help="How often Podible checks Radarr import history." />
-        <NumberField label="Radarr lookback (days)" field={shadow.field("lookbackDays")} help="How far back each check reads import history." />
-        <NumberField label="Maximum Radarr cases per sync" field={shadow.field("maxCasesPerSync")} help="Maximum new comparison cases to queue per check." />
-        <CheckField label="Enable Radarr observation" field={shadow.field("enabled")} help="Compare Radarr imports without changing anything in Radarr." />
+        <EndpointField label="Radarr URL" field={movies.field("radarrUrl")} help="Address used for library previews." />
+        <SecretField label="Radarr API key" field={movies.field("radarrApiKey")} help="Authorizes reading Radarr library records." />
       </Grid>
     </SettingsGroup>
     <SettingsGroup title="Sonarr">
       <Grid>
-        <EndpointField label="Sonarr URL" field={tv.field("sonarrUrl")} help="Address used to read series, episodes, and import history." />
+        <EndpointField label="Sonarr URL" field={tv.field("sonarrUrl")} help="Address used to read series and episodes." />
         <SecretField label="Sonarr API key" field={tv.field("sonarrApiKey")} help="Authorizes reading data from Sonarr." />
-        <NumberField label="Sonarr poll interval (minutes)" field={tv.field("pollIntervalMinutes")} help="How often Podible checks TV requests and Sonarr imports." />
-        <NumberField label="Sonarr lookback (days)" field={tv.field("lookbackDays")} help="How far back each check reads import history." />
-        <NumberField label="Maximum Sonarr cases per sync" field={tv.field("maxCasesPerSync")} help="Maximum new comparison cases to queue per check." />
+        <NumberField label="TV sync interval (minutes)" field={tv.field("pollIntervalMinutes")} help="How often Podible checks requests and refreshes followed seasons." />
       </Grid>
     </SettingsGroup>
   </>;

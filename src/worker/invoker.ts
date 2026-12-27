@@ -76,8 +76,7 @@ function jobBindings(host: WorkerStartup, options: Options, registrations: reado
     }),
     ...sync(db, {
       getSettings, onLog, modelProvider, seerrSource: host.seerrSource,
-      tvSyncServices: host.tvSyncServices, tvShadowServices: host.tvShadowServices,
-      movieShadowServices: host.movieShadowServices,
+      tvSyncServices: host.tvSyncServices,
     }),
     ...maintenance(db, {
       getSettings, onLog, itemServices,

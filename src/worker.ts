@@ -54,13 +54,12 @@ export function bindSchedule(db: Database) {
 }
 
 function scheduleSettings(settings: AppSettings, recent: boolean) {
-  const { movies: { seerr, shadow, tmdbAccessToken }, tv, prowlarr, torznab } = settings;
+  const { movies: { seerr, tmdbAccessToken }, tv, prowlarr, torznab } = settings;
   return {
     feedIdentity: () => createHash("sha256").update(JSON.stringify([prowlarr, torznab])).digest("hex"),
     recent,
     feedsConfigured: Boolean(prowlarr.url || torznab.length),
     seerr: seerr.url && seerr.apiKey ? { url: seerr.url, minutes: seerr.pollIntervalMinutes } : null,
-    shadowMinutes: shadow.enabled ? shadow.pollIntervalMinutes : null,
     tv: { sonarr: Boolean(tv.sonarrUrl && tv.sonarrApiKey), catalog: Boolean(tmdbAccessToken.trim()),
       managed: Boolean(tv.managedRoot && tv.plexSectionId && tv.plexViewPath), minutes: tv.pollIntervalMinutes },
   };

@@ -1,7 +1,7 @@
 # Book Web Application
 
 The Bun-built React SPA is served at `/`, `/library`, `/add`, `/book/:bookId`,
-`/series` and `/author`. Movies, requests, shadow audit and movie sync also use
+`/series` and `/author`. Movies and requests also use
 root-level URLs. Existing `/app` page URLs redirect permanently to those routes,
 preserving query parameters. Built frontend files are served from `/web-assets`.
 The old book UI,

@@ -20,6 +20,22 @@ test("stored movie settings drop retired controls without resetting the quality 
   expect(() => parseSettings(JSON.stringify({ ...settings, movies: { ...movies, typo: true } }))).toThrow();
 });
 
+test("old comparison settings retain the two library connections and TV request interval", () => {
+  const stored = {
+    movies: { shadow: { enabled: true, radarrUrl: "https://radarr.invalid", radarrApiKey: "old-key", pollIntervalMinutes: 10 } },
+    tv: { sonarrUrl: "https://sonarr.invalid", sonarrApiKey: "sonarr-key", pollIntervalMinutes: 4,
+      lookbackDays: 7, maxCasesPerSync: 6, pathMappings: [{ remoteRoot: "/src", localRoot: "/mnt" }] },
+  };
+  const parsed = parseSettings(JSON.stringify(stored));
+  expect(parsed.movies).toMatchObject({ radarrUrl: stored.movies.shadow.radarrUrl, radarrApiKey: "old-key" });
+  expect(parsed.movies).not.toHaveProperty("shadow");
+  expect(parsed.tv).toEqual({ ...defaultSettings().tv, sonarrUrl: stored.tv.sonarrUrl, sonarrApiKey: "sonarr-key", pollIntervalMinutes: 4 });
+  expect(parseSettings(JSON.stringify(parsed))).toEqual(parsed);
+  // Never pair an old key with a different host.
+  const mixed = { ...stored.movies, radarrUrl: "https://new.invalid" };
+  expect(parseSettings(JSON.stringify({ movies: mixed })).movies.radarrApiKey).toBe("");
+});
+
 test("movie maintenance does not require configuration when there are no native requests", async () => {
   const db = new Database(":memory:");
   initializeApplication(db);

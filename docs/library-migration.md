@@ -1,9 +1,10 @@
 # Library migration
 
 **Settings > Library migration** has an administrator-only migration planner.
-It reuses
-`movies.shadow.radarrUrl` / `radarrApiKey` and `tv.sonarrUrl` / `sonarrApiKey`.
-It only reads `/api/v3/movie` or `/api/v3/series`, respecting configured URL bases.
+It uses
+`movies.radarrUrl` / `radarrApiKey` and `tv.sonarrUrl` / `sonarrApiKey`.
+Existing Radarr credentials move out of the retired comparison settings automatically.
+The planner only reads `/api/v3/movie` or `/api/v3/series`, respecting configured URL bases.
 There are no upstream calls until Scan and review is clicked, no periodic refresh,
 no redirects, and no new credentials to configure.
 

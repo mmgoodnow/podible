@@ -75,7 +75,7 @@ indexer test is required; a cooldown expiry cannot repair authentication. No
 credential was exported or logged.
 
 See `tv-aired-recovery.md` for the distinct Tom and Jerry quality-policy stop and
-Homeland archive-only import failure. See `tv-shadow.md` for the reproduced WAL
+Homeland archive-only import failure. The retired comparison worker had a WAL
 snapshot upgrade race and bounded handling of moving Sonarr history pages.
 Autobrr's webhook is configured, but FileList's direct origin was not trusted
 and BTN is denied entry to its invite-only announce channel. RSS stays enabled

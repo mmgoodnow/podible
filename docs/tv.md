@@ -1,9 +1,6 @@
-# TV Acquisition And Comparison
+# TV Acquisition
 
-Podible independently acquires newly approved Seerr TV requests while Sonarr
-continues operating normally. `/tv-sync` combines actual native acquisition
-progress with a separate, read-only Sonarr comparison audit. A "Would import"
-audit is never presented as a completed native download.
+Podible manages TV requests directly and can also import approved Seerr requests. Native season updates work without Sonarr. The Seerr integration can read Sonarr series and episode metadata.
 
 ## Content Model
 
@@ -164,9 +161,8 @@ for TVDB 81189 during a read-only check on 2026-11-04. This implementation uses
 the stable v1 contract; unavailable or incompatible provider metadata blocks
 requests visibly, rather than falling back to ordinal guesses.
 
-`tv.status`, `list`, `get`, `sync`, `backfill`, and `retry` remain admin-only, alongside separate `tvShadow`
-audit methods. No client-supplied download URLs or filesystem evidence are accepted.
-See [audit details](tv-shadow.md) and [upstream contracts](tv-upstreams.md).
+`tv.status`, `list`, `get`, `sync`, `backfill`, and `retry` remain admin-only. No client-supplied download URLs or filesystem evidence are accepted.
+See [upstream contracts](tv-upstreams.md).
 
 Integration wiring outside this change's scope: the existing JSON-RPC router
 already mounts `tvRouter`, so new methods are discovered automatically. Add tRPC
@@ -177,7 +173,7 @@ context field is necessary: `createTvRouter({catalog})` injects a test catalog.
 The normal `tv_sync` worker refreshes native season metadata before optional Seerr
 intake, and works with Seerr absent. The scheduler enqueues `tv_sync` for active
 native season requests with the shared TMDB credential, independently of Sonarr
-and Seerr. The comparison `tv_shadow_sync` job remains Sonarr-only. The exported
+and Seerr. The exported
 `refreshNativeTvRequests(repo)` hook rotates bounded batches of 25 requests,
 retains the original policy and stable identities, logs unavailable mappings,
 and admits newly announced episodes and changed air dates for feed routing.

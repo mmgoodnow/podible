@@ -4,9 +4,9 @@ import { createTRPCClient, httpLink } from "@trpc/client";
 import { chromium } from "playwright";
 import type { AppRouter } from "../../src/trpc";
 
-// Shadow provides an admin session. Auth keeps the background worker stopped.
+// The feed fixture provides an admin session. Auth keeps the background worker stopped.
 const server = Bun.spawn([process.execPath, "run", "test/fixtures/spa-server.ts"], {
-  stdout: "pipe", stderr: "inherit", env: { ...process.env, PORT: "0", SHADOW_FIXTURE: "1", AUTH_FIXTURE: "1",
+  stdout: "pipe", stderr: "inherit", env: { ...process.env, PORT: "0", FEED_FIXTURE: "1", AUTH_FIXTURE: "1",
     TV_FIXTURE: "", ADMIN_FIXTURE: "", FIXTURE_TLS_KEY: "", FIXTURE_TLS_CERT: "" },
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -104,6 +104,11 @@ try {
   await page.getByRole("button", { name: "Save settings", exact: true }).click();
   await page.getByText("Settings saved.", { exact: true }).waitFor();
   assert.deepEqual(await policy(), [...ranked].reverse());
+  await page.goto(origin + "/settings?section=integrations");
+  await page.getByLabel("Radarr URL", { exact: true }).waitFor();
+  await page.getByLabel("Sonarr URL", { exact: true }).waitFor();
+  await page.getByLabel("TV sync interval (minutes)", { exact: true }).waitFor();
+  assert.equal(await page.getByText(/lookback|cases per sync|Radarr observation|Radarr poll interval/i).count(), 0);
   assert.deepEqual(errors, []);
   console.log("Quality settings passed in Chromium with mouse, touch, keyboard and persisted server order.");
 } finally {

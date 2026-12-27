@@ -22,8 +22,8 @@ const upstreamRow = z.object({
 });
 type ScanOptions = { fetcher?: typeof fetch; now?: () => number; label?: (value: string) => string };
 function connection(settings: AppSettings, source: Source) {
-  const url = source === "radarr" ? settings.movies.shadow.radarrUrl : settings.tv.sonarrUrl;
-  const key = source === "radarr" ? settings.movies.shadow.radarrApiKey : settings.tv.sonarrApiKey;
+  const url = source === "radarr" ? settings.movies.radarrUrl : settings.tv.sonarrUrl;
+  const key = source === "radarr" ? settings.movies.radarrApiKey : settings.tv.sonarrApiKey;
   return { url, key };
 }
 
@@ -52,7 +52,7 @@ export async function readMigrationInventory<T>(settings: AppSettings, source: S
     if (!key.trim() || !["https:", "http:"].includes(base.protocol) || base.username || base.password || base.hash || base.search) throw new Error();
     base.pathname = base.pathname.replace(/\/+$/, "") + "/";
     endpoint = new URL(`api/v3/${resource}`, base);
-  } catch { throw new Error(`Configure ${source === "radarr" ? "movies.shadow.radarrUrl and radarrApiKey" : "tv.sonarrUrl and sonarrApiKey"} first.`); }
+  } catch { throw new Error(`Configure ${source === "radarr" ? "movies.radarrUrl and radarrApiKey" : "tv.sonarrUrl and sonarrApiKey"} first.`); }
   try {
     const response = await (options.fetcher ?? fetch)(endpoint, {
       method: "GET", redirect: "manual", headers: { "X-Api-Key": key }, signal: AbortSignal.timeout(30_000),

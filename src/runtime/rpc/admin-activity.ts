@@ -4,7 +4,6 @@ import { settings as configuration } from "../persistence/accounts";
 import { operations } from "../persistence/jobs";
 import { activityReads } from "../persistence/queries";
 import { releaseInbox } from "../persistence/transfers";
-import { movieShadow, tvShadow } from "../persistence/video";
 import { downloadBindings } from "./book-inputs";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -31,7 +30,6 @@ import { adminTorrentKey, readAdminTorrents, type AdminTorrentSource, type Admin
 import { bindIncidents } from "./activity-reuse-incident";
 
 const count = z.number().int().nonnegative().safe();
-const positiveId = z.number().int().positive().safe();
 const dates = z.array(z.string().nullable());
 
 async function storageView(repo: Pick<SettingsStore, "getJsonState">, settings: AppSettings): Promise<Storage[]> {
@@ -89,8 +87,6 @@ function jobSummary(job: JobRow) {
 function jobContext(job: JobRow) {
   const summary = jobSummary(job);
   try {
-    if (job.type === "tv_shadow_evaluate" || job.type === "movie_shadow_evaluate")
-      return { ...summary, caseId: positiveId.safeParse(JSON.parse(job.payload_json ?? "{}").caseId).data };
     if (job.book_id) {
       const media: unknown = JSON.parse(job.payload_json ?? "{}").media;
       if (Array.isArray(media) && media.length)
@@ -113,8 +109,6 @@ export function bindActivity(db: Database, jobs: JobStore, transmission?: AdminT
     bookReleases: inspection.bookReleases,
     bookTorrents: { get: inspection.bookTorrents.get },
   };
-  const shows = tvShadow(db, jobs);
-  const films = movieShadow(db, jobs);
   const inbox = releaseInbox(db);
 
   return function forViewer(settings: () => AppSettings, userId: number, includeJobs: boolean, now: () => number): Activity {
@@ -203,12 +197,6 @@ export function bindActivity(db: Database, jobs: JobStore, transmission?: AdminT
         stage: book.stage, title: book.title && label(book.title), media_type: book.media_type,
         audio_ready: !!book.audio_ready, ebook_ready: !!book.ebook_ready,
       }])),
-      comparison(kind, id) {
-        const tv = kind === "tv_shadow_evaluate" ? shows.get(id) : null;
-        const movie = kind === "movie_shadow_evaluate" ? films.get(id) : null;
-        const title = tv?.input.entry.title ?? movie?.input.observation.movie.title;
-        return { title: title && label(title), completed: Boolean(tv?.result || movie?.result) };
-      },
       newerJobs: ids => activity.newerJobs(ids),
       mappingIssues() {
         const url = settings().movies.seerr.url;

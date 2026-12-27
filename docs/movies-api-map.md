@@ -5,15 +5,11 @@ For Cmd-click/go-to-definition in a TypeScript editor, open the companion
 types/functions, and its public call signatures derive from the real router.
 
 TypeScript interface pseudocode for the movie POC and the proposed managed
-torrent/shadow additions. This covers cross-component contracts, not the entire
+torrent additions. This covers cross-component contracts, not the entire
 preexisting book/auth/admin API or every private helper.
 
 **Implemented:** movie/request RPCs, service ports, agent decisions, probing,
 quality checks, repository/outbox integration, canonical content and Plex views.
-
-**Also implemented:** read-only Radarr import observation, shadow RPCs and the admin
-audit UI. See [shadow configuration](movie-shadow.md) for settings and limitations.
-Seerr attribution and release-selection A/B evaluation remain future work.
 
 **Also implemented:** Docker-managed Transmission and its supervisor. The movie
 factory constructs a private `TransmissionAdapter`; legacy book/rTorrent is unchanged.
@@ -32,13 +28,6 @@ Browser / Kindling
            -> catalog / indexers / semantic agents / ffprobe
            -> TorrentClient -> private Docker-managed Transmission (movies)
            -> canonical content -> declarative symlink view -> Plex
-
-Proposed shadow path:
-  Radarr observations (+ optional Seerr request attribution)
-    -> durable shadow evaluation
-       -> read-only files + ffprobe + the same import decision logic
-       -> admin audit RPC/UI
-  No torrent mutations, content adoption, library publication or reacquisition.
 ```
 
 ## 2. Shared Domain Types (Implemented)
@@ -519,27 +508,3 @@ be published or proxied through Podible's user API. Peer ports are a separate
 network concern. Legacy book/rTorrent work remains untouched during rollout.
 Real container acceptance verifies webseed transfer, multi-file paths, restart
 persistence, no-delete removal, authenticated loopback RPC and independent recovery.
-
-## 10. Shadow Observation and Admin API
-
-Available in the collapsed Radarr comparison audit on `/movie-dual-write`, with
-admin-only JSON-RPC and typed tRPC. Old `/movie-shadow` links redirect there:
-
-```ts
-type ShadowInput = import("../src/movies/shadow-types").ShadowInput;
-type ShadowResult = import("../src/movies/shadow-types").ShadowResult;
-type ShadowEvidencePorts = import("../src/movies/shadow").MovieShadowServices;
-type ShadowInputs = import("@trpc/server").inferRouterInputs<import("../src/trpc").AppRouter>["movieShadow"];
-type ShadowOutputs = import("@trpc/server").inferRouterOutputs<import("../src/trpc").AppRouter>["movieShadow"];
-type MovieShadowRpc = { [Method in keyof ShadowInputs]: (input: ShadowInputs[Method]) => Promise<ShadowOutputs[Method]> };
-// status, list, get, sync, retry, review. See the .ts companion for Cmd-click navigation.
-```
-
-GET-only Radarr observations cover recent imports and completed/blocked queue entries.
-The bounded evaluator has only observation, probe and import-verifier capabilities;
-no downloads, torrent control, file adoption, symlinks, or Plex mutation.
-It withholds Radarr outcomes from the agent, persists file/policy snapshots, and
-deduplicates unchanged evidence. Missing sources are unobservable, not wrong imports.
-Execution status is projected from Reflow. Human reviews are persisted on cases.
-Seerr attribution, webhook acceleration, release-selection A/B and shadow-driven
-automatic recovery are not part of this first read-only import audit.

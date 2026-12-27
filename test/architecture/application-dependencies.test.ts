@@ -8,7 +8,7 @@ import { inspectDispatch, inspectValue, probeGrants } from "./application-rpc-pr
 import { applicationWire, observeInvocation, type ApplicationWire, type WireCall } from "./application-wire";
 import { diagnosis, libraryJobs } from "./application-worker-library";
 import { workerSweep } from "./application-worker-probe";
-import { requestSync, shadows } from "./application-worker-sync";
+import { requestSync } from "./application-worker-sync";
 import { maintenance } from "./application-worker-maintenance";
 import { discoveryJobs } from "./application-worker-discovery";
 import { bookJobs } from "./application-worker-books";
@@ -128,7 +128,6 @@ async function dispatchWorkers(hostile: boolean) {
   await diagnosis(sweep);
   await maintenance(sweep);
   await requestSync(sweep);
-  await shadows(sweep);
   await discoveryJobs(sweep);
   await bookJobs(sweep);
   await videoJobs(sweep);

@@ -31,7 +31,6 @@ import { bindings as items } from "./items";
 import { bindings as jobRoutes } from "./jobs";
 import { bindings as library } from "./library";
 import { bindings as movieDualWrite } from "./movie-dual-write";
-import { bindings as shadow } from "./shadow";
 import { bindings as movies } from "./movies";
 import { bindings as notifications } from "./notifications";
 import { bindings as openlibrary } from "./openlibrary";
@@ -76,7 +75,6 @@ function registry(db: Database, jobs: JobStore, services: RpcServices, providers
     ...jobRoutes(db, jobs),
     ...library(db, jobs, bookTorrentClient, itemServices),
     ...movieDualWrite(db, jobs, itemServices),
-    ...shadow(db, jobs),
     ...movies(db, jobs, movieServices, itemServices),
     ...notifications(db, jobs),
     ...openlibrary(db, jobs),

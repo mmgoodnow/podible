@@ -658,16 +658,6 @@ export interface DB {
     "created_at": string;
   };
 
-  "movie_shadow_cases": {
-    "id": Generated<number>;
-    "input_hash": string;
-    "input_json": string;
-    "job_id": number | null;
-    "result_json": string | null;
-    "review_json": string | null;
-    "created_at": string;
-  };
-
   "movie_target_keys": {
     "id": Generated<number>;
     "movie_id": number;
@@ -943,15 +933,6 @@ export interface DB {
     "entry_id": number;
     "request_id": number;
     "source_json": string;
-    "created_at": string;
-  };
-
-  "tv_shadow_cases": {
-    "id": Generated<number>;
-    "input_hash": string;
-    "input_json": string;
-    "job_id": number | null;
-    "result_json": string | null;
     "created_at": string;
   };
 

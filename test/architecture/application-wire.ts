@@ -124,12 +124,6 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
     "movieDualWrite.list": {},
     "movieDualWrite.status": {},
     "movieDualWrite.sync": {},
-    "movieShadow.get": { caseId: 17 },
-    "movieShadow.list": {},
-    "movieShadow.retry": { caseId: 17 },
-    "movieShadow.review": { caseId: 17, verdict: "uncertain", notes: "Review audio" },
-    "movieShadow.status": {},
-    "movieShadow.sync": {},
     "movies.get": movie,
     "movies.pageExtras": movie,
     "movies.request": movie,
@@ -190,11 +184,6 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
     "tvRetention.audit": season,
     "tvRetention.evict": { ...season, expectedRevision: revision, operationId: id, reason: "Watched" },
     "tvRetention.preview": { seasons: [season] },
-    "tvShadow.get": { caseId: 17 },
-    "tvShadow.list": {},
-    "tvShadow.retry": { caseId: 17 },
-    "tvShadow.status": {},
-    "tvShadow.sync": {},
   };
   // Native clients can use scalar/string coercions; the web inputs are narrower.
   const native: Record<string, Input> = {
@@ -376,7 +365,11 @@ export async function traceApplicationWire(wire: ApplicationWire, inspect?: Insp
     routes.add(call.protocol + " " + call.name);
     return visits;
   });
-  expect(routes.size).toBe(144 + 129);
+  const expected = [
+    ...Object.values(surface.rpc).flat().map(name => "rpc " + name),
+    ...Object.values(surface.trpc).flat().map(name => "trpc " + name),
+  ];
+  expect([...routes].sort()).toEqual(expected.sort());
 }
 
 // The caller owns the actual dispatch probe. Record *after* parsing and

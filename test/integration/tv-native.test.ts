@@ -704,7 +704,6 @@ test("normal scheduler refreshes active native seasons without Sonarr or Seerr, 
     }
     await Bun.sleep(220);
     expect(s.repo.jobs.listJobsByType("tv_sync")).toHaveLength(1);
-    expect(s.repo.jobs.listJobsByType("tv_shadow_sync")).toEqual([]);
     expect(s.repo.jobs.listJobsByType("movie_dual_write_sync")).toEqual([]);
     expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
     expect(s.repo.tv.requestedEpisodes(first.requestId).map((ep) => ep.key)).toEqual(["tvdb:7004", "tvdb:7005"]);
@@ -712,7 +711,7 @@ test("normal scheduler refreshes active native seasons without Sonarr or Seerr, 
   } finally { stop = true; await worker; await s.close(); }
 });
 
-test.each(["withdrawn", "unconfigured"] as const)("normal scheduler skips %s native season demand and keeps shadow Sonarr-only", async (condition) => {
+test.each(["withdrawn", "unconfigured"] as const)("normal scheduler skips %s native season demand even with Sonarr configured", async (condition) => {
   const s = await setup();
   let stop = false;
   let worker: Promise<void> | undefined;
@@ -723,23 +722,12 @@ test.each(["withdrawn", "unconfigured"] as const)("normal scheduler skips %s nat
     settings.movies.tmdbAccessToken = condition === "withdrawn" ? "shared-fixture-token" : "";
     s.repo.settings.updateSettings(settings);
     if (condition === "withdrawn") await s.call("withdraw", { requestId: first.requestId });
-    let observed = 0;
-    worker = runWorker({ db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), shouldStop: () => stop, onLog() {},
-      tvShadowServices: {
-        async observe() { observed++; return []; },
-        async inspect() { throw new Error("No cases to evaluate"); },
-        async probe() { throw new Error("No files to probe"); },
-      },
+    worker = runWorker({ db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), shouldStop: () => stop, onLog() {} }, {
+      runtime: { async reconcile() { stop = true; }, async stop() {} },
     });
-    const deadline = Date.now() + 5000;
-    while (s.repo.jobs.listJobsByType("tv_shadow_sync")[0]?.status !== "succeeded") {
-      if (Date.now() > deadline) throw new Error("TV shadow scheduling timed out");
-      await Bun.sleep(20);
-    }
-    await Bun.sleep(120);
+    await worker;
     expect(s.repo.jobs.listJobsByType("tv_sync")).toEqual([]);
-    expect(s.repo.jobs.listJobsByType("tv_shadow_sync")).toHaveLength(1);
-    expect(observed).toBe(1);
+    expect(s.repo.db.query("SELECT id FROM jobs WHERE type LIKE '%_shadow_%'").all()).toEqual([]);
     expect(s.fixture.calls.resolve).toBe(1);
   } finally { stop = true; await worker; await s.close(); }
 });

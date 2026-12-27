@@ -17,8 +17,8 @@ async function fixture(mode: "radarr" | "sonarr" = "radarr", amount = 1) {
   initializeApplication(db);
   const repo = testStores(db), settings = repo.settings.ensureSettings();
   settings.storageRoot = destination;
-  settings.movies.shadow.radarrUrl = "https://migration.invalid/radarr";
-  settings.movies.shadow.radarrApiKey = "fixture-private";
+  settings.movies.radarrUrl = "https://migration.invalid/radarr";
+  settings.movies.radarrApiKey = "fixture-private";
   settings.tv.sonarrUrl = "https://migration.invalid/sonarr";
   settings.tv.sonarrApiKey = "fixture-private";
   repo.settings.updateSettings(settings);

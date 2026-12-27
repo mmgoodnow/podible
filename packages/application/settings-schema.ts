@@ -48,30 +48,10 @@ export const seerrSettingsSchema = z
   })
   .strict();
 
-export const movieShadowSettingsSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    radarrUrl: z.string().default(""),
-    radarrApiKey: z.string().default(""),
-    pollIntervalMinutes: z.number().int().min(1).max(1440).default(5),
-    lookbackDays: z.number().int().min(1).max(90).default(7),
-    maxCasesPerSync: z.number().int().min(1).max(50).default(5),
-    pathMappings: z
-      .array(
-        z
-          .object({
-            remoteRoot: z.string().min(1),
-            localRoot: z.string().min(1),
-          })
-          .strict(),
-      )
-      .default([]),
-  })
-  .strict();
-
 export const movieSettingsSchema = z
   .object({
-    shadow: movieShadowSettingsSchema.prefault({}),
+    radarrUrl: z.string().default(""),
+    radarrApiKey: z.string().default(""),
     seerr: seerrSettingsSchema.prefault({}),
     tmdbAccessToken: z.string().default(""),
     managedRoot: z.string().default(""),
@@ -101,10 +81,7 @@ export const tvSettingsSchema = z.object({
   plexSectionId: z.string().default(""),
   plexViewPath: z.string().default(""),
   pollIntervalMinutes: z.number().int().min(1).max(60).default(1),
-  lookbackDays: z.number().int().min(1).max(90).default(7),
-  maxCasesPerSync: z.number().int().min(1).max(50).default(5),
   maximumReleaseBytes: z.number().int().positive().safe().nullable().default(null),
-  pathMappings: z.array(z.object({ remoteRoot: z.string().min(1), localRoot: z.string().min(1) }).strict()).default([]),
 }).strict();
 
 const address = z.email();

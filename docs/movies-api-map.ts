@@ -2,7 +2,7 @@
  * Editor-navigable companion to movies-api-map.md. Open this file in your
  * TypeScript editor and Cmd-click an imported type/function to visit its source.
  * Types only: this file does not start services or register any new endpoints.
- * Torrent-engine and shadow types below follow the implemented source.
+ * Torrent-engine types below follow the implemented source.
  */
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../src/trpc";
@@ -47,7 +47,7 @@ export type CanonicalFile = Awaited<ReturnType<typeof adoptContentFile>>;
 // router, so hover shows current shapes and changes cannot silently drift.
 export type Inputs = inferRouterInputs<AppRouter>;
 export type Outputs = inferRouterOutputs<AppRouter>;
-type RpcCall<N extends "movies" | "requests" | "movieShadow", M extends keyof Inputs[N] & keyof Outputs[N]> =
+type RpcCall<N extends "movies" | "requests", M extends keyof Inputs[N] & keyof Outputs[N]> =
   (input: Inputs[N][M]) => Promise<Outputs[N][M]>;
 
 export interface PublicMovieRpc {
@@ -120,10 +120,4 @@ export interface PrivateMovieApi {
 export type { TransmissionAdapter, TransmissionRpc } from "../src/media/transmission-client";
 export type { prepareTransmission, readTransmissionIdentity, managedTransmission } from "../src/media/managed-transmission";
 
-// IMPLEMENTED: read-only import audit. Types follow the live sources/router.
-export type { ShadowObservation, ShadowInput, ShadowResult } from "../src/movies/shadow-types";
-export type { MovieShadowServices } from "../src/movies/shadow";
-export type { RadarrObserver } from "../src/movies/shadow-radarr";
-export type ShadowCase = Outputs["movieShadow"]["get"]["case"];
-export type MovieShadowRpc = { [M in keyof Inputs["movieShadow"] & keyof Outputs["movieShadow"]]: RpcCall<"movieShadow", M> };
 // Future: Seerr request attribution and same-candidate release-selection comparison.

@@ -44,7 +44,6 @@ export type Schedule = {
   recent: boolean;
   feedsConfigured: boolean;
   seerr: { url: string; minutes: number } | null;
-  shadowMinutes: number | null;
   tv: { sonarr: boolean; catalog: boolean; managed: boolean; minutes: number };
 };
 
@@ -67,20 +66,17 @@ export function scheduleTick(access: Schedule, next: Map<JobName, number>, now: 
   if (due("indexer_feed_sync") && (access.recent || (access.feedsConfigured && access.hasActiveFormats())))
     schedule("indexer_feed_sync", "indexer-feeds:" + access.feedIdentity(), INDEXER_FEED_INTERVAL_MS);
 
-  const { seerr, shadowMinutes, tv } = access;
+  const { seerr, tv } = access;
   if (seerr && due("movie_dual_write_sync"))
     schedule("movie_dual_write_sync", "movie-seerr:" + seerr.url, seerr.minutes * 60_000);
   if (due("tv_sync")) {
     const interval = tv.minutes * 60_000;
     const source = tv.sonarr && tv.managed ? seerr : null;
-    if (tv.sonarr) schedule("tv_shadow_sync", "tv-shadow", interval);
     if (source || (tv.catalog && access.hasNativeSeasons()))
       schedule("tv_sync", source ? "tv-seerr:" + source.url : "tv-native", interval);
     else if (tv.sonarr) next.set("tv_sync", now + interval);
   }
   if (due("tv_reconcile") && tv.managed && access.hasTv()) schedule("tv_reconcile", "tv-maintenance", hour, 2);
-  if (shadowMinutes && due("movie_shadow_sync"))
-    schedule("movie_shadow_sync", "movie-shadow-sync", shadowMinutes * 60_000);
   if (due("movie_reconcile") && access.hasMovies()) schedule("movie_reconcile", "movie-maintenance", hour, 2);
   if (due("retention_cleanup")) {
     if (access.hasPublications()) schedule("retention_cleanup", "retention-pressure", RETENTION_PRESSURE_INTERVAL_MS);

@@ -162,10 +162,11 @@ wire identifiers, not a second authority for choosing an implementation.
 Keep the [51 lifecycle outcomes](lifecycle-requirements.md), 42 architecture
 checks and 49 applicable journeys green. These are safeguards, not A1-A6
 credit. The separate [scope guard](../test/architecture/application-surface.test.ts)
-pins **144 registered JSON-RPC methods** with auth and read/write flags,
-**129 tRPC procedures** with types including subscriptions, and **29 durable
-job kinds**. It checks identities, not just totals. The 148 RPC declaration
-sites in the source measurement are not a count of registered methods.
+pins **133 registered JSON-RPC methods** with auth and read/write flags,
+**118 tRPC procedures** including subscriptions, and **24 durable job kinds**.
+The dispatch check verifies each route name and transport against that list.
+The retired comparison services account for eleven removals from each API
+and four retired job kinds.
 
 ## Baseline and audit
 

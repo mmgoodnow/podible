@@ -16,7 +16,7 @@ only after the `verify` gate succeeds. No deployment commands are added here.
   build and runtime-script validation. It uploads `frontend-dist` once.
 - `browser`: three independent runners after `build`, consuming that exact dist.
   Library runs `spa`, `books`, `library-performance`; screen runs `movies`,
-  `movie-shadow`, `tv`, `unified-library`; admin runs `admin`, `auth`, `recovery`,
+  `diagnostic-redirects`, `tv`, `unified-library`; admin runs `admin`, `auth`, `recovery`,
   `stewardship`. All eleven entrypoints run exactly once. Each runner installs Chromium/dependencies
   once, then runs its suites sequentially with a five-minute per-suite timeout.
   Matrix fail-fast is disabled so another group's failure does not erase coverage.
@@ -126,13 +126,11 @@ Keep distinct evidence levels rather than dropping mocks indiscriminately:
 Toolchain and reader-navigation assertions check effective configuration and
 visible behavior rather than obsolete literals. The retired Movie sync/TV sync
 pages and their orphaned form-parser tests are removed. Their backend scenarios
-now run in `test/integration/diagnostic-api.test.ts` through the `unit` gate:
-actual HTTP authorization, durable movie review, queue receipts, TV episode
-evidence, published coverage and strict season-only scope. The browser entrypoints
-keep their names: `movie-shadow` verifies legacy redirects and absence of raw
-diagnostic polling; `tv` verifies user-safe native requests, privacy, withdrawal,
-and desktop/mobile screenshots. Backend shadow collection/evaluation, Seerr
-dual-write, protocol and recovery safety coverage is retained.
+now run in `test/integration/diagnostic-api.test.ts` through the `unit` gate. These checks cover
+HTTP authorization, queue receipts, TV coverage and strict season-only scope.
+The browser suite for retired routes checks redirects to Activity and the absence
+of diagnostic polling. The TV suite covers native requests, privacy, withdrawal
+and desktop and mobile screenshots. Seerr sync and recovery checks remain in place.
 
 ### Audit Decisions
 

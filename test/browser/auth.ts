@@ -6,7 +6,7 @@ import { capturePage } from "./capture";
 
 const server = Bun.spawn([process.execPath, "run", "test/fixtures/spa-server.ts"], {
   stdout: "pipe", stderr: "inherit",
-  env: { ...process.env, PORT: "0", AUTH_FIXTURE: "1", ADMIN_FIXTURE: "", TV_FIXTURE: "", SHADOW_FIXTURE: "" },
+  env: { ...process.env, PORT: "0", AUTH_FIXTURE: "1", ADMIN_FIXTURE: "", TV_FIXTURE: "", FEED_FIXTURE: "" },
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 try {

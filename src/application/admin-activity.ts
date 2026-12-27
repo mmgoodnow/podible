@@ -7,7 +7,7 @@ import type { FeedGapDiagnostics } from "../media/feed-gap";
 import { reuseItem, describeReuseIncident, type ReuseItem, type ReuseIncident } from "./activity-reuse-incident";
 
 type Job = Pick<JobRow, "id" | "type" | "status" | "book_id" | "release_id" | "attempt_count" | "max_attempts" | "next_run_at">
-  & { error: string | null; media?: string[]; caseId?: number };
+  & { error: string | null; media?: string[] };
 type PublicJob = ReturnType<typeof jobOutcome> & {
   id: number; type: string; bookId: number | null; releaseId: number | null;
   attempts: number; maxAttempts: number; decisions?: DecisionSummary[];
@@ -77,7 +77,6 @@ export type Activity = {
   transfers(ids: number[]): Promise<{ jobId: number; registrationId: number | null; snapshot: Sample | null }[] | null>;
   jobWaits(ids: number[]): Map<number, Wait[]>;
   bookJobs(ids: number[]): Map<number, Book>;
-  comparison(kind: "tv_shadow_evaluate" | "movie_shadow_evaluate", id: number): { title?: string; completed: boolean };
   newerJobs(ids: number[]): Set<number>;
   mappingIssues(): { requestId: number; title: string; approvedSeasons: number[]; catalogSeasons: number[]; tmdbId: number }[];
   latestSync(): { status: JobStatus; next_run_at: string | null } | null;
@@ -203,14 +202,6 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
     if (associated) return associated;
     if (job.type === "tv_sync") return { key: `job:${job.id}`, title: "TV request sync", media: "system", targetId: null,
       href: null, stage: "Import approved Seerr TV seasons", suppressIncident: false };
-    if (job.type === "tv_shadow_evaluate" || job.type === "movie_shadow_evaluate") {
-      const comparison = job.caseId ? reads.comparison(job.type, job.caseId) : null;
-      const name = comparison?.title;
-      const kind = job.type === "tv_shadow_evaluate" ? "Sonarr" : "Radarr";
-      return { key: `job:${job.id}`, title: name ? `${name}: ${kind} comparison` : `${kind} comparison`,
-        media: "system", targetId: null, href: null, stage: `Compare imports with ${kind}`,
-        suppressIncident: !!comparison?.completed };
-    }
     if (job.book_id) {
       const book = bookJobs.get(job.id);
       const media = book?.media_type ? [book.media_type] : job.media ?? ["audio", "ebook"];
@@ -269,11 +260,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
           jobId: job.id, href: work.href, recovery: view.recovery, nextWakeAt: view.nextWakeAt });
     }
     if (!mayHaveIncident || suppressIncident || superseded || retryPending.has(job.id)) continue;
-    const comparison = job.type === "tv_shadow_evaluate" || job.type === "movie_shadow_evaluate";
-    const error = comparison ? { code: "comparison-failed", message: job.type === "tv_shadow_evaluate"
-      ? "The independent Sonarr comparison could not finish inspecting episode mappings. This comparison does not change downloads or your Plex library."
-      : "The independent Radarr comparison could not finish. This comparison does not change downloads or your Plex library." }
-      : view.error ?? explainFailure("Operation failed")!;
+    const error = view.error ?? explainFailure("Operation failed")!;
     const reuse = job.type === "torrent_reuse" && job.status === "failed" ? describeReuseIncident(reads.reuseIncident(job.id)) : null;
     incidents.push({ key: `job:${job.id}`, title: reuse?.title ?? work.title, detail: reuse?.detail ?? error.message, code: reuse?.code ?? error.code,
       jobId: job.id, href: reuse ? reuse.href : work.href, recovery: view.recovery, nextWakeAt: view.nextWakeAt });

@@ -3,7 +3,7 @@ import { chromium } from "playwright";
 
 const server = Bun.spawn([process.execPath, "run", "test/fixtures/spa-server.ts"], {
   stdout: "pipe", stderr: "inherit", env: { ...process.env, PORT: "0", ADMIN_FIXTURE: "1", OPS_SCALE_FIXTURE: "1",
-    SHADOW_FIXTURE: "", TV_FIXTURE: "", AUTH_FIXTURE: "", FIXTURE_TLS_KEY: "", FIXTURE_TLS_CERT: "" },
+    FEED_FIXTURE: "", TV_FIXTURE: "", AUTH_FIXTURE: "", FIXTURE_TLS_KEY: "", FIXTURE_TLS_CERT: "" },
 });
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 const inventory = Promise.withResolvers<void>();

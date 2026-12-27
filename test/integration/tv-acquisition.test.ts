@@ -1521,8 +1521,8 @@ test("ordinary TV acquisition refuses a checkpoint without a request and policy 
   try {
     const settings = s.repo.settings.ensureSettings();
     const oldTv = { sonarrUrl: "", sonarrApiKey: "", managedRoot: s.root, plexSectionId: "",
-      plexViewPath: "/data/views/plex/tv", pollIntervalMinutes: 1, lookbackDays: 7, maxCasesPerSync: 5,
-      maximumReleaseBytes: null, pathMappings: [] };
+      plexViewPath: "/data/views/plex/tv", pollIntervalMinutes: 1,
+      maximumReleaseBytes: null };
     const legacyHash = createHash("sha256").update(JSON.stringify([
       oldTv, settings.movies.plexUrl, s.fixture.services.client.id,
     ])).digest("hex");

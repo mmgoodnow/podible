@@ -4,8 +4,7 @@ Seerr supplies request intent and catalog metadata. Podible searches releases,
 selects/verifies them with its movie policy agent, downloads through its own
 managed Transmission, adopts verified content, and publishes to its isolated Plex
 movie section. It does not adopt Seerr/Radarr downloads or issue commands to
-Seerr/Radarr. The optional read-only [shadow audit](movie-shadow.md) remains
-separate and never gates import.
+Seerr/Radarr.
 
 ## Settings
 
@@ -116,11 +115,7 @@ For example, send the following authenticated JSON-RPC request to `/rpc`:
 }
 ```
 
-The administrator Movie sync page at `/movie-dual-write` includes independent
-acquisition, manual sync, bounded backfill, and polled progress. The read-only
-Radarr comparison audit is a collapsed section on the same page, loaded only
-when opened; old `/movie-shadow` links redirect there. Nonadmins and
-anonymous callers cannot inspect or control this feed through either RPC transport.
+The admin API supports manual sync, bounded backfill and progress checks. Old Movie sync and comparison links redirect to Activity. Access to the feed requires an administrator on both RPC transports.
 
 ## Canary And Acceptance
 

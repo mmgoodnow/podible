@@ -1,11 +1,11 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { dispatch as copyWork } from "@podible/application/reuse-command";
 import { reuseFailure } from "@podible/application/reuse-failure";
-import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy, metricsKind } from "../job-types";
+import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy, metricsKind, retiredComparisons } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { validExecutionLink } from "./execution-link";
 import { z } from "zod";
-import { operationStatuses, type IndependentWork, type Operations } from "@podible/operations/store";
+import { live, operationStatuses, type IndependentWork, type Operations } from "@podible/operations/store";
 import { metricsId } from "./operations";
 import type { Database } from "bun:sqlite";
 import type { JobStatus } from "../app-types";
@@ -45,7 +45,7 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     .select("j.id")
     .where(eb => eb.or([
       // A completed job needs a valid identity, not an executable handler.
-      eb.and([eb("o.status","not in",["done","cancelled"]),eb("o.kind","not in",JOB_TYPES)]),
+      eb.and([eb("o.status","not in",["done","cancelled"]),eb("o.kind","not in",[...JOB_TYPES, ...retiredComparisons])]),
       sql<boolean>`NOT ${sql.raw(validExecutionLink(!!archive))}`,
     ])).limit(1));
   // A format can supply independent work, but never take over a job or reserved lane.
@@ -57,16 +57,24 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     .where("o.status", "not in", ["done", "cancelled"]));
   const registry = new Map([metricsWork, copyWork, acquisitionWork, reuseWork].map(work => [work.kind, work]));
   for (const work of extra) {
-    if (registry.has(work.kind) || isOperationJob(work.kind)) throw new Error("Reserved operation kind");
+    if (registry.has(work.kind) || isOperationJob(work.kind) || retiredComparisons.some(kind => kind === work.kind)) throw new Error("Reserved operation kind");
     registry.set(work.kind, work);
   }
   const recognized = standalone.every(row => !row.id.startsWith("job:") && registry.get(row.kind)?.accepts(row));
   // Include failed jobs: retry resumes the stored step, not the first step.
   const stages = typedAll(db, dbSql.selectFrom("operations as o")
     .innerJoin("job_executions as e", "o.id", "e.run_id")
-    .select(["o.kind", "o.stage"]).distinct().where("o.status", "not in", ["done", "cancelled"]));
+    .select(["o.kind", "o.stage"]).distinct().where("o.status", "not in", ["done", "cancelled"])
+    .where("o.kind", "not in", retiredComparisons));
   if (pending || foreign || !recognized || stages.some(row => !isJobStage(row.kind, row.stage)))
     throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
+
+  // Comparisons were read-only. Revoke any remaining leases after validating
+  // their original job links. Terminal records stay readable and cannot retry.
+  const obsolete = typedAll(db, dbSql.selectFrom("operations as o")
+    .innerJoin("job_executions as e", "e.run_id", "o.id")
+    .select("o.id").where("o.kind", "in", retiredComparisons).where("o.status", "in", live));
+  for (const row of obsolete) ops.cancel(row.id);
 
   function control(jobId: number, command: "enqueue" | "cancel" | "retry", nextRunAt?: string | null) {
     if (!db.inTransaction) throw new Error("Job control requires a transaction");

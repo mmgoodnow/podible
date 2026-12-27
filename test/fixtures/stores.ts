@@ -16,7 +16,7 @@ import {
 import {
   crossSeed, registrationCache, releaseHealth, releaseInbox, reuse, trackerAnnounces, transferMetrics, transfers,
 } from "../../src/runtime/persistence/transfers";
-import { movieSeerr, movieShadow, movies, screenIssues, tv, tvShadow } from "../../src/runtime/persistence/video";
+import { movieSeerr, movies, screenIssues, tv } from "../../src/runtime/persistence/video";
 
 // Arrange and inspect SQLite fixtures. Application startup takes db, not these handles.
 export function testStores(db: Database, beforeWrite?: () => void) {
@@ -45,11 +45,9 @@ export function storesForJobs(db: Database, jobs: JobStore) {
     downloads: downloads(db, jobs),
     testRequests: testRequests(db, jobs),
     movieSeerr: movieSeerr(db, guard),
-    movieShadow: movieShadow(db, jobs),
     movies: movies(db, guard),
     screenIssues: screenIssues(db, guard),
     tv: tv(db, guard),
-    tvShadow: tvShadow(db, jobs),
     contentLoss: contentLoss(db, jobs),
     intake: intake(db, guard),
     rankings: rankings(db, guard),
