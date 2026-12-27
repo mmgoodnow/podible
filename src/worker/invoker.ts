@@ -1,3 +1,6 @@
+import { withAgentUsageAccounting } from "../agent-usage";
+import { settings } from "../runtime/persistence/accounts";
+import { periodicPrefix } from "./periodic";
 import { familyIdentity } from "@podible/application/formats";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../db/job-store";
@@ -225,5 +228,34 @@ export function bindJobRunner(host: WorkerStartup, options: Options) {
     } finally {
       lease.stop();
     }
+  };
+}
+
+// Periodic supersession and billing belong to the job protocol. Other
+// operation types need neither a job row nor execution-generation data.
+export function bindScheduledJobs(host: WorkerStartup, options: Options) {
+  const runJobOperation = bindJobRunner(host, options);
+  const { db } = host;
+  const jobs = workerJobs(db);
+  const ops = operations(db);
+  const config = settings(db);
+  const accounting = {
+    transaction: jobs.transaction.bind(jobs),
+    getJsonState: config.getJsonState.bind(config),
+    setJsonState: config.setJsonState.bind(config),
+  };
+  return async (admitted: Admission) => {
+    const { kind, claim, jobId } = admitted;
+    if (jobPolicy[kind].periodic && !claim.failures && !claim.state_json && !jobs.jobExecutionGeneration(jobId)) {
+      const job = jobs.getJob(jobId)!;
+      const prefix = periodicPrefix({ ...job, dedupe_key: jobs.jobDedupeKey(jobId) });
+      const latest = prefix && jobs.latestJobByDedupePrefix(kind, prefix);
+      if (latest && latest.id > jobId && (latest.status === "queued" || latest.status === "succeeded")) {
+        ops.advance(claim, () => ({ to: "done" }));
+        return;
+      }
+    }
+    // A model response is billable even if the job loses its lease mid-call.
+    await withAgentUsageAccounting(accounting, () => runJobOperation(admitted));
   };
 }

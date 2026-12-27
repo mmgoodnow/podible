@@ -154,7 +154,7 @@ export function forgetJournals(db:Database,attempts:readonly string[]) {
   if (typedGet(db,sql`SELECT 1 FROM lifecycle_engine_events e
     WHERE e.acquisition_id IN (SELECT value FROM json_each(${owners}))
     AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=e.acquisition_id)
-    AND (e.decision IS NULL OR e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish')) LIMIT 1`))
+    AND (e.decision IS NULL OR e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish','check-publication')) LIMIT 1`))
     throw Error("Unresolved acquisition effects prevent removal");
   typedRun(db,sql`DELETE FROM lifecycle_engine_deliveries
     WHERE acquisition_id IN (SELECT value FROM json_each(${owners}))`);

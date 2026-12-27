@@ -144,6 +144,12 @@ Suppose a reader is listening to *Salt Road* from tracker A. Tracker B lists a r
 
 An acquisition and an additional seed use the same scheduler, lease checks and worker loop. A worker on another connection sees the same target locks. The same `runEffect` function executes one committed action and constructs its receipt in all three paths. Feed lookups and view repairs complete synchronously. The leased worker can wait for network I/O. If a worker stops after committing a repair, the next pass rechecks the original grant before touching the link. A new file in the same place invalidates the grant. Run `bun run acceptance:cross-seeding` to exercise these boundaries and the existing pack replacement cases.
 
+### Which work runs next?
+
+A newly released episode can start while Podible is working on a movie. Suppose the episode arrives during the movie search. The worker saves the search result, gives up its lease and lets the feed match run. The episode can then reach the download client before the worker inspects a movie torrent. When the movie resumes, it reads the saved search result. A client add takes a different path. The worker records the reply and its effect on the library together so a withdrawal cannot overlook the transfer.
+
+The scheduler sees an operation ID, a due time, priority, resource keys and limits. Each registration supplies those facts. A single SQLite transaction checks current holders and leases the next eligible operation. A blocked item can leave room for unrelated work. An operation with no competition can finish several steps in one turn. Run `bun run acceptance:scheduler` to check contention, restart and prompt episode delivery.
+
 ## 5. One place to change state
 
 `Decision` returns guarded `changes`, one-action `effects`, timed `wakes` and `reasons`. `apply` folds the explicit changes and records the pending work. A distinct `activate` change names the previous version and the proofs. It cannot be hidden in a generic update. Registering a new seed never implies activation.

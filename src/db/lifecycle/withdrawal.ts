@@ -5,7 +5,7 @@ import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import type { AdmissionJob } from "./admission-evidence";
 import type { JobName } from "../../job-types";
 import { executionJoin } from "../execution-link";
-import { reservationWriter, writerFields, type WriterEvidence } from "./job-links";
+import { pendingWrite, reservationWriter, writerFields, type WriterEvidence } from "./job-links";
 
 import { acquisitionWork, scheduleAcquisition } from "./acquisition-schedule";
 import { OperationStore } from "../operations";
@@ -34,9 +34,7 @@ export function applyWithdrawal(db: Database, jobs: {
     const execution = ops.get("acquisition:"+attempt);
     if (execution) {
       const row = typedGet(db, sql<{pending:number}>`
-        SELECT EXISTS(SELECT 1 FROM lifecycle_engine_events e WHERE e.acquisition_id=a.id
-          AND e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish')
-          AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=a.id)) AS pending
+        SELECT ${pendingWrite} AS pending
         FROM lifecycle_acquisitions a WHERE a.id=${attempt} AND a.status='open'
           AND a.authority='request' AND a.reservation_manifest IS ${sql.raw(reservationManifest)}`);
       if (!row || !acquisitionWork.accepts(execution) || execution.status==="done" || execution.status==="cancelled")

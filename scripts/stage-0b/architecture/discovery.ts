@@ -14,7 +14,7 @@ const host = "src/worker/lifecycle/host.ts";
 const session = "src/worker/lifecycle/session.ts";
 const gateway = "packages/lifecycle/engine-decision.ts";
 const allocation = "src/db/lifecycle/admission.ts";
-const scheduling = "src/runtime/persistence/acquisition-queue.ts";
+const scheduling = "src/runtime/persistence/lifecycle-operations.ts";
 const dispatcher = "src/worker/operation-dispatcher.ts";
 const demand = "packages/engine/demand.ts";
 const intake = "src/runtime/persistence/engine-intake.ts";
@@ -32,8 +32,8 @@ const layout = "src/media/reuse-plan.ts";
 const required = new Map([
   [route, [intake, matching, targets, reservation, journal, gateway, seed]],
   [intake, [journal]], [binding, [intake]], ["src/http.ts", [intake]],
-  [allocation,[gateway]], [dispatcher,[lifecycle,scheduling]], [scheduling,[reservation]], [step,[demand, seedDecision, candidates]],
-  [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, driver, host, seedAdapter, seedStore, seed]],
+  [allocation,[gateway]], [dispatcher,[lifecycle]], [scheduling,[reservation]], [step,[demand, seedDecision, candidates]],
+  [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, driver, host, seedAdapter, seedStore, seed, scheduling]],
   [seed, [gateway, seedStore]], [driver, [gateway]],
   [seedDecision, [matcher]], [candidates, [matcher]], [layout, [matcher]],
 ]);
@@ -105,7 +105,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
           errors.push(file + " runs lifecycle work outside the shared dispatcher");
         if (file !== seedStore && file !== seed && /\b(?:enqueueReuse|submitSeed)\b/.test(code))
           errors.push(file + " schedules unapproved reuse");
-        if (!["packages/operations/store.ts", "src/worker/metrics-operation.ts", scheduling].includes(file) &&
+        if (file !== "packages/operations/store.ts" &&
             /\bclaimIndependent\b/.test(code))
           errors.push(file + " claims work outside the shared scheduler");
         if (file !== step && file !== seedDecision &&
@@ -156,7 +156,6 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   // A live import alone is insufficient. Each worker has one path through
   // leasing, adapter preparation and consumption of the committed action.
   for (const [file, pattern] of [
-    [scheduling, /\.claimIndependent\s*\(/g],
     [dispatcher, /\bdispatchLifecycle\s*\(/g],
     [lifecycle, /\bdriveLifecycle\s*\(/g],
     [driver, /\bfunction\s+driveLifecycle\s*\(/g],
@@ -216,7 +215,6 @@ export function checkDiscoveryControls() {
   edges.set(host,new Set([journal]));
   edges.set(admission, new Set([demand]));
   files.set(step, "export function step() {}");
-  files.set(scheduling, "export function claim(work) { return registry.claimIndependent(work) }");
   files.set(dispatcher, "export function pump(work) { return dispatchLifecycle(work) }");
   files.set(lifecycle, "export function dispatchLifecycle(work) { return driveLifecycle(work) }");
   files.set(driver, "export function driveLifecycle(work) { return runEffect(work.read(), work.observe, work.append) }");

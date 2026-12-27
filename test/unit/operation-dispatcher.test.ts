@@ -14,7 +14,7 @@ import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
-import { createAdmission } from "../../src/worker/operation-admission";
+import { createAdmission } from "../fixtures/job-admission";
 import { startOperationWorker } from "../../src/worker/operations";
 import { metricsId } from "../../src/db/operations";
 

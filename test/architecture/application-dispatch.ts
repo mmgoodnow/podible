@@ -25,7 +25,7 @@ import { rpcInvoker } from "../../src/runtime/rpc/invoker";
 import { readAcquisition } from "../../src/worker/acquisition";
 import { bindings as diagnoses } from "../../src/worker/bindings/diagnosis";
 import { bindJobRunner, workerInvoker } from "../../src/worker/invoker";
-import { createAdmission } from "../../src/worker/operation-admission";
+import { createAdmission } from "../fixtures/job-admission";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { movieRequest } from "../../src/worker/video-input";

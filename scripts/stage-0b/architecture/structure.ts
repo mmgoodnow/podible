@@ -2,6 +2,7 @@ import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { applicationGraph, applicationViolations } from "../../history/application-boundaries";
 import { audit, sources } from "../../history/writers";
 import { discoveryViolations } from "./discovery";
+import { schedulingViolations } from "./scheduling";
 
 type Roots = {
   values: string[];
@@ -95,7 +96,7 @@ export async function inspect() {
   const graph = applicationGraph(process.cwd());
   const writers = await audit(files);
   const layers = boundaries(graph.edges, current);
-  layers.push(...discoveryViolations(files, graph.edges));
+  layers.push(...discoveryViolations(files, graph.edges), ...schedulingViolations(files, graph));
   for (const file of Object.values(current.readers).flat()) {
     if (!current.composition.some(root => graph.runtime.get(root)?.has(file)))
       layers.push("composition must load " + file);

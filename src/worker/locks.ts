@@ -34,8 +34,6 @@ function releaseLockKeys(repo: Pick<ResourceStores, "bookReleases">, releaseId: 
   return unique([`release:${release.id}`, mediaLaneKey(release.book_id, release.media_type)]);
 }
 
-export { lockSetsConflict } from "@podible/operations/admission";
-
 type ResourceStores = {
   bookReleases: Pick<BookReleases, "get">;
   movies: Pick<MovieRepo, "acquisition" | "publicationAcquisitionId">;

@@ -23,28 +23,55 @@ export type Execution = {
 };
 type Decide = (state:Facts,input:Input,project:Execution["project"])=>Decision;
 
+// A client or publication write must remain fenced until its receipt has
+// projected the new ownership. A transfer poll may also resume a protected
+// seed. New action types take the conservative path until classified.
+function receiptBoundary(action:Action):"read"|"publication"|"atomic" {
+  switch (action.kind) {
+    case "lookup": case "search": case "read-listings": case "read-files":
+    case "assist": case "get-file-list": case "reuse-metadata": case "inspect": case "measure":
+      return "read";
+    case "publish": case "check-publication":
+      return "publication";
+    default:
+      return "atomic";
+  }
+}
+
 // The lease fences every commit. Each durable action is observed at most
 // once per attempt. Recovered adds with an unknown result are reconciled
 // by the reducer before the host can issue any further client mutation.
-export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:Decide):Promise<Terminal> {
+export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:Decide,
+  yieldToReady:()=>boolean):Promise<Terminal | {to:"yielded"}> {
+  function project({state,input}:Frame) {
+    work.check();
+    decide(state,input,work.project);
+  }
   let resuming=true;
   for (let budget=0;budget<128;budget++) {
     turn.active();
-    const {state,input,last,turn:index}=work.read();
+    const frame=work.read();
+    const {state,last,turn:index}=frame;
     if (!last) {
-      turn.transaction(()=>{
-        work.check();
-        decide(state,input,work.project);
-      });
+      turn.transaction(()=>project(frame));
       resuming=false;
       continue;
     }
     const dispatched=runEffect(last,async action=>{
+      const boundary=receiptBoundary(action);
       const uncertain=resuming && (action.kind==="add" || (action.kind==="reuse-add" && work.submitted?.()));
-      if (uncertain) return {result:{kind:"unknown",reason:"uncertain-effect"}} as const;
+      if (uncertain) return {boundary,result:{kind:"unknown",reason:"uncertain-effect"}} as const;
       work.check();
-      return work.observe(action);
-    },(event,observation)=>turn.transaction(()=>work.append(event,observation)));
+      return {...await work.observe(action),boundary};
+    },(event,{boundary,...observation})=>turn.transaction(()=>{
+      work.append(event,observation);
+      // External client writes and transfer ownership commit together. A
+      // publication needs its exact verified file proof to survive a crash
+      // before activation. Its grant stays fenced until the next decision,
+      // and we never yield in that interval.
+      if (boundary==="atomic") project(work.read());
+      return boundary;
+    }));
     if (!dispatched) {
       const wake=state.wakes.reduce<Wake|undefined>((first,w)=>!first || w.at<first.at ? w : first,undefined);
       if (!wake) return work.finish();
@@ -54,7 +81,10 @@ export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:De
       turn.transaction(()=>work.append({kind:"due",wake}));
       continue;
     }
-    await dispatched;
+    const boundary=await dispatched;
+    // Pause on a durable, undecided observation. A just-projected write may
+    // have authorized the next add, which must not be mistaken for a lost reply.
+    if (boundary==="read" && yieldToReady()) return {to:"yielded"};
     resuming=false;
   }
   throw Error("Lifecycle turn budget exhausted");

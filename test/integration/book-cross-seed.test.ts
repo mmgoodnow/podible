@@ -25,7 +25,8 @@ import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
-import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
+import { lockSetsConflict } from "@podible/operations/scheduler";
+import { jobLockKeys } from "../../src/worker/locks";
 import type { DownloadLocation, TorrentClient } from "../../src/media/torrent-client";
 
 async function fixture(media: "audio" | "ebook", withRelease = false) {

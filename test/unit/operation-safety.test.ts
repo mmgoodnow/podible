@@ -12,7 +12,7 @@ import { testStores } from "../fixtures/stores";
 import {
   currentEffects, effectCheckpoint, effectPhase, executionDiagnostics, StepDeadlineError,
 } from "../../src/runtime/execution-effects";
-import { createAdmission } from "../../src/worker/operation-admission";
+import { createAdmission } from "../fixtures/job-admission";
 import * as openLibrary from "../../src/library/openlibrary";
 import { startCrossSeedBackfill } from "../../src/media/cross-seed-backfill";
 import { key } from "../../src/media/backfill-progress";

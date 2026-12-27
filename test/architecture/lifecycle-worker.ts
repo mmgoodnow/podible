@@ -90,6 +90,18 @@ function traced(...[state,input]:Parameters<typeof original>) {
   if(mode==="stop")throw new Error("Stopped before lifecycle decision");
   const decision=original(state,input);
   assertData(decision);
+  if ((mode==="crash-record-add" || mode==="crash-record-seed") && event.kind==="receipt" &&
+      event.receipt.result.kind==="transfer" && decision.changes.some(c=>c.kind==="record-transfer")) {
+    const kind=db.query<{kind:string},[string]>(
+      "SELECT decision->>'$.effects[0].action.kind' AS kind FROM lifecycle_engine_events WHERE decision->>'$.effects[0].id'=?"
+    ).get(event.receipt.intent)?.kind;
+    if (kind===(mode==="crash-record-add" ? "add" : "reuse-add")) {
+      const pending=db.query("SELECT id FROM lifecycle_engine_events WHERE event_id=? AND decision IS NULL").get(input.id);
+      if (!db.inTransaction || !pending) throw Error("Expected a receipt awaiting projection under lock");
+      record(root,"stopped-receipt",kind);
+      process.kill(process.pid,"SIGKILL");
+    }
+  }
   if (mode==="crash-before-activation" && decision.changes.some(c=>c.kind==="activate")) {
     record(root,"interrupted-activation",JSON.stringify(decision.changes.filter(c=>c.kind==="activate")));
     process.kill(process.pid,"SIGKILL");
@@ -130,7 +142,8 @@ try {
     const second=tick();
     if(!(await first) || !(await second))throw Error("Expected search and feed match admissions");
   }
-  for(let i=0;i<(mode==="feed-gate"?1:40);i++){
+  const single=mode==="feed-gate" || mode==="movie-search-gate" || mode==="one-turn";
+  for(let i=0;i<(single?1:40);i++){
     try { if(!await tick())break; }
     catch(error) {
       if(mode==="stop" && String(error).includes("Stopped before lifecycle decision"))continue;

@@ -13,7 +13,7 @@ import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
 import { arrival, describe, offers, type Offer } from "./engine-intake";
 import { previousExtents, projectCatalog, readActive, selectionPin } from "./engine-request";
 import { aliases, scopes, type Claim } from "./engine-feed-targets";
-import { openOwners, projectAssignments, type Registry } from "./engine-feed-storage";
+import { openOwners, pendingIds, projectAssignments, type Registry } from "./engine-feed-storage";
 import { signalFeed } from "./engine-feed-signal";
 import { decide, emptySlice, runEffect } from "@podible/lifecycle/engine-decision";
 import { cachedReading } from "@podible/lifecycle/engine-readings";
@@ -24,19 +24,6 @@ import type { CrossSeedScope } from "../../media/cross-seed-state";
 
 export { wantedFormats } from "./engine-feed-targets";
 export type { FeedOffer } from "../../media/lifecycle-listings";
-
-// An assignment remains pending until the owning worker has durably saved
-// the exact input. A crash before committing cannot lose the observation.
-function pendingIds(db: Database, acquisitionId: string) {
-  const pending = typedAll(db, sql<{ id: number }>`
-    SELECT d.release_id AS id FROM lifecycle_engine_deliveries d
-    WHERE d.acquisition_id=${acquisitionId} AND d.release_id NOT IN (
-      SELECT seen.value FROM lifecycle_engine_events e
-      JOIN json_each(coalesce(e.facts->'$.feed.inboxIds',e.facts->'$.inboxIds')) seen
-      WHERE e.acquisition_id=${acquisitionId} AND seen.type='integer'
-    ) ORDER BY d.release_id LIMIT 100`);
-  return pending.map(row => row.id);
-}
 
 export function pendingFeed(db: Database, acquisitionId: string) {
   return offers(db,pendingIds(db,acquisitionId));

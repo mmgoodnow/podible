@@ -87,6 +87,45 @@ test("the shared driver fences both acquisition and reuse after commit and befor
   await app.save({stops:subjects(f.root,"stopped-effect")});
 },45_000);
 
+test("A crash while recording either add preserves the grant and reconciles exactly once", async () => {
+  await using f = await fixture();
+  const app = await scenario(f, "interrupted-registration");
+  await app.present([film("North","first"),film("South","renamed")]);
+  await app.rpc("movies.request",movie);
+  const latest = () => app.sql(`SELECT event->>'$.kind', decision->>'$.effects[0].action.kind'
+    FROM lifecycle_engine_events ORDER BY id DESC LIMIT 1`);
+  const pending = () => app.sql("SELECT id FROM lifecycle_engine_events WHERE decision IS NULL");
+
+  // The worker has inserted the client's response on its own connection,
+  // but the transaction stops before it records transfer ownership. A second
+  // connection must still see the grant protected by the withdrawal fence.
+  await app.run("crash-record-add");
+  expect(subjects(f.root,"stopped-receipt")).toEqual(["add"]);
+  expect(app.count("accepted")).toBe(1);
+  expect(latest()).toEqual([["receipt","add"]]);
+  expect(pending()).toEqual([]);
+  expect(active(app)).toEqual([]);
+  expect(app.sql("SELECT transfer_id FROM lifecycle_acquisition_transfers")).toEqual([]);
+
+  await app.run("crash-record-seed");
+  const before=snapshot(app);
+  expect(subjects(f.root,"stopped-receipt")).toEqual(["add","reuse-add"]);
+  expect(latest()).toEqual([["receipt","reuse-add"]]);
+  expect(pending()).toEqual([]);
+  expect(before.playback).toHaveLength(1);
+  expect(app.count("accepted")).toBe(2);
+  expect(app.count("seed-start")).toBe(1);
+
+  await app.run();
+  expect(app.turns().filter(row=>row[2]==="reconcile")).toHaveLength(1);
+  expect(effects(app).filter(kind=>kind==="reuse-reconcile")).toHaveLength(1);
+  expect(app.count("add-request")).toBe(2);
+  expect(app.count("seed-start")).toBe(1);
+  expect(registrations(app)).toHaveLength(1);
+  assertUnchanged(app,f.root,before);
+  await app.save({stops:subjects(f.root,"stopped-receipt")});
+}, 45_000);
+
 test("A saved movie alternative survives a lost registration reply without another search, add or publication", async () => {
   using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected network request"));
   await using f = await fixture();

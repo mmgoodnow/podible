@@ -3,7 +3,7 @@ import { historicalWriter, setJob } from "../fixtures/jobs";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { createAdmission } from "../../src/worker/operation-admission";
+import { createAdmission } from "../fixtures/job-admission";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";

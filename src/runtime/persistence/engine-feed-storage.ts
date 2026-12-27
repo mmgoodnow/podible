@@ -10,6 +10,32 @@ export type Registry = Parameters<typeof admit>[2];
 
 type Recipient = { item: string; owner: string; delivered: number; busy: number };
 
+// An assignment remains pending until the owning worker has durably saved
+// the exact input. A crash before committing cannot lose the observation.
+function unconsumed(owner: string | ReturnType<typeof sql.ref>) {
+  return sql`SELECT d.release_id AS id FROM lifecycle_engine_deliveries d
+    WHERE d.acquisition_id=${owner} AND d.release_id NOT IN (
+      SELECT seen.value FROM lifecycle_engine_events e
+      JOIN json_each(coalesce(e.facts->'$.feed.inboxIds',e.facts->'$.inboxIds')) seen
+      WHERE e.acquisition_id=${owner} AND seen.type='integer'
+    )`;
+}
+
+export function pendingIds(db: Database, acquisitionId: string) {
+  return typedAll(db, sql<{ id: number }>`${unconsumed(acquisitionId)}
+    ORDER BY d.release_id LIMIT 100`).map(row => row.id);
+}
+
+// One indexed delivery lookup per owner. Only a delivery can require
+// looking through that owner's events. A consumed page loses its boost.
+export function pendingFeedOwners(db: Database, owners: string[]) {
+  const rows = owners.length ? typedAll(db, sql<{ id: string }>`
+    SELECT a.value AS id FROM json_each(${JSON.stringify(owners)}) a
+    WHERE EXISTS (SELECT 1 FROM lifecycle_engine_deliveries d WHERE d.acquisition_id=a.value)
+      AND EXISTS (${unconsumed(sql.ref("a.value"))})`) : [];
+  return new Set(rows.map(row => row.id));
+}
+
 export function openOwners(db: Database, items: readonly string[], sourceJobId: number) {
   return typedAll(db, sql<Recipient>`
       SELECT m.item_id AS item, a.id AS owner,

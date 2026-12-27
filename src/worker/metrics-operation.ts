@@ -12,9 +12,8 @@ import { LostLease } from "../runtime/lease";
 import { collectTransferMetrics, metricReader, type TransferMetricsAdapters, type TransferSamples } from "../media/transfer-metrics-collect";
 import { TRANSFER_METRICS_INTERVAL_MS } from "../media/transfer-metrics-types";
 import { metricsWork } from "../db/operation-jobs";
-import { lockSetsConflict } from "./locks";
+import { claimObservation, exclusivePending } from "./operation-admission";
 
-const metricsLane = "torrent-metrics";
 const { kind, leaseMs } = metricsWork;
 export { metricsId };
 type Context = {
@@ -67,15 +66,15 @@ function transferSamples(db: Database, jobs: JobStore, active: () => void,
 export async function observeTransfers(ctx: Context) {
   const { db } = ctx;
   const locks = ctx.activeLocks ??= new Set();
-  if (ctx.shouldStop?.() || lockSetsConflict(locks, [metricsLane])) return false;
+  if (ctx.shouldStop?.() || exclusivePending(locks)) return false;
   const jobs = workerJobs(db);
   const ops = operations(db);
   const prior = ops.get(metricsId);
   if (!prior) ops.enqueue(metricsId, kind, "observe", { v: 1 });
   else if (prior.due_ms > Date.now()) return false;
-  const claim = ops.claimIndependent(metricsWork, metricsId);
-  if (!claim) return false;
-  locks.add(metricsLane);
+  const reservation = claimObservation(db, locks);
+  if (!reservation) return false;
+  const { claim } = reservation;
   const started = Date.now();
   let lost = false;
   function assertActive() {
@@ -114,6 +113,6 @@ export async function observeTransfers(ctx: Context) {
   } finally {
     lost = true;
     clearInterval(timer);
-    locks.delete(metricsLane);
+    reservation.release();
   }
 }

@@ -1,26 +1,53 @@
-import { FairAdmission } from "@podible/operations/admission";
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { initializeApplication } from "../../src/db";
+import { opaqueSchedule } from "../fixtures/opaque-schedule";
 
 test("holding an exclusive turn never skips revalidation or starves other queues", () => {
-  const scheduler = new FairAdmission(["a", "b", "c"]);
-  const visit = (kind: string) => ({ kind });
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const { ops, scheduler, enqueue } = opaqueSchedule(db, () => 100);
+  enqueue("a", 0);
+  enqueue("b", 1, { resources: ["*"] });
+  enqueue("c", 2);
+  function finish(owner: NonNullable<ReturnType<typeof scheduler.claim>>) {
+    ops.advance(owner.claim, () => ({ to: "ready", stage: "go" }));
+    owner.release();
+  }
   for (let round = 0; round < 4; round++) {
-    expect(scheduler.next(visit)?.kind).toBe("a");
+    const first = scheduler.claim()!;
+    expect(first.claim.id).toBe("a");
     for (let poll = 0; poll < 3; poll++) {
-      expect(scheduler.next(kind => kind === "b" ? "drain" : visit(kind))).toBeNull();
+      expect(scheduler.claim()).toBeNull();
       expect(scheduler.draining).toBe(true);
+      expect(ops.get("b")?.lease).toBeNull();
     }
-    expect(scheduler.next(visit)?.kind).toBe("b");
+    finish(first);
+    const second = scheduler.claim()!;
+    expect(second.claim.id).toBe("b");
     expect(scheduler.draining).toBe(false);
-    expect(scheduler.next(visit)?.kind).toBe("c");
+    finish(second);
+    const third = scheduler.claim()!;
+    expect(third.claim.id).toBe("c");
+    finish(third);
   }
 });
 
 test("unavailable kinds yield, and an empty poll forgets a vanished drain", () => {
-  const scheduler = new FairAdmission([0, 1, 2]);
-  expect(scheduler.next(kind => kind === 0 ? null : "drain")).toBeNull();
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const locks = new Set(["busy"]);
+  const { ops, scheduler, enqueue } = opaqueSchedule(db, () => 100, locks);
+  enqueue("one", 0, { resources: ["busy"] });
+  enqueue("two", 1, { resources: ["*"] });
+  expect(scheduler.claim()).toBeNull();
   expect(scheduler.draining).toBe(true);
-  expect(scheduler.next(() => null)).toBeNull();
+  ops.cancel("two");
+  ops.cancel("one");
+  expect(scheduler.claim()).toBeNull();
   expect(scheduler.draining).toBe(false);
-  expect(scheduler.next(kind => kind === 1 ? null : {})?.kind).toBe(2);
+  enqueue("three", 2);
+  const next = scheduler.claim()!;
+  expect(next.claim.id).toBe("three");
+  next.release();
 });

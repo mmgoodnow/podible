@@ -163,7 +163,7 @@ export function external(root:string, mode:string) {
   }
   spyOn(indexerGateway,"search").mockImplementation(async (_sources,query,media)=>{
     record(root,"search",media);
-    if(mode==="search-gate") {
+    if(mode==="search-gate" || (mode==="movie-search-gate" && media==="movie")) {
       record(root,"search-blocked",media);
       while(!existsSync(join(root,"release-search")))await Bun.sleep(10);
       record(root,"search-released",sets[media].map(row=>row.title).join());

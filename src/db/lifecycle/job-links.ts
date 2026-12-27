@@ -28,6 +28,23 @@ export type WriterEvidence = {
   effect: number; footprint:string|null; authorized:number;
 };
 
+// The outer query names the acquisition "a". An undecided receipt must
+// not hide a grant that may have changed the client or library. A matching,
+// verified publication is already acknowledged. A withdrawal may discard it
+// before activation if the separate staged-write check also clears.
+export const pendingWrite = sql`EXISTS(
+  SELECT 1 FROM lifecycle_engine_events e WHERE e.acquisition_id=a.id
+    AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=a.id AND decision IS NOT NULL)
+    AND e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish','check-publication')
+    AND NOT EXISTS(
+      SELECT 1 FROM lifecycle_engine_events r WHERE r.acquisition_id=e.acquisition_id AND r.turn=e.turn+1
+        AND e.decision->>'$.effects[0].action.kind' IN ('publish','check-publication')
+        AND r.event->>'$.kind'='receipt' AND r.event->>'$.receipt.intent'=e.decision->>'$.effects[0].id'
+        AND r.event->>'$.receipt.result.kind'='publication' AND r.event->>'$.receipt.result.value.result.kind'='ready'
+        AND r.event->>'$.receipt.result.value.version'=e.decision->>'$.effects[0].action.version'
+        AND r.event->>'$.receipt.result.value.destination'=e.decision->>'$.effects[0].action.destination'
+    ))`;
+
 // Use the same snapshot for demand admission and withdrawal, including
 // an add whose reply may have been lost before the transfer was recorded.
 export function writerFields(db: Database) {
@@ -76,9 +93,7 @@ export function reservedAcquisitions(db:Database, ids:readonly string[], lookup:
       (EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
        OR EXISTS(SELECT 1 FROM lifecycle_versions v JOIN lifecycle_publications p ON p.version_id=v.id
           WHERE v.acquisition_id=a.id AND p.status='staged')
-       OR EXISTS(SELECT 1 FROM lifecycle_engine_events e WHERE e.acquisition_id=a.id
-          AND e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish')
-          AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=a.id))) AS effect,
+       OR ${pendingWrite}) AS effect,
       a.decision_json->>'$.specific'=1 AS specific,
       (SELECT json_group_array(item_id) FROM (${sql.raw(attemptDemand)}) d
         WHERE d.acquisition_id=a.id AND d.request_id=${request ?? null}) AS claims

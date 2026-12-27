@@ -1,5 +1,5 @@
 import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
-import type { Attempt, Reservation } from "@podible/operations/admission";
+import { operationSnapshot } from "./operation-schedule";
 import { isJobStage } from "../job-types";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
 import { bookAcquisitions } from "./lifecycle/demand";
@@ -57,15 +57,7 @@ function operationRows(db: Database, guard: () => void): OperationRows {
     get: id => typedGet(db, dbSql.selectFrom("operations").selectAll().where("id", "=", id)),
     remove: id => typedRun(db, dbSql.deleteFrom("operations").where("id", "=", id)),
     insert: row => typedRun(db, dbSql.insertInto("operations").values(row)),
-    firstDue(kind, now, id) {
-      let due = dbSql.selectFrom("operations").selectAll().where("kind", "=", kind)
-        .where("status", "in", live).where("due_ms", "<=", now);
-      if (id !== undefined) due = due.where("id", "=", id);
-      return typedGet(db, due.orderBy("due_ms").orderBy("id").limit(1));
-    },
-    runningAtOffset: (kind, now, offset) => !!typedGet(db, dbSql.selectFrom("operations").select("id")
-      .where("kind", "=", kind).where("status", "=", "running").where("due_ms", ">", now)
-      .limit(1).offset(offset)),
+    snapshot: now => operationSnapshot(db, now),
     start(id, change) {
       if (!typedRun(db, currentOperation(id).set(change)).changes)
         throw new LostLease("Operation no longer owns this job generation");
@@ -101,42 +93,6 @@ export class OperationStore extends Operations {
       .where("o.status", "in", live)
       .where("o.due_ms", "<=", now));
     return (now - (row?.oldest ?? now)) / 1000;
-  }
-
-  // The hint can go stale. Eligibility is checked again under the writer lock.
-  dueJobs() {
-    return new Set(typedAll(this.db, dbSql.selectFrom("operations").select("kind").distinct()
-      .where("status", "in", live).where("due_ms", "<=", this.clock())
-      .where("id", "like", "job:%")).map(row => row.kind));
-  }
-
-  /** Admission and lease acquisition share the writer transaction. Read only
-   * live links, not historical jobs or the external execution journal. */
-  claimJob(kind: string, options: { leaseMs: number; concurrency: number },
-    admission: (busy: number[]) => ((jobId: number) => Attempt<Reservation>) | null) {
-    return immediateTransaction(this.db, this.guard, () => {
-      const now = this.clock();
-      const linked = dbSql.selectFrom("operations as o")
-        .innerJoin("job_executions as e", "o.id", "e.run_id")
-        .select(["o.id", "e.job_id", "o.kind", "e.owner_token"]);
-      const busy = typedAll(this.db, linked.where("o.status", "=", "running").where("o.due_ms", ">", now));
-      const canClaim = admission(busy.map(row => row.job_id));
-      if (!canClaim) return null;
-      const due = linked.where("o.kind", "=", kind).where("o.status", "in", live)
-        .where("o.due_ms", "<=", now).orderBy("o.due_ms").orderBy("o.id").limit(64);
-      for (let offset = 0; ; offset += 64) {
-        const batch = typedAll(this.db, due.offset(offset));
-        for (const row of batch) {
-          if (row.owner_token !== null) continue;
-          const reservation = canClaim(row.job_id);
-          if (!reservation) continue;
-          if (reservation === "drain") return reservation;
-          const claim = this.claim(kind, { ...options, id: row.id });
-          return claim && { claim, reservation };
-        }
-        if (batch.length < 64) return null;
-      }
-    });
   }
 
   /** Completion is a hint. Running readers keep their lease and observe the

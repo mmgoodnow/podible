@@ -12,7 +12,7 @@ import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cr
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
 import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
 import { startOperationWorker } from "../../src/worker/operations";
-import { createAdmission } from "../../src/worker/operation-admission";
+import { createAdmission } from "../fixtures/job-admission";
 import { TRANSFER_METRICS_INTERVAL_MS } from "../../src/media/transfer-metrics-types";
 
 async function sample(f: Awaited<ReturnType<typeof fixture>>, transferMetricsAdapters: TransferMetricsAdapters = f.adapters) {

@@ -1,5 +1,6 @@
 type Resource = "none" | "exclusive" | "stewardship" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
 type Options = {
+  priority?: "arrival" | "normal" | "background";
   resume?: readonly string[];
   registration?: boolean;
   exclusive?: boolean;
@@ -19,7 +20,7 @@ function job<M extends "handler" | "machine" | "maintenance">(
   mode: M, stage: string, budget: number | typeof writers, resource: Resource, options: Options = {},
 ) {
   const capacity = typeof budget === "number" ? { pool: null, concurrency: budget } : budget;
-  return { mode, stage, ...capacity, resource, ...options, attempts: options.attempts ?? 5 };
+  return { mode, stage, ...capacity, resource, ...options, priority: options.priority ?? ("normal" as const), attempts: options.attempts ?? 5 };
 }
 
 const video = { registration:true, resume:["wait-provider","attached","observe-transfer","inspect","verify-publication"],
@@ -35,7 +36,7 @@ export const jobPolicy = {
   tv_acquire: job("machine", "acquire", writers, "tv", video),
   acquire: job("machine", "select", writers, "book", { registration:true, resume: ["wait-provider","attached","observe-transfer","inspect"], activity: "acquisition", completionEvents:true, refreshLibrary:true }),
   import: job("machine", "import", writers, "release", { activity: "acquisition" }),
-  torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
+  torrent_reuse_backfill: job("machine", "inventory", 1, "none", { priority: "background", resume: ["providers"] }),
   torrent_reuse: job("machine", "plan", 2, "reuse", { registration:true,
     resume: ["wait-provider", "observe-transfer"], completionEvents:true, refreshLibrary: true }),
   chapter_analysis: job("machine", "identify", 2, "chapters", { resume: ["transcribe", "curate"] }),
@@ -51,11 +52,11 @@ export const jobPolicy = {
   movie_shadow_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["movie-shadow-sync:"] }),
   tv_shadow_evaluate: job("handler", "evaluate", 2, "none"),
   movie_shadow_evaluate: job("handler", "evaluate", 2, "none"),
-  indexer_feed_sync: job("handler", "ingest", 1, "none", { periodic: ["indexer-feeds:"] }),
-  tv_feed_match: job("handler", "match", 1, "none"),
-  movie_feed_match: job("handler", "match", 1, "none"),
-  book_feed_match: job("handler", "match", 1, "none"),
-  torrent_reuse_feed: job("handler", "match", 1, "none"),
+  indexer_feed_sync: job("handler", "ingest", 1, "none", { priority: "arrival", periodic: ["indexer-feeds:"] }),
+  tv_feed_match: job("handler", "match", 1, "none", { priority: "arrival" }),
+  movie_feed_match: job("handler", "match", 1, "none", { priority: "arrival" }),
+  book_feed_match: job("handler", "match", 1, "none", { priority: "arrival" }),
+  torrent_reuse_feed: job("handler", "match", 1, "none", { priority: "background" }),
   retention_cleanup: job("maintenance", "maintain", 16, "exclusive", { periodic: ["retention-pressure:"] }),
   torrent_stewardship_collect: job("maintenance", "maintain", 1, "stewardship", { periodic: ["torrent-stewardship:"] }),
   metadata_hydration: job("handler", "hydrate", 16, "none"),

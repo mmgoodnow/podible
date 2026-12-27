@@ -32,7 +32,8 @@ import { rememberSelectedCopies, selectedCopyId, selectedCopyOffer } from "../..
 import { discoveryTick, feedTask } from "../fixtures/feed-worker";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
+import { lockSetsConflict } from "@podible/operations/scheduler";
+import { jobLockKeys } from "../../src/worker/locks";
 import { type TorrentRef, type DownloadLocation } from "../../src/media/torrent-client";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { fixtureServices } from "../fixtures/tv-services";

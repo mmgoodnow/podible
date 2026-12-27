@@ -1,3 +1,5 @@
+import { Scheduler, type Schedule } from "./scheduler";
+
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
 export type Operation = {
@@ -51,8 +53,7 @@ export interface OperationRows {
   get(id: string): Operation | null;
   remove(id: string): void;
   insert(row: Pick<Operation, "id" | "kind" | "stage" | "input_json" | "due_ms" | "updated_ms"> & { status: "ready" }): void;
-  firstDue(kind: string, now: number, id?: string): Operation | null;
-  runningAtOffset(kind: string, now: number, offset: number): boolean;
+  snapshot(now: number): readonly Pick<Operation, "id" | "kind" | "stage" | "input_json" | "status" | "due_ms">[];
   start(id: string, change: Pick<Claim, "lease" | "due_ms" | "updated_ms"> & { status: "running" }): void;
   update(where: Fence, change: Change): number;
   wake(id: string, now: number): number;
@@ -60,7 +61,7 @@ export interface OperationRows {
 
 export interface OperationPolicy {
   checkStage(id: string, kind: string, stage: string): void;
-  isIndependent(row: Operation): boolean;
+  isIndependent(row: Pick<Operation, "id">): boolean;
   encodeState(state: Json): string;
   manualRetryState?(row: Operation): Json | undefined;
   LostLease: new (message: string) => Error;
@@ -96,6 +97,30 @@ export class Operations {
     });
   }
 
+  scheduler<T>(read: (now: number) => readonly Schedule<T>[], locks: Set<string>, maxBypasses: number) {
+    return new Scheduler({
+      write: action => this.rows.write(action),
+      now: () => this.clock(),
+      start: (id, now, leaseMs) => {
+        const row = this.get(id);
+        if (!row || !live.some(status => status === row.status) || row.due_ms > now)
+          throw Error("Operation changed during scheduling");
+        return this.start(row, now, leaseMs);
+      },
+      yield: claim => this.advance(claim, () => {
+        const row = this.get(claim.id)!;
+        return { to: "ready", stage: row.stage, state: row.state_json === null ? undefined : JSON.parse(row.state_json) };
+      }),
+    }, read, locks, maxBypasses);
+  }
+
+  private start(row: Operation, now: number, leaseMs: number): Claim {
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw Error("Invalid lease");
+    const change = { status: "running", lease: crypto.randomUUID(), updated_ms: now, due_ms: now + leaseMs } as const;
+    this.rows.start(row.id, change);
+    return { ...row, ...change };
+  }
+
   claimIndependent(work: IndependentWork, id?: string) {
     return this.claim(work.kind, { ...work, id });
   }
@@ -104,18 +129,24 @@ export class Operations {
     const { id, concurrency, leaseMs } = options;
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1)
       throw new Error("Invalid operation limits");
-    return this.rows.write(() => {
-      const now = this.clock();
-      // A running row becomes eligible for recovery exactly at expiry.
-      const row = this.rows.firstDue(kind, now, id);
-      if (!row) return null;
-      if (options.accepts && (!this.policy.isIndependent(row) || !options.accepts(row)))
-        throw new Error("Invalid independent operation");
-      if (this.rows.runningAtOffset(kind, now, concurrency - 1)) return null;
-      const change = { status: "running", lease: crypto.randomUUID(), updated_ms: now, due_ms: now + leaseMs } as const;
-      this.rows.start(row.id, change);
-      return { ...row, ...change };
-    });
+    // Single-registration store clients use the same snapshot and selector.
+    // An exact-id request narrows contenders, never the live capacity count.
+    const { policy } = this;
+    const slot = this.scheduler(now => this.rows.snapshot(now).flatMap(row => {
+      if (row.kind !== kind || (row.due_ms <= now && id !== undefined && row.id !== id)) return [];
+      return [{
+        id: row.id, dueAt: row.due_ms, running: row.status === "running", lane: 0, priority: 0,
+        limits: [{ key: kind, max: concurrency }], resources: [], leaseMs,
+        get binding() {
+          if (options.accepts && (!policy.isIndependent(row) || !options.accepts(row)))
+            throw new Error("Invalid independent operation");
+          return row.id;
+        },
+      }];
+    }), new Set(), 1).claim();
+    if (!slot) return null;
+    slot.release();
+    return slot.claim;
   }
 
   renew(claim: Claim, leaseMs: number) {

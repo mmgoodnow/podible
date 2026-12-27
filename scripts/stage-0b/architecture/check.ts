@@ -7,6 +7,7 @@ import { audit } from "../../history/writers";
 import { assertData, assertPromptEpisode, assertSelection, assertSharedHost, assertStopped } from "./observations";
 import { boundaries, inspect, obsolete } from "./structure";
 import { checkDiscoveryControls } from "./discovery";
+import { checkSchedulingControls } from "./scheduling";
 
 function checkImports() {
   const root = mkdtempSync(join(tmpdir(), "podible-architecture-"));
@@ -48,6 +49,7 @@ function checkImports() {
 async function controls() {
   checkImports();
   checkDiscoveryControls();
+  checkSchedulingControls();
   assert.deepEqual(obsolete(new Map([
     ["src/worker/book-selection.ts", ""],
     ["src/worker/copy.ts", "/* type AcquisitionPlan = {} */ export interface AcquisitionPlan {}"],
