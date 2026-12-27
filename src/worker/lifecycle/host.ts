@@ -7,7 +7,7 @@ import { inspectMetainfo } from "../../media/metainfo";
 import type { SyncTransactionCallback } from "../../db-transaction";
 import { execute, feedObservation, requireValue } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading } from "@podible/engine/values/evidence";
-import type { Demand, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import type { Demand, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { SequenceExtent } from "@podible/engine/values/engine";
@@ -27,6 +27,7 @@ export type Media = {
   demands: Demand[];
   active: Version[];
   files?: File[];
+  inspections?: Inspection[];
   extents?: SequenceExtent[];
   register(transfer: Transfer, listing: Listing, nativeId: string): void;
   publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[]): Promise<Publication>;
@@ -83,7 +84,7 @@ export async function driveLifecycle(turn:AcquisitionTurn, settings:AppSettings,
     readers?: readonly Registration[];
     store:ReturnType<typeof journal>;
     media:Media;
-    current():Pick<Media,"catalog"|"demands"|"active">;
+    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents">;
     blocked(key:string, infoHash:string|null):boolean;
   }):Promise<Transition | {to:"handoff"}> {
   const id=turn.acquisitionId;
@@ -96,8 +97,8 @@ export async function driveLifecycle(turn:AcquisitionTurn, settings:AppSettings,
     const {registrationFor}=await import("./readers");
     const registration=registrationFor(media.format,readers);
     const { readerVersion, schema, fields, source }=registration;
-    const {catalog,demands,active,files,extents}=media;
-    initial={catalog,demands,active,files,extents,source,fields,reader:readerVersion,schema,
+    const {catalog,demands,active,files,inspections,extents}=media;
+    initial={catalog,demands,active,files,inspections,extents,source,fields,reader:readerVersion,schema,
       policy:defaultPolicy(catalog,registration)};
   }
   const io=providers(settings,initial.source ?? media.format);
@@ -131,7 +132,10 @@ export async function driveLifecycle(turn:AcquisitionTurn, settings:AppSettings,
       const latest=current();
       const alreadyActivated=state.acquisitions.some(a=>a.phase==="satisfied");
       if (latest.catalog.revision!==setup.catalog.revision ||
-          (!alreadyActivated && JSON.stringify(latest.active)!==JSON.stringify(setup.active)) ||
+          (!alreadyActivated && (JSON.stringify(latest.active)!==JSON.stringify(setup.active) ||
+            JSON.stringify(latest.inspections ?? [])!==JSON.stringify(setup.inspections ?? []) ||
+            JSON.stringify(latest.files ?? [])!==JSON.stringify(setup.files ?? []) ||
+            JSON.stringify(latest.extents ?? [])!==JSON.stringify(setup.extents ?? []))) ||
           JSON.stringify(latest.demands)!==JSON.stringify(setup.demands))
         throw Error("Request changed before effect");
     }

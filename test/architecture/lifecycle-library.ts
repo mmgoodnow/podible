@@ -73,16 +73,21 @@ export async function scenario(f:Awaited<ReturnType<typeof fixture>>,name:string
       if(result.exitCode!==0)throw Error(result.stderr.toString());
     }
   }
-  async function download(url:string) {
+  async function download(url:string, fullRange=false) {
     const response=await serve(new Request(new URL(url,"https://podible.invalid").href,{headers:{authorization:"Bearer "+tokens[0]}}));
-    expect(response.status).toBe(200);
-    return Buffer.from(await response.arrayBuffer());
+    expect(response.status).toBe(fullRange ? 206 : 200);
+    const bytes=Buffer.from(await response.arrayBuffer());
+    if (fullRange) {
+      expect(response.headers.get("Content-Range")).toBe("bytes 0-"+(bytes.length-1)+"/"+bytes.length);
+      expect(response.headers.get("Content-Length")).toBe(String(bytes.length));
+    }
+    return bytes;
   }
-  async function stream(url:string,tag:string,seconds:number[]) {
-    const path=join(root,tag+".m4b");
-    await writeFile(path,await download(url));
+  async function stream(url:string,tag:string,seconds:number[], format:"mp3"|"m4b"="m4b") {
+    const path=join(root,tag+"."+format);
+    await writeFile(path,await download(url,format==="mp3"));
     return seconds.map(time=>{
-      const read=Bun.spawnSync(["ffmpeg","-nostdin","-v","error","-ss",String(time),"-i",path,
+      const read=Bun.spawnSync(["ffmpeg","-nostdin","-v","error","-i",path,"-ss",String(time),
         "-t","0.25","-ac","1","-ar","8000","-f","s16le","pipe:1"]);
       if (read.exitCode!==0)throw Error(read.stderr.toString());
       const samples=read.stdout;
@@ -107,5 +112,5 @@ export async function scenario(f:Awaited<ReturnType<typeof fixture>>,name:string
     expect(count("model")).toBe(0);
     return replay;
   }
-  return {rpc,active,notices,count,present,run,tones,stream,download,save,sql,turns};
+  return {tv,rpc,active,notices,count,present,run,tones,stream,download,save,sql,turns};
 }

@@ -1,29 +1,49 @@
-import { inputKey } from "./apply";
+import { inputKey, sameBindings } from "./apply";
+import { consolidation, reuseFiles, type Reuse } from "./consolidation";
+import { evaluate, has, sameTerms, score } from "./quality";
 import type { Admission, Attempt, Playable, SequenceExtent, Slice, VerifiedMember, Version } from "./values/engine";
-import type { Bundle, Coverage, Description, End, FileReading, Id, ListingReading, Member, Profile, Prospect, Some, Term, Terms } from "./values/evidence";
+import type { Bundle, Coverage, Description, End, FileReading, Id, ListingReading, Member, Prospect, Some } from "./values/evidence";
 
-function has(terms: Terms, [field, value]: Term) {
-  return terms.some(t => t[0] === field && t[1] === value);
+type Evaluation = Pick<Slice, "catalog" | "policy" | "versions" | "extents">;
+
+// The playing prefix can be shorter than the sequence we have discovered.
+// A different encoding cannot erase a gap, contradict a confirmed ending,
+// or turn a supported total back into a guess.
+function extentOf(s: Evaluation, previous: Version) {
+  const content = previous.content;
+  if (content.kind !== "parts") return;
+  let through = content.parts.length;
+  let total = content.end.kind === "stated" ? content.end.total : undefined;
+  let conflict = false;
+  for (const e of s.extents) {
+    if (e.item !== previous.item || e.group !== content.group) continue;
+    through = Math.max(through, e.knownThrough);
+    if (e.end.kind === "stated") {
+      if (total !== undefined && total !== e.end.total) conflict = true;
+      total = e.end.total;
+    }
+  }
+  return { through: Math.max(through, total ?? 0), total, conflict: conflict || (total !== undefined && through > total) };
 }
-
-// A preferred property can break a tie within a tier but never outrank the next tier.
-function score(profile: Profile, terms: Terms) {
-  const tier = profile.tiers.findIndex(row => row.every(t => has(terms, t)));
-  const preferences = profile.prefer.filter(t => has(terms, t)).length;
-  return (tier === -1 ? 0 : profile.tiers.length - tier) * (profile.prefer.length + 1) + preferences;
-}
-
-type Evaluation = Pick<Slice, "catalog" | "policy" | "versions">;
 
 // A join field which also identifies the item must be established on both
 // sides of a substitution. Joining additional positions can tolerate a missing
 // label, but replacing the existing files cannot use absence as agreement.
 function replacementIdentity(s: Evaluation, previous: Version, claim: Bundle | Prospect) {
-  if (claim.coverage.kind === "parts" && claim.coverage.end.kind !== "stated") return false;
+  const prior = previous.content, next = claim.coverage;
+  if (prior.kind === "parts") {
+    const known = extentOf(s, previous)!;
+    if (known.conflict || !previous.edition.length) return false;
+    if (next.kind === "whole") {
+      if (known.through > prior.parts.length) return false;
+    } else if (next.kind !== "parts" || prior.group !== next.group ||
+      (next.end.kind === "stated" ? next.end.total < known.through ||
+        (known.total !== undefined && next.end.total !== known.total) : known.total !== undefined)) return false;
+  } else if (next.kind === "parts" && next.end.kind !== "stated") return false;
   const required = s.catalog.fields.filter(f => f.use.includes("identity") && f.use.includes("join"));
-  if (!required.length) return true;
+  if (!required.length && prior.kind !== "parts") return true;
   const before = previous.edition, after = claim.edition;
-  if (!before.every(t => has(after, t)) || !after.every(t => has(before, t))) return false;
+  if (!sameTerms(before, after)) return false;
   return required.every(field => {
     const matches = after.filter(t => t[0] === field.key);
     return matches.length === 1 && !!matches[0]![1].trim() &&
@@ -33,26 +53,16 @@ function replacementIdentity(s: Evaluation, previous: Version, claim: Bundle | P
 }
 
 export function grade(s: Evaluation, claim: Bundle | Prospect, final = false): number | undefined {
-  const item = s.catalog.items.find(i => i.id === claim.item);
-  const profile = s.policy.profiles.find(p => p.item === claim.item)?.profile;
-  if (!item || !profile) return;
-  const terms = [...claim.edition, ...claim.quality];
-  if (profile.exclude.some(t => has(terms, t))) return;
-  for (const term of item.identity) {
-    if (claim.edition.some(t => t[0] === term[0] && t[1] !== term[1])) return;
-    const observed = s.catalog.fields.some(f => f.key === term[0] && f.evidence === "observed");
-    if (final && !has(observed ? claim.observed : terms, term)) return;
-  }
-  const rank = score(profile, terms);
+  const assessment = evaluate(s, claim, final ? "final" : "partial");
+  if (!assessment) return;
+  const { item, profile, rank } = assessment;
   const previous = s.versions.find(v => v.item === item.id && v.status === "active");
-  if (previous?.content.kind === "parts") {
-    if (claim.coverage.kind !== "parts" || previous.content.group !== claim.coverage.group ||
-        !sameEdition(s, previous, claim)) return;
-    return rank;
-  }
+  if (previous?.content.kind === "parts" && claim.coverage.kind === "parts" &&
+      previous.content.group === claim.coverage.group && sameTerms(previous.quality, claim.quality) &&
+      sameEdition(s, previous, claim)) return rank;
   if (previous) {
     if (!replacementIdentity(s, previous, claim)) return;
-    const current = score(profile, [...previous.edition, ...previous.quality]);
+    const current = score(profile, [...previous.edition, ...previous.quality]).rank;
     if (!current || rank <= current || rank - current < profile.minimumGain) return;
   }
   return rank;
@@ -183,7 +193,7 @@ type Checked = Pick<Bundle, "edition" | "quality" | "id" | "item"> & {
 
 // The exact declared and observed member indexes must agree for every position.
 // Index 0 in a second release is unrelated to index 0 in the first release.
-export function verified(s: Slice, attempt: Attempt): Checked[] {
+function verifiedItem(s: Slice, attempt: Attempt, reuse?: Bundle): Checked[] {
   const { release, item, transfer } = attempt;
   const declared = fileReading(s, release, "declared");
   const observed = fileReading(s, release, "observed");
@@ -191,10 +201,10 @@ export function verified(s: Slice, attempt: Attempt): Checked[] {
   const reading = observed.reading;
   const inspection = s.inspections.find(i => i.transfer === transfer && inputKey(i.input) === inputKey(observed.files.key));
   if (!inspection) return [];
-  const accepted = validDeclared(s, attempt);
+  const accepted = reuse ? [reuse] : validDeclared(s, attempt);
   const result: Checked[] = [];
   for (const choice of compatibleBundles(reading, item)) {
-    const rank = grade(s, choice, true);
+    const rank = reuse ? 0 : grade(s, choice, true);
     if (rank === undefined || !permitsChoice(s, release, choice)) continue;
     const coverage = choice.coverage;
     const expected = accepted.some(bundle => {
@@ -229,6 +239,48 @@ export function verified(s: Slice, attempt: Attempt): Checked[] {
   return result;
 }
 
+export function currentReuse(s: Slice, release: Id, eligible: readonly Id[]) {
+  if (!s.catalog.itemSets?.length) return;
+  const batch = [...s.batches].reverse().find(b => b.key.catalog === s.catalog.revision && b.key.work === s.catalog.work &&
+    b.listings.some(l => l.id === release));
+  if (!batch) return;
+  const reading = s.readings.find((r): r is ListingReading => "results" in r &&
+    r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(batch.key));
+  const row = reading?.results.find(r => r.listing === release);
+  if (row) return consolidation(s, row, eligible);
+}
+
+// A read-only add was authorized as a set. Never convert a failed reuse to
+// an ordinary download or publish a subset, even after a later policy change.
+export function verified(s: Slice, attempts: readonly Attempt[], eligible: readonly Id[]): Checked[] {
+  const { release, transfer } = attempts[0]!;
+  const add = [...s.intents].reverse().find(i => i.action.kind === "add" && i.action.release === release)?.action;
+  if (add?.kind !== "add" || add.access.kind !== "read-only") return attempts.flatMap(a => verifiedItem(s, a));
+  const reuse = currentReuse(s, release, eligible);
+  const t = s.transfers.find(t => t.id === transfer && t.release === release);
+  const declared = fileReading(s, release, "declared"), observed = fileReading(s, release, "observed");
+  if (!reuse || attempts.length !== reuse.length || !declared?.reading || !observed?.reading ||
+      inputKey(add.expected) !== inputKey(declared.files.key) || !t || t.protection !== "read-only" ||
+      t.authority !== "managed" || t.state !== "seeding" || reuse.some(r => r.transfer === t.id)) return [];
+  const before = reuseFiles(s, reuse, declared.files, declared.reading);
+  const after = reuseFiles(s, reuse, observed.files, observed.reading);
+  const inspection = s.inspections.find(i => i.transfer === transfer && inputKey(i.input) === inputKey(observed.files.key));
+  if (!inspection || inspection.bindings.length !== reuse.length ||
+      new Set(inspection.bindings.map(b => b.file)).size !== reuse.length ||
+      !declared.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)) ||
+      !before || !after || !sameBindings(before.map(m => m.binding), add.access.existing) ||
+      !sameBindings(after.map(m => m.binding), add.access.existing)) return [];
+  const results: Checked[] = [];
+  for (const { bundle } of before) {
+    const attempt = attempts.find(a => a.item === bundle.item && a.transfer === transfer);
+    if (!attempt || attempt.candidate.kind !== "bundle" || attempt.candidate.bundle !== bundle.id) return [];
+    const checked = verifiedItem(s, attempt, bundle);
+    if (checked.length !== 1) return [];
+    results.push(checked[0]!);
+  }
+  return results;
+}
+
 function sameMembers(a: Some<Member>, b: Some<Member>) {
   return a.length === b.length && a.every((m, i) => m.index === b[i].index && m.role === b[i].role);
 }
@@ -240,7 +292,13 @@ type Sequence = {
 
 type SequenceKey = Pick<Description, "item" | "edition" | "quality">;
 function sequenceKey(s: Slice, entry: SequenceKey, group: Id) {
-  return JSON.stringify([entry.item, group, joinKey(s, entry)]);
+  const prior = s.versions.find(v => v.item === entry.item && v.status === "active");
+  // A substitution must supply its own entire set at one quality. An
+  // extension keeps the existing key and may retain its verified prefix.
+  const key = [entry.item, group, joinKey(s, entry)];
+  if (prior && (prior.content.kind === "whole" || !sameTerms(prior.quality, entry.quality)))
+    key.push(JSON.stringify(entry.quality.map(t => JSON.stringify(t)).sort()));
+  return JSON.stringify(key);
 }
 function canOpen(s: Slice, item: Id) {
   const format = s.catalog.items.find(i => i.id === item)?.format;
@@ -253,7 +311,7 @@ function enough(s: Slice, group: Sequence, positions: ReadonlySet<number> | Read
     (group.end.kind === "stated" || canOpen(s, group.item));
 }
 
-export function collect(s: Slice, items: readonly Id[], attempts: readonly Attempt[]) {
+export function collect(s: Slice, items: readonly Id[], attempts: readonly Attempt[], eligible: readonly Id[]) {
   const sequences = new Map<string, Sequence>();
   function sequence(entry: SequenceKey, group: Id, end: End, positions: readonly number[], evidence: Id) {
     const key = sequenceKey(s, entry, group);
@@ -309,6 +367,14 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       const declared = fileReading(s, listing.id, "declared");
       const bytes = declared?.files.members.reduce((sum, member) => sum + member.bytes, 0) ?? listing.bytes;
       const approved = permitted(s, listing.id, bytes)?.revision === listing.source.revision;
+      const reuse = approved && consolidation(s, row, eligible);
+      if (reuse) {
+        if (!attempts.some(a => (a.release === listing.id && a.phase === "rejected") ||
+            (a.phase === "checked" && reuse.some(r => r.prospect.item === a.item))))
+          offers.push({ release: listing.id, revision: listing.source.revision, reading,
+            bytes: bytes ?? Number.MAX_SAFE_INTEGER, prospects: reuse.map(r => r.prospect), reuse });
+        continue;
+      }
       for (const item of items) {
         if (attempts.some(a => a.item === item && a.release === listing.id && a.phase === "rejected")) continue;
         const claim = contribution(s, row, item);
@@ -326,7 +392,9 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     }
   }
 
-  const checked = attempts.filter(a => a.phase === "checked").flatMap(a => verified(s, a))
+  const settled = attempts.filter(a => a.phase === "checked");
+  const checked = [...new Set(settled.map(a => a.release))]
+    .flatMap(release => verified(s, settled.filter(a => a.release === release), eligible))
     .sort((a, b) => b.rank - a.rank || compareId(a.release, b.release) || compareId(a.id, b.id));
   for (const entry of checked) {
     const c = entry.content;
@@ -346,6 +414,21 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       seq.available.add(p.position);
     }
   }
+  // Include new evidence from this very turn, even if none of the new
+  // encodings is currently available in full. Held files stay on their own
+  // sequence, only the supported range is shared.
+  const gaps = new Set<Id>();
+  for (const base of sequences.values()) {
+    if (!base.base || base.base.content.kind !== "parts") continue;
+    const related = [...sequences.values()].filter(seq => seq.item === base.item && seq.group === base.group);
+    const known = extentOf(s, base.base)!;
+    const through = Math.max(known.through, ...related.map(seq => seq.through));
+    if (through > base.base.content.parts.length || known.conflict) gaps.add(base.item);
+    for (const seq of related) {
+      seq.through = through;
+      if (seq.end.kind === "stated" && seq.end.total !== through) seq.conflict = true;
+    }
+  }
   const extents: Omit<SequenceExtent, "revision">[] = [];
   for (const [id, seq] of sequences) {
     const evidence = [...seq.evidence].sort();
@@ -359,8 +442,10 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     if (versions.some(v => v.item === item)) continue;
     let content: Playable;
     const c = entry.content;
-    if (c.kind === "whole") content = c;
-    else {
+    if (c.kind === "whole") {
+      if (gaps.has(item)) continue;
+      content = c;
+    } else {
       const seq = sequences.get(sequenceKey(s, entry, c.group))!;
       if (!seq.selected || !sameEdition(s, entry, seq.selected) || !enough(s, seq, seq.held)) continue;
       edition = seq.selected.edition;
@@ -376,17 +461,18 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     if (!s.versions.some(v => v.id === id && v.status === "active"))
       versions.push({ id, item, edition, quality, status: "private", content });
   }
-  return { offers, sequences, versions, extents };
+  return { offers, sequences, versions, extents, gaps };
 }
 
-type Offer = { release: Id, revision: Id, reading: ListingReading, bytes: number, prospects: Prospect[] };
+type Offer = { release: Id, revision: Id, reading: ListingReading, bytes: number, prospects: Prospect[], reuse?: Reuse[] };
 
 export function rankOffers(s: Slice, collected: ReturnType<typeof collect>) {
   const ranked = collected.offers.flatMap(offer => {
     let rank = 0, complete = 0, positions = 0, first = Infinity;
     const prospects = offer.prospects.filter(p => {
       const c = p.coverage;
-      const held = [...collected.sequences.values()].find(seq => seq.item === p.item && seq.held.size);
+      const held = [...collected.sequences.values()].find(seq => seq.item === p.item &&
+        seq.held.size > (seq.base?.content.kind === "parts" ? seq.base.content.parts.length : 0));
       if (c.kind === "parts") {
         const seq = collected.sequences.get(sequenceKey(s, p, c.group))!;
         if ((held && held !== seq) || (seq.selected && !sameEdition(s, p, seq.selected))) return false;
@@ -394,18 +480,21 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>) {
         if (!needed.size || seq.conflict) return false;
         for (const position of needed) first = Math.min(first, position);
         if (enough(s, seq, seq.available)) complete++;
+        else if (!seq.base && s.versions.some(v => v.item === p.item && v.status === "active")) return false;
         positions += needed.size;
       } else {
-        if (held) return false;
+        if (held || collected.gaps.has(p.item)) return false;
         complete++;
         positions++;
       }
       rank += grade(s, p) ?? 0;
       return true;
     });
+    if (offer.reuse && prospects.length !== offer.reuse.length) return [];
     return prospects.length ? [{ ...offer, prospects, rank, complete, positions, first }] : [];
   });
-  return ranked.sort((a, b) => b.complete - a.complete || b.prospects.length - a.prospects.length ||
+  return ranked.sort((a, b) => Number(!!a.reuse) - Number(!!b.reuse) ||
+    b.complete - a.complete || b.prospects.length - a.prospects.length ||
     b.rank - a.rank || b.positions - a.positions || a.first - b.first || a.bytes - b.bytes ||
     compareId(a.release, b.release) || compareId(inputKey(a.reading.key.input), inputKey(b.reading.key.input)));
 }

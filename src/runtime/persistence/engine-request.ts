@@ -5,7 +5,7 @@ import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
 import { assertVersionMembership, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
-import type { Change, Demand, File, SequenceExtent, Version } from "@podible/engine/values/engine";
+import type { Change, Demand, File, Inspection, SequenceExtent, Version } from "@podible/engine/values/engine";
 import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
@@ -58,8 +58,9 @@ export function fileIdentity(file: File, at = file.pathRef) {
 // Feed evaluation needs the incumbent before an acquisition exists. Read
 // the same proof that gates publication. An old or damaged publication is
 // explicitly unknown, never evidence that the item has no current copy.
-export function readActive(db: Database, item: string): Version | undefined | "unverified" {
-  return inspectActive(db, item);
+type ActiveMedia = { files: File[]; inspections: Inspection[] };
+export function readActive(db: Database, item: string, media?: ActiveMedia): Version | undefined | "unverified" {
+  return inspectActive(db, item, undefined, media);
 }
 
 // A missing projection cannot prove availability. For an additive repair,
@@ -70,14 +71,14 @@ export function readViewSource(db: Database, item: string, expected: MissingView
   return inspectActive(db, item, expected);
 }
 
-function inspectActive(db: Database, item: string, expected?: MissingView): Version | undefined | "unverified" {
+function inspectActive(db: Database, item: string, expected?: MissingView, media?: ActiveMedia): Version | undefined | "unverified" {
   const row = typedGet(db, sql<Pick<Row, "active" | "publisher" | "item" | "format">>`
     SELECT p.version_id AS active, p.publisher_id AS publisher, i.id AS item, i.format
     FROM lifecycle_items i JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
     WHERE i.id=${item}`);
   if (!row) return;
   try {
-    return activeVersion(db, row, [], expected);
+    return activeVersion(db, row, [], expected, media);
   } catch (error) {
     // SQL failures must abort the transaction, not turn a failed read into
     // an ignored release. Unavailable files and invalid proof are inconclusive.
@@ -90,7 +91,7 @@ function inspectActive(db: Database, item: string, expected?: MissingView): Vers
 // that used it and the matching, still present destination. A legacy row
 // alone cannot supply an engine version, its quality or a replacement grant.
 function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "item" | "format">,
-  retained: Retained[], expected?: MissingView): Version {
+  retained: Retained[], expected?: MissingView, media?: ActiveMedia): Version {
   if (!row.active || !row.publisher) throw Error("Unsupported existing publication");
   assertVersionMembership(db, row.active);
   const changes = typedAll(db, sql<{ change: string }>`
@@ -147,23 +148,31 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   const inspection = changes.find(c => c.kind === "record-inspection" && c.inspection.id === member.inspection);
   const file = inspection?.kind === "record-inspection" && inspection.files.find(f => f.id === member.file && f.revision === member.revision);
   const { object, link, id } = proof.output;
-  if (files.length !== 1 || !file || row.active !== row.format + ":" + id ||
+  if (files.length !== 1 || !file || inspection?.kind !== "record-inspection" ||
+      !inspection.inspection.bindings.some(b => b.index === member.index && b.file === file.id && b.revision === file.revision) ||
+      row.active !== row.format + ":" + id ||
       files[0]!.file !== "managed:" + fingerprint([file.id, file.revision]) ||
       files[0]!.size !== file.bytes || files[0]!.path !== path.basename(object) ||
       (expected ? expected.link !== link || expected.object !== object || !!lstatSync(link, { throwIfNoEntry: false })
         : realpathSync(link) !== object) ||
       proof.evidence !== fingerprint([action.version, row.item, publication.publication.bindings, [fileIdentity(file, object)]]))
     throw Error("Existing video destination changed");
+  // Retain observed identities and provenance. Access the bytes through the
+  // verified managed hardlink, even if the original transfer was retired.
+  if (media) {
+    if (!media.inspections.some(i => i.id === inspection.inspection.id)) media.inspections.push(inspection.inspection);
+    if (!media.files.some(f => f.id === file.id)) media.files.push({ ...file, pathRef: object });
+  }
   return active;
 }
 
-function previousExtents(db: Database, acquisitionId: string, items: string[]) {
+export function previousExtents(db: Database, acquisitionId: string | null, items: string[]) {
   const extents = new Map<string, SequenceExtent>();
   const rows = typedAll(db, sql<{ value: string }>`
     SELECT c.value -> '$.extent' AS value FROM lifecycle_acquisition_items m
     JOIN lifecycle_engine_events e ON e.acquisition_id=m.acquisition_id
     JOIN json_each(e.decision,'$.changes') c
-    WHERE m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)})) AND e.acquisition_id<>${acquisitionId}
+    WHERE m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)})) AND e.acquisition_id IS NOT ${acquisitionId}
       AND c.value ->> '$.kind'='set-extent' AND c.value ->> '$.extent.item'=m.item_id
     ORDER BY e.id,c.key`);
   for (const row of rows) {
@@ -210,14 +219,15 @@ export function readRequest(db: Database, acquisitionId: string) {
   const ids = [...new Set(claims.map(row => row.item))];
   if (ids.some(id => !demands.some(d => d.item === id))) throw Error("Missing live demand for a reserved item");
   const retained: Retained[] = [];
+  const media: ActiveMedia = { files: [], inspections: [] };
   const active = ids.flatMap(item => {
     const row = claims.find(c => c.item === item)!;
-    return row.active && row.publisher !== acquisition ? [activeVersion(db, row, retained)] : [];
+    return row.active && row.publisher !== acquisition ? [activeVersion(db, row, retained, undefined, media)] : [];
   });
-  const files = retained.map(r => r.file);
+  const files = [...media.files, ...retained.map(r => r.file)];
   const extents = stored === "audio" ? previousExtents(db, acquisitionId, ids) : [];
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
-  return { acquisition, demands, active, files, extents, retained, manifestation,
+  return { acquisition, demands, active, files, inspections: media.inspections, extents, retained, manifestation,
     publisher: claims[0]!.publisher, ...projectCatalog(db, work, stored, ids) };
 }
 
@@ -270,16 +280,23 @@ export function projectCatalog(db: Database, work: string, stored: string, ids: 
       ...(unknown && { unknownEligibility: true as const }),
       ...(episode?.airDate && { eligibleAt: new Date(episode.airDate).toISOString() }) };
   });
+  // Include future and unrequested members in the roster, never in the
+  // set of authorized items. Season membership follows public aired numbers.
+  const seasons = new Map<number, string[]>();
   const rows = tv?.episodes.flatMap(ep => {
     const n = airedNumber(ep);
     if (n?.season == null || n.episode == null) return [];
+    const season = seasons.get(n.season) ?? [];
+    season.push("tv:" + target + ":" + ep.id);
+    seasons.set(n.season, season);
     return [{ label: "S" + String(n.season).padStart(2, "0") + "E" + String(n.episode).padStart(2, "0"), subject: ep.key }];
   }) ?? [];
   const ambiguousNames = movie ? ambiguousMovieNames(db,movie,names) : [];
-  const revision = fingerprint([work, names, properties, subjects, items, rows, ...ambiguousNames]);
+  const itemSets = [...seasons].map(([season, members]) => ({ id: work + ":season:" + season, items: required(members) }));
+  const revision = fingerprint([work, names, properties, subjects, items, rows, ...itemSets, ...ambiguousNames]);
   const source = { provider: "catalog", revision };
   const catalog: Catalog = {
-    work, revision, subjects, items,
+    work, revision, subjects, items, ...(itemSets.length && { itemSets }),
     groups: [{ id: work, source, names, ...(ambiguousNames.length && { ambiguousNames }), subjects: required(subjects.map(s => s.id)), scope: "work", properties }],
     numbers: tv ? [{ id: "tvdb:aired", source, group: work, scheme: "aired", rows }] : [],
     searches: [{ id: work + ":" + format, group: work, subjects: items.map(i => i.subject), text: title }],

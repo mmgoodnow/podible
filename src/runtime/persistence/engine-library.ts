@@ -108,7 +108,7 @@ export function queueNotice(db: Database, request: LibraryTarget, notice: Notice
 
 export function library(db: Database, acquisitionId: string, settings: AppSettings, clients: VideoClients = {}, check: () => void) {
   const request = readRequest(db, acquisitionId);
-  const { catalog, demands, active, format, files, extents } = request;
+  const { catalog, demands, active, format, files, inspections, extents } = request;
   const projection: LibraryTarget = {
     acquisition: request.acquisition, catalog, title: request.title, retained: request.retained,
     rootId: request.book ? "books" : request.movie ? "movies" : "tv",
@@ -118,14 +118,15 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
     check();
     const latest = readRequest(db, acquisitionId);
     if (latest.catalog.revision !== catalog.revision || fingerprint(latest.demands) !== fingerprint(demands) ||
-        fingerprint(latest.active) !== fingerprint(active)) throw Error("Changed publication authority");
+        fingerprint([latest.active, latest.files, latest.inspections, latest.extents]) !==
+        fingerprint([active, files, inspections, extents])) throw Error("Changed publication authority");
     return latest;
   };
   const guard = () => {
     if (!db.inTransaction) throw Error("Library projection requires a fenced transaction");
   };
   return {
-    catalog, demands, active, format, files, extents,
+    catalog, demands, active, format, files, inspections, extents,
     register(transfer: Transfer, listing: Listing, nativeId: string) {
       registerTransfer(db, projection, transfer, listing, nativeId, guard);
     },

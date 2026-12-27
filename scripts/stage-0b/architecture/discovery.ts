@@ -28,7 +28,10 @@ const required = new Map([
   [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, host]],
 ]);
 const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling];
-const privateDecisions = /^packages\/engine\/(?:consider|offer|receipts|apply)\.ts$/;
+const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|consolidation|receipts|apply)\.ts$/;
+// Readers and catalog adapters translate names into evidence. A decision
+// must survive substituting an opaque family and quality vocabulary.
+const familyLiteral = /^["'`](?:book|movie|tv|audio|audiobook|ebook|mp3|m4b|epub|pdf|season|season-pack|episode|1080p|720p|tvdb:aired)["'`]$/i;
 const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
 const retiredBookWorkflow = /\b(?:assessBookUpgrade|assessBookQuality|bookQualityAssessmentSchema|reviewBookCandidate|stageBookUpgrade|finalizeBookUpgrade|currentBookQualityBaseline|planSnatchGroup|bookAutomaticUpgradeAllowed|chooseBookPublications|selectPreferredAudioManifestation)\b/;
 // Retired worker implementations must stay off the production graph.
@@ -71,6 +74,11 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     let declarations = 0, previous = "";
     while (scan.scan() !== SyntaxKind.EndOfFile) {
       const token = scan.getTokenText();
+      if (file.startsWith("packages/engine/") && !file.startsWith("packages/engine/values/") &&
+          familyLiteral.test(token)) {
+        errors.push(file + " uses a media-specific value in a shared decision");
+        break;
+      }
       if (file !== step && file !== demand && edges.get(file)?.has(demand) &&
           ["planAdmission", "admissionEligibility", "admissionGroups", "dispatchAdmission", "reserveItems"].includes(token)) {
         errors.push(file + " bypasses reservation planning in step");
@@ -142,11 +150,14 @@ export function checkDiscoveryControls() {
   for (const [from, to] of [[matching, "bun:sqlite"], [matching, "src/public-barrel.ts"],
     [targets, "src/runtime/persistence/engine-request.ts"], [binding, reservation],
     [admission, "packages/video/quality.ts"], [host, "packages/engine/offer.ts"],
+    [route, "packages/engine/consolidation.ts"], [route, "packages/engine/quality.ts"],
     [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
     const graph = new Map(edges).set(from, new Set([...(edges.get(from) ?? []), to]));
     assert.deepEqual(discoveryViolations(files, graph), [from + " -> " + to]);
   }
   for (const [file, source] of [
+    ["packages/engine/offer.ts", 'if (item.format === "tv") consolidate(offer)'],
+    ["packages/engine/group.ts", "export const upgrade = format === 'm4b'"],
     [step, "export function step(i: string): void; export function step(i: unknown) {}"],
     [step, "export function step() {} type FeedDecision = unknown"],
     [session, 'import { step as evaluate } from "@podible/engine/step"'],

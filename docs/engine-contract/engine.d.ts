@@ -1,12 +1,13 @@
 // Proposed decision boundary. A slice is a bounded relational projection, never a stored blob.
 import type { BatchKey, Coverage, End, Field, FileKey, FileReading,
-              Id, InputKey, Instant, Item, ListingReading, Member,
+              Id, InputKey, Instant, Item, ItemSet, ListingReading, Member,
               ModelRevision, Profile, ReadingKey, ReleaseRef, Revision, Some, Terms } from "./evidence"
 
 // Adapters retain the exact texts and hint bodies by immutable revision.
 // The engine sees which inputs exist and which claims they support.
 export type CatalogIndex = {
   work: Id, revision: Revision, fields: readonly Field[], items: readonly Item[]
+  itemSets?: readonly ItemSet[]
   queries: readonly { id: Id, items: readonly Id[] }[]
 }
 export type BatchIndex = {

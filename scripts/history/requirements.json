@@ -122,6 +122,14 @@
     "requirement": "Present one ordered audiobook from a single compatible recording, even across transfers. When the end is unknown, allow playback from part 1 through the highest known part if every part is verified. Never publish a known gap or omit a known ending. While the item is wanted, automatically acquire newly discovered missing parts. Keep the current copy playable until its gap-free extension is verified, preserving progress and avoiding duplicate downloads and notices. One failed part must not start competing replacements.",
     "remaining": "Check player resume, a late part during destination verification and competing repairs after a part fails.",
     "checks": [
+      "unit/lifecycle-coverage.test.ts#an ordered replacement starts at one and publishes only the complete new files",
+      "unit/lifecycle-coverage.test.ts#a compatible higher tier whole release can replace an ordered version without retaining its prefix",
+      "architecture/lifecycle-book-upgrades.test.ts#A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources",
+      "architecture/lifecycle-book-upgrades.test.ts#One whole M4B replaces a multipart MP3 audiobook",
+      "architecture/lifecycle-book-upgrades.test.ts#Short or gapped M4B replacements leave all existing MP3 parts playable",
+      "unit/lifecycle-coverage.test.ts#a gap-free replacement of an open recording preserves best effort and never borrows old files",
+      "unit/lifecycle-coverage.test.ts#a later position survives restart and blocks both a short new sequence and an unbounded whole replacement",
+      "unit/lifecycle-coverage.test.ts#a same-tier extension keeps the verified prefix and fetches only the next position",
       "unit/lifecycle-consider.test.ts#An ordered family can extend its playable prefix without a named format",
       "architecture/lifecycle-feed-books.test.ts#Scheduled RSS extends a playing book once despite a lost reply and a second source",
       "architecture/lifecycle-feed-books.test.ts#A later RSS page wakes the same recording gap before the scheduled title search",
@@ -158,6 +166,8 @@
     "requirement": "Honor exact seasons, episodes, specials, numbering and air dates. Upcoming episodes wait and become eligible without another request. No accidental whole-series request or widening of consent.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-tv-consolidation.test.ts#An episode added to the catalog after consolidation starts from its own RSS release without replacing the pack",
+      "unit/lifecycle-catalog.test.ts#season membership includes future and unrequested episodes without granting their acquisition",
       "unit/lifecycle-feed-commit.test.ts#independently approved episodes can span seasons while an explicit upgrade holds its full roster",
       "integration/tv-native.test.ts#native requests select all known season episodes including future/undated, exclude other seasons, and deduplicate concurrent submissions",
       "integration/tv-native.test.ts#special selection verifies provider identity and queues only selected aired specials with regular season intent",
@@ -171,6 +181,10 @@
     "requirement": "A pack can contain several episodes, and one file can hold more than one episode. Mark only complete, requested episodes ready. Keep looking for any missing ones. Don’t split or delete a file that another episode still needs.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
+      "architecture/lifecycle-tv-consolidation.test.ts#Partial or lower quality season packs cannot displace working episodes",
+      "unit/lifecycle-coverage.test.ts#a shared release upgrades only the independent items it improves",
+      "unit/engine-readers.test.ts#season titles suggest only requested episodes and never prove the contents of a file",
       "architecture/lifecycle-assembly.test.ts#Two viewers share one double episode and only the missing episodes need additional transfers",
       "architecture/lifecycle-assembly.test.ts#The double episode stays playable while a later acquisition searches only for the missing episode",
       "integration/tv-native.test.ts#a publishing batch only marks the episodes actually in its version",
@@ -216,6 +230,7 @@
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
     "remaining": "Exercise concurrent optional enrichment through the running worker, repeat discovery across local files and rescans, and verify latency under sustained load.",
     "checks": [
+      "architecture/lifecycle-tv-consolidation.test.ts#An episode added to the catalog after consolidation starts from its own RSS release without replacing the pack",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
       "unit/lifecycle-consider.test.ts#An unknown page gets a lookup, with a durable reason for every matched and unmatched listing",
       "unit/lifecycle-consider.test.ts#A reading can be reused across deliveries only with the same evidence and interpretation",
@@ -256,6 +271,10 @@
     "requirement": "If the actual media files already meet the request, use them instead of downloading them again. A better release may still qualify as an upgrade. An RSS miss doesn’t trigger a full search. After download, use saved alternatives for cross-seeding without searching again.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
+      "unit/lifecycle-coverage.test.ts#a complete equivalent set consolidates separate transfers using only their verified files",
+      "unit/lifecycle-coverage.test.ts#a partial or unproven set never receives permission to reuse the library",
+      "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "integration/transfer-manager.test.ts#an upgrade requiring local reuse never falls back to a full download",
       "integration/tv-acquisition.test.ts#rejected local pack files cannot authorize a title search on a feed miss",
       "integration/movie-acquisition.test.ts#movie completion queues selected tracker copies before Plex, without duplicate dispatch"
@@ -309,6 +328,14 @@
     "requirement": "Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-book-upgrades.test.ts#A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources",
+      "architecture/lifecycle-book-upgrades.test.ts#One whole M4B replaces a multipart MP3 audiobook",
+      "architecture/lifecycle-book-upgrades.test.ts#Short or gapped M4B replacements leave all existing MP3 parts playable",
+      "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
+      "architecture/lifecycle-tv-consolidation.test.ts#Partial or lower quality season packs cannot displace working episodes",
+      "unit/lifecycle-coverage.test.ts#ties, lower tiers, missing identity and changed edition evidence are not upgrades",
+      "unit/lifecycle-coverage.test.ts#short, gapped, conflicting or misnumbered replacements never displace an ordered item",
+      "unit/lifecycle-consider.test.ts#an ordered incumbent admits better whole and same-group replacements before an acquisition exists",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
       "unit/lifecycle-consider.test.ts#One reading can improve an item, supply another and leave a third alone",
       "unit/lifecycle-consider.test.ts#Changing policy reverses the decision before a job exists",
@@ -376,6 +403,8 @@
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
+      "architecture/lifecycle-book-upgrades.test.ts#A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources",
       "architecture/lifecycle-library-events.test.ts#A movie survives a lost add reply and reaches playback with acquisition jobs forbidden",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
       "architecture/lifecycle-integration.test.ts#Real requests share a decision path, reconcile accepted adds and expose exact playable files",
@@ -394,6 +423,9 @@
     "requirement": "One requested edition can require three torrents. One season torrent can satisfy ten episode requests. Remember exactly which files and torrents supply each item, and coordinate retries so they don’t start competing downloads.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-book-upgrades.test.ts#A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources",
+      "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
+      "unit/lifecycle-coverage.test.ts#a partial upgrade keeps the old version until a later batch supplies the missing position",
       "integration/book-quality.test.ts#multipart book recovery has one owner after a lost add reply: interrupted-handoff",
       "integration/album-lifecycle.test.ts#multipart album reconciles the second add after restart and retires only its exact file origins",
       "integration/transfer-group.test.ts#one dispatcher turn observes three transfers and routes completed siblings to their original importers",
@@ -579,6 +611,7 @@
     "requirement": "Cross-seeding means using files we already have to seed another torrent without changing the edition people see. Find matches from saved search results, RSS or rescans. Add each matching torrent to the client only once.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
       "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs",
       "integration/cross-seed.test.ts#reuse does not snatch a release with an already-registered advertised identity"
@@ -608,6 +641,7 @@
     "requirement": "Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
       "integration/cross-seed.test.ts#lost seed-only flags after resume still quiesce the exact owned symlink torrent",
       "integration/cross-seed.test.ts#tail differences do not trigger an up-front hash or repair of shared files",
       "integration/cross-seed-monitor.test.ts#tracker errors never blacklist or remove optimistic candidates"
@@ -622,6 +656,9 @@
     "requirement": "Keep track of every torrent Transmission accepts, even if Podible crashes before saving the reply. If a source is later confirmed wrong or corrupt, stop relying on that source and account for affected torrents. Don’t kick off a full disk check.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-coverage.test.ts#a failed read-only verification keeps the registration and ends the entire attempt on add, reconciliation or poll",
+      "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
+      "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
       "integration/cross-seed.test.ts#a defect confirmed during seed admission prevents resume of the registered layout",
       "integration/cross-seed.test.ts#a lost add checkpoint reconciles the same owned record and never repeats publication",
       "integration/cross-seed-monitor.test.ts#a seed-only record that loses protection while stopping is retained for reconciliation"

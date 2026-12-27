@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll } from "@podible/database";
 import type { LibraryFormat } from "@podible/application/formats";
-import type { BatchIndex, Decision, Event, Facts, Intent, Receipt, Slice } from "@podible/engine/values/engine";
+import type { BatchIndex, Decision, Event, Facts, File, Inspection, Intent, Receipt, Slice } from "@podible/engine/values/engine";
 import type { Catalog } from "@podible/engine/values/evidence";
 import type { Registration } from "@podible/engine/values/family";
 import { assignFeed, indexTerms, type Commit } from "@podible/lifecycle/engine-journal";
@@ -10,7 +10,7 @@ import type { FeedOffer } from "../../media/lifecycle-listings";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
 import { arrival, describe, offers, type Offer } from "./engine-intake";
-import { projectCatalog, readActive, selectionPin } from "./engine-request";
+import { previousExtents, projectCatalog, readActive, selectionPin } from "./engine-request";
 import { aliases, scopes, type Claim } from "./engine-feed-targets";
 import { openOwners, projectAssignments, type Registry } from "./engine-feed-storage";
 import { signalFeed } from "./engine-feed-signal";
@@ -130,18 +130,24 @@ function readGroup(db: Database, registry: Registry, registration: Registration,
   const {catalog,format}=projectCatalog(db,claims[0]!.work,media,itemIds);
   if (registration.format!==format) throw Error("Mismatched feed reader");
   const owners=openOwners(db,itemIds,sourceJobId);
-  const current=claims.map(c=>readActive(db,c.item));
+  const evidence:{files:File[];inspections:Inspection[]}={files:[],inspections:[]};
+  const current=claims.map(c=>readActive(db,c.item,evidence));
   const at=new Date().toISOString();
   const state:Slice={
     ...emptySlice([{scope:"catalog",id:catalog.work,revision:catalog.revision},
       {scope:"owners",id:catalog.work,revision:fingerprint(owners)}]),
-    catalog:{work:catalog.work,revision:catalog.revision,fields:registration.fields,items:catalog.items,queries:[]},
+    catalog:{work:catalog.work,revision:catalog.revision,fields:registration.fields,items:catalog.items,...(catalog.itemSets && {itemSets:catalog.itemSets}),queries:[]},
     policy:defaultPolicy(catalog,registration),
     demands:claims.flatMap(c=>c.demand && c.created && c.source ? [{
       id:JSON.stringify([c.demand,c.item]),actor:c.actor===null?c.demand:String(c.actor),item:c.item,
       generation:Date.parse(c.created),source:c.source,purpose:"library" as const,state:"wanted" as const,
       ...selectionPin(db,c.item),
     }] : []),
+    // Discovery needs only the verified identity. The owning worker resolves
+    // the managed path again before any use of the file.
+    files:evidence.files.map(({id,revision,device,bytes})=>({id,revision,device,bytes,pathRef:id})),
+    inspections:evidence.inspections,
+    extents:media==="audio"?previousExtents(db,null,itemIds):[],
     versions:current.flatMap(v=>v && v!=="unverified"?[v]:[]),
     claims:claims.map(({item},i)=>({
       item,...(current[i]==="unverified" && {active:"unverified" as const}),

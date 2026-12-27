@@ -5,7 +5,31 @@ import { lifecycleIdentities } from "../../src/runtime/lifecycle-catalog";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { albumCatalog, albumRegistration, albumRequest } from "../fixtures/album-family/lifecycle";
 import { fixture } from "../fixtures/pressure";
+import { fixtureTvEntry } from "../fixtures/tv-catalog";
+import { projectCatalog } from "../../src/runtime/persistence/engine-request";
 import { rpcToken } from "../fixtures/rpc";
+
+test("season membership includes future and unrequested episodes without granting their acquisition", async () => {
+  await using f = await fixture();
+  const source = fixtureTvEntry();
+  const first = f.repo.tv.upsertEntry({ ...source, episodes: source.episodes.filter(ep => ep.key === "tvdb:7001") });
+  const item = "tv:47:" + first.episodes[0]!.id;
+  const work = "tv:" + first.id;
+  const read = () => projectCatalog(f.db,work,"tv",[item]).catalog;
+  const before = read();
+  expect(before.itemSets?.map(set=>set.items)).toEqual([[item]]);
+  const expanded = f.repo.tv.upsertEntry(source);
+  const after = read();
+  expect(after.revision).not.toBe(before.revision);
+  expect(after.items.map(i=>i.id)).toEqual([item]);
+  expect(after.searches[0]?.subjects).toEqual(["tvdb:7001"]);
+  const inSeason = after.itemSets?.filter(set=>set.items.includes(item));
+  const ids = ["tvdb:7001","tvdb:7002","tvdb:7003"].map(key=>
+    "tv:47:" + expanded.episodes.find(ep=>ep.key===key)!.id);
+  expect(inSeason).toHaveLength(1);
+  expect([...(inSeason![0]!.items)].sort()).toEqual(ids.sort());
+  expect(read()).toEqual(after);
+});
 
 test("static additions cannot reuse a format, storage family, work, or cross-family item", () => {
   const reader = albumRegistration;

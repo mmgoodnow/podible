@@ -110,6 +110,14 @@ The audiobook default is `gap-free`. Other ordered formats default to `require-e
 
 The original acquisition may finish when playback starts. Ordinary discovery can trigger an extension later. An unknown ending alone schedules no recurring search for a hypothetical next part.
 
+### Comparing a replacement with what already plays
+
+A higher-quality recording can arrive in one file or in parts. The engine checks the replacement on its own. If parts 1–3 already play, new parts 1 and 3 cannot borrow part 2 from the previous recording. All three must be verified together before playback switches. An extension of the same recording can keep the existing files.
+
+**Integration addendum to revision 3.1.** The optional `itemSets` field on `Catalog` and `CatalogIndex` lists the items known to belong together at this catalog revision. For example, a season might contain episodes 1–10 even when a viewer has requested only 1–3. Membership grants no permission to acquire anything. If episode 11 appears later, the catalog revision changes. Each wanted episode can still be acquired and played independently.
+
+For S06, a complete set can improve even when each individual file ties. A season title can justify inspecting a pack. To replace several transfers with one at the same quality, require every known member to be wanted and eligible, verify the exact files against the new transfer without downloading payload, and preserve existing seeding obligations. A partial pack, an unknown set or a second equivalent transfer for an already consolidated set earns no such preference. Individual quality improvements still stand on their own.
+
 ## 5. One place to change state
 
 `Decision` returns guarded `changes`, one-action `effects`, timed `wakes` and `reasons`. `apply` folds the explicit changes and records the pending work. A distinct `activate` change names the previous version and the proofs. It cannot be hidden in a generic update. Registering a new seed never implies activation.

@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Action, Admission, BatchIndex, Event, File, Publication, Receipt, Transfer, Version } from "@podible/engine/values/engine";
 import type { Discovery as Origin, FileEntry, Listing } from "@podible/engine/values/evidence";
 import type { Providers } from "./providers";
+import { assertPrivateLayout, prefillBoundFiles, verifySeed } from "./isolated-seed";
 import type { Registration } from "@podible/engine/values/family";
 import { some, type Discovery, type FeedOffer, type Session, type Setup } from "./session";
 import type { ReleaseOffer } from "../../media/release-offer";
@@ -149,8 +150,11 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const location={rootId:io.rootId,relativePath:placement.target};
       const directory=downloadDirectory({downloadRoot:io.root,rootId:io.rootId},location);
       const ref={clientId:io.client.id,nativeId:meta.infoHash};
+      const seedOnly = "protection" in selected ? selected.protection === "read-only" :
+        "access" in selected && selected.access.kind === "read-only";
+      const conflict = {result:{kind:"invalid",reason:"conflict"}} as const;
       if (action.kind==="add") {
-        if (action.expected.revision!==meta.infoHash || action.access.kind!=="isolated-writes")
+        if (action.expected.revision!==meta.infoHash)
           throw Error("Unverified transfer");
         // A pre-existing registration cannot establish our authority.
         try {
@@ -161,25 +165,43 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         await mkdir(io.root,{recursive:true});
         if (await realpath(io.root)!==io.root) throw Error("Download root changed");
         await mkdir(directory);
+        if (action.access.kind==="read-only") {
+          if (!io.client.resumeSeedOnly || !io.contentRoot) return conflict;
+          await prefillBoundFiles(io.contentRoot,directory,meta.files,action.access.existing,state.files,check);
+          await assertPrivateLayout(directory,meta.files);
+        }
         check();
         if (boundary.blocked(release,meta.infoHash)) throw Error("Release no longer eligible");
-        const added=await io.client.ensureAdded({metainfo:requireValue(descriptors.get(release)),location});
+        const added=await io.client.ensureAdded({metainfo:requireValue(descriptors.get(release)),location,...(seedOnly && {seedOnly:true})});
         if (added.nativeId!==ref.nativeId || added.clientId!==ref.clientId) throw Error("Unexpected client receipt");
       }
       check();
-      const row=await io.client.inspect(ref,meta.files);
+      let row;
+      try { row=await io.client.inspect(ref,meta.files); }
+      catch (error) {
+        if (seedOnly && action.kind==="reconcile" && error instanceof TorrentNotFoundError) return conflict;
+        throw error;
+      }
       if (row.ref.clientId!==ref.clientId || row.ref.nativeId!==ref.nativeId ||
           row.location.relativePath!==location.relativePath || row.location.rootId!==location.rootId ||
-          row.integrityError || row.seedOnly || (row.sizeBytes!==null && row.sizeBytes!==meta.size))
+          (!seedOnly && (row.integrityError || row.seedOnly)) || (row.sizeBytes!==null && row.sizeBytes!==meta.size))
         throw Error("Transfer identity or destination mismatch");
-      if (!row.complete && row.state==="inactive" && action.kind!=="observe-transfer") {
+      let mismatch=false;
+      if (seedOnly) {
+        await assertPrivateLayout(directory,meta.files);
+        const seed=await verifySeed(io.client,row,meta.size,meta.files,action.kind!=="observe-transfer",check);
+        check();
+        if (!seed) return conflict;
+        if (seed==="piece-mismatch") mismatch=true;
+        else row=seed;
+      } else if (!row.complete && row.state==="inactive" && action.kind!=="observe-transfer") {
         check();
         await io.client.resume(ref);
       }
-      const complete=row.complete && row.state==="seeding";
+      const complete=!mismatch && row.complete && row.state==="seeding";
       const value:Transfer={ id:"torrent:"+ref.clientId+":"+ref.nativeId, release, placement,
-        authority:"managed",bindings:[],protection:"isolated-writes",
-        state:complete?"seeding":row.state==="checking"?"checking":"receiving",
+        authority:"managed",bindings:[],protection:seedOnly?"read-only":"isolated-writes",
+        state:mismatch?"error":complete?"seeding":row.state==="checking"?"checking":"receiving",
         members:meta.files.map((_,index)=>({index,complete})),obligation:"unknown",seededSeconds:0 };
       return {result:{kind:"transfer",value}};
     }

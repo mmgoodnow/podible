@@ -1,7 +1,9 @@
 import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
 import type { Id, ListingReading, Some } from "./values/evidence";
 import { change, inputKey, sameBindings } from "./apply";
-import { bestClaim, collect, compareId, contribution, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
+import { bestClaim, collect, compareId, contribution, currentReuse, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
+import { consolidation, reuseFiles } from "./consolidation";
+import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
 import { reserveItems } from "./demand";
 
@@ -99,8 +101,12 @@ export function step(state: Facts, input: Input): Decision {
     }
     if (result.kind === "invalid" || result.kind === "refused") {
       why(receipt.intent, result.reason);
-      if (action.kind !== "get-file-list" && action.kind !== "add") return finish();
-      for (const a of s.attempts) if (a.release === action.release && a.phase !== "rejected")
+      const original = action.kind === "reconcile" ? s.intents.find(i => i.id === action.original)?.action :
+        action.kind === "observe-transfer" ? [...s.intents].reverse().find(i => i.action.kind === "add" &&
+          i.action.release === s.transfers.find(t => t.id === action.transfer)?.release)?.action : action;
+      if (!original || (original.kind !== "get-file-list" && original.kind !== "add") ||
+          (action !== original && (original.kind !== "add" || original.access.kind !== "read-only"))) return finish();
+      for (const a of s.attempts) if (a.release === original.release && a.phase !== "rejected")
         setAttempt({ ...a, phase: "rejected", reason: result.reason });
     }
     if (result.kind === "unknown" || result.kind === "transient") {
@@ -162,6 +168,11 @@ export function step(state: Facts, input: Input): Decision {
     }
     const reading = s.readings.find((r): r is ListingReading =>
       "results" in r && r.key.input.batch === key.batch && matchesBatch(arrival, r));
+    // A group must be assignable together. Another acquisition can continue
+    // its ordinary work without authorizing just a fragment of a reuse.
+    const free = claims.filter(c => !c.active && !c.owners.length && eligible(c.item) &&
+      catalog.items.some(i => i.id === c.item && i.format === key.format)).map(c => c.item);
+    const reuse = new Set(reading?.results.filter(row => consolidation(evaluation, row, free)));
     for (const { item, owners, active } of [...claims].sort((a, b) => compareId(a.item, b.item))) {
       const blocked = !catalog.items.some(i => i.id === item && i.format === key.format) ? "stale" :
         owners.some(o => o.delivered) ? "duplicate" : !eligible(item) ? "ineligible" :
@@ -173,12 +184,15 @@ export function step(state: Facts, input: Input): Decision {
       if (!reading) return finish({ kind: "read-listings", key });
       const incumbent = s.versions.find(v => v.item === item && v.status === "active");
       const entries = reading.results.filter(row => {
+        if (reuse.has(row) && row.prospects.some(p => p.item === item)) return true;
         const claim = contribution(evaluation, row, item);
         const current = incumbent?.content;
         if (!claim || current?.kind !== "parts") return !!claim;
         const next = claim.coverage;
+        if (next.kind === "whole") return true;
         return next.kind === "parts" &&
-          (next.parts.some(p => p.position > current.parts.length) ||
+          (!sameTerms(incumbent!.quality, claim.quality) ||
+           next.parts.some(p => p.position > current.parts.length) ||
            (next.end.kind === "stated" && next.end.total > current.parts.length));
       });
       const reason = !entries.length ? (incumbent ? "not-better" : "unresolved") :
@@ -252,6 +266,7 @@ export function step(state: Facts, input: Input): Decision {
     return s.attempts.filter(a => a.acquisition === owner.id && a.phase !== "rejected" && items.includes(a.item));
   }
   const existing = attempts();
+  const eligibleSet = owner.reason === "upgrade" ? items.filter(item => owner.items.includes(item)) : [];
   if (existing.some(a => a.phase === "unknown" || a.phase === "adding")) {
     why(owner.id, "uncertain-effect");
     return finish();
@@ -265,7 +280,12 @@ export function step(state: Facts, input: Input): Decision {
       why(release, "unverified");
       return finish();
     }
-    if (t.state !== "seeding" || !expected.files.members.every(m => t.members.some(r => r.index === m.index && r.complete))) {
+    // A failed private copy remains a managed registration. Its pieces
+    // must never be repaired by a download, regardless of which poll or
+    // reconciliation first established the mismatch.
+    const mismatch = t.protection === "read-only" && t.state === "error";
+    if (!mismatch && (t.state !== "seeding" ||
+        !expected.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)))) {
       if (event.kind === "due" && event.wake.id === identity("transfer-poll", t.id))
         return finish({ kind: "observe-transfer", transfer: t.id });
       schedulePoll(t.id, "transfer-poll");
@@ -274,29 +294,42 @@ export function step(state: Facts, input: Input): Decision {
     }
     for (const wake of s.wakes) if (wake.subject === t.id && wake.why === "transfer-poll")
       record({ kind: "cancel-wake", id: wake.id });
+    if (mismatch) {
+      for (const a of receiving) if (a.release === release)
+        setAttempt({ ...a, phase: "rejected", reason: "conflict" });
+      why(release, "conflict", [t.id]);
+      continue;
+    }
     const observed = fileReading(s, release, "observed");
     if (!observed) return finish({ kind: "inspect", release, transfer: t.id, expected: expected.files.key });
     if (!observed.reading) return finish({ kind: "read-files", key: observed.files.key });
+    const valid = verified(s, receiving.filter(a => a.release === release), eligibleSet);
     for (const a of receiving) {
       if (a.release !== release) continue;
-      if (!verified(s, a).length) {
+      if (!valid.some(v => v.item === a.item)) {
         setAttempt({ ...a, phase: "rejected", reason: "unverified" });
         why(a.item, "unverified", [a.id]);
       } else setAttempt({ ...a, phase: "checked" });
     }
   }
 
-  for (const attempt of existing.filter(a => a.phase === "inspecting")) {
-    const declared = fileReading(s, attempt.release, "declared");
-    if (!declared?.reading || validDeclared(s, attempt).length) continue;
-    setAttempt({ ...attempt, phase: "rejected", reason: "conflict" });
-    why(attempt.item, "conflict", [attempt.release]);
+  const inspections = existing.filter(a => a.phase === "inspecting");
+  for (const release of new Set(inspections.map(a => a.release))) {
+    const declared = fileReading(s, release, "declared");
+    if (!declared?.reading) continue;
+    const reuse = currentReuse(s, release, eligibleSet);
+    if (reuse && reuseFiles(s, reuse, declared.files, declared.reading)) continue;
+    for (const attempt of inspections) {
+      if (attempt.release !== release || (!reuse && validDeclared(s, attempt).length)) continue;
+      setAttempt({ ...attempt, phase: "rejected", reason: "conflict" });
+      why(attempt.item, "conflict", [release]);
+    }
   }
 
   const unread = s.batches.find(b => b.key.catalog === catalog.revision && b.key.work === catalog.work &&
     !s.readings.some(r => r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(b.key)));
   if (unread) return finish({ kind: "read-listings", key: unread.key });
-  const coverage = collect(s, items, s.attempts.filter(a => a.acquisition === owner.id));
+  const coverage = collect(s, items, s.attempts.filter(a => a.acquisition === owner.id), eligibleSet);
   for (const extent of coverage.extents) {
     const prior = s.extents.find(e => e.id === extent.id);
     if (!prior || prior.knownThrough !== extent.knownThrough || prior.end.kind !== extent.end.kind ||
@@ -325,11 +358,15 @@ export function step(state: Facts, input: Input): Decision {
   const unresolved = items.filter(item => !pending.has(item) && !versions.some(v => v.item === item) &&
     (owner.reason !== "obtain" || !s.versions.some(v => v.item === item && v.status === "active")));
   const offer = unresolved.length ? rankOffers(s, coverage).find(o =>
-    !o.prospects.some(p => pending.has(p.item)) && o.prospects.some(p => unresolved.includes(p.item))) : undefined;
-  // Only a usable contribution can defer an already scheduled search.
-  // A new request may have retained a title whose files belong elsewhere.
-  if (offer) for (const pendingSearch of s.searches)
-    if (pendingSearch.status === "due" && pendingSearch.items.some(item => offer.prospects.some(p => p.item === item)))
+    !o.prospects.some(p => pending.has(p.item)) && (o.reuse ? o.prospects.every(p => unresolved.includes(p.item)) :
+      o.prospects.some(p => unresolved.includes(p.item)))) : undefined;
+  // A credible but incomplete replacement waits for later evidence before
+  // inspecting anything. Keep the independent retry clock for missing parts.
+  const partial = new Set([...coverage.sequences.values()].filter(seq => !seq.base && !seq.conflict &&
+    seq.available.size && s.versions.some(v => v.item === seq.item && v.status === "active")).map(seq => seq.item));
+  if (offer || partial.size) for (const pendingSearch of s.searches)
+    if (pendingSearch.status === "due" && pendingSearch.items.some(item =>
+        partial.has(item) || offer?.prospects.some(p => p.item === item)))
       record({ kind: "set-search", search: { ...pendingSearch, status: "waiting" } });
   const search = s.searches.find(r => r.status === "due" && r.items.some(item => unresolved.includes(item)));
   const declared = offer && fileReading(s, offer.release, "declared");
@@ -344,7 +381,12 @@ export function step(state: Facts, input: Input): Decision {
   // Ordered positions never become new demands or leave their acquisition.
   const handoff = unresolved.length > 0 && (atLimit || (!offer && !search)) && owner.reason === "obtain" &&
     !coverage.sequences.size && versions.every(v => v.content.kind === "whole");
-  if (versions.length && (!unresolved.length || handoff)) {
+  // In a pack of independent items, equal and better incumbents remain
+  // selected. They need no handoff and cannot veto a verified improvement.
+  const keep = owner.reason === "upgrade" && !coverage.sequences.size && !offer && !search &&
+    unresolved.every(item => !attempts().some(a => a.item === item) &&
+      s.versions.some(v => v.item === item && v.status === "active" && v.content.kind === "whole"));
+  if (versions.length && (!unresolved.length || handoff || keep)) {
     const destination = "library";
     const activations: Change[] = [];
     for (const v of versions) {
@@ -369,7 +411,7 @@ export function step(state: Facts, input: Input): Decision {
       record({ kind: "set-search", search: { ...search, status: "waiting" } });
       return finish({ kind: "search", endpoint: search.endpoint, query: search.query, items: search.items });
     }
-    if (owner.reason === "upgrade" && !attempts().some(a => a.phase === "checked")) {
+    if (owner.reason === "upgrade" && !partial.size && !attempts().some(a => a.phase === "checked")) {
       setAcquisition({ ...owner, phase: "satisfied", revision: input.id });
       why(owner.id, "not-better");
       return finish();
@@ -407,8 +449,18 @@ export function step(state: Facts, input: Input): Decision {
     why(release, "capacity");
     return finish();
   }
-  for (const a of attempts().filter(a => a.release === release && a.phase === "inspecting")) {
-    const bundle = bestClaim(s, validDeclared(s, a), a.item)?.claim;
+  const candidates = attempts().filter(a => a.release === release && a.phase === "inspecting");
+  const matches = offer.reuse && reuseFiles(s, offer.reuse, declared.files, declared.reading);
+  if (offer.reuse && (!matches || matches.length !== candidates.length || !offer.reuse.every(r =>
+      candidates.some(a => a.item === r.prospect.item && a.candidate.kind === "prospect" &&
+        a.candidate.prospect === r.prospect.id)))) {
+    for (const a of candidates) setAttempt({ ...a, phase: "rejected", reason: "conflict" });
+    why(release, "conflict");
+    return finish();
+  }
+  for (const a of candidates) {
+    const bundle = matches ? matches.find(m => m.bundle.item === a.item)?.bundle :
+      bestClaim(s, validDeclared(s, a), a.item)?.claim;
     if (!bundle) {
       why(release, "conflict");
       for (const failed of attempts().filter(f => f.release === release)) setAttempt({ ...failed, phase: "rejected", reason: "conflict" });
@@ -417,5 +469,6 @@ export function step(state: Facts, input: Input): Decision {
     setAttempt({ ...a, phase: "adding", candidate: { kind: "bundle", key: declared.reading.key, bundle: bundle.id } });
   }
   return finish({ kind: "add", release, expected: declared.files.key, placement: admission.placement,
-    access: { kind: "isolated-writes" } });
+    access: matches ? { kind: "read-only", existing: nonempty(matches.map(m => m.binding)) } :
+      { kind: "isolated-writes" } });
 }

@@ -42,6 +42,8 @@ export type NumberTable = {
   scheme: "aired" | "series" | "local" | "special" | "release"
   rows: readonly { label: string, subject: Id }[] // sparse, preserve exceptions and decimals
 }
+// Known membership at this revision, including items outside the request.
+export type ItemSet = { id: Id, items: Some<Id> }
 export type Catalog = {
   work: Id
   revision: Revision
@@ -49,6 +51,7 @@ export type Catalog = {
   numbers: readonly NumberTable[]
   subjects: Some<{ id: Id, titles: readonly string[], properties: Terms }>
   items: readonly (Item & { subject: Id })[]
+  itemSets?: readonly ItemSet[]
   searches: readonly { id: Id, group: Id, subjects: readonly Id[], text: string }[]
 }
 

@@ -62,6 +62,26 @@ function episodes(catalog: Catalog, source: Source) {
       if (issue) return issue;
     }
   }
+  // A season label in a listing is only a prospect. An individual file
+  // must still identify its episodes, even inside a season-named directory.
+  if (!source.file && !matches.length) {
+    const seasons = [...name.matchAll(/(?:^|[ ._(\[-])(s(?:eason[ ._-]*)?(\d{1,3}))(?=$|[ ._)\]-])/gi)];
+    if (seasons.length > 1) return "ambiguous-number";
+    const pack = seasons[0];
+    if (pack) {
+      const end = text.length - name.length + pack.index! + pack[0].length;
+      if (/^[ ._-]+(?:e(?:p(?:isode)?)?[ ._-]*)?\d{1,4}(?![\dp])/i.test(text.slice(end)))
+        return "ambiguous-number";
+      const prefix = "S" + pack[2]!.padStart(2, "0") + "E";
+      const labels = new Set(aired.flatMap(t => t.rows.map(r => r.label.toUpperCase())
+        .filter(label => label.startsWith(prefix) && /^\d+$/.test(label.slice(prefix.length)))));
+      if (!labels.size) return "missing-evidence";
+      for (const label of labels) {
+        const issue = add(lookup(aired, label, source, end - pack[1]!.length, end));
+        if (issue) return issue;
+      }
+    }
+  }
   if (!matches.length) {
     const number = /(?:^|\s-\s)(\d{1,4})(?![\dp]|\.\d)/i.exec(name);
     if (!number) return "missing-evidence";
@@ -74,7 +94,7 @@ function episodes(catalog: Catalog, source: Source) {
 }
 
 export const tv: Registration = {
-  format: "tv", fields, schema: "1", readerVersion: "tv-1",
+  format: "tv", fields, schema: "1", readerVersion: "tv-2",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("tv", fields, episodes),
 };

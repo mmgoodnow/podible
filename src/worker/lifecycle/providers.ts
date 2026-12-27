@@ -11,9 +11,10 @@ import { fetchReleaseMetainfo, releaseOfferFromResult, type ReleaseOffer } from 
 import type { TorrentClient } from "../../media/torrent-client";
 
 export interface Providers {
-  client: Pick<TorrentClient, "id" | "inspect" | "ensureAdded" | "resume">;
+  client: Pick<TorrentClient, "id" | "inspect" | "ensureAdded" | "resume" | "resumeSeedOnly"> & Partial<Pick<TorrentClient,"recheck">>;
   rootId: RootId;
   root: string;
+  contentRoot?: string;
   search(query: string): Promise<ReleaseOffer[]>;
   metainfo(offer: ReleaseOffer): Promise<Uint8Array>;
 }
@@ -29,22 +30,22 @@ export function downloadLocation(settings: AppSettings, format: string) {
   const base = realpathSync(configured);
   if (!lstatSync(base).isDirectory() || path.dirname(base) === base ||
       (rootId !== "books" && base !== path.resolve(configured))) throw Error("Invalid managed storage root");
-  const root = managedPaths(rootId, base).downloadRoot;
+  const { downloadRoot: root, contentRoot } = managedPaths(rootId, base);
   let current = base;
   for (const component of path.relative(base, root).split(path.sep)) {
     current = path.join(current, component);
     const entry = lstatSync(current, { throwIfNoEntry: false });
     if (entry && !entry.isDirectory()) throw Error("Invalid managed download directory");
   }
-  return { media, rootId, root };
+  return { media, rootId, root, contentRoot };
 }
 
 export function providers(settings: AppSettings, format: string, transmissionDirectory?: string): Providers {
-  const { media, rootId, root } = downloadLocation(settings, format);
+  const { media, rootId, root, contentRoot } = downloadLocation(settings, format);
   let client: Providers["client"] | undefined;
   return {
     get client() { return client ??= managedClient(rootId, root, transmissionDirectory); },
-    rootId, root,
+    rootId, root, contentRoot,
     async search(query) {
       if (!query.trim()) throw Error("Empty acquisition search");
       const { results, failures } = await searchInventory(settings, media, query);

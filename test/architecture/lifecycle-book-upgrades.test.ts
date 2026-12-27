@@ -17,18 +17,22 @@ function offer(stem: string, container: "mp3" | "m4b", file: string): Offering {
   return { title: stem + " " + container.toUpperCase(), media: "audio", file, path: stem + "." + container };
 }
 const first = offer(credit, "mp3", "original.mp3");
+const originalParts = [1, 2].map(i => offer(credit + " Part " + i + " of 2", "mp3", "old" + i + ".mp3"));
 const replacement = [1, 2].map(i => offer(credit + " Part " + i + " of 2", "m4b", "part" + i + ".m4b"));
 
 type Host = Awaited<ReturnType<typeof fixture>>;
 
-async function recording(f: Host, name: string) {
+async function recording(f: Host, name: string, originalOffers: Offering[]) {
   const app = await scenario(f, name);
   const { root, db } = f;
   await app.tones(2);
-  const mp3 = Bun.spawnSync(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-    "sine=frequency=900:sample_rate=16000", "-t", "30", "-c:a", "libmp3lame", join(root, first.file)]);
-  if (mp3.exitCode !== 0) throw Error(mp3.stderr.toString());
-  await app.present([first]);
+  for (const [position, row] of originalOffers.entries()) {
+    const mp3 = Bun.spawnSync(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+      "sine=frequency=" + (position + 3) * 300 + ":sample_rate=16000", "-t", "30", "-c:a", "libmp3lame",
+      "-write_xing", "0", "-id3v2_version", "0", join(root, row.file)]);
+    if (mp3.exitCode !== 0) throw Error(mp3.stderr.toString());
+  }
+  await app.present([...originalOffers].reverse());
   const { book: { id } } = await app.rpc("library.create", { openLibraryKey: book.openLibraryKey });
   const item = "audio:" + id;
   const active = () => db.query<{version:string; owner:string}, [string]>(
@@ -40,7 +44,7 @@ async function recording(f: Host, name: string) {
   const current = await audio();
   const sources = () => new LifecycleStore(db).reuseFiles([item]).get(item)!;
   const old = sources();
-  expect(old).toHaveLength(1);
+  expect(old).toHaveLength(originalOffers.length);
   expect(current.streamUrl).toBeString();
   const listen = async () => {
     const playback = await audio();
@@ -50,13 +54,15 @@ async function recording(f: Host, name: string) {
     expect(active()).toEqual([original]);
     expect(sources()).toEqual(old);
     expect((await audio()).streamUrl).toBe(current.streamUrl);
-    expect((await app.download(current.streamUrl)).equals(await readFile(join(root, first.file)))).toBe(true);
+    if (originalOffers.length === 1)
+      expect((await app.download(current.streamUrl)).equals(await readFile(join(root, originalOffers[0]!.file)))).toBe(true);
+    else expect(await app.stream(current.streamUrl, name, [3, 42], "mp3")).toEqual([3, 4]);
   };
   await unchanged();
   const baseline = { notices: app.notices(), accepted: app.count("accepted"), metadata: app.count("file-list") };
   const poll = async (rows: Offering[], mode = "finish") => {
     const searches = app.count("search");
-    await app.present([first, ...rows].map(row => ({ ...row, visible: false })));
+    await app.present([...originalOffers, ...rows].map(row => ({ ...row, visible: false })));
     await presentFeed(root, "audio", rows);
     await app.rpc("indexerFeeds.sync", {});
     await app.run(mode);
@@ -69,7 +75,8 @@ async function recording(f: Host, name: string) {
   return { app, id, item, original, active, listen, baseline, poll, unchanged, upgrades, sources, old };
 }
 
-async function exercise(name: string, verify: (control: Awaited<ReturnType<typeof recording>>, f: Host) => Promise<void>, pending = false) {
+async function exercise(name: string, verify: (control: Awaited<ReturnType<typeof recording>>, f: Host) => Promise<void>,
+  { pending = false, original = [first] }: { pending?: boolean; original?: Offering[] } = {}) {
   await using f = await fixture();
   using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected network request"));
   using lookup = spyOn(openLibrary, "resolveOpenLibraryCandidate").mockResolvedValue({
@@ -79,7 +86,7 @@ async function exercise(name: string, verify: (control: Awaited<ReturnType<typeo
   const previous = process.env.PODIBLE_DERIVED_DIR;
   process.env.PODIBLE_DERIVED_DIR = join(f.root, "derived");
   try {
-    const control = await recording(f, name);
+    const control = await recording(f, name, original);
     await verify(control, f);
     expect(offline).not.toHaveBeenCalled();
     expect(control.app.count("model")).toBe(0);
@@ -163,7 +170,7 @@ function interrupted(name: string, change: (f: Host, id: number, files: string[]
     expect(f.db.query("SELECT version_id FROM lifecycle_publications WHERE publisher_id=?").values(writer)).toEqual([]);
     expect(f.db.query(`SELECT turn FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
       WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate'`).values(writer)).toEqual([]);
-  }, true);
+  }, { pending: true });
 }
 
 test("A manual selection made while an upgrade is in flight wins", () =>
@@ -245,7 +252,7 @@ test("A changed incumbent survives a competing audiobook upgrade after restart",
     await expect(worker(f.root, "finish")).rejects.toThrow(/Request changed before effect|Activation would replace a different version/);
     expect(app.count("accepted")).toBe(accepted);
     await unchanged();
-  }, true), 45_000);
+  }, { pending: true }), 45_000);
 
 // A single-page PDF with the same text as the fixture EPUB.
 function paperback() {
@@ -317,4 +324,64 @@ test("A compatible EPUB replaces a PDF through RSS while the original file survi
   expect(app.count("model")).toBe(0);
   expect(offline).not.toHaveBeenCalled();
   await app.save({ item, notices, formats: ["pdf", "epub"] });
+}, 45_000);
+
+function replaceParts(shape: "whole" | "parts") {
+  return exercise("rss-recording-to-" + shape, async ({ app, item, original, baseline, active, poll, unchanged, listen, upgrades, sources, old }, f) => {
+    const better = shape === "parts" ? replacement : [offer(credit, "m4b", "whole.m4b")];
+    if (shape === "whole") {
+      const audio = Bun.spawnSync(["ffmpeg", "-v", "error", "-nostdin",
+        "-i", join(f.root, replacement[0]!.file), "-i", join(f.root, replacement[1]!.file),
+        "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1[out]", "-map", "[out]", "-c:a", "aac", join(f.root, better[0]!.file)]);
+      if (audio.exitCode !== 0) throw Error(audio.stderr.toString());
+    }
+    expect(baseline.notices).toBe(2);
+    await poll([...better].reverse(), "crash");
+    expect(upgrades()).toHaveLength(1);
+    expect(app.count("accepted")).toBe(baseline.accepted + 1);
+    await unchanged();
+    await app.run("crash-before-extension");
+    expect(app.count("accepted")).toBe(baseline.accepted + better.length);
+    await unchanged();
+    await app.run();
+    const owner = upgrades()[0]!.id;
+    const current = active();
+    expect(current).toMatchObject([{ owner }]);
+    expect(current[0]!.version).not.toBe(original.version);
+    expect(await listen()).toEqual([1, 2]);
+    const selected = sources();
+    expect(selected).toHaveLength(better.length);
+    for (const [files, entries] of [[old, originalParts], [selected, better]] as const)
+      for (const [index, file] of files.entries())
+        expect((await readFile(file.path)).equals(await readFile(join(f.root, entries[index]!.file)))).toBe(true);
+    expect(f.db.query(`SELECT DISTINCT o.acquisition_id FROM lifecycle_publications p
+      JOIN lifecycle_version_origins o USING(version_id) WHERE p.item_id=? AND p.status='active'`).values(item))
+      .toEqual([[owner]]);
+    await app.run();
+    expect(active()).toEqual(current);
+    expect(app.notices()).toBe(baseline.notices);
+    expect(app.count("accepted")).toBe(baseline.accepted + better.length);
+  }, { original: originalParts });
+}
+
+test("A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources", () =>
+  replaceParts("parts"), 45_000);
+
+test("One whole M4B replaces a multipart MP3 audiobook", () =>
+  replaceParts("whole"), 45_000);
+
+test("Short or gapped M4B replacements leave all existing MP3 parts playable", async () => {
+  for (const [label, rows] of [
+    ["short", [offer(credit + " Part 1 of 1", "m4b", "part1.m4b")]],
+    ["gap", [offer(credit + " Part 1 of 3", "m4b", "part1.m4b"), offer(credit + " Part 3 of 3", "m4b", "part2.m4b")]],
+  ] as const) {
+    await exercise("rss-recording-" + label, async ({ app, poll, baseline, unchanged, upgrades }) => {
+      await poll([...rows]);
+      expect(upgrades()).toEqual([]);
+      expect(app.count("file-list")).toBe(baseline.metadata);
+      expect(app.count("accepted")).toBe(baseline.accepted);
+      expect(app.notices()).toBe(baseline.notices);
+      await unchanged();
+    }, { original: originalParts });
+  }
 }, 45_000);

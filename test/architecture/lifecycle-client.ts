@@ -169,15 +169,21 @@ export function external(root:string, mode:string) {
       throw Error("This operation must not require a download client");
     }
     const id="transmission:11111111-1111-4111-8111-111111111111";
-    const client:Pick<TorrentClient,"id"|"ensureAdded"|"inspect"|"resume">={
+    const client:Pick<TorrentClient,"id"|"ensureAdded"|"inspect"|"resume"|"recheck"|"resumeSeedOnly">={
       id,
-      async ensureAdded({metainfo,location}) {
+      async ensureAdded({metainfo,location,seedOnly}) {
         const {infoHash,files}=inspectMetainfo(metainfo);
         record(root,"add-request",infoHash);
         const release=releases.get(infoHash)!;
         const ref={clientId:id,nativeId:infoHash};
+        const layout:string[]=[];
         for(const [index,member] of files.entries()) {
           const file=join(downloadRoot,location.relativePath,member.path);
+          if(seedOnly) {
+            if (!existsSync(file)) throw Error("Missing isolated prefill");
+            layout.push(file);
+            continue;
+          }
           await mkdir(dirname(file),{recursive:true});
           const bytes=release.members?.[index] ?? release.data;
           if(partial.has(infoHash)) {
@@ -186,7 +192,7 @@ export function external(root:string, mode:string) {
             writeFileSync(join(root,infoHash+".partial"),file,{flag:"wx"});
           } else await writeFile(file,bytes,{flag:"wx"});
         }
-        writeFileSync(join(root,infoHash+".json"),JSON.stringify({ref,location}),{flag:"wx"});
+        writeFileSync(join(root,infoHash+".json"),JSON.stringify({ref,location,...(seedOnly && {seedOnly,layout})}),{flag:"wx"});
         record(root,"accepted",infoHash);
         if(mode==="crash" || (mode==="crash-four" && files.some(f=>f.path.includes("Part 4."))))
           process.kill(process.pid,"SIGKILL");
@@ -197,6 +203,15 @@ export function external(root:string, mode:string) {
         if(!existsSync(entry)) throw new TorrentNotFoundError();
         record(root,"inspect-client",ref.nativeId);
         const {size}=inspectMetainfo(releases.get(ref.nativeId)!.meta);
+        const row=JSON.parse(readFileSync(entry,"utf8"));
+        if(row.seedOnly) {
+          const checking = mode==="hold-verification" && row.verified!==undefined;
+          const valid = row.verified === true && !checking ? size : 0;
+          if(checking) record(root,"checking",ref.nativeId);
+          return {ref,location:row.location,seedOnly:true,state:checking?"checking":row.started?"seeding":"inactive",
+            verifiedBytes:valid,uncheckedBytes:checking||row.verified===undefined?size:0,downloadedEver:0,complete:valid===size,
+            bytesDone:valid,sizeBytes:size,downloadBytesPerSecond:0,message:null,observedAt:new Date().toISOString()};
+        }
         const partialPath=join(root,ref.nativeId+".partial");
         if(existsSync(partialPath)) {
           const bytesDone=(await stat(readFileSync(partialPath,"utf8"))).size;
@@ -208,6 +223,29 @@ export function external(root:string, mode:string) {
         }
         return {...JSON.parse(readFileSync(entry,"utf8")),state:"seeding",complete:true,
           bytesDone:size,sizeBytes:size,downloadBytesPerSecond:0,message:null,observedAt:new Date().toISOString()};
+      },
+      async recheck(ref) {
+        const entry=join(root,ref.nativeId+".json");
+        const row=JSON.parse(readFileSync(entry,"utf8"));
+        if(!row.seedOnly || row.started) throw Error("Unexpected recheck");
+        const release=releases.get(ref.nativeId)!;
+        const files=inspectMetainfo(release.meta).files;
+        const bytes=Buffer.concat(files.map((member,index)=>{
+          const expected=join(downloadRoot,row.location.relativePath,member.path);
+          if(expected!==row.layout[index])throw Error("Changed verification layout");
+          return readFileSync(expected);
+        }));
+        row.verified=bytes.equals(release.data);
+        record(root,"prefill",JSON.stringify({hash:ref.nativeId,bytes:bytes.length,downloaded:0,verified:row.verified,layout:row.layout}));
+        writeFileSync(entry,JSON.stringify(row));
+      },
+      async resumeSeedOnly(ref,guard) {
+        const entry=join(root,ref.nativeId+".json");
+        const row=JSON.parse(readFileSync(entry,"utf8"));
+        guard?.(await client.inspect(ref));
+        if(!row.seedOnly || !row.verified || row.started)throw Error("Unsafe seed start");
+        writeFileSync(entry,JSON.stringify({...row,started:true}));
+        record(root,"seed-start",ref.nativeId);
       },
       async resume() {throw Error("Unexpected resume")}
     };

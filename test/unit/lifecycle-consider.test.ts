@@ -115,6 +115,23 @@ test("An ordered family can extend its playable prefix without a named format", 
   expect(step(s,next(3)).reasons[0]?.reason).toBe("upgrade");
 });
 
+test("an ordered incumbent admits better whole and same-group replacements before an acquisition exists", () => {
+  const edition = [["key17","edition"]] as const;
+  const proposal = (name:string) => ({...candidate("a",name),edition});
+  const active: Version = { ...copy("a","silver"), edition, content: { kind:"parts", group:"g17",
+    parts:[{position:1,content:[published]},{position:2,content:[published]}],
+    end:{kind:"open"}, availability:"best-effort" } };
+  const s = state({ ...existing, active });
+  const offered = (name:string,group="g17") => input({ ...proposal(name), coverage:{
+    kind:"parts", group, end:{kind:"open"},
+    parts:[{position:1,content:"advertised"},{position:2,content:"advertised"}],
+  } });
+  expect(step(s,input(proposal("gold"))).reasons[0]?.reason).toBe("upgrade");
+  expect(step(s,offered("gold")).reasons[0]?.reason).toBe("upgrade");
+  for(const stale of [offered("gold","other"),offered("silver"),offered("bronze"),input(proposal("bronze"))])
+    expect(step(s,stale).reasons[0]?.reason).toBe("not-better");
+});
+
 test("Delivery decisions preserve the owner, duplicates, eligibility dates and stale catalog guards", () => {
   const owner = { owner:"7", busy:false, pendingAfterDelivery:100, delivered:false };
   const incoming = input(candidate("a","gold"));

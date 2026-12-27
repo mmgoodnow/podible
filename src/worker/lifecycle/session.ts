@@ -3,7 +3,7 @@ import type { Admission, Decision, Demand, Event, Input, Policy, Resource, Slice
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import type { ReleaseOffer } from "../../media/release-offer";
-import type { File, SequenceExtent } from "@podible/engine/values/engine";
+import type { File, Inspection, SequenceExtent } from "@podible/engine/values/engine";
 import type { Registration } from "@podible/engine/values/family";
 
 export function some<T>(xs: readonly T[]):Some<T> {
@@ -12,7 +12,7 @@ export function some<T>(xs: readonly T[]):Some<T> {
 }
 export type Setup = {
   catalog:Catalog; demands:Demand[]; active:Version[]; policy:Policy; fields:readonly Field[]; reader:string; schema:string
-  files?: File[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
+  files?: File[]; inspections?: Inspection[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
 };
 export type { FeedOffer } from "../../media/lifecycle-listings";
 export type Discovery = {
@@ -27,11 +27,11 @@ function initial(id:string, setup:Setup):Slice {
   const items = some(catalog.items.map(i=>i.id));
   return {
     guards:[{scope:"catalog",id:catalog.work,revision:catalog.revision},{scope:"lease",id,revision:"0"}],
-    catalog:{work:catalog.work,revision:catalog.revision,fields,items:catalog.items,
+    catalog:{work:catalog.work,revision:catalog.revision,fields,items:catalog.items,...(catalog.itemSets && {itemSets:catalog.itemSets}),
       queries:[{id:query.id,items}]}, policy, demands,
     searches:[{endpoint:"indexers",query:query.id,items,status:"due"}],
     admissions:[],devices:[],acquisitions:[],attempts:[],batches:[],fileLists:[],readings:[],
-    extents:setup.extents ?? [],transfers:[],files:setup.files ?? [],inspections:[],versions:setup.active,publications:[],defects:[],
+    extents:setup.extents ?? [],transfers:[],files:setup.files ?? [],inspections:setup.inspections ?? [],versions:setup.active,publications:[],defects:[],
     notices:[],ownership:[],intents:[],receipts:[],wakes:[],
   };
 }

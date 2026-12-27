@@ -142,6 +142,25 @@ test("a pack cannot turn a differently named work or ambiguous member into a com
   expect(conflict.conflicts[0]?.reason).toBe("contradictory-labels");
 });
 
+test("season titles suggest only requested episodes and never prove the contents of a file", () => {
+  const scope = catalog("tv");
+  const { listings, files } = fixture("tv",scope);
+  const prospects = (title: string) => listings(listing("p",title)).results[0].prospects.map(p=>p.item);
+  for (const title of ["Orchard.S01.1080p","Orchard Season 1 1080p","Orchard.S01E01-E02.1080p"])
+    expect(prospects(title)).toEqual(["item-a","item-b"]);
+  for (const title of ["Orchard.S02.1080p","Orchard.S01-S02","Orchard Season 1 Episode 2",
+    "Orchard.S01-02","Orchard S01 E02","Other.S01.1080p","Orchard.S01.sample"])
+    expect(prospects(title)).toEqual([]);
+  for (const stage of ["declared","observed"] as const) {
+    expect(files(stage,file("Orchard.S01.1080p.mkv")).bundles).toEqual([]);
+    expect(files(stage,file("Orchard.S01.1080p/S01E02.mkv")).bundles.map(b=>b.item)).toEqual(["item-b"]);
+  }
+  scope.items = [scope.items[1]!];
+  expect(prospects("Orchard.S01.1080p")).toEqual(["item-b"]);
+  scope.numbers = [...scope.numbers,{...scope.numbers[0]!,id:"other",rows:[{label:"S01E01",subject:"b"}]}];
+  expect(prospects("Orchard.S01.1080p")).toEqual([]);
+});
+
 test("a shared double episode cannot claim the missing third episode from the pack title", () => {
   const scope = catalog("tv");
   scope.groups = [{ ...scope.groups[0], subjects: ["a", "b", "c"] }];

@@ -3,8 +3,9 @@ import { apply, step } from "@podible/engine/step";
 import type { Action, Decision, Event, Receipt, Slice } from "@podible/engine/values/engine";
 import type { BatchKey, Coverage, Description, FileKey, Member, Some } from "@podible/engine/values/evidence";
 
-type Contribution = { item: string, positions?: Some<number>, end?: number, group?: string, encoding?: string, language?: string };
-type Offer = { id: string, contributions: Some<Contribution>, declared?: Some<Contribution>, observed?: Some<Contribution> };
+type Contribution = { item: string, positions?: Some<number>, end?: number, group?: string, encoding?: string, language?: string,
+  quality?: Description["quality"], edition?: Description["edition"] };
+type Offer = { id: string, separate?: boolean, contributions: Some<Contribution>, declared?: Some<Contribution>, observed?: Some<Contribution> };
 const part = (id: string, positions: Some<number>, end?: number, group = "standard"): Offer =>
   ({ id, contributions: [{ item: "item", positions, end, group }] });
 const many = <T>(rows: readonly T[]): Some<T> => [rows[0], ...rows.slice(1)];
@@ -37,23 +38,26 @@ function coverage<T>(source: Contribution, value: T, description: Description): 
     end: source.end ? { kind: "stated", total: source.end, basis: "count", cites: description.cites } : { kind: "open" } };
 }
 function describe(source: Contribution, listing: string): Description {
-  return { id: listing + ":" + source.item, item: source.item, quality: [["encoding", source.encoding ?? "a"]],
-    edition: source.language ? [["language", source.language]] : [], observed: [],
+  return { id: listing + ":" + source.item, item: source.item, quality: source.quality ?? [["encoding", source.encoding ?? "a"]],
+    edition: source.edition ?? (source.language ? [["language", source.language]] : []), observed: [],
     cites: [{ kind: "label", field: "position", listing }] };
 }
 
 // Replay one turn at a time with synthetic observations and a real JSON restart
-// between every commit. A release has one file, potentially shared across claims.
-function drive(s: Slice, releases: Offer[], revision = "first", mode: "normal" | "hold" | "arrival" = "normal") {
+// between every commit. A release can share a file or have one per item.
+function drive(s: Slice, releases: Offer[], revision = "first", mode: "normal" | "hold" | "arrival" | "before-add" = "normal",
+  retained: Offer[] = []) {
   const batch: BatchKey = { ...basis, kind: "listings", batch: revision, revision };
   const at = (mode !== "arrival" && s.wakes[0]?.at) || "2026-01-01T00:00:00.000Z";
   const key = (release: string, stage: FileKey["stage"]) => ({ ...basis, release, revision: release + stage, kind: "files" as const, stage });
-  const members = [{ index: 0, bytes: 1 }] as const;
+  const offer = (id:string) => [...releases,...retained].find(o => o.id === id)!;
+  const members = (id:string) => many((offer(id).separate ? offer(id).contributions : [null])
+    .map((_,index) => ({index,bytes:1})));
   const actions: Action[] = [];
   const admissions = releases.map(({ id }) => ({ release: id, approval: "granted" as const, revision,
     placement: { client: "client", target: id, root: "root", device: "device" } }));
   const input = () => ({ key: batch, listings: many(releases.map(({ id }) =>
-    ({ id, source: { source: "source", externalId: id, revision }, bytes: 1 }))) });
+    ({ id, source: { source: "source", externalId: id, revision }, bytes: members(id).length }))) });
   function external(action: Action): Receipt["result"] {
     actions.push(action);
     switch (action.kind) {
@@ -67,25 +71,29 @@ function drive(s: Slice, releases: Offer[], revision = "first", mode: "normal" |
           listing: id, leads: [], conflicts: [], unresolved: [], prospects: contributions.map(c =>
             ({ ...describe(c, id), coverage: coverage(c, "advertised" as const, describe(c, id)) })),
         }))) } };
-      case "get-file-list": return { kind: "file-list", input: { key: key(action.release, "declared"), members } };
+      case "get-file-list": return { kind: "file-list", input: { key: key(action.release, "declared"), members: members(action.release) } };
       case "read-files": {
-        const release = releases.find(o => o.id === action.key.release)!;
+        const release = offer(action.key.release);
         return { kind: "files-read", value: { key: { input: action.key, assistance: { kind: "off" } },
-          conflicts: [], unresolved: [], bundles: (release[action.key.stage] ?? release.contributions).map(c => ({ ...describe(c, release.id),
-            coverage: coverage<Some<Member>>(c, [{ index: 0, role: "primary" }], describe(c, release.id)) })) } };
+          conflicts: [], unresolved: [], bundles: (release[action.key.stage] ?? release.contributions).map((c,index) => ({ ...describe(c, release.id),
+            coverage: coverage<Some<Member>>(c, [{ index: release.separate ? index : 0, role: "primary" }], describe(c, release.id)) })) } };
       }
       case "add": return { kind: "transfer", value: { id: "t:" + action.release, release: action.release,
-        placement: action.placement, authority: "managed", protection: "isolated-writes", obligation: "open", seededSeconds: 0,
-        state: mode === "normal" ? "seeding" : "receiving", bindings: [], members: [{ index: 0, complete: mode === "normal" }] } };
+        placement: action.placement, authority: "managed", protection: action.access.kind, obligation: "open", seededSeconds: 0,
+        state: mode === "normal" ? "seeding" : "receiving", bindings: [], members: members(action.release).map(({index}) => ({index, complete:mode === "normal"})) } };
       case "observe-transfer": return { kind: "transfer", value: {
-        ...s.transfers.find(t => t.id === action.transfer)!, state: "seeding", members: [{ index: 0, complete: true }],
+        ...s.transfers.find(t => t.id === action.transfer)!, state: "seeding", members: s.transfers.find(t => t.id === action.transfer)!.members.map(m=>({...m,complete:true})),
       } };
       case "inspect": {
         const input = { ...key(action.release, "observed"), stage: "observed" as const };
-        const file = { id: action.release, revision: "f", device: "device", pathRef: action.release, bytes: 1 };
-        return { kind: "inspected", input: { key: input, members }, files: [file],
+        const indices = members(action.release);
+        const files = many(indices.map(({index}) => {
+          const id = indices.length === 1 ? action.release : action.release + ":" + index;
+          return { id, revision: "f", device: "device", pathRef: id, bytes: 1 };
+        }));
+        return { kind: "inspected", input: { key: input, members:indices }, files,
           inspection: { input, id: action.release, checkedAt: at, transfer: action.transfer, expected: action.expected,
-            bindings: [{ index: 0, file: file.id, revision: file.revision }] } };
+            bindings: many(files.map(({id,revision},index)=>({index,file:id,revision}))) } };
       }
       case "publish": return { kind: "publication", value: { id: "p:" + action.version,
         destination: action.destination, version: action.version, bindings: action.bindings,
@@ -102,7 +110,8 @@ function drive(s: Slice, releases: Offer[], revision = "first", mode: "normal" |
   for (let turn = 0; turn < 64; turn++) {
     const d: Decision = step(s, { id: revision + turn, at, event });
     s = JSON.parse(JSON.stringify(apply(s, d)));
-    if (!d.effects.length) return { s, actions, adds: actions.flatMap(a => a.kind === "add" ? [a.release] : []),
+    if (!d.effects.length || (mode === "before-add" && d.effects[0].action.kind === "add"))
+      return { s, actions, adds: actions.flatMap(a => a.kind === "add" ? [a.release] : []),
       ready: s.versions.filter(v => v.status === "active"), reasons: d.reasons };
     const intent = d.effects[0];
     event = { kind: "receipt", receipt: { intent: intent.id, at, result: external(intent.action) } };
@@ -335,4 +344,267 @@ test("replacing a whole item requires a verified identity and a complete stated 
   const complete = replacement([segment(1,2),segment(2,2)]);
   expect(complete.ready[0].content).toMatchObject({kind:"parts",availability:"complete"});
   expect(complete.s.versions.find(v=>v.id===original.ready[0].id)?.status).toBe("superseded");
+});
+
+// The symbols deliberately have no media meaning. Identity and quality are
+// distinct inputs, and an advertised position is never a verified binding.
+const tier = (value: string): Description["quality"] => [["k17", value]];
+const marker = (value: string): Description["edition"] => [["k42", value]];
+function rankedState(items: Some<string> = ["item"]) {
+  const s = initial(items);
+  s.catalog.fields = [
+    { key:"k17", values:"name", evidence:"either", use:["join","quality"] },
+    { key:"k42", values:"name", evidence:"either", use:["join","identity"] },
+  ];
+  s.policy.profiles = items.map(item => ({ item, profile: {
+    tiers: ["v3","v2","v1","v0"].map(tier), minimumGain:1, prefer:[], exclude:[],
+  } }));
+  return s;
+}
+
+function replacementOffer(id: string, positions?: Some<number>, end?: number, value = "v2"): Offer {
+  return { id, contributions: [{ item:"item", positions, end, group:"g91", edition:marker("m1"), quality:tier(value) }] };
+}
+
+function incumbent(end?: number) {
+  const first = drive(rankedState(), [
+    replacementOffer("old-1", [1], end, "v1"), replacementOffer("old-2", [2], end, "v1"),
+  ], "original");
+  expect(first.ready).toHaveLength(1);
+  return { ...rankedState(), versions:first.ready, files:first.s.files, extents:first.s.extents };
+}
+
+function collected() {
+  const items = ["x17","x18","x19"] as const;
+  const entries = many(items.map(item=>({item,quality:tier("v1"),edition:marker("m1")})));
+  const singles = drive(rankedState(items),entries.map(c=>({id:"solo-"+c.item,contributions:[c]})));
+  expect(singles.ready).toHaveLength(3);
+  const state: Slice = { ...rankedState(items), versions:singles.ready,
+    inspections:singles.s.inspections,files:singles.s.files };
+  state.catalog.itemSets = [{ id:"set",items }];
+  const pack: Offer = { id:"all",separate:true,contributions:many([...entries].reverse()) };
+  return {state,pack};
+}
+
+test("a complete equivalent set consolidates separate transfers using only their verified files", () => {
+  const {state,pack} = collected();
+  const done = drive(state,[pack],"reuse");
+  const add = done.actions.find(a=>a.kind==="add");
+  expect(add?.access).toEqual({ kind:"read-only",existing:[
+    {index:0,file:"solo-x19",revision:"f"},{index:1,file:"solo-x18",revision:"f"},
+    {index:2,file:"solo-x17",revision:"f"},
+  ]});
+  expect(done.actions.filter(isPublish)).toHaveLength(3);
+  expect(done.ready).toHaveLength(3);
+  expect(done.ready.every(v=>v.content.kind==="whole" && v.content.content[0].inspection==="all")).toBe(true);
+  expect(done.s.notices).toEqual([]);
+  const again = {...state,versions:done.ready,inspections:done.s.inspections,files:done.s.files};
+  kept(again,[{...pack,id:"equivalent"}],true);
+});
+
+test("a failed read-only verification keeps the registration and ends the entire attempt on add, reconciliation or poll", () => {
+  const {state, pack} = collected();
+  const start = drive(state, [pack], "reuse", "before-add").s;
+  const add = start.intents.at(-1)!.action;
+  if (add.kind !== "add" || add.access.kind !== "read-only") throw Error("Expected a read-only add");
+  const transfer = { id: "checked", release: pack.id, placement: add.placement, authority: "managed",
+    protection: "read-only", state: "error", obligation: "open", seededSeconds: 0, bindings: [],
+    members: add.access.existing.map(({ index }) => ({ index, complete: false })) } as const;
+  function reply(s: Slice, result: Receipt["result"], at = "2026-01-01T00:00:00.000Z") {
+    const intent = s.intents.at(-1)!.id;
+    return apply(s, step(s, { id: intent, at, event: { kind: "receipt", receipt: { intent, at, result } } }));
+  }
+  const unknown = reply(start, { kind: "unknown", reason: "uncertain-effect" });
+  expect(unknown.intents.at(-1)!.action.kind).toBe("reconcile");
+  const checking = reply(start, { kind: "transfer", value: { ...transfer, state: "checking" } });
+  const wake = checking.wakes[0]!;
+  const polling = apply(checking, step(checking, { id: "poll", at: wake.at, event: { kind: "due", wake } }));
+  expect(polling.intents.at(-1)!.action.kind).toBe("observe-transfer");
+  for (const pending of [start, unknown, polling]) {
+    const done = reply(pending, { kind: "transfer", value: transfer }, wake.at);
+    expect(done.transfers).toEqual([transfer]);
+    expect(done.attempts).toHaveLength(3);
+    expect(done.attempts.every(a => a.phase === "rejected" && a.reason === "conflict")).toBe(true);
+    expect(done.versions).toEqual(state.versions);
+    expect(done.wakes).toEqual([]);
+    expect(done.intents).toEqual(pending.intents);
+    expect(done.acquisitions[0]!.phase).toBe("satisfied");
+  }
+  const normal = drive(initial(), [part("fresh", [1], 1)], "ordinary", "before-add").s;
+  const ordinary = reply(normal, { kind: "transfer", value: { ...transfer, release: "fresh",
+    placement: normal.admissions[0]!.placement, protection: "isolated-writes" } });
+  expect(ordinary.attempts[0]!.phase).toBe("receiving");
+  expect(ordinary.wakes[0]!.why).toBe("transfer-poll");
+});
+
+test("a partial or unproven set never receives permission to reuse the library", () => {
+  const {state,pack} = collected();
+  for(const itemSets of [[],[{id:"longer",items:["x17","x18","x19","absent"] as const}],
+    [{id:"overlap-a",items:["x17","x18"] as const},{id:"overlap-b",items:["x18","x19"] as const}]])
+    kept({...state,catalog:{...state.catalog,itemSets}},[pack],true);
+  kept({...state,files:state.files.slice(1)},[pack],true);
+  kept({...state,inspections:state.inspections.slice(1)},[pack],true);
+  kept({...state,inspections:state.inspections.map(i=>({...i,transfer:"one"}))},[pack],true);
+  kept({...state,files:state.files.map(f=>({...f,revision:"changed"}))},[pack],true);
+  const pinned = state.demands.map(d=>d.item==="x18" ? {...d,pin:{kind:"release" as const,id:"chosen"}} : d);
+  kept({...state,demands:pinned},[pack],true);
+  const lower = many(pack.contributions.map((c,i)=>i===1 ? {...c,quality:tier("v0")} : c));
+  kept(state,[{...pack,contributions:lower}],true);
+  kept(state,[{...pack,contributions:many(pack.contributions.slice(1))}],true);
+  for(const suspect of [{...pack,separate:false},{...pack,declared:lower},
+    {...pack,declared:many(pack.contributions.slice(1))}]) {
+    const result = kept(state,[suspect]);
+    expect(result.adds).toEqual([]);
+  }
+  kept(state,[{...pack,observed:lower}]);
+});
+
+test("a shared release upgrades only the independent items it improves", () => {
+  const items: Some<string> = ["x17","x18","x19"];
+  const entries = (values: [string, string, string]) => many(items.map((item, i) =>
+    ({ item, quality:tier(values[i]!), edition:marker("m1") })));
+  const first = drive(rankedState(items), [{ id:"old-pack", contributions:entries(["v1","v2","v3"]) }]);
+  expect(first.ready).toHaveLength(3);
+  const state = { ...rankedState(items), versions:first.ready, files:first.s.files };
+  const next = drive(state, [{ id:"new-pack", contributions:entries(["v2","v2","v2"]) }], "second");
+  expect(next.adds).toEqual(["new-pack"]);
+  expect(next.actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["new-pack"]]);
+  expect(next.ready).toHaveLength(3);
+  expect(next.ready.find(v => v.item === "x17")?.quality).toEqual(tier("v2"));
+  for (const item of ["x18","x19"]) expect(next.ready.find(v => v.item === item)).toEqual(first.ready.find(v => v.item === item));
+  expect(next.s.acquisitions[0].phase).toBe("satisfied");
+  expect(next.s.notices).toEqual([]);
+});
+
+test("an ordered replacement starts at one and publishes only the complete new files", () => {
+  const state = incumbent(2);
+  const next = drive(state, [replacementOffer("new-2",[2],2),replacementOffer("new-1",[1],2)], "swap");
+  expect(next.adds).toEqual(["new-1","new-2"]);
+  expect(next.ready).toHaveLength(1);
+  expect(next.ready[0]).toMatchObject({ quality:tier("v2"), edition:marker("m1"), content:{
+    kind:"parts", availability:"complete", end:{kind:"stated",total:2}, parts:[{position:1},{position:2}],
+  } });
+  expect(next.actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["new-1","new-2"]]);
+  expect(next.s.versions.find(v => v.id === state.versions[0].id)?.status).toBe("superseded");
+  expect(next.s.notices).toHaveLength(0);
+});
+
+test("a compatible higher tier whole release can replace an ordered version without retaining its prefix", () => {
+  const state = incumbent(2);
+  const next = drive(state, [replacementOffer("new")], "whole");
+  expect(next.adds).toEqual(["new"]);
+  expect(next.actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["new"]]);
+  expect(next.ready[0]).toMatchObject({ quality:tier("v2"), content:{kind:"whole"} });
+  expect(next.s.versions.find(v => v.id === state.versions[0].id)?.status).toBe("superseded");
+  expect(next.s.notices).toEqual([]);
+});
+
+test("a partial upgrade keeps the old version until a later batch supplies the missing position", () => {
+  const state = incumbent(2);
+  const prior = replacementOffer("new-2",[2],2), missing = replacementOffer("new-1",[1],2);
+  const first = drive(state, [prior], "partial");
+  expect(first.ready).toEqual(state.versions);
+  expect(first.actions.some(isPublish)).toBe(false);
+  expect(first.actions.some(a => a.kind === "get-file-list" || a.kind === "add")).toBe(false);
+  expect(first.s.acquisitions[0].phase).toBe("waiting");
+  // Only the missing listing arrives. The retained offer can answer a file
+  // request, but is absent from both the new page and subsequent searches.
+  const second = drive(first.s, [missing], "missing", "arrival", [prior]);
+  const checked = drive(second.s, [], "poll-1", "normal", [prior,missing]);
+  const complete = drive(checked.s, [], "poll-2", "normal", [prior,missing]);
+  const actions = [...second.actions,...checked.actions,...complete.actions];
+  expect(actions.some(a => a.kind === "search")).toBe(false);
+  expect(actions.flatMap(a => a.kind === "add" ? [a.release] : [])).toEqual(["new-1","new-2"]);
+  expect(actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["new-1","new-2"]]);
+  expect(complete.ready[0].quality).toEqual(tier("v2"));
+});
+
+function kept(state: Slice, offers: Offer[], beforeInspection = false) {
+  const result = drive(state, offers, "keep");
+  expect(result.ready).toEqual([...state.versions]);
+  expect(result.actions.some(isPublish)).toBe(false);
+  expect(result.s.versions.some(v => v.status === "private")).toBe(false);
+  if (beforeInspection) expect(result.actions.some(a => a.kind === "get-file-list" || a.kind === "add")).toBe(false);
+  return result;
+}
+
+test("a gap-free replacement of an open recording preserves best effort and never borrows old files", () => {
+  const state = incumbent();
+  const next = drive(state, [replacementOffer("new-2",[2]),replacementOffer("new-1",[1])], "upgrade");
+  expect(next.ready[0]).toMatchObject({quality:tier("v2"),content:{
+    kind:"parts",availability:"best-effort",end:{kind:"open"},parts:[{position:1},{position:2}],
+  }});
+  expect(next.actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["new-1","new-2"]]);
+  const strict = incumbent();
+  strict.policy.sequenceRules = [{format:basis.format,playback:"require-end"}];
+  kept(strict,[replacementOffer("unbounded",[1,2])],true);
+});
+
+test("short, gapped, conflicting or misnumbered replacements never displace an ordered item", () => {
+  const state = incumbent(2);
+  for (const offers of [
+    [replacementOffer("unstated",[1,2])],
+    [replacementOffer("short",[1],1)],
+    [replacementOffer("no-start",[2],2)],
+    [replacementOffer("zero",[0,1],2)],
+    [replacementOffer("negative",[-1,2],2)],
+    [replacementOffer("fraction",[1,1.5],2)],
+    [replacementOffer("gap",[1,3],3)],
+    [replacementOffer("one",[1],2),replacementOffer("two",[2],3)],
+    [replacementOffer("one",[1],2),replacementOffer("another-one",[1],2)],
+    [replacementOffer("one",[1],2),replacementOffer("two",[2],2,"v3")],
+  ]) kept(state,offers,true);
+});
+
+test("a later position survives restart and blocks both a short new sequence and an unbounded whole replacement", () => {
+  const state = incumbent();
+  const later = drive(state,[replacementOffer("late-4",[4],undefined,"v1")],"later");
+  expect(later.ready).toEqual(state.versions);
+  expect(later.s.extents).toContainEqual(expect.objectContaining({knownThrough:4}));
+  const recovered = { ...state, extents:later.s.extents };
+  kept(recovered,[replacementOffer("new-pack",[1,2],2)],true);
+  kept(recovered,[replacementOffer("new-whole")],true);
+  const complete = drive(recovered,[replacementOffer("new-4",[1,2,3,4],4)],"complete");
+  expect(complete.ready[0]).toMatchObject({ quality:tier("v2"),content:{
+    kind:"parts",availability:"complete",end:{kind:"stated",total:4},
+  } });
+  expect(complete.actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["new-4"]]);
+});
+
+test("ties, lower tiers, missing identity and changed edition evidence are not upgrades", () => {
+  const state = incumbent(2);
+  for (const positions of [undefined,[1,2]] as const) {
+    for (const value of ["v1", "v0", "unknown"]) kept(state,[replacementOffer("other",positions,2,value)],true);
+    for (const edition of [[],marker(""),marker("m2"),[...marker("m1"),...marker("m2")]]) {
+      const offer = replacementOffer("other",positions,2);
+      offer.contributions[0].edition = edition;
+      kept(state,[offer],true);
+    }
+  }
+  const unrelated = replacementOffer("other",[1,2],2);
+  unrelated.contributions[0].group = "g92";
+  kept(state,[unrelated],true);
+});
+
+test.each(["declared","observed"] as const)("changed %s files cannot authorize a partial or incompatible replacement", stage => {
+  const state = incumbent(2);
+  for (const change of [{ quality:tier("v1") },{ quality:tier("v3") },{ edition:marker("m2") },
+    { edition:[] },{ group:"g92" },{ positions:[3] as const },{ end:3 }]) {
+    const second = replacementOffer("new-2",[2],2);
+    second[stage] = [{ ...second.contributions[0], ...change }];
+    const candidate = kept(state,[replacementOffer("new-1",[1],2),second]);
+    expect(candidate.adds.includes("new-2")).toBe(stage === "observed");
+  }
+  const whole = replacementOffer("new-whole");
+  whole[stage] = [{ ...whole.contributions[0], edition:[] }];
+  const attempt = kept(state,[whole]);
+  expect(attempt.adds.includes("new-whole")).toBe(stage === "observed");
+});
+
+test("a same-tier extension keeps the verified prefix and fetches only the next position", () => {
+  const state = incumbent();
+  const extended = drive(state,[replacementOffer("old-1-again",[1],3,"v1"),replacementOffer("next",[3],3,"v1")],"extend");
+  expect(extended.adds).toEqual(["next"]);
+  expect(extended.actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["old-1","old-2","next"]]);
+  expect(extended.ready[0]).toMatchObject({quality:tier("v1"),content:{availability:"complete"}});
 });

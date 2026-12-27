@@ -8,6 +8,7 @@ import { assertData } from "../../scripts/stage-0b/architecture/observations";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 import { fixtureServices } from "../fixtures/tv-services";
 import { probeVideo } from "../../src/media/probe-video";
+import { configuredTvCatalog } from "../../src/tv/catalog";
 import * as engine from "@podible/engine/step";
 import { registrations } from "../../src/worker/lifecycle/readers";
 import { calls, external, feedSource, record } from "./lifecycle-client";
@@ -19,6 +20,15 @@ if(mode==="next-search")setSystemTime(new Date(Date.now()+31*60_000));
 const db=openDatabase(join(root,"app.sqlite"));
 const getSettings=()=>settings(db).ensureSettings();
 const config=getSettings();
+const catalogPath=join(root,"tv-catalog.json");
+if(existsSync(catalogPath)) {
+  spyOn(configuredTvCatalog(config),"resolve").mockImplementation(async id=>{
+    const entry=JSON.parse(readFileSync(catalogPath,"utf8"));
+    if(entry.tmdbId!==id)throw Error("Wrong TV catalog lookup");
+    record(root,"catalog-refresh",String(id));
+    return entry;
+  });
+}
 const movies=createFixtureMovieServices(config.movies.managedRoot).services;
 const tv=fixtureServices(config.tv.managedRoot).services;
 movies.probe=tv.probe=probeVideo;
@@ -31,7 +41,10 @@ function served(serverPath:string, kind:"movies"|"tv") {
   if (!serverPath.startsWith(plexViewPath+"/") || !file.startsWith(join(managedRoot,"objects")+sep))
     throw Error("Wrong server view");
   record(root,"plex",serverPath);
-  return readFileSync(file).equals(readFileSync(join(root,mode==="baseline"?"small.mkv":"video.mkv"))) && mode!=="hold";
+  const episode = kind === "tv" && / - (S\d+E\d+) - /.exec(serverPath)?.[1];
+  const expected = episode && existsSync(join(root, episode + ".mkv")) ? episode + ".mkv"
+    : mode === "baseline" ? "small.mkv" : "video.mkv";
+  return readFileSync(file).equals(readFileSync(join(root,expected))) && mode!=="hold";
 }
 movies.library.verify=async (_movie,paths)=>paths.length===1 && served(paths[0],"movies");
 tv.library.verify=async (_entry,files)=>files.length===1 && served(files[0].serverPath,"tv");
