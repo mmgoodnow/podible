@@ -41,8 +41,10 @@ export function downloadLocation(settings: AppSettings, format: string) {
 
 export function providers(settings: AppSettings, format: string, transmissionDirectory?: string): Providers {
   const { media, rootId, root } = downloadLocation(settings, format);
+  let client: Providers["client"] | undefined;
   return {
-    client: managedClient(rootId, root, transmissionDirectory), rootId, root,
+    get client() { return client ??= managedClient(rootId, root, transmissionDirectory); },
+    rootId, root,
     async search(query) {
       if (!query.trim()) throw Error("Empty acquisition search");
       const { results, failures } = await searchInventory(settings, media, query);

@@ -256,7 +256,7 @@ test("The double episode stays playable while a later job searches only for the 
   expect(prior).toHaveLength(2);
   expect(app.count("accepted")).toBe(1);
   const scopes=app.sql(`SELECT json_extract(facts,'$.catalog.items') FROM lifecycle_engine_events
-    WHERE turn=0 ORDER BY job_id`).map(([value])=>
+    WHERE job_id IS NOT NULL AND turn=0 ORDER BY job_id`).map(([value])=>
       (JSON.parse(String(value)) as {subject:string}[]).map(item=>item.subject));
   expect(scopes).toEqual([["tvdb:7001","tvdb:7002","tvdb:7003"],["tvdb:7003"]]);
   await app.present([pack,episode("S01E03")]);

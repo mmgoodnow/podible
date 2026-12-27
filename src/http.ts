@@ -42,7 +42,7 @@ import { createActivityRoutes } from "./http/activity-routes";
 import { bindMetrics, createMetricsRoutes } from "./http/metrics-routes";
 import { createAutobrrRoutes } from "./http/autobrr-routes";
 import { AUTOBRR_WEBHOOK_PATH, parseAutobrrRelease, type AutobrrConfig } from "./media/autobrr";
-import { enqueueReleaseMatches } from "./media/enqueue-release-matches";
+import { acceptFeed } from "./runtime/persistence/engine-intake";
 import { createRpcDispatcher, type RpcProviders } from "./runtime/rpc/dispatch";
 import { viewerIdentity } from "./runtime/rpc/viewer";
 import type { RpcServices } from "./runtime/rpc/binding";
@@ -159,7 +159,7 @@ export function createPodibleFetchHandler(
       transaction,
       ensureFeed: (...args) => { inbox.ensureFeed(...args); },
       ingest: inbox.ingest.bind(inbox),
-      match: (...args) => enqueueReleaseMatches({ createJob }, ...args),
+      match: (...args) => acceptFeed(db,{ createJob }, ...args),
     };
     app.route(AUTOBRR_WEBHOOK_PATH, createAutobrrRoutes(autobrr.authorization, body => receiveRelease(intake, body)));
   }

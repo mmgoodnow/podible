@@ -1,6 +1,6 @@
 import { expect, expectTypeOf, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import type { mentionedItems } from "../../src/media/lifecycle-matching";
+import { indexTitles } from "../../src/media/lifecycle-matching";
 import { initializeApplication } from "../../src/db";
 import path from "node:path";
 
@@ -46,7 +46,7 @@ test("engine decisions do not import format workflows or application storage", a
     "transfer-controls", "transfer-manager", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
-    ...["step", "apply", "offer", "consider", "receipts", "parts", "observation", "choices", "item", "feed", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
+    ...["step", "apply", "offer", "receipts", "parts", "observation", "choices", "item", "feed", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
   ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
@@ -78,41 +78,41 @@ test("only inventory writes claims, the release store saves book releases and pu
     expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<[^\n]+>)?\(/);
   expect(await Bun.file(path.join(src, "media/publication.ts")).text()).toContain("publishProjection");
   const host = await Bun.file(path.join(src, "worker/lifecycle/host.ts")).text();
-  expect(host.indexOf("store.commit(")).toBeGreaterThan(0);
+  expect(host.indexOf("decide(state,")).toBeGreaterThan(0);
   for (const change of ["media.activate(", "media.register("])
-    expect(host.indexOf(change)).toBeGreaterThan(host.indexOf("store.commit("));
+    expect(host.indexOf(change)).toBeGreaterThan(host.indexOf("decide(state,"));
   expect(await Bun.file(path.join(src, "worker/publish-versions.ts")).exists()).toBe(false);
   expect(await Bun.file(path.join(src,"worker/item-publication.ts")).exists()).toBe(false);
 });
 
-test("only the shared feed route can record a decision or deliver it to a reserved owner", async () => {
+test("one gateway commits decisions and only the shared feed route delivers them to reserved owners", async () => {
   const owners: Record<string, string[]> = {};
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
-    for (const [, call] of source.matchAll(/\b(recordFeedDecision|assignFeed|step|driveLifecycle|beginRetirementPass)\s*\(/g))
+    for (const [, call] of source.matchAll(/\b(commitEvent|assignFeed|step|driveLifecycle|beginRetirementPass)\s*\(/g))
       if (call !== "step" || source.includes("@podible/engine/step")) (owners[call] ??= []).push(file);
-    expect(source, file).not.toMatch(/\.consider\s*\(/);
+    expect(source, file).not.toMatch(/\.consider\s*\(|\brecordFeedDecision\b|lifecycle_engine_feed_decisions/);
     if ([...source.matchAll(insert)].some(match => match[1] === "release_considerations"))
       expect(file).toBe("media/release-inbox.ts");
   }
   const route = "runtime/persistence/engine-feed.ts";
-  expect(owners.recordFeedDecision).toEqual([route]);
+  const gateway = "runtime/persistence/engine-decision.ts";
+  expect(owners.commitEvent).toEqual([gateway]);
   expect(owners.assignFeed).toEqual([route]);
-  expect(owners.step.sort()).toEqual([route, "worker/lifecycle/host.ts"]);
+  expect(owners.step).toEqual([gateway]);
   expect(owners.driveLifecycle.sort()).toEqual(["worker/bindings/lifecycle.ts", "worker/lifecycle/host.ts"]);
   expect(owners.beginRetirementPass).toEqual(["media/torrent-retirement-worker.ts"]);
 });
 
-test("the matching interface has item references only", () => {
-  type Input = Parameters<typeof mentionedItems>[0];
-  type Row = Input["results"][number];
-  expectTypeOf<keyof Input>().toEqualTypeOf<"results">();
-  expectTypeOf<keyof Row>().toEqualTypeOf<"prospects" | "leads" | "conflicts" | "unresolved">();
-  expectTypeOf<keyof Row["prospects"][number]>().toEqualTypeOf<"item">();
-  expectTypeOf<keyof Row["leads"][number]>().toEqualTypeOf<"item">();
-  expectTypeOf<keyof Row["conflicts"][number]>().toEqualTypeOf<"item">();
-  expectTypeOf<keyof Row["unresolved"][number]["alternatives"][number]>().toEqualTypeOf<"item">();
-  expectTypeOf<Parameters<typeof mentionedItems>>().toEqualTypeOf<[Input]>();
+test("the reference lookup only sees titles, preserves ambiguity and respects word boundaries", () => {
+  type Row = Parameters<typeof indexTitles>[0][number];
+  expectTypeOf<keyof Row>().toEqualTypeOf<"id" | "title">();
+  const find = indexTitles([{ id: "one", title: "Düne.1080p" }, { id: "two", title: "Dune Messiah" },
+    { id: "three", title: "Sandunes" }]);
+  expectTypeOf<Parameters<typeof find>>().toEqualTypeOf<[readonly string[]]>();
+  expect(find(["Dune", "DÜNE"]).sort()).toEqual(["one", "two"]);
+  expect(find(["Alias", "Dune Messiah"])).toEqual(["two"]);
+  expect(find(["", "Unknown"])).toEqual([]);
 });
 
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {

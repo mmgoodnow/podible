@@ -1,5 +1,5 @@
 import { apply } from "@podible/engine/step";
-import type { Admission, Decision, Demand, Event, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
+import type { Admission, Decision, Demand, Event, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import type { ReleaseOffer } from "../../media/release-offer";
@@ -38,14 +38,21 @@ function initial(id:string, setup:Setup):Slice {
 
 // Reconstruct the bounded working set. No reader, provider or historical
 // policy decision is re-executed when a worker takes over the operation.
-export function restore(id:string, rows:Row[]) {
-  const setup:Setup = JSON.parse(rows[0].facts!);
-  let state = initial(id,setup);
-  let discovery:Discovery = {offers:[],listings:[],admissions:[],devices:[]};
-  const descriptors = new Map<string,Uint8Array>();
+export type Session = {
+  setup:Setup; discovery:Discovery; descriptors:Map<string,Uint8Array>;
+  state:Slice; last:Decision|undefined; turn:number; input:Input;
+};
+export function restore(id:string, rows:Row[], prior?:Session): Session {
+  if (prior && !rows.length) return prior;
+  const start = prior ? prior.turn+1 : 0;
+  const setup:Setup = prior?.setup ?? JSON.parse(rows[0].facts!);
+  let state = prior?.state ?? initial(id,setup);
+  let discovery:Discovery = prior?.discovery ?? {offers:[],listings:[],admissions:[],devices:[]};
+  const descriptors = prior?.descriptors ?? new Map<string,Uint8Array>();
   let last:Decision|undefined;
-  for (const [turn,row] of rows.entries()) {
-    if (row.turn!==turn || (!row.decision && turn!==rows.length-1)) throw Error("Incomplete engine journal");
+  for (const [index,row] of rows.entries()) {
+    const turn=start+index;
+    if (row.turn!==turn || (!row.decision && index!==rows.length-1)) throw Error("Incomplete engine journal");
     const event:Event = JSON.parse(row.event);
     const result = event.kind === "receipt" ? event.receipt.result : undefined;
     if (event.kind==="batch" || result?.kind==="discovery") {
@@ -68,7 +75,6 @@ export function restore(id:string, rows:Row[]) {
     last = row.decision ? JSON.parse(row.decision) : undefined;
     if (last) state=apply(state,last);
   }
-  const {turn,at,event}=rows.at(-1)!;
-  return {setup,discovery,descriptors,state,last,turn,input:{id:id+":"+turn,at,event:JSON.parse(event) as Event}};
+  const {turn,at,event,event_id}=rows.at(-1)!;
+  return {setup,discovery,descriptors,state,last,turn,input:{id:event_id,at,event:JSON.parse(event) as Event}};
 }
-export type Session = ReturnType<typeof restore>;

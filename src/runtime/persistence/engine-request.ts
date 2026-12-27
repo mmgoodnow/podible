@@ -1,11 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { sql, typedAll, typedGet } from "@podible/database";
+import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
 import { assertVersionMembership, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
 import type { Change, Demand, File, SequenceExtent, Version } from "@podible/engine/values/engine";
+import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
 import { fingerprint } from "@podible/lifecycle/rankings";
@@ -64,13 +65,25 @@ export function fileIdentity(file: File, at = file.pathRef) {
 // the same proof that gates publication. An old or damaged publication is
 // explicitly unknown, never evidence that the item has no current copy.
 export function readActive(db: Database, item: string): Version | undefined | "unverified" {
+  return inspectActive(db, item);
+}
+
+// A missing projection cannot prove availability. For an additive repair,
+// verify the selected object against the same publication proof, requiring
+// the exact original destination and the absence of a competing link.
+type MissingView = { object: string; link: string };
+export function readViewSource(db: Database, item: string, expected: MissingView) {
+  return inspectActive(db, item, expected);
+}
+
+function inspectActive(db: Database, item: string, expected?: MissingView): Version | undefined | "unverified" {
   const row = typedGet(db, sql<Pick<Row, "active" | "publisher" | "item" | "format">>`
     SELECT p.version_id AS active, p.publisher_id AS publisher, i.id AS item, i.format
     FROM lifecycle_items i JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
     WHERE i.id=${item}`);
   if (!row) return;
   try {
-    return activeVersion(db, row, []);
+    return activeVersion(db, row, [], expected);
   } catch (error) {
     // SQL failures must abort the transaction, not turn a failed read into
     // an ignored release. Unavailable files and invalid proof are inconclusive.
@@ -82,7 +95,8 @@ export function readActive(db: Database, item: string): Version | undefined | "u
 // An existing selection needs its original staged reading, the activation
 // that used it and the matching, still present destination. A legacy row
 // alone cannot supply an engine version, its quality or a replacement grant.
-function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "item" | "format">, retained: Retained[]): Version {
+function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "item" | "format">,
+  retained: Retained[], expected?: MissingView): Version {
   if (!row.active || !row.publisher) throw Error("Unsupported existing publication");
   assertVersionMembership(db, row.active);
   const changes = typedAll(db, sql<{ change: string }>`
@@ -102,6 +116,7 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   if (proof.id !== publication.publication.id) throw Error("Publication receipt changed");
   const active: Version = { ...staged.version, status: "active" };
   if (row.format === "audio" || row.format === "ebook") {
+    if (expected) throw Error("Expected a video publication");
     const files = typedAll(db, sql<Origin & { path: string; source: string; size: number; offer: string }>`
       SELECT c.path, k.source_path AS source, c.size_bytes AS size, t.offer_key AS offer, t.native_id AS native,
         s.acquisition_id AS acquisition, o.transfer_id AS transfer, o.release_id AS release
@@ -140,7 +155,9 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   const { object, link, id } = proof.output;
   if (files.length !== 1 || !file || row.active !== row.format + ":" + id ||
       files[0]!.file !== "managed:" + fingerprint([file.id, file.revision]) ||
-      files[0]!.size !== file.bytes || files[0]!.path !== path.basename(object) || realpathSync(link) !== object ||
+      files[0]!.size !== file.bytes || files[0]!.path !== path.basename(object) ||
+      (expected ? expected.link !== link || expected.object !== object || !!lstatSync(link, { throwIfNoEntry: false })
+        : realpathSync(link) !== object) ||
       proof.evidence !== fingerprint([action.version, row.item, publication.publication.bindings, [fileIdentity(file, object)]]))
     throw Error("Existing video destination changed");
   return active;
@@ -185,6 +202,24 @@ export function readRequest(db: Database, jobId: number) {
     publisher: claims[0]!.publisher, ...projectCatalog(db, work, stored, ids) };
 }
 
+// A matching alias is still a possible reference. Tell the reader which
+// names are shared without loading other films, their requests or versions.
+function ambiguousMovieNames(db:Database, movie:{id:number;year:number|null}, names:readonly string[]) {
+  const normalize=(name:string)=>titleTerms(name).join(" ");
+  const keys=names.map(normalize);
+  const pending=new Set(keys);
+  const others=typedIterate(db,sql<{title:string;original:string|null}>`
+    SELECT metadata_json->>'$.title' AS title,metadata_json->>'$.originalTitle' AS original
+    FROM movies WHERE id<>${movie.id}
+      AND (${movie.year} IS NULL OR metadata_json->>'$.year' IS NULL OR metadata_json->>'$.year'=${movie.year})`);
+  for (const {title,original} of others) {
+    pending.delete(normalize(title));
+    if (original) pending.delete(normalize(original));
+    if (!pending.size) break;
+  }
+  return names.filter((_,index)=>!pending.has(keys[index]!));
+}
+
 // Feed discovery and acquisitions interpret the same names, item numbers and
 // eligibility dates. Only readRequest above can confer authority to act.
 export function projectCatalog(db: Database, work: string, stored: string, ids: string[]) {
@@ -221,11 +256,12 @@ export function projectCatalog(db: Database, work: string, stored: string, ids: 
     if (n?.season == null || n.episode == null) return [];
     return [{ label: "S" + String(n.season).padStart(2, "0") + "E" + String(n.episode).padStart(2, "0"), subject: ep.key }];
   }) ?? [];
-  const revision = fingerprint([work, names, properties, subjects, items, rows]);
+  const ambiguousNames = movie ? ambiguousMovieNames(db,movie,names) : [];
+  const revision = fingerprint([work, names, properties, subjects, items, rows, ...ambiguousNames]);
   const source = { provider: "catalog", revision };
   const catalog: Catalog = {
     work, revision, subjects, items,
-    groups: [{ id: work, source, names, subjects: required(subjects.map(s => s.id)), scope: "work", properties }],
+    groups: [{ id: work, source, names, ...(ambiguousNames.length && { ambiguousNames }), subjects: required(subjects.map(s => s.id)), scope: "work", properties }],
     numbers: tv ? [{ id: "tvdb:aired", source, group: work, scheme: "aired", rows }] : [],
     searches: [{ id: work + ":" + format, group: work, subjects: items.map(i => i.subject), text: title }],
   };

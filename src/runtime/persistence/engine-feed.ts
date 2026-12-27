@@ -1,40 +1,29 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll } from "@podible/database";
 import type { LibraryFormat } from "@podible/application/formats";
-import { step } from "@podible/engine/step";
-import type { FeedInput, FeedState } from "@podible/engine/values/engine";
-import type { Listing } from "@podible/engine/values/evidence";
+import { emptySlice } from "@podible/engine/step";
+import type { BatchIndex, Decision, Event, Facts, Intent, Receipt, Slice } from "@podible/engine/values/engine";
+import type { Catalog } from "@podible/engine/values/evidence";
 import type { Registration } from "@podible/engine/values/family";
-import { assignFeed, recordFeedDecision } from "@podible/lifecycle/engine-journal";
+import { assignFeed, indexTerms, type Commit } from "@podible/lifecycle/engine-journal";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { JobStore } from "../../db/job-store";
-import { AUTOBRR_ID_PREFIX } from "../../media/autobrr";
-import { releaseOfferFromResult } from "../../media/release-offer";
-import { feedOrigin, listing, type FeedOffer } from "../../media/lifecycle-listings";
+import type { FeedOffer } from "../../media/lifecycle-listings";
 import { defaultPolicy } from "../../media/lifecycle-policy";
-import { mentionedItems } from "../../media/lifecycle-matching";
-import { releaseInbox } from "./transfers";
+import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
+import { arrival, describe, offers, type Offer } from "./engine-intake";
 import { projectCatalog, readActive } from "./engine-request";
-import { scopes } from "./engine-feed-targets";
-import { openOwners, reserveFeed } from "./engine-feed-storage";
+import { aliases, scopes, type Claim } from "./engine-feed-targets";
+import { openOwners, projectAssignments } from "./engine-feed-storage";
 import { signalFeed } from "./engine-feed-signal";
+import { decide } from "./engine-decision";
+import { cachedReading } from "./engine-readings";
 
 export { wantedFormats } from "./engine-feed-targets";
-
 export type { FeedOffer } from "../../media/lifecycle-listings";
 
-function feedOffers(db: Database, ids: number[], format?: LibraryFormat): FeedOffer[] {
-  const entries = releaseInbox(db).entries(ids);
-  if (entries.length !== ids.length || entries.some(e => format && format !== e.result.mediaType))
-    throw Error("Missing or mismatched feed entries");
-  return entries.map(({ id, result, feed_id, first_seen_at }) => ({
-    ...releaseOfferFromResult(result), inboxId: id, endpoint: feed_id, firstSeenAt: first_seen_at,
-    via: feed_id.startsWith(AUTOBRR_ID_PREFIX) ? "push" : "rss",
-  }));
-}
-
-// An assignment remains pending until the owning job has durably saved the
-// exact input. A crash between reading the inbox and committing cannot lose it.
+// An assignment remains pending until the owning worker has durably saved
+// the exact input. A crash before committing cannot lose the observation.
 function pendingIds(db: Database, jobId: number, generation: number) {
   const pending = typedAll(db, sql<{ id: number }>`
     SELECT d.release_id AS id FROM lifecycle_engine_deliveries d
@@ -47,80 +36,140 @@ function pendingIds(db: Database, jobId: number, generation: number) {
 }
 
 export function pendingFeed(db: Database, jobId: number, generation: number) {
-  return feedOffers(db, pendingIds(db, jobId, generation));
+  return offers(db,pendingIds(db,jobId,generation));
 }
 
-function batch(offers: FeedOffer[]): [Listing, ...Listing[]] {
-  const rows = offers.map(offer => listing(offer, [feedOrigin(offer)]));
-  if (!rows.length) throw Error("Empty discovery batch");
-  return [rows[0]!, ...rows.slice(1)];
+// A new request can identify an earlier page without re-polling the indexer.
+// Intersect all alias terms before reading payloads. Check token boundaries
+// again on the complete title, then give the reader the original neighbors.
+export function retainedFeed(db: Database, catalog: Catalog, source: string, limit:number): FeedOffer[] {
+  const names=catalog.groups.flatMap(g=>g.names);
+  const aliases=names.map(name=>[...new Set(titleTerms(name))]).filter(terms=>terms.length);
+  if (!aliases.length) return [];
+  const rows=typedAll(db,sql<{id:number;page:string}>`
+    WITH candidates AS (
+      SELECT t.release_id AS id,t.page FROM json_each(${JSON.stringify(aliases)}) a
+      JOIN json_each(a.value) term JOIN lifecycle_engine_terms t ON t.term=term.value AND t.media=${source}
+      GROUP BY t.release_id,t.page,a.key HAVING count(*)=json_array_length(a.value)
+    )
+    SELECT DISTINCT id,page FROM candidates ORDER BY id DESC LIMIT ${limit}`);
+  if (!rows.length) return [];
+  const candidates=offers(db,rows.map(r=>r.id));
+  const linked=new Set(indexTitles(candidates.map(o=>({id:o.key,title:o.title})))(names));
+  const matches=candidates.filter(o=>linked.has(o.key));
+  if (!matches.length || matches.length===limit) return matches;
+  // Fill only spare capacity, and only with neighbors that shared an
+  // original source page and format. Never displace a direct reference.
+  const selected=new Set(matches.map(o=>o.inboxId));
+  const pages=rows.filter(r=>selected.has(r.id)).map(r=>r.page);
+  const adjacent=typedAll(db,sql<{id:number}>`
+    SELECT DISTINCT release_id AS id FROM lifecycle_engine_terms
+    WHERE media=${source} AND page IN (SELECT value FROM json_each(${JSON.stringify(pages)}))
+    AND release_id NOT IN (SELECT value FROM json_each(${JSON.stringify([...selected])}))
+    ORDER BY release_id DESC LIMIT ${limit-selected.size}`);
+  return [...matches,...offers(db,adjacent.map(r=>r.id))].sort((a,b)=>a.inboxId-b.inboxId);
 }
 
-function* targets(db: Database, registration: Registration, media: LibraryFormat,
-  listings: [Listing, ...Listing[]], batchId: string) {
-  const revision = fingerprint(listings);
-  for (const [target, claims] of scopes(db, media)) {
-    const { catalog, format } = projectCatalog(db, claims[0]!.work, media, claims.map(c => c.item));
-    if (registration.format !== format) throw Error("Mismatched feed reader");
-    const reading = registration.reader.readListings({
-      catalog, listings,
-      key: { work: catalog.work, catalog: catalog.revision, format, reader: registration.readerVersion,
-        schema: registration.schema, kind: "listings", batch: batchId, revision },
-    });
-    const mentioned = mentionedItems(reading);
-    const matches = claims.filter(c => mentioned.has(c.item));
-    if (matches.length) yield { target, matches, catalog, reading };
-  }
+function receipt(intent:Intent,result:Receipt["result"],at:string): Event {
+  return {kind:"receipt",receipt:{intent:intent.id,at,result}};
 }
 
-// An identity match can wake the dispatcher while another page is pending.
-// Whether to acquire anything is decided under the delivery transaction.
-export function interested(db: Database, registration: Registration, media: LibraryFormat,
-  listings: [Listing, ...Listing[]]) {
-  return !targets(db, registration, media, listings, "feed:pending").next().done;
-}
-
-export function routeFeed(db: Database, jobs: JobStore, registration: Registration,
-  media: LibraryFormat, sourceJobId: number, ids: number[]) {
-  if (!db.inTransaction) throw Error("Feed admission requires a fenced transaction");
-  const listings = batch(feedOffers(db, ids, media));
-  let retry = false;
-  for (const { target, matches, catalog, reading } of targets(db, registration, media, listings, "feed:" + sourceJobId)) {
-    const requested = new Set(matches.map(c => c.item));
-    const owners = openOwners(db, [...requested], sourceJobId);
-    const items = catalog.items.filter(i => requested.has(i.id));
-    const policy = defaultPolicy({ ...catalog, items }, registration);
-    const counts = new Map<number, number>();
-    function count(job: number, generation: number) {
-      if (!counts.has(job)) {
-        const pending = pendingIds(db, job, generation);
-        counts.set(job, new Set([...pending, ...ids]).size);
-      }
-      return counts.get(job)!;
+type Group = ReturnType<typeof describe> & {media:LibraryFormat; ids:number[]; works:Map<string,string[]>};
+function lookup(db:Database, rows:Offer[]) {
+  const groups:Group[]=[];
+  for (const media of new Set(rows.map(o=>o.media))) {
+    const members=rows.filter(o=>o.media===media);
+    const description=describe(members);
+    const find=indexTitles(description.listings);
+    const works=new Map<string,string[]>();
+    for (const {work,names} of aliases(db,media)) {
+      const ids=find(names);
+      if (ids.length) works.set(work,ids);
     }
-    const state: FeedState = {
-      catalog: { work: catalog.work, revision: catalog.revision, fields: registration.fields, items, queries: [] },
-      policy,
-      items: matches.map(({ item }) => ({
-        item, active: readActive(db, item) ?? null,
-        owners: owners.filter(o => o.item === item).map(o => ({
-          job: o.job, busy: !!o.busy, delivered: !!o.delivered, pendingAfterDelivery: count(o.job, o.generation),
-        })),
-      })),
-    };
-    const input: FeedInput = {
-      id: reading.key.input.batch + ":" + target, at: new Date().toISOString(), event: { kind: "consider", reading },
-    };
-    const decision = step(state, input);
-    if (decision.changes.some(c => c.kind === "retry")) retry = true;
-    const selected = new Set(decision.changes.flatMap(c => c.kind === "open" || c.kind === "deliver" ? [c.item] : []));
-    const assigned = matches.filter(c => selected.has(c.item));
-    const recipients = recordFeedDecision(db, sourceJobId, String(target), state, input, decision,
-      commit => reserveFeed(db, jobs, media, target, assigned, commit));
-    for (const { acquisition } of recipients) {
-      assignFeed(db, acquisition.jobId, sourceJobId, ids);
-      signalFeed(db, acquisition.jobId);
+    groups.push({...description,media,ids:members.map(o=>o.inboxId),works});
+  }
+  return groups;
+}
+
+// Each accepted page reaches the reducer before any catalog, request or
+// quality lookup. A missing association is still a first-class observation.
+export function routeFeed(db: Database, jobs: JobStore, registrationFor: (format:string)=>Registration,
+  sourceJobId: number, ids: number[]) {
+  if (!db.inTransaction) throw Error("Unfenced discovery");
+  const {rows,input}=arrival(db,ids);
+  const {at,event:{page}}=input;
+  const origin={sourceJobId};
+  const state=emptySlice([{scope:"batch",id:page.id,revision:page.revision}]);
+  let observed:Facts|undefined;
+  const attempted=decide(db,state,input,(_,next)=>{
+    observed=next;
+    for (const row of rows) indexTerms(db,page.id,row.media,row.inboxId,titleTerms(row.title));
+  },origin);
+  const intent=attempted.effects[0];
+  if (!intent || intent.action.kind!=="lookup" || intent.action.page!==page.id) return false;
+  const groups=lookup(db,rows);
+  if (observed) {
+    const matches=groups.flatMap(g=>[...g.works].map(([work,listings])=>({work,listings})));
+    decide(db,observed,{id:page.id+":lookup",at,event:receipt(intent,{kind:"references",page:page.id,matches},at)},undefined,origin);
+  }
+  let retry=false;
+  for (const group of groups) {
+    if (!group.works.size) continue;
+    const registration=registrationFor(group.media==="audio"?"audiobook":group.media);
+    for (const [target,claims] of scopes(db,group.media,[...group.works.keys()])) {
+      const decision=readGroup(db,jobs,registration,group,sourceJobId,target,claims);
+      if (decision.reasons.some(r=>r.reason==="busy" || r.reason==="capacity")) retry=true;
     }
   }
   return retry;
+}
+
+function readGroup(db: Database, jobs: JobStore, registration: Registration, group: Group,
+  sourceJobId:number, target:number, claims:Claim[]) {
+  const {media,ids,listings,revision,index}=group;
+  const itemIds=claims.map(c=>c.item);
+  const {catalog,format}=projectCatalog(db,claims[0]!.work,media,itemIds);
+  if (registration.format!==format) throw Error("Mismatched feed reader");
+  const owners=openOwners(db,itemIds,sourceJobId);
+  const current=claims.map(c=>readActive(db,c.item));
+  const at=new Date().toISOString();
+  const state:Slice={
+    ...emptySlice([{scope:"catalog",id:catalog.work,revision:catalog.revision},
+      {scope:"owners",id:catalog.work,revision:fingerprint(owners)}]),
+    catalog:{work:catalog.work,revision:catalog.revision,fields:registration.fields,items:catalog.items,queries:[]},
+    policy:defaultPolicy(catalog,registration),
+    demands:claims.flatMap(c=>c.demand && c.created && c.source ? [{
+      id:JSON.stringify([c.demand,c.item]),actor:c.actor===null?c.demand:String(c.actor),item:c.item,
+      generation:Date.parse(c.created),source:c.source,purpose:"library" as const,state:"wanted" as const,
+    }] : []),
+    versions:current.flatMap(v=>v && v!=="unverified"?[v]:[]),
+    claims:claims.map(({item},i)=>({
+      item,...(current[i]==="unverified" && {active:"unverified" as const}),
+      owners:owners.filter(o=>o.item===item).map(o=>({
+        owner:o.owner,busy:!!o.busy,delivered:!!o.delivered,
+        pendingAfterDelivery:new Set([...pendingIds(db,o.job,o.generation),...ids]).size,
+      })),
+    })),
+  };
+  const key:BatchIndex["key"]={work:catalog.work,catalog:catalog.revision,format,reader:registration.readerVersion,
+    schema:registration.schema,kind:"listings",batch:"feed:"+revision,revision};
+  const origin={sourceJobId,target:String(target)};
+  function project(decision: Decision,_next: Facts,commit:Commit) {
+    const assigned=new Set(decision.changes.flatMap(c=>c.kind==="assign"?[c.item]:[]));
+    if (!assigned.size) return;
+    const recipients=projectAssignments(db,jobs,media,target,claims.filter(c=>assigned.has(c.item)),commit);
+    for (const {acquisition} of recipients) {
+      assignFeed(db,acquisition.jobId,commit,ids);
+      signalFeed(db,acquisition.jobId);
+    }
+  }
+  const reading=cachedReading(db,key);
+  const event:Event={kind:"batch",input:{key,listings:index},...(reading && {reading})};
+  let next:Facts=state;
+  const decision=decide(db,state,{id:crypto.randomUUID(),at,event},(d,s,c)=>{next=s;project(d,s,c);},origin);
+  const instruction=decision.effects[0];
+  if (!instruction) return decision;
+  if (instruction.action.kind!=="read-listings" || fingerprint(instruction.action.key)!==fingerprint(key)) throw Error("Unexpected discovery action");
+  const value=registration.reader.readListings({catalog,listings,key});
+  return decide(db,next,{id:crypto.randomUUID(),at,event:receipt(instruction,{kind:"listings-read",value},at)},project,origin);
 }

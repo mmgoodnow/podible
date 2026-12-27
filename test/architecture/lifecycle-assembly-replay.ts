@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import type { Database } from "bun:sqlite";
 import type { journal } from "@podible/lifecycle/engine-journal";
-import type { FeedDecision, FeedInput, FeedState } from "@podible/engine/values/engine";
+import type { Decision, Event, Facts, Input } from "@podible/engine/values/engine";
 import { assertData } from "../../scripts/stage-0b/architecture/observations";
 
 type Key = { jobId: number; generation: number };
 type Journey = Key & { rows: ReturnType<ReturnType<typeof journal>["read"]> };
-type FeedRow = { id: number; state: string; input: string; decision: string };
-type ReplayInput = { journeys: Journey[]; feedRows: FeedRow[]; reverseFeedProfiles: boolean };
-type Summary = { process: number; feed: { id: number; original: FeedDecision; reversed?: FeedDecision }[]; journals: (Key & {
+type LibraryRow = { id: number; state: string; event_id: string; at: string; event: string; decision: string };
+type ReplayInput = { journeys: Journey[]; libraryRows: LibraryRow[]; reverseFeedProfiles: boolean };
+type Summary = { process: number; library: { id: number; original: Decision; reversed?: Decision }[]; journals: (Key & {
   format: string; turns: number; replayed: number; listingsRead: number;
   adds: number; activated: string[]; remainingItems: readonly string[]; delivered: number; phase: "waiting" | "satisfied";
 })[] };
@@ -16,16 +16,23 @@ type Summary = { process: number; feed: { id: number; original: FeedDecision; re
 export async function assertAssemblyReplay(db: Database, reverseFeedProfiles = false): Promise<Summary> {
   const { journal } = await import("@podible/lifecycle/engine-journal");
   const keys = db.query<Key, []>(`SELECT DISTINCT job_id AS jobId, generation
-    FROM lifecycle_engine_events ORDER BY job_id, generation`).all();
-  assert(keys.length, "No committed lifecycle journals");
+    FROM lifecycle_engine_events WHERE job_id IS NOT NULL ORDER BY job_id, generation`).all();
   const journeys: Journey[] = keys.map(key => {
     const rows = journal(db, key.jobId, key.generation).read();
     assert(rows.every((r, i) => r.turn === i && r.decision), "Incomplete lifecycle journal");
     return { ...key, rows: rows.map(row => ({ ...row, metainfo: null })) };
   });
-  const feedRows = db.query<FeedRow, []>("SELECT id,state,input,decision FROM lifecycle_engine_feed_decisions ORDER BY id").all();
+  // Decision history is independent of the executor. Exercise every entry,
+  // including a library that has never opened an acquisition.
+  const libraryRows = db.query<LibraryRow, []>(`SELECT id,state,event_id,at,event,decision
+    FROM lifecycle_engine_events WHERE job_id IS NULL ORDER BY id`).all();
+  assert(keys.length || libraryRows.length, "No committed lifecycle history");
+  const total = db.query<{ rows: number; ids: number }, []>(`SELECT COUNT(*) AS rows,
+    COUNT(DISTINCT event_id) AS ids FROM lifecycle_engine_events`).get()!;
+  assert.equal(total.ids, total.rows, "Missing or reused event identity");
+  assert.equal(total.rows, libraryRows.length + journeys.reduce((n, j) => n + j.rows.length, 0));
   const child = Bun.spawn([process.execPath, import.meta.path], {
-    stdin: new Blob([JSON.stringify({ journeys, feedRows, reverseFeedProfiles } satisfies ReplayInput)]),
+    stdin: new Blob([JSON.stringify({ journeys, libraryRows, reverseFeedProfiles } satisfies ReplayInput)]),
     stdout: "pipe", stderr: "pipe", timeout: 20_000,
   });
   const [code, out, error] = await Promise.all([
@@ -36,7 +43,7 @@ export async function assertAssemblyReplay(db: Database, reverseFeedProfiles = f
   assert.equal(summary.process, child.pid);
   assert.notEqual(summary.process, process.pid);
   assert.deepEqual(summary.journals.map(({ jobId, generation }) => ({ jobId, generation })), keys);
-  assert.deepEqual(summary.feed.map(({ id }) => id), feedRows.map(({ id }) => id));
+  assert.deepEqual(summary.library.map(({ id }) => id), libraryRows.map(({ id }) => id));
   return summary;
 }
 
@@ -54,25 +61,39 @@ if (import.meta.main) {
   } });
   Object.defineProperty(globalThis, "fetch", { value: () => fail("fetch") });
   const { restore } = await import("../../src/worker/lifecycle/session");
-  const { step } = await import("@podible/engine/step");
-  const { journeys, feedRows, reverseFeedProfiles }: ReplayInput = JSON.parse(await Bun.stdin.text());
-  const summary: Summary = { process: process.pid, journals: [], feed: [] };
-  // Rejected evidence has no acquisition journal. Replay its own committed
-  // observation, then change just the tiers using the exact same reading.
-  for (const row of feedRows) {
-    const state: FeedState = JSON.parse(row.state);
-    const input: FeedInput = JSON.parse(row.input);
-    assert.equal(input.event.kind, "consider");
+  const { step, apply } = await import("@podible/engine/step");
+  const { journeys, libraryRows, reverseFeedProfiles }: ReplayInput = JSON.parse(await Bun.stdin.text());
+  const summary: Summary = { process: process.pid, journals: [], library: [] };
+  // Replay each stored observation with the same reducer. A receipt must
+  // see exactly the state computed here, not a rewritten expected answer.
+  const expecting = new Map<string, Facts>();
+  for (const row of libraryRows) {
+    const state: Facts = JSON.parse(row.state);
+    const event: Event = JSON.parse(row.event);
+    const input: Input = { id: row.event_id, at: row.at, event };
+    assert(state && input.id && row.decision, "Incomplete library event");
+    if (event.kind === "receipt") {
+      const expected = expecting.get(event.receipt.intent);
+      assert(expected, "No committed instruction for " + event.receipt.intent);
+      assert.deepEqual(state, expected, "Persisted facts differed before " + input.id);
+      expecting.delete(event.receipt.intent);
+    }
     const original = step(state, input);
     assertData(original);
-    assert.deepEqual(original, JSON.parse(row.decision), "Feed replay diverged at " + row.id);
-    const reversed = reverseFeedProfiles ? step({ ...state, policy: { ...state.policy,
+    assert.deepEqual(original, JSON.parse(row.decision), "Library replay diverged at " + input.id);
+    const next = apply(state, original);
+    for (const effect of original.effects) {
+      assert(!expecting.has(effect.id), "Instruction identity reused");
+      expecting.set(effect.id, next);
+    }
+    const reversed = reverseFeedProfiles && state.policy ? step({ ...state, policy: { ...state.policy,
       profiles: state.policy.profiles.map(({ item, profile }) => ({
         item, profile: { ...profile, tiers: [...profile.tiers].reverse() },
       })),
     } }, input) : undefined;
-    summary.feed.push({ id: row.id, original, reversed });
+    summary.library.push({ id: row.id, original, reversed });
   }
+  assert.equal(expecting.size, 0, "A library instruction did not finish");
   for (const { jobId, generation, rows } of journeys) {
     const id = jobId + ":" + generation;
     const replayed: Journey["rows"] = [];
@@ -82,9 +103,11 @@ if (import.meta.main) {
     // decisions are used only for comparison and never fed back to restore.
     for (const row of rows) {
       const { state, input } = restore(id, [...replayed, { ...row, decision: null }]);
+      assert.equal(input.id, row.event_id, "Restore lost the persisted event ID");
+      if (input.event.kind === "batch" && input.event.reading) listingsRead++;
       if (input.event.kind === "receipt") {
         const { result } = input.event.receipt;
-        if (result.kind === "listings-read") listingsRead++;
+        if (result.kind === "listings-read" || (result.kind === "discovery" && result.reading)) listingsRead++;
         if (result.kind === "delivered") delivered++;
       }
       const actual = step(state, input);

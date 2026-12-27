@@ -75,6 +75,17 @@ export function bestClaim<T extends Prospect | Bundle>(s: Evaluation, claims: re
   }).sort((a, b) => b.rank - a.rank || compareId(a.claim.id, b.claim.id))[0];
 }
 
+// The reason for opening or waking work must be a contribution the same
+// item could actually use during selection. Admission is checked separately
+// once the physical resource and placement are known.
+export function contribution(s: Slice, row: ListingReading["results"][number], item: Id) {
+  if (row.conflicts.some(c => !c.item || c.item === item)) return;
+  const choice = bestClaim(s, row.prospects, item);
+  if (!choice || s.demands.some(d => d.state === "wanted" && d.item === item && d.pin &&
+    (d.pin.kind === "release" ? d.pin.id !== row.listing : !has(choice.claim.edition, ["edition", d.pin.id])))) return;
+  return choice.claim;
+}
+
 export function fileReading(s: Slice, release: Id, stage: "declared" | "observed") {
   const files = s.fileLists.find(r => r.key.release === release && r.key.stage === stage);
   if (!files || files.key.catalog !== s.catalog.revision) return;
@@ -271,18 +282,16 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       const bytes = declared?.files.members.reduce((sum, member) => sum + member.bytes, 0) ?? listing.bytes;
       const approved = permitted(s, listing.id, bytes)?.revision === listing.source.revision;
       for (const item of items) {
-        if (row.conflicts.some(c => !c.item || c.item === item) ||
-            attempts.some(a => a.item === item && a.release === listing.id && a.phase === "rejected")) continue;
-        const choice = bestClaim(s, row.prospects, item);
-        if (!choice || s.demands.some(d => d.state === "wanted" && d.item === item && d.pin &&
-          (d.pin.kind === "release" ? d.pin.id !== listing.id : !has(choice.claim.edition, ["edition", d.pin.id])))) continue;
-        const c = choice.claim.coverage;
+        if (attempts.some(a => a.item === item && a.release === listing.id && a.phase === "rejected")) continue;
+        const claim = contribution(s, row, item);
+        if (!claim) continue;
+        const c = claim.coverage;
         if (c.kind === "parts") {
-          const seq = sequence(choice.claim, c.group, c.end, c.parts.map(p => p.position), choice.claim.id);
+          const seq = sequence(claim, c.group, c.end, c.parts.map(p => p.position), claim.id);
           if (approved) for (const p of c.parts) seq.available.add(p.position);
         }
         if (approved && !attempts.some(a => a.release === listing.id && a.phase === "checked"))
-          prospects.push(choice.claim);
+          prospects.push(claim);
       }
       if (prospects.length) offers.push({ release: listing.id, revision: listing.source.revision,
         reading, bytes: listing.bytes ?? Number.MAX_SAFE_INTEGER, prospects });

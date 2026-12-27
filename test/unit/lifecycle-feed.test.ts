@@ -49,7 +49,7 @@ function journal() {
   const entries: Entry[] = [];
   const session = ()=>restore("1:0",entries);
   const append = (event: Event, facts?: object, metainfo?: Uint8Array, time=at)=>{
-    entries.push({ turn:entries.length, at:time, event:JSON.stringify(event),
+    entries.push({ event_id:"fixture:"+entries.length, turn:entries.length, at:time, event:JSON.stringify(event),
       facts:facts ? JSON.stringify(facts) : null, metainfo:metainfo ?? null, decision:null });
   };
   function decide(): Decision {
@@ -114,7 +114,13 @@ test("a waiting acquisition reads its neighbors immediately and ambiguous arriva
   const j=journal();
   const first=await j.observe([offer(1,false)]);
   expect(first.effects[0]!.action.kind).toBe("read-listings");
-  const idle=await j.reply();
+  const fallback=(await j.reply()).effects[0]!;
+  if (fallback.action.kind!=="search") throw Error("Missing fallback search after ambiguous evidence");
+  const {endpoint,query,items}=fallback.action;
+  j.append({kind:"receipt",receipt:{intent:fallback.id,at,result:{
+    kind:"discovery",search:{endpoint,query,items,status:"empty"},batches:[],
+  }}},{offers:[],listings:[],admissions:[],devices:[]});
+  const idle=j.decide();
   expect(idle.effects).toEqual([]);
   expect(idle.wakes[0]!.at).toBe("2026-01-01T00:30:01.000Z");
   const owner=j.session().state.acquisitions[0]!.id;
@@ -132,7 +138,7 @@ test("a waiting acquisition reads its neighbors immediately and ambiguous arriva
   const state=j.session().state;
   expect(state.acquisitions.map(a=>a.id)).toEqual([owner]);
   expect(state.wakes).toEqual([]);
-  expect(state.intents.some(i=>i.action.kind==="search")).toBe(false);
+  expect(state.intents.filter(i=>i.action.kind==="search")).toEqual([fallback]);
   expect(restore("1:0",JSON.parse(JSON.stringify(j.entries))).state).toEqual(state);
 });
 
@@ -171,7 +177,7 @@ test("new context respects the batch bound and an older approval cannot authoriz
   const j=journal();
   j.append(fresh.event,{...setup,feed:stale});
   j.decide();
-  expect((await j.reply()).effects).toEqual([]);
+  expect((await j.reply()).effects.map(e=>e.action.kind)).toEqual(["search"]);
   expect(j.session().state.attempts).toEqual([]);
   await expect(feedObservation([offer(1),offer(2),offer(3),offer(4)],setup,undefined,boundary)).rejects.toThrow("batch size");
 });

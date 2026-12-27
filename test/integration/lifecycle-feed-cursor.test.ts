@@ -114,9 +114,13 @@ test("A scoped performance without a supported owner cannot broaden the base rec
   expect(await tick()).toBe(true);
   expect(await tick()).toBe(true);
   const item = "audio:" + id;
-  expect(db.query(`SELECT c.value->>'$.item', c.value->>'$.kind', c.value->>'$.reason'
-    FROM lifecycle_engine_feed_decisions d, json_each(d.decision,'$.changes') c ORDER BY c.key`).values())
-    .toEqual([[item, "open", "initial"], [item + ":dramatized", "remember", "ineligible"]]);
+  expect(db.query(`SELECT c.value->>'$.item', c.value->>'$.reason'
+    FROM lifecycle_engine_events d, json_each(d.decision,'$.changes') c
+    WHERE d.job_id IS NULL AND c.value->>'$.kind'='assign'`).values()).toEqual([[item,"initial"]]);
+  expect(db.query(`SELECT r.value->>'$.subject', r.value->>'$.reason'
+    FROM lifecycle_engine_events d, json_each(d.decision,'$.reasons') r
+    WHERE d.job_id IS NULL AND r.value->>'$.reason'='ineligible'`).values())
+    .toEqual([[item + ":dramatized", "ineligible"]]);
   expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE reserved=1").values()).toEqual([[item]]);
   expect(repo.jobs.listJobsByType("acquire")).toHaveLength(1);
 });

@@ -32,6 +32,8 @@ export type TitleGroup = {
   id: Id
   source: Source
   names: Some<string>
+  // Shared with another plausible catalog work. A match alone is insufficient.
+  ambiguousNames?: readonly string[]
   scope: "work" | "run" | "edition"
   subjects: Some<Id>
   properties: Terms

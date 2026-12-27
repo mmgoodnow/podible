@@ -52,28 +52,22 @@ export type Search = {
   status: "due" | "waiting" | "empty" | "answered" | "unavailable" | "disallowed"
   retryAt?: Instant
 }
-// This projection can exist before the first acquisition. It contains
-// only items with live demand that the reading may describe. The acquisition
-// step checks demand, exact versions, ownership and capacity again before I/O.
-export type FeedState = {
-  catalog: CatalogIndex
-  policy: Policy
-  items: readonly {
-    item: Id
-    active: Version | null | "unverified"
-    owners: readonly { job: number, delivered: boolean, busy: boolean, pendingAfterDelivery: number }[]
-  }[]
+// A source page can arrive before there is a known work or request.
+export type Page = { id: Id, revision: Revision, listings: BatchIndex["listings"] }
+export type Claim = {
+  item: Id
+  active?: "unverified"
+  owners: readonly { owner: Id, delivered: boolean, busy: boolean, pendingAfterDelivery: number }[]
 }
-export type FeedInput = {
-  id: Id, at: Instant, event: { kind: "consider", reading: ListingReading }
+export type Assignment = {
+  item: Id, owner?: Id, reason: "initial" | "upgrade", key: BatchKey
 }
-export type FeedChange = { item: Id } & (
-  | { kind: "open", reason: "initial" | "upgrade" }
-  | { kind: "deliver", job: number, reason: "initial" | "upgrade" }
-  | { kind: "ignore" | "remember" | "retry", reason: "stale" | "ineligible" | "not-better"
-      | "unverified" | "unresolved" | "busy" | "duplicate" | "capacity" }
-)
-export type FeedDecision = { changes: readonly FeedChange[] }
+export type ViewObservation = {
+  target: Id, revision: Revision, mount: "verified" | "unavailable"
+  content: "present" | "missing" | "unknown" | "not-selected"
+  view: "present" | "missing" | "conflict" | "unknown" | "not-selected"
+  wanted: boolean, blocked: boolean
+}
 
 export type Acquisition = {
   id: Id, revision: Revision, items: Some<Id>
@@ -155,6 +149,8 @@ export type Admission = {
 
 // Each intent requests one action. Dispatchers return observations and never pick a fallback.
 export type Action =
+  | { kind: "lookup", page: Id }
+  | { kind: "repair-view", target: Id, revision: Revision }
   | { kind: "search", endpoint: Id, query: Id, items: Some<Id> }
   | { kind: "read-listings", key: BatchKey, reply?: Revision }
   | { kind: "read-files", key: FileKey, reply?: Revision }
@@ -173,7 +169,9 @@ export type Intent = { id: Id, guards: Some<Guard>, action: Action }
 export type Receipt = {
   intent: Id, at: Instant
   result:
-    | { kind: "discovery", search: Search, batches: readonly BatchIndex[] }
+    | { kind: "references", page: Id, matches: readonly { work: Id, listings: readonly Id[] }[] }
+    | { kind: "view-repaired", target: Id, revision: Revision }
+    | { kind: "discovery", search: Search, batches: readonly BatchIndex[], reading?: ListingReading }
     | { kind: "hints", input: InputKey, model: ModelRevision, reply: Revision }
     | { kind: "listings-read", value: ListingReading }
     | { kind: "files-read", value: FileReading }
@@ -191,11 +189,14 @@ export type Wake = {
   why: "air-date" | "retry" | "assist-deadline" | "reconcile" | "transfer-poll"
      | "no-progress" | "publication-poll" | "seed-commitment" | "retention"
 }
+export type Input = { id: Id, at: Instant, event: Event }
 export type Event =
+  | { kind: "arrived", page: Page }
+  | ({ kind: "view-observed" } & ViewObservation)
   | { kind: "requested" | "withdrawn", demand: Demand }
   | { kind: "catalog", catalog: CatalogIndex }
   | { kind: "policy", policy: Policy }
-  | { kind: "batch", input: BatchIndex }
+  | { kind: "batch", input: BatchIndex, reading?: ListingReading }
   | { kind: "files", input: FileIndex }
   | { kind: "admission", admission: Admission }
   | { kind: "capacity", resource: Resource }
@@ -204,15 +205,21 @@ export type Event =
   | { kind: "receipt", receipt: Receipt }
   | { kind: "due", wake: Wake }
 export type Reason =
+  | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"
+  | "repair" | "repaired"
   | "awaiting-evidence" | "ambiguous" | "conflict" | "excluded" | "gap" | "open-end"
   | "best-effort" | "new-parts" | "complete-cover" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
   | "stale" | "unavailable" | "uncertain-effect" | "deadline" | "no-progress"
   | "unverified" | "not-better" | "defect" | "protected" | "exhausted" | "cancelled"
 
-export interface Slice {
+export interface Facts {
   guards: Some<Guard>
-  catalog: CatalogIndex
-  policy: Policy
+  catalog: CatalogIndex | null
+  policy: Policy | null
+  pages?: readonly Page[]
+  views?: readonly ViewObservation[]
+  claims?: readonly Claim[]
+  assignments?: readonly Assignment[]
   demands: readonly Demand[]
   searches: readonly Search[]
   batches: readonly BatchIndex[]
@@ -235,7 +242,16 @@ export interface Slice {
   receipts: readonly Receipt[]
   wakes: readonly Wake[]
 }
+// Existing work has a catalog and policy. Ordinary intake and local
+// observations require neither. Both use the same transition and history.
+export interface Slice extends Facts {
+  catalog: CatalogIndex
+  policy: Policy
+}
 export type Change =
+  | { kind: "save-page", page: Page }
+  | { kind: "record-view", view: ViewObservation }
+  | ({ kind: "assign" } & Assignment)
   | { kind: "set-demand", demand: Demand }
   | { kind: "set-catalog", catalog: CatalogIndex }
   | { kind: "set-policy", policy: Policy }

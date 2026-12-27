@@ -1,4 +1,4 @@
-import type { Binding, Change, Decision, Slice } from "./values/engine";
+import type { Binding, Change, Decision, Facts, Slice } from "./values/engine";
 import type { Id, InputKey } from "./values/evidence";
 
 export function inputKey(key: InputKey) {
@@ -21,8 +21,15 @@ export function sameBindings(left: readonly Binding[], right: readonly Binding[]
 }
 
 // Fold committed records only. No policy, readers or effect execution participate in replay.
-export function change(s: Slice, c: Change): Slice {
+export function change(s: Facts, c: Change): Facts {
   switch (c.kind) {
+    case "save-page": return { ...s, pages: put(s.pages ?? [], c.page, byId) };
+    case "record-view": return { ...s, views: put(s.views ?? [], c.view, v => v.target) };
+    case "assign": {
+      const { kind, ...assignment } = c;
+      return { ...s, assignments: put(s.assignments ?? [], assignment, row =>
+        JSON.stringify([row.item, inputKey(row.key)])) };
+    }
     case "set-demand": return { ...s, demands: put(s.demands, c.demand, byId) };
     case "set-catalog": return { ...s, catalog: c.catalog };
     case "set-policy": return { ...s, policy: c.policy };
@@ -62,11 +69,13 @@ export function change(s: Slice, c: Change): Slice {
   }
 }
 
-export function apply(s: Slice, decision: Decision): Slice {
+// No change can remove a catalog or policy once it has been loaded.
+type Applied<S> = S extends Slice ? Slice : Facts;
+export function apply<S extends Facts>(s: S, decision: Decision): Applied<S> {
   if (decision.guards.some(g => !s.guards.some(r =>
     g.scope === r.scope && g.id === r.id && g.revision === r.revision))) throw Error("Stale decision");
-  const next = decision.changes.reduce(change, s);
+  const next = decision.changes.reduce<Facts>(change, s);
   return { ...next,
     intents: decision.effects.reduce((rows, intent) => put(rows, intent, byId), next.intents),
-    wakes: decision.wakes.reduce((rows, wake) => put(rows, wake, byId), next.wakes) };
+    wakes: decision.wakes.reduce((rows, wake) => put(rows, wake, byId), next.wakes) } as Applied<S>;
 }

@@ -13,16 +13,16 @@ Current owners are relative to `src/worker` unless qualified. Owner names identi
 | Kind | Registered names | Current owner | Destination and obligation |
 |---|---|---|---|
 | Job | `acquire` | bindings/books, book-selection | **Remove** the book planner. Commands cover demand, upgrades, repair and publication. Keep reading and asset generation. |
-| Job | `movie_acquire` `tv_acquire` | bindings/video, video-attempt | **Remove** video selection and pack continuation. Commands use the same step across formats. Keep probes and Plex. |
+| Job | `movie_acquire` `tv_acquire` | bindings/lifecycle, lifecycle/host | **Command** to acquire the authorized items. A continuation can claim only remaining items from a committed activation with current demand. |
 | Job | `item_lifecycle` | bindings/ordered, ordered-input | **Remove** the fixture-only runner. A test family supplies declarations and readings. |
 | Job | `import` | imports, bindings/books | **Observation** of local or downloaded files. Only the engine may approve a version. |
 | Job | `torrent_reuse_backfill` | backfill-operation, bindings/discovery | **Observation** of paged historical offers. Preserve the cursor and cancellation. |
 | Job | `torrent_reuse` | bindings/ordered, src/media/seed-execution | **Command** to register matching bindings with write protection. No change to publication. |
-| Job | `movie_reconcile` `tv_reconcile` | video-maintenance | **Observation** of a missing view or pending verification. Repair in the engine. |
+| Job | `movie_reconcile` `tv_reconcile` | bindings/library, src/runtime/persistence/engine-view | **Observation** of a missing view. Recheck the exact active publication, source and mount before applying the engine's local repair. |
 | Job | `reconcile` `full_library_refresh` | maintenance, bindings/library, src/library/scanner | **Observation** of contents and drift. Remove direct import and local promotion. |
 | Job | `tv_sync` `movie_dual_write_sync` | bindings/sync | **Observation** of authoritative demand or a catalog revision. Preserve source and generation. A failed sync withdraws nothing. |
 | Job | `indexer_feed_sync` | bindings/discovery, indexer-feeds | **Observation** of individual pages. Keep cursor and gap recovery. Admit eligible episodes immediately. |
-| Job | `tv_feed_match` `movie_feed_match` `book_feed_match` | bindings/discovery, src/runtime/persistence/engine-feed | **Observation** of associated item IDs and the complete reading. The engine decides before opening or waking an acquisition. |
+| Job | `tv_feed_match` `movie_feed_match` `book_feed_match` | bindings/discovery, src/runtime/persistence/engine-feed | **Observation** of every arrival before reference lookup. Preserve unmatched rows, then read related listings and project only committed assignments. |
 | Job | `torrent_reuse_feed` | invoker, pending integration | **Remove** the independent reuse selector. The job remains unconnected pending shared reuse and conversion of outstanding work. |
 | Job | `retention_cleanup` | bindings/maintenance, src/media/retention-execution | **Command** for device-scoped eviction. Check all owners again before unlink. |
 | Job | `torrent_stewardship_collect` | bindings/maintenance, src/media/torrent-stewardship-worker | **Observation** of tracker health, seed time and custody. Decisions about removal and test cleanup go through the engine. |
@@ -80,7 +80,7 @@ The inventory groups writes by source module. `packages/lifecycle` is the defaul
 
 | Kind | Current modules | Destination and obligation |
 |---|---|---|
-| Writer | `engine-journal` | Record pre-acquisition decisions including no-ops. Save assignments under the same transaction as the reservation and fence each subsequent worker decision. |
+| Writer | `engine-journal` | Record one event ID per input, including decisions with no acquisition. The shared decision gateway commits each decision with its authorized changes and reservations. |
 | Writer | `demand` `test-demands` | Apply actor, source, item and generation changes, preserving test isolation. |
 | Writer | `attempts` `coordination` | Store attempts, owners, selections and handoffs. Remove autonomous arbitration. |
 | Writer | `contributions` `releases` `rankings` | Save evidence and reproducible comparisons, including alternatives. |

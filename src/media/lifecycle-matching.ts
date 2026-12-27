@@ -1,22 +1,29 @@
-// Item associations are the entire surface of the reader visible to matching.
-// A lead or a conflict may be relevant even when no prospect supplies the item.
-type Reference = { item: string };
-type Associations = {
-  results: readonly {
-    prospects: readonly Reference[];
-    leads: readonly Reference[];
-    unresolved: readonly { alternatives: readonly Reference[] }[];
-    conflicts: readonly { item?: string }[];
-  }[];
-};
+// Index the page once. Keep every ambiguous association. An alias is a
+// candidate for reading, never a verdict that an item is wanted or available.
+export function titleTerms(text: string) {
+  return text.normalize("NFKD").replace(/\p{M}/gu,"").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
 
-export function mentionedItems(reading: Associations): ReadonlySet<string> {
-  const items = new Set<string>();
-  for (const row of reading.results) {
-    for (const candidate of row.prospects) items.add(candidate.item);
-    for (const lead of row.leads) items.add(lead.item);
-    for (const issue of row.unresolved) for (const alternative of issue.alternatives) items.add(alternative.item);
-    for (const conflict of row.conflicts) if (conflict.item) items.add(conflict.item);
+export function indexTitles(rows: readonly {id:string; title:string}[]) {
+  const index=new Map<string, {id:string; text:string}[]>();
+  for (const {id,title} of rows) {
+    const terms=titleTerms(title);
+    const entry={id,text:" "+terms.join(" ")+" "};
+    for (const term of new Set(terms)) {
+      const set=index.get(term) ?? [];
+      set.push(entry);
+      index.set(term,set);
+    }
   }
-  return items;
+  return (names: readonly string[]) => {
+    const related=new Set<string>();
+    for (const name of names) {
+      const terms=titleTerms(name);
+      if (!terms.length) continue;
+      const candidates=terms.map(t=>index.get(t) ?? []).sort((a,b)=>a.length-b.length)[0]!;
+      for (const {id,text} of candidates)
+        if (text.includes(" "+terms.join(" ")+" ")) related.add(id);
+    }
+    return [...related];
+  };
 }

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
+import { reconcileViews } from "../../runtime/persistence/engine-view";
 import { assets as bookAssets, bookReleases, catalog as bookCatalog, chapters as chapterStore } from "../../runtime/persistence/books";
 import path from "node:path";
 import type { AppSettings } from "@podible/application/settings-schema";
@@ -189,7 +190,18 @@ function chapters(db: Database, jobs: JobStore, providers: Providers, turn: Turn
 }
 
 export function bindings(db: Database, providers: Providers) {
+  function viewScan<K extends "movie_reconcile" | "tv_reconcile">(kind: K, family: "movie" | "tv") {
+    return bind(kind, async ({ observe }: { observe(): Promise<void> }) => {
+      await observe();
+      return "done" as const;
+    }, turn => ({
+      dependencies: { observe: () => reconcileViews(db, family, providers.getSettings(), turn.active) },
+      input: undefined,
+    }));
+  }
   return [
+    viewScan("movie_reconcile", "movie"),
+    viewScan("tv_reconcile", "tv"),
     bind("reconcile", processReconcileJob, (turn, jobs) => {
       const books = bookCatalog(db, jobs), files = bookAssets(db, jobs);
       const libraryRoot = providers.getSettings().libraryRoot;

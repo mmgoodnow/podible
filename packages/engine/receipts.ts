@@ -1,8 +1,34 @@
 import { inputKey, sameBindings } from "./apply";
-import type { Action, Change, Event, Receipt, Slice } from "./values/engine";
+import type { Action, BatchIndex, Change, Event, Facts, Receipt } from "./values/engine";
+import type { ListingReading } from "./values/evidence";
+
+// The delivery stamp can change when the same evidence reaches a different
+// owner. Every content and interpretation revision must still match.
+export function matchesBatch(input: BatchIndex, reading: ListingReading) {
+  return reading.key.assistance.kind === "off" &&
+    inputKey({ ...reading.key.input, batch: input.key.batch }) === inputKey(input.key) &&
+    matchesRows(input, reading);
+}
+
+function matchesRows(input: BatchIndex, reading: ListingReading) {
+  const ids = new Set(reading.results.map(r => r.listing));
+  return ids.size === reading.results.length && ids.size === input.listings.length &&
+    input.listings.every(row => ids.delete(row.id));
+}
+
+export function reuseReading(batches: readonly BatchIndex[], reading: ListingReading): Change {
+  const batch = batches.find(b => matchesBatch(b, reading));
+  if (!batch) throw Error("Cached reading does not match the evidence");
+  return { kind: "save-reading", reading: { ...reading, key: { ...reading.key, input: batch.key } } };
+}
 
 export function observation(event: Exclude<Event, { kind: "receipt" }>): Change {
   switch (event.kind) {
+    case "arrived": return { kind: "save-page", page: event.page };
+    case "view-observed": {
+      const { kind, ...view } = event;
+      return { kind: "record-view", view };
+    }
     case "requested":
     case "withdrawn": return { kind: "set-demand", demand: event.demand };
     case "catalog": return { kind: "set-catalog", catalog: event.catalog };
@@ -17,8 +43,22 @@ export function observation(event: Exclude<Event, { kind: "receipt" }>): Change 
   }
 }
 
-export function receiptChanges(s: Slice, action: Action, result: Receipt["result"]): Change[] {
+export function receiptChanges(s: Facts, action: Action, result: Receipt["result"]): Change[] {
   switch (result.kind) {
+    case "references": {
+      const page = s.pages?.find(p => p.id === result.page);
+      if (action.kind === "lookup" && action.page === result.page && page &&
+          result.matches.every(m => m.work.length > 0 && m.listings.length > 0 &&
+            m.listings.every(id => page.listings.some(l => l.id === id)))) return [];
+      break;
+    }
+    case "view-repaired": {
+      const view = s.views?.find(v => v.target === result.target);
+      if (action.kind === "repair-view" && action.target === result.target && action.revision === result.revision &&
+          view && view.revision === result.revision)
+        return [{ kind: "record-view", view: { ...view, view: "present" } }];
+      break;
+    }
     case "hints":
       // Keep late assistance as a receipt. It cannot authorize an add or
       // revise an already verified decision by itself.
@@ -30,12 +70,14 @@ export function receiptChanges(s: Slice, action: Action, result: Receipt["result
       if (action.kind === "search" && result.search.endpoint === action.endpoint &&
           result.search.query === action.query)
         return [{ kind: "set-search", search: result.search },
-          ...result.batches.map(input => ({ kind: "save-batch" as const, input }))];
+          ...result.batches.map(input => ({ kind: "save-batch" as const, input })),
+          ...(result.reading ? [reuseReading(result.batches, result.reading)] : [])];
       break;
     case "listings-read":
     case "files-read":
       if (((action.kind === "read-files" && result.kind === "files-read") ||
-           (action.kind === "read-listings" && result.kind === "listings-read")) &&
+           (action.kind === "read-listings" && result.kind === "listings-read" &&
+             s.batches.some(b => inputKey(b.key) === inputKey(action.key) && matchesRows(b, result.value)))) &&
           inputKey(action.key) === inputKey(result.value.key.input))
         return [{ kind: "save-reading", reading: result.value }];
       break;

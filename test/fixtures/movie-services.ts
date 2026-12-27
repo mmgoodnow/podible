@@ -100,7 +100,7 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
     catalog: {
       search: async () => [fixtureMovie],
       get: async (id) => {
-        if (id === 102) return { ...fixtureMovie, tmdbId: id, title: "A Related Film" };
+        if (id === 102) return { ...fixtureMovie, tmdbId: id, title: "A Related Film", originalTitle: "A Related Film" };
         if (id !== fixtureMovie.tmdbId)
           throw new Error("Unknown fixture movie");
         return fixtureMovie;

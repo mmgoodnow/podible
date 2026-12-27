@@ -198,6 +198,8 @@
     "requirement": "Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.",
     "remaining": "",
     "checks": [
+      "integration/indexer-feeds.test.ts#a failed later page preserves the prior head/batch and durable cooldown survives a fresh gateway and repo",
+      "integration/indexer-feeds.test.ts#real SQLite replays a later-page failure after storage repair/restart, then retries only the due feed",
       "integration/lifecycle-feed-cursor.test.ts#Live polling shares an indexer cooldown across formats while another endpoint stays available",
       "unit/movie-prowlarr.test.ts#Prowlarr discovers configured enabled searchable torrents by category without discarding temporarily disabled sources",
       "integration/cross-seed-backfill.test.ts#SQLite restart preserves provider cooldown progress, isolates failures and retries only failed searches",
@@ -211,8 +213,13 @@
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
     "remaining": "Exercise concurrent optional enrichment through the running worker, repeat discovery across local files and rescans, and verify latency under sustained load.",
     "checks": [
+      "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
+      "unit/lifecycle-consider.test.ts#An unknown page gets a lookup, with a durable reason for every matched and unmatched listing",
+      "unit/lifecycle-consider.test.ts#A reading can be reused across deliveries only with the same evidence and interpretation",
+      "unit/lifecycle-feed-commit.test.ts#late requests recover original page neighbors without displacing exact references",
+      "unit/lifecycle-feed.test.ts#a feed batch reaches a verified add at the receipt timestamp while search and optional assistance remain open",
       "unit/lifecycle-consider.test.ts#Delivery decisions preserve the owner, duplicates, eligibility dates and stale catalog guards",
-      "unit/lifecycle-consider.test.ts#Association matching retains leads, alternatives and conflicts for the engine",
+      "unit/lifecycle-consider.test.ts#Leads, alternatives and conflicts are retained without granting work",
       "architecture/lifecycle-feed-books.test.ts#A library-owned ebook starts from RSS without a personal request",
       "architecture/lifecycle-discovery.test.ts#S02.push reaches the client at the first receipt while another indexer is blocked",
       "architecture/lifecycle-discovery.test.ts#S02.rss reaches the client at the first receipt while another indexer is blocked",
@@ -221,7 +228,6 @@
       "architecture/lifecycle-discovery.test.ts#a new episode starts via push while its sibling is still downloading, before the transfer poll",
       "architecture/lifecycle-discovery.test.ts#a new episode starts via rss while its sibling is still downloading, before the transfer poll",
       "integration/lifecycle-feed-cursor.test.ts#A wanted release on page one reaches a new owner before a later page fails, without moving the cursor",
-      "unit/lifecycle-feed.test.ts#a feed batch reaches a verified add at the receipt timestamp while search and optional assistance remain open",
       "unit/lifecycle-feed.test.ts#a waiting acquisition reads its neighbors immediately and ambiguous arrivals do not postpone a scheduled search",
       "unit/lifecycle-feed.test.ts#rotating a download URL preserves source revision, search context and each distinct delivery",
       "unit/lifecycle-feed.test.ts#new context respects the batch bound and an older approval cannot authorize a changed revision",
@@ -262,6 +268,11 @@
     "remaining": "",
     "checks": [
       "unit/movie-quality.test.ts#wrong identity/cut/language, unknown facts and device incompatibility cannot be scored into an upgrade",
+      "unit/lifecycle-feed-commit.test.ts#movie catalog keeps shared aliases and invalidates readings only on relevant ambiguity",
+      "unit/engine-readers.test.ts#a shared movie title needs independent title evidence in listings and files",
+      "unit/engine-readers.test.ts#a shorter movie name within a shared title is not independent evidence",
+      "architecture/lifecycle-library-events.test.ts#Only a distinct movie title permits an add when the other film's year is 2024",
+      "architecture/lifecycle-library-events.test.ts#Only a distinct movie title permits an add when the other film's year is unknown",
       "unit/tv-agents.test.ts#ineligible optional copies cannot poison a valid TV primary selection",
       "integration/book-feeds.test.ts#book routing rejects invented targets, category crossover and missing evidence before creating work",
       "integration/movie-dual-write.test.ts#Seerr activation never backfills history; later approvals of new pending requests are imported once",
@@ -295,7 +306,8 @@
     "requirement": "Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.",
     "remaining": "",
     "checks": [
-      "unit/lifecycle-consider.test.ts#A single discovery reading can improve one item, supply another and leave a third copy alone",
+      "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
+      "unit/lifecycle-consider.test.ts#One reading can improve an item, supply another and leave a third alone",
       "unit/lifecycle-consider.test.ts#Changing policy reverses the decision before a job exists",
       "unit/lifecycle-feed-commit.test.ts#an eligible copy satisfies ordinary demand while recovery and approved replacements can still proceed",
       "architecture/lifecycle-feed-upgrades.test.ts#RSS movie evidence reaches the engine before any upgrade, preserves playback and skips weaker releases",
@@ -315,6 +327,7 @@
     "requirement": "Before starting a download or replacing a copy, check that the request, manual selection and current best copy haven’t changed since the search or review began. If two upgrades finish together, compare the second with the new winner.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-consider.test.ts#An empty scope cannot claim a release and irrelevant retained rows cannot suppress a due search",
       "unit/lifecycle-feed-commit.test.ts#a discovery receipt authorizes only the recorded change once within its synchronous transaction",
       "unit/lifecycle-feed-commit.test.ts#changing a nested admission reason invalidates the saved authorization",
       "integration/book-quality.test.ts#manual choices and concurrent incumbent changes fence both staging and promotion",
@@ -346,6 +359,7 @@
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
       "architecture/lifecycle-integration.test.ts#Real request jobs share a decision path, reconcile accepted adds and expose exact playable files",
       "integration/transfer-manager.test.ts#an eligible pinned retry binds a lost add reply without a second add, but not on conflict",
       "integration/transfer-manager.test.ts#an eligible pinned retry adds only after definitive absence",
@@ -525,6 +539,8 @@
     "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
+      "unit/lifecycle-consider.test.ts#Local repair requires a missing view, verified source, continued demand and exclusive ownership",
       "integration/movie-acquisition.test.ts#lost acknowledgement of a reused movie repairs the missing target view without republishing",
       "integration/library-inventory.test.ts#an unavailable content root is unknown storage, not confirmed individual file loss",
       "unit/media-publication.test.ts#repair needs surviving bytes and replacement needs independent evidence of missing demand"
@@ -713,6 +729,9 @@
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
     "remaining": "",
     "checks": [
+      "integration/indexer-feeds.test.ts#feed second-fanout failure preserves committed pages and rolls back the failed page and cursor before safe replay",
+      "integration/indexer-feeds.test.ts#feed cursor failure preserves committed pages and rolls back the failed page and cursor before safe replay",
+      "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
       "unit/lifecycle-feed-commit.test.ts#a lost reservation rolls back both the decision and its grant, even before the next microtask",
       "integration/tv-native.test.ts#native outbox failure atomically rolls back catalog identity, requests, retention and jobs",
       "integration/lifecycle-startup.test.ts#offline conversion resumes a lost book add without duplicating either search",

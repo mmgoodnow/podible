@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 
 type Graph = Map<string, Set<string>>;
 const matching = "src/media/lifecycle-matching.ts";
@@ -11,6 +12,17 @@ const journal = "packages/lifecycle/engine-journal.ts";
 const step = "packages/engine/step.ts";
 const host = "src/worker/lifecycle/host.ts";
 const session = "src/worker/lifecycle/session.ts";
+const gateway = "src/runtime/persistence/engine-decision.ts";
+const intake = "src/runtime/persistence/engine-intake.ts";
+const view = "src/runtime/persistence/engine-view.ts";
+const invoker = "src/worker/invoker.ts";
+const lifecycle = "src/worker/bindings/lifecycle.ts";
+const required = new Map([
+  [route, [intake, matching, targets, reservation, step, journal, gateway]],
+  [intake, [journal]], [binding, [intake]], ["src/http.ts", [intake]],
+  [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, host]],
+]);
+const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle];
 const privateDecisions = /^packages\/engine\/(?:consider|offer|receipts|apply)\.ts$/;
 const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
 // These helpers still have consumers in the old recovery and publication
@@ -24,19 +36,47 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   const errors: string[] = [];
   const sources = new Bun.Transpiler({ loader: "ts", target: "bun" });
   const allowed = new Set(["bun:sqlite", "packages/database/index.ts", "packages/application/formats.ts"]);
-  for (const file of [matching, targets, route, reservation, binding, admission, journal, step, host]) {
+  for (const file of boundaries) {
     if (!files.has(file)) errors.push("Missing discovery boundary " + file);
   }
   for (const [file, imports] of edges) for (const dep of imports) {
     if (file === matching || isolated.test(dep) || (file === targets && !allowed.has(dep)) ||
-        (dep === reservation && file !== route) ||
-        (dep === step && ![route, host, session].includes(file)) ||
+        (dep === reservation && ![route, invoker].includes(file)) ||
+        (dep === step && ![route, gateway, session, view].includes(file)) ||
         (privateDecisions.test(dep) && !file.startsWith("packages/engine/")) ||
-        ([admission, reservation, binding, "src/worker/indexer-feeds.ts"].includes(file) && ranking.test(dep)))
+        (([admission, reservation, binding, gateway, "src/worker/indexer-feeds.ts"].includes(file) ||
+          file.startsWith("src/worker/lifecycle/")) && ranking.test(dep)))
       errors.push(file + " -> " + dep);
   }
-  for (const dep of [matching, targets, reservation, step, journal])
-    if (!edges.get(route)?.has(dep)) errors.push("Feed route disconnected from " + dep);
+  for (const [file, deps] of required) for (const dep of deps)
+    if (!edges.get(file)?.has(dep)) errors.push(file + " disconnected from " + dep);
+
+  // Include overloads, renamed imports and re-exports. Transpilation alone
+  // drops declarations and would miss a second public decision signature.
+  for (const [file, source] of files) {
+    if (file !== journal && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:events|deliveries|terms|readings)\b/i.test(source))
+      errors.push(file + " writes the engine journal");
+    if (source.includes("lifecycle_engine_feed_decisions")) errors.push(file + " uses the separate feed journal");
+    if (!file.startsWith("packages/engine/") && !edges.get(file)?.has(step) && !edges.get(file)?.has(journal)) continue;
+    const scan = createScanner(true, undefined, source);
+    let declarations = 0, previous = "";
+    while (scan.scan() !== SyntaxKind.EndOfFile) {
+      const token = scan.getTokenText();
+      if (file === step && previous === "function" && token === "step") declarations++;
+      if (file !== gateway && ((edges.get(file)?.has(step) && token === "step") ||
+          (edges.get(file)?.has(journal) && token === "commitEvent") ||
+          (previous === "import" && token === "*") || (previous === "export" && token === "*"))) {
+        errors.push(file + " bypasses the decision gateway");
+        break;
+      }
+      if (token === "FeedDecision" || token === "FeedState" || token === "FeedInput") {
+        errors.push(file + " restores a separate feed contract");
+        break;
+      }
+      previous = token;
+    }
+    if (file === step && declarations !== 1) errors.push("Expected one step signature");
+  }
 
   // Compile away comments and types first. These are backstops for familiar
   // shortcuts. The stopped-worker and paired release tests check semantics.
@@ -45,17 +85,20 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     if (source && pattern.test(sources.transformSync(source))) errors.push(file + " " + message);
   }
   reject(matching, /\b(?:active|busy|quality|policy|defaults|coverage|edition|eligibleAt|upgrade|transfer|owners|format|fetch|Bun|process|globalThis)\b/,
-    "matching can see more than item references");
-  reject(targets, /\b(?:lifecycle_(?!(?:items|demands|suspensions|tv_items)\b)\w+|jobs|operations|(?:movie|tv)_version_keys|active_version_id|policy_json|facts_json)\b/i,
+    "matching can see more than titles and references");
+  reject(targets, /\b(?:lifecycle_(?!(?:works|items|demands|suspensions|tv_items)\b)\w+|jobs|operations|(?:movie|tv)_version_keys|active_version_id|policy_json|facts_json)\b/i,
     "demand lookup inspected lifecycle state");
   reject(route, /\b(?:lifecycle_publications|satisfactoryMovie|eligibleAt|minimumGain|considerUpgrade|grade|bestClaim|rankOffers|admit|createJob)\b/,
     "feed route bypassed the engine or reservation adapter");
+  reject(intake, /\b(?:decide|lifecycle_(?:publications|acquisitions|demands)|satisfactoryMovie|eligibleAt|minimumGain|considerUpgrade|grade|bestClaim|rankOffers|admit|assignFeed)\b/,
+    "intake evaluated demand or authorized work");
   for (const file of [admission, reservation])
     reject(file, /\b(?:satisfactoryMovie|evaluateVideoQuality|minimumGain|grade|rankOffers|bestClaim)\b/,
       "admission is making a quality decision");
   reject(binding, /\b(?:bookFeedEvidence|movieFeedEvidence|tvFeedEvidence|workFeedEvidence|retainedFeedEvidence|matchBookFeed|matchMovieFeed|matchTvFeed|admit)\b/,
     "old feed workflow or direct admission");
-  for (const file of ["src/worker/book-feeds.ts", "src/worker/work-feed.ts", "src/worker/feed-matching.ts",
+  for (const file of ["packages/engine/consider.ts", "src/runtime/persistence/engine-remainder.ts",
+    "src/worker/book-feeds.ts", "src/worker/work-feed.ts", "src/worker/feed-matching.ts",
     "src/worker/book-demand.ts", "src/worker/family-policy.ts", "src/tv/season-pack-reuse.ts",
     "src/media/cross-seed-feed.ts", "packages/books/feed.ts", "packages/movies/feed.ts"])
     if (files.has(file)) errors.push("Retired feed workflow " + file);
@@ -65,21 +108,32 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
 // Exercise the same rules used on the checkout. Each independent change must
 // introduce its own diagnostic, even on an otherwise green application.
 export function checkDiscoveryControls() {
-  const edges: Graph = new Map([[route, new Set([matching, targets, reservation, step, journal])]]);
-  const files = new Map([matching, targets, route, reservation, binding, admission, journal, step, host].map(f => [f, ""]));
+  const edges: Graph = new Map([...required].map(([file, deps]) => [file, new Set(deps)]));
+  const files = new Map(boundaries.map(f => [f, ""]));
+  files.set(step, "export function step() {}");
   assert.deepEqual(discoveryViolations(files, edges), []);
   for (const [from, to] of [[matching, "bun:sqlite"], [matching, "src/public-barrel.ts"],
     [targets, "src/runtime/persistence/engine-request.ts"], [binding, reservation],
     [admission, "packages/video/quality.ts"], [host, "packages/engine/offer.ts"],
-    [host, "src/worker/provider-step.ts"]] as const) {
-    const graph = new Map(edges).set(from, new Set([to]));
+    [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
+    const graph = new Map(edges).set(from, new Set([...(edges.get(from) ?? []), to]));
     assert.deepEqual(discoveryViolations(files, graph), [from + " -> " + to]);
+  }
+  for (const [file, source] of [
+    [step, "export function step(i: string): void; export function step(i: unknown) {}"],
+    [step, "export function step() {} type FeedDecision = unknown"],
+    [route, 'import { step as evaluate } from "@podible/engine/step"'],
+    [route, 'import { commitEvent as save } from "@podible/lifecycle/engine-journal"'],
+    [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],
+  ] as const) {
+    assert.equal(discoveryViolations(new Map(files).set(file, source), edges).length, 1, source);
   }
   for (const [file, bad] of [
     [targets, 'db.query("SELECT i.id FROM lifecycle_items i LEFT JOIN lifecycle_publications p ON p.item_id=i.id WHERE p.item_id IS NULL OR i.format=\'audio\'")'],
     [matching, "return x.active ? x.coverage : x.item"],
     [admission, "if (satisfactoryMovie(db, target)) return []"],
     [binding, "jobs.admit(command)"],
+    [intake, "db.query('SELECT * FROM lifecycle_demands')"],
     [route, "if (bestClaim(state, claims, item)) enqueue()"],
   ] as const) {
     const broken = new Map(files).set(file, "export function example() { " + bad + " }");

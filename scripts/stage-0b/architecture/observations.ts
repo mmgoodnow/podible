@@ -1,7 +1,7 @@
 // Assertions for the isolated server/worker driver. Capture values before
 // serialization. The stage-0B controls exercise the assertions only.
 import assert from "node:assert/strict";
-import type { Decision } from "../../../docs/engine-contract/engine";
+import type { Decision } from "@podible/engine/values/engine";
 import type { Profile } from "../../../docs/engine-contract/evidence";
 
 export function assertData(value: unknown, stack = new Set<object>()) {
@@ -37,7 +37,7 @@ type Selection = {
   rawOffers: string[];
   savedProspects: string[];
   hooks: string[];                 // all reader, model and family calls after the checkpoint
-  decision: Decision;
+  decision: Pick<Decision, "effects">;
   dispatched: string[];            // actual release IDs passed to the metadata client
 };
 

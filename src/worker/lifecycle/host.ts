@@ -1,13 +1,12 @@
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { Event, Receipt } from "@podible/engine/values/engine";
+import type { Decision, Event, Facts, Input, Receipt } from "@podible/engine/values/engine";
 import type { Transition } from "@podible/operations/store";
-import { apply, step } from "@podible/engine/step";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
 import type { BaseTurn } from "../turn";
 import { execute, feedObservation, requireValue } from "./effects";
-import type { Catalog, Listing } from "@podible/engine/values/evidence";
+import type { BatchKey, Catalog, Listing, ListingReading } from "@podible/engine/values/evidence";
 import type { Demand, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
@@ -28,6 +27,7 @@ export type Media = {
   notify(notice: Notice): void;
 };
 type Incoming = {
+  cached(key:BatchKey): ListingReading|undefined;
   pending(): readonly FeedOffer[];
   watch(): {arrival: Promise<void>; close(): void};
 };
@@ -60,7 +60,8 @@ async function observe(action: Parameters<typeof execute>[0], session: Session,
     const {setup, discovery} = session;
     const batch = await feedObservation(offers.slice(0,setup.policy.maxBatch),setup,discovery,boundary);
     const {endpoint,query,items} = action;
-    return {result:{kind:"discovery",search:{endpoint,query,items,status:"waiting"},batches:[batch.event.input]},
+    const reading=incoming.cached(batch.event.input.key);
+    return {result:{kind:"discovery",...(reading && {reading}),search:{endpoint,query,items,status:"waiting"},batches:[batch.event.input]},
       facts:batch.facts};
   } finally {
     attached = false;
@@ -69,18 +70,21 @@ async function observe(action: Parameters<typeof execute>[0], session: Session,
 }
 
 export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
-  { store, media, current, blocked, readers, pending, watch }:Incoming & {
+  { store, media, current, blocked, readers, pending, watch, cached, retained, decide }:Incoming & {
+    retained(setup:Setup): readonly FeedOffer[];
+    decide(facts:Facts,input:Input,project:(decision:Decision,next:Facts)=>void): Decision;
     readers?: readonly Registration[];
     store:ReturnType<typeof journal>;
     media:Media;
     current():Pick<Media,"catalog"|"demands"|"active">;
     blocked(key:string, infoHash:string|null):boolean;
-  }):Promise<Transition | {to:"handoff"; remainingItems:readonly string[]}> {
+  }):Promise<Transition | {to:"handoff"}> {
   const id=turn.job.id+":"+turn.generation;
   const saved=store.read();
   const minimumFree=settings.retention.minimumFreeBytes;
+  let prior=saved.length ? restore(id,saved) : undefined;
   let initial:Setup;
-  if (saved.length) initial=restore(id,saved).setup;
+  if (prior) initial=prior.setup;
   else {
     const {registrationFor}=await import("./readers");
     const registration=registrationFor(media.format,readers);
@@ -93,13 +97,17 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
   if (!saved.length) {
     // An unsolicited listing already supplies the evidence a new job would
     // otherwise search for. Save it with the original grant, before reading it.
-    const incoming=pending().slice(0,initial.policy.maxBatch);
+    const delivery=pending();
+    const incoming=(delivery.length ? delivery : retained(initial)).slice(0,initial.policy.maxBatch);
     const batch=incoming.length ? await feedObservation(incoming,initial,undefined,{
       io,blocked,minimumFree,check:turn.check,
     }) : undefined;
     turn.transaction(()=>{
       turn.check();
-      if (batch) store.append(0,batch.event,{...initial,feed:batch.facts});
+      if (batch) {
+        const reading=cached(batch.event.input.key);
+        store.append(0,{...batch.event,...(reading && {reading})},{...initial,feed:batch.facts});
+      }
       else store.append(0,{kind:"requested",demand:some(initial.demands)[0]},initial);
     });
   }
@@ -108,7 +116,8 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
   // even when the daemon accepted it just before the process disappeared.
   for (let budget=0; budget<128; budget++) {
     turn.active();
-    const session=restore(id,store.read());
+    const session=restore(id,store.read(prior?.turn),prior);
+    prior=session;
     const {state,input,setup}=session;
     function check() {
       turn.check();
@@ -120,27 +129,28 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
         throw Error("Request changed before effect");
     }
     if (!session.last) {
-      const decision=step(state,input);
-      if (decision.effects.length>1) throw Error("Expected one reserved effect per turn");
-      const next=apply(state,decision);
       turn.transaction(()=>{
         check();
-        store.commit(session.turn,decision);
-        const batch:Parameters<Media["activate"]>[0]=[];
-        for (const change of decision.changes) {
-          if (change.kind==="record-transfer" && !state.transfers.some(t=>t.id===change.transfer.id)) {
-            const key=change.transfer.release;
-            const listing=requireValue(session.discovery.listings.find(l=>l.id===key));
-            const {infoHash}=inspectMetainfo(requireValue(session.descriptors.get(key)));
-            media.register(change.transfer,listing,infoHash);
+        decide(state,input,(decision,next)=>{
+          if (decision.effects.length>1) throw Error("Expected one reserved effect per turn");
+          const batch:Parameters<Media["activate"]>[0]=[];
+          for (const change of decision.changes) {
+            if (change.kind==="record-transfer" && !state.transfers.some(t=>t.id===change.transfer.id)) {
+              const key=change.transfer.release;
+              const listing=requireValue(session.discovery.listings.find(l=>l.id===key));
+              const {infoHash}=inspectMetainfo(requireValue(session.descriptors.get(key)));
+              media.register(change.transfer,listing,infoHash);
+            }
+            if (change.kind==="activate") {
+              const version=requireValue(next.versions.find(v=>v.id===change.version));
+              const publication=requireValue(next.publications.find(p=>p.version===version.id && p.result.kind==="ready" && change.proofs.includes(p.result.proof)));
+              batch.push({version,publication,previous:change.previous});
+            }
           }
-          if (change.kind==="activate") {
-            const version=requireValue(next.versions.find(v=>v.id===change.version));
-            const publication=requireValue(next.publications.find(p=>p.version===version.id && p.result.kind==="ready" && change.proofs.includes(p.result.proof)));
-            batch.push({version,publication,previous:change.previous});
-          }
-        }
-        if (batch.length) media.activate(batch,next.files);
+          if (batch.length) media.activate(batch,next.files);
+          if (!next.catalog || !next.policy) throw Error("Lost acquisition scope");
+          prior={...session,last:decision,state:{...next,catalog:next.catalog,policy:next.policy}};
+        });
       });
       resuming=false;
       continue;
@@ -158,7 +168,8 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
             const batch=await feedObservation(incoming,setup,session.discovery,{io,blocked,minimumFree,check});
             turn.transaction(()=>{
               check();
-              store.append(session.turn+1,batch.event,batch.facts);
+              const reading=cached(batch.event.input.key);
+              store.append(session.turn+1,{...batch.event,...(reading && {reading})},batch.facts);
             });
             continue;
           }
@@ -172,7 +183,7 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
       const completed=state.acquisitions.find(a=>a.phase==="satisfied");
       if (!completed)
         throw Error("Acquisition unresolved: "+session.last.reasons.map(r=>r.reason).join(","));
-      return completed.remainingItems?.length ? {to:"handoff",remainingItems:completed.remainingItems} : {to:"done"};
+      return completed.remainingItems?.length ? {to:"handoff"} : {to:"done"};
     }
     const {action}=intent;
     const receipt=(result:Receipt["result"]):Event=>({kind:"receipt",receipt:{
@@ -189,7 +200,7 @@ export async function driveLifecycle(turn:BaseTurn, settings:AppSettings,
     } else {
       check();
       const boundary={io,check,blocked,readers,minimumFree,publish:media.publish};
-      const observation=await observe(action,session,boundary,{pending,watch});
+      const observation=await observe(action,session,boundary,{pending,watch,cached});
       turn.transaction(()=>store.append(session.turn+1,receipt(observation.result),observation.facts,observation.metainfo));
     }
     resuming=false;

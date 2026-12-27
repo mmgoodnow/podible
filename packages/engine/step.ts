@@ -1,9 +1,8 @@
-import type { Acquisition, Action, Attempt, Binding, Change, Decision, Event, FeedDecision, FeedInput, FeedState, Reason, Slice, Wake } from "./values/engine";
-import type { Id, Instant, Some } from "./values/evidence";
+import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
+import type { Id, ListingReading, Some } from "./values/evidence";
 import { change, inputKey, sameBindings } from "./apply";
-import { bestClaim, collect, compareId, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
-import { observation, receiptChanges } from "./receipts";
-import { consider, eligible } from "./consider";
+import { bestClaim, collect, compareId, contribution, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
+import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
 
 export { apply } from "./apply";
 
@@ -13,24 +12,20 @@ function nonempty<T>(rows: readonly T[]): Some<T> {
   return rows as Some<T>;
 }
 
-type Turn = { id: Id, at: Instant, event: Event };
-
-// Both entry points use the same decision boundary. Considering new evidence
-// does not require a job, an acquisition or permission to touch a provider.
-export function step(state: FeedState, input: FeedInput): FeedDecision;
-export function step(state: Slice, input: Turn): Decision;
-export function step(state: FeedState | Slice, { id, at, event }: FeedInput | Turn) {
-  if ("items" in state) {
-    if (event.kind !== "consider") throw Error("Expected discovery evidence");
-    return consider(state, { id, at, event });
-  }
-  if (event.kind === "consider") throw Error("Expected discovery state");
-  return advance(state, { id, at, event });
+export function emptySlice(guards: Some<Guard>): Facts {
+  return { guards, catalog: null, policy: null, claims: [], demands: [], searches: [], batches: [],
+    fileLists: [], readings: [], extents: [], acquisitions: [], attempts: [], admissions: [],
+    transfers: [], files: [], inspections: [], versions: [], publications: [], defects: [],
+    notices: [], ownership: [], devices: [], intents: [], receipts: [], wakes: [] };
 }
 
-// Local accumulation keeps evaluation pure. Each effect is reserved separately,
-// and every later decision uses the same fold as a restart from saved changes.
-function advance(state: Slice, input: Turn): Decision {
+function scoped(s: Facts): s is Slice {
+  return !!s.catalog && !!s.policy;
+}
+
+// Every event, including a page with no known work and an observation with
+// no active acquisition, is recorded and folded through the same decision.
+export function step(state: Facts, input: Input): Decision {
   const { event } = input;
   const changes: Change[] = [];
   const reasons: Decision["reasons"][number][] = [];
@@ -51,7 +46,7 @@ function advance(state: Slice, input: Turn): Decision {
   function schedulePoll(subject: Id, why: "transfer-poll" | "publication-poll") {
     const id = identity(why, subject);
     if (!s.wakes.some(w => w.id === id)) {
-      const delay = Math.max(1, Math.min(5000, s.policy.maxWaitMs));
+      const delay = Math.max(1, Math.min(5000, policy.maxWaitMs));
       wakes.push({ id, at: new Date(Date.parse(input.at) + delay).toISOString(), subject, why });
     }
   }
@@ -74,6 +69,18 @@ function advance(state: Slice, input: Turn): Decision {
     const observations = receiptChanges(s, action, result);
     record({ kind: "record-receipt", receipt });
     for (const c of observations) record(c);
+    if (result.kind === "references") {
+      const page = s.pages!.find(p => p.id === result.page)!;
+      for (const row of page.listings) {
+        const works = result.matches.filter(m => m.listings.includes(row.id)).map(m => m.work).sort(compareId);
+        why(row.id, works.length ? "matched" : "unmatched", works);
+      }
+      return finish();
+    }
+    if (result.kind === "view-repaired") {
+      why(result.target, "repaired", [result.revision]);
+      return finish();
+    }
     if (result.kind === "unknown" && action.kind === "add") {
       for (const a of s.attempts) if (a.release === action.release && a.phase === "adding")
         setAttempt({ ...a, phase: "unknown" });
@@ -94,23 +101,86 @@ function advance(state: Slice, input: Turn): Decision {
     if (event.kind === "due" && (!s.wakes.some(w => w.id === event.wake.id && w.at === event.wake.at) ||
         event.wake.at > input.at)) return finish();
     record(observation(event));
-    // A pushed batch already supplied candidates. A gap can still schedule
-    // a search, but the first listing must not wait for a query to finish.
-    if (event.kind === "batch" && event.input.key.work === s.catalog.work &&
-        event.input.key.catalog === s.catalog.revision)
-      for (const search of s.searches) if (search.status === "due")
-        record({ kind: "set-search", search: { ...search, status: "waiting" } });
+    if (event.kind === "arrived") return finish({ kind: "lookup", page: event.page.id });
+    if (event.kind === "view-observed") {
+      const { target, revision } = event;
+      const reason = !event.wanted ? "cancelled" : event.blocked ? "protected" :
+        event.mount !== "verified" ? "unavailable" : event.content !== "present" ? "unverified" :
+        event.view === "present" ? "duplicate" : event.view !== "missing" ? "conflict" : "repair";
+      why(target, reason, [revision]);
+      return finish(reason === "repair" ? { kind: "repair-view", target, revision } : undefined);
+    }
+    if (event.kind === "batch") {
+      const cached = event.reading ?? s.readings.find((r): r is ListingReading =>
+        "results" in r && matchesBatch(event.input, r));
+      if (cached && (event.reading || cached.key.input.batch !== event.input.key.batch))
+        record(reuseReading([event.input], cached));
+    }
   }
 
+  if (!scoped(s)) {
+    why(input.id, "awaiting-evidence");
+    return finish();
+  }
+  const evaluation = s;
+  const { catalog, policy } = s;
+  function eligible(item: Id) {
+    return catalog.items.some(i => i.id === item && !i.unknownEligibility &&
+      (i.eligibleAt === undefined || i.eligibleAt <= input.at));
+  }
   // A pending search or optional interpretation owns no transfer. All other
   // outstanding actions must settle before a competing mutation.
   if (s.intents.some(i => i.action.kind !== "search" && i.action.kind !== "assist" &&
       !s.receipts.some(r => r.intent === i.id))) return finish();
-  const wanted = s.demands.filter(d => d.state === "wanted" &&
-    eligible(s.catalog, d.item, input.at));
-  const items = [...new Set(wanted.map(d => d.item))].sort(compareId);
+  const wanted = s.demands.filter(d => d.state === "wanted" && eligible(d.item));
+  const receipt = event.kind === "receipt" ? event.receipt.result : undefined;
+  const arrival = event.kind === "batch" ? event.input : receipt?.kind === "listings-read" ?
+    s.batches.find(b => inputKey(b.key) === inputKey(receipt.value.key.input)) : undefined;
+  // A listing can touch items in several ownership scopes. An assigned
+  // item may act only in its reserved search or live acquisition. For
+  // other items the most we can grant is a guarded assignment.
+  const claims = s.claims ?? [];
+  const items = [...new Set(wanted.map(d => d.item))].filter(item =>
+    !claims.some(c => c.item === item) && (!arrival || s.searches.some(r => r.items.includes(item)) ||
+      s.acquisitions.some(a => (a.phase === "open" || a.phase === "waiting") && a.items.includes(item))))
+    .sort(compareId);
+  if (arrival) {
+    const key = arrival.key;
+    if (key.work !== catalog.work || key.catalog !== catalog.revision) {
+      why(key.batch, "stale");
+      return finish();
+    }
+    const reading = s.readings.find((r): r is ListingReading =>
+      "results" in r && r.key.input.batch === key.batch && matchesBatch(arrival, r));
+    for (const { item, owners, active } of [...claims].sort((a, b) => compareId(a.item, b.item))) {
+      const blocked = !catalog.items.some(i => i.id === item && i.format === key.format) ? "stale" :
+        owners.some(o => o.delivered) ? "duplicate" : !eligible(item) ? "ineligible" :
+        !wanted.some(d => d.item === item) ? "cancelled" : active === "unverified" ? "unverified" : undefined;
+      if (blocked) {
+        why(item, blocked);
+        continue;
+      }
+      if (!reading) return finish({ kind: "read-listings", key });
+      const incumbent = s.versions.find(v => v.item === item && v.status === "active");
+      const entries = reading.results.filter(row => {
+        const claim = contribution(evaluation, row, item);
+        const current = incumbent?.content;
+        if (!claim || current?.kind !== "parts") return !!claim;
+        const next = claim.coverage;
+        return next.kind === "parts" &&
+          (next.parts.some(p => p.position > current.parts.length) ||
+           (next.end.kind === "stated" && next.end.total > current.parts.length));
+      });
+      const reason = !entries.length ? (incumbent ? "not-better" : "unresolved") :
+        owners.length > 1 || owners[0]?.busy ? "busy" :
+        owners[0]?.pendingAfterDelivery > policy.maxBatch ? "capacity" : incumbent ? "upgrade" : "initial";
+      why(item, reason, entries.map(row => row.listing));
+      if (reason === "initial" || reason === "upgrade")
+        record({ kind: "assign", item, reason, key, ...(owners.length && { owner: owners[0].owner }) });
+    }
+  }
   if (!items.length) {
-    why(s.catalog.work, "cancelled");
+    if (!reasons.length) why(s.catalog.work, wanted.length ? "awaiting-evidence" : "cancelled");
     return finish();
   }
 
@@ -213,7 +283,7 @@ function advance(state: Slice, input: Turn): Decision {
     why(attempt.item, "conflict", [attempt.release]);
   }
 
-  const unread = s.batches.find(b => b.key.catalog === s.catalog.revision && b.key.work === s.catalog.work &&
+  const unread = s.batches.find(b => b.key.catalog === catalog.revision && b.key.work === catalog.work &&
     !s.readings.some(r => r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(b.key)));
   if (unread) return finish({ kind: "read-listings", key: unread.key });
   const coverage = collect(s, items, s.attempts.filter(a => a.acquisition === owner.id));
@@ -246,6 +316,11 @@ function advance(state: Slice, input: Turn): Decision {
     (owner.reason !== "obtain" || !s.versions.some(v => v.item === item && v.status === "active")));
   const offer = unresolved.length ? rankOffers(s, coverage).find(o =>
     !o.prospects.some(p => pending.has(p.item)) && o.prospects.some(p => unresolved.includes(p.item))) : undefined;
+  // Only a usable contribution can defer an already scheduled search.
+  // A new request may have retained a title whose files belong elsewhere.
+  if (offer) for (const pendingSearch of s.searches)
+    if (pendingSearch.status === "due" && pendingSearch.items.some(item => offer.prospects.some(p => p.item === item)))
+      record({ kind: "set-search", search: { ...pendingSearch, status: "waiting" } });
   const search = s.searches.find(r => r.status === "due" && r.items.some(item => unresolved.includes(item)));
   const declared = offer && fileReading(s, offer.release, "declared");
   // An inspection already in flight has paid for its slot. Finish it even

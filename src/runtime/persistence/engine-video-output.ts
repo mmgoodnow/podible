@@ -14,7 +14,9 @@ import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
 import { stagePublication, promoteVideo, clearPublication } from "../../db/lifecycle/publications";
 import { recordMovieVersion, recordTvVersion } from "../../db/lifecycle/video-versions";
 import { claimManagedFile } from "../../media/file-inventory";
-import { initializeManagedContent, reconcileLibraryView } from "../../media/library-view";
+import { reconcileLibraryView } from "../../media/library-view";
+import { prepareVideoStorage } from "../../media/video-storage";
+import { settings as settingsStore } from "./accounts";
 import { PlexMovieLibrary } from "../../media/plex-library";
 import { probeVideo } from "../../media/probe-video";
 import type { MovieLibrary } from "../../movies/publication";
@@ -95,7 +97,7 @@ function stage(db: Database, request: LibraryRequest, files: (Member & { probe: 
 
 // Reconcile the entire managed view. Include private versions from open
 // engine publications so verifying episode two cannot unlink episode one.
-function view(db: Database, family: "movie" | "tv", contentRoot: string) {
+export function videoView(db: Database, family: "movie" | "tv", contentRoot: string) {
   const rows = typedAll(db, sql<{ item: string; work: string; id: number; file: string; sizeBytes: number; sequence: number; visible: number }>`
     SELECT f.item_id AS item, i.work_id AS work, k.id, c.path AS file, c.size_bytes AS sizeBytes, f.sequence,
       EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.id AND p.item_id=f.item_id) AS visible
@@ -150,7 +152,8 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
   }
   const current = await withKeyedMutex({ kind: "publication", key: viewRoot }, async () => {
     guard.current();
-    await initializeManagedContent(contentRoot);
+    await prepareVideoStorage(settingsStore(db, guard.check), contentRoot);
+    guard.current();
     for (const source of new Map(prepared.map(m => [m.file.id, m])).values()) {
       const target = path.join(contentRoot, objectFor(source.file).relativePath);
       await link(source.file.pathRef, target).catch(error => { if (error.code !== "EEXIST") throw error; });
@@ -163,7 +166,7 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
     }).immediate();
     // A staged pack may contain items whose publish intents have not been
     // issued yet. Only preserve their links if an earlier effect made them.
-    const entries = view(db, family, contentRoot).filter(entry => entry.visible || (entry.id === id && entry.items.includes(version.item)) ||
+    const entries = videoView(db, family, contentRoot).filter(entry => entry.visible || (entry.id === id && entry.items.includes(version.item)) ||
       lstatSync(path.join(viewRoot, entry.relativePath), { throwIfNoEntry: false })?.isSymbolicLink());
     const current = entries.find(e => e.id === id && e.items.includes(version.item) && e.contentPath === object);
     if (!current) throw Error("Missing Plex projection");

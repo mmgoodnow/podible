@@ -77,7 +77,7 @@ type FeedPage={media:IndexerMedia;provider:string;rows:SearchResult<IndexerMedia
 // Only the external indexer changes. The real sync and match jobs own the
 // inbox, cursor, delivery and wake. Search visibility is configured separately.
 export async function presentFeed(root:string, media:IndexerMedia, rows:readonly Offering[], provider="Fixture", hold=false) {
-  if (rows.some(r=>r.media!==media)) throw Error("Wrong fixture media");
+  // Mixed provider pages retain the media tags returned for each row.
   const page:FeedPage={media,provider,rows:rows.map(r=>sourceRow(root,r,provider)),hold};
   await writeFile(join(root,"feed-page.json"),JSON.stringify(page));
 }
@@ -103,7 +103,7 @@ export function feedSource(root:string):Pick<DiscoveryProviders,"indexerFeedMedi
           return {offset,total:0,count:0,results:[]};
         }
         record(root,"rss-page",source.name);
-        return {offset,total:rows.length,count:rows.length,results:rows.map(row=>({...row,mediaType}))};
+        return {offset,total:rows.length,count:rows.length,results:rows};
       },
     },
   };
@@ -164,6 +164,10 @@ export function external(root:string, mode:string) {
     return releases.get(infoHash)!.meta;
   });
   spyOn(managed,"managedClient").mockImplementation((_rootId,downloadRoot)=>{
+    if(mode==="no-client") {
+      record(root,"client-open","unavailable");
+      throw Error("This operation must not require a download client");
+    }
     const id="transmission:11111111-1111-4111-8111-111111111111";
     const client:Pick<TorrentClient,"id"|"ensureAdded"|"inspect"|"resume">={
       id,

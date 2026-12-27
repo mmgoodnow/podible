@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
-import { interested, routeFeed, wantedFormats } from "../../runtime/persistence/engine-feed";
+import { routeFeed, wantedFormats } from "../../runtime/persistence/engine-feed";
 import { registrationFor } from "../lifecycle/readers";
-import { listing as lifecycleListing } from "../../media/lifecycle-listings";
 import { catalog } from "../../runtime/persistence/books";
 import { retention, selections } from "../../runtime/persistence/lifecycle";
 import { crossSeed, releaseInbox } from "../../runtime/persistence/transfers";
@@ -11,7 +10,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { ModelProvider } from "@openai/agents-core";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { bookFormats, formatJobs, libraryFormats, type LibraryFormat } from "@podible/application/formats";
+import { bookFormats, libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import type { JobStore } from "../../db/job-store";
 import { createBookFeedMatcher, type BookFeedMatcher } from "../../library/feed-matcher";
@@ -19,13 +18,12 @@ import { createMovieFeedMatcher, type MovieFeedMatcher } from "../../movies/agen
 import type { TvFeedMatcher } from "../../tv/feed";
 import { createTvFeedMatcher } from "../../tv/feed-agent";
 import type { FamilyRegistration } from "../../media/formats";
-import { enqueueReleaseMatches } from "../../media/enqueue-release-matches";
+import { acceptFeed } from "../../runtime/persistence/engine-intake";
 import { endpointIdentity, sourceInventory } from "../../media/indexer-discovery";
 import { indexerGateway, type IndexerGateway, type SearchResult } from "../../media/indexer-gateway";
 import type { DiscoveredIndexer } from "../../media/prowlarr";
-import { feedIdentity, feedReleaseKey, type FeedMedia, type ReleaseInboxRepo } from "../../media/release-inbox";
+import { feedIdentity, feedReleaseKey, type FeedMedia } from "../../media/release-inbox";
 import { feedBatch, identityReceipt, type RecentWorkMatches } from "../../media/feed-identity";
-import { releaseOfferFromResult } from "../../media/release-offer";
 import type { Listing } from "../../media/feed-routing";
 import { itemFeed, workBatch } from "../../media/reuse-items";
 import { canReuse } from "../../media/reuse-policy";
@@ -67,7 +65,9 @@ export type DiscoveryProviders = {
   tvFeedMatcher?: TvFeedMatcher;
   indexerFeedMediaSources?(media: LibraryFormat): Promise<DiscoveredIndexer[]>;
   indexerFeedSources?(): Promise<DiscoveredIndexer[]>;
-  indexerFeedGateway?: Pick<IndexerGateway, "page">;
+  // A requested category is a source hint. An upstream page can include
+  // other categories, and each row retains its own format through intake.
+  indexerFeedGateway?: { page(...args: Parameters<IndexerGateway["page"]>): ReturnType<IndexerGateway["page"]> };
   backfill?: CrossSeedBackfillAdapters;
 };
 type Providers = DiscoveryProviders;
@@ -102,7 +102,6 @@ function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: Syn
     pagination?: boolean;
     key(row: T): string;
     retain(rows: T[], now: string): void;
-    incremental?(rows: T[]): boolean;
     check?(): void;
     receipt?: string;
   }): Poll | null {
@@ -115,7 +114,6 @@ function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: Syn
     }
     check();
     const feed = turn.transaction(() => inbox.ensureFeed(id, indexerFailure(name, null, null).provider, media, new Date().toISOString()));
-    const rows: T[] = [];
     let latest: T[] = [];
     return {
       previousSuccessAt: feed.last_success_at, previousPollAt: feed.last_polled_at,
@@ -125,12 +123,12 @@ function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: Syn
       pagination: source.pagination,
       anchors: () => inbox.boundaryKeys(feed),
       page: provider({active: check}, async (offset: number, limit: number) => {
-        if (latest.length && source.incremental?.(latest)) {
+        if (latest.length) {
           turn.transaction(() => {
             check();
             source.retain(latest, new Date().toISOString());
           });
-        } else rows.push(...latest);
+        }
         const {results, count, total} = await source.page(offset, limit);
         latest = results;
         return {results: results.map(source.key), count, total};
@@ -146,7 +144,7 @@ function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: Syn
       commit(keys, now, gap, diagnostics) {
         turn.transaction(() => {
           check();
-          source.retain([...rows,...latest], now);
+          source.retain(latest, now);
           inbox.succeed(id, keys[0] ?? null, gap, now, feed.head_key, keys, feed.boundary_json, diagnostics);
           turn.syncReceipts.recordFeed(key, "committed");
         });
@@ -185,31 +183,15 @@ export function indexerSources(registration: FamilyRegistration<"book" | "movie"
           const id = feedIdentity(indexer, media);
           return poll<SearchResult<LibraryFormat>>(id, raw.name, media, {
             pagination: indexer.supportsPagination, key: feedReleaseKey,
-            incremental(rows) {
-              const now = new Date().toISOString();
-              const listings = rows.map(row => lifecycleListing(releaseOfferFromResult(row), [{
-                via: "feed", transport: "rss", endpoint: id, entry: feedReleaseKey(row), firstSeenAt: now,
-              }]));
-              return !!listings.length && interested(db, registrationFor(media === "audio" ? "audiobook" : media),
-                media, [listings[0]!, ...listings.slice(1)]);
-            },
             page: (offset, limit) => gateway.page(indexer, media, offset, limit),
             retain(rows, now) {
-              if (rows.some(row => row.mediaType !== media)) throw Error("Mismatched feed format");
-              enqueueReleaseMatches(methods(jobs, "createJob"), id, media, inbox.ingest(id, rows, now));
+              acceptFeed(db,jobs,id,media,inbox.ingest(id,rows,now));
             },
           });
         },
       }))};
     },
   }));
-}
-
-function entries(read: ReleaseInboxRepo["entries"], ids: number[]) {
-  const rows = read(ids);
-  const wanted = new Set(ids);
-  if (rows.length !== wanted.size || rows.some(e => !wanted.delete(e.id))) throw new Error("RSS inbox entries are missing");
-  return rows;
 }
 
 function listing({id, result}: Listing): Listing {
@@ -430,12 +412,7 @@ function feedBinding<K extends "book_feed_match" | "movie_feed_match" | "tv_feed
     return {
       input: turn.stage,
       dependencies: { deliver: () => turn.transaction(() => {
-        const inbox = releaseInbox(db);
-        const rows = entries(inbox.entries.bind(inbox), releaseIds);
-        const media = rows[0]!.result.mediaType;
-        if (formatJobs[media].feed !== kind || rows.some(row => row.result.mediaType !== media))
-          throw Error("Mismatched lifecycle feed batch");
-        return routeFeed(db, jobs, registrationFor(media === "audio" ? "audiobook" : media), media, turn.job.id, releaseIds);
+        return routeFeed(db, jobs, registrationFor, turn.job.id, releaseIds);
       }) },
     };
   });

@@ -12,7 +12,7 @@ import type { FamilyRegistration } from "../media/formats";
 import type { TransferMetricsAdapters } from "../media/transfer-metrics-collect";
 import { workerRegistrations } from "../runtime/family-host";
 import { lifecycleIdentities } from "../runtime/lifecycle-catalog";
-import { admitRemainder } from "../runtime/persistence/engine-remainder";
+import { projectContinuation } from "../runtime/persistence/engine-feed-storage";
 import type { Registration } from "@podible/engine/values/family";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { sendPushoverNotification } from "../notify";
@@ -98,8 +98,7 @@ function jobBindings(host: WorkerStartup, options: Options, registrations: reado
   }
   // Fail closed during the integration interval. Keeping this list explicit
   // prevents a lost binding from silently becoming a successful no-op.
-  const deferred = new Set<JobName>(["import", "torrent_reuse", "movie_reconcile",
-    "tv_reconcile", "torrent_reuse_feed"]);
+  const deferred = new Set<JobName>(["import", "torrent_reuse", "torrent_reuse_feed"]);
   for (const kind of JOB_TYPES) {
     if (Number(routes.has(kind)) + Number(deferred.has(kind)) + Number(acquisitions.has(kind)) !== 1)
       throw Error("Missing or ambiguous operation binding: " + kind);
@@ -277,10 +276,9 @@ export function bindJobRunner(host: WorkerStartup, options: Options) {
         if (typeof next !== "function" && next.to === "handoff") {
           // Releasing the existing reservation and claiming the uncovered
           // items must either both commit or leave the old worker resumable.
-          const items = next.remainingItems;
           jobs.transaction(() => {
             lease.finish({to:"done"});
-            admitRemainder(db, jobs, job.id, items);
+            projectContinuation(db, jobs, job.id, generation);
           });
         } else lease.finish(next);
       } finally { committing = false; }

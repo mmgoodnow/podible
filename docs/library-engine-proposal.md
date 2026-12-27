@@ -1,8 +1,9 @@
 # A library that can make a decision before a download exists
 
-**Design for review.** Start from the [51 product requirements](lifecycle-requirements.md).
+**Approved direction.** Start from the [51 product requirements](lifecycle-requirements.md).
 The [2C checkpoint](engine-stage-2c.md) at `149ef887` is our comparison.
-This proposal leaves the approved tests and the running application unchanged.
+The first checkpoint runs only on the integration branch. The wider design
+below describes the target, including parts that have yet to move to the engine.
 
 ## The first decision belongs to the library
 
@@ -231,7 +232,7 @@ Reread when neighbors change. Rerank saved facts when only preferences change.
 | Delete from lifecycle control | The `FeedState` and `FeedDecision` overload, `consider` as an independent decision maker, worker-selected feed routing and TV remainder admission. Keep the facts and invariant checks each protected. |
 | Leave independent | Authentication, asset generation, chapter analysis, live telemetry and protocol transport. Any observation affecting the library re-enters through the same boundary. |
 
-## First checkpoint I would build
+## First checkpoint on the integration branch
 
 Start by removing the parallel feed contract and the requirement for a job
 key on a decision. Keep unrelated services running. Do not introduce an
@@ -257,7 +258,7 @@ server, SQLite and worker with external systems simulated.
    lifecycle writes outside the commit boundary. Compare replay with the
    actual stored rows after each turn.
 
-This is a proposed first checkpoint. The [97 reviewed scenarios](engine-acceptance.md)
+The [97 reviewed scenarios](engine-acceptance.md)
 still govern release, including conversions, access control, the fictional
 album, mixed ownership and restoration. Rehearse migration on a copy, carrying
 forward requests, IDs, evidence, playback links, uncertain actions and seed

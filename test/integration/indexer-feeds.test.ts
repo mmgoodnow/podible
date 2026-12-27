@@ -479,8 +479,34 @@ test("committed anchors survive a later provider failure and restart without dup
   } finally { await s.stop(); reopened?.close(); await s.close(); }
 }, 15_000);
 
+// Compare immutable source, observation and delivery identities even if an
+// earlier page has already finished processing by the time a later one fails.
+function pageHistory(db:Database) {
+  const rows=db.query<{id:number;title:string},[]>(
+    "SELECT id,payload_json->>'$.title' AS title FROM release_inbox ORDER BY id").all();
+  const pages=db.query<{event_id:string;event:string;at:string;job:number;run_id:string;ids:string},[]>(`
+    SELECT e.event_id,e.event,e.at,e.source_job_id AS job,x.run_id,j.payload_json->'$.releaseIds' AS ids
+    FROM lifecycle_engine_events e LEFT JOIN jobs j ON j.id=e.source_job_id AND j.type='movie_feed_match'
+    LEFT JOIN job_executions x ON x.job_id=j.id
+    WHERE e.event->>'$.kind'='arrived' ORDER BY e.id`).all();
+  expect(pages.every(p=>!!p.run_id && !!p.job && !!p.ids)).toBe(true);
+  expect(pages.flatMap(p=>JSON.parse(p.ids) as number[])).toEqual(rows.map(r=>r.id));
+  expect(db.query("SELECT id FROM jobs WHERE type='movie_feed_match' ORDER BY id").values())
+    .toEqual(pages.map(p=>[p.job]));
+  expect(db.query("SELECT id FROM lifecycle_acquisitions").values()).toEqual([]);
+  expect(db.query("SELECT job_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
+  return {rows,pages};
+}
+
+function expectPreserved(db:Database, earlier:ReturnType<typeof pageHistory>) {
+  const current=pageHistory(db);
+  expect(current.rows.slice(0,earlier.rows.length)).toEqual(earlier.rows);
+  expect(current.pages.slice(0,earlier.pages.length)).toEqual(earlier.pages);
+  return current;
+}
+
 for (const failureAt of ["second-fanout", "cursor"]) {
-  test(`feed ${failureAt} failure atomically rolls back inbox, fanout/outbox, and cursor before safe replay`, async () => {
+  test(`feed ${failureAt} failure preserves committed pages and rolls back the failed page and cursor before safe replay`, async () => {
     const s = await setup();
     try {
       // Initialize jobs, then hold dispatch so pending outbox rows are observable.
@@ -489,11 +515,12 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       s.setRows([result("old-head")]);
       await pollIndexers(s.context);
       const before = s.repo.releaseInbox.feed(feedId)!;
+      const original=pageHistory(s.db);
       const jobs = s.count("jobs"),
         commands = s.count("job_executions");
       s.setRows([
         ...Array.from({ length: 200 }, (_, i) => result(`new-${i}`)),
-        result("old-head"),
+        result("final-new"), result("old-head"),
       ]);
       s.db.exec(
         failureAt === "second-fanout"
@@ -508,22 +535,31 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       await expect(pollIndexers(s.context)).rejects.toThrow(
         "injected feed commit failure",
       );
-      expect(s.count("release_inbox")).toBe(1);
-      expect(s.count("jobs")).toBe(jobs);
-      expect(s.count("job_executions")).toBe(commands);
+      const survived=failureAt==="second-fanout" ? 1 : 2;
+      const held=expectPreserved(s.db,original);
+      expect(held.rows.map(r=>r.title)).toEqual([result("old-head").title,
+        ...Array.from({length:survived*100},(_,i)=>result("new-"+i).title)]);
+      expect(held.pages).toHaveLength(1+survived);
+      expect(s.count("jobs")).toBe(jobs+survived);
+      expect(s.count("job_executions")).toBe(commands+survived);
+      expect(s.db.query("SELECT id FROM lifecycle_engine_events WHERE decision IS NOT NULL").values()).toEqual([]);
       expect(s.repo.releaseInbox.feed(feedId)).toEqual(before);
       s.db.exec("DROP TRIGGER reject_feed");
       await pollIndexers(s.context);
-      expect(s.count("release_inbox")).toBe(201);
-      expect(s.count("jobs")).toBe(jobs + 2);
-      expect(s.count("job_executions")).toBe(commands + 2);
+      expect(s.count("release_inbox")).toBe(202);
+      expect(s.count("jobs")).toBe(jobs + 3);
+      expect(s.count("job_executions")).toBe(commands + 3);
+      const recovered=expectPreserved(s.db,held);
+      expect(recovered.rows.at(-1)!.title).toBe(result("final-new").title);
+      expect(recovered.pages).toHaveLength(4);
       expect(s.repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(0);
       expect(s.repo.releaseInbox.feed(feedId)!.head_key).toBe(
         feedReleaseKey(result("new-0")),
       );
       await pollIndexers(s.context);
-      expect(s.count("jobs")).toBe(jobs + 2);
-      expect(s.count("release_inbox")).toBe(201);
+      expect(s.count("jobs")).toBe(jobs + 3);
+      expect(s.count("release_inbox")).toBe(202);
+      expect(pageHistory(s.db)).toEqual(recovered);
     } finally {
       await s.close();
     }
@@ -537,6 +573,7 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
     s.setRows(Array.from({ length: 5 }, (_, i) => result(`failure-anchor-${i}`)));
     await pollIndexers(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
+    const original=pageHistory(s.db);
     const fresh = Array.from({ length: 100 }, (_, i) => result(`partial-${i}`));
     s.context.indexerFeedGateway = s.gateway((url) =>
       Number(url.searchParams.get("offset")) === 0
@@ -557,8 +594,9 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
     expect(failed.last_error).toContain("429");
     expect(JSON.stringify(failed)).not.toContain("private upstream");
     expect(JSON.stringify(failed)).not.toContain("private-feed-key");
-    expect(s.count("release_inbox")).toBe(5);
-    expect(s.repo.jobs.listJobsByType("movie_feed_match")).toHaveLength(1);
+    const held=expectPreserved(s.db,original);
+    expect(held.rows.slice(5).map(r=>r.title)).toEqual(fresh.map(r=>r.title));
+    expect(held.pages).toHaveLength(2);
     reopened = new Database(path.join(s.root, "app.sqlite"));
     const repo = testStores(reopened);
     const requests = s.requests.length;
@@ -572,6 +610,7 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
     });
     expect(s.requests).toHaveLength(requests);
     expect(repo.releaseInbox.feed(feedId)).toEqual(failed);
+    expect(pageHistory(reopened)).toEqual(held);
     repo.releaseInbox.fail(
       feedId,
       indexerFailure(source.name, 503, Date.now() - 1),
@@ -581,14 +620,20 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
       ...s.context,
       db: repo.db,
       getSettings: () => repo.settings.ensureSettings(),
-      indexerFeedGateway: s.gateway(() => new Response(xml([], 0, 0))),
+      indexerFeedGateway: s.gateway(url => {
+        const offset=Number(url.searchParams.get("offset"));
+        const recovered=[...fresh,result("last-page"),result("failure-anchor-0")];
+        return new Response(xml(recovered.slice(offset,offset+100),offset,recovered.length));
+      }),
     });
     expect(repo.releaseInbox.feed(feedId)).toMatchObject({
-      head_key: before.head_key,
+      head_key: feedReleaseKey(fresh[0]!),
       retry_at: null,
       last_error: null,
     });
-    expect(s.count("release_inbox")).toBe(5);
+    const recovered=expectPreserved(reopened,held);
+    expect(recovered.rows.slice(105).map(r=>r.title)).toEqual([result("last-page").title]);
+    expect(recovered.pages).toHaveLength(3);
     expect(s.searches()).toBe(0);
   } finally {
     reopened?.close();
@@ -694,9 +739,10 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
     s.setRows(prior);
     await pollIndexers(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
+    const original=pageHistory(s.db);
     const healthy = { ...source, name: "Healthy", baseUrl: "https://feed.invalid/2/api" };
     s.context.indexerFeedSources = async () => [source, healthy];
-    const partial = Array.from({ length: 100 }, (_, i) => result(`uncommitted-${i}`));
+    const partial = Array.from({ length: 100 }, (_, i) => result(`early-${i}`));
     s.context.indexerFeedGateway = s.gateway((url) =>
       Number(url.searchParams.get("offset")) === 0
         ? new Response(xml(partial, 0, 500))
@@ -712,8 +758,9 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
     const failed = s.repo.operations.get(runId);
     expect(failed?.status).toBe("failed");
     expect(s.repo.releaseInbox.feed(feedId)).toEqual(before);
-    expect(s.count("release_inbox")).toBe(5);
-    expect(s.repo.jobs.listJobsByType("movie_feed_match")).toHaveLength(1);
+    const held=expectPreserved(s.db,original);
+    expect(held.rows.slice(5).map(r=>r.title)).toEqual(partial.map(r=>r.title));
+    expect(held.pages).toHaveLength(2);
     expect(s.repo.releaseInbox.feed(feedIdentity(healthy, "movie"))).toBeNull();
     for (const secret of ["mam_id", "private-feed-key"]) expect(JSON.stringify(failed)).not.toContain(secret);
 
@@ -735,8 +782,9 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
     expect(blocked.last_success_at).toBe(before.last_success_at);
     expect(Date.parse(blocked.retry_at!)).toBeGreaterThan(Date.now());
     expect(s.requests.map((url) => url.pathname)).toEqual(["/2/api"]);
-    expect(s.count("release_inbox")).toBe(6);
-    expect(s.repo.jobs.listJobsByType("movie_feed_match")).toHaveLength(2);
+    expect(s.count("release_inbox")).toBe(106);
+    const restartedPages=expectPreserved(s.db,held);
+    expect(s.repo.jobs.listJobsByType("movie_feed_match")).toHaveLength(3);
 
     await s.stop();
     s.requests.length = 0;
@@ -748,23 +796,27 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
     await s.sync();
     expect(s.requests.map((url) => url.pathname)).toEqual(["/2/api"]);
     expect(s.repo.releaseInbox.feed(feedId)).toEqual(blocked);
-    expect(s.count("release_inbox")).toBe(7);
+    expect(s.count("release_inbox")).toBe(107);
+    const healthyPages=expectPreserved(s.db,restartedPages);
 
     await s.stop();
     s.repo.releaseInbox.fail(feedId, indexerFailure(source.name, 429, Date.now() - 1), new Date().toISOString());
     s.requests.length = 0;
-    s.context.indexerFeedGateway = s.gateway((url) => new Response(xml(
-      url.pathname === "/1/api" ? [result("recovered"), ...prior] : [result("healthy-second")], 0,
-      url.pathname === "/1/api" ? 6 : 1,
-    )));
+    s.context.indexerFeedGateway = s.gateway((url) => {
+      const rows=url.pathname==="/1/api" ? [result("recovered"),...partial,...prior] : [result("healthy-second")];
+      const offset=Number(url.searchParams.get("offset"));
+      return new Response(xml(rows.slice(offset,offset+100),offset,rows.length));
+    });
     await s.start();
     await s.sync();
-    expect(s.requests.map((url) => url.pathname)).toEqual(["/1/api", "/2/api"]);
+    expect(s.requests.map((url) => url.pathname)).toEqual(["/1/api", "/1/api", "/2/api"]);
     expect(s.repo.releaseInbox.feed(feedId)).toMatchObject({
       head_key: feedReleaseKey(result("recovered")), last_error: null, retry_at: null,
     });
-    expect(s.count("release_inbox")).toBe(8);
-    expect(s.repo.jobs.listJobsByType("movie_feed_match")).toHaveLength(4);
+    expect(s.count("release_inbox")).toBe(108);
+    const recovered=expectPreserved(s.db,healthyPages);
+    expect(recovered.rows.slice(107).map(r=>r.title)).toEqual([result("recovered").title]);
+    expect(s.repo.jobs.listJobsByType("movie_feed_match")).toHaveLength(5);
     expect(s.searches()).toBe(0);
   } finally { await s.close(); }
 }, 15_000);

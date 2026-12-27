@@ -4,7 +4,9 @@ import { journal } from "@podible/lifecycle/engine-journal";
 import { releaseHealth } from "../../runtime/persistence/transfers";
 import { library } from "../../runtime/persistence/engine-library";
 import { readRequest } from "../../runtime/persistence/engine-request";
-import { pendingFeed } from "../../runtime/persistence/engine-feed";
+import { decide } from "../../runtime/persistence/engine-decision";
+import { cachedReading } from "../../runtime/persistence/engine-readings";
+import { pendingFeed, retainedFeed } from "../../runtime/persistence/engine-feed";
 import { watchFeed } from "../../runtime/persistence/engine-feed-signal";
 import { driveLifecycle } from "../lifecycle/host";
 import type { BaseTurn } from "../turn";
@@ -22,6 +24,9 @@ export function dispatchLifecycle(db:Database, turn:BaseTurn, settings:AppSettin
     : { media: library(db,jobId,settings,clients,turn.check), current: () => readRequest(db,jobId) };
   return driveLifecycle(turn,settings,{
     store:journal(db,jobId,turn.generation),
+    decide:(state,input,project)=>decide(db,state,input,project),
+    cached:key=>cachedReading(db,key),
+    retained:setup=>retainedFeed(db,setup.catalog,setup.source ?? output.media.format,setup.policy.maxBatch),
     pending, watch:()=>watchFeed(db,jobId,()=>pending().length>0),
     ...output, readers,
     blocked:(key,infoHash)=>health.isOfferBlocked({key,infoHash}),

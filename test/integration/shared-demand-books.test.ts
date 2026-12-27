@@ -17,6 +17,11 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { scopes } from "../../src/runtime/persistence/engine-feed-targets";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 
+// A withdrawn book is still recognizable. Only live demand authorizes work.
+function wanted(db: Database, media: "audio" | "ebook", id: number) {
+  return (scopes(db, media, ["book:" + id]).get(id) ?? []).filter(r => r.demand !== null).map(r => r.item);
+}
+
 function fixture(db: Database) {
   initializeApplication(db);
   expect(db.query("SELECT type FROM sqlite_schema WHERE name='book_requests'").get()).toBeNull();
@@ -36,7 +41,7 @@ test("last withdrawal stops discovery without losing the book, even across offli
     const book = repo.catalog.getBook(id)!;
     expect(book.title).toBe("Atlas");
     expect(repo.catalog.claims(book)).toEqual([]);
-    for (const media of ["ebook","audio"] as const) expect(scopes(db, media).has(id)).toBe(false);
+    for (const media of ["ebook","audio"] as const) expect(wanted(db, media, id)).toEqual([]);
     expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(false);
   };
   check();
@@ -58,11 +63,11 @@ test("evicting audio suppresses only audio until a repeat request, without losin
   const key = {namespace:"item",id:"audio:"+id};
   repo.retention.evict(key,{expectedRevision:0,reason:"Storage pressure"});
   const reopened = testStores(db);
-  expect(scopes(db, "audio").has(id)).toBe(false);
-  expect(scopes(db, "ebook").has(id)).toBe(true);
+  expect(wanted(db, "audio", id)).toEqual([]);
+  expect(wanted(db, "ebook", id)).toEqual(["ebook:" + id]);
   expect(reopened.catalog.claims(book)).toEqual(claims);
   reopened.catalog.recordRequest(id,reader.id);
-  expect(scopes(db, "audio").has(id)).toBe(true);
+  expect(wanted(db, "audio", id)).toEqual(["audio:" + id]);
   expect(reopened.catalog.claims(book)).toEqual(claims);
   expect(reopened.retention.events(key).map(event=>event.action)).toEqual(["evicted","requested"]);
 });
@@ -113,9 +118,9 @@ test("books keep other readers' demand, stop after the last withdrawal and can b
   const { repo, reader } = fixture(db);
   const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "other" });
   const book = repo.catalog.createBook({ title: "Imported", author: "A. Writer" });
-  const discovery = (wanted: boolean) => {
+  const discovery = (requested: boolean) => {
     for (const media of ["audio", "ebook"] as const)
-      expect(scopes(db, media).get(book.id)?.map(row => row.item) ?? []).toEqual(wanted ? [media + ":" + book.id] : []);
+      expect(wanted(db, media, book.id)).toEqual(requested ? [media + ":" + book.id] : []);
   };
   expectDemand(db, book.id, null);
   discovery(true);

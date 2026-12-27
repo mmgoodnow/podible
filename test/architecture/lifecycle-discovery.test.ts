@@ -95,7 +95,7 @@ async function setup(f: Awaited<ReturnType<typeof fixture>>, { includeFuture = f
   const origins = () => sql(`SELECT l.value->>'$.title',l.value->>'$.id',p.value->>'$.transport',
     p.value->>'$.entry',p.value->>'$.endpoint',p.value->>'$.firstSeenAt'
     FROM lifecycle_engine_events e JOIN json_each(e.facts,'$.listings') l
-    JOIN json_each(l.value,'$.foundBy') p WHERE p.value->>'$.via'='feed'`);
+    JOIN json_each(l.value,'$.foundBy') p WHERE e.job_id IS NOT NULL AND p.value->>'$.via'='feed'`);
   const jobs = () => sql(`SELECT j.id,j.type,o.status,o.due_ms FROM jobs j JOIN job_executions e ON e.job_id=j.id
     JOIN operations o ON o.id=e.run_id ORDER BY j.id`);
   if (!holdSearch) await start(root)();
@@ -118,8 +118,8 @@ async function save(f: Awaited<ReturnType<typeof fixture>>, name: string, observ
   await mkdir(target, { recursive: true });
   await writeFile(join(target, "observations.json"), JSON.stringify({ ...observations, replay }, null, 2));
   await copyFile(join(f.root, "external.jsonl"), join(target, "external.jsonl"));
-  const turns = f.db.query(`SELECT job_id,generation,turn,at,event,facts,decision
-    FROM lifecycle_engine_events ORDER BY job_id,generation,turn`).all();
+  const turns = f.db.query(`SELECT id,event_id,job_id,generation,turn,at,event,state,facts,decision
+    FROM lifecycle_engine_events ORDER BY id`).all();
   await writeFile(join(target, "journal.json"), JSON.stringify(turns, null, 2));
 }
 
@@ -183,10 +183,11 @@ for (const intake of ["push", "rss"] as const) test("S02." + intake + " reaches 
       expect(ambiguousOrigins).toHaveLength(1);
       const unresolved = app.sql(`SELECT l.value->>'$.listing',json_array_length(l.value,'$.prospects'),
         l.value->>'$.unresolved[0].reason' FROM lifecycle_engine_events e
-        JOIN json_each(e.event,'$.receipt.result.value.results') l WHERE l.value->>'$.unresolved[0].reason' IS NOT NULL`);
+        JOIN json_each(coalesce(e.event->'$.reading.results',e.event->'$.receipt.result.value.results')) l
+        WHERE e.job_id IS NOT NULL AND l.value->>'$.unresolved[0].reason' IS NOT NULL`);
       expect(unresolved).toEqual([[ambiguousOrigins[0]![1], 0, "missing-evidence"]]);
     } else expect(ambiguousOrigins).toEqual([]);
-    expect(app.sql("SELECT facts->>'$.policy.assistance.mode' FROM lifecycle_engine_events WHERE turn=0")).toEqual([["off"]]);
+    expect(app.sql("SELECT facts->>'$.policy.assistance.mode' FROM lifecycle_engine_events WHERE job_id IS NOT NULL AND turn=0")).toEqual([["off"]]);
     const deliveries = app.sql("SELECT job_id,release_id,source_job_id FROM lifecycle_engine_deliveries");
     expect(deliveries.some(d => d[0] === app.waiting[0] && d[1] === original.id)).toBe(true);
     expect(app.actions().some(r => r[0] === app.waiting[0] && r[4] === "batch")).toBe(true);
@@ -294,7 +295,7 @@ test("a push wakes the same acquisition while the worker's title search is still
     expect(flow.find(c => c.kind === "accepted")?.subject).toBe(sourceRow(root, clear).infoHash!);
     expect(app.count("search")).toBe(1);
     expect(app.count("model")).toBe(0);
-    expect(app.sql("SELECT DISTINCT job_id FROM lifecycle_engine_events")).toEqual([[app.waiting[0]!]]);
+    expect(app.sql("SELECT DISTINCT job_id FROM lifecycle_engine_events WHERE job_id IS NOT NULL")).toEqual([[app.waiting[0]!]]);
     expect(app.sql("SELECT job_id FROM lifecycle_engine_deliveries")).toEqual([[app.waiting[0]!]]);
     expect(app.jobs().every(row => row[2] === "done")).toBe(true);
     expect(app.notices()).toHaveLength(1);

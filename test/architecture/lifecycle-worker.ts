@@ -9,7 +9,7 @@ import { createFixtureMovieServices } from "../fixtures/movie-services";
 import { fixtureServices } from "../fixtures/tv-services";
 import { probeVideo } from "../../src/media/probe-video";
 import * as engine from "@podible/engine/step";
-import type { FeedDecision, FeedInput, FeedState } from "@podible/engine/values/engine";
+import { registrations } from "../../src/worker/lifecycle/readers";
 import { calls, external, feedSource, record } from "./lifecycle-client";
 
 const [root,mode,clock]=process.argv.slice(2);
@@ -36,22 +36,29 @@ function served(serverPath:string, kind:"movies"|"tv") {
 movies.library.verify=async (_movie,paths)=>paths.length===1 && served(paths[0],"movies");
 tv.library.verify=async (_entry,files)=>files.length===1 && served(files[0].serverPath,"tv");
 const original=engine.step;
-function traced(state:FeedState,input:FeedInput):FeedDecision;
-function traced(...args:Parameters<typeof original>):ReturnType<typeof original>;
-function traced(...[state,input]:[FeedState,FeedInput]|Parameters<typeof original>) {
+function traced(...[state,input]:Parameters<typeof original>) {
   assertData(state);
   assertData(input);
-  if(input.event.kind==="consider") {
-    // Observe the real connection *before* the reducer runs. A rollback alone
-    // could hide a reservation made by the caller earlier in this transaction.
-    record(root,"consider",JSON.stringify({id:input.id,
+  const event=input.event;
+  if(event.kind==="arrived" || event.kind==="view-observed" || state.claims?.length) {
+    // This uses the worker's own connection, so a later transaction rollback
+    // cannot conceal early admission or effects.
+    const persisted=db.query<{premature:number;owned:number},[string]>(
+      "SELECT decision IS NOT NULL AS premature, job_id IS NOT NULL AS owned FROM lifecycle_engine_events WHERE event_id=?"
+    ).get(input.id);
+    record(root,"library-step",JSON.stringify({id:input.id,kind:event.kind,
+      premature:Boolean(persisted?.premature),owned:Boolean(persisted?.owned),
       acquisitions:db.query("SELECT id,reason FROM lifecycle_acquisitions ORDER BY id").values()}));
-  } else record(root,"step",input.id);
+  } else {
+    // A job cursor is optional metadata. Recover it from the row under test
+    // rather than assuming it is encoded in the event ID.
+    const cursor=db.query<{position:string},[string]>(
+      "SELECT job_id||':'||generation||':'||turn AS position FROM lifecycle_engine_events WHERE event_id=?"
+    ).get(input.id)?.position;
+    record(root,"step",cursor ?? input.id);
+  }
   if(mode==="stop")throw new Error("Stopped before lifecycle decision");
-  const {event}=input;
-  const decision="items" in state && event.kind==="consider" ? original(state,{...input,event}) :
-    !("items" in state) && event.kind!=="consider" ? original(state,{...input,event}) : null;
-  if(!decision)throw Error("Mismatched lifecycle state and event");
+  const decision=original(state,input);
   assertData(decision);
   if (mode==="crash-before-extension" && decision.changes.some(c=>c.kind==="activate" && c.previous!==null))
     process.kill(process.pid,"SIGKILL");
@@ -60,6 +67,17 @@ function traced(...[state,input]:[FeedState,FeedInput]|Parameters<typeof origina
   return decision;
 }
 if (!process.env.DISCOVERY_CLOCK_MS) spyOn(engine,"step").mockImplementation(traced);
+if (existsSync(join(root,"trace-readings"))) {
+  // Count actual reader calls independently of how they are journaled.
+  for (const {reader} of Object.values(registrations)) {
+    const read=reader.readListings.bind(reader);
+    spyOn(reader,"readListings").mockImplementation((input,hints)=>{
+      record(root,"read-listings",JSON.stringify({format:input.key.format,work:input.key.work,
+        revision:input.key.revision,listings:input.listings.map(l=>l.id)}));
+      return read(input,hints);
+    });
+  }
+}
 const network=spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected external request"));
 external(root,mode);
 const lifecycleReaders=existsSync(join(root,"catalog-enabled"))

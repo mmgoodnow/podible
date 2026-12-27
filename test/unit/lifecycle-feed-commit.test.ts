@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import { admissionEligibility } from "@podible/engine/demand";
-import { step } from "@podible/engine/step";
-import type { FeedInput, FeedState } from "@podible/engine/values/engine";
-import { recordFeedDecision, type FeedCommit } from "@podible/lifecycle/engine-journal";
+import { emptySlice, step } from "@podible/engine/step";
+import type { Input, Slice } from "@podible/engine/values/engine";
+import type { Commit } from "@podible/lifecycle/engine-journal";
 import { openDatabase } from "../../src/db";
 import { defaultPolicy } from "../../src/media/lifecycle-policy";
-import { reserveFeed } from "../../src/runtime/persistence/engine-feed-storage";
-import { routeFeed } from "../../src/runtime/persistence/engine-feed";
+import { decide } from "../../src/runtime/persistence/engine-decision";
+import { projectAssignments } from "../../src/runtime/persistence/engine-feed-storage";
+import { acceptFeed } from "../../src/runtime/persistence/engine-intake";
+import { retainedFeed, routeFeed } from "../../src/runtime/persistence/engine-feed";
 import { projectCatalog } from "../../src/runtime/persistence/engine-request";
 import { registrationFor } from "../../src/worker/lifecycle/readers";
+import { fixtureMovie } from "../fixtures/movie-services";
 import { testStores } from "../fixtures/stores";
 
 function application(db: ReturnType<typeof openDatabase>) {
@@ -20,22 +23,29 @@ function application(db: ReturnType<typeof openDatabase>) {
   const registration = registrationFor(format);
   const { fields, schema, readerVersion:reader } = registration;
   const at = "2026-01-01T00:00:00.000Z";
-  const input: FeedInput = {
-    id:"arrival",at,event:{kind:"consider",reading:registration.reader.readListings({
-      catalog,key:{kind:"listings",work,format,reader,schema,catalog:catalog.revision,batch:"arrival",revision:"1"},
-      listings:[{id:"offer",revision:"1",title:"Atlas Taylor EPUB",labels:[],
-        foundBy:[{via:"feed",entry:"1",endpoint:"test",transport:"rss",firstSeenAt:at}]}],
-    })},
+  const key={kind:"listings" as const,work,format,reader,schema,catalog:catalog.revision,batch:"arrival",revision:"1"};
+  const reading = registration.reader.readListings({
+    catalog,key,
+    listings:[{id:"offer",revision:"1",title:"Atlas Taylor EPUB",labels:[],
+      foundBy:[{via:"feed",entry:"1",endpoint:"test",transport:"rss",firstSeenAt:at}]}],
+  });
+  const input: Input = {
+    id:"arrival",at,event:{kind:"batch",input:{key,listings:[
+      {id:"offer",source:{source:"test",externalId:"offer",revision:"1"}},
+    ]},reading},
   };
-  const state: FeedState = {
+  const state: Slice = {
+    ...emptySlice([{scope:"catalog",id:work,revision:catalog.revision}]),
     catalog:{work,revision:catalog.revision,items:catalog.items,fields,queries:[]},
-    policy:defaultPolicy(catalog,registration),items:[{item,active:null,owners:[]}],
+    policy:defaultPolicy(catalog,registration),claims:[{item,owners:[]}],
+    demands:[{id:"test",item,actor:"test",source:"library",purpose:"library",state:"wanted",generation:1}],
   };
   const decision=step(state,input);
-  expect(decision.changes).toEqual([{item,kind:"open",reason:"initial"}]);
-  const record = <T>(apply:(commit:FeedCommit)=>T) => recordFeedDecision(db, source.id, String(id), state, input, decision, apply);
-  const apply = (commit:FeedCommit) => reserveFeed(db, repo.jobs, "ebook", id, [{item,request:id}], commit);
-  const counts = () => [db.query("SELECT id FROM lifecycle_engine_feed_decisions").all().length,
+  expect(decision.changes).toContainEqual({item,kind:"assign",reason:"initial",key});
+  const record = (project:(commit:Commit)=>unknown,eventId=input.id) =>
+    decide(db,state,{...input,id:eventId},(_d,_s,commit)=>project(commit),{sourceJobId:source.id,target:String(id)});
+  const apply = (commit:Commit) => projectAssignments(db, repo.jobs, "ebook", id, [{item,request:id}], commit);
+  const counts = () => [db.query("SELECT id FROM lifecycle_engine_events").all().length,
     repo.jobs.listJobsByType("acquire").length];
   return {record,apply,counts};
 }
@@ -44,14 +54,14 @@ test("a discovery receipt authorizes only the recorded change once within its sy
   using db = openDatabase(":memory:");
   const {record,apply,counts}=application(db);
   expect(()=>record(apply)).toThrow("Unfenced");
-  let escaped:FeedCommit;
-  expect(db.transaction(()=>record(commit=>{
+  let escaped:Commit;
+  db.transaction(()=>record(commit=>{
     escaped=commit;
     expect(()=>apply({...commit})).toThrow("Stale");
     const owners = apply(commit);
     expect(()=>apply(commit)).toThrow("Stale");
-    return owners;
-  }))()).toHaveLength(1);
+    expect(owners).toHaveLength(1);
+  }))();
   expect(()=>db.transaction(()=>apply(escaped))()).toThrow("Stale");
   expect(counts()).toEqual([1,1]);
 });
@@ -59,7 +69,7 @@ test("a discovery receipt authorizes only the recorded change once within its sy
 test("a lost reservation rolls back both the decision and its grant, even before the next microtask", () => {
   using db = openDatabase(":memory:");
   const {record,apply,counts}=application(db);
-  let escaped:FeedCommit;
+  let escaped:Commit;
   expect(()=>db.transaction(()=>record(commit=>{
     escaped=commit;
     apply(commit);
@@ -72,9 +82,10 @@ test("a lost reservation rolls back both the decision and its grant, even before
   expect(counts()).toEqual([0,0]);
   db.transaction(()=>record(apply))();
   expect(counts()).toEqual([1,1]);
+  db.transaction(()=>record(()=>{throw Error("Reapplied duplicate observation");}))();
   // An owner was opened after this input. Reusing the old snapshot must
   // fail instead of redirecting the command to an unapproved existing job.
-  expect(()=>db.transaction(()=>record(apply))()).toThrow("Changed feed owner");
+  expect(()=>db.transaction(()=>record(apply,"late"))()).toThrow("Changed feed owner");
   expect(counts()).toEqual([1,1]);
 });
 
@@ -82,7 +93,7 @@ test("changing a nested admission reason invalidates the saved authorization", (
   using db = openDatabase(":memory:");
   const {record,apply,counts}=application(db);
   expect(()=>db.transaction(()=>record(commit=>{
-    Object.assign(commit.decision.changes[0]!,{reason:"upgrade"});
+    Object.assign(commit.decision.changes.find(c=>c.kind==="assign")!,{reason:"upgrade"});
     apply(commit);
   }))()).toThrow("Stale");
   expect(counts()).toEqual([0,0]);
@@ -128,7 +139,7 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
     url:"https://index.invalid/"+index, guid:String(index), infoHash:null, seeders:1, leechers:0, raw:{},
   })),at);
   const source = repo.jobs.createJob({type:"tv_feed_match",payload:{releaseIds:ids}});
-  const route = db.transaction(()=>routeFeed(db,repo.jobs,registrationFor("tv"),"tv",source.id,ids));
+  const route = db.transaction(()=>routeFeed(db,repo.jobs,registrationFor,source.id,ids));
   expect(route()).toBe(false);
   const jobs = repo.jobs.listJobsByType("tv_acquire");
   expect(jobs).toHaveLength(2);
@@ -137,8 +148,9 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
     JOIN jobs j ON j.acquisition_id=m.acquisition_id WHERE m.reserved=1 ORDER BY m.item_id`).values();
   const expected = second.episodeIds.map((id,i) => ["tv:"+second.targetId+":"+id,i===2?other:owner]);
   expect(reservations()).toEqual(expected);
-  expect(db.query(`SELECT json_extract(value,'$.kind') FROM lifecycle_engine_feed_decisions,
-    json_each(decision,'$.changes') ORDER BY json_extract(value,'$.item')`).values()).toEqual([["deliver"],["deliver"],["open"]]);
+  expect(db.query(`SELECT CASE WHEN c.value->>'$.owner' IS NOT NULL THEN 'deliver' ELSE 'open' END
+    FROM lifecycle_engine_events e,json_each(e.decision,'$.changes') c
+    WHERE c.value->>'$.kind'='assign' ORDER BY c.value->>'$.item'`).values()).toEqual([["deliver"],["deliver"],["open"]]);
   expect(route()).toBe(false);
   expect(reservations()).toEqual(expected);
   expect(repo.jobs.listJobsByType("tv_acquire")).toHaveLength(2);
@@ -162,4 +174,70 @@ test("independently approved episodes can span seasons while an explicit upgrade
   }
   expect(reserve(false)).toEqual([2]);
   expect(reserve(true)).toEqual([1,1]);
+});
+
+test("late requests recover original page neighbors without displacing exact references", () => {
+  using db=openDatabase(":memory:");
+  const repo=testStores(db);
+  const at="2026-01-01T00:00:00.000Z";
+  repo.releaseInbox.ensureFeed("late","test","ebook",at);
+  const row=(guid:string,title:string,mediaType:"ebook"|"tv"="ebook")=>({
+    title,mediaType,provider:"test",sizeBytes:100,url:"https://index.invalid/"+guid,
+    guid,infoHash:null,seeders:1,leechers:0,raw:{},
+  });
+  const ingest=db.transaction((rows:ReturnType<typeof row>[],time=at)=>{
+    const ids=repo.releaseInbox.ingest("late",rows,time);
+    acceptFeed(db,repo.jobs,"late","ebook",ids);
+    return ids;
+  });
+  const book=row("one","Atlas Taylor EPUB");
+  const ids=ingest([book,row("two","Part 2"),row("three","Show S01E01","tv")]);
+  const pages=()=>db.query("SELECT event_id,at,source_job_id,decision FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived'").values();
+  const pending=pages();
+  expect(pending).toHaveLength(1);
+  expect(pending[0]![3]).toBeNull();
+  const later="2026-01-01T00:10:00.000Z";
+  expect(ingest([{...book,url:"https://index.invalid/renewed"}],later)).toEqual([]);
+  expect(pages()).toEqual(pending);
+  const route=db.transaction((ids:number[])=>{
+    const source=Number(pages().at(-1)![2]);
+    expect(routeFeed(db,repo.jobs,registrationFor,source,ids)).toBe(false);
+  });
+  route(ids);
+  expect(pages()[0]!.slice(0,3)).toEqual(pending[0]!.slice(0,3));
+  expect(pages()[0]![3]).not.toBeNull();
+  const changed=ingest([{...book,title:"A Different Work"}],later);
+  expect(changed).toHaveLength(1);
+  expect(changed[0]).not.toBe(ids[0]);
+  route(changed);
+  const id=repo.catalog.createBook({title:"Atlas",author:"Taylor"}).id;
+  const {catalog}=projectCatalog(db,"book:"+id,"ebook",["ebook:"+id]);
+  const found=(limit:number)=>retainedFeed(db,catalog,"ebook",limit);
+  expect(found(1).map(o=>o.inboxId)).toEqual([ids[0]!]);
+  expect(found(10).map(o=>o.inboxId)).toEqual(ids.slice(0,2));
+  expect(found(10)[0]!.url).toBe("https://index.invalid/renewed");
+});
+
+test("movie catalog keeps shared aliases and invalidates readings only on relevant ambiguity", () => {
+  using db=openDatabase(":memory:");
+  const repo=testStores(db);
+  const film=repo.movies.upsertMovie({...fixtureMovie,title:"Café Noir",originalTitle:"Black Coffee",year:2020});
+  const project=()=>projectCatalog(db,"movie:"+film.id,"movie",["movie:1"]).catalog;
+  const first=project();
+  expect(first.groups[0].names).toEqual(["Café Noir","Black Coffee"]);
+  expect(first.groups[0].ambiguousNames).toBeUndefined();
+  const other={...fixtureMovie,tmdbId:102,title:"A Different Work",originalTitle:"CAFE.Noir"};
+  repo.movies.upsertMovie({...other,year:1988});
+  expect(project().revision).toBe(first.revision);
+  repo.movies.upsertMovie({...other,year:2020});
+  const shared=project();
+  expect(shared.groups[0].ambiguousNames).toEqual(["Café Noir"]);
+  expect(shared.groups[0].names).toEqual(first.groups[0].names);
+  expect(shared.revision).not.toBe(first.revision);
+  repo.movies.upsertMovie({...other,year:null,title:"Black-Coffee"});
+  expect(project().groups[0].ambiguousNames).toEqual(["Café Noir","Black Coffee"]);
+  repo.movies.upsertMovie({...other,year:1988});
+  expect(project().revision).toBe(first.revision);
+  repo.movies.upsertMovie({...film,year:null});
+  expect(project().groups[0].ambiguousNames).toEqual(["Café Noir"]);
 });

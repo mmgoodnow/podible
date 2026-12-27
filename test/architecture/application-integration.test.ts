@@ -142,9 +142,9 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     using matcher = spyOn(engine, "step");
     using admission = spyOn(demand, "dispatchAdmission");
     await app.drain();
-    const matched = f.db.query<{source_job_id: number}, []>("SELECT DISTINCT source_job_id FROM lifecycle_engine_feed_decisions").all().map(row => row.source_job_id);
+    const matched = f.db.query<{source_job_id: number}, []>("SELECT DISTINCT source_job_id FROM lifecycle_engine_events WHERE job_id IS NULL AND event->>'$.kind'='arrived'").all().map(row => row.source_job_id);
     expect(matched.sort()).toEqual(queue.map(j => j.id).sort());
-    expect(matcher.mock.calls.filter(([state]) => "items" in state).length)
+    expect(matcher.mock.calls.filter(([, input]) => input.event.kind === "arrived").length)
       .toBeGreaterThanOrEqual(matched.length);
     for (const job of queue) expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
     expect(admission.mock.calls.flatMap(([plan]) => plan.needed).sort()).toEqual(items.map(i => i.itemId).sort());
@@ -254,7 +254,7 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       expect(match).not.toHaveBeenCalled();
       expect(admission).not.toHaveBeenCalled();
       expect(db.query("SELECT job_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
-      expect(db.query("SELECT id FROM lifecycle_engine_feed_decisions").values()).toEqual([]);
+      expect(db.query("SELECT id FROM lifecycle_engine_events WHERE job_id IS NULL AND decision IS NOT NULL").values()).toEqual([]);
       expect(db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([]);
       expect(db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
     });

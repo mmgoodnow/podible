@@ -247,3 +247,37 @@ test("year and actual resolution conflicts cannot disappear behind a matching mo
   expect(r.bundles).toEqual([]);
   expect(r.conflicts.map(c => c.reason)).toEqual(["wrong-identity", "contradictory-labels"]);
 });
+
+test("a shared movie title needs independent title evidence in listings and files", () => {
+  const scope = catalog("movie");
+  scope.groups = [{ ...scope.groups[0], names: ["Orchard", "La Forêt", "Hidden Grove"],
+    ambiguousNames: ["LA FORET", "Orchard"] }];
+  // The same ambiguous title can also appear on the subject itself.
+  scope.subjects = [{ id: "a", titles: ["Orchard"], properties: [["year", "2020"]] }];
+  const { listings, files } = fixture("movie", scope);
+  for (const title of ["La.Forêt.2020", "Orchard", "La-Foret.Orchard.2020"]) {
+    const result = listings(listing("a", title)).results[0];
+    expect(result.prospects).toEqual([]);
+    expect(result.unresolved[0]?.reason).toBe("missing-evidence");
+    for (const stage of ["declared", "observed"] as const) {
+      const reading = files(stage, file(title + ".mkv"));
+      expect(reading.bundles).toEqual([]);
+      expect(reading.unresolved[0]?.reason).toBe("missing-evidence");
+    }
+  }
+  for (const title of ["Hidden.Grove.2020", "Orchard.Hidden.Grove.2020"]) {
+    expect(listings(listing("b", title)).results[0].prospects).toHaveLength(1);
+    expect(files("observed", file(title + ".mkv")).bundles).toHaveLength(1);
+  }
+});
+
+test("a shorter movie name within a shared title is not independent evidence", () => {
+  const scope = catalog("movie");
+  scope.groups = [{ ...scope.groups[0], names: ["Orchard", "The Orchard"],
+    ambiguousNames: ["The Orchard"] }];
+  const { listings } = fixture("movie", scope);
+  expect(listings(listing("a", "The.Orchard.2020")).results[0].prospects).toEqual([]);
+  expect(listings(listing("b", "The.Orchard.AKA.Orchard.2020")).results[0].prospects).toHaveLength(1);
+  scope.groups = [{ ...scope.groups[0], ambiguousNames: ["Orchard"] }];
+  expect(listings(listing("c", "The.Orchard.2020")).results[0].prospects).toHaveLength(1);
+});

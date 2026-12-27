@@ -92,14 +92,15 @@ async function checkDelivery(sweep: Sweep, f: Fixture, kind: "movie_feed_match" 
   });
   expect(expired).toThrow(LostLease);
   const rows = f.db.query(`
-    SELECT j.type, d.release_id, f.state, f.input, f.decision FROM lifecycle_engine_deliveries d
-    JOIN jobs j ON j.id=d.job_id JOIN lifecycle_engine_feed_decisions f ON f.source_job_id=d.source_job_id
+    SELECT j.type, d.release_id, f.state, f.event, f.decision FROM lifecycle_engine_deliveries d
+    JOIN jobs j ON j.id=d.job_id JOIN lifecycle_engine_events f ON f.event_id=d.event_id AND f.source_job_id=d.source_job_id
+    JOIN json_each(f.decision,'$.changes') c ON c.value->>'$.kind'='assign' AND f.job_id IS NULL
     WHERE d.source_job_id=?`).values(id);
   expect(rows).toHaveLength(1);
   expect(rows[0]!.slice(0, 2)).toEqual([job, release]);
   expect(JSON.stringify(rows)).not.toContain(secret);
-  expect(JSON.parse(String(rows[0]![4])).changes).toEqual([
-    { kind: "open", item: expect.any(String), reason: "initial" },
+  expect(JSON.parse(String(rows[0]![4])).changes.filter((c: {kind: string}) => c.kind==="assign")).toEqual([
+    { kind: "assign", item: expect.any(String), reason: "initial", key: expect.any(Object) },
   ]);
 }
 
