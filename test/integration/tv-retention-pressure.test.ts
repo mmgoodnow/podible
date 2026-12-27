@@ -26,7 +26,7 @@ async function fixture() {
     pressureSeason(repo, user, number);
   }
   const pressure = (tv: TvRetentionAdapters, observe?: Parameters<typeof runCleanup>[4]) =>
-    runCleanup(repo, repo.jobs.createJob({ type: "retention_cleanup" }).id, {}, tv, observe);
+    runCleanup(repo, repo.jobs.schedule({ type: "retention_cleanup" }).id, {}, tv, observe);
   const disk = (available: number | null): RetentionDisk => ({ state: available === null ? "unknown" : "known", filesystem: "fixture", device: "1",
     totalBytes: 100 * 1024 ** 3, availableBytes: available, observedAt: new Date().toISOString(), reason: "Fixture space" });
   return { db, root, repo, settings, pressure, disk, async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };

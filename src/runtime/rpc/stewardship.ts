@@ -1,7 +1,7 @@
 import { stewardshipReads } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings } from "../persistence/accounts";
 import { setStewardshipBindingProof } from "../persistence/queries";
 import { collectStewardship, stewardshipStatus } from "../../application/stewardship";
@@ -9,7 +9,7 @@ import { TorrentStewardship, type StewardshipAdapters } from "../../media/torren
 import { stewardshipRouter } from "../../rpc/stewardship-router";
 import { bind } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore, adapters: StewardshipAdapters = {}) {
+export function bindings(db: Database, jobs: LibraryStore, adapters: StewardshipAdapters = {}) {
   const config = settings(db, jobs.writeFence(db));
   const service = new TorrentStewardship({
     transaction: jobs.transaction.bind(jobs),

@@ -39,7 +39,7 @@ test("the first feed after an air date fills only the requested aired episode af
     const now=new Date().toISOString();
     f.repo.releaseInbox.ensureFeed("feed",pack.provider,"tv",now);
     const releaseIds=f.repo.releaseInbox.ingest("feed",[incoming],now);
-    const job=f.repo.jobs.createJob({type:"tv_feed_match",payload:{releaseIds}});
+    const job=f.repo.jobs.schedule({type:"tv_feed_match",payload:{releaseIds}});
     const tick=operationDispatcher({...f.context,tvServices:tv.services,
       tvFeedMatcher:async()=>[{targetId:request.targetId,releaseIndexes:[0],reason:"Premiere"}]});
     for(let i=0;i<24&&!f.repo.tv.activeEpisodes(request.targetId).length;i++){

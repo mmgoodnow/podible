@@ -139,7 +139,7 @@ test("withdrawal cannot cancel a writer whose command names a different acquisit
   await using f = await setup();
   const { id, job } = await f.request();
   const before = f.claims();
-  f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.acquisitionId',999) WHERE id=?", [job!.id]);
+  f.db.run("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId',999) WHERE receipt=?", [job!.id]);
   expect(() => withdrawMediaRequest(forScreenWithdrawal(f.repo),"movies",id)).toThrow("Invalid withdrawal writer");
   expect(f.claims()).toEqual(before);
   expect(f.repo.jobs.getJobStatus(job!.id)).toBe("queued");
@@ -173,7 +173,7 @@ test("last movie withdrawal commits demand, cancellation and reconciliation toge
 test("Seerr and direct movie requests withdraw independently and replay never restores withdrawn demand", async () => {
   await using f = await setup();
   const first = await f.request();
-  const sync = () => f.run(f.repo.jobs.createJob({
+  const sync = () => f.run(f.repo.jobs.schedule({
     type: "movie_dual_write_sync", payload: { backfillRequestIds: [f.external.id] },
   }).id);
   await sync();

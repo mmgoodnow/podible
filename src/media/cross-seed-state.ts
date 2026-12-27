@@ -455,7 +455,7 @@ export class CrossSeedRepo {
       throw new Error("Invalid TV source identity");
     immediateTransaction(this.db, this.beforeWrite, () => {
       const owner = typedGet(this.db, sql<{ id: number; generation: number }>`
-        SELECT t.registration_id AS id,j.execution_generation generation FROM jobs j
+        SELECT t.registration_id AS id,j.execution_generation generation FROM operation_receipts j
         JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.job_id=j.id JOIN ${sql.raw(sharedVideoTransfers("tv"))} d ON d.acquisition_id=a.id
         JOIN lifecycle_transfers t ON d.torrent_id=t.registration_id WHERE j.id=${jobId} AND j.type='tv_acquire' AND a.id=${acquisitionId}
         AND t.client_id=${source.ref.clientId} AND t.native_id=${source.ref.nativeId} AND t.ownership_tag='Podible TV'
@@ -477,7 +477,7 @@ export class CrossSeedRepo {
       FROM ${sql.raw(sharedVideoTransfers("tv"))} d JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.id=d.acquisition_id
       LEFT JOIN ${sql.raw(versionHistory("tv"))} h ON h.acquisition_id=a.id
       LEFT JOIN ${sql.raw(videoVersionKeys(this.db,"tv"))} v ON v.id=h.version_id
-      LEFT JOIN jobs j ON j.id=a.job_id
+      LEFT JOIN operation_receipts j ON j.id=a.job_id
       LEFT JOIN app_state p ON p.key >= 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||':'
         AND p.key < 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||';'
       WHERE a.target_id=${scope.targetId} AND d.torrent_id=${torrentId} ORDER BY a.job_id,source_json LIMIT 32 OFFSET ${offset}`);

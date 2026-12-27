@@ -34,7 +34,7 @@ test("import links existing library files and cross-seeds, protects uncertain se
   const ctx = () => rpcContext(f.repo, token, options);
   const scan=()=>ctx().execute(routes.importInventory, {directory,transmission:true});
   const review=()=>ctx().execute(routes.importReview, {query:"owned"});
-  const before=()=>f.db.query("SELECT id FROM jobs ORDER BY id").values();
+  const before=()=>f.db.query("SELECT id FROM operations ORDER BY id").values();
   const jobs=before();
   const usage=f.repo.itemJobs.store.usage(book.item,book.version);
   expect(await scan()).toMatchObject({files:5,transfers:3,unresolved:1});

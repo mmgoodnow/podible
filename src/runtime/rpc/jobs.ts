@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { catalog } from "../persistence/books";
 import type { JobRow } from "../../app-types";
 import { getJob, listJobs, retryJob } from "../../application/jobs";
@@ -30,7 +30,7 @@ function jobPage(getBookRow: BookCatalog["getBookRow"]) {
   };
 }
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const books = catalog(db, jobs);
   const getBookRow = books.getBookRow.bind(books);
   const { routes } = jobsRouter;
@@ -62,7 +62,7 @@ export function bindings(db: Database, jobs: JobStore) {
         input: { jobId },
         dependencies: {
           status: () => jobs.getJobStatus(jobId),
-          retry() { job = jobs.retryJob(jobId); },
+          retry() { job = jobs.retry(jobId); },
         },
         present: () => ({ job: jobResult(job) }),
       };

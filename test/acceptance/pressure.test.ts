@@ -23,7 +23,7 @@ test("withdrawal, hiding and deleting a movie leave the seed alone",async()=>{
   expect(f.repo.movies.requestById(movie.requested.requestId)?.withdrawn_at).toBeTruthy();
   expect(await Bun.file(view).text()).toBe(seed);
   expect(await Bun.file(movie.canonical).text()).toBe(seed);
-  const job=f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job=f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
   f.adapters.afterCheckpoint=name=>{if(name==="view-retired") throw new Error("after hiding");};
   await expect(tick()).rejects.toThrow("after hiding");
   expect(await Bun.file(view).exists()).toBe(false);
@@ -31,7 +31,7 @@ test("withdrawal, hiding and deleting a movie leave the seed alone",async()=>{
   expect(await Bun.file(movie.seed).text()).toBe(seed);
   await f.reopen();
   delete f.adapters.afterCheckpoint;
-  f.repo.jobs.retryJob(job.id);
+  f.repo.jobs.retry(job.id);
   await tick();
   expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   expect(await Bun.file(movie.canonical).exists()).toBe(false);
@@ -58,7 +58,7 @@ test("repeated requests through the app restore a staged movie or acquire one mi
       expect(b.request.acquisition!.id).toBe(writer);
     }
     f.adapters.afterCheckpoint=async name=>{if(name===boundary) await request();};
-    const cleanup=f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+    const cleanup=f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
     await tick();
     expect(f.repo.jobs.getJob(cleanup.id)?.status).toBe("succeeded");
     if(boundary==="finished") await request();
@@ -84,7 +84,7 @@ test("pressure compares a book and a watched movie without dropping requests or 
   const movie = await f.add(1,4,100);
   const {item,book,file,link:reader} = await addEdition(f);
   const run = async()=>{
-    const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+    const job = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
     await operationDispatcher({...f.context,retentionAdapters:f.adapters})();
     expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   };
@@ -111,7 +111,7 @@ test("book grace, shared links and active work prevent cleanup",async()=>{
   await using f = await fixture();
   const {item,book,file} = await addEdition(f);
   const run = async()=>{
-    const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+    const job = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
     await operationDispatcher({...f.context,retentionAdapters:f.adapters})();
     expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     expect(f.repo.retention.journal.selection(item)).not.toBeNull();
@@ -124,7 +124,7 @@ test("book grace, shared links and active work prevent cleanup",async()=>{
   await link(file,file+".shared");
   await run();
   await unlink(file+".shared");
-  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
   const observe = f.adapters.observeDisk!;
   let started = false;
   f.adapters.observeDisk = async root=>{

@@ -1,5 +1,5 @@
 import type { JobRow } from "../../src/app-types";
-import { operations, startJobs } from "../../src/runtime/persistence/jobs";
+import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
 import type { TestStores } from "./stores";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import type { TvFeedMatcher } from "../../src/tv/feed";
@@ -17,7 +17,7 @@ export function expireCurrentLease(repo: TestStores) {
 // for this tick. Restore their deadlines as soon as synchronous admission ends.
 export function discoveryTick(host: WorkerHost, jobId: number, options?: Parameters<typeof tickJob>[2]) {
   const { db } = host;
-  const run = startJobs(db).getJobExecution(jobId)!.run_id;
+  const run = openLibraryStore(db).getJobExecution(jobId)!.run_id;
   const held = db.query<{id: string; due_ms: number}, [string]>(
     "SELECT id,due_ms FROM operations WHERE status IN ('waiting','ready') AND id<>?",
   ).all(run);
@@ -33,7 +33,7 @@ export function discoveryTick(host: WorkerHost, jobId: number, options?: Paramet
 
 export async function feedTask(host: WorkerHost, job: JobRow, matcher?: TvFeedMatcher) {
   const { db } = host;
-  const run = startJobs(db).getJobExecution(job.id)!.run_id;
+  const run = openLibraryStore(db).getJobExecution(job.id)!.run_id;
   const ops = operations(db);
   // Explicit redelivery simulates a lost acknowledgement. Keep the same batch
   // identity; durable retry and cooldown tests use the scheduler directly.
@@ -48,7 +48,7 @@ export async function feedTask(host: WorkerHost, job: JobRow, matcher?: TvFeedMa
 
 const polls = new WeakMap<WorkerHost["db"], JobRow>();
 export function pollIndexers(host: WorkerHost) {
-  const job: JobRow = polls.get(host.db) ?? startJobs(host.db).createJob({type: "indexer_feed_sync"});
+  const job: JobRow = polls.get(host.db) ?? openLibraryStore(host.db).schedule({type: "indexer_feed_sync"});
   polls.set(host.db, job);
   return feedTask(host, job);
 }

@@ -446,7 +446,7 @@ export class VersionStore {
   // A later request can supply another part but cannot reparent the choice.
   pinCoordinator(version:string, parent:number, writer:number) {
     const result = typedRun(this.db, sql`UPDATE lifecycle_versions AS v SET coordinator_id=j.acquisition_id
-      FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+      FROM operation_receipts j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
       WHERE v.id=${version} AND j.id=${parent} AND a.status='open' AND v.coordinator_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
         AND (EXISTS (SELECT 1 FROM lifecycle_version_items i JOIN lifecycle_job_handoffs h USING(item_id)

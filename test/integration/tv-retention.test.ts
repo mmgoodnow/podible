@@ -28,7 +28,7 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
     return {...disk, availableBytes:1};
   };
   const ctx = {db: f.repo.db,getSettings:()=>f.repo.settings.ensureSettings(),tvRetentionAdapters:f.adapters,onLog(){}};
-  const parent = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  const parent = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
   const interruptedQueue = operationDispatcher({...ctx,retentionAdapters:{
     async afterCheckpoint(stage: string) {
       if (stage === "intent-committed") throw new Error("Lost cleanup enqueue reply");
@@ -38,7 +38,7 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   const [reservation] = f.repo.retention.removals.forJob(parent.id);
   expect(reservation?.namespace).toBe("tv-season");
   expect(f.repo.tvRetention.eviction(reservation!.id)?.finishedAt).toBeNull();
-  f.repo.jobs.retryJob(parent.id);
+  f.repo.jobs.retry(parent.id);
   const runId = f.repo.jobs.getJobExecution(parent.id)!.run_id;
   f.db.exec(`CREATE TRIGGER lose_cleanup_ack BEFORE UPDATE ON operations
     WHEN NEW.id='${runId}' AND NEW.status='done'
@@ -51,7 +51,7 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   const tick = operationDispatcher(ctx);
   const eviction = f.repo.tvRetention.eviction(reservation!.id);
   expect(eviction?.result).toMatchObject({observedAvailableDeltaBytes:0,attributedFreedBytes:null});
-  f.repo.jobs.retryJob(parent.id);
+  f.repo.jobs.retry(parent.id);
   reads = 0;
   expect(await tick()).toBe(true);
   expect(f.repo.jobs.getJobStatus(parent.id)).toBe("succeeded");
@@ -72,7 +72,7 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
   expect(f.db.query("SELECT name FROM sqlite_schema WHERE name='retention_evictions'").get()).toBeNull();
   expect(()=>f.db.run("DELETE FROM lifecycle_evictions WHERE id=?",[id])).toThrow("FOREIGN KEY");
   expect(()=>f.db.run("UPDATE lifecycle_evictions SET plan_json='{}' WHERE id=?",[id])).toThrow("immutable");
-  expect(()=>f.db.run("UPDATE jobs SET id=-1 WHERE id=?",[expected.jobId])).toThrow("Reserved cleanup job");
+  expect(()=>f.db.run("UPDATE operations SET receipt=-1 WHERE receipt=?",[expected.jobId])).toThrow("Reserved cleanup job");
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(links()).toEqual(original);
   expect(f.repo.tvRetention.eviction(id)).toEqual(expected);
@@ -176,7 +176,7 @@ for (const added of [1, 2]) test(`extending an old Seerr request for season ${ad
 test("TV cleanup protects the view while a library rebuild is queued", async () => {
   await using f = await fixture();
   const queued = await f.queue();
-  const rebuild = f.repo.jobs.createJob({ type: "tv_reconcile" });
+  const rebuild = f.repo.jobs.schedule({ type: "tv_reconcile" });
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/library/);
   setJob(f.repo.jobs, rebuild.id, { status: "succeeded" });
   f.repo.tvRetention.assert(queued.evictionId!);
@@ -187,7 +187,7 @@ test("TV cleanup distinguishes terminal failure from a real retry", async () => 
   const { acquisition } = admittedJob(f.repo.jobs, storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.request.requestId, reason: "recovery" }).primary!), { status: "failed" });
   expect(acquisition.finished_at).toBeNull();
   const queued = await f.queue();
-  f.repo.jobs.retryJob(acquisition.job_id!);
+  f.repo.jobs.retry(acquisition.job_id!);
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
 });
 
@@ -304,7 +304,7 @@ test("durable TV queue rolls back intent, selection, job/outbox and plan atomica
   await using f = await fixture(); await f.start(); await f.stop();
   const preview = await f.service().audit(f.scope), selected = f.repo.tv.activeEpisodes(f.scope.targetId), intent = f.repo.retention.get(f.key);
   const command = { ...f.scope, expectedRevision: preview.revision, operationId: randomUUID(), reason: "Atomic fixture eviction" };
-  f.db.exec("CREATE TRIGGER reject_tv_eviction BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'injected TV outbox outage'); END");
+  f.db.exec("CREATE TRIGGER reject_tv_eviction BEFORE INSERT ON operations WHEN NEW.kind='retention_cleanup' BEGIN SELECT RAISE(ABORT,'injected TV outbox outage'); END");
   await expect(f.service().evict(command)).rejects.toThrow("injected TV outbox outage");
   expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual(selected); expect(f.repo.retention.get(f.key)).toEqual(intent);
   expect(f.repo.tvRetention.eviction(command.operationId)).toBeNull(); expect(f.repo.jobs.listJobsByType("retention_cleanup")).toHaveLength(0);
@@ -379,11 +379,11 @@ for (const checkpoint of ["view-retired", "staging-created", "file-staged", "fil
     await using f = await fixture(); let interrupted = false;
     f.adapters.afterCheckpoint = (name) => { if (name === checkpoint && !interrupted) { interrupted = true; throw new Error("Injected TV retention interruption"); } };
     const runtime = await f.start(), queued = await f.queue();
-    f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId!);
+    f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(queued.jobId!);
     await f.wait(queued.jobId!, "failed"); expect(interrupted).toBe(true);
     const runId = f.repo.jobs.getJobExecution(queued.jobId!)!.run_id;
     expect(f.repo.operations.get(runId)?.state_json).toBeTruthy();
-    await f.stop(); delete f.adapters.afterCheckpoint; await f.start(); f.repo.jobs.retryJob(queued.jobId!);
+    await f.stop(); delete f.adapters.afterCheckpoint; await f.start(); f.repo.jobs.retry(queued.jobId!);
     await f.wait(queued.jobId!, "succeeded");
     expect(f.repo.jobs.getJobExecution(queued.jobId!)!.run_id).toBe(runId); expect(f.repo.tvRetention.eviction(queued.evictionId!)!.finishedAt).not.toBeNull();
     for (const file of f.files) { await expect(fs.lstat(file.canonical)).rejects.toMatchObject({ code: "ENOENT" }); expect(await fs.readFile(file.seed)).toEqual(file.bytes); }
@@ -442,7 +442,7 @@ test.each(["settings drift", "retry with replaced bytes", "retry with intact byt
     const views = tvViewEntries(f.repo.tv, f.roots);
     const queued = await f.queue();
     const jobId = queued.jobId!;
-    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
+    f.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [jobId]);
     const eviction = () => f.repo.tvRetention.eviction(queued.evictionId!)!;
     const file = f.files.find(entry => entry.id === eviction().plan.files[0]!.id)!;
     const view = path.join(f.roots.viewRoot, views.find(entry => entry.contentPath === file.canonical)!.relativePath);
@@ -475,7 +475,7 @@ test.each(["settings drift", "retry with replaced bytes", "retry with intact byt
       await expect(fs.lstat(view)).rejects.toMatchObject({ code: "ENOENT" });
       delete f.adapters.afterCheckpoint;
       const repo = testStores(f.db);
-      repo.jobs.retryJob(jobId);
+      repo.jobs.retry(jobId);
       if (scenario === "retry with replaced bytes") {
         const foreign = Buffer.alloc(file.sizeBytes, 97);
         await fs.rename(file.canonical, file.canonical + ".original");
@@ -505,7 +505,7 @@ test.each(["staged file", "owner marker", "lease"])(
     await using f = await fixture();
     const queued = await f.queue();
     const jobId = queued.jobId!;
-    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
+    f.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [jobId]);
     const runId = f.repo.jobs.getJobExecution(jobId)!.run_id;
     const plan = f.repo.tvRetention.eviction(queued.evictionId!)!.plan;
     const file = f.files.find(entry => entry.id === plan.files[0]!.id)!;
@@ -590,7 +590,7 @@ for (const checkpoint of ["before-start", "file-staged", "file-unlinked"] as con
 
 test("fresh playback beginning after staging blocks unlink and leaves owned staged bytes for safe retry", async () => {
   await using f = await fixture(); f.adapters.afterCheckpoint = (name) => { if (name === "file-staged") f.playback.active = true; };
-  await f.start(); const queued = await f.queue(); f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId!);
+  await f.start(); const queued = await f.queue(); f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(queued.jobId!);
   await f.wait(queued.jobId!, "failed"); expect(f.repo.tvRetention.eviction(queued.evictionId!)!.finishedAt).toBeNull();
   const staged = await fs.readdir(path.join(f.roots.contentRoot, ".podible-tv-retention"));
   expect(staged.some((name) => name.endsWith(".mkv"))).toBe(true);
@@ -600,7 +600,7 @@ test("fresh playback beginning after staging blocks unlink and leaves owned stag
 test("changed staging ownership after rename blocks unlink rather than adopting a foreign directory", async () => {
   await using f = await fixture();
   f.adapters.afterCheckpoint = async (name) => { if (name === "file-staged") await fs.writeFile(path.join(f.roots.contentRoot, ".podible-tv-retention", ".owner.json"), JSON.stringify({ contentId: randomUUID() })); };
-  await f.start(); const queued = await f.queue(); f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId!);
+  await f.start(); const queued = await f.queue(); f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(queued.jobId!);
   await f.wait(queued.jobId!, "failed"); expect(f.repo.tvRetention.eviction(queued.evictionId!)!.finishedAt).toBeNull();
   expect((await fs.readdir(path.join(f.roots.contentRoot, ".podible-tv-retention"))).filter((name) => name.endsWith(".mkv"))).toHaveLength(1);
   for (const file of f.files) expect(await fs.readFile(file.seed)).toEqual(file.bytes);
@@ -627,7 +627,7 @@ for (const checkpoint of ["file-staged", "file-unlinked"]) {
     const files = f.files;
     const queued = await f.queue();
     const id = queued.jobId!;
-    f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(id);
+    f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(id);
     const tick = (repo: TestStores) => operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(),
       tvRetentionAdapters: f.adapters })();
     f.adapters.afterCheckpoint = async name => { if (name === checkpoint) throw new Error("interrupted"); };
@@ -635,8 +635,8 @@ for (const checkpoint of ["file-staged", "file-unlinked"]) {
     expect(f.repo.jobs.getJob(id)?.status).toBe("failed");
     const repo = testStores(f.db);
     delete f.adapters.afterCheckpoint;
-    repo.jobs.retryJob(id);
-    expect(() => repo.jobs.markJobCancelled(id)).toThrow("Maintenance");
+    repo.jobs.retry(id);
+    expect(() => repo.jobs.cancel(id)).toThrow("Maintenance");
     await tick(repo);
     expect(repo.jobs.getJob(id)?.status).toBe("succeeded");
     for (const file of files) {

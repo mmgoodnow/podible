@@ -5,7 +5,7 @@ import { evaluate, has, sameTerms } from "./quality";
 import type { Admission, Attempt, Playable, SequenceExtent, Slice, VerifiedMember, Version } from "./values/engine";
 import type { Bundle, Coverage, Description, End, FileReading, Id, ListingReading, Member, Prospect, Some } from "./values/evidence";
 
-type Evaluation = Pick<Slice, "catalog" | "policy" | "versions" | "extents">;
+type Evaluation = Pick<Slice, "catalog" | "policy" | "versions" | "extents" | "defects">;
 
 // The playing prefix can be shorter than the sequence we have discovered.
 // A different encoding cannot erase a gap, contradict a confirmed ending,
@@ -58,6 +58,9 @@ export function grade(s: Evaluation, claim: Bundle | Prospect, final = false): n
   if (!assessment) return;
   const { item, profile, rank } = assessment;
   const previous = s.versions.find(v => v.item === item.id && v.status === "active");
+  // A reported copy can stay playable until activation, but it no longer
+  // sets the quality floor or supplies a prefix for a replacement.
+  if (previous && s.defects.some(d => d.item === previous.item && d.version === previous.id)) return rank;
   if (previous?.content.kind === "parts" && claim.coverage.kind === "parts" &&
       previous.content.group === claim.coverage.group && sameTerms(previous.quality, claim.quality) &&
       sameEdition(s, previous, claim)) return rank;
@@ -71,6 +74,7 @@ export function grade(s: Evaluation, claim: Bundle | Prospect, final = false): n
 }
 
 export function permitted(s: Slice, release: Id, bytes?: number): Admission | undefined {
+  if (s.defects.some(d => d.source?.release === release)) return;
   const admission = s.admissions.find(a => a.release === release);
   if (admission?.approval !== "granted") return;
   const device = s.devices.find(d => d.device === admission.placement.device);
@@ -120,6 +124,7 @@ function permitsChoice(s: Slice, release: Id, claim: Description) {
 // item could actually use during selection. Admission is checked separately
 // once the physical resource and placement are known.
 export function contribution(s: Slice, row: ListingReading["results"][number], item: Id) {
+  if (s.defects.some(d => d.item === item && d.source?.release === row.listing)) return;
   if (row.conflicts.some(c => !c.item || c.item === item)) return;
   const choice = bestClaim(s, row.prospects, item);
   if (!choice || !permitsChoice(s, row.listing, choice.claim)) return;
@@ -347,6 +352,7 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
   for (const version of s.versions) {
     const content = version.content;
     if (!items.includes(version.item) || version.status !== "active" || content.kind !== "parts") continue;
+    if (s.defects.some(d => d.item === version.item && d.version === version.id)) continue;
     const seq = sequence(version, content.group, content.end, content.parts.map(p => p.position), version.id);
     seq.base = version;
     seq.selected = version;

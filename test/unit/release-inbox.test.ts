@@ -172,7 +172,7 @@ test("considerations are revision-scoped, transactional, and respect execution f
     const inbox = repo.releaseInbox;
     inbox.ensureFeed("one", "Fixture", "movie", now);
     const [id] = inbox.ingest("one", [release], now);
-    const job = repo.jobs.createJob({
+    const job = repo.jobs.schedule({
       type: "movie_feed_match",
       payload: { releaseIds: [id] },
     });
@@ -197,7 +197,7 @@ test("considerations are revision-scoped, transactional, and respect execution f
         "same causal dispatch",
       ),
     ).toThrow();
-    const nextSource = repo.jobs.createJob({
+    const nextSource = repo.jobs.schedule({
       type: "movie_feed_match",
       payload: { releaseIds: [id] },
     });

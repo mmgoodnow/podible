@@ -26,7 +26,7 @@ export function createChapterJob(repo: TestStores, root: string) {
   }
   asset(audio.id, "audio.mp3", "audio/mpeg", durationMs);
   const epub = asset(ebook.id, "book.epub", "application/epub+zip", 0);
-  return repo.jobs.createJob({
+  return repo.jobs.schedule({
     type: "chapter_analysis",
     bookId: book.id,
     maxAttempts: 1,

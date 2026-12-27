@@ -1,7 +1,7 @@
+import { liveAcquisitionWriter } from "./acquisition-writers";
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { bookFilesUnder } from "./file-inventory";
-import { executionJoin, liveExecution } from "../db/execution-link";
 import { maintenanceCandidate, retainedHistory, type WithdrawalHistory } from "@podible/lifecycle/retirement";
 import type { Database } from "bun:sqlite";
 import type { RetirementBinding } from "./torrent-retirement-types";
@@ -30,7 +30,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       count += typedGet(db, offers.select(eb => eb.fn.countAll<number>().as("n")))!.n;
       count += typedGet(db, dbSql.selectFrom("assets").select(eb => eb.fn.countAll<number>().as("n"))
         .where(eb => eb.or([eb("book_id", "=", bookId), eb("source_release_id", "in", offers.select("id"))])))!.n;
-      jobIds = typedAll(db, dbSql.selectFrom("jobs").select("id")
+      jobIds = typedAll(db, dbSql.selectFrom("operations").select("receipt as id")
         .where(eb => eb.or([eb("book_id", "=", bookId), eb("release_id", "in", offers.select("id"))]))
         .orderBy("id").limit(101)).map(row => row.id);
     } else {
@@ -62,10 +62,11 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
         history = retainedHistory(db,candidate.id,withdrawal) ?? undefined;
         if (!history) return { complete:false, count, jobIds, activePublications };
       }
-      jobIds = typedAll(db, sql<{ job_id: number }>`SELECT j.id AS job_id FROM lifecycle_acquisition_transfers x
-        JOIN jobs j USING(acquisition_id) ${sql.raw(executionJoin)}
-        WHERE x.transfer_id=${candidate.id} AND (${sql.raw(liveExecution(db))}) IS NOT 0 LIMIT 101`).map(row => row.job_id);
     }
+    const writers = typedAll(db, sql<{ receipt: number }>`SELECT DISTINCT j.receipt FROM lifecycle_acquisition_transfers x
+      JOIN operations j ON ${liveAcquisitionWriter(sql`x.acquisition_id`)}
+      WHERE x.transfer_id=${candidate.id} LIMIT 101`);
+    jobIds.push(...writers.map(row => row.receipt));
     if (!history) count += candidate.attempts + candidate.origins;
     // A second policy may stage the same version, even when the original
     // acquisition was never bound to that policy's catalog key.

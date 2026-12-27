@@ -11,15 +11,16 @@ type Client = Required<Pick<WorkerHost, "bookTorrentClient">>;
 type Settings = ReturnType<WorkerHost["getSettings"]>;
 
 export async function dispatchSelection(repo: TestStores, settings: Settings, request: Group, client: Client) {
-  const { jobId, idempotent } = queueBookSelection(forQueueBookSelection(repo), {
+  const { acquisitionId, idempotent } = queueBookSelection(forQueueBookSelection(repo), {
     ...request,
     parts: request.parts.map(part => ({
       ...part, mediaType: request.mediaType, guid: part.providerGuid ?? part.guid,
     })),
   });
+  const jobId = repo.jobs.acquisitionReceipt(acquisitionId);
   const tick = operationDispatcher({ db: repo.db, getSettings: () => settings, ...client,
     downloadNetworkAvailable: async () => true, onLog() {} });
-  const operation = () => repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
+  const operation = () => repo.operations.get("acquisition:" + acquisitionId)!;
   for (let i = 0; i < 10 && operation().status === "ready"; i++) {
     if (!await tick()) break;
   }

@@ -1,4 +1,4 @@
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { MountRead } from "./recovery-filesystem";
 import type { TvRepo } from "../tv/repo";
 import type { RetentionRepo } from "./retention-repo";
@@ -76,7 +76,7 @@ export type SeasonSnapshot = {
   resolve: TvCatalog["resolve"];
   history(input: Pick<TvRetentionWatchInput, "episodes" | "tvdbId">): Promise<TvRetentionWatch>;
 };
-type SeasonAudit = MountRead & Partial<Pick<JobStore, "createJob">> & {
+type SeasonAudit = MountRead & Partial<Pick<LibraryStore, "schedule">> & {
   readSettings(): SeasonSnapshot | AppSettings | null;
   tvRetention: SeasonJournal;
   tv: Pick<TvRepo, "target" | "publicationViewRows">;
@@ -291,8 +291,8 @@ export class TvRetentionService {
     });
     const queued = repository.queue(plan, id => {
       if (pressureJob !== undefined) return pressureJob;
-      if (!this.repo.createJob) throw new Error("Missing cleanup scheduler");
-      return this.repo.createJob({ type: "retention_cleanup", payload: { evictionId: id },
+      if (!this.repo.schedule) throw new Error("Missing cleanup scheduler");
+      return this.repo.schedule({ type: "retention_cleanup", payload: { evictionId: id },
         idempotencyKey: `tv-retention:${id}`, maxAttempts: 5 }).id;
     });
     return { status: "queued" as const, evictionId: queued.plan.id, jobId: queued.jobId, blockers: [] };

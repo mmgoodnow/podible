@@ -1,5 +1,5 @@
 import { methods } from "@podible/application/capabilities";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { bindWatchReads } from "./streams";
 import type { Database } from "bun:sqlite";
 import { settings } from "../persistence/accounts";
@@ -64,7 +64,7 @@ function analysisSummary(analysis: ChapterAnalysisRow | null) {
   };
 }
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const assets = files(db, jobs);
   const books = catalog(db, jobs);
   const config = settings(db);

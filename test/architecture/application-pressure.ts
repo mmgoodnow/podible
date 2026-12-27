@@ -65,7 +65,7 @@ async function library(f: Host) {
   return {disc, families, serve, authorization, request, initial, services, finish, version, canonical, seed, bytes, play};
 }
 
-const cleanup = (f: Host) => f.repo.jobs.createJob({type:"retention_cleanup", maxAttempts:1}).id;
+const cleanup = (f: Host) => f.repo.jobs.schedule({type:"retention_cleanup", maxAttempts:1}).id;
 const allocation = (file: string) => statSync(file).blocks * 512;
 
 export async function rankFamilies() {
@@ -105,7 +105,7 @@ export async function rankFamilies() {
   expect(f.repo.movies.target(movie.requested.targetId)?.active_version_id).toBe(movie.versionId);
   expect(paths.every(path => existsSync(path))).toBe(true);
   expect(history(f)).toEqual(before);
-  f.repo.jobs.retryJob(first);
+  f.repo.jobs.retry(first);
   const receipt = (job: number) => {
     const rows = f.db.query<{plan_json:string; result_json:string}, [number]>(
       "SELECT plan_json,result_json FROM lifecycle_evictions WHERE job_id=? AND finished_at IS NOT NULL").all(job);
@@ -156,7 +156,7 @@ export async function rankFamilies() {
   using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
   using search = spyOn(disc.clients.indexer, "search");
   const restarted = operationDispatcher({...f.context, ...bindWorkerFamilies(families), indexerFeedMediaSources:async () => []});
-  const sync = f.repo.jobs.createJob({type:"indexer_feed_sync"}).id;
+  const sync = f.repo.jobs.schedule({type:"indexer_feed_sync"}).id;
   expect(await restarted()).toBe(true);
   expect(f.repo.jobs.getJobStatus(sync)).toBe("succeeded");
   expect(recent.mock.calls).toEqual([[album.family]]);
@@ -204,7 +204,7 @@ async function lateSeed(f: Host, {families, authorization, canonical, disc, vers
   await expect(tick()).rejects.toThrow("Removal inventory changed");
   expect(imported).toBe(true);
   expect(journal()).toEqual(before);
-  f.repo.jobs.retryJob(job);
+  f.repo.jobs.retry(job);
   expect(await tick()).toBe(true);
   expect(f.repo.jobs.getJobStatus(job)).toBe("succeeded");
   await f.reopen();

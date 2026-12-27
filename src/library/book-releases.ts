@@ -1,4 +1,4 @@
-import { dbSql, typedGet, typedAll, sql } from "@podible/database";
+import { dbSql, typedGet, typedAll } from "@podible/database";
 import { SourceStore } from "@podible/lifecycle/contributions";
 import { assertEligible, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
@@ -6,7 +6,7 @@ import type { InferResult } from "@podible/database";
 import { z } from "zod";
 import type { MediaType, ReleaseRow, ReleaseStatus } from "../app-types";
 import { nowIso } from "../db";
-import { bookDownloads, bookReleaseRows, importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
+import { bookReleaseRows, writeBookRelease } from "../db/lifecycle/book-attempts";
 
 type CreateReleaseInput = {
   writer?:number;
@@ -79,14 +79,6 @@ export class BookReleases {
     return row && release(row);
   }
 
-  importReopened(releaseId: number, jobId: number) {
-    if (importReopened(this.db, id(releaseId), id(jobId))) return true;
-    return bookDownloads(this.db,jobId).some(row => row.current &&
-      row.release_id === releaseId && row.release_status === "failed") &&
-      !!typedGet(this.db, dbSql.selectFrom("jobs as j").innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")
-        .select("j.id").where("j.id", "=", jobId).where("a.status", "=", "open"));
-  }
-
   private requireRelease(releaseId: number) {
     const row = this.get(releaseId);
     if (!row) throw new Error("Unknown book release");
@@ -113,13 +105,9 @@ export class BookReleases {
   }
 
   private missingImports() {
-    // Never allocate a fresh import over a recorded writer, including historical downloads.
     return dbSql.selectFrom(bookReleaseRows(this.db)).leftJoin("assets as a", "a.source_release_id", "r.id")
-      .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "in", ["import", "download"]))
       .where("r.status", "=", "downloaded").where("r.provider", "!=", "manual")
-      .where(sql<boolean>`NOT EXISTS (SELECT 1 FROM lifecycle_contributions d JOIN jobs w ON w.id=d.job_id
-        WHERE w.type='acquire' AND d.release_id='book:'||r.id)`)
-      .where("a.id", "is", null).where("j.id", "is", null);
+      .where("a.id", "is", null);
   }
 
   downloadedWithoutAssets() {

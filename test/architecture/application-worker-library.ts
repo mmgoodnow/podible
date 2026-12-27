@@ -21,7 +21,7 @@ export async function libraryJobs(sweep: Sweep) {
   const storage = { catalog: { listAllBooks: fn }, assets: methods("listAssetsByBook", "getAssetFiles", "relocateAssetFile") };
   const logs: string[] = [];
   host.onLog = message => logs.push(message);
-  const hydration = repo.jobs.createJob({ type: "metadata_hydration", payload: { targetVersion: CURRENT_OPENLIBRARY_METADATA_VERSION } });
+  const hydration = repo.jobs.schedule({ type: "metadata_hydration", payload: { targetVersion: CURRENT_OPENLIBRARY_METADATA_VERSION } });
   await sweep.run(f, {
     kind: "metadata_hydration", id: hydration.id, operation: processMetadataHydrationJob,
     grants: methods("active", "onLog", "stale"), input: hydration.id,
@@ -31,7 +31,7 @@ export async function libraryJobs(sweep: Sweep) {
 
   const { title, author, id: bookId } = repo.catalog.createBook({ title: "Novel", author: "Writer" });
   await sweep.run(f, {
-    kind: "reconcile", id: repo.jobs.createJob({ type: "reconcile" }).id, operation: processReconcileJob,
+    kind: "reconcile", id: repo.jobs.schedule({ type: "reconcile" }).id, operation: processReconcileJob,
     grants: { libraryRoot, active: fn, storage, downloadedWithoutAssets: fn },
     inspect(d, check) {
       if (!("storage" in d)) throw Error("Missing adoption rights");
@@ -39,7 +39,7 @@ export async function libraryJobs(sweep: Sweep) {
     },
   });
   await sweep.run(f, {
-    kind: "full_library_refresh", id: repo.jobs.createJob({ type: "full_library_refresh" }).id,
+    kind: "full_library_refresh", id: repo.jobs.schedule({ type: "full_library_refresh" }).id,
     operation: processFullLibraryRefreshJob,
     grants: { scan: { libraryRoot, storage, ...methods("active", "tracked", "discover") }, coverCandidates: fn },
     inspect(d, check, hostile) {
@@ -88,7 +88,7 @@ export async function libraryJobs(sweep: Sweep) {
   writeFileSync(path, "audio");
   repo.assets.addAsset({ bookId, manifestationId, kind: "single", mime: "audio/mpeg", totalSize: 5,
     files: [{ path, size: 5, start: 0, end: 4, durationMs: 60_000 }] });
-  const chapter = repo.jobs.createJob({ type: "chapter_analysis", bookId, payload: { manifestationId } });
+  const chapter = repo.jobs.schedule({ type: "chapter_analysis", bookId, payload: { manifestationId } });
   const audio = repo.assets.getManifestationWithContainers(manifestationId)!;
   await sweep.run(f, {
     kind: "chapter_analysis", id: chapter.id, operation: advanceChapters,

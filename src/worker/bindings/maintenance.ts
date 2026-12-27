@@ -1,14 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
 import { assets, bookTorrents, catalog, testRequests } from "../../runtime/persistence/books";
-import { itemJobs as orderedJobs, operations } from "../../runtime/persistence/jobs";
+import { itemJobs as orderedJobs, operations } from "../../runtime/persistence/operations";
 import { contentLoss, registrations as registrationJournal, retention as retentionStore, tvRetention } from "../../runtime/persistence/lifecycle";
 import { readStewardshipInventory, readTorrentRetirementConsumers, retentionInventory, setStewardshipBindingProof } from "../../runtime/persistence/queries";
 import { crossSeed, releaseHealth, reuse, trackerAnnounces, transferMetrics } from "../../runtime/persistence/transfers";
 import { movies as filmStore, tv as seriesStore } from "../../runtime/persistence/video";
 import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { familyIdentity, formatJobs } from "@podible/application/formats";
 import { familyByStorage, linkedFamilies } from "../../media/formats";
 import { managedClient, readTransmissionIdentity } from "../../media/managed-transmission";
@@ -89,22 +89,22 @@ function publisher(turn: CleanupTurn, services: ItemServices): NonNullable<Clean
   };
 }
 
-function cleanup(db: Database, jobs: JobStore, providers: Providers, turn: CleanupTurn): Cleanup {
+function cleanup(db: Database, repository: LibraryStore, providers: Providers, turn: CleanupTurn): Cleanup {
   const movies = providers.retentionAdapters ?? {}, tv = providers.tvRetentionAdapters ?? {};
-  const guard = jobs.writeFence(db);
+  const guard = repository.writeFence(db);
   const retention = retentionStore(db, guard), { removals, journal } = retention;
-  const itemJobs = orderedJobs(db, jobs), config = settings(db, guard);
+  const itemJobs = orderedJobs(db, repository), config = settings(db, guard);
   const films = filmStore(db, guard), series = seriesStore(db, guard), policy = tvRetention(db, guard);
-  const books = catalog(db, jobs), files = assets(db, jobs), tests = testRequests(db, jobs);
-  const metrics = transferMetrics(db, jobs), loss = contentLoss(db, jobs);
+  const books = catalog(db, repository), files = assets(db, repository), tests = testRequests(db, repository);
+  const metrics = transferMetrics(db, repository), loss = contentLoss(db, repository);
   const seasons = tv.repository ?? policy;
-  const {active, job: {id: job}} = turn;
-  const reservations = () => removals.forJob(job);
+  const {active, receipt} = turn;
+  const reservations = () => removals.forJob(receipt);
   const state = methods(config, "getJsonState");
   const mountPin = (root: string) => readMountPin(state, root);
   function owned(id: string) {
     const rows = reservations();
-    if (rows.length !== 1 || rows[0]?.id !== id) throw Error("Eviction does not belong to this job");
+    if (rows.length !== 1 || rows[0]?.id !== id) throw Error("Eviction does not belong to this operation");
     return id;
   }
   const readMovie = (): MovieSnapshot | null => {
@@ -163,7 +163,7 @@ function cleanup(db: Database, jobs: JobStore, providers: Providers, turn: Clean
     },
     films: {
       active, testing: id => !!tests.get("movie", id),
-      reserveFilm(plan) { retention.queueEviction(plan, () => job); },
+      reserveFilm(plan) { retention.queueEviction(plan, () => receipt); },
       cursor: () => config.getJsonState("retention-pressure-cursor"),
       advanceCursor: next => turn.transaction(() => config.setJsonState("retention-pressure-cursor", next)),
       repo: {
@@ -193,7 +193,7 @@ function cleanup(db: Database, jobs: JobStore, providers: Providers, turn: Clean
         tvRetention: {
           ...methods(seasons, "inventory", "selected", "demandChanged", "eviction"),
           pressureCandidates: (id, number) => policy.pressureCandidates(id, number),
-          queue: plan => turn.transaction(() => seasons.queue(plan, () => job)),
+          queue: plan => turn.transaction(() => seasons.queue(plan, () => receipt)),
           assert: id => seasons.assert(owned(id)),
           withFence: (id, effect) => seasons.withFence(owned(id), effect),
           restoreSelection: (plan, ids) => turn.transaction(() => { owned(plan.id); return seasons.restoreSelection(plan, ids); }),
@@ -207,7 +207,7 @@ function cleanup(db: Database, jobs: JobStore, providers: Providers, turn: Clean
       publisher: providers.itemServices && publisher(turn, providers.itemServices),
       reserveHolding(plan, selections, verify) {
         retention.reserveRemoval(plan, { namespace: "item", id: plan.item }, plan.intentRevision - 1,
-          () => job, { selections, verify });
+          () => receipt, { selections, verify });
       },
       cursor: family => config.getJsonState(cursorKey(family)),
       advanceCursor: (family, next) => turn.transaction(() => config.setJsonState(cursorKey(family), next)),
@@ -229,10 +229,10 @@ type SeedCheck = Parameters<typeof checkOptimisticSeed>[0];
 
 // A stewardship pass can visit all installed works. A lifecycle request can
 // only reconcile its own work and a previously dispatched removal for it.
-export function bindItemRetirement(db: Database, jobs: JobStore, services: ItemServices | undefined,
+export function bindItemRetirement(db: Database, repository: LibraryStore, services: ItemServices | undefined,
   active: () => void, scope: {workId: string; id: string; family: string} | "stewardship"): ItemRetirement {
-  const guard = jobs.writeFence(db);
-  const ordered = orderedJobs(db, jobs), store = ordered.retirement;
+  const guard = repository.writeFence(db);
+  const ordered = orderedJobs(db, repository), store = ordered.retirement;
   const holds = registrationJournal(db, guard);
   function checked(work: string) {
     if (scope !== "stewardship") {
@@ -256,7 +256,7 @@ export function bindItemRetirement(db: Database, jobs: JobStore, services: ItemS
     repo: {
       itemJobs: { ...methods(ordered, "registrationFiles"), retirement: methods(store, "seedOnly", "removal") },
       crossSeed: methods(crossSeed(db, guard), "registrationOwner", "optimisticRegistration", "ownsOptimisticRegistration"),
-      reuseTorrent: reuse(db, jobs).reuseTorrent,
+      reuseTorrent: reuse(db, repository).reuseTorrent,
     },
   };
   const layout = {
@@ -282,22 +282,22 @@ export function bindItemRetirement(db: Database, jobs: JobStore, services: ItemS
   };
 }
 
-function retirementReview(db: Database, jobs: JobStore, turn: StewardshipTurn, active: () => void,
+function retirementReview(db: Database, repository: LibraryStore, turn: StewardshipTurn, active: () => void,
   overrides: TorrentRetirementAdapters, now: () => number) {
   let client = overrides.daemon;
   if (client === undefined) try { client = privateRetirementDaemon(); } catch { return; }
   if (!client) return;
   const daemon = guardedDaemon(client, active);
-  const guard = jobs.writeFence(db);
+  const guard = repository.writeFence(db);
   const config = settings(db, guard);
   const state = methods(config, "getJsonState");
   const holds = registrationJournal(db, guard);
   const inventory = {
     transaction: turn.transaction,
     readTorrentRetirementConsumers: readTorrentRetirementConsumers(db),
-    ...methods(jobs, "getJobStatus"),
+    ...methods(repository, "getJobStatus"),
     readStewardshipInventory: readStewardshipInventory(db),
-    reuseTorrent: reuse(db, jobs).reuseTorrent,
+    reuseTorrent: reuse(db, repository).reuseTorrent,
     readSettings(): PackStorage | null {
       const settings = config.readSettings();
       if (!settings) return null;
@@ -313,7 +313,7 @@ function retirementReview(db: Database, jobs: JobStore, turn: StewardshipTurn, a
     mountPin: (root: string) => readMountPin(state, root),
     bookTorrents: methods(bookTorrents(db, guard), "get"),
     movies: methods(filmStore(db, guard), "torrent"),
-    testRequests: methods(testRequests(db, jobs), "historicalLinks"),
+    testRequests: methods(testRequests(db, repository), "historicalLinks"),
     tv: methods(seriesStore(db, guard), "packRetirementNomination", "target", "publicationAcquisitionId",
       "requestById", "wantedEpisodeIds", "entry", "activeEpisodes", "version", "acquisition", "downloadBindings", "versionDownloads"),
     retention: methods(retentionStore(db, guard), "get"),
@@ -333,14 +333,14 @@ function retirementReview(db: Database, jobs: JobStore, turn: StewardshipTurn, a
   return { daemon, service, inventory };
 }
 
-function collection(db: Database, jobs: JobStore, services: Providers, turn: StewardshipTurn,
+function collection(db: Database, repository: LibraryStore, services: Providers, turn: StewardshipTurn,
   active: () => void, operationId: string | undefined, review: ReturnType<typeof retirementReview>, now: () => number): Collection {
   const adapters = services.stewardshipAdapters;
   const log = (message: string) => services.onLog?.(message);
-  const guard = jobs.writeFence(db);
+  const guard = repository.writeFence(db);
   const config = settings(db, guard);
   const records = crossSeed(db, guard);
-  const items = orderedJobs(db, jobs);
+  const items = orderedJobs(db, repository);
   const announces = trackerAnnounces(db, guard);
   const pending = announces.pendingProvider();
   const inventory = review?.inventory.readStewardshipInventory ?? readStewardshipInventory(db);
@@ -355,13 +355,13 @@ function collection(db: Database, jobs: JobStore, services: Providers, turn: Ste
     readStewardshipInventory: inventory,
     ...methods(config, "getJsonState"),
     ...writes(turn, config, "setJsonState"),
-    setStewardshipBindingProof: write(turn, setStewardshipBindingProof(db, jobs)),
+    setStewardshipBindingProof: write(turn, setStewardshipBindingProof(db, repository)),
     readSettings() {
       const settings = config.readSettings();
       return settings && storageRoots(settings);
     },
   });
-  const tests = testRequests(db, jobs);
+  const tests = testRequests(db, repository);
   const work = position("retirement-work-cursor");
   const sweep: Collection["sweep"] = {
     log, saveCursor: work.saveCursor,
@@ -372,14 +372,14 @@ function collection(db: Database, jobs: JobStore, services: Providers, turn: Ste
       transaction: effect => turn.transaction(() => { effect(); }),
       withdraw: (test, rows) => turn.transaction(() => tests.withdraw({
         transaction: turn.transaction,
-        catalog: methods(catalog(db, jobs), "deleteBook"),
+        catalog: methods(catalog(db, repository), "deleteBook"),
         retention: methods(retentionStore(db, guard), "get", "evict"),
         movies: methods(filmStore(db, guard), "target", "withdrawRequest"),
         tv: methods(seriesStore(db, guard), "target", "withdrawRequest"),
-        createJob: input => {
+        schedule: input => {
           const expected = test.kind === "book" ? "reconcile" : test.kind + "_reconcile";
-          if (input.type !== expected) throw Error("Unrelated withdrawal job");
-          return jobs.createJob({ type: input.type, payload: test.kind === "book" ? { bookViewOnly: true } : {} });
+          if (input.type !== expected) throw Error("Unrelated withdrawal operation");
+          return repository.schedule({ type: input.type, payload: test.kind === "book" ? { bookViewOnly: true } : {} });
         },
       }, test, rows)),
     },
@@ -406,8 +406,8 @@ function collection(db: Database, jobs: JobStore, services: Providers, turn: Ste
     active, log,
     roots: () => storageRoots(services.getSettings()),
     itemDownloads: services.itemServices?.storage.downloadRoot,
-    ...methods(jobs, "getJobStatus"),
-    reuseTorrent: review?.inventory.reuseTorrent ?? reuse(db, jobs).reuseTorrent,
+    ...methods(repository, "getJobStatus"),
+    reuseTorrent: review?.inventory.reuseTorrent ?? reuse(db, repository).reuseTorrent,
     ...methods(items, "registrationFiles"),
     releaseHealth: methods(releaseHealth(db, guard), "isOfferBlocked", "isContentFileBlocked", "isLibraryFileBlocked"),
     crossSeed: {
@@ -465,12 +465,12 @@ function collection(db: Database, jobs: JobStore, services: Providers, turn: Ste
   };
 }
 
-function stewardship(db: Database, jobs: JobStore, services: Providers, turn: StewardshipTurn): {
+function stewardship(db: Database, repository: LibraryStore, services: Providers, turn: StewardshipTurn): {
   dependencies: Parameters<typeof processStewardshipCollection>[0];
   input: Parameters<typeof processStewardshipCollection>[1];
 } {
-  const key = jobs.jobDedupeKey(turn.job.id) ?? "";
-  const { operationId } = z.strictObject({ operationId: z.string().uuid().optional() }).parse(JSON.parse(turn.job.payload_json ?? "{}"));
+  const key = turn.dedupe_key ?? "";
+  const { operationId } = z.strictObject({ operationId: z.string().uuid().optional() }).parse(JSON.parse(turn.input_json ?? "{}"));
   const wake = key.startsWith("retirement:");
   const prefix = "retirement:" + operationId + ":";
   if (wake && (!operationId || !key.startsWith(prefix) || key.length === prefix.length)) throw Error("Invalid retirement wake");
@@ -479,27 +479,27 @@ function stewardship(db: Database, jobs: JobStore, services: Providers, turn: St
   active();
   const overrides = adapters?.retirement ?? {};
   const now = () => overrides.now?.() ?? Date.now();
-  const review = retirementReview(db, jobs, turn, active, overrides, now);
+  const review = retirementReview(db, repository, turn, active, overrides, now);
   const retirement: Parameters<typeof processStewardshipCollection>[0]["retirement"] = {
-    ...bindItemRetirement(db, jobs, services.itemServices, active, "stewardship"), now,
+    ...bindItemRetirement(db, repository, services.itemServices, active, "stewardship"), now,
     reserve: name => turn.maintenance.reserve(name, 2),
     managed: review && {
       clientId: review.daemon.clientId,
       find: locator => findBinding(review.inventory, locator),
       eligible: (binding, at) => review.service.reviewOrphan(binding, at).eligible,
-      retire: operation => review.service.execute({ active, key: turn.maintenance.key }, { id: turn.job.id }, operation),
+      retire: operation => review.service.execute({ active, key: turn.maintenance.key }, { id: turn.receipt }, operation),
     },
   };
   if (wake) return { dependencies: { retirement }, input: { id: operationId!, workId: key.slice(prefix.length), stage: turn.stage } };
-  return { dependencies: { retirement, collection: collection(db, jobs, services, turn, active, operationId, review, now) }, input: undefined };
+  return { dependencies: { retirement, collection: collection(db, repository, services, turn, active, operationId, review, now) }, input: undefined };
 }
 
 export function bindings(db: Database, providers: Providers) {
   return [
-    bind("torrent_stewardship_collect", processStewardshipCollection, (turn, jobs) => stewardship(db, jobs, providers, turn)),
-    bind("retention_cleanup", runRetentionCleanup, (turn, jobs) => ({
-      dependencies: cleanup(db, jobs, providers, turn),
-      input: { id: turn.job.id, ...z.strictObject({ evictionId: z.string().uuid().optional() }).parse(JSON.parse(turn.job.payload_json ?? "{}")) },
+    bind("torrent_stewardship_collect", processStewardshipCollection, (turn, repository) => stewardship(db, repository, providers, turn)),
+    bind("retention_cleanup", runRetentionCleanup, (turn, repository) => ({
+      dependencies: cleanup(db, repository, providers, turn),
+      input: { id: turn.receipt, ...z.strictObject({ evictionId: z.string().uuid().optional() }).parse(JSON.parse(turn.input_json ?? "{}")) },
     })),
   ] as const;
 }

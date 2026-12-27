@@ -20,7 +20,7 @@ test("requesting the same performance resumes its lost add without a second sear
       throw Error("Lost client reply");
     };
     const {jobId} = await f.queue("narrated");
-    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?",[jobId!]);
+    f.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?",[jobId!]);
     await f.until(()=>f.repo.jobs.getJobStatus(jobId!)==="failed");
     expect(sends).toBe(1);
     const searches = f.prompts.length;

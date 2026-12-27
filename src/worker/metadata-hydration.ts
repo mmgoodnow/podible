@@ -7,7 +7,7 @@ import { log, type LogSink } from "@podible/application/capabilities";
 type HydrationQueue = {
   catalog: { listBooksWithStaleOpenLibraryMetadata(version: number): readonly { id: number }[] };
   listJobsByType(type: "metadata_hydration"): JobRow[];
-  createJob(input: { type: "metadata_hydration"; payload: { targetVersion: number }; maxAttempts: number }): JobRow;
+  schedule(input: { type: "metadata_hydration"; payload: { targetVersion: number }; maxAttempts: number }): JobRow;
 };
 
 export function queueStaleMetadataHydration(repo: HydrationQueue): JobRow | null {
@@ -19,7 +19,7 @@ export function queueStaleMetadataHydration(repo: HydrationQueue): JobRow | null
     .find((job) => job.status === "queued" || job.status === "running");
   if (existing) return existing;
 
-  return repo.createJob({
+  return repo.schedule({
     type: "metadata_hydration",
     payload: { targetVersion: CURRENT_OPENLIBRARY_METADATA_VERSION },
     maxAttempts: 20,

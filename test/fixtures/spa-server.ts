@@ -90,7 +90,12 @@ if (process.env.ADMIN_FIXTURE) {
   const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "admin-browser-reader", username: "Fixture reader", displayName: "Actual Reader", isAdmin: false });
   repo.identity.createSession(viewer.id, hashSessionToken("admin-reader-fixture"), null, "browser");
   const activeBook = repo.catalog.createBook({ title: "Fixture Active Book", author: "Operational author" });
-  repo.jobs.createJob({ type: "acquire", bookId: activeBook.id, payload: { media: ["audio"] }, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
+  function scheduledBook(bookId: number, delay: number) {
+    const { id } = repo.jobs.admit({ kind: "book", bookId, formats: ["audio"] }).primary!.acquisition;
+    db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now()+delay,"acquisition:"+id]);
+    return repo.jobs.acquisitionReceipt(id);
+  }
+  scheduledBook(activeBook.id, 600_000);
   const downloadBook = repo.catalog.createBook({ title: "Fixture Active Download", author: "Operational author" });
   const part = { provider: "Fixture provider", title: "Fixture audiobook", url: "https://provider.invalid/private-torrent" };
   await getOrFetchCachedTorrentBytes(forTorrentCache(repo), part, { fetchBytes: async () => bookTorrentMetainfo("fixture.mp3") });
@@ -100,11 +105,11 @@ if (process.env.ADMIN_FIXTURE) {
   const claim = repo.operations.claimIndependent(dispatch, copyId)!;
   repo.operations.advance(claim, () => ({ to: "retry", at: Date.now(), reason: "reuse-enqueue-failed", limit: 1 }));
   const failedBook = repo.catalog.createBook({ title: "Fixture Import Failure", author: "Operational author" });
-  const failed = seedJob(repo.jobs, { type: "import", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
-  db.query("UPDATE operations SET failure=?,failures=1 WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run("Invalid import from https://provider.invalid/?token=admin-fixture-provider-secret", failed.id);
+  const failed = seedJob(repo.jobs, { type: "local_files", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
+  db.query("UPDATE operations SET failure=?,failures=1 WHERE receipt=?").run("Invalid import from https://provider.invalid/?token=admin-fixture-provider-secret", failed.id);
   const delayedBook = repo.catalog.createBook({ title: "Fixture Automatic Retry", author: "Operational author" });
-  const delayed = repo.jobs.createJob({ type: "acquire", bookId: delayedBook.id, nextRunAt: new Date(Date.now() + 300_000).toISOString(), payload: { media: ["audio"] } });
-  db.query("UPDATE operations SET failure=?,failures=1 WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run("HTTP 429 cooldown from https://provider.invalid/?token=admin-fixture-provider-secret", delayed.id);
+  const delayed = scheduledBook(delayedBook.id, 300_000);
+  db.query("UPDATE operations SET failure=?,failures=1 WHERE receipt=?").run("HTTP 429 cooldown from https://provider.invalid/?token=admin-fixture-provider-secret", delayed);
   const waiting = repo.movies.request(viewer.id, { ...fixtureMovie, tmdbId: 202, title: "Fixture Waiting For Offers" }, settings.movies.qualityPolicy);
   const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), waiting.targetId, "initial"), { status: "succeeded" }).acquisition;
   repo.movies.event(waiting.targetId, acquisition.id, "admin-browser-waiting", "waiting", "No suitable release yet; monitoring feed offers automatically");
@@ -126,7 +131,8 @@ if (process.env.ADMIN_FIXTURE) {
   feed.recordSeed(feed.second, ["fixture-file"], "2026-11-14T20:02:00.000Z");
   const reuse = feed.recordSeed(feed.pending, []);
   repo.crossSeed.recordOutcome(reuse, { kind: "skipped", reason: "Fixture reuse skipped", at: new Date().toISOString() }, []);
-  const upgrade = seedJob(repo.jobs, { type: "acquire", bookId: feed.book, status: "succeeded", payload: { considerUpgrade: true } });
+  const upgrade = repo.jobs.schedule({type:"book_feed_match",bookId:feed.book,payload:{releaseIds:[feed.pending]}});
+  db.run("UPDATE operations SET status='done' WHERE receipt=?", [upgrade.id]);
   repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", upgrade.id, "Fixture upgrade candidate");
   repo.releaseInbox.ensureFeed("admin-fixture-gap", "History provider", "movie", new Date().toISOString());
   repo.releaseInbox.succeed("admin-fixture-gap", "fixture-head", "Earlier history could not be verified", new Date().toISOString());

@@ -20,7 +20,7 @@ test("one collector protects a scarce season and a book before an abundant movie
   expect(f.repo.transferMetrics.pressureEvidence(now).copies.get(key)).toBe(39);
   expect(f.repo.transferMetrics.pressureEvidence(now+181000).copies.get(key)).toBe(0);
   expect((await season.service().audit(season.scope)).eligible).toBe(true);
-  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
   await operationDispatcher({...f.context,retentionAdapters:f.adapters,tvRetentionAdapters:season.adapters})();
   expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   expect(await Bun.file(movie.canonical).exists()).toBe(false);
@@ -43,7 +43,7 @@ test("a waiting swarm favors a larger removal only if it can finish above reserv
         trackerStats:[{lastScrapeTime:Math.floor(now/1000),lastScrapeSucceeded:true,seederCount:1,leecherCount:12}]}]};
     }}}})).toBe(true);
     expect(f.repo.transferMetrics.pressureEvidence().downloads[0]?.waiting).toBe(11);
-    const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+    const job = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
     await operationDispatcher({...f.context,retentionAdapters:f.adapters})();
     expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     expect(await Bun.file(older.canonical).exists()).toBe(fit);

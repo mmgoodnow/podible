@@ -375,7 +375,7 @@ describe("snatch transport", () => {
       expect(f.repo.jobs.getJobStatus(original)).toBe("cancelled");
       const replacement = await acquire(reuse?0:1);
       f.reopen();
-      expect(()=>f.repo.jobs.retryJob(original)).toThrow();
+      expect(()=>f.repo.jobs.retry(original)).toThrow();
       expect(f.renew()).toBe(replacement);
       expect(f.repo.jobs.bookReservations(f.book.id,["ebook"]).map(r=>r.job)).toEqual([replacement]);
       expect(f.client.adds).toEqual(f.hashes.slice(0,reuse?2:3));
@@ -415,7 +415,7 @@ describe("snatch transport", () => {
           const execution = repo.jobs.getJobExecution(jobId);
           const effects = () => structuredClone([client.adds,client.resumes,client.controls,client.records]);
           const before = effects();
-          expect(() => repo.jobs.retryJob(jobId)).toThrow("Missing acquisition authorization");
+          expect(() => repo.jobs.retry(jobId)).toThrow("Missing acquisition authorization");
           expect(await tick()).toBe(false);
           const restarted = testStores(f.db);
           expect(restarted.jobs.getJobExecution(jobId)).toEqual(execution);
@@ -652,7 +652,7 @@ describe("snatch transport", () => {
     try {
       const {db,repo} = f;
       const {release,jobId} = await f.snatch();
-      const report = (releaseId:number) => repo.jobs.createJob({type:"import",bookId:f.book.id,releaseId,payload:{userReportedIssue:true}});
+      const report = (releaseId:number) => repo.jobs.schedule({type:"import",bookId:f.book.id,releaseId,payload:{userReportedIssue:true}});
       const writers = [repo.jobs.getJob(jobId)!,report(release.id)];
       const parts = repo.jobs.acquisitionParts;
       for (const job of writers) expect(parts.destination(job)?.infoHash).toBe(release.info_hash);

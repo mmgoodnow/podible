@@ -1,7 +1,7 @@
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import { settings as configuration } from "../persistence/accounts";
-import { operations } from "../persistence/jobs";
+import { operations } from "../persistence/operations";
 import { activityReads } from "../persistence/queries";
 import { releaseInbox } from "../persistence/transfers";
 import { downloadBindings } from "./book-inputs";
@@ -13,7 +13,7 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import type { JobRow } from "../../app-types";
 import type { Activity, Storage } from "../../application/admin-activity";
 import { labelSanitizer } from "../../application/plex-selection";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import type { SettingsStore } from "../../db/settings-store";
 import { explainFailure } from "../../job-outcome";
 import { bookDownloadClient } from "../../media/book-torrents";
@@ -96,7 +96,7 @@ function jobContext(job: JobRow) {
   return summary;
 }
 
-export function bindActivity(db: Database, jobs: JobStore, transmission?: AdminTransmissionReader | null, bookClient?: TorrentClient) {
+export function bindActivity(db: Database, jobs: LibraryStore, transmission?: AdminTransmissionReader | null, bookClient?: TorrentClient) {
   const activity = activityReads(db);
   const config = configuration(db);
   const state = methods(config, "getJsonState");
@@ -135,7 +135,6 @@ export function bindActivity(db: Database, jobs: JobStore, transmission?: AdminT
           return row ? [jobContext(row)] : [];
         });
       },
-      jobCommands: () => activity.jobCommands().map(({ kind, job_id }) => ({ kind, job_id })),
       movieAcquisitions: ids => activity.movieAcquisitions(ids).map(row => {
         const progress = movieProgress(row.stage, Boolean(row.finished_at), row.decision_json);
         return {

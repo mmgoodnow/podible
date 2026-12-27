@@ -5,13 +5,13 @@ import { crossSeed } from "../persistence/transfers";
 import { movies, tv } from "../persistence/video";
 import { z } from "zod";
 import type { ReuseIncident, ReuseItem } from "../../application/activity-reuse-incident";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { crossSeedOffer } from "../persistence/engine-seed";
 import { crossSeedCommandSchema, type CrossSeedScope } from "../../media/cross-seed-state";
 
 const payload = z.object({ operationId: z.uuid() }).strict();
 
-export function bindIncidents(db: Database, jobs: JobStore) {
+export function bindIncidents(db: Database, jobs: LibraryStore) {
   const books = catalog(db, jobs);
   const film = movies(db);
   const shows = tv(db);

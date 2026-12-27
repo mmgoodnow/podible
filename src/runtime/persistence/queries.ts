@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { ActivityReads } from "../../activity-reads";
 import { claimAcquisitionLatency, readAcquisitionEventTime } from "../../db/acquisition-latency";
 import { healthSummary } from "../../db/health-summary";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { setStewardshipBindingProof as saveProof, type StewardshipProof } from "../../db/lifecycle/transfers";
 import { retentionInventory as inventory } from "../../db/retention-inventory";
 import { readHomeRecent as recent } from "../../media/home-recent";
@@ -21,18 +21,18 @@ export const readStewardshipInventory = (db: Database) => stewardship.bind(null,
 export const readStewardshipTitles = (db: Database) => titles.bind(null, db);
 export const readRecoveryInventory = (db: Database) => recovery.bind(null, db);
 
-export function getHealthSummary(db: Database, jobs: JobStore) {
+export function getHealthSummary(db: Database, jobs: LibraryStore) {
   jobs.writeFence(db);
   return () => healthSummary(db, jobs.healthStatuses());
 }
 
-export function setStewardshipBindingProof(db: Database, jobs: JobStore) {
+export function setStewardshipBindingProof(db: Database, jobs: LibraryStore) {
   jobs.writeFence(db);
   return (clientId: string, hash: string, proof: StewardshipProof) =>
     jobs.transaction(() => saveProof(db, clientId, hash, proof));
 }
 
-export function acquisitionLatency(db: Database, jobs: JobStore) {
+export function acquisitionLatency(db: Database, jobs: LibraryStore) {
   jobs.writeFence(db);
   return {
     claimAcquisitionLatency: (media: "movie" | "tv", id: number) =>

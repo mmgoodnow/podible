@@ -107,7 +107,7 @@ test("native publications share one stream; reconnect wakes all but a timeline u
     const source = job.type === "movie_acquire" ? "plex:15" : "plex:16";
     const claim = ops.claim(job.type, {id, concurrency:1, leaseMs:30_000})!;
     ops.advance(claim, () => ({to:"waiting", stage:"verify-publication", deadline:Date.now()+60_000, state:{source}}));
-    if (id === runs[0]) repo.jobs.markJobCancelled(job.id);
+    if (id === runs[0]) repo.jobs.cancel(job.id);
   }
   const runtime = createOperationRuntime({db: repo.db, getSettings:() => settings, onLog:() => closed.resolve()}, undefined,
     (async (_url: URL) => {

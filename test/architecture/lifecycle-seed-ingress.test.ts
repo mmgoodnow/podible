@@ -17,7 +17,7 @@ function retain(f:Awaited<ReturnType<typeof fixture>>, ...offers:Offering[]) {
     return f.repo.releaseInbox.retainSearchResults(feed.id,[sourceRow(f.root,o,provider)],now)[0]!.id;
   });
 }
-const jobs="SELECT type FROM jobs WHERE type IN ('torrent_reuse','torrent_reuse_feed')";
+const jobs="SELECT kind FROM operations WHERE kind IN ('torrent_reuse','torrent_reuse_feed')";
 const playback="SELECT item_id,version_id,publisher_id FROM lifecycle_publications WHERE status='active'";
 
 test("An explicit seed request is bound to the active movie, survives retries and rejects an unrelated title",async()=>{

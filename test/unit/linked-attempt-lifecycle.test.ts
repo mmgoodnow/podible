@@ -48,7 +48,7 @@ for (const family of ["book","movie","tv","unscoped","registered"]) {
     const execution = repo.jobs.getJobExecution(id);
     withdraw();
     expect(repo.jobs.getJobStatus(id)).toBe("cancelled");
-    expect(()=>repo.jobs.retryJob(id)).toThrow("Missing acquisition authorization");
+    expect(()=>repo.jobs.retry(id)).toThrow("Missing acquisition authorization");
     const restarted = testStores(db);
     expect(restarted.jobs.getJobExecution(id)).toEqual(execution);
     expect(restarted.jobs.getJobStatus(id)).toBe("cancelled");
@@ -76,16 +76,16 @@ for (const family of ["book","movie","tv","unscoped","registered"]) {
     exhaust();
     db.exec(`CREATE TEMP TRIGGER reject_reopen BEFORE UPDATE OF status ON lifecycle_acquisitions
       WHEN NEW.status='open' BEGIN SELECT RAISE(ABORT,'reopen failed'); END`);
-    expect(()=>repo.jobs.retryJob(id)).toThrow("reopen failed");
+    expect(()=>repo.jobs.retry(id)).toThrow("reopen failed");
     expect(repo.jobs.getJob(id)?.status).toBe("failed");
     db.exec("DROP TRIGGER reject_reopen");
-    repo.jobs.retryJob(id);
+    repo.jobs.retry(id);
     expect(grant()).toEqual(original);
     expect(admit()).toBe(id);
     exhaust();
     const replacement = admit();
     expect(replacement).not.toBe(id);
-    expect(()=>repo.jobs.retryJob(id)).toThrow(/already owns/);
+    expect(()=>repo.jobs.retry(id)).toThrow(/already owns/);
     expect(repo.jobs.getJob(id)?.status).toBe("failed");
     expect(admit()).toBe(replacement);
   });

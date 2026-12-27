@@ -1,6 +1,6 @@
 import { methods } from "@podible/application/capabilities";
 import { withdrawal } from "./video-inputs";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { episodeDemand, readTvClaims } from "../../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import type { FamilyIdentity } from "@podible/application/formats";
@@ -39,7 +39,7 @@ function syncConfigured({ movies, tv }: AppSettings) {
 
 // Progress reads can touch private job diagnostics and torrent bindings. Only the
 // scoped projection crosses the boundary; raw decisions stay in the admin presenter.
-function progressReads(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv">) {
+function progressReads(db: Database, jobs: LibraryStore, binding: FamilyIdentity<"tv">) {
   const tv = shows(db);
   const presence = retention(db);
   return {
@@ -114,7 +114,7 @@ function adminEvidence(source: ReturnType<typeof progressReads>) {
   };
 }
 
-export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCatalog } = {}, itemServices?: RpcServices["itemServices"]) {
+export function bindings(db: Database, jobs: LibraryStore, options: { catalog?: TvCatalog } = {}, itemServices?: RpcServices["itemServices"]) {
   const beforeWrite = jobs.writeFence(db);
   const tv = shows(db, beforeWrite);
   const config = configuration(db, beforeWrite);
@@ -161,7 +161,7 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
   }
   const sync = (payload: { backfillRequestIds?: number[] }) => ({
     configured: () => syncConfigured(config.ensureSettings()),
-    enqueue: (idempotencyKey: string) => jobs.createJob({ type: "tv_sync", payload, idempotencyKey, maxAttempts: 3 }).id,
+    enqueue: (idempotencyKey: string) => jobs.schedule({ type: "tv_sync", payload, idempotencyKey, maxAttempts: 3 }).id,
   });
   function mine<T>(userId: number, project: (request: TvRequest, reads: ReturnType<typeof progress>) => T) {
     return (id: number) => {

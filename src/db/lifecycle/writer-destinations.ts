@@ -31,7 +31,7 @@ export function assignDestination(db:Database, writer:number, input:Destination,
   const facts = typedGet(db, sql<{acquisition:string; release:string; item:string; version:string|null; native:string}>`
     SELECT s.acquisition_id AS acquisition,s.release_id AS release,b.media_type||':'||b.book_id AS item,
       m.version_id AS version,lower(b.info_hash) AS native
-    FROM jobs j JOIN book_offers b ON b.id=coalesce(${source ?? null},j.release_id) AND b.book_id=j.book_id
+    FROM operation_receipts j JOIN book_offers b ON b.id=coalesce(${source ?? null},j.release_id) AND b.book_id=j.book_id
     JOIN lifecycle_release_sources s ON s.release_id='book:'||b.id
     LEFT JOIN manifestation_keys m ON m.id=${edition ?? null} AND m.book_id=b.book_id AND m.kind=b.media_type
     WHERE j.id=${writer} AND ((${source ?? null} IS NULL AND j.type='import' AND j.acquisition_id=s.acquisition_id)
@@ -40,7 +40,7 @@ export function assignDestination(db:Database, writer:number, input:Destination,
         AND ${Number(self)}=(json_extract(j.payload_json,'$.audioEdition') IS NOT NULL) AND (${Number(self)}=0 OR b.media_type='audio')))
       AND (${purpose}<>'report' OR j.type='import')
       AND (${edition ?? null} IS NULL OR (m.version_id IS NOT NULL AND b.info_hash=${input.infoHash ?? null}))
-      AND (${request ?? null} IS NULL OR EXISTS (SELECT 1 FROM jobs p WHERE p.id=${request ?? null} AND p.book_id=j.book_id AND
+      AND (${request ?? null} IS NULL OR EXISTS (SELECT 1 FROM operation_receipts p WHERE p.id=${request ?? null} AND p.book_id=j.book_id AND
         ((${purpose}='specific' AND p.type='acquire' AND b.media_type='audio') OR (${purpose}='repair' AND p.type='import'))))`);
   return !!facts && grantDestination(db,{...facts,writer,part,position:index ?? null,purpose,request:request ?? null,
     review:!!(input.preferAgentFirst || input.preferAgentImport)});
@@ -81,7 +81,7 @@ export function writerDestination(db:Database, job:Writer, part=0) {
   const row = typedGet(db, sql<RecordRow>`SELECT d.transfer_id AS transfer,b.id AS releaseId,d.id AS contributionId,d.purpose,m.id AS edition,
     d.position,CASE WHEN ${sql.raw(selfRequest)} AND b.media_type='audio' THEN j.id ELSE d.requested_by END AS request,
     b.info_hash AS hash,d.review_first FROM lifecycle_contributions d
-    JOIN jobs j ON j.id=d.job_id
+    JOIN operation_receipts j ON j.id=d.job_id
     JOIN book_offers b ON b.book_id=j.book_id AND 'book:'||b.id=d.release_id
     JOIN lifecycle_release_sources s ON s.release_id=d.release_id AND s.acquisition_id=d.acquisition_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=b.media_type||':'||b.book_id

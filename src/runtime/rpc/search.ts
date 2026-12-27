@@ -1,7 +1,7 @@
 import { selectionWrites } from "./book-inputs";
 import { defaultSettings } from "@podible/application/settings";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings } from "../persistence/accounts";
 import { searchReleases, snatchGroup, snatchRelease } from "../../application/search";
 import { runSearch } from "../../library/service";
@@ -9,7 +9,7 @@ import { queueBookSelection } from "../../media/book-selection";
 import { searchRouter, snatchRouter } from "../../rpc/search-router";
 import { bindFields, bindPrivate } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const config = settings(db);
   const selection = selectionWrites(db, jobs);
   return [

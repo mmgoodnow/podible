@@ -1,3 +1,4 @@
+import { operationReceipts } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { choiceSlots, provenFiles } from "./inventory";
@@ -154,10 +155,10 @@ export abstract class ChoiceStore extends Coordination {
       WHERE choice_id=${id} AND position=${position} AND writer_job_id IS NULL
         AND EXISTS (SELECT 1 FROM lifecycle_choices WHERE id=${id} AND owner_job_id=${writer})
         AND (EXISTS (
-          SELECT 1 FROM jobs j JOIN lifecycle_source_pairs s USING(acquisition_id)
+          SELECT 1 FROM operation_receipts j JOIN lifecycle_source_pairs s USING(acquisition_id)
           WHERE j.id=${writer} AND j.type='item_lifecycle' AND s.release_id=${release} AND s.transfer_id=${transfer})
         OR EXISTS (
-          SELECT 1 FROM jobs j JOIN lifecycle_choices c ON c.owner_job_id=j.id
+          SELECT 1 FROM operation_receipts j JOIN lifecycle_choices c ON c.owner_job_id=j.id
           JOIN lifecycle_versions v ON v.id=c.version_id AND v.acquisition_id=j.acquisition_id
           JOIN lifecycle_version_origins o ON o.version_id=v.id AND o.acquisition_id=j.acquisition_id
           JOIN lifecycle_source_pairs s ON s.acquisition_id=o.acquisition_id AND s.release_id=o.release_id
@@ -193,7 +194,7 @@ export abstract class ChoiceStore extends Coordination {
       .where("id", "=", id).where("owner_job_id", "=", writer)
       .where(eb => eb.or([eb("version_id", "is", null), eb("version_id", "=", version)]))
       .where(eb => eb.exists(eb.selectFrom("lifecycle_versions as v")
-        .innerJoin("jobs as j", "j.acquisition_id", "v.acquisition_id").select("v.id")
+        .innerJoin(operationReceipts.as("j"), "j.acquisition_id", "v.acquisition_id").select("v.id")
         .where("v.id", "=", version).where("j.id", "=", writer)))).changes)
       throw new Error("Ordered choice cannot own this version");
   }
@@ -203,7 +204,7 @@ export function handoff(db: Database, previous: number, next: number) {
   if (!db.inTransaction) throw new Error("Expected job handoff transaction");
   const result = typedRun(db, sql`INSERT INTO lifecycle_job_handoffs(job_id,previous_job_id,item_id,through_sequence)
     SELECT child.id,parent.id,c.item_id,COALESCE((SELECT max(sequence) FROM lifecycle_events),0)
-    FROM jobs child JOIN jobs parent ON parent.id=${previous}
+    FROM operation_receipts child JOIN operation_receipts parent ON parent.id=${previous}
     JOIN lifecycle_acquisition_items c ON c.acquisition_id=child.acquisition_id AND c.reserved=1
     JOIN lifecycle_acquisition_items p ON p.acquisition_id=parent.acquisition_id AND p.item_id=c.item_id
     WHERE child.id=${next}`);

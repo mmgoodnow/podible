@@ -42,7 +42,7 @@ test("first availability and a separate 4K request notify once, upgrades and dry
     await drainDeliveries(repo,0);
     const last = repo.movies.request(owner.id,{...movie,tmdbId:408},policy);
     await publish(last.targetId,1080);
-    const jobs = () => db.query("SELECT * FROM jobs ORDER BY id").all();
+    const jobs = () => db.query("SELECT * FROM operations ORDER BY id").all();
     const before = jobs();
     const fail = () => deliverNextNotification(repo.notifications.delivery,{
       fetcher:async () => new Response(null,{status:403}),smtp:async () => { throw {command:"RCPT TO",responseCode:550}; },

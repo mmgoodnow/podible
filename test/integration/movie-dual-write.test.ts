@@ -48,7 +48,7 @@ async function setup() {
     expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
   }
   const sync = async (payload = {}, context = ctx) => {
-    const job = repo.jobs.createJob({ type: "movie_dual_write_sync", payload });
+    const job = repo.jobs.schedule({ type: "movie_dual_write_sync", payload });
     await poll(job.id, context);
     return job;
   };
@@ -245,7 +245,7 @@ test("Seerr baseline survives failed polling and in-flight connection changes bl
   try {
     const { changes } = s.feed.source;
     s.feed.source.changes = async () => { throw new Error("poll failed"); };
-    const job = s.repo.jobs.createJob({ type: "movie_dual_write_sync", maxAttempts: 2 });
+    const job = s.repo.jobs.schedule({ type: "movie_dual_write_sync", maxAttempts: 2 });
     await expect(s.poll(job.id)).rejects.toThrow(
       "poll failed",
     );
@@ -279,7 +279,7 @@ test("SQLite Seerr fanout independently downloads, verifies and publishes with n
     s.fixture.addOffer("independent-canary", 1920);
     s.repo.movieSeerr.start(s.instance, 100, seerrRequest(100).createdAt);
     s.feed.records.set(101, seerrRequest(101));
-    const sync = s.repo.jobs.createJob({
+    const sync = s.repo.jobs.schedule({
       type: "movie_dual_write_sync",
       maxAttempts: 1,
     });
@@ -412,7 +412,7 @@ test("Seerr control/status/progress RPCs are admin-only and omit source credenti
 for (const checkpoint of ["seerr:metadata:101", "seerr:import:101"]) {
   test(`Seerr real process death after ${checkpoint} resumes fanout without duplicate imports`, async () => {
     const s = await setup();
-    const job = s.repo.jobs.createJob({
+    const job = s.repo.jobs.schedule({
       type: "movie_dual_write_sync",
       maxAttempts: 1,
     });

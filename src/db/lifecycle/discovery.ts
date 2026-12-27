@@ -38,7 +38,7 @@ export function reservation(job: Search) {
 export function assertDiscovery(db: Database, job: Search, settling = false) {
   const { id, itemIds } = reservation(job);
   const rows = typedAll(db, sql<{item_id:string;reserved:number;format:string}>`
-    SELECT m.item_id,m.reserved,i.format FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    SELECT m.item_id,m.reserved,i.format FROM operation_receipts j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id JOIN lifecycle_items i ON i.id=m.item_id
     WHERE j.id=${job.id} AND a.id=${id} AND a.reason IN ('initial','upgrade','recovery')
       AND (a.status='open' OR ${Number(settling)}=1)

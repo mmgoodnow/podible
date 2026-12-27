@@ -410,8 +410,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       JOIN tv_acquisition_pack_evidence e ON e.torrent_id=d.torrent_id
       JOIN lifecycle_transfers t ON t.registration_id=d.torrent_id AND t.ownership_tag='Podible TV'
       WHERE a.target_id=${targetId} AND a.id<>${acquisitionId} AND a.finished_at IS NULL AND a.job_id IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM job_commands c JOIN jobs j ON j.id=c.job_id AND j.execution_generation=c.generation
-          WHERE c.job_id=a.job_id AND c.kind='cancel')
+        AND NOT EXISTS (SELECT 1 FROM operation_receipts j WHERE j.id=a.job_id AND j.status='cancelled')
       GROUP BY e.torrent_id ORDER BY MAX(a.id) DESC`);
   }
 

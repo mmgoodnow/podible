@@ -114,7 +114,7 @@ test("ambiguous renamed files are skipped with a reason instead of reading both"
     await fs.writeFile(filename,"12345678");
     f.repo.movies.recordVersion(a.id, fixtureFacts(), [{id, relativePath,sizeBytes:8,probe:{}}]);
     f.repo.movies.finishAcquisition(a.id);
-    f.repo.jobs.markJobCancelled(a.job_id!);
+    f.repo.jobs.cancel(a.job_id!);
     const result = await execute(f);
     expect(result.outcome?.kind).toBe("skipped");
     expect(result.outcome?.reason).toContain("same size");

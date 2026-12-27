@@ -45,7 +45,7 @@ export async function loseLibraryReply(db: Database, repo: TestStores, job: JobR
 export async function scanBooks(db: Database, repo: TestStores, root: string, afterScan?: () => void) {
   repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: root });
   const job = repo.jobs.listJobsByType("full_library_refresh").find(job => job.status === "queued" || job.status === "running")
-    ?? repo.jobs.createJob({ type: "full_library_refresh" });
+    ?? repo.jobs.schedule({ type: "full_library_refresh" });
   let result: Awaited<ReturnType<typeof scanner.scanLibraryRoot>> | undefined;
   const scan = scanner.scanLibraryRoot;
   using observation = spyOn(scanner, "scanLibraryRoot").mockImplementation(async scope => {

@@ -33,7 +33,7 @@ test("real Bun worker sees the same SQLite history as the main thread", async ()
   const databasePath = path.join(root, "app.sqlite"), db = openDatabase(databasePath);
   const legacy = testStores(db);
   legacy.settings.ensureSettings();
-  const old = legacy.jobs.createJob({ type: "metadata_hydration" });
+  const old = legacy.jobs.schedule({ type: "metadata_hydration" });
   db.query("UPDATE operations SET status='failed',failure='historical',failures=3 WHERE id=?").run(legacy.jobs.getJobExecution(old.id)!.run_id);
   const worker = new BackgroundWorker({ databasePath, entrypoint });
   try {
@@ -41,7 +41,7 @@ test("real Bun worker sees the same SQLite history as the main thread", async ()
     expect((db.query("PRAGMA table_info(jobs)").all() as { name: string }[]).some(c => c.name === "status")).toBe(false);
     const repo = testStores(db); // Same construction ordering as server.ts.
     expect(repo.jobs.getJob(old.id)).toMatchObject({ status: "failed", error: "historical", attempt_count: 3 });
-    const job = repo.jobs.createJob({ type: "metadata_hydration" });
+    const job = repo.jobs.schedule({ type: "metadata_hydration" });
     await until(() => repo.jobs.getJob(job.id)?.status === "succeeded");
     expect(repo.settings.getJsonState<boolean>(`finished:${job.id}`)).toBe(true);
     expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
@@ -53,7 +53,7 @@ test("real Bun worker sees the same SQLite history as the main thread", async ()
 for (const op of ["cpu", "lock"]) test(`real HTTP stays responsive during worker ${op} work`, () => fixture(async f => {
   const server = Bun.serve({ port: 0, fetch: createPodibleFetchHandler(f.repo.db, Date.now()) });
   try {
-    const job = f.repo.jobs.createJob({ type: "metadata_hydration", payload: { op, ms: 900 } });
+    const job = f.repo.jobs.schedule({ type: "metadata_hydration", payload: { op, ms: 900 } });
     await until(() => f.repo.settings.getJsonState(`entered:${job.id}`) === true);
     const latencies: number[] = [];
     for (let i = 0; i < 6; i++) {
@@ -71,7 +71,7 @@ for (const op of ["cpu", "lock"]) test(`real HTTP stays responsive during worker
 }));
 
 test("abnormal worker exit preserves checkpoint, run/job/generation identity and recovers after confirmed replacement", () => fixture(async f => {
-  const job = f.repo.jobs.createJob({ type: "metadata_hydration", payload: { op: "crash" } });
+  const job = f.repo.jobs.schedule({ type: "metadata_hydration", payload: { op: "crash" } });
   await until(() => f.worker.state === "failed");
   const original = f.repo.jobs.getJobExecution(job.id)!;
   const generation = f.repo.jobs.jobExecutionGeneration(job.id);
@@ -109,36 +109,45 @@ test("single-flight lifecycle refuses a second owner, replaces only after exit, 
 }));
 
 test("cancellation still blocks a stale worker callback", () => fixture(async f => {
-  const job = f.repo.jobs.createJob({ type: "metadata_hydration", payload: { op: "wait", ms: 300 } });
+  const job = f.repo.jobs.schedule({ type: "metadata_hydration", payload: { op: "wait", ms: 300 } });
   await until(() => f.repo.settings.getJsonState(`entered:${job.id}`) === true);
-  f.repo.jobs.markJobCancelled(job.id, "fixture cancellation");
+  f.repo.jobs.cancel(job.id);
   await until(() => f.repo.jobs.getJob(job.id)?.status === "cancelled");
   await Bun.sleep(400);
   expect(f.repo.settings.getJsonState<boolean>(`finished:${job.id}`)).not.toBe(true);
 }));
 
-test("cancel then retry fences the old worker callback while only the new run/generation publishes", () => fixture(async f => {
-  const job = f.repo.jobs.createJob({ type: "metadata_hydration", payload: { op: "wait", ms: 400 } });
+test("cancel then retry keeps the operation and only the new generation publishes", () => fixture(async f => {
+  const payload = { op: "wait", ms: 400 };
+  const job = f.repo.jobs.schedule({ type: "metadata_hydration", payload });
   await until(() => f.repo.settings.getJsonState(`entered:${job.id}`) === true);
-  const original = f.repo.jobs.getJobExecution(job.id)!;
+  const id = f.repo.jobs.getJobExecution(job.id)!.run_id;
   const generation = f.repo.jobs.jobExecutionGeneration(job.id)!;
-  f.repo.jobs.markJobCancelled(job.id, "fixture superseded execution");
-  f.repo.jobs.retryJob(job.id);
+  const original = f.repo.operations.get(id)!;
+  expect(original).toMatchObject({ status: "running", lease: expect.any(String) });
+
+  f.repo.jobs.cancel(job.id);
+  expect(f.repo.operations.get(id)).toMatchObject({ status: "cancelled", lease: null });
+  f.repo.jobs.retry(job.id);
   expect(f.repo.jobs.jobExecutionGeneration(job.id)).toBe(generation + 1);
-  await until(() => f.repo.jobs.getJob(job.id)?.status === "succeeded");
-  expect(f.repo.jobs.getJobExecution(job.id)?.run_id).not.toBe(original.run_id);
+  await until(() => f.repo.operations.get(id)?.status === "running");
+  const replacement = f.repo.operations.get(id)!;
+  expect(replacement.lease).toBeString();
+  expect(replacement.lease).not.toBe(original.lease);
+  expect(JSON.parse(replacement.input_json)).toEqual(payload);
+
+  await until(() => f.repo.jobs.getJobStatus(job.id) === "succeeded");
+  expect(f.repo.jobs.getJobExecution(job.id)?.run_id).toBe(id);
+  expect(f.repo.operations.get(id)).toMatchObject({ status: "done", lease: null, failures: 0 });
+  // The fixture records the generation captured by each provider call at the
+  // moment the real metadata update reaches SQLite.
   expect(f.repo.settings.getJsonState<boolean>(`finished:${job.id}:${generation}`)).not.toBe(true);
   expect(f.repo.settings.getJsonState<boolean>(`finished:${job.id}:${generation + 1}`)).toBe(true);
-  expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
-  expect(f.repo.operations.get(original.run_id)?.status).toBe("cancelled");
-  const current = f.repo.operations.get(f.repo.jobs.getJobExecution(job.id)!.run_id)!;
-  expect(JSON.parse(current.input_json)).toEqual({ v: 1, jobId: job.id, generation: generation + 1 });
-  expect(current.status).toBe("done");
 }));
 
 test("app DB writes stop waiting at the configured 2000ms instead of an unbounded busy loop", () => fixture(async f => {
   expect((f.db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout).toBe(2000);
-  const job = f.repo.jobs.createJob({ type: "metadata_hydration", payload: { op: "lock", ms: 3000 } });
+  const job = f.repo.jobs.schedule({ type: "metadata_hydration", payload: { op: "lock", ms: 3000 } });
   await until(() => f.repo.settings.getJsonState(`entered:${job.id}`) === true);
   await Bun.sleep(30);
   const start = performance.now();
@@ -270,18 +279,18 @@ test("converted API and worker restart without a journal even with the periodic 
   try {
     const repo = testStores(db);
     repo.settings.ensureSettings();
-    const job = repo.jobs.createJob({ type: "metadata_hydration" });
+    const job = repo.jobs.schedule({ type: "metadata_hydration" });
     expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     await worker.start();
     await until(() => repo.jobs.getJobStatus(job.id) === "succeeded");
     await until(() => !!repo.operations.get("periodic:transfer-metrics"));
     await worker.restart();
     const second = testStores(db);
-    const pressure = second.jobs.createJob({ type: "retention_cleanup" });
+    const pressure = second.jobs.schedule({ type: "retention_cleanup" });
     await until(() => repo.jobs.getJobStatus(pressure.id) === "succeeded");
     expect(second.jobs.getJobStatus(job.id)).toBe("succeeded");
     await worker.stop();
-    const waiting = second.jobs.createJob({ type: "metadata_hydration" });
+    const waiting = second.jobs.schedule({ type: "metadata_hydration" });
     expect(repo.jobs.listActivityJobs().map(row => row.id)).toEqual([waiting.id]);
     expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);

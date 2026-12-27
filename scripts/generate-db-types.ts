@@ -32,6 +32,7 @@ import type { Generated, GeneratedAlways } from "kysely";
 `;
 
 const views = new Set([
+  "operation_receipts",
   "lifecycle_demands", "lifecycle_seed_consumers", "lifecycle_suspensions", "lifecycle_transfer_files",
 ]);
 const identities = new Set([

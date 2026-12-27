@@ -40,7 +40,7 @@ type TranscriptStatusReads = Editions & ChapterJobs & {
   chapters: Pick<ChapterStore, "analysis" | "transcript">;
 };
 type ChapterQueue = Editions & ChapterJobs & {
-  createJob(input: { type: "chapter_analysis"; bookId: number; payload: { manifestationId: number; text: "published" } }): JobRow;
+  schedule(input: { type: "chapter_analysis"; bookId: number; payload: { manifestationId: number; text: "published" } }): JobRow;
 };
 
 const CHAPTER_ANALYSIS_SOURCE = "whisper_transcript";
@@ -1395,10 +1395,10 @@ export async function queueChapterAnalysisForManifestation(
   return queueChapterAnalysisForManifestationRow(repo, bookId, manifestationId);
 }
 
-async function queueChapterAnalysisForManifestationRow(repo: Pick<ChapterQueue, "findQueuedOrRunningJobByManifestation" | "createJob">, bookId: number, manifestationId: number): Promise<JobRow | null> {
+async function queueChapterAnalysisForManifestationRow(repo: Pick<ChapterQueue, "findQueuedOrRunningJobByManifestation" | "schedule">, bookId: number, manifestationId: number): Promise<JobRow | null> {
   const existing = repo.findQueuedOrRunningJobByManifestation("chapter_analysis", manifestationId);
   if (existing) return existing;
-  return repo.createJob({
+  return repo.schedule({
     type: "chapter_analysis",
     bookId,
     payload: { manifestationId, text: "published" },

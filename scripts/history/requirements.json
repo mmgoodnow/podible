@@ -279,6 +279,7 @@
     "requirement": "If the actual media files already meet the request, use them instead of downloading them again. A better release may still qualify as an upgrade. An RSS miss doesn’t trigger a full search. After download, use saved alternatives for cross-seeding without searching again.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-book-imports.test.ts#A local selection survives restart, publishes the chosen bytes and creates no transfer",
       "integration/transfer-manager.test.ts#a read-only mismatch is reported before creating a destination and never starts a download",
       "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
       "unit/lifecycle-coverage.test.ts#a complete equivalent set consolidates separate transfers using only their verified files",
@@ -453,6 +454,7 @@
     "requirement": "A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-book-imports.test.ts#A wrong-file report requires the caller's live demand and repairs an equal-quality copy",
       "integration/decision-history.test.ts#wrong-file review follows the asset producer across jobs on the same acquisition",
       "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
       "integration/book-quality.test.ts#defective stored contributions cannot return through retry or fallback",
@@ -511,6 +513,7 @@
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-book-imports.test.ts#Reconciliation reports ownerless downloads and wakes the right acquisition without inventing one",
       "integration/album-lifecycle.test.ts#every part can wake the same writer during its first read, with no second snapshot",
       "integration/album-lifecycle.test.ts#progress on a sibling cannot hide a stalled part; restart and outage preserve the choice",
       "integration/album-lifecycle.test.ts#a complete but checking transfer waits; storage failure retains the choice"
@@ -574,6 +577,7 @@
     "requirement": "Inspect actual files against approved contents, size, location and completeness. Reject wrong, missing, substituted or unsafe paths. Use client completion and file identity rather than routinely hashing payloads in Podible.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-book-imports.test.ts#A changed local file cannot be adopted after verification",
       "unit/media-publication.test.ts#physical proof accepts a hardlink even if realpath returns its peer, not a symlinked parent",
       "unit/media-publication.test.ts#an equal-sized replacement or symlink during review cannot inherit the original proof",
       "architecture/lifecycle-book-upgrades.test.ts#A truncated file cannot activate an audiobook replacement",
@@ -799,6 +803,10 @@
     "requirement": "Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.",
     "remaining": "",
     "checks": [
+      "integration/operation-upgrade.test.ts#retention sees a live acquisition past a historical receipt and the attempt's finish time",
+      "integration/retention-execution.test.ts#a finished movie's direct writer still protects the test request and transfer past a terminal receipt",
+      "integration/retention-execution.test.ts#an edition remains protected between acquisition finish and its direct writer closing",
+      "integration/operation-upgrade.test.ts#retention and publication ownership stay conservative across service and direct operation states",
       "integration/retention-execution.test.ts#an active audio acquisition protects the same book's ebook from cleanup",
       "integration/tv-retention-pressure.test.ts#healthy/unknown TV space is a read-only no-op without metadata audits or writes",
       "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",
@@ -887,6 +895,7 @@
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
     "remaining": "",
     "checks": [
+      "architecture/direct-operations.test.ts#a scheduled service carries its own input and runs under that same operation's lease",
       "unit/admission-command.test.ts#a failed receipt rolls back reservations, scheduler records and request membership",
       "architecture/lifecycle-library-events.test.ts#A movie survives a lost add reply and reaches playback with acquisition jobs forbidden",
       "integration/indexer-feeds.test.ts#feed second-fanout failure preserves committed pages and rolls back the failed page and cursor before safe replay",
@@ -909,6 +918,13 @@
     "requirement": "Limit how many jobs run at once, how long they can go without progress and how often they retry. A job waiting for Plex shouldn’t hold up unrelated requests. A timeout doesn’t mean the old job stopped. Before another job takes over, prevent the old one from making further changes and check what it already did.",
     "remaining": "",
     "checks": [
+      "architecture/direct-operations.test.ts#an exclusive service blocks the separate sampling clock even with a different in-memory lock set",
+      "architecture/direct-operations.test.ts#service retries consume the operation's own attempt limit",
+      "architecture/direct-operations.test.ts#a cancelled service cannot commit a late result or retry under the revoked lease",
+      "integration/background-worker.test.ts#cancel then retry keeps the operation and only the new generation publishes",
+      "unit/repo.test.ts#explicit retry resumes one operation without replacing its verified input or changing the release",
+      "architecture/direct-operations.test.ts#a resumed service keeps its checkpoint and rejects copied, stale and repeated admissions",
+      "architecture/direct-operations.test.ts#equally due services start in receipt order across dispatcher restarts",
       "architecture/lifecycle-scheduler.test.ts#An RSS episode starts between movie effects and the interrupted movie resumes from its saved search",
       "architecture/lifecycle-cross-seeding.test.ts#A crash while recording either add preserves the grant and reconciles exactly once",
       "unit/operation-scheduler.test.ts#an opaque third registration shares priority, limits, due times and leases",
@@ -964,7 +980,9 @@
     "requirement": "Run one service with one SQLite database. Build media support into the app rather than loading plugins. The new system must restart without the old workers. Keep the previous app and its original database together so we can restore them as a pair.",
     "remaining": "",
     "checks": [
-      "unit/sync-history.test.ts#startup retires only unfinished comparisons, preserving history and request sync",
+      "integration/operation-upgrade.test.ts#operation upgrade keeps receipts, retry checkpoints and scheduled work across restart",
+      "integration/book-quality.test.ts#restart preserves both manual import and repair evidence",
+      "integration/operation-upgrade.test.ts#startup retires only unfinished comparisons, preserving history and request sync",
       "integration/lifecycle-startup.test.ts#first boot and offline conversion install identical application objects and job constraints",
       "integration/tv-retention.test.ts#the shared removal journal preserves a queued season and its exact episode links",
       "integration/tv-retention.test.ts#the shared removal journal preserves a finished season and its exact episode links",

@@ -1,12 +1,10 @@
-import { JobStore } from "../../src/db/job-store";
+import * as views from "../../src/runtime/persistence/engine-view";
+import { LibraryStore } from "../../src/db/library-store";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { settings as settingsStore } from "../../src/runtime/persistence/accounts";
 import { forStartCrossSeedBackfill } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
-import { mkdtempDisposableSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import {
@@ -16,8 +14,6 @@ import { createAdmission } from "../fixtures/job-admission";
 import * as openLibrary from "../../src/library/openlibrary";
 import { startCrossSeedBackfill } from "../../src/media/cross-seed-backfill";
 import { key } from "../../src/media/backfill-progress";
-import { fixtureServices } from "../fixtures/tv-services";
-import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 
@@ -32,31 +28,23 @@ test.each(["resolve", "reject"])("idle abort fences late %s and renews until the
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const { activeLocks } = ctx;
-  using temp = mkdtempDisposableSync(join(tmpdir(), "idle-abort-"));
-  const settings = repo.settings.ensureSettings();
-  settings.tv.managedRoot = realpathSync(temp.path);
-  settings.tv.plexViewPath = "/data/views/plex/tv";
-  repo.settings.updateSettings(settings);
-  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer" });
-  repo.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
-  const { services } = fixtureServices(settings.tv.managedRoot);
-  const job = repo.jobs.createJob({ type: "tv_reconcile", maxAttempts: 2 });
+  const job = repo.jobs.schedule({ type: "tv_reconcile", maxAttempts: 2 });
   const id = repo.jobs.getJobExecution(job.id)!.run_id;
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   let settled = false;
   let refused: unknown;
-  using scope = spyOn(JobStore.prototype, "guarded");
-  services.library.scan = async () => {
+  using scope = spyOn(LibraryStore.prototype, "guarded");
+  using scan = spyOn(views, "reconcileViews").mockImplementation(async () => {
     const scoped = scope.mock.results[0]!.value;
-    if (!(scoped instanceof JobStore)) throw Error("Missing scoped writer");
+    if (!(scoped instanceof LibraryStore)) throw Error("Missing scoped writer");
     const writer = settingsStore(db, scoped.writeFence(db));
     entered.resolve();
     await release.promise;
     try { writer.setJsonState("too-late", true); } catch (error) { refused = error; }
     if (settlement === "reject") throw new Error("HTTP 401 private provider response");
-  };
-  const tick = operationDispatcher({ ...ctx, tvServices: services }, { leaseMs: 240, stallMs: 35 });
+  });
+  const tick = operationDispatcher(ctx, { leaseMs: 240, stallMs: 35 });
   const pending = tick().catch(error => error).finally(() => { settled = true; });
   const initial = repo.operations.get(id)!;
   try {
@@ -87,7 +75,7 @@ test.each(["resolve", "reject"])("idle abort fences late %s and renews until the
 test("phases, checkpoints and durable receipts extend the inactivity budget across multiple deadlines", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const job = repo.jobs.createJob({ type: "indexer_feed_sync" });
+  const job = repo.jobs.schedule({ type: "indexer_feed_sync" });
   const id = repo.jobs.getJobExecution(job.id)!.run_id;
   const sources = ["first", "second"].map(name => ({ name, baseUrl: "https://" + name + ".invalid/api", apiKey: "fixture" }));
   let pages = 0;
@@ -124,11 +112,11 @@ test("polling scoped reads cannot hide a stalled handler or run its deferred com
   expect(await operationDispatcher(ctx)()).toBe(true);
   const id = repo.jobs.getJobExecution(jobId)!.run_id;
   expect(repo.operations.get(id)!.stage).toBe("providers");
-  using scope = spyOn(JobStore.prototype, "guarded");
+  using scope = spyOn(LibraryStore.prototype, "guarded");
   const reads: number[] = [];
   const tick = operationDispatcher(ctx, { stallMs: 100, backfill: { async sources() {
     const scoped = scope.mock.results[0]!.value;
-    if (!(scoped instanceof JobStore)) throw Error("Missing scoped reader");
+    if (!(scoped instanceof LibraryStore)) throw Error("Missing scoped reader");
     for (let i = 0; i < 5; i++) {
       await Bun.sleep(35);
       reads.push(scoped.getJob(jobId)!.id);
@@ -166,7 +154,7 @@ test("a late continuation cannot beat an overdue timer, but a timely scoped hand
 test("cooperative abort waits for cleanup, keeps the runtime reservation and respects subsequent cancellation", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.schedule({ type: "metadata_hydration" });
   const id = repo.jobs.getJobExecution(job.id)!.run_id;
   const cleanup = Promise.withResolvers<void>();
   const aborted = Promise.withResolvers<unknown>();
@@ -184,10 +172,10 @@ test("cooperative abort waits for cleanup, keeps the runtime reservation and res
   const stopping = runtime.stop().then(() => { stopped = true; });
   try {
     expect(await aborted.promise).toBeInstanceOf(StepDeadlineError);
-    repo.jobs.markJobCancelled(job.id);
+    repo.jobs.cancel(job.id);
     await Bun.sleep(0);
     expect(runtime.diagnostics().reservations).toBe(1);
-    expect(ctx.activeLocks.has("job:" + job.id)).toBe(true);
+    expect(ctx.activeLocks.has(id)).toBe(true);
     expect(stopped).toBe(false);
   } finally {
     cleanup.resolve();

@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { RecoveryStore } from "@podible/lifecycle/recoveries";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { SettingsStore } from "../db/settings-store";
 import type { AdmissionCommand } from "../db/lifecycle/admission";
 import type { ContentLossRepo } from "./content-loss";
@@ -33,7 +33,7 @@ const keyString = (key: RecoveryTarget) => `${key.namespace}:${key.id}`;
 const reason = (code: string, message: string) => ({ code, message });
 
 type RecoverySources = Parameters<typeof recoveryPerformance>[0]
-  & Pick<JobStore, "transaction" | "createJob" | "admit" | "getJobStatus">
+  & Pick<LibraryStore, "transaction" | "schedule" | "admit" | "getJobStatus">
   & Pick<SettingsStore, "getJsonState"> & RecoveryViews & {
     readSettings(): RecoverySettings | null;
     readRecoveryInventory(input: RecoveryReadInput): ReturnType<typeof readRecoveryInventory>;
@@ -125,7 +125,7 @@ export class RecoveryService {
         if (command.action === "queue-acquisition" && missingSelected.length) {
           this.repo.contentLoss.invalidate(key, fresh.resource.targetRevision, missingSelected, operationId, this.registrations);
           const projection = fresh.policy!.projection;
-          if (projection) jobIds.push(this.repo.createJob({
+          if (projection) jobIds.push(this.repo.schedule({
             type: projection.reconcile, maxAttempts: 3,
             idempotencyKey: `recovery-view:${operationId}:${keyString(key)}`,
           }).id);

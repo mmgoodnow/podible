@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { builtinIdentities, orderedIdentity } from "@podible/application/formats";
 import { album, tracks } from "./album-family";
-import type { JobStore } from "../../src/db/job-store";
+import type { LibraryStore } from "../../src/db/library-store";
 import { identity, notifications, settings } from "../../src/runtime/persistence/accounts";
 import { assets, bookReleases, bookTorrents, catalog, chapters, downloads, testRequests } from "../../src/runtime/persistence/books";
-import { itemJobs, operations, startJobs } from "../../src/runtime/persistence/jobs";
+import { itemJobs, operations, openLibraryStore } from "../../src/runtime/persistence/operations";
 import {
   contentLoss, intake, rankings, recoveryCommands, registrations, retention, selections, tvRetention,
 } from "../../src/runtime/persistence/lifecycle";
@@ -20,7 +20,7 @@ import { movieSeerr, movies, screenIssues, tv } from "../../src/runtime/persiste
 
 // Arrange and inspect SQLite fixtures. Application startup takes db, not these handles.
 export function testStores(db: Database, beforeWrite?: () => void) {
-  return storesForJobs(db, startJobs(db, beforeWrite, itemIdentities));
+  return storesForJobs(db, openLibraryStore(db, beforeWrite, itemIdentities));
 }
 
 export type TestStores = ReturnType<typeof testStores>;
@@ -28,7 +28,7 @@ export type TestStores = ReturnType<typeof testStores>;
 // Direct store fixtures supply identities, not server or worker providers.
 const itemIdentities = [...builtinIdentities, orderedIdentity(album.family, [tracks[0]!.format]), orderedIdentity("test", ["track"])];
 
-export function storesForJobs(db: Database, jobs: JobStore) {
+export function storesForJobs(db: Database, jobs: LibraryStore) {
   const guard = jobs.writeFence(db);
   return {
     db, jobs,

@@ -183,7 +183,7 @@ test("a request for one episode cannot restart a failed pack overlapping another
     const live = s.repo.tv.acquisition(2)!;
     expect(pack.request_id).toBe(s.request.requestId);
     expect(live.request_id).toBe(first.requestId);
-    s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [pack.job_id!]);
+    s.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [pack.job_id!]);
     s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, s.repo.jobs.getJobExecution(live.job_id!)!.run_id]);
     s.fixture.addPack("overlap", keys);
     const { client } = s.fixture.services;
@@ -213,7 +213,7 @@ test.each(["verify-publication", "adding"])("a new TV season request retries the
     const { acquisition } = storedTvAttempt(s.repo, s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all[0]!);
     const job = acquisition.job_id!;
     const run = s.repo.jobs.getJobExecution(job)!.run_id;
-    s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+    s.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
     s.fixture.addPack("rejoin", keys);
     const { client, library } = s.fixture.services;
     const add = client.ensureAdded.bind(client);
@@ -824,7 +824,7 @@ test("TV completion retains researched copies and queues them before publication
     expect(s.fixture.stats.snatches).toBe(1);
     s.reopen();
     s.fixture.setPlexVerified(true);
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     await acquireTv(s.context, s.repo.jobs.getJob(job.id)!, s.fixture.services);
     expect(s.repo.crossSeed.receipts()).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
@@ -857,12 +857,12 @@ test("TV restart consumes an absent add rejected for capacity before searching a
       s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF stage ON operations
         WHEN OLD.stage='register' AND NEW.stage='acquire'
         BEGIN SELECT RAISE(ABORT, 'Cannot clear TV pin'); END`);
-      s.repo.jobs.retryJob(job);
+      s.repo.jobs.retry(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear TV pin");
       expect(s.repo.operations.get(run)?.stage).toBe("register");
       expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
       s.db.exec("DROP TRIGGER fail_clear");
-      s.repo.jobs.retryJob(job);
+      s.repo.jobs.retry(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted fallback search");
     } finally { space.mockRestore(); }
     expect(observed).toEqual([first.infoHash, first.infoHash]);
@@ -874,7 +874,7 @@ test("TV restart consumes an absent add rejected for capacity before searching a
     client.inspect = inspect;
     services.search = search;
     s.reopen();
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     expect(await operationDispatcher(s.context)()).toBe(true);
     expect(s.repo.tv.downloads(s.request.targetId).map(row => row.offer_key)).toEqual([fallback.key]);
   } finally { await s.close(); }
@@ -1060,7 +1060,7 @@ test("TV pack probes run in bounded parallel batches and are not repeated on dur
     runtime = undefined;
     s.reopen();
     interruptImport = false;
-    s.repo.jobs.retryJob(jobId);
+    s.repo.jobs.retry(jobId);
     runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.jobs.getJobStatus(jobId) === "succeeded", () => JSON.stringify(s.repo.jobs.getJob(jobId)));
     expect(probes).toHaveLength(6);
@@ -1102,7 +1102,7 @@ test("a failed TV adoption group keeps sibling proofs reusable but does not publ
     const before = await fs.lstat(sibling!, { bigint: true });
     await fs.rmdir(failure!);
     s.reopen();
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     await finishTvJob(s, job.id);
     expect((await fs.lstat(sibling!, { bigint: true })).ino).toBe(before.ino);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(3);
@@ -1319,7 +1319,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       using versions = spyOn(TvRepo.prototype, "version");
       s.repo.releaseInbox.ensureFeed("promotion-feed", pack.provider, "tv", new Date().toISOString());
       const releaseIds = s.repo.releaseInbox.ingest("promotion-feed", batch, new Date().toISOString());
-      const feedJob = s.repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds } });
+      const feedJob = s.repo.jobs.schedule({ type: "tv_feed_match", payload: { releaseIds } });
       await until(runtime, () => s.repo.jobs.getJob(feedJob.id)?.status === "succeeded",
         () => JSON.stringify(s.repo.jobs.getJob(feedJob.id)), publicationWaitMs);
       const upgrade = s.repo.tv.acquisitions(s.request.targetId).find(item => item.reason === "upgrade");
@@ -1543,7 +1543,7 @@ test("ordinary TV acquisition refuses a checkpoint without a request and policy 
     expect(s.repo.operations.get(id)?.stage).toBe("inspect");
     s.db.run("UPDATE operations SET state_json=json_set(state_json,'$.configuration',?) WHERE id=?", [legacyHash,id]);
     s.reopen();
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     await expect(operationDispatcher(s.context)()).rejects.toThrow("TV configuration or request changed");
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toHaveLength(1);
   } finally { await s.close(); }
@@ -1776,7 +1776,7 @@ test.each(["complete","stalled","withdrawn","removed","cancel-during-match"] as 
       const original = decider(current);
       return {...original,matchPack:async input => {
         matches++;
-        if (outcome === "cancel-during-match") s.repo.jobs.markJobCancelled(first!.acquisition.job_id!);
+        if (outcome === "cancel-during-match") s.repo.jobs.cancel(first!.acquisition.job_id!);
         return original.matchPack!(input);
       }};
     };
@@ -2129,7 +2129,7 @@ test("a client outage reading a retained pack is not evidence to download anothe
     await expect(acquireTv(s.context, job, s.fixture.services)).rejects.toThrow("temporary client outage");
     expect(s.fixture.sourceAdds).toBe(1);
     client.files = files;
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     await acquireTv(s.context, s.repo.jobs.getJob(job.id)!, s.fixture.services);
     expect(s.fixture.sourceAdds).toBe(1);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
@@ -2159,7 +2159,7 @@ test.each(["probes", "adopt"])("a replaced pack source cannot replay cached %s e
     const changed = files[1]!.path, bytes = await fs.readFile(changed);
     await fs.writeFile(changed, Buffer.alloc(bytes.length, "x"));
     s.fixture.addRelease("fresh-second", ["tvdb:202"]);
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     await finishTvJob(s,job.id);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
     const views = await assertOwnedViews(s);
@@ -2192,7 +2192,7 @@ test("a failed operation retries delayed Plex without regenerating its plan, the
     const runId = s.repo.jobs.getJobExecution(initial.job_id!)!.run_id;
     extendRequest(s, ["tvdb:201", "tvdb:202"]);
     s.fixture.clearOffers();
-    s.repo.jobs.retryJob(initial.job_id!);
+    s.repo.jobs.retry(initial.job_id!);
     runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => s.repo.jobs.getJob(initial.job_id!)?.status === "failed", () => "waiting for legacy delayed Plex");
@@ -2201,7 +2201,7 @@ test("a failed operation retries delayed Plex without regenerating its plan, the
     const recordedVersion = s.repo.tv.publications()[0]!.version_id;
     await runtime.stop(); runtime = undefined;
     s.fixture.setPlexVerified(true);
-    s.repo.jobs.retryJob(initial.job_id!);
+    s.repo.jobs.retry(initial.job_id!);
     runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => s.repo.jobs.getJobStatus(initial.job_id!) === "succeeded", () => "waiting for recorded-version replay");
@@ -2256,7 +2256,7 @@ test.each(["before-adopt","after-adopt"])("a SQLite inspection cannot authorize 
     await fs.rename(source,source + ".old");
     await fs.writeFile(source,Buffer.alloc(oldBytes.length,88));
     s.reopen();
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     await expect(run(false)).rejects.toThrow("changed");
     expect(await fs.readFile(source + ".old")).toEqual(oldBytes);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
@@ -2291,7 +2291,7 @@ test.each(["replaced-copies", "missing-receipt"])("recorded publication requires
       s.db.query("UPDATE tv_version_keys SET facts_json=json_remove(facts_json,'$.source') WHERE id=?").run(version.id);
     }
     s.fixture.setPlexVerified(true);
-    s.repo.jobs.retryJob(initial.job_id!);
+    s.repo.jobs.retry(initial.job_id!);
     runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => s.repo.jobs.getJob(initial.job_id!)?.status === "failed", () => "waiting for publication evidence rejection");
@@ -2319,7 +2319,7 @@ test.each([false, true])("SQLite restart publishes a recorded reused pack withou
     const before = { searches: s.fixture.stats.searches, probes: s.fixture.stats.probes, adds: s.fixture.sourceAdds, versions: s.repo.tv.versionSources(s.request.targetId).length };
     expect((s.repo.tv.version(staged.version_id)!.facts as { attemptKey: string }).attemptKey).toBe("tv:reuse:0");
     await runtime.stop(); runtime = undefined;
-    s.reopen(); s.fixture.setPlexVerified(true); s.repo.jobs.retryJob(recovery.job_id!);
+    s.reopen(); s.fixture.setPlexVerified(true); s.repo.jobs.retry(recovery.job_id!);
     if (trackerError) {
       const inspect = s.fixture.services.client.inspect;
       s.fixture.services.client.inspect = async ref => ({ ...await inspect(ref), errorKind: "tracker", message: "Tracker unavailable" });
@@ -2526,13 +2526,13 @@ test("a second retained TV pack gets its own probes when a blocked pack leaves t
     const admin = s.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
     const sourceTorrentId = s.repo.tv.torrent(blocked.ref.clientId, blocked.ref.nativeId)!.id;
     s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad pack"},admin.id);
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     const replacement = await interrupt();
     expect(replacement.ref.nativeId).toBe(other.infoHash);
     expect(s.fixture.stats.probes).toBe(probes + 2);
 
     s.reopen();
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     await finishTvJob(s, job);
     expect(s.fixture.stats.probes).toBe(probes + 2);
     expect(s.fixture.inspections.at(-1)?.key).toBe(other.key);
@@ -2570,7 +2570,7 @@ test("a blocked retained TV pack missing from rediscovery resumes at search posi
     s.reopen();
     const admin = s.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
     s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad pack"},admin.id);
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     await finishTvJob(s, job);
     expect(s.fixture.stats.searches).toBe(searches + 1);
     expect(s.fixture.inspections.map(row => row.key)).toEqual([pack.key, replacement.key]);
@@ -2651,10 +2651,10 @@ test("a rejected TV inspection after restart advances exactly once and never len
     };
     await expect(run(true)).rejects.toThrow("Simulated shutdown");
     s.reopen();
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     await expect(run(false)).rejects.toThrow("Shutdown before replacement");
     s.reopen();
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     s.fixture.services.search = async () => { throw new Error("Restart repeated search"); };
     const decider = s.fixture.services.decider;
     s.fixture.services.decider = entry => ({ ...decider(entry),
@@ -2722,7 +2722,7 @@ test("archive-only TV metainfo is rejected before snatch and its durable exclusi
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     expect(s.repo.tv.acquisitions(s.request.targetId)).toHaveLength(1);
     await runtime.stop(); runtime = undefined;
-    s.reopen(); s.repo.jobs.retryJob(acquisition.job_id!);
+    s.reopen(); s.repo.jobs.retry(acquisition.job_id!);
     runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.jobs.getJob(acquisition.job_id!)?.status === "succeeded", () => "archive admission replay");
     expect(archiveFetches).toBe(1);
@@ -2790,7 +2790,7 @@ test.each(["capacity","invalid-files"])("a restart after a stalled batch preserv
     s.reopen();
     const reasons = () => s.repo.activityReads.decisions([id]).get(id)?.flatMap(d => d.reason ?? []);
     expect(reasons()).toEqual([reason,"stalled"]);
-    s.repo.jobs.retryJob(id);
+    s.repo.jobs.retry(id);
     expect(await operationDispatcher(s.context)()).toBe(true);
     expect(s.repo.jobs.getJobStatus(id)).toBe("succeeded");
     const children = s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at);
@@ -2968,7 +2968,7 @@ for (const blocked of [false,true]) test("SQLite restart replays a checkpointed 
       const sourceTorrentId = s.repo.tv.acquisitionDownloads(acquisition.id)[0]!.id;
       s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad release"},admin.id);
     }
-    s.repo.jobs.retryJob(jobId);
+    s.repo.jobs.retry(jobId);
     runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => {
@@ -3034,7 +3034,7 @@ for (const moved of [false,true]) test(moved
       expect(s.db.run("UPDATE lifecycle_files SET path=? WHERE id=?", [other, "managed:" + file.id]).changes).toBe(1);
     }
     s.fixture.setPlexVerified(true);
-    s.repo.jobs.retryJob(jobId);
+    s.repo.jobs.retry(jobId);
     runtime = await testWorker(s.context, { signalTransfers: false });
     await runtime.reconcile();
     if (moved) {

@@ -8,13 +8,13 @@ import { fingerprint, RankingStore } from "./rankings";
 export const contributionSchema = `CREATE TABLE lifecycle_contributions(
   id INTEGER PRIMARY KEY,
   part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
-  job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  job_id INTEGER NOT NULL REFERENCES operations(receipt) ON DELETE CASCADE,
   acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
   version_id TEXT REFERENCES lifecycle_versions ON DELETE CASCADE,
   position INTEGER CHECK(position>=0),
   transfer_id TEXT REFERENCES lifecycle_transfers ON DELETE CASCADE,
   purpose TEXT NOT NULL CHECK(purpose IN ('allocate','report','selection','specific','repair','history')),
-  requested_by INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
+  requested_by INTEGER REFERENCES operations(receipt) ON DELETE CASCADE,
   review_first INTEGER NOT NULL CHECK(review_first IN (0,1)),
   release_id TEXT NOT NULL REFERENCES lifecycle_release_sources(release_id),
   CHECK((version_id IS NULL)=(position IS NULL)),
@@ -111,7 +111,7 @@ export function grantDestination(db:Database, grant:{
   const { writer, acquisition, item, version, native, position, purpose, request, review, part, release } = grant;
   return typedRun(db, sql`INSERT INTO lifecycle_contributions
     (job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first,part,release_id)
-    SELECT j.id,${acquisition},${version},${position},t.id,${purpose},${request},${Number(review)},${part},g.release_id FROM jobs j
+    SELECT j.id,${acquisition},${version},${position},t.id,${purpose},${request},${Number(review)},${part},g.release_id FROM operation_receipts j
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=${acquisition} AND i.item_id=${item}
     CROSS JOIN (SELECT ${release} AS release_id) g
     ${sql.raw(writerSource("i.acquisition_id","g.release_id"))} AND t.native_id=${native}
@@ -138,7 +138,7 @@ function pendingDestination(db:Database, writer:number, contribution:number) {
   const rows = typedAll(db, sql<Pending>`
     SELECT i.item_id AS item,j.acquisition_id AS acquisitionId,d.part,d.release_id AS release,
       d.transfer_id AS transfer,d.id AS contribution
-    FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
+    FROM lifecycle_contributions d JOIN operation_receipts j ON j.id=d.job_id
     JOIN lifecycle_release_sources s ON s.acquisition_id=d.acquisition_id AND s.release_id=d.release_id
     JOIN lifecycle_source_pairs p ON p.acquisition_id=s.acquisition_id AND p.release_id=s.release_id
       AND p.transfer_id=d.transfer_id

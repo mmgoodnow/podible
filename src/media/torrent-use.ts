@@ -1,11 +1,11 @@
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { RegistrationJournal, RegistrationRef } from "@podible/lifecycle/registration";
 import { settleObservedAdd } from "@podible/engine/parts";
 import type { TorrentRef } from "./torrent-client";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 import { effectCheckpoint, manualEffectId, runEffectId } from "../runtime/execution-effects";
 
-export type AdmissionStore = Pick<JobStore, "transaction"> & {
+export type AdmissionStore = Pick<LibraryStore, "transaction"> & {
   readonly registrations: Pick<RegistrationJournal, "admit" | "assertWritable" | "release" | "settleAdd">;
 };
 

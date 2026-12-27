@@ -42,7 +42,7 @@ test.each(["audio","ebook","waiting"] as const)("active acquisition rejects lega
   const f = await fixture();
   try {
     const bookId = f.repo.catalog.createBook({title:"Fixture",author:"Author"}).id;
-    const job = f.repo.jobs.createJob({type:"acquire",bookId,payload:{bookId,media:["ebook"]}});
+    const job = f.repo.jobs.schedule({type:"acquire",bookId,payload:{bookId,media:["ebook"]}});
     const id = f.repo.jobs.getJobExecution(job.id)!.run_id;
     const state = {v:1,book:bookId,[key]:key === "waiting" ? ["ebook"] : "queued"};
     expect(f.db.run("UPDATE operations SET state_json=? WHERE id=?", [JSON.stringify(state),id]).changes).toBe(1);
@@ -63,13 +63,13 @@ test.each(["completed","audio"] as const)("retry leaves the completed ebook alon
       apiKey:"fixture",categories:{audio:"3030",ebook:"7020"}}]}));
     const bookId = f.repo.catalog.createBook({title:"Fixture",author:"Author"}).id;
     const completed = scenario === "completed";
-    const job = f.repo.jobs.createJob({type:"acquire", bookId, payload:{bookId,media:[completed ? "ebook" : "audio"]}});
+    const job = f.repo.jobs.schedule({type:"acquire", bookId, payload:{bookId,media:[completed ? "ebook" : "audio"]}});
     const id = f.repo.jobs.getJobExecution(job.id)!.run_id;
     const claim = f.repo.operations.claim("acquire",{id,concurrency:1,leaseMs:30_000})!;
     f.repo.operations.checkpoint(claim,{v:1,book:bookId,...(completed && {completed:true})},"select");
     f.repo.operations.advance(claim,()=>({to:"retry",at:Date.now(),limit:1,reason:"provider-unavailable"}));
     const repo = testStores(f.db);
-    repo.jobs.retryJob(job.id);
+    repo.jobs.retry(job.id);
     await operationDispatcher({...f.context,db: repo.db})();
     expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
     expect(new Set(categories)).toEqual(new Set(completed ? [] : ["3030"]));
@@ -106,7 +106,7 @@ test("a queued ebook outage survives restart while the audio transfer stays atta
     const book = f.repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const {jobIds} = admitBookFormats(forBookAdmission(f.repo),book.id,["audio","ebook"],{requireResult:true});
     const job = f.repo.jobs.getJob(jobIds[1]!)!;
-    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job.id]);
+    f.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job.id]);
     expect(await operationDispatcher(f.context)()).toBe(true);
     const audio = f.repo.jobs.getJobExecution(jobIds[0]!)!.run_id;
     expect(f.repo.operations.get(audio)).toMatchObject({stage:"observe-transfer",status:"waiting",failures:0});
@@ -154,7 +154,7 @@ test("only-provider downtime queues both media with one upstream request, and re
     for (const [i,media] of (["audio", "ebook"] as const).entries()) {
       const id = jobIds[i]!;
       expect(f.repo.jobs.jobWaits([id]).get(id)).toContainEqual({reason:"provider-search",media});
-      f.repo.jobs.markJobCancelled(id, "User cancelled queued indexer search");
+      f.repo.jobs.cancel(id, "User cancelled queued indexer search");
     }
     expect(f.context.activeLocks.size).toBe(0);
     await runtime.reconcile();
@@ -181,7 +181,7 @@ test("configuration failures avoid generic retries and explicit retry probes aga
     f.repo.settings.updateSettings(defaultSettings({ torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "private-key" }] }));
     runtime = await f.start();
     const book = f.repo.catalog.createBook({ title: "Unloved", author: "Peyton Corinne" });
-    const job = f.repo.jobs.createJob({ type: "acquire", bookId: book.id, maxAttempts: 1, payload: { bookId: book.id, media: ["audio"] } });
+    const job = f.repo.jobs.schedule({ type: "acquire", bookId: book.id, maxAttempts: 1, payload: { bookId: book.id, media: ["audio"] } });
     await runtime.reconcile();
     await until(() => f.repo.jobs.getJob(job.id)?.status === "failed");
     const runId = f.repo.jobs.getJobExecution(job.id)!.run_id;
@@ -191,7 +191,7 @@ test("configuration failures avoid generic retries and explicit retry probes aga
     expect(f.logs.join("\n")).not.toContain("private-key");
     expect(f.logs.join("\n")).not.toContain("mam_id=private");
 
-    f.repo.jobs.retryJob(job.id);
+    f.repo.jobs.retry(job.id);
     await runtime.reconcile();
     await until(() => f.repo.jobs.getJob(job.id)?.status === "failed");
     expect(calls).toBe(1); // Cached configuration failure prevents an immediate retry storm.
@@ -199,7 +199,7 @@ test("configuration failures avoid generic retries and explicit retry probes aga
 
     repaired = true;
     offset = 61_000;
-    f.repo.jobs.retryJob(job.id);
+    f.repo.jobs.retry(job.id);
     await runtime.reconcile();
     await until(() => f.repo.jobs.getJob(job.id)?.status === "succeeded");
     expect(f.repo.jobs.getJobExecution(job.id)?.run_id).toBe(runId);

@@ -19,10 +19,10 @@ test("A6.1 reject renamed shims direct handler bypasses and alternate dispatch",
 // Seed on another connection/process so setup cannot warm the loader cache.
 const seed = `
   import { openDatabase } from "./src/db";
-  import { startJobs } from "./src/runtime/persistence/jobs";
+  import { openLibraryStore } from "./src/runtime/persistence/operations";
   import { CURRENT_OPENLIBRARY_METADATA_VERSION } from "./src/library/hydration";
   const db = openDatabase(process.env.CONFIG_DIR + "/podible.sqlite");
-  const job = startJobs(db).createJob({ type: "metadata_hydration",
+  const job = openLibraryStore(db).schedule({ type: "metadata_hydration",
     payload: { targetVersion: CURRENT_OPENLIBRARY_METADATA_VERSION } });
   db.close();
   console.log(job.id);
@@ -80,7 +80,7 @@ const start = `
     body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "help", params: {} }) }));
   const { id, result } = await response.json();
   const db = new Database(process.env.CONFIG_DIR + "/podible.sqlite", { readonly: true });
-  const status = db.query("SELECT o.status FROM job_executions e JOIN operations o ON o.id=e.run_id WHERE e.job_id=? AND o.kind='metadata_hydration'");
+  const status = db.query("SELECT o.status FROM operations o WHERE o.receipt=? AND o.kind='metadata_hydration'");
   const until = Date.now() + 5000;
   while (status.get(process.env.JOB)?.status !== "done" && Date.now() < until) await Bun.sleep(25);
   await Bun.write("receipt.json", JSON.stringify({ status: response.status, id,
@@ -149,7 +149,7 @@ test("A6.2 catch disguised forbidden edges even at unchanged cycle counts", () =
     writeModules(root, {
       "bridges/session.ts": 'export type { Ticket as Token } from "./state";',
       "bridges/state.ts": 'export type { Admission as Ticket } from "../src/worker/operation-admission";',
-      "bridges/status.ts": 'export { startJobs as open } from "../src/runtime/persistence/jobs";',
+      "bridges/status.ts": 'export { openLibraryStore as open } from "../src/runtime/persistence/operations";',
       "bridges/view.ts": 'export const load = () => import("facets/lazy");',
       "bridges/lazy.ts": 'export { createRpcDispatcher as use } from "../src/runtime/rpc/dispatch";',
       "bridges/help.ts": 'export { helpMethod as info } from "../src/rpc/auth-router";',
@@ -159,7 +159,7 @@ test("A6.2 catch disguised forbidden edges even at unchanged cycle counts", () =
       expect(cyclicFiles(changed[kind])).toEqual(cyclicFiles(clean[kind]));
     const errors = applicationViolations(changed);
     expect(errors).toContain("src/application/auth.ts -> bridges/session.ts -> bridges/state.ts -> src/worker/operation-admission.ts");
-    expect(errors).toContain("src/application/periodic.ts -> bridges/status.ts -> src/runtime/persistence/jobs.ts");
+    expect(errors).toContain("src/application/periodic.ts -> bridges/status.ts -> src/runtime/persistence/operations.ts");
     expect(errors).toContain("src/worker/acquisition.ts -> bridges/help.ts -> src/rpc/auth-router.ts");
     expect(errors).toContain("src/worker/metadata-hydration.ts -> bridges/view.ts -> bridges/lazy.ts -> src/runtime/rpc/dispatch.ts");
 

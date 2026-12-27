@@ -199,8 +199,11 @@ export async function audit(files: Sources) {
   const core = all.filter(w => w.table.startsWith("lifecycle_") && w.table !== "lifecycle_installation"
     && !(extensions.has(w.table) && w.verb === "insert" && /^\s*\(\s*item_id(?:\s*,\s*\w+_id)+\s*\)\s*$/.test(w.fields)));
   const shared = core.filter(w => w.file.startsWith("packages/lifecycle/") && w.table !== "lifecycle_events");
+  // The revision-61 converter is reachable only while installing the schema.
+  // It cannot satisfy the requirement for a live writer, or own a live table.
+  const runtime = all.filter(w => w.file !== "src/db/operation-upgrade.ts");
   const owners = new Map<string, Set<string>>();
-  for (const w of all) {
+  for (const w of runtime) {
     if (w.table === "lifecycle_events" && w.verb === "insert") continue;
     if (!owners.has(w.table)) owners.set(w.table, new Set());
     owners.get(w.table)!.add(w.file);
@@ -217,9 +220,9 @@ export async function audit(files: Sources) {
   // A single token write must not let a missing or invisible store pass.
   const required = ["lifecycle_requests", "lifecycle_acquisitions", "lifecycle_transfers",
     "lifecycle_versions", "lifecycle_publications", "lifecycle_removals", "lifecycle_reuse_operations",
-    "jobs", "job_executions", "operations"];
+    "operations"];
   const missing = required.flatMap(table => {
-    const writes = (table.startsWith("lifecycle_") ? shared : all).filter(w => w.table === table);
+    const writes = (table.startsWith("lifecycle_") ? shared : runtime).filter(w => w.table === table);
     return ["insert", "update"].filter(verb => !writes.some(w => w.verb === verb || w.verb === "upsert"))
       .map(verb => table + " " + verb);
   });
@@ -231,7 +234,8 @@ export async function audit(files: Sources) {
     check("WR04", "Domain projections do not own parallel lifecycle state",
       all.filter(w => !w.table.startsWith("lifecycle_") && parallel(w))),
     check("WR05", "One writer module per execution table",
-      all.filter(w => ["operations","jobs","job_executions"].includes(w.table) && owners.get(w.table)!.size > 1)),
+      runtime.filter(w => ["jobs","job_commands","job_executions"].includes(w.table) ||
+        (w.table === "operations" && owners.get(w.table)!.size > 1))),
     check("WR06", "All write targets resolved", all.filter(w => w.table === "?")),
     { id: "WR07", label: "Lifecycle and execution creation and update owners present", pass: !missing.length,
       detail: missing.length ? "Missing: " + missing.join(", ") : required.join(", ") },

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { metricsWork } from "../../src/db/operation-jobs";
+import { metricsWork } from "../../src/db/service-operations";
 import { metricsId } from "../../src/db/operations";
 import { testStores } from "../fixtures/stores";
 import { drainBlocker } from "../../src/runtime/drain-blocker";
@@ -17,7 +17,7 @@ test("only an expired disposable observation stops blocking handoff and exclusiv
   ops.enqueue(metricsId, metricsWork.kind, "observe", { v: 1 });
   expect(ops.claimIndependent(metricsWork, metricsId)).not.toBeNull();
   expect(drainBlocker(db)).toBe("operations");
-  const job = repo.jobs.createJob({ type: "tv_reconcile" });
+  const job = repo.jobs.schedule({ type: "tv_reconcile" });
   const host = { db: repo.db, getSettings: () => repo.settings.ensureSettings() };
   expect(await operationDispatcher(host)()).toBe(false);
   expect(repo.jobs.getJob(job.id)?.status).toBe("queued");
@@ -28,7 +28,7 @@ test("only an expired disposable observation stops blocking handoff and exclusiv
   expect(repo.jobs.getJob(job.id)?.status).toBe("running");
   db.exec("UPDATE operations SET due_ms=0 WHERE status='running'");
   expect(drainBlocker(db)).toBe("operations");
-  repo.jobs.markJobCancelled(job.id);
+  repo.jobs.cancel(job.id);
   await expect(pending).rejects.toThrow(LostLease);
   expect(repo.jobs.getJob(job.id)?.status).toBe("cancelled");
   expect(drainBlocker(db)).toBeNull();

@@ -133,35 +133,6 @@ export interface DB {
     "gap_diagnostics_json": string | null;
   };
 
-  "job_commands": {
-    "id": Generated<number>;
-    "job_id": number;
-    "kind": string;
-    "generation": number;
-    "run_id": string | null;
-    "payload_json": string | null;
-    "created_at": string;
-  };
-
-  "job_executions": {
-    "job_id": Generated<number>;
-    "run_id": string;
-    "owner_token": string | null;
-  };
-
-  "jobs": {
-    "id": Generated<number>;
-    "type": string;
-    "book_id": number | null;
-    "release_id": number | null;
-    "payload_json": string | null;
-    "max_attempts": Generated<number>;
-    "created_at": string;
-    "dedupe_key": string | null;
-    "execution_generation": Generated<number>;
-    "acquisition_id": string | null;
-  };
-
   "lifecycle_acquisition_items": {
     "acquisition_id": string;
     "item_id": string;
@@ -686,7 +657,15 @@ export interface DB {
   };
 
   "operations": {
+    "receipt": Generated<number>;
     "id": string;
+    "created_at": string | null;
+    "book_id": number | null;
+    "release_id": number | null;
+    "acquisition_id": string | null;
+    "dedupe_key": string | null;
+    "generation": Generated<number>;
+    "max_attempts": Generated<number>;
     "kind": string;
     "stage": string;
     "input_json": string;

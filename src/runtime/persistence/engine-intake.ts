@@ -4,7 +4,7 @@ import type { Page } from "@podible/engine/values/engine";
 import type { Some } from "@podible/engine/values/evidence";
 import { appendEvent, recorded } from "@podible/lifecycle/engine-journal";
 import { fingerprint } from "@podible/lifecycle/rankings";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { AUTOBRR_ID_PREFIX } from "../../media/autobrr";
 import { enqueueReleaseMatches } from "../../media/enqueue-release-matches";
 import { releaseOfferFromResult } from "../../media/release-offer";
@@ -46,12 +46,12 @@ export function arrival(db:Database, ids:number[]) {
 
 // Store each observation before the cursor or webhook can be acknowledged.
 // The delivery job only schedules consumption of the already durable input.
-export function acceptFeed(db:Database, jobs:Pick<JobStore,"createJob">,
+export function acceptFeed(db:Database, jobs:Pick<LibraryStore,"schedule">,
   source:string, media:LibraryFormat, ids:number[]) {
   if (!db.inTransaction) throw Error("Unfenced release intake");
   enqueueReleaseMatches({
-    createJob(command) {
-      const job=jobs.createJob(command);
+    schedule(command) {
+      const job=jobs.schedule(command);
       const {input}=arrival(db,command.payload.releaseIds);
       if (!recorded(db,input)) appendEvent(db,input,{sourceJobId:job.id});
       return job;

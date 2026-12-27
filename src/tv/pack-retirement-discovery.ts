@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { TvRepo } from "./repo";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { SettingsStore } from "../db/settings-store";
 import type { hasTorrentStewardshipBindings } from "../media/torrent-stewardship";
 import { packRetirementLocatorSchema } from "../media/torrent-retirement-types";
@@ -10,7 +10,7 @@ const cursorKey = "tv-pack-retirement:maintenance-cursor:v1";
 const cursorSchema = z.strictObject({ key: z.string().max(128), index: z.number().int().min(0).max(63) });
 
 /** One pair per slot, including ineligible pairs. Rotate independently of the observation page. */
-type NominationPage = Pick<JobStore, "transaction"> & Pick<SettingsStore, "getJsonState" | "setJsonState"> &
+type NominationPage = Pick<LibraryStore, "transaction"> & Pick<SettingsStore, "getJsonState" | "setJsonState"> &
   Parameters<typeof hasTorrentStewardshipBindings>[0] & { tv: Pick<TvRepo, "packRetirementNomination"> };
 export function nextPackRetirementCandidate(repo: NominationPage, clientId: string) {
   return repo.transaction(() => {

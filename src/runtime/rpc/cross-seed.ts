@@ -1,7 +1,7 @@
 import { stateWrites } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { identity, settings } from "../persistence/accounts";
 import { catalog } from "../persistence/books";
 import { retention } from "../persistence/lifecycle";
@@ -30,7 +30,7 @@ function receipt({ command, commandHash, jobId, createdAt, origin, outcome }: Cr
   return { command, commandHash, jobId, createdAt, origin, outcome };
 }
 
-export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"]) {
+export function bindings(db: Database, jobs: LibraryStore, movieServices?: RpcServices["movieServices"]) {
   const beforeWrite = jobs.writeFence(db);
   const config = settings(db, beforeWrite);
   const seeds = crossSeed(db, beforeWrite);
@@ -40,7 +40,7 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
   const cache = metainfoCache(db, jobs);
   const state = stateWrites(jobs, config);
   const { getJsonState, transaction } = state;
-  const { createJob, getJobStatus } = methods(jobs, "createJob", "getJobStatus");
+  const { schedule, getJobStatus } = methods(jobs, "schedule", "getJobStatus");
   const progress = { getJsonState, getJobStatus };
   const backfill = { ...state, getJobStatus };
   const reportStore = {
@@ -63,10 +63,10 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
   };
   const { routes } = crossSeedRouter;
   return [
-    bind(routes.startBackfill, startBackfill, () => ({ start: input => startCrossSeedBackfill({ ...backfill, createJob }, input) })),
+    bind(routes.startBackfill, startBackfill, () => ({ start: input => startCrossSeedBackfill({ ...backfill, schedule }, input) })),
     bind(routes.backfillStatus, backfillStatus, () => ({ progress: page => crossSeedBackfillStatus(progress, page) })),
     bind(routes.backfillLatest, latestBackfill, () => ({ latest: () => latestCrossSeedBackfill(progress).backfill })),
-    bind(routes.cancelBackfill, cancelBackfill, () => ({ cancel: id => cancelCrossSeedBackfill({ ...backfill, markJobCancelled: jobs.markJobCancelled.bind(jobs) }, id) })),
+    bind(routes.cancelBackfill, cancelBackfill, () => ({ cancel: id => cancelCrossSeedBackfill({ ...backfill, cancel: jobs.cancel.bind(jobs) }, id) })),
     bindPrivate(routes.reportNuked, reportNuked, ({ userId }, input) => {
       let result: ReturnType<typeof reportConfirmedReleaseNuke>;
       return {

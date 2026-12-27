@@ -88,7 +88,7 @@ describe("importer file selection", () => {
     writeFileSync(audio, "audio");
     writeFileSync(ebook, "ebook");
     writeFileSync(path.join(f.source, "unowned.m4b"), "not in the download");
-    const job = f.repo.jobs.createJob({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
+    const job = f.repo.jobs.schedule({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
       payload: { basePath: f.source, selectedPaths: [audio, ebook] } });
     await processImportJob({ db: f.repo.db, getSettings: () => defaultSettings({ libraryRoot: f.library }), onLog() {} }, job);
     const [asset] = f.repo.assets.listAssetsByBook(f.release.book_id);
@@ -99,7 +99,7 @@ describe("importer file selection", () => {
     using f = fixture("ebook");
     const inventory = ["a.epub", "b.epub", "c.epub"].map(name => path.join(f.source, name));
     for (const file of inventory) await createMinimalEpub(file, path.basename(file));
-    const job = f.repo.jobs.createJob({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
+    const job = f.repo.jobs.schedule({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
       payload: { basePath: f.source, selectedPaths: inventory, preferAgentFirst: true } });
     await expect(processImportJob({
       db: f.repo.db, getSettings: () => defaultSettings({ libraryRoot: f.library, agents: { apiKey: "fixture" } }), onLog() {},
@@ -134,7 +134,7 @@ test("import status and file ownership commit together and replay without source
   const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
   const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test PDF",
     mediaType: "ebook", infoHash: "a".repeat(40), url: "https://example.test", status: "downloaded" });
-  const job = repo.jobs.createJob({ type: "import", bookId, releaseId: release.id, maxAttempts:1,
+  const job = repo.jobs.schedule({ type: "import", bookId, releaseId: release.id, maxAttempts:1,
     payload: { basePath: source, selectedPaths: [source] } });
   db.exec(`CREATE TEMP TRIGGER stop_import BEFORE UPDATE OF phase ON lifecycle_acquisitions
     WHEN NEW.phase='imported' BEGIN SELECT RAISE(ABORT,'completion blocked'); END;`);
@@ -146,13 +146,13 @@ test("import status and file ownership commit together and replay without source
   expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
   db.exec("DROP TRIGGER stop_import");
   expect(repo.jobs.getJob(job.id)?.status).toBe("failed");
-  await tickJob(context(repo), repo.jobs.createJob({ type: "reconcile" }).id);
+  await tickJob(context(repo), repo.jobs.schedule({ type: "reconcile" }).id);
   expect(repo.jobs.listJobsByType("import").map(row => row.id)).toEqual([job.id]);
-  const resumedImport = repo.jobs.retryJob(job.id);
+  const resumedImport = repo.jobs.retry(job.id);
   repo.bookReleases.setStatus(release.id, "failed", "changed after retry");
   await expect(processImportJob(context(repo), resumedImport)).rejects.toThrow("Book release changed");
   expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
-  const retry = repo.jobs.retryJob(job.id);
+  const retry = repo.jobs.retry(job.id);
   expect(retry.payload_json).toBe(job.payload_json);
   // Commit the import but close the database before the worker acknowledges it.
   await processImportJob(context(repo), retry, "before-completion");

@@ -1,5 +1,7 @@
 import type { Changes, Database } from "bun:sqlite";
 import {
+  sql,
+  type Selectable,
   type Compilable,
   type CompiledQuery,
   type DatabaseConnection,
@@ -88,3 +90,11 @@ export function typedRun(db: Database, query: TypedQuery<unknown>): Changes {
   const { statement, parameters } = prepare(db, query);
   return statement.run(...parameters);
 }
+
+// Typed, read-only presentation of service receipts and pre-cutover history.
+// A SQL expression cannot be used as an insert, update or delete target.
+type Receipt = Pick<Selectable<DB["operations"]>,
+  "book_id" | "release_id" | "acquisition_id" | "max_attempts" | "dedupe_key" | "stage" | "state_json" | "status"> & {
+  id: number; run_id: string; type: string; payload_json: string | null; created_at: string; execution_generation: number;
+};
+export const operationReceipts = sql<Receipt>`operation_receipts`;

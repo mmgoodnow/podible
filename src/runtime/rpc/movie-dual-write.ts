@@ -1,4 +1,4 @@
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import type { Database } from "bun:sqlite";
 import { settings } from "../persistence/accounts";
 import { movieSeerr } from "../persistence/video";
@@ -10,7 +10,7 @@ import { viewerIdentity } from "./viewer";
 import { movieDualWriteRouter } from "../../rpc/movie-dual-write-router";
 import { bind, type RpcServices } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore, itemServices?: RpcServices["itemServices"]) {
+export function bindings(db: Database, jobs: LibraryStore, itemServices?: RpcServices["itemServices"]) {
   const config = settings(db, jobs.writeFence(db));
   const seerrFeed = movieSeerr(db);
   const views = movieViews(db);
@@ -21,7 +21,7 @@ export function bindings(db: Database, jobs: JobStore, itemServices?: RpcService
       return Boolean(url && apiKey);
     },
     enqueue: (idempotencyKey: string) =>
-      jobs.createJob({ type: "movie_dual_write_sync", payload, idempotencyKey, maxAttempts: 3 }).id,
+      jobs.schedule({ type: "movie_dual_write_sync", payload, idempotencyKey, maxAttempts: 3 }).id,
   });
   return [
     bind(routes.status, movieFeedStatus, () => ({

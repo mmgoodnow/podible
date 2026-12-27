@@ -1,5 +1,5 @@
 import type { RankingStore } from "@podible/lifecycle/rankings";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { BookCatalog } from "../library/book-catalog";
 import type { BookAssets } from "../library/book-assets";
 import { z } from "zod";
@@ -17,7 +17,7 @@ const selected = z.strictObject({
   selection:bookCandidate,
 });
 
-export function queueBookSelection(repo: Pick<JobStore,"transaction"|"admit"> & {
+export function queueBookSelection(repo: Pick<LibraryStore,"transaction"|"admit"> & {
   catalog:Pick<BookCatalog,"getBookRow">;
   assets:Pick<BookAssets,"getManifestation">;
   rankings:Pick<RankingStore,"save">;

@@ -1,5 +1,7 @@
+import { processLocalFiles } from "../../application/import";
+import { localFileSource, reconcileDownloaded } from "../../runtime/persistence/engine-import";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { reconcileViews } from "../../runtime/persistence/engine-view";
 import { assets as bookAssets, bookReleases, catalog as bookCatalog, chapters as chapterStore } from "../../runtime/persistence/books";
 import path from "node:path";
@@ -26,11 +28,11 @@ import { advanceChapters, chapterDecisions, readChapterCursor } from "../chapter
 import { processFullLibraryRefreshJob, processReconcileJob } from "../maintenance";
 import { processMetadataHydrationJob } from "../metadata-hydration";
 
-function hydration(books: BookCatalog, jobs: JobStore, providers: Providers): HydrationSource {
+function hydration(books: BookCatalog, repository: LibraryStore, providers: Providers): HydrationSource {
   return {
     catalog: methods(books, "getBookRow", "getBookMetadata", "updateBookMetadata"),
     getSettings: providers.getSettings,
-    ...methods(jobs, "transaction", "listJobsByType", "createJob"),
+    ...methods(repository, "transaction", "listJobsByType", "schedule"),
   };
 }
 
@@ -105,7 +107,7 @@ function libraryScan(catalog: BookCatalog, assets: BookAssets, source: Hydration
 }
 
 function coverTarget(books: BookCatalog, providers: Providers, turn: Turn<"cover_generation">) {
-  const bookId = turn.job.book_id;
+  const bookId = turn.book_id;
   const book = bookId ? books.getBookRow(bookId) : null;
   if (!bookId || !book || book.cover_path) return null;
   const { agents: { apiKey, timeoutMs }, feed: { title }, libraryRoot } = providers.getSettings();
@@ -128,18 +130,18 @@ function coverTarget(books: BookCatalog, providers: Providers, turn: Turn<"cover
   };
 }
 
-function chapters(db: Database, jobs: JobStore, providers: Providers, turn: Turn<"chapter_analysis">): {
+function chapters(db: Database, repository: LibraryStore, providers: Providers, turn: Turn<"chapter_analysis">): {
   dependencies: Parameters<typeof advanceChapters>[0]; input: Parameters<typeof advanceChapters>[1];
 } {
-  const { book_id, payload_json, id, attempt_count } = turn.job;
-  const assets = methods(bookAssets(db, jobs), "editions", "getManifestationWithContainers", "getAssetWithFiles");
+  const { book_id, input_json: payload_json, receipt: id, attempt_count } = turn;
+  const assets = methods(bookAssets(db, repository), "editions", "getManifestationWithContainers", "getAssetWithFiles");
   const inputs = () => chapterInputs({ assets }, { book_id, payload_json });
   const assertOperationActive = turn.active;
   if (turn.stage === "identify")
     return { dependencies: { stage: "identify", inputs, assertOperationActive }, input: undefined };
   if (turn.stage !== "transcribe" && turn.stage !== "curate") throw new Error("Invalid chapter operation");
   const { manifestationId } = chapterPayload.parse(JSON.parse(payload_json ?? "null"));
-  const books = bookCatalog(db, jobs), analysis = chapterStore(db, jobs.writeFence(db));
+  const books = bookCatalog(db, repository), analysis = chapterStore(db, repository.writeFence(db));
   const saved = readChapterCursor(turn.stage, turn.state_json);
   const { fingerprint, ebook, transcript } = saved;
   const input = { id, attempt_count, fingerprint, ebook, transcript };
@@ -202,35 +204,33 @@ export function bindings(db: Database, providers: Providers) {
   return [
     viewScan("movie_reconcile", "movie"),
     viewScan("tv_reconcile", "tv"),
-    bind("reconcile", processReconcileJob, (turn, jobs) => {
-      const books = bookCatalog(db, jobs), files = bookAssets(db, jobs);
+    bind("local_files", processLocalFiles, (turn, store) => ({
+      dependencies: localFileSource(db, store, turn, providers.getSettings().libraryRoot, turn.active), input: undefined,
+    })),
+    bind("reconcile", processReconcileJob, (turn, repository) => {
+      const books = bookCatalog(db, repository), files = bookAssets(db, repository);
       const libraryRoot = providers.getSettings().libraryRoot;
       const active = turn.active;
-      if (JSON.parse(turn.job.payload_json ?? "null")?.bookViewOnly === true)
+      if (JSON.parse(turn.input_json ?? "null")?.bookViewOnly === true)
         return { dependencies: { libraryRoot, active, view: viewReads(books, files) }, input: undefined };
-      const releases = bookReleases(db, jobs.writeFence(db));
+      const releases = bookReleases(db, repository.writeFence(db));
       return {
         dependencies: {
           libraryRoot, active, storage: storage(books, files, turn),
           downloadedWithoutAssets: () => releases.downloadedWithoutAssets().map(({ id }) => ({
             enqueueIfEligible() {
-              turn.transaction(() => {
-                const current = releases.importCandidate(id);
-                if (current) jobs.createJob({
-                  type: "import", releaseId: id, bookId: current.bookId, payload: { reason: "reconcile" },
-                });
-              });
+              turn.transaction(() => reconcileDownloaded(db, repository, id));
             },
           })),
         }, input: undefined,
       };
     }),
-    bind("full_library_refresh", processFullLibraryRefreshJob, (turn, jobs) => {
-      const books = bookCatalog(db, jobs);
-      const source = hydration(books, jobs, providers);
+    bind("full_library_refresh", processFullLibraryRefreshJob, (turn, repository) => {
+      const books = bookCatalog(db, repository);
+      const source = hydration(books, repository, providers);
       return {
         dependencies: {
-          scan: libraryScan(books, bookAssets(db, jobs), source, turn, providers.getSettings().libraryRoot),
+          scan: libraryScan(books, bookAssets(db, repository), source, turn, providers.getSettings().libraryRoot),
           coverCandidates: () => books.listAllBooks().map(({ id }) => ({
             enqueueIfMissing() {
               turn.transaction(() => { queueMissingCoverGeneration(bindCoverQueue(source, id)); });
@@ -239,9 +239,9 @@ export function bindings(db: Database, providers: Providers) {
         }, input: undefined,
       };
     }),
-    bind("metadata_hydration", processMetadataHydrationJob, (turn, jobs) => {
-      const books = bookCatalog(db, jobs);
-      const source = hydration(books, jobs, providers);
+    bind("metadata_hydration", processMetadataHydrationJob, (turn, repository) => {
+      const books = bookCatalog(db, repository);
+      const source = hydration(books, repository, providers);
       return {
         dependencies: {
           active: turn.active, onLog: providers.onLog && (message => providers.onLog!(message)),
@@ -252,15 +252,15 @@ export function bindings(db: Database, providers: Providers) {
                 return book ? hydrateBookFromOpenLibrary(bindHydration(source, book, turn.active)) : null;
               }),
             })),
-        }, input: turn.job.id,
+        }, input: turn.receipt,
       };
     }),
-    bind("cover_generation", processCoverGenerationJob, (turn, jobs) => ({
+    bind("cover_generation", processCoverGenerationJob, (turn, repository) => ({
       dependencies: {
         active: turn.active, onLog: providers.onLog && (message => providers.onLog!(message)),
-        target: coverTarget(bookCatalog(db, jobs), providers, turn),
-      }, input: turn.job.id,
+        target: coverTarget(bookCatalog(db, repository), providers, turn),
+      }, input: turn.receipt,
     })),
-    bind("chapter_analysis", advanceChapters, (turn, jobs) => chapters(db, jobs, providers, turn)),
+    bind("chapter_analysis", advanceChapters, (turn, repository) => chapters(db, repository, providers, turn)),
   ] as const;
 }

@@ -3,7 +3,7 @@ import { readFile, readlink, realpath, unlink, writeFile } from "node:fs/promise
 import { join, relative } from "node:path";
 import type { Decision, Event, Facts } from "@podible/engine/values/engine";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
-import { operations } from "../../src/runtime/persistence/jobs";
+import { operations } from "../../src/runtime/persistence/operations";
 import { fixture } from "../fixtures/pressure";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { alternateEncoding, calls, completeTransfer, presentFeed, sourceRow, type Offering } from "./lifecycle-client";
@@ -34,18 +34,17 @@ test("A movie survives a lost add reply and reaches playback with acquisition jo
   // The triggers live in the on-disk database and therefore guard every
   // process, including the two workers that take over after the crash.
   db.exec(`
-    CREATE TRIGGER no_acquisition_job BEFORE INSERT ON jobs
+    CREATE TRIGGER no_acquisition_job BEFORE INSERT ON operations
+      WHEN NEW.kind IN ('acquire','movie_acquire','tv_acquire','item_lifecycle')
       BEGIN SELECT RAISE(ABORT, 'This movie must be acquired without a job'); END;
-    CREATE TRIGGER no_acquisition_execution BEFORE INSERT ON job_executions
-      BEGIN SELECT RAISE(ABORT, 'This movie must not depend on a job execution'); END;
     CREATE TRIGGER require_admission BEFORE INSERT ON lifecycle_acquisitions
       WHEN NOT EXISTS (SELECT 1 FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
         WHERE e.event->>'$.kind'='reserve-items' AND c.value->>'$.kind'='admit')
       BEGIN SELECT RAISE(ABORT, 'No committed admission for this acquisition'); END;
   `);
   const emptyJobs = () => {
-    expect(app.sql("SELECT id FROM jobs")).toEqual([]);
-    expect(app.sql("SELECT job_id FROM job_executions")).toEqual([]);
+    expect(app.sql("SELECT name FROM sqlite_schema WHERE name IN ('jobs','job_executions','job_commands')")).toEqual([]);
+    expect(app.sql("SELECT id FROM operations WHERE kind IN ('acquire','movie_acquire','tv_acquire','item_lifecycle')")).toEqual([]);
   };
   emptyJobs();
   const { request } = await app.rpc("movies.request", film);
@@ -311,7 +310,7 @@ test("one RSS page records every arrival and acts promptly before a job exists",
     const last = history().at(-1)!.id;
     await unlink(link);
     expect(await readFile(source)).toEqual(bytes);
-    f.repo.jobs.createJob({ type: "movie_reconcile", maxAttempts: 2 });
+    f.repo.jobs.schedule({ type: "movie_reconcile", maxAttempts: 2 });
     const repairPaused = await stoppedCopy(db, root, "stopped-repair", Date.now());
     expect(repairPaused.map(c => c.kind)).toEqual(["library-step"]);
     expect(JSON.parse(repairPaused[0]!.subject).kind).toBe("view-observed");

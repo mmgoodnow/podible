@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
-import { itemJobs } from "../persistence/jobs";
+import type { LibraryStore } from "../../db/library-store";
+import { itemJobs } from "../persistence/operations";
 import { requireCatalogHost } from "../family-host";
 import { reuseSavedItems } from "../persistence/engine-seed";
 import { requestItems, reuseItems, upgradeItems, withdrawItems } from "../../application/items";
@@ -10,7 +10,7 @@ import { restore } from "../../worker/lifecycle/session";
 import { itemsRouter } from "../../rpc/items-router";
 import { bind, type RpcServices } from "./binding";
 
-export function bindings(db: Database, queue: JobStore, itemServices?: RpcServices["itemServices"]) {
+export function bindings(db: Database, queue: LibraryStore, itemServices?: RpcServices["itemServices"]) {
   requireCatalogHost(itemServices);
   const registrations = itemServices?.registrations ?? linkedFamilies.descriptors;
   const jobs = itemJobs(db, queue);

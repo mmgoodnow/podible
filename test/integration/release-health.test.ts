@@ -92,7 +92,7 @@ function ingestRepairOffer(s: Awaited<ReturnType<typeof setup>>, offer: ReleaseO
 }
 
 async function routeRepairOffer(s: Awaited<ReturnType<typeof setup>>, releaseId: number, seen: number[][], matchTargetId?: number, replay?: JobRow) {
-  const job = replay ?? s.repo.jobs.createJob({ type: "movie_feed_match", payload: { releaseIds: [releaseId] } });
+  const job = replay ?? s.repo.jobs.schedule({ type: "movie_feed_match", payload: { releaseIds: [releaseId] } });
   await feedTask({ ...s.context, movieFeedMatcher: async ({ targets }) => {
     seen.push(targets.map((target) => target.targetId));
     return targets.filter(target => matchTargetId === undefined || target.targetId === matchTargetId)

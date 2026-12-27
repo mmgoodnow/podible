@@ -24,7 +24,7 @@ test("local view repair stops at the shared effect boundary before creating the 
   });
   const before = snapshot();
   await unlink(link);
-  f.repo.jobs.createJob({ type: "movie_reconcile", maxAttempts: 2 });
+  f.repo.jobs.schedule({ type: "movie_reconcile", maxAttempts: 2 });
   await app.run("crash-shared-repair");
   expect(calls(f.root).filter(c => c.kind === "stopped-effect").map(c => c.subject)).toEqual(["repair-view"]);
   expect(await readlink(link).catch(e => e.code)).toBe("ENOENT");
@@ -43,7 +43,7 @@ test("local view repair stops at the shared effect boundary before creating the 
   // A second stop followed by a foreign replacement invalidates the grant.
   // The old result must be settled without unlinking or overwriting the file.
   await unlink(link);
-  f.repo.jobs.createJob({ type: "movie_reconcile", maxAttempts: 2 });
+  f.repo.jobs.schedule({ type: "movie_reconcile", maxAttempts: 2 });
   await app.run("crash-shared-repair");
   expect(grants()).toHaveLength(2);
   await writeFile(link, "external copy", { flag: "wx" });

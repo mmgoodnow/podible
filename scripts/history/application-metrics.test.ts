@@ -22,6 +22,14 @@ async function measure(files: Record<string, string>) {
   }
 }
 
+test("counts current service policies independently of receipt names and historical policies", async () => {
+  const historical = { "src/job-types.ts": "export const jobPolicy = { obsolete: {} };" };
+  const registry = "src/service-operations.ts";
+  const result = await measure({ ...historical, [registry]: "export const servicePolicy = { sync: {}, inspect: {} };" });
+  expect(result.workerKinds).toBe(2);
+  await rejects(measure({ ...historical, [registry]: "const servicePolicy = { ...other }" }), /servicePolicy/);
+});
+
 test("counts RPC expressions and top-level jobPolicy keys without running sources", async () => {
   expect(await measure({
     "src/job-types.ts": [

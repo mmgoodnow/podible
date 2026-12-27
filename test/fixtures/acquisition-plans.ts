@@ -1,7 +1,7 @@
 import { tickJob, type WorkerHost } from "./native-worker";
 import { spyOn } from "bun:test";
 import { OperationStore } from "../../src/db/operations";
-import { operations, startJobs } from "../../src/runtime/persistence/jobs";
+import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
 import type { JobRow } from "../../src/app-types";
 
 export function acquireMovie(ctx: WorkerHost, job: JobRow, movieServices: NonNullable<WorkerHost["movieServices"]>) {
@@ -15,7 +15,7 @@ export function acquireTv(ctx: WorkerHost, job: JobRow, tvServices: NonNullable<
 async function runScreen(ctx: WorkerHost, job: JobRow, kind: "movie_acquire" | "tv_acquire") {
   if (job.type !== kind) throw Error("Wrong screen job");
   const ops = operations(ctx.db);
-  const id = startJobs(ctx.db).getJobExecution(job.id)!.run_id;
+  const id = openLibraryStore(ctx.db).getJobExecution(job.id)!.run_id;
   for (let turn = 0; turn < 50; turn++) {
     const row = ops.get(id)!;
     if (row.status === "waiting") ops.wake(id);
@@ -36,11 +36,11 @@ export async function processAcquireJob(ctx: WorkerHost, job: JobRow, interrupt?
 export async function processImportJob(ctx: WorkerHost, job: JobRow, interrupt?: "before-completion") {
   await runWriter(ctx,job,"import",interrupt);
   if (interrupt) return;
-  if (startJobs(ctx.db).getJobStatus(job.id) !== "succeeded") throw Error("Import did not complete");
+  if (openLibraryStore(ctx.db).getJobStatus(job.id) !== "succeeded") throw Error("Import did not complete");
   return "done" as const;
 }
 async function runWriter(ctx:WorkerHost, job:JobRow, kind:"acquire"|"import", interrupt?:"before-completion") {
-  const id = startJobs(ctx.db).getJobExecution(job.id)?.run_id;
+  const id = openLibraryStore(ctx.db).getJobExecution(job.id)?.run_id;
   if (!id || job.type !== kind) throw new Error("Expected a runnable acquisition");
   if (!interrupt) return tickJob(ctx, job.id);
   // Inject a lost acknowledgement inside the real fenced advance. Changing

@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { startJobs } from "../../src/runtime/persistence/jobs";
+import { openLibraryStore } from "../../src/runtime/persistence/operations";
 import { movies, tv } from "../../src/runtime/persistence/video";
 import { transferAction } from "../fixtures/transfer-action";
 import { settleRegistration } from "../../src/media/torrent-use";
@@ -24,7 +24,7 @@ for (const domain of ["books", "movies", "tv"] as const) test(`${domain} transac
   const f = await fixture(); let guards = 0;
   try {
     const guard = () => { guards++; };
-    const repo = domain === "books" ? startJobs(f.db, guard) : domain === "movies" ? movies(f.db, guard) : tv(f.db, guard);
+    const repo = domain === "books" ? openLibraryStore(f.db, guard) : domain === "movies" ? movies(f.db, guard) : tv(f.db, guard);
     repo.transaction(() => {
       f.db.query("SELECT count(*) FROM app_state").get();
       expect(() => f.writer.query("INSERT INTO app_state VALUES('competitor','true','fixture')").run()).toThrow("database is locked");

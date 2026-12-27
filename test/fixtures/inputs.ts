@@ -1,4 +1,4 @@
-import { videoSamples } from "../../src/runtime/persistence/video";
+import { videoProgress, videoSamples } from "../../src/runtime/persistence/video";
 import { familyIdentity } from "@podible/application/formats";
 import type { FamilyRegistration } from "../../src/media/formats";
 import type { TestStores } from "./stores";
@@ -13,7 +13,7 @@ export function forBindCoverQueue({ catalog, settings, jobs }: TestStores) {
     catalog: { getBookRow: catalog.getBookRow.bind(catalog) },
     getSettings: settings.ensureSettings.bind(settings),
     listJobsByType: jobs.listJobsByType.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
   };
 }
 
@@ -86,7 +86,7 @@ export function forCancelCrossSeedBackfill({ jobs, settings }: TestStores) {
     setJsonState: settings.setJsonState.bind(settings),
     getJsonState: settings.getJsonState.bind(settings),
     getJobStatus: jobs.getJobStatus.bind(jobs),
-    markJobCancelled: jobs.markJobCancelled.bind(jobs),
+    cancel: jobs.cancel.bind(jobs),
   };
 }
 
@@ -112,7 +112,7 @@ export function forChapterQueue({ assets, jobs }: TestStores) {
   return {
     assets: { editions: assets.editions.bind(assets) },
     findQueuedOrRunningJobByManifestation: jobs.findQueuedOrRunningJobByManifestation.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
   };
 }
 
@@ -201,7 +201,6 @@ export function forFinalizeAudioEdition({ jobs, assets, bookReleases }: TestStor
     },
     bookReleases: { get: bookReleases.get.bind(bookReleases) },
     discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    saveDiscoveryDecision: jobs.saveDiscoveryDecision.bind(jobs),
     transaction: jobs.transaction.bind(jobs),
     latestDiscovery: jobs.latestDiscovery.bind(jobs),
   };
@@ -232,8 +231,9 @@ export function forIdleTorrentUseRevision({ registrations }: TestStores) {
   return { registrations: { review: registrations.review.bind(registrations) } };
 }
 
-export function forItemMatches({ jobs, itemJobs, crossSeed, releaseInbox }: TestStores) {
+export function forItemMatches({ db, jobs, itemJobs, crossSeed, releaseInbox }: TestStores) {
   return {
+    db,
     transaction: jobs.transaction.bind(jobs),
     itemJobs: {
       family: itemJobs.family.bind(itemJobs),
@@ -241,7 +241,7 @@ export function forItemMatches({ jobs, itemJobs, crossSeed, releaseInbox }: Test
     },
     crossSeed: { reuseOwner: crossSeed.reuseOwner.bind(crossSeed) },
     releaseInbox: { retainItemOffer: releaseInbox.retainItemOffer.bind(releaseInbox) },
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
   };
 }
 
@@ -255,32 +255,16 @@ export function forInspectRetentionCandidate(s: TestStores) {
 }
 
 export function forJobCreation({ jobs }: TestStores) {
-  return { createJob: jobs.createJob.bind(jobs) };
-}
-
-export function forJobLockKeys({ bookReleases, movies, tv, jobs, crossSeed }: TestStores) {
-  return {
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-    movies: {
-      acquisition: movies.acquisition.bind(movies),
-      publicationAcquisitionId: movies.publicationAcquisitionId.bind(movies),
-    },
-    tv: {
-      acquisition: tv.acquisition.bind(tv),
-      publicationAcquisitionId: tv.publicationAcquisitionId.bind(tv),
-    },
-    ownsSeed: jobs.ownsSeed.bind(jobs),
-    crossSeed: { seedReceipt: crossSeed.seedReceipt.bind(crossSeed) },
-  };
+  return { schedule: jobs.schedule.bind(jobs) };
 }
 
 export function forMovieAdmission({ jobs, movies }: TestStores) {
   return { admit: jobs.admit.bind(jobs), movies: { acquisition: movies.acquisition.bind(movies) } };
 }
 
-export function forMovieRequestView({ jobs, movies }: TestStores) {
+export function forMovieRequestView({ db, movies }: TestStores) {
   return {
-    getJob: jobs.getJob.bind(jobs),
+    progress: (id:number) => videoProgress(db, "movie", [id]).get(id),
     movies: {
       acquisitions: movies.acquisitions.bind(movies),
       downloads: movies.downloads.bind(movies),
@@ -341,7 +325,7 @@ export function forQueueCrossSeed(s: TestStores) {
       hasFiles: s.crossSeed.hasFiles.bind(s.crossSeed),
       contentRevision: s.crossSeed.contentRevision.bind(s.crossSeed),
     },
-    createJob: s.jobs.createJob.bind(s.jobs),
+    schedule: s.jobs.schedule.bind(s.jobs),
     transaction: s.jobs.transaction.bind(s.jobs),
   };
 }
@@ -350,7 +334,7 @@ export function forQueueMovieEviction(s: TestStores) {
   const inspection = forInspectRetentionCandidate(s);
   return {
     ...inspection,
-    createJob: s.jobs.createJob.bind(s.jobs),
+    schedule: s.jobs.schedule.bind(s.jobs),
     retention: { ...inspection.retention, queueEviction: s.retention.queueEviction.bind(s.retention) },
   };
 }
@@ -358,7 +342,7 @@ export function forQueueMovieEviction(s: TestStores) {
 export function forQueuePeriodicJob({ jobs }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
     latestJobByDedupePrefix: jobs.latestJobByDedupePrefix.bind(jobs),
   };
 }
@@ -375,7 +359,7 @@ export function forQueueStaleMetadataHydration({ catalog, jobs }: TestStores) {
   return {
     catalog: { listBooksWithStaleOpenLibraryMetadata: catalog.listBooksWithStaleOpenLibraryMetadata.bind(catalog) },
     listJobsByType: jobs.listJobsByType.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
   };
 }
 
@@ -446,7 +430,7 @@ export function forRecoveryService({
     latestDiscovery: jobs.latestDiscovery.bind(jobs),
     transaction: jobs.transaction.bind(jobs),
     admit: jobs.admit.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
     getJobStatus: jobs.getJobStatus.bind(jobs),
     getJsonState: settings.getJsonState.bind(settings),
     readSettings: settings.readSettings.bind(settings),
@@ -539,7 +523,7 @@ export function forRequestBookTranscription({ assets, jobs, chapters }: TestStor
     assets: { editions: assets.editions.bind(assets), getAssetFiles: assets.getAssetFiles.bind(assets) },
     findQueuedOrRunningJobByManifestation: jobs.findQueuedOrRunningJobByManifestation.bind(jobs),
     chapters: { analysis: chapters.analysis.bind(chapters), transcript: chapters.transcript.bind(chapters) },
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
   };
 }
 
@@ -603,7 +587,7 @@ export function forScheduleBookCopies({ operations }: TestStores) {
 export function forScreenWithdrawal({ jobs, retention, movies, tv }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
     withdrawWork: jobs.withdrawWork.bind(jobs),
     retention: { get: retention.get.bind(retention), withdraw: retention.withdraw.bind(retention) },
     movies: {
@@ -641,7 +625,6 @@ export function forSourcePolicy({ jobs, releaseHealth }: TestStores) {
 export function forStageAudioEdition({ jobs, assets }: TestStores) {
   return {
     discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    saveDiscoveryDecision: jobs.saveDiscoveryDecision.bind(jobs),
     assets: { getManifestation: assets.getManifestation.bind(assets) },
   };
 }
@@ -652,7 +635,7 @@ export function forStartCrossSeedBackfill({ jobs, settings }: TestStores) {
     setJsonState: settings.setJsonState.bind(settings),
     getJsonState: settings.getJsonState.bind(settings),
     getJobStatus: jobs.getJobStatus.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
   };
 }
 
@@ -780,7 +763,7 @@ export function forTransferReads({ db, jobs, bookTorrents, bookReleases, release
 export function forTvRetentionService({ settings, jobs, tvRetention, tv, retention }: TestStores) {
   return {
     getJsonState: settings.getJsonState.bind(settings),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
     readSettings: settings.readSettings.bind(settings),
     tvRetention: {
       inventory: tvRetention.inventory.bind(tvRetention),
@@ -800,7 +783,7 @@ export function forTvRetentionService({ settings, jobs, tvRetention, tv, retenti
 export function forWithdraw({ jobs, catalog, retention, movies, tv }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
     catalog: { deleteBook: catalog.deleteBook.bind(catalog) },
     retention: { get: retention.get.bind(retention), evict: retention.evict.bind(retention) },
     movies: { target: movies.target.bind(movies), withdrawRequest: movies.withdrawRequest.bind(movies) },

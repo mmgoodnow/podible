@@ -1,5 +1,5 @@
 import { stateWrites } from "./shared-inputs";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import type { Database } from "bun:sqlite";
 import { settings } from "../persistence/accounts";
 import { movies as films } from "../persistence/video";
@@ -18,7 +18,7 @@ import { bind, type RpcServices } from "./binding";
 
 type Claim = { id: number; target_id: number; withdrawn_at: string | null };
 
-export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"],
+export function bindings(db: Database, jobs: LibraryStore, movieServices?: RpcServices["movieServices"],
   itemServices?: RpcServices["itemServices"]) {
   const registered = registeredLibrary(db, itemServices);
   const beforeWrite = jobs.writeFence(db);

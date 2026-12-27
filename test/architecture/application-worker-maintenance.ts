@@ -47,7 +47,7 @@ export async function maintenance(sweep: Sweep) {
   host.retentionAdapters = { transmission };
   host.tvRetentionAdapters = { transmission };
   const { movies, tv, retention: { minimumFreeBytes } } = f.settings;
-  const id = repo.jobs.createJob({ type: "retention_cleanup" }).id;
+  const id = repo.jobs.schedule({ type: "retention_cleanup" }).id;
   await sweep.run(f, {
     kind: "retention_cleanup", id, operation: runRetentionCleanup, input: { id },
     grants: {
@@ -94,7 +94,7 @@ export async function maintenance(sweep: Sweep) {
   const connection = { clientId, apiKey: secret, async get() { return { torrents: [] }; } };
   host.stewardshipAdapters = { connection, retirement: { daemon: null } };
   await sweep.run(f, {
-    kind: "torrent_stewardship_collect", id: repo.jobs.createJob({ type: "torrent_stewardship_collect" }).id,
+    kind: "torrent_stewardship_collect", id: repo.jobs.schedule({ type: "torrent_stewardship_collect" }).id,
     operation: processStewardshipCollection,
     grants: {
       retirement: { ...methods("active", "workFamily", "reviews", "busy", "available", "now", "reserve"),

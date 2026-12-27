@@ -1,3 +1,4 @@
+import { reuseFailure } from "@podible/application/reuse-failure";
 import { historicalSeed } from "../fixtures/historical-reuse";
 import { forQueueCrossSeed } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
@@ -30,8 +31,9 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
       provider: "PrivateHD", url: settings.prowlarr.url + "/download?apikey=offer-secret", guid: "candidate",
       infoHash: null, sizeBytes: 100, seeders: 1, leechers: 0, raw: {} }], at);
     const receipt = historicalSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope: { media: "tv", targetId: request.targetId }, releaseId });
-    const fail = (code: string) => db.query("UPDATE operations SET status='failed',failure=?,failures=3 WHERE id=?")
-      .run(code,repo.jobs.getJobExecution(receipt.jobId)!.run_id);
+    const fail = (code: string) => db.query(
+      "UPDATE operations SET status='failed',stage='archived',failure=?,state_json=?,failures=3 WHERE receipt=?")
+      .run(code, JSON.stringify(reuseFailure(code)), receipt.jobId);
     fail("podible:metainfo-http:429");
 
     const token = rpcToken(repo, user.id);
@@ -43,11 +45,13 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
       return result.incidents.find(incident => incident.jobId === receipt.jobId)!;
     };
     const legacy = await read();
-    expect(legacy).toMatchObject({ title: "Sense8: cross-seeding", code: "provider-cooldown", recovery: "manual-retry" });
+    expect(legacy).toMatchObject({ title: "Sense8: cross-seeding", code: "provider-cooldown", recovery: "unknown" });
     expect(legacy.detail).toContain("Prowlarr returned HTTP 429");
     expect(legacy.detail).toContain("expired cookie");
-    expect(legacy.detail).toContain("Test PrivateHD in Prowlarr, then retry.");
+    expect(legacy.detail).toContain("Test PrivateHD in Prowlarr, then start a new cross-seed request.");
 
+    expect(() => repo.jobs.retry(receipt.jobId)).toThrow(/historical/i);
+    expect(repo.jobs.getJobStatus(receipt.jobId)).toBe("failed");
     const raw = "Upstream mentioned HTTP 429 https://private.invalid/?apikey=error-secret";
     fail(raw);
     expect(repo.jobs.activityReuseFailure(receipt.jobId)).toBeNull();
@@ -55,8 +59,8 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
 
     fail("reuse-inventory");
     const inventory = await read();
-    expect(inventory).toMatchObject({ title: "Sense8: cross-seeding", code: "reuse-local-files", recovery: "manual-retry" });
-    expect(inventory.detail).toContain("Retry to check the files again");
+    expect(inventory).toMatchObject({ title: "Sense8: cross-seeding", code: "reuse-local-files", recovery: "unknown" });
+    expect(inventory.detail).toContain("Check the library storage");
     expect(JSON.stringify(inventory)).not.toMatch(/PrivateHD|HTTP 429|error-secret|private\.invalid/);
   } finally {
     db.close();

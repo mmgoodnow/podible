@@ -261,7 +261,7 @@ test("opt-in leaves deterministic and Responses behavior intact outside the coho
 test("the worker reaches Decisions for a complete fresh ebook search even with an audio preference", async () => {
   using db = new Database(":memory:");
   const { repo, book } = searchFixture(db);
-  const job = repo.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["ebook"] } });
+  const job = repo.jobs.schedule({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["ebook"] } });
   let decisionCalls = 0;
   const mockFetch = async (request: string | URL | Request, init?: RequestInit) => {
     const url = new URL(request instanceof Request ? request.url : String(request));

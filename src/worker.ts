@@ -9,23 +9,23 @@ import { retention } from "./runtime/persistence/lifecycle";
 import { readStewardshipInventory } from "./runtime/persistence/queries";
 import { trackerAnnounces } from "./runtime/persistence/transfers";
 import { movies, tv } from "./runtime/persistence/video";
-import { workerJobs } from "./worker/job-connection";
+import { workerStore } from "./worker/connection";
 import { activeFormats } from "./media/formats";
 import { createHash } from "node:crypto";
 import { scheduleTick, periodicPrefix, type Schedule } from "./application/periodic";
-import type { JobName } from "./job-types";
+import type { ServiceKind } from "./service-operations";
 import { hasTorrentStewardshipBindings } from "./media/torrent-stewardship";
-import { queuePeriodicJob } from "./worker/periodic";
+import { queuePeriodic } from "./worker/periodic";
 import { startNotificationDelivery } from "./notifications/delivery";
 
 export function bindSchedule(db: Database) {
-  const jobs = workerJobs(db);
+  const repository = workerStore(db);
   const queue = {
-    transaction: jobs.transaction.bind(jobs),
-    latestJobByDedupePrefix: jobs.latestJobByDedupePrefix.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    transaction: repository.transaction.bind(repository),
+    latestJobByDedupePrefix: repository.latestJobByDedupePrefix.bind(repository),
+    schedule: repository.schedule.bind(repository),
   };
-  const books = catalog(db, jobs), films = movies(db), series = tv(db);
+  const books = catalog(db, repository), films = movies(db), series = tv(db);
   const inventory = {
     catalog: { hasBooks: books.hasBooks.bind(books) },
     movies: { hasTargets: films.hasTargets.bind(films) },
@@ -38,7 +38,7 @@ export function bindSchedule(db: Database) {
     enqueue({ type, idempotencyKey, maxAttempts }) {
       if (!periodicPrefix({ type, dedupe_key: idempotencyKey, payload_json: null, book_id: null, release_id: null }))
         throw new Error("Not a periodic observation");
-      queuePeriodicJob(queue, { type, idempotencyKey, maxAttempts });
+      queuePeriodic(queue, { type, idempotencyKey, maxAttempts });
     },
     hasBooks: inventory.catalog.hasBooks,
     hasMovies: inventory.movies.hasTargets,
@@ -82,7 +82,7 @@ export async function runWorker(
     transferMetricsAdapters: ctx.transferMetricsAdapters,
   }, log, options.draining);
   try {
-    const next = new Map<JobName, number>();
+    const next = new Map<ServiceKind, number>();
     while (!ctx.shouldStop?.()) {
       try {
         if (!options.draining?.())

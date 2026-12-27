@@ -10,7 +10,7 @@ function fixture(db: Database) {
   const first = reader("first"), second = reader("second");
   const bookId = repo.catalog.createBook({ title: "Pinned", author: "Author", addedByUserId: first }).id;
   function start(book = bookId, oneShot = false, media: "audio" | "ebook" = "audio", rejectedGuid?: string) {
-    const job = repo.jobs.createJob({ type: "acquire", bookId: book,
+    const job = repo.jobs.schedule({ type: "acquire", bookId: book,
       payload: { bookId: book, media: [media], oneShot, ...(rejectedGuid && { rejectedGuids: [rejectedGuid] }) } });
     const id = repo.jobs.getJobExecution(job.id)!.run_id;
     const claim = repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!;
@@ -145,8 +145,8 @@ test("raw cancellation cannot discard an unsettled book registration", () => {
   const owner = start();
   repo.operations.checkpoint(owner.claim, owner.state, "register");
   const before = repo.operations.get(owner.id);
-  expect(() => repo.jobs.markJobCancelled(owner.job.id)).toThrow("Unsettled book registration");
+  expect(() => repo.jobs.cancel(owner.job.id)).toThrow("Unsettled book registration");
   expect(repo.operations.get(owner.id)).toEqual(before);
   repo.operations.checkpoint(owner.claim, { v: 1, book: owner.state.book }, "select");
-  expect(repo.jobs.markJobCancelled(owner.job.id).status).toBe("cancelled");
+  expect(repo.jobs.cancel(owner.job.id).status).toBe("cancelled");
 });

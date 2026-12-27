@@ -23,7 +23,7 @@ async function worker({host, repo, root}: ReturnType<typeof fixture>) {
   expect(repo.operations.get("acquisition:"+request.acquisitionId)).toMatchObject({kind:"acquisition", status:"waiting"});
   services.discover = async () => { throw Error("Unexpected title search"); };
   async function sync() {
-    const job = repo.jobs.createJob({type: "indexer_feed_sync"});
+    const job = repo.jobs.schedule({type: "indexer_feed_sync"});
     await drain();
     expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   }
@@ -51,7 +51,7 @@ test("S3 registered families share feed discovery", async () => {
     const active = db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values();
     expect(active.flat()).toEqual(items.map(item => item.itemId).sort());
 
-    const replay = repo.jobs.createJob({type: "indexer_feed_sync"});
+    const replay = repo.jobs.schedule({type: "indexer_feed_sync"});
     await app.drain();
     expect(repo.jobs.getJobStatus(replay.id)).toBe("succeeded");
     expect(captures()).toEqual(expected);

@@ -5,16 +5,17 @@ import type { Database } from "bun:sqlite";
 import { AttemptStore, InventoryStore, DemandStore, LifecycleStore } from "@podible/lifecycle/store";
 import { inventory, persistedScope } from "./admission-scope";
 import { RetirementStore } from "@podible/lifecycle/retirement";
-import type { JobStore } from "../job-store";
+import type { LibraryStore } from "../library-store";
+import { OperationStore } from "../operations";
+import { reuseWork } from "./acquisition-schedule";
 import type { RequestRestoration } from "../retention-relations";
 import type { DownloadLocation } from "@podible/engine/observation";
 import type { FileRecord, ItemScope, Work } from "@podible/engine/item";
-import { familyById, familyByStorage, orderedJobs } from "@podible/application/formats";
+import { familyById, familyByStorage } from "@podible/application/formats";
 import type { ItemCommand, Selection } from "@podible/application/item-command";
-import { itemCommand, itemJobKey } from "@podible/application/item-command";
-import { reservedAcquisitions } from "./job-links";
+import { reservedAcquisitions } from "./reservations";
 
-type Jobs = Pick<JobStore,"transaction" | "withdrawWork" | "cancelAcquisition" | "admit" | "acquisitionParts" | "familyIdentities">;
+type Jobs = Pick<LibraryStore,"transaction" | "withdrawWork" | "admit" | "acquisitionParts" | "familyIdentities">;
 type OrderedChoice = {id:string; writer:number};
 
 /** Job identity and request membership are committed with the lifecycle
@@ -112,20 +113,17 @@ export class ItemJobs {
         return { requestId,acquisitionId };
       }
       const plan = this.store.withdraw(requestId,userId);
-      for (const {job_id} of typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("job_id")
+      // A reuse already in flight may need to settle a client add. Wake
+      // its exact operation so the executor rechecks the withdrawn grant.
+      const operations = new OperationStore(this.db, () => {});
+      for (const {operation_id} of typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("operation_id")
         .where("outcome_kind", "is", null).where(sql<boolean>`value_json->>'$.command.grant.requestId'=${requestId}`))) {
-        if (job_id === null) throw Error("Missing reuse job");
-        this.jobs.cancelAcquisition(job_id);
+        const op = operations.get("reuse:"+operation_id);
+        if (!op || !reuseWork.accepts(op)) throw Error("Missing reuse operation");
+        if (!operations.wake(op.id) && !operations.retryFailed(op.kind,op.id))
+          throw Error("Cannot settle reuse operation");
       }
-      const jobId = this.jobs.withdrawWork(plan,{
-        ownership: {
-          job: () => orderedJobs.acquire,
-          matches(id,payload,reason,key) {
-            const command = itemCommand.parse(payload);
-            return command.id === id && command.workId === workId && command.action === reason && key === itemJobKey(id,command.feed);
-          },
-        },
-      });
+      const jobId = this.jobs.withdrawWork(plan,{});
       return { requestId,jobId };
     });
   }
@@ -139,19 +137,6 @@ export class ItemJobs {
     return typedAll(this.db, sql<FileRecord>`
       SELECT f.id,f.path,f.size_bytes AS sizeBytes FROM lifecycle_transfer_files x
       JOIN lifecycle_files f ON f.id=x.file_id WHERE x.transfer_id=${transferId}`);
-  }
-
-  authorize(jobId:number, payload:string|null, active:()=>void) {
-    const command = itemCommand.parse(JSON.parse(payload ?? "null"));
-    const attempt = command.action === "retire" ? null : command.id;
-    const guard = () => {
-      active();
-      if (!typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", jobId).where("type", "=", orderedJobs.acquire)
-        .where("acquisition_id", "is", attempt).where("payload_json", "=", payload)
-        .where("dedupe_key", "=", itemJobKey(command.id,command.feed)))) throw new Error("Mismatched job acquisition");
-    };
-    guard();
-    return {command,active:guard};
   }
 
   assertSelection(id:string, part:Selection) {

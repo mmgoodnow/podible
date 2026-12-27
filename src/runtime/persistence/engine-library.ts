@@ -111,7 +111,7 @@ export function queueNotice(db: Database, request: LibraryTarget, notice: Notice
 
 export function library(db: Database, acquisitionId: string, settings: AppSettings, clients: VideoClients = {}, check: () => void) {
   const request = readRequest(db, acquisitionId);
-  const { catalog, demands, active, format, files, inspections, extents } = request;
+  const { catalog, demands, active, format, files, inspections, extents, defects } = request;
   const inspection = request.book ? undefined : videoInspection(clients, check);
   const projection: LibraryTarget = {
     acquisition: request.acquisition, catalog, title: request.title, retained: request.retained,
@@ -122,15 +122,15 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
     check();
     const latest = readRequest(db, acquisitionId);
     if (latest.catalog.revision !== catalog.revision || fingerprint(latest.demands) !== fingerprint(demands) ||
-        fingerprint([latest.active, latest.files, latest.inspections, latest.extents]) !==
-        fingerprint([active, files, inspections, extents])) throw Error("Changed publication authority");
+        fingerprint([latest.active, latest.files, latest.inspections, latest.extents, latest.defects]) !==
+        fingerprint([active, files, inspections, extents, defects])) throw Error("Changed publication authority");
     return latest;
   };
   const guard = () => {
     if (!db.inTransaction) throw Error("Library projection requires a fenced transaction");
   };
   return {
-    catalog, demands, active, format, files, inspections, extents,
+    catalog, demands, active, format, files, inspections, extents, defects,
     profile: request.profile, readProperties: inspection?.readProperties,
     register(transfer: Transfer, listing: Listing, nativeId: string) {
       registerTransfer(db, projection, transfer, listing, nativeId, guard);
@@ -161,7 +161,11 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
         const { origins, selected, bindings, evidence } = resolveMembers(db, projection, version, files);
         // A report may have invalidated a source since inspection. Check
         // every contribution again under the same transaction as activation.
-        for (const source of origins) assertEligible(db, source.offer, source.native);
+        for (const source of origins) {
+          if (defects.some(d => d.item === version.item && (d.source?.release === source.offer || d.source?.identity === source.native)))
+            throw Error("Reported source cannot repair its own version");
+          assertEligible(db, source.offer, source.native);
+        }
         if (publication.result.kind !== "ready" || publication.version !== version.id ||
             publication.id !== fingerprint([publication.destination, version.id, bindings]) ||
             fingerprint(publication.bindings) !== fingerprint(bindings)) throw Error("Publication binding changed");

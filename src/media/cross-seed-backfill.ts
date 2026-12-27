@@ -25,7 +25,7 @@ type BackfillChange = {
 };
 
 export function startCrossSeedBackfill(repo: BackfillChange & BackfillStatus & {
-  createJob(input: { type: "torrent_reuse_backfill"; payload: { requestId: string }; idempotencyKey: string }): { id: number };
+  schedule(input: { type: "torrent_reuse_backfill"; payload: { requestId: string }; idempotencyKey: string }): { id: number };
 }, raw: z.input<typeof backfillStartSchema>): Summary {
   const input = backfillStartSchema.parse(raw);
   return repo.transaction(() => {
@@ -36,7 +36,7 @@ export function startCrossSeedBackfill(repo: BackfillChange & BackfillStatus & {
     }
     const latest = latestCrossSeedBackfill(repo).backfill;
     if (latest && ["queued", "running"].includes(repo.getJobStatus(latest.jobId) ?? "")) return latest;
-    const job = repo.createJob({ type: "torrent_reuse_backfill", payload: { requestId: input.requestId }, idempotencyKey: key(input.requestId) });
+    const job = repo.schedule({ type: "torrent_reuse_backfill", payload: { requestId: input.requestId }, idempotencyKey: key(input.requestId) });
     const now = new Date().toISOString();
     const state: Summary = { ...input, jobId: job.id, status: "queued", scanned: 0, total: 0, queued: 0, skipped: 0, errors: 0, createdAt: now, updatedAt: now };
     repo.setJsonState(key(input.requestId), state);
@@ -52,11 +52,11 @@ export function latestCrossSeedBackfill(repo: BackfillStatus): { backfill: Summa
 }
 
 export function cancelCrossSeedBackfill(repo: BackfillChange & BackfillStatus & {
-  markJobCancelled(id: number, message: string): void;
+  cancel(id: number, message: string): void;
 }, id: string): Summary {
   return repo.transaction(() => {
     const state = backfillSummarySchema.parse(repo.getJsonState(key(id)));
-    repo.markJobCancelled(state.jobId, "Administrator cancelled cross-seed backfill");
+    repo.cancel(state.jobId, "Administrator cancelled cross-seed backfill");
     const status = repo.getJobStatus(state.jobId);
     if (status !== "succeeded" && status !== "failed") state.status = "cancelled";
     state.updatedAt = new Date().toISOString(); repo.setJsonState(key(id), state); return state;

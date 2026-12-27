@@ -11,13 +11,13 @@ import type { ReleaseOffer } from "../../media/release-offer";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
 import { arrival, describe, offers, type Offer } from "./engine-intake";
-import { previousExtents, projectCatalog, readActive, selectionPin } from "./engine-request";
+import { previousExtents, projectCatalog, readActive, reportedDefects, selectionPin } from "./engine-request";
 import { aliases, scopes, type Claim } from "./engine-feed-targets";
 import { openOwners, pendingIds, projectAssignments, type Registry } from "./engine-feed-storage";
 import { signalFeed } from "./engine-feed-signal";
 import { decide, emptySlice, runEffect } from "@podible/lifecycle/engine-decision";
 import { cachedReading } from "@podible/lifecycle/engine-readings";
-import { operations } from "./jobs";
+import { operations } from "./operations";
 import { forwardCandidates } from "./engine-seed";
 import { seedClaims } from "./engine-seed-scope";
 import type { CrossSeedScope } from "../../media/cross-seed-state";
@@ -135,7 +135,7 @@ function evidenceFor(db:Database, registration:Registration,
     // Discovery needs only the verified identity. The owning worker resolves
     // the managed path again before any use of the file.
     files:evidence.files.map(({id,revision,device,bytes})=>({id,revision,device,bytes,pathRef:id})),
-    inspections:evidence.inspections,
+    inspections:evidence.inspections, defects:reportedDefects(db,itemIds),
     extents:media==="audio"?previousExtents(db,null,itemIds):[],
     versions:current.flatMap(v=>v && v!=="unverified"?[v]:[]),
     claims:claims.map(({item},i)=>({

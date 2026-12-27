@@ -1,5 +1,5 @@
 import { storedTvAttempt } from "../fixtures/jobs";
-import { JobStore } from "../../src/db/job-store";
+import { LibraryStore } from "../../src/db/library-store";
 import { movieLibrary } from "../fixtures/movie-library";
 import { testStores } from "../fixtures/stores";
 import { expect, spyOn, test } from "bun:test";
@@ -32,7 +32,7 @@ test.each(["invalid-files","capacity","interrupted split"])("restart after a sav
   }
   const parent = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).all[0]!).acquisition;
   const id = parent.job_id!;
-  f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?",[id]);
+  f.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?",[id]);
   const reasons = () => f.repo.activityReads.decisions([id]).get(id)?.flatMap(row=>row.reason ?? []);
   const search = services.search;
   services.search = async (...args) => {
@@ -51,12 +51,12 @@ test.each(["invalid-files","capacity","interrupted split"])("restart after a sav
   await f.reopen();
   expect(reasons()).toEqual([reason,"stalled"]);
   services.search = search;
-  f.repo.jobs.retryJob(id);
+  f.repo.jobs.retry(id);
   if (scenario === "interrupted split") {
-    const link = JobStore.prototype.linkContinuation;
+    const link = LibraryStore.prototype.linkContinuation;
     {
       let count = 0;
-      using interrupted = spyOn(JobStore.prototype,"linkContinuation").mockImplementation(function(this:JobStore,from,to) {
+      using interrupted = spyOn(LibraryStore.prototype,"linkContinuation").mockImplementation(function(this:LibraryStore,from,to) {
         link.call(this,from,to);
         if (from === id && ++count === 2) throw Error("Second child interrupted");
       });
@@ -66,7 +66,7 @@ test.each(["invalid-files","capacity","interrupted split"])("restart after a sav
     expect(f.repo.tv.acquisitions(request.targetId).map(row => row.id)).toEqual([parent.id]);
     expect(f.repo.tv.acquisition(parent.id)!.finished_at).toBeNull();
     expect(reasons()).toEqual([reason,"stalled"]);
-    f.repo.jobs.retryJob(id);
+    f.repo.jobs.retry(id);
   }
   await run();
   expect(f.repo.jobs.getJobStatus(id)).toBe("succeeded");
@@ -111,7 +111,7 @@ test("a late backup survives a crash after rejection without selecting the stall
       expect(read).toThrow();
     }
     update.run(String(reference));
-    restarted.jobs.retryJob(job_id!);
+    restarted.jobs.retry(job_id!);
     fixture.services.search = async () => { throw Error("Lost saved backup"); };
     fixture.services.decider.select = async () => { throw Error("Repeated semantic review"); };
     const resume = operationDispatcher({...f.context,db: restarted.db});

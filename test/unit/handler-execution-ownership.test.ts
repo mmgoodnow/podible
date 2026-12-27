@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { processReconcileJob, processFullLibraryRefreshJob } from "../../src/worker/maintenance";
 import { processMetadataHydrationJob } from "../../src/worker/metadata-hydration";
 import { processCoverGenerationJob } from "../../src/library/cover-generation";
@@ -25,10 +24,11 @@ test("an acquisition without a book cannot be acknowledged by the worker", async
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
-  // A payload identifies a lane for admission but cannot supply a missing book.
-  const job = repo.jobs.createJob({type:"acquire",payload:{bookId:123},maxAttempts:1});
-  await expect(processAcquireJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings()},job)).rejects.toThrow();
-  expect(repo.jobs.getJobStatus(job.id)).toBe("failed");
+  // A nonexistent book cannot reserve a target or leave a runnable timer.
+  expect(() => repo.jobs.admit({ kind: "book", bookId: 123, formats: ["audio"] })).toThrow();
+  expect(await operationDispatcher({ db, getSettings: () => repo.settings.ensureSettings() })()).toBe(false);
+  expect(db.query("SELECT id FROM lifecycle_acquisitions").values()).toEqual([]);
+  expect(db.query("SELECT id FROM operations").values()).toEqual([]);
 });
 
 test.each(handlers)("%s handler leaves completion to the execution engine", async (type, handler) => {
@@ -37,7 +37,7 @@ test.each(handlers)("%s handler leaves completion to the execution engine", asyn
   initializeApplication(db);
   const repo = testStores(db);
   repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: root });
-  const job = repo.jobs.createJob({ type, payload: type === "chapter_analysis" ? { manifestationId: 1 } : {} });
+  const job = repo.jobs.schedule({ type, payload: type === "chapter_analysis" ? { manifestationId: 1 } : {} });
   const invoke = workerInvoker.invoke;
   const returned: unknown[] = [];
   using probe = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {

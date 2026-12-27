@@ -4,9 +4,9 @@ import type { Database } from "bun:sqlite";
 import { publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
 import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
-import { installHandoffs } from "./job-links";
+import { installHandoffs } from "./reservations";
 
-export const revision = 61;
+export const revision = 62;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
@@ -20,13 +20,20 @@ export function markInstalled(db: Database) {
 }
 
 // Reject an unprepared installation before changing journal mode.
-export function requireCurrentInstallation(db: Database) {
+export function requireCurrentInstallation(db: Database, expected = revision) {
   const tables = new Set(typedAll(db, sql<{name:string}>`SELECT name FROM sqlite_schema WHERE type='table'`).map(row => row.name));
   if (!tables.has("lifecycle_installation"))
     throw new Error("Missing lifecycle installation. Use the matching Podible build for this database.");
   const versions = typedAll(db, dbSql.selectFrom("lifecycle_installation").select("revision").limit(2));
-  if (versions.length !== 1 || versions[0]?.revision !== revision)
+  if (versions.length !== 1 || versions[0]?.revision !== expected)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
+  if (expected === revision && (tables.has("jobs") || tables.has("job_executions") || tables.has("job_commands") ||
+      !typedGet(db, sql`SELECT 1 FROM pragma_table_info('operations') WHERE name='receipt' AND pk=1`) ||
+      !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('operations')
+        WHERE name IN ('id','created_at','book_id','release_id','acquisition_id','dedupe_key','generation','max_attempts')
+        HAVING count(*)=8`) ||
+      !typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='view' AND name='operation_receipts'`)))
+    throw Error("Incomplete operation installation");
   const required = ["lifecycle_engine_terms","lifecycle_engine_readings","lifecycle_engine_events","lifecycle_engine_deliveries","lifecycle_release_sources","lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",

@@ -15,7 +15,7 @@ test("SQLite cover retry after reopening reuses the paid image artifact", async 
   let repo = testStores(db);
   repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: path.join(root, "library") });
   const book = repo.catalog.createBook({ title: "Cover recovery", author: "Fixture" });
-  const job = repo.jobs.createJob({ type: "cover_generation", bookId: book.id, maxAttempts: 1 });
+  const job = repo.jobs.schedule({ type: "cover_generation", bookId: book.id, maxAttempts: 1 });
   let requests = 0;
   let watermarkWorks = false;
   const generate = () => tickJob({
@@ -38,7 +38,7 @@ test("SQLite cover retry after reopening reuses the paid image artifact", async 
     db = new Database(databasePath);
     repo = testStores(db);
     watermarkWorks = true;
-    repo.jobs.retryJob(job.id);
+    repo.jobs.retry(job.id);
     await generate();
     expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     expect(repo.jobs.getJobExecution(job.id)?.run_id).toBe(runId);

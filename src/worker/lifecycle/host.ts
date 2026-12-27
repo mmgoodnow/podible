@@ -5,7 +5,7 @@ import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
 import { execute, feedObservation, requireValue } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
-import type { Demand, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import type { Defect, Demand, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { SequenceExtent } from "@podible/engine/values/engine";
@@ -18,6 +18,7 @@ export type Media = {
   profile?: Profile;
   readProperties?(file: File): Promise<Terms>;
   demands: Demand[];
+  defects?: Defect[];
   active: Version[];
   files?: File[];
   inspections?: Inspection[];
@@ -71,15 +72,18 @@ async function observe(action: Parameters<typeof execute>[0], session: Session,
 }
 
 export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:AppSettings,
-  { store, media, current, blocked, readers, pending, watch, cached, retained, forwardSaved }:Incoming & {
+  { store, media, current, blocked: globallyBlocked, readers, pending, watch, cached, retained, forwardSaved }:Incoming & {
     forwardSaved(session:Session):void;
     retained(setup:Setup): readonly FeedOffer[];
     readers?: readonly Registration[];
     store:ReturnType<typeof journal>;
     media:Media;
-    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents">;
+    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects">;
     blocked(key:string, infoHash:string|null):boolean;
   }):Promise<Execution> {
+  const defects=media.defects ?? [];
+  const blocked=(key:string, identity:string|null) => globallyBlocked(key,identity) ||
+    defects.some(d => d.source?.release === key || d.source?.identity === identity);
   const saved=store.read();
   const minimumFree=settings.retention.minimumFreeBytes;
   let prior=saved.length ? restore(id,saved) : undefined;
@@ -90,7 +94,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     const registration=registrationFor(media.format,readers);
     const { readerVersion, schema, fields, source }=registration;
     const {catalog,demands,active,files,inspections,extents}=media;
-    initial={catalog,demands,active,files,inspections,extents,source,fields,reader:readerVersion,schema,
+    initial={catalog,demands,active,files,inspections,extents,defects,source,fields,reader:readerVersion,schema,
       policy:defaultPolicy(catalog,registration,media.profile)};
   }
   const io=providers(settings,initial.source ?? media.format);
@@ -112,6 +116,9 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     });
   }
   let session=restore(id,store.read(prior?.turn),prior);
+  // A repair can join a live acquisition after its initial observation.
+  // Every report already has its own committed decision in the journal.
+  session.state={...session.state,defects};
   function check() {
     turn.check();
     const {state,setup}=session;
@@ -122,6 +129,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
           JSON.stringify(latest.inspections ?? [])!==JSON.stringify(setup.inspections ?? []) ||
           JSON.stringify(latest.files ?? [])!==JSON.stringify(setup.files ?? []) ||
           JSON.stringify(latest.extents ?? [])!==JSON.stringify(setup.extents ?? []))) ||
+        JSON.stringify(latest.defects ?? [])!==JSON.stringify(defects) ||
         JSON.stringify(latest.demands)!==JSON.stringify(setup.demands))
       throw Error("Request changed before effect");
   }

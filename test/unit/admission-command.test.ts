@@ -57,7 +57,7 @@ test("lost acknowledgement replays the entire split and rejects a changed comman
   const restarted = testStores(db);
   expect(restarted.jobs.admit(command)).toEqual(receipt);
   expect(() => restarted.jobs.admit({...command,formats:["audio"]})).toThrow("Admission identity conflict");
-  expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('jobs','job_commands')").all()).toEqual([]);
   expect(db.query("SELECT decision->>'$.changes[0].kind' FROM lifecycle_engine_events WHERE event->>'$.kind'='reserve-items'").values()).toEqual([["admit"]]);
   expect(db.query("SELECT status FROM operations").values()).toEqual([["cancelled"],["cancelled"]]);
   expect(restarted.jobs.admit({...command,commandId:"request:2"}).all.every(a=>!a.shared)).toBe(true);
@@ -70,7 +70,7 @@ test("a failed receipt rolls back reservations, scheduler records and request me
     WHEN NEW.event LIKE 'admission:%' BEGIN SELECT RAISE(ABORT,'receipt failed'); END`);
   const work = {workId:"work",items:[{id:"track",format:"track",policyKey:"default"}]};
   expect(()=>repo.itemJobs.request(42,"test",work)).toThrow("receipt failed");
-  for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_events","lifecycle_engine_events","jobs","job_executions","operations"])
+  for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_events","lifecycle_engine_events","operations"])
     expect(db.query("SELECT count(*) FROM "+table).values()).toEqual([[0]]);
 });
 
@@ -83,13 +83,13 @@ test("raw item and selected reuse jobs cannot replace admission, even with a pla
     const payload = { v: 1, id, action, workId };
     const idempotencyKey = "item-job:" + id;
     repo.jobs.transaction(() => {
-      expect(() => repo.jobs.createJob({type:"item_lifecycle",payload,idempotencyKey})).toThrow("require admission");
-      expect(() => repo.jobs.createJob({type:"torrent_reuse",payload,idempotencyKey})).toThrow("require admission");
+      expect(() => repo.jobs.schedule({type:"item_lifecycle" as never,payload,idempotencyKey})).toThrow("Unknown service operation");
+      expect(() => repo.jobs.schedule({type:"torrent_reuse" as never,payload,idempotencyKey})).toThrow("Unknown service operation");
     });
   }
-  expect(() => repo.jobs.createJob({type:"item_lifecycle"})).toThrow("require admission");
-  expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
-  expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
+  expect(() => repo.jobs.schedule({type:"item_lifecycle" as never})).toThrow("Unknown service operation");
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('jobs','job_commands')").all()).toEqual([]);
+  expect(db.query("SELECT id FROM operations").all()).toEqual([]);
 
   const request = repo.itemJobs.request(1,"album",{workId,items:[{id:"track",format:"album-track",policyKey:"standard"}]});
   const before = Date.now();
@@ -102,12 +102,12 @@ test("raw item and selected reuse jobs cannot replace admission, even with a pla
   const run = repo.jobs.getJobExecution(job.id)!.run_id;
   const wake = repo.operations.get(run)!;
   expect(wake).toMatchObject({kind:job.type,stage:"maintain",status:"ready"});
-  expect(JSON.parse(wake.input_json)).toMatchObject({jobId:job.id});
+  expect(JSON.parse(wake.input_json)).toEqual(payload);
   expect(wake.due_ms).toBeGreaterThanOrEqual(before + 30 * 86_400_000);
   expect(wake.due_ms).toBeLessThanOrEqual(Date.now() + 30 * 86_400_000);
 
   // A valid UUID from a different command must not authorize this wake.
-  db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify({operationId:id}),job.id]);
+  db.run("UPDATE operations SET input_json=? WHERE receipt=?", [JSON.stringify({operationId:id}),job.id]);
   db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
   const tick = operationDispatcher({db: repo.db,getSettings:()=>repo.settings.ensureSettings()});
   await expect(tick()).rejects.toThrow("Invalid retirement wake");

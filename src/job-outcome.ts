@@ -82,12 +82,11 @@ export function jobFailure(type: JobRow["type"], raw: string | null) {
   return { code, message: messages[code] };
 }
 
-export function jobOutcome(job: Observation, now = Date.now(), retryPending = false) {
-  const retry = retryPending && (job.status === "failed" || job.status === "cancelled");
-  const status = retry ? "queued" : job.status;
-  const scheduledAt = !retry && status === "queued" && job.next_run_at ? Date.parse(job.next_run_at) : NaN;
+export function jobOutcome(job: Observation, now = Date.now()) {
+  const { status } = job;
+  const scheduledAt = status === "queued" && job.next_run_at ? Date.parse(job.next_run_at) : NaN;
   const nextWakeAt = Number.isFinite(scheduledAt) ? new Date(scheduledAt).toISOString() : null;
-  const error = retry || status === "cancelled" || status === "succeeded" ? null
+  const error = status === "cancelled" || status === "succeeded" ? null
     : status === "failed" || job.error ? jobFailure(job.type, job.error) : null;
   const recovery = status === "running" ? "running" : status === "failed" ? "manual-retry"
     : status === "cancelled" ? "cancelled" : status === "succeeded" ? "complete"

@@ -1,16 +1,9 @@
 import { familyIdentity } from "@podible/application/formats";
-import { DestinationPending, PublicationDemandChanged } from "@podible/engine/activation";
 import { underPressure } from "@podible/engine/retention";
-import { operationFailure } from "../../job-outcome";
-import { storagePressure } from "../../media/download-capacity";
-import { currentEffects, defaultStallMs, StepDeadlineError, withExecutionEffects } from "../../runtime/execution-effects";
 import { workerRegistrations } from "../../runtime/family-host";
-import { LostLease } from "../../runtime/lease";
 import { lifecycleIdentities } from "../../runtime/lifecycle-catalog";
 import { lifecycleOperations } from "../../runtime/persistence/lifecycle-operations";
-import { operations } from "../../runtime/persistence/jobs";
-import type { bindJobRunner, WorkerStartup } from "../invoker";
-import { holdOperation } from "../job-operation";
+import type { WorkerOptions, WorkerStartup } from "../invoker";
 import type { LifecycleAdmission } from "../operation-admission";
 import { reuseStore } from "../../runtime/persistence/engine-reuse";
 import { reuseSession } from "../lifecycle/reuse";
@@ -31,11 +24,11 @@ import { forwardSaved, crossSeedOffer } from "../../runtime/persistence/engine-s
 import { orderedLibrary } from "../../runtime/persistence/engine-ordered-output";
 
 type Work = LifecycleAdmission["work"];
-type Options = Pick<Parameters<typeof bindJobRunner>[1], "observeDisk" | "stallMs">;
+type Options = Pick<WorkerOptions, "observeDisk">;
 
 // Validate pending catalogs up front, including operations that are asleep.
 // Selection only needs reservation facts and cannot validate library readers.
-export function bindLifecycle(host:WorkerStartup, options:Options, locks:Set<string>) {
+export function bindLifecycle(host:WorkerStartup, options:Options) {
   const {db, lifecycleReaders=[]}=host;
   const families=[...workerRegistrations(host).map(familyIdentity), ...lifecycleIdentities(lifecycleReaders)];
   const queue=lifecycleOperations(db,families);
@@ -60,59 +53,29 @@ export function bindLifecycle(host:WorkerStartup, options:Options, locks:Set<str
     return disk.state!=="unknown" && underPressure(disk.availableBytes,settings.retention.minimumFreeBytes);
   }
 
-  const ops=operations(db);
-  async function dispatchLifecycle(admitted:LifecycleAdmission) {
-    const {work,claim}=admitted;
-    const lease=holdOperation(ops,claim,()=>locks.has(claim.id));
-    let yielded=false;
-    try {
-      const next=await withExecutionEffects({
-        runId:claim.id,stepName:claim.stage,signal:lease.signal,timeoutMs:options.stallMs ?? defaultStallMs,
-      },async()=>{
-        const effects=currentEffects()!;
-        function check() { lease.assertOwned(); effects.check(); }
-        const turn:LifecycleTurn={
-          check, active() { lease.assertOwned(); effects.progress(); },
-          transaction:action=>queue.transaction(check,action),
-        };
-        const settings=host.getSettings();
-        if (await preflight(work,settings,check))
-          return {to:"waiting",stage:"run",deadline:Date.now()+60_000} as const;
-        const session=work.kind==="reuse"
-          ? await reuseSession(reuseStore(db,work.id,check,crossSeedOffer),settings,host.itemServices,turn)
-          : await prepareAcquisition(db,turn,settings,{
-            movie:host.movieServices?.library, tv:host.tvServices?.library,
-            probe:work.family.adapter==="tv" ? host.tvServices?.probe : host.movieServices?.probe,
-          },work,lifecycleReaders);
-        return driveLifecycle(turn,session,(state,input,project)=>decide(db,state,input,project),()=>{
-          check();
-          yielded=admitted.yieldToReady();
-          return yielded;
-        });
-      });
-      if (next.to==="yielded") return;
-      ops.advance(claim,()=>{
-        lease.assertOwned();
-        if (next.to!=="done" && next.to!=="handoff") return next;
-        if (work.kind==="acquisition") queue.finish(work.id,next.to==="handoff");
-        return {to:"done"};
-      });
-    } catch (error) {
-      // A handed-off claim may already have a new owner by the time the
-      // execution scope notices a late deadline. Never retry on its behalf.
-      if (yielded || error instanceof LostLease) throw error;
-      const pressure=storagePressure(error);
-      const pending=pressure || error instanceof DestinationPending || error instanceof PublicationDemandChanged;
-      ops.advance(claim,()=>pending
-        ? {to:"waiting",stage:"run",deadline:Date.now()+(pressure ? 60_000 : 5_000)}
-        : {to:"retry",reason:error instanceof StepDeadlineError ? "operation-stalled" : operationFailure(error,"acquisition-failed"),
-          at:Date.now()+Math.min(300_000,5_000*2**claim.failures),limit:5});
-      if (!pending) throw error;
-    } finally {
-      lease.stop();
-    }
+  async function run(admitted: LifecycleAdmission, turn: LifecycleTurn) {
+    const { work } = admitted;
+    const { check } = turn;
+    const settings = host.getSettings();
+    if (await preflight(work, settings, check))
+      return { to: "waiting", stage: "run", deadline: Date.now() + 60_000 } as const;
+    const session = work.kind === "reuse"
+      ? await reuseSession(reuseStore(db, work.id, check, crossSeedOffer), settings, host.itemServices, turn)
+      : await prepareAcquisition(db, turn, settings, {
+        movie: host.movieServices?.library, tv: host.tvServices?.library,
+        probe: work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
+      }, work, lifecycleReaders);
+    const next = await driveLifecycle(turn, session, (state, input, project) => decide(db, state, input, project), () => {
+      check();
+      return admitted.yieldToReady();
+    });
+    if (next.to !== "done" && next.to !== "handoff") return next;
+    return () => {
+      if (work.kind === "acquisition") queue.finish(work.id, next.to === "handoff");
+      return { to: "done" as const };
+    };
   }
-  return {families,dispatchLifecycle};
+  return { families, run };
 }
 
 function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,

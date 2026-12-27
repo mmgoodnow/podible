@@ -96,7 +96,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       const now = new Date().toISOString();
       repo.releaseInbox.ensureFeed("season", pack.provider, "tv", now);
       const releaseIds = repo.releaseInbox.ingest("season", [offer], now);
-      await finish(services, repo.jobs.createJob({ type:"tv_feed_match", payload:{ releaseIds } }).id);
+      await finish(services, repo.jobs.schedule({ type:"tv_feed_match", payload:{ releaseIds } }).id);
       const upgrade = repo.tv.acquisitions(request.targetId).find(a => a.reason === "upgrade")!;
       return { services, job:upgrade.job_id!, items:request.episodeIds.map(id => "tv:" + request.targetId + ":" + id),
         nativeId:pack.infoHash!, root:join(root,"objects"), replacement };
@@ -128,7 +128,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
         improvement:"better", reason:"Same text with illustrations" };
       const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
         modelProvider:model([selection,inspect,selection,better,inspect,...(interruptPublication ? [inspect] : []),better]).provider };
-      const enqueue = (index:number) => repo.jobs.createJob({ type:"acquire", bookId, payload:{ bookId,
+      const enqueue = (index:number) => repo.jobs.schedule({ type:"acquire", bookId, payload:{ bookId,
         media:["ebook"], feedCandidateIds:releases[index]!.ids, considerUpgrade:index === 1 } }).id;
       const first = enqueue(0);
       await dispatchUntil(f, services, () => repo.jobs.getJobStatus(first) === "succeeded" && !!repo.assets.editions(bookId).ebook);

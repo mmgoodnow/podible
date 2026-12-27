@@ -1,3 +1,4 @@
+import { operationReceipts } from "@podible/database";
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { AttemptStore } from "@podible/lifecycle/store";
@@ -12,11 +13,11 @@ export function reviewProducer(db: Database, reviewId: number, assets: number[])
   return typedGet(db, sql<{id:number}>`
     SELECT min(j.id) AS id FROM json_each(${JSON.stringify(assets)}) ids
     JOIN assets a ON a.id=ids.value
-    JOIN jobs review ON review.id=${reviewId} AND review.type='import'
+    JOIN operation_receipts review ON review.id=${reviewId} AND review.type='import'
       AND review.book_id=a.book_id AND review.release_id=a.source_release_id
     JOIN lifecycle_contributions output ON output.id=a.contribution_id AND output.acquisition_id=review.acquisition_id
       AND output.release_id='book:' || a.source_release_id
-    JOIN jobs j ON j.id=output.job_id AND j.id<review.id AND j.book_id=a.book_id
+    JOIN operation_receipts j ON j.id=output.job_id AND j.id<review.id AND j.book_id=a.book_id
       AND ((j.type IN ('import','download') AND j.acquisition_id=review.acquisition_id AND j.release_id=a.source_release_id)
         OR (j.type='acquire' AND j.acquisition_id='discovery:' || j.id))
     HAVING count(*)=json_array_length(${JSON.stringify(assets)}) AND count(DISTINCT j.id)=1`)?.id;
@@ -31,13 +32,12 @@ type DownloadRow = Omit<DownloadView,"job_status"|"job_error"|"current"> & {curr
 export function bookDownloads(db:Database, jobId?:number|number[], contributionId?:number) {
   return typedAll(db,sql<DownloadRow>`
     SELECT d.id AS contribution_id,d.part,t.registration_id,j.id AS job_id,j.type AS job_type,
-      op.stage,r.id AS release_id,r.status AS release_status,r.error AS release_error,r.media_type,r.info_hash,r.book_id,
-      (${bound} AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions newer JOIN jobs w ON w.id=newer.job_id
+      j.stage,r.id AS release_id,r.status AS release_status,r.error AS release_error,r.media_type,r.info_hash,r.book_id,
+      (${bound} AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions newer JOIN operation_receipts w ON w.id=newer.job_id
         WHERE newer.release_id=d.release_id AND newer.id>d.id AND w.type IN ('acquire','download'))) AS current
-    FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
+    FROM lifecycle_contributions d JOIN operation_receipts j ON j.id=d.job_id
     JOIN ${bookReleaseRows(db)} ON 'book:'||r.id=d.release_id AND r.book_id=j.book_id
     LEFT JOIN lifecycle_transfers t ON t.id=d.transfer_id
-    LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations op ON op.id=e.run_id
     WHERE j.type='acquire'
       ${Array.isArray(jobId) ? sql`AND d.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobId)}))`
         : jobId === undefined ? sql`` : sql`AND d.job_id=${jobId}`}
@@ -53,16 +53,15 @@ export function bookReleaseRows(db: Database) {
     .innerJoin("lifecycle_releases as source","source.id","a.release_id")
     .selectAll("o").select(["source.provider", "source.external_id as provider_guid", "a.created_at as snatched_at",
       sql<string>`CASE WHEN a.phase IN ('snatched','downloading') THEN coalesce((
-        SELECT CASE WHEN op.status='cancelled' OR NOT (${bound}) THEN NULL
-          WHEN op.stage='inspect' AND json_extract(op.state_json,'$.release')=o.id THEN 'downloaded'
-          WHEN op.stage='observe-transfer' AND EXISTS (
-            SELECT 1 FROM json_each(op.state_json,'$.members') m
+        SELECT CASE WHEN j.status='cancelled' OR NOT (${bound}) THEN NULL
+          WHEN j.stage='inspect' AND json_extract(j.state_json,'$.release')=o.id THEN 'downloaded'
+          WHEN j.stage='observe-transfer' AND EXISTS (
+            SELECT 1 FROM json_each(j.state_json,'$.members') m
             WHERE json_type(m.value,'$.saved')='object' AND json_extract(m.value,'$.nativeId')=o.info_hash
               AND json_extract(m.value,'$.clientId')=t.client_id)
             THEN 'downloading' END
-        FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
+        FROM lifecycle_contributions d JOIN operation_receipts j ON j.id=d.job_id
         LEFT JOIN lifecycle_transfers t ON t.id=d.transfer_id
-        LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations op ON op.id=e.run_id
         WHERE j.type='acquire' AND d.release_id=a.release_id
         ORDER BY d.id DESC LIMIT 1),a.phase) ELSE a.phase END`.as("status"), "a.error", "a.updated_at"]).as("r");
 }
@@ -70,7 +69,7 @@ export function bookReleaseRows(db: Database) {
 // Retry reopens the attempt, but the failed source must stay hidden until
 // its files have passed verification and publication commits.
 export function importReopened(db: Database, releaseId: number, jobId: number) {
-  return !!typedGet(db, dbSql.selectFrom("jobs as j").innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")
+  return !!typedGet(db, dbSql.selectFrom(operationReceipts.as("j")).innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")
     .innerJoin("lifecycle_release_sources as s", "s.acquisition_id", "a.id").select("j.id")
     .where(sql<boolean>`s.release_id='book:' || j.release_id`).where("j.id", "=", jobId)
     .where("j.type", "=", "import").where("j.release_id", "=", releaseId)
@@ -87,7 +86,7 @@ class BookAttempts {
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;
     const item = offer.media_type + ":" + offer.book_id;
-    if (typeof writer === "number" && !typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", writer).where("type", "=", "acquire").where("book_id", "=", offer.book_id))) throw Error("Missing release writer");
+    if (typeof writer === "number" && !typedGet(this.db, dbSql.selectFrom(operationReceipts.as("j")).select("id").where("id", "=", writer).where("type", "=", "acquire").where("book_id", "=", offer.book_id))) throw Error("Missing release writer");
     this.store.recordSource({id,provider,externalId:provider_guid},item,reason,phase,createdAt,writer);
     return row.id;
   }

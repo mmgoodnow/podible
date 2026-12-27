@@ -1,47 +1,35 @@
-import type { JobStore } from "../db/job-store";
-import type { JobName } from "../job-types";
+import type { LibraryStore } from "../db/library-store";
+import type { ServiceKind } from "../service-operations";
 import type { Admission } from "./operation-admission";
-import { consumeSelection } from "./job-operation";
-import type { AcquisitionKind, BaseTurn, JobResult, Turn } from "./turn";
+import { consumeSelection } from "./operation-admission";
+import type { BaseTurn, ServiceResult, Turn } from "./turn";
 
 export { methods } from "@podible/application/capabilities";
 
-type Result<K extends JobName> = JobResult;
 type Task<D, I, R> = (dependencies: D, input: I) => R | Promise<R>;
 
-// Keep the evidence reader paired with its exact argument types, even when
-// multiple registrations share a persisted job name.
-export type Evidence<R> = <T>(
-  use: <D extends object, I>(operation: Task<D, I, R>, dependencies: D, input: I) => T
+// An operation and its exact input travel together, even after looking
+// the binding up in the heterogeneous registry.
+type Selected = <T>(
+  use: <D extends object, I>(operation: Task<D, I, ServiceResult>, dependencies: D, input: I) => T
 ) => T;
 
-export function evidence<D extends object, I, R>(
-  operation: Task<D, I, R>, { dependencies, input }: { dependencies: NoInfer<D>; input: NoInfer<I> },
-): Evidence<R> {
-  return use => use(operation, dependencies, input);
-}
-
-export type Binding<K extends JobName> = {
+export type Binding<K extends ServiceKind> = {
   readonly kind: K;
-  readonly select: (admission: Admission, turn: Turn<K>, scoped: JobStore) => Evidence<Result<K>>;
+  readonly select: (admission: Admission, turn: Turn<K>, scoped: LibraryStore) => Selected;
 };
 
-export function bind<K extends JobName, D extends object, I>(
-  kind: K, operation: Task<D, I, Result<K>>,
-  select: (turn: Turn<K>, scoped: JobStore) => { dependencies: NoInfer<D>; input: NoInfer<I> },
-): Binding<K> {
-  return bindSelected(kind, (turn, scoped) => evidence(operation, select(turn, scoped)));
-}
-
-export function bindSelected<K extends JobName>(
-  kind: K, select: (turn: Turn<K>, scoped: JobStore) => Evidence<Result<K>>,
+export function bind<K extends ServiceKind, D extends object, I>(
+  kind: K, operation: Task<D, I, ServiceResult>,
+  select: (turn: Turn<K>, scoped: LibraryStore) => { dependencies: NoInfer<D>; input: NoInfer<I> },
 ): Binding<K> {
   return Object.freeze({
     kind,
-    select(admission: Admission, turn: Turn<K>, scoped: JobStore) {
-      consumeSelection(admission, kind, turn.job);
+    select(admission: Admission, turn: Turn<K>, scoped: LibraryStore): Selected {
+      consumeSelection(admission, kind, turn.receipt);
       turn.check();
-      return select(turn, scoped);
+      const { dependencies, input } = select(turn, scoped);
+      return use => use(operation, dependencies, input);
     },
   });
 }

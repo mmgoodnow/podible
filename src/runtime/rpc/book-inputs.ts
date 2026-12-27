@@ -1,13 +1,13 @@
 import { stateWrites } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings } from "../persistence/accounts";
 import { assets, bookReleases, bookTorrents, catalog } from "../persistence/books";
 import { rankings } from "../persistence/lifecycle";
 import { registrationCache, releaseHealth } from "../persistence/transfers";
 
-export function selectionWrites(db: Database, jobs: JobStore) {
+export function selectionWrites(db: Database, jobs: LibraryStore) {
   return {
     ...methods(jobs, "transaction", "admit"),
     catalog: methods(catalog(db, jobs), "getBookRow"),
@@ -24,7 +24,7 @@ export function downloadBindings(db: Database) {
   };
 }
 
-export function metainfoCache(db: Database, jobs: JobStore) {
+export function metainfoCache(db: Database, jobs: LibraryStore) {
   const config = settings(db, jobs.writeFence(db));
   const cache = registrationCache(db, jobs);
   return {

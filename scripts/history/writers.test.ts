@@ -12,6 +12,18 @@ async function inspect(files: Record<string, string>) {
   return Object.fromEntries(checks.map(c => [c.id, c]));
 }
 
+test("schema conversion cannot substitute for the runtime operation owner or bring back a job writer", async () => {
+  const conversion = { "src/db/operation-upgrade.ts": 'dbSql.insertInto("operations").values(row);' };
+  const missing = await inspect(conversion);
+  expect(missing.WR07.detail).toContain("operations insert");
+  const writer = { "src/db/operations.ts": 'dbSql.insertInto("operations").values(row);' };
+  expect((await inspect({ ...conversion, ...writer })).WR05.pass).toBe(true);
+  for (const name of ["jobs", "job_commands", "job_executions", "operations"]) {
+    const result = await inspect({ ...writer, "src/worker/side.ts": 'dbSql.insertInto("' + name + '").values(row);' });
+    expect(result.WR05.pass).toBe(false);
+  }
+});
+
 test("identity, publisher facts, telemetry and append-only events are not competing owners", async () => {
   const checks = await inspect({
     "packages/lifecycle/a.ts": `
@@ -188,6 +200,20 @@ test("only static schema, connection control, metadata reads and the actual driv
   expect(c.WR09.detail).not.toContain("install.ts");
   for (const path of ["tail","mix","alias","other","variable","ddl","index","side","read"])
     expect(c.WR09.detail).toContain(path + ".ts");
+});
+
+test("an upgrade can reuse catalog DDL but cannot smuggle in a query or dynamic match", async () => {
+  const sample = (sql: string, pattern: string) => inspect({
+    "src/db/catalog.sql": "-- Operation storage\n" + sql + "\n-- End operation storage",
+    "src/db/operation-upgrade.ts": 'import { readFileSync } from "node:fs";\n' +
+      'const catalog = readFileSync(new URL("./catalog.sql", import.meta.url), "utf8");\n' +
+      'const storage = catalog.match(' + pattern + ')?.[1]; db.exec(storage);',
+  });
+  const pattern = String(/-- Operation storage([\s\S]*?)-- End operation storage/);
+  const schema = "CREATE TABLE operations(receipt INTEGER PRIMARY KEY);";
+  expect((await sample(schema, pattern)).WR09.pass).toBe(true);
+  expect((await sample(schema, "arbitrary")).WR09.pass).toBe(false);
+  expect((await sample("DELETE FROM operations;", pattern)).WR09.detail).toContain("operation-upgrade.ts");
 });
 
 test("catalog installation permits only the exact version seed beside its table", async () => {

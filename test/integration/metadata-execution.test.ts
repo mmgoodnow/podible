@@ -16,7 +16,7 @@ test("SQLite metadata failures preserve independent book progress and replay com
   const secondMissing = repo.catalog.createBook({ title: "Missing Two", author: "Author" });
   const found = repo.catalog.createBook({ title: "Found", author: "Author" });
   repo.catalog.updateBookMetadata(found.id, { identifiers: { openlibrary: "/works/OL456W" } });
-  const job = repo.jobs.createJob({ type: "metadata_hydration", maxAttempts: 1 });
+  const job = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 1 });
   const originalFetch = globalThis.fetch;
   let fixed = false;
   let foundDetails = 0;
@@ -54,7 +54,7 @@ test("SQLite metadata failures preserve independent book progress and replay com
     const runId = repo.jobs.getJobExecution(job.id)!.run_id;
     await runtime.stop();
     fixed = true;
-    repo.jobs.retryJob(job.id);
+    repo.jobs.retry(job.id);
     runtime = await start();
     await until("succeeded");
     expect(repo.catalog.getBookRow(missing.id)?.description).toBe("Metadata is available.");

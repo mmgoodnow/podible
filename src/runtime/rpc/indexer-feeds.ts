@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings } from "../persistence/accounts";
 import { releaseInbox } from "../persistence/transfers";
 import { feedStatus, releases, syncFeeds } from "../../application/indexer-feeds";
@@ -7,7 +7,7 @@ import { readFeedGapDiagnostics } from "../../media/feed-gap";
 import { indexerFeedsRouter } from "../../rpc/indexer-feeds-router";
 import { bind } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const config = settings(db);
   const inbox = releaseInbox(db);
   const routes = indexerFeedsRouter.routes;
@@ -38,7 +38,7 @@ export function bindings(db: Database, jobs: JobStore) {
     bind(routes.sync, syncFeeds, () => ({
       configured,
       enqueueSync: (idempotencyKey, maxAttempts) =>
-        jobs.createJob({ type: "indexer_feed_sync", idempotencyKey, maxAttempts }).id,
+        jobs.schedule({ type: "indexer_feed_sync", idempotencyKey, maxAttempts }).id,
     })),
   ];
 }

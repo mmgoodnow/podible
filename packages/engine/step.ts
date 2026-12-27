@@ -63,6 +63,21 @@ export function step(state: Facts, input: Input): Decision {
   function setAttempt(attempt: Attempt) { record({ kind: "set-attempt", attempt }); }
   function setAcquisition(acquisition: Acquisition) { record({ kind: "set-acquisition", acquisition }); }
 
+  if (event.kind === "defect" && event.defect.evidence.kind === "report") {
+    const { defect } = event;
+    const evidence = event.defect.evidence;
+    const demand = s.demands.some(d => d.id === evidence.demand && d.item === defect.item &&
+      d.actor === evidence.actor && d.generation === evidence.generation && d.state === "wanted");
+    const version = s.versions.find(v => v.item === defect.item && v.id === defect.version && v.status === "active");
+    const binding = version && versionBindings(version).find(b => b.file === defect.file);
+    const source = defect.source;
+    if (!demand || !version || (defect.file && !binding) || (source && (!binding ||
+        !s.inspections.some(i => i.input.release === source.release && i.expected?.revision === source.identity &&
+          i.bindings.some(b => b.file === binding.file && b.revision === binding.revision))))) {
+      why(defect.item, "unverified");
+      return finish();
+    }
+  }
   if (event.kind === "reuse-candidates") {
     if (!scoped(s)) {
       why(input.id, "awaiting-evidence");
@@ -298,10 +313,16 @@ export function step(state: Facts, input: Input): Decision {
   type Unsettled = Exclude<Acquisition, { phase: "satisfied" }>;
   let acquisition = s.acquisitions.find((a): a is Unsettled =>
     (a.phase === "open" || a.phase === "waiting") && items.some(item => a.items.includes(item)));
+  const repair = items.some(item => s.versions.some(v => v.item === item && v.status === "active" &&
+    s.defects.some(d => d.item === item && d.version === v.id)));
   if (!acquisition) {
     acquisition = { id: identity("acquisition", s.catalog.work, input.id), revision: "1", items: nonempty(items),
-      phase: "open", reason: items.every(id => s.versions.some(v => v.item === id && v.status === "active")) ?
+      phase: "open", reason: repair ? "repair" : items.every(id => s.versions.some(v => v.item === id && v.status === "active")) ?
         "upgrade" : "obtain", remaining: { inspections: s.policy.maxInspections, alternatives: s.policy.maxAttempts, assistance: 0 } };
+    setAcquisition(acquisition);
+  }
+  if (repair && acquisition.reason !== "repair") {
+    acquisition = { ...acquisition, reason: "repair", revision: input.id };
     setAcquisition(acquisition);
   }
   if (acquisition.phase === "waiting") {

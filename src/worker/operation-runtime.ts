@@ -5,12 +5,11 @@ import { watchTorrentCompletions } from "../runtime/completion-signals";
 import { log as workerLog } from "@podible/application/capabilities";
 import { operationDispatcher } from "./operation-dispatcher";
 import { observeRetentionDisk } from "../media/retention-filesystem";
-import { operations } from "../runtime/persistence/jobs";
+import { operations } from "../runtime/persistence/operations";
 
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
-// This runtime owns only application jobs. It never opens a replay journal.
 export function createOperationRuntime(ctx: Parameters<typeof operationDispatcher>[0], directory?: string, plexEventFetcher?: typeof fetch,
-  options: Omit<NonNullable<Parameters<typeof operationDispatcher>[1]>, "connectPublisher"> = {}) {
+  options: NonNullable<Parameters<typeof operationDispatcher>[1]> = {}) {
   let stopping = false;
   const signals = operations(ctx.db);
   const plex = watchPlexCompletions(async (source, prefix) => {
@@ -23,7 +22,7 @@ export function createOperationRuntime(ctx: Parameters<typeof operationDispatche
   // Reconnect parked readers even if no new publication starts this run.
   if (signals.hasPendingPublications("plex:")) connectPublisher();
   ctx.activeLocks ??= new Set();
-  const tick = operationDispatcher(ctx, { observeDisk: observeRetentionDisk, ...options, connectPublisher });
+  const tick = operationDispatcher(ctx, { observeDisk: observeRetentionDisk, ...options });
   const inFlight = new Set<Promise<void>>();
   const stopSignals = directory ? watchTorrentCompletions(directory, async (source, prefix) => {
     if (!stopping) signals.signalTransfers(prefix ? undefined : source);
@@ -39,7 +38,7 @@ export function createOperationRuntime(ctx: Parameters<typeof operationDispatche
       // One admission per worker tick bounds writer contention and leaves room
       // for the main thread, timers and completion callbacks between claims.
       const running = tick().then(() => {}, () => {
-        workerLog(ctx, "[operations] Job interrupted; retry or recovery follows its stored state");
+        workerLog(ctx, "[operations] Operation interrupted; retry or recovery follows its stored state");
       }).finally(() => inFlight.delete(running));
       inFlight.add(running);
     },

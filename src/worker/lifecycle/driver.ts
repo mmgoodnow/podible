@@ -1,13 +1,9 @@
 import { runEffect } from "@podible/lifecycle/engine-decision";
 import type { Action, Decision, Event, Facts, Input, Receipt, Wake } from "@podible/engine/values/engine";
 import type { Transition } from "@podible/operations/store";
-import type { SyncTransactionCallback } from "../../db-transaction";
+import type { ExecutionTurn } from "../turn";
 
-export type LifecycleTurn = {
-  active():void;
-  check():void;
-  transaction<T>(action:SyncTransactionCallback<T>):T;
-};
+export type LifecycleTurn = ExecutionTurn;
 export type Frame = {turn:number;state:Facts;input:Input;last:Decision|undefined};
 export type Observation = {result:Receipt["result"];facts?:object;metainfo?:Uint8Array};
 type Terminal = Transition | {to:"handoff"};

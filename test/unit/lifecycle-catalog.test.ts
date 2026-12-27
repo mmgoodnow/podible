@@ -67,10 +67,10 @@ test("the normal authenticated items request admits precisely the declared work 
     owners: f.db.query("SELECT id,status FROM lifecycle_acquisitions").values(),
     reservations: f.db.query("SELECT acquisition_id,item_id FROM lifecycle_acquisition_items WHERE reserved=1").values(),
     leases: f.db.query("SELECT id FROM operations WHERE kind='acquisition'").values(),
-    jobs: f.db.query("SELECT id FROM jobs").values(),
-    executions: f.db.query("SELECT job_id FROM job_executions").values(),
+    otherOperations: f.db.query("SELECT id FROM operations WHERE kind!='acquisition'").values(),
+    retiredTables: f.db.query("SELECT name FROM sqlite_schema WHERE name IN ('jobs','job_executions','job_commands')").values(),
   });
-  expect(pending()).toEqual({ owners: [], reservations: [], leases: [], jobs: [], executions: [] });
+  expect(pending()).toEqual({ owners: [], reservations: [], leases: [], otherOperations: [], retiredTables: [] });
   const receipt = await request(albumRequest);
   expect(receipt.error).toBeUndefined();
   expect(receipt.result).not.toHaveProperty("jobId");
@@ -81,7 +81,7 @@ test("the normal authenticated items request admits precisely the declared work 
   const before = saved();
   expect(pending()).toEqual({
     owners: [[id, "open"]], reservations: [[id, albumCatalog.items[0]!.id]], leases: [[run]],
-    jobs: [], executions: [],
+    otherOperations: [], retiredTables: [],
   });
   expect(before.operation).toMatchObject({
     id: run, kind: "acquisition", status: "ready", stage: "run", lease: null,

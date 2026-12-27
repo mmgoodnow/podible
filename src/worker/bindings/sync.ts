@@ -6,7 +6,7 @@ import type { ModelProvider } from "@openai/agents-core";
 import { providerStep } from "@podible/application/providers";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { fingerprint } from "../../media/ranking";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { seerrDemand, seerrInstance } from "../../media/seerr";
 import { dualWritePayloadSchema, syncSeerrRequests } from "../../movies/dual-write";
 import { approvedSeerrMovie, SeerrClient, type SeerrSource } from "../../movies/seerr";
@@ -36,8 +36,8 @@ function log(providers: Providers, message: string) {
   else console.log(message);
 }
 
-function seerrRequests(db: Database, jobs: JobStore) {
-  const users = identity(db, jobs.writeFence(db));
+function seerrRequests(db: Database, repository: LibraryStore) {
+  const users = identity(db, repository.writeFence(db));
   const principals: Parameters<typeof seerrDemand>[0] = {
     find: (provider, principal) => users.listUsers(provider).find(u => u.provider_user_id === principal)?.id,
     registerLocal: (providerUserId, username) => users.upsertUser({ provider: "local", providerUserId, username, isAdmin: false }).id,
@@ -66,15 +66,15 @@ function syncWindow(turn: Turn<"tv_sync" | "movie_dual_write_sync">, expected: s
   return { active, commit };
 }
 
-function movieSync(db: Database, jobs: JobStore, providers: Providers, turn: Turn<"movie_dual_write_sync">) {
+function movieSync(db: Database, repository: LibraryStore, providers: Providers, turn: Turn<"movie_dual_write_sync">) {
   const { seerr, qualityPolicy } = providers.getSettings().movies;
   if (!seerr.url) throw new Error("Configure the Seerr request feed URL");
-  const input = dualWritePayloadSchema.parse(JSON.parse(turn.job.payload_json ?? "{}"));
-  const {instance, allowed, demand} = seerrRequests(db, jobs)(seerr.url, qualityPolicy, input.backfillRequestIds);
+  const input = dualWritePayloadSchema.parse(JSON.parse(turn.input_json ?? "{}"));
+  const {instance, allowed, demand} = seerrRequests(db, repository)(seerr.url, qualityPolicy, input.backfillRequestIds);
   const client = providers.seerrSource ?? new SeerrClient(seerr);
   const {active, commit} = syncWindow(turn, instance, () => seerrInstance(providers.getSettings().movies.seerr.url),
     "Seerr connection changed; start a new sync");
-  const guard = jobs.writeFence(db);
+  const guard = repository.writeFence(db);
   const sync = movieSeerr(db, guard), targets = movies(db, guard);
   const imported = (id: number) => !!sync.origin(instance, id);
   const project = ({ baselineId, cursor }: { baselineId: number; cursor: string }) => ({ baselineId, cursor });
@@ -95,7 +95,7 @@ function movieSync(db: Database, jobs: JobStore, providers: Providers, turn: Tur
       const { userId, policy } = demand(request);
       const { requestId, targetId } = targets.request(userId, movie, policy, { instance, externalRequestId: request.id });
       sync.attach(instance, request, requestId);
-      jobs.admit({ kind: "movie", targetId, requestId, reason: "initial" });
+      repository.admit({ kind: "movie", targetId, requestId, reason: "initial" });
     }),
     ...(allowed ? { request: provider({ active }, (id: number) => {
       if (!allowed.has(id)) throw new Error("Outside requested movie backfill");
@@ -108,11 +108,11 @@ function movieSync(db: Database, jobs: JobStore, providers: Providers, turn: Tur
   return { dependencies, input };
 }
 
-function tvSyncCommands(db: Database, jobs: JobStore) {
-  const guard = jobs.writeFence(db);
+function tvSyncCommands(db: Database, repository: LibraryStore) {
+  const guard = repository.writeFence(db);
   const config = settings(db, guard), tv = series(db, guard);
   return {
-    requests: seerrRequests(db, jobs), ...methods(jobs, "admit"),
+    requests: seerrRequests(db, repository), ...methods(repository, "admit"),
     ...methods(config, "getJsonState", "setJsonState"),
     tv: methods(tv, "entryByKey", "entry", "target", "requests", "requestById", "requestedEpisodes", "missingEpisodes",
       "recordSelection", "requestNativeSelection", "origins", "missingArtwork", "updateArtwork"),
@@ -288,7 +288,7 @@ function tvBridge(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_s
 }
 
 function tvSync(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_sync">) {
-  const input = tvSyncPayloadSchema.parse(JSON.parse(turn.job.payload_json ?? "{}"));
+  const input = tvSyncPayloadSchema.parse(JSON.parse(turn.input_json ?? "{}"));
   const settings = providers.getSettings();
   const dependencies: TvSync = { log: message => log(providers, message) };
   if (!input.backfillRequestIds) {
@@ -301,7 +301,7 @@ function tvSync(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_syn
 
 export function bindings(db: Database, providers: Providers) {
   return [
-    bind("movie_dual_write_sync", syncSeerrRequests, (turn, jobs) => movieSync(db, jobs, providers, turn)),
-    bind("tv_sync", syncTvRequests, (turn, jobs) => tvSync(tvSyncCommands(db, jobs), providers, turn)),
+    bind("movie_dual_write_sync", syncSeerrRequests, (turn, repository) => movieSync(db, repository, providers, turn)),
+    bind("tv_sync", syncTvRequests, (turn, repository) => tvSync(tvSyncCommands(db, repository), providers, turn)),
   ] as const;
 }

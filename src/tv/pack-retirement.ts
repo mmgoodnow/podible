@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { StorageRoots } from "../media/managed-roots";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { TvRepo } from "./repo";
 import type { RetentionRepo } from "../media/retention-repo";
 import type { CrossSeedRepo } from "../media/cross-seed-state";
@@ -44,7 +44,7 @@ export function packPlayback(plex: Plex) {
   };
 }
 export type PackStorage = StorageRoots & { tv: { plexViewPath: string }; playback: ReturnType<typeof packPlayback> };
-type PackInventory = Parameters<typeof idleTorrentUseRevision>[0] & Pick<JobStore, "getJobStatus"> & {
+type PackInventory = Parameters<typeof idleTorrentUseRevision>[0] & Pick<LibraryStore, "getJobStatus"> & {
   tv: Pick<TvRepo, "packRetirementNomination" | "target" | "publicationAcquisitionId" | "requestById" |
     "wantedEpisodeIds" | "entry" | "activeEpisodes" | "version" | "acquisition" | "downloadBindings" | "versionDownloads">;
   retention: Pick<RetentionRepo, "get">;

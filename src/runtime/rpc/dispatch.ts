@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { familyIdentity } from "@podible/application/formats";
 import { requireCatalogHost } from "../family-host";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { identity } from "../persistence/accounts";
-import { startJobs } from "../persistence/jobs";
+import { openLibraryStore } from "../persistence/operations";
 import { currentProfile } from "../../application/profile";
 import type { SessionWithUserRow } from "../../app-types";
 import { resolveSessionFromRequest } from "../../auth";
@@ -60,7 +60,7 @@ const help = Object.freeze(Object.keys(jsonMethods).sort().map(name => {
   return Object.freeze({ name, auth, readOnly, description: summary });
 }));
 
-function registry(db: Database, jobs: JobStore, services: RpcServices, providers: RpcProviders) {
+function registry(db: Database, jobs: LibraryStore, services: RpcServices, providers: RpcProviders) {
   const { bookTorrentClient, itemServices, movieServices, startTime } = services;
   const bindings = [
     ...auth(db, jobs, help),
@@ -135,7 +135,7 @@ function actorFor(request: Request, session: SessionWithUserRow | null): Dispatc
 
 // HTTP shares its already-started job lifecycle. Standalone RPC starts one here.
 export function createRpcDispatcher(db: Database, services: RpcServices, providers: RpcProviders = {},
-  started = startJobs(db)): RpcDispatcher {
+  started = openLibraryStore(db)): RpcDispatcher {
   requireCatalogHost(services.itemServices);
   const jobs = services.itemServices ? started.forFamilies([...services.itemServices.registrations.map(familyIdentity),
     ...services.itemServices.lifecycle?.map(entry => entry.identity) ?? []]) : started;

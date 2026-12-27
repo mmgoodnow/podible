@@ -20,7 +20,7 @@ async function fixture() {
 for (const nested of [false, true]) test(`cancel/retry reserve the WAL writer before reading job state${nested ? " inside an outer repo transaction" : ""}`, async () => {
   const f = await fixture();
   try {
-    const job = f.repo.jobs.createJob({ type: "metadata_hydration" });
+    const job = f.repo.jobs.schedule({ type: "metadata_hydration" });
     const original = f.repo.jobs.getJob.bind(f.repo.jobs);
     let armed = false, blocked = 0;
     f.repo.jobs.getJob = id => {
@@ -38,11 +38,11 @@ for (const nested of [false, true]) test(`cancel/retry reserve the WAL writer be
     };
     const execute = (action: () => unknown) => nested ? f.repo.jobs.transaction(action) : action();
     armed = true;
-    execute(() => f.repo.jobs.markJobCancelled(job.id, "fixture cancellation"));
+    execute(() => f.repo.jobs.cancel(job.id));
     expect(blocked).toBe(1);
     expect(f.repo.jobs.getJobStatus(job.id) === "cancelled").toBe(true);
     armed = true;
-    execute(() => f.repo.jobs.retryJob(job.id));
+    execute(() => f.repo.jobs.retry(job.id));
     expect(blocked).toBe(2);
     expect(f.repo.jobs.jobExecutionGeneration(job.id)).toBe(1);
     expect(f.repo.jobs.pendingJobs().some(command => command.id === job.id)).toBe(true);
@@ -55,18 +55,18 @@ for (const nested of [false, true]) test(`cancel/retry reserve the WAL writer be
 test("immediate command transactions retain beforeWrite fencing and nested rollback semantics", async () => {
   const f = await fixture();
   try {
-    const job = f.repo.jobs.createJob({ type: "metadata_hydration" });
+    const job = f.repo.jobs.schedule({ type: "metadata_hydration" });
     const before = f.repo.jobs.pendingJobs();
     expect(() => f.repo.jobs.transaction(() => {
-      f.repo.jobs.markJobCancelled(job.id);
-      f.repo.jobs.retryJob(job.id);
+      f.repo.jobs.cancel(job.id);
+      f.repo.jobs.retry(job.id);
       throw new Error("rollback outer operation");
     })).toThrow("rollback outer operation");
     expect(f.repo.jobs.jobExecutionGeneration(job.id)).toBe(0);
     expect(f.repo.jobs.pendingJobs()).toEqual(before);
     f.repo.jobs.transaction(() => {
       expect(() => f.repo.jobs.transaction(() => {
-        f.repo.jobs.markJobCancelled(job.id);
+        f.repo.jobs.cancel(job.id);
         throw new Error("rollback savepoint");
       })).toThrow("rollback savepoint");
       expect(f.repo.jobs.getJobStatus(job.id) === "cancelled").toBe(false);
@@ -74,7 +74,7 @@ test("immediate command transactions retain beforeWrite fencing and nested rollb
     });
     expect(f.repo.settings.getJsonState<boolean>("outer-continues")).toBe(true);
     const fenced = testStores(f.db, () => { throw new Error("execution ownership lost"); });
-    expect(() => fenced.jobs.markJobCancelled(job.id)).toThrow("execution ownership lost");
+    expect(() => fenced.jobs.cancel(job.id)).toThrow("execution ownership lost");
     expect(f.repo.jobs.pendingJobs()).toEqual(before);
     f.writer.query("INSERT INTO app_state(key,value_json,updated_at) VALUES('after-fence','true','fixture')").run();
     expect(f.repo.settings.getJsonState<boolean>("after-fence")).toBe(true);

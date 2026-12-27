@@ -1,4 +1,4 @@
-import { forJobLockKeys, forStateWrite } from "../fixtures/inputs";
+import { forStateWrite } from "../fixtures/inputs";
 import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -10,7 +10,7 @@ import { testStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { testWorker, tickJob } from "../fixtures/native-worker";
-import { jobAdmissionBlocked } from "../../src/worker/locks";
+import { admissionKeys } from "../fixtures/job-admission";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 
 async function until(check: () => boolean | Promise<boolean>) {
@@ -50,32 +50,32 @@ test.each([false, true])(`reconciliation clears an abandoned publication; select
     if (selected) repo.tv.promotePublication(request.targetId, versionId, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
     expect(repo.tv.publicationAcquisitionId(request.targetId)).toBe(owner.id);
     expect(repo.tv.transaction(() => repo.tv.publicationRecovery(repo.tv.publications()[0]!))).toBe("wait");
-    repo.jobs.markJobCancelled(owner.job_id!);
+    repo.jobs.cancel(owner.job_id!);
     if (selected) {
-      const retry = repo.jobs.createJob({type:"tv_reconcile"});
+      const retry = repo.jobs.schedule({type:"tv_reconcile"});
       await tickJob({db: repo.db,getSettings:() => settings,tvServices:{
         ...fixture.services,search:async () => { throw new Error("Unexpected search"); },
         decider:() => { throw new Error("Unexpected agent"); },
         library:{scan:async () => {},verify:async () => {
-          expect(repo.jobs.retryJob(owner.job_id!).status).toBe("queued");
+          expect(repo.jobs.retry(owner.job_id!).status).toBe("queued");
           return true;
         }},
       }},retry.id);
       expect(repo.jobs.getJobStatus(retry.id)).toBe("succeeded");
       expect(repo.tv.publicationAcquisitionId(request.targetId)).toBe(owner.id);
       expect(repo.jobs.getJobStatus(owner.job_id!)).toBe("queued");
-      repo.jobs.markJobCancelled(owner.job_id!);
+      repo.jobs.cancel(owner.job_id!);
     }
     const contender = enqueue(request.episodeIds[1]!);
     runtime = await start();
     await runtime.reconcile();
-    expect(jobAdmissionBlocked(forJobLockKeys(repo), repo.jobs.getJob(contender.job_id!)!)).toBe(true);
-    const maintenance = repo.jobs.createJob({ type: "tv_reconcile" });
-    expect(jobAdmissionBlocked(forJobLockKeys(repo), maintenance)).toBe(false);
+    expect(admissionKeys(repo, contender.job_id!) === undefined).toBe(true);
+    const maintenance = repo.jobs.schedule({ type: "tv_reconcile" });
+    expect(admissionKeys(repo, maintenance.id) === undefined).toBe(false);
     await runtime.reconcile();
     await until(() => repo.jobs.getJobStatus(maintenance.id) === "succeeded");
     expect(repo.tv.publications()).toEqual([]);
-    expect(jobAdmissionBlocked(forJobLockKeys(repo),repo.jobs.getJob(contender.job_id!)!)).toBe(false);
+    expect(admissionKeys(repo, contender.job_id!) === undefined).toBe(false);
     expect(scans).toBeGreaterThan(0); expect(verifications).toBe(selected ? 1 : 0);
     expect(repo.tv.activeEpisodes(request.targetId)).toEqual(selected ? [{ episode_id: request.episodeIds[0]!, version_id: versionId }] : []);
     expect(await fs.readFile(path.join(roots.contentRoot, relativePath), "utf8")).toBe("episode");

@@ -20,13 +20,13 @@ const type = "full_library_refresh";
 export type LibraryRefreshStore = {
   transaction(work: () => Refresh): Refresh;
   listJobsByType(kind: typeof type): Observation[];
-  createJob(input: { type: typeof type; idempotencyKey: string; maxAttempts: number }): { id: number };
+  schedule(input: { type: typeof type; idempotencyKey: string; maxAttempts: number }): { id: number };
 };
 
 export function bindLibraryRefresh(store: LibraryRefreshStore): RefreshAccess {
   return {
     transaction: work => store.transaction(work),
     history: () => store.listJobsByType(type).map(({ id, status }) => ({ id, status })),
-    enqueue: (idempotencyKey, maxAttempts) => store.createJob({ type, idempotencyKey, maxAttempts }).id,
+    enqueue: (idempotencyKey, maxAttempts) => store.schedule({ type, idempotencyKey, maxAttempts }).id,
   };
 }

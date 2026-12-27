@@ -5,7 +5,7 @@ import { LifecycleStore } from "@podible/lifecycle/store";
 import { fixture } from "../fixtures/pressure";
 import { bindSchedule } from "../../src/worker";
 import { scheduleTick } from "../../src/application/periodic";
-import { JOB_TYPES, type JobName } from "../../src/job-types";
+import { serviceKinds, type ServiceKind } from "../../src/service-operations";
 import { calls, presentFeed, sourceRow, type Offering } from "./lifecycle-client";
 import { scenario } from "./lifecycle-library";
 import { worker } from "./lifecycle-probes";
@@ -212,7 +212,7 @@ for (const higher of [false, true]) test(higher ?
   const entry = app.tv.entry();
   entry.episodes.find(ep => ep.numbering.some(n=>n.episode===3))!.airDate = "2020-01-03";
   await writeFile(join(f.root,"tv-catalog.json"), JSON.stringify(entry));
-  const next = new Map<JobName,number>(JOB_TYPES.map(type => [type,Number.MAX_SAFE_INTEGER]));
+  const next = new Map<ServiceKind,number>(serviceKinds.map(type => [type,Number.MAX_SAFE_INTEGER]));
   next.delete("tv_sync");
   scheduleTick(bindSchedule(f.db)(f.settings,false), next, Date.now());
   await app.run();
@@ -410,7 +410,7 @@ test("An episode added to the catalog after consolidation starts from its own RS
     numbering:[{scheme:"tvdb:aired",season:1,episode:4,absolute:null,source:"verified-catalog"}]});
   await writeFile(join(f.root, "tv-catalog.json"), JSON.stringify(entry));
   // Only the native catalog timer fires. The viewer makes no second request.
-  const next = new Map<JobName,number>(JOB_TYPES.map(type => [type,Number.MAX_SAFE_INTEGER]));
+  const next = new Map<ServiceKind,number>(serviceKinds.map(type => [type,Number.MAX_SAFE_INTEGER]));
   next.delete("tv_sync");
   const searches = app.count("search");
   scheduleTick(bindSchedule(f.db)(f.settings,false), next, Date.now());

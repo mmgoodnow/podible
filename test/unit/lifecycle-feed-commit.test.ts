@@ -17,7 +17,7 @@ import { testStores } from "../fixtures/stores";
 function application(db: ReturnType<typeof openDatabase>) {
   const repo = testStores(db);
   const id = repo.catalog.createBook({title:"Atlas",author:"Taylor"}).id;
-  const source = repo.jobs.createJob({ type:"book_feed_match", payload:{releaseIds:[1]} });
+  const source = repo.jobs.schedule({ type:"book_feed_match", payload:{releaseIds:[1]} });
   const item = "ebook:" + id, work = "book:" + id;
   const { catalog, format } = projectCatalog(db, work, "ebook", [item]);
   const registration = registrationFor(format);
@@ -140,7 +140,7 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
     title:"Orchard S01E0"+index+" 1080p", mediaType:"tv" as const, provider:"test", sizeBytes:100,
     url:"https://index.invalid/"+index, guid:String(index), infoHash:null, seeders:1, leechers:0, raw:{},
   })),at);
-  const source = repo.jobs.createJob({type:"tv_feed_match",payload:{releaseIds:ids}});
+  const source = repo.jobs.schedule({type:"tv_feed_match",payload:{releaseIds:ids}});
   const route = db.transaction(()=>routeFeed(db,repo.jobs,registrationFor,source.id,ids));
   expect(route()).toBe(false);
   const acquisitions = () => db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions ORDER BY id").all();

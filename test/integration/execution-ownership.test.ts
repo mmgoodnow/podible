@@ -8,42 +8,64 @@ import os from "node:os";
 import path from "node:path";
 import { defaultSettings } from "@podible/application/settings";
 import { testWorker } from "../fixtures/native-worker";
-import { notifyJobFailure } from "../../src/worker/failure";
+import { deliverNextNotification } from "../../src/notifications/delivery";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { LibraryStore } from "../../src/db/library-store";
+import { LostLease } from "../../src/runtime/lease";
+import { importRouter } from "../../src/rpc/import-router";
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 
-test("job handoffs and manifestations have stable retry identities", () => {
+test("direct operations and manifestations have stable retry identities", () => {
   const db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
-  const makeJob = () => repo.jobs.createJob({ type: "import", bookId: book.id, idempotencyKey: "download:1:import" });
-  expect(makeJob().id).toBe(makeJob().id);
+  const schedule = () => repo.jobs.schedule({ type: "cover_generation", bookId: book.id, idempotencyKey: "cover:" + book.id });
+  expect(schedule().id).toBe(schedule().id);
   const makeManifestation = () => repo.assets.ensureManifestation("acquire:1:audio:0", { bookId: book.id, kind: "audio" });
   expect(makeManifestation().id).toBe(makeManifestation().id);
   expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
   db.close();
 });
 
-test("superseded execution cannot publish or complete after cancellation", () => {
-  const db = new Database(":memory:");
+test("a cancelled writer stays fenced after the same operation is retried", async () => {
+  using db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
-  const job = repo.jobs.createJob({ type: "acquire", bookId: book.id });
-  const first = repo.jobs.getJobExecution(job.id)!;
-  const fenced = storesForJobs(repo.db, repo.jobs.guarded(() => {
-    if (repo.jobs.getJobExecution(job.id)?.run_id !== first.run_id || repo.jobs.getJobStatus(job.id) === "cancelled") {
-      throw new Error("Execution lost ownership");
-    }
-  }));
-  repo.jobs.markJobCancelled(job.id);
-  repo.jobs.retryJob(job.id);
-  expect(() => fenced.assets.addManifestation({ bookId: book.id, kind: "audio" })).toThrow("lost ownership");
-  expect(() => fenced.jobs.createJob({ type: "import" })).toThrow("lost ownership");
-  expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
-  repo.jobs.markJobCancelled(job.id);
-  expect(repo.jobs.getJobStatus(job.id) === "cancelled").toBe(true);
-  expect(repo.operations.get(first.run_id)?.status).toBe("cancelled");
-  db.close();
+  const receipt = repo.jobs.schedule({ type: "metadata_hydration" });
+  const id = repo.jobs.getJobExecution(receipt.id)!.run_id;
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  using scopes = spyOn(LibraryStore.prototype, "guarded");
+  using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
+    entered.resolve();
+    await release.promise;
+    return {};
+  });
+  const tick = operationDispatcher({ db, getSettings: () => repo.settings.ensureSettings(), onLog() {} });
+  const pending = tick();
+  try {
+    await Promise.race([entered.promise, pending.then(() => { throw Error("Hydration did not start"); })]);
+    const scoped = scopes.mock.results[0]!.value;
+    if (!(scoped instanceof LibraryStore)) throw Error("Missing scoped writer");
+    const fenced = storesForJobs(db, scoped);
+    const first = repo.operations.get(id)!.lease;
+    expect(first).toBeString();
+    repo.jobs.cancel(receipt.id);
+    repo.jobs.retry(receipt.id);
+    expect(repo.operations.get(id)).toMatchObject({ status: "ready", lease: null });
+    expect(() => fenced.assets.addManifestation({ bookId: book.id, kind: "audio" })).toThrow(LostLease);
+    expect(() => fenced.jobs.schedule({ type: "cover_generation" })).toThrow(LostLease);
+    expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
+    expect(await tick()).toBe(false);
+  } finally {
+    release.resolve();
+    await expect(pending).rejects.toThrow(LostLease);
+  }
+  expect(repo.operations.get(id)).toMatchObject({ status: "ready", failures: 0 });
+  expect(await tick()).toBe(true);
+  expect(repo.operations.get(id)).toMatchObject({ status: "done", lease: null });
+  expect(lookup).toHaveBeenCalledTimes(2);
 });
 
 test("durable import respects the filesystem-refresh lane", async () => {
@@ -55,16 +77,12 @@ test("durable import respects the filesystem-refresh lane", async () => {
   const book = repo.catalog.createBook({ title: "Lane fixture", author: "Test" });
   const source = path.join(root, "source.pdf");
   await writeFile(source, "%PDF-fixture");
-  const release = repo.bookReleases.create({
-    bookId: book.id,
-    mediaType: "ebook",
-    provider: "fixture",
-    title: book.title,
-    infoHash: "b".repeat(40),
-    url: "https://unused.invalid",
-    status: "downloaded"
-  });
-  const job = repo.jobs.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { basePath: source } });
+  const rpc = rpcContext(repo, rpcToken(repo, "admin"));
+  const { jobId, release } = await rpc.execute(importRouter.routes.manual,
+    { bookId: book.id, mediaType: "ebook", path: source }, "import.manual");
+  const job = repo.jobs.getJob(jobId)!;
+  expect(job.type).toBe("local_files");
+  expect(job.release_id).toBe(release.id);
   const activeLocks = new Set(["*"]);
   const runtime = await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), activeLocks, onLog: () => {} });
   try {
@@ -89,10 +107,13 @@ test("failure notifications cannot mutate authoritative execution status or atte
   const db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
-  const job = repo.jobs.createJob({ type: "metadata_hydration", payload: {}, maxAttempts: 1 });
+  const job = repo.jobs.schedule({ type: "metadata_hydration", payload: {}, maxAttempts: 1 });
   repo.catalog.createBook({ title: "Notification", author: "Fixture" });
   using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockRejectedValue(new Error("original failure"));
-  const ctx = { book: () => null, send: async () => ({ delivered: false }), onLog() {} };
+  const settings = repo.settings.ensureSettings();
+  settings.notifications.delivery = "live";
+  settings.notifications.pushover = { enabled: true, lifecycleEnabled: true, apiToken: "fixture", userKey: "fixture" };
+  repo.settings.updateSettings(settings);
   const runtime = await testWorker({ db: repo.db, getSettings: () => defaultSettings(), onLog() {} });
   try {
     await runtime.reconcile();
@@ -101,8 +122,14 @@ test("failure notifications cannot mutate authoritative execution status or atte
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(repo.operations.get(id)?.status).toBe("failed");
     const original = repo.jobs.getJob(job.id);
-    await notifyJobFailure(ctx, job, new Error("old failure"));
-    await notifyJobFailure(ctx, job, new Error("duplicate failure"));
+    const outbox = repo.notifications.delivery;
+    const failure = { title: "Failed", message: original!.error! };
+    const now = new Date().toISOString();
+    outbox.enqueue(id, failure, [], now);
+    outbox.enqueue(id, failure, [], now);
+    const transport = { fetcher: async () => new Response(null, { status: 401 }) };
+    expect(await deliverNextNotification(outbox, transport)).toMatchObject({ state: "failed", reason: "http_401" });
+    expect(await deliverNextNotification(outbox, transport)).toBeNull();
     expect(repo.jobs.getJob(job.id)).toEqual(original);
     expect(original?.attempt_count).toBe(1);
     expect(original?.status).toBe("failed");

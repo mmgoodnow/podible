@@ -1,7 +1,7 @@
 import { stateReads } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { retention, tvRetention } from "../persistence/lifecycle";
 import { tv } from "../persistence/video";
 import { auditSeason, evictSeason, previewSeasons } from "../../application/tv-retention";
@@ -9,10 +9,10 @@ import { TvRetentionService, type TvRetentionAdapters } from "../../media/tv-ret
 import { tvRetentionRouter } from "../../rpc/tv-retention-router";
 import { bind } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore, adapters: TvRetentionAdapters = {}) {
+export function bindings(db: Database, jobs: LibraryStore, adapters: TvRetentionAdapters = {}) {
   const service = new TvRetentionService({
     ...stateReads(db),
-    createJob: jobs.createJob.bind(jobs),
+    schedule: jobs.schedule.bind(jobs),
     tvRetention: methods(tvRetention(db, jobs.writeFence(db)), "inventory", "selected", "eviction", "queue", "demandChanged", "assert",
         "withFence", "restoreSelection"),
     tv: methods(tv(db), "target", "publicationViewRows"),

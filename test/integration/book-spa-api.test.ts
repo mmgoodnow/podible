@@ -413,7 +413,7 @@ test("manifestation diagnostics preserve the admin tree and bound curation debug
 test("a sleeping acquisition exposes its next attempt instead of looking stuck or offering duplicate work", async () => {
   const data = await createBookSpaData();
   try {
-    const job = data.repo.jobs.createJob({ type: "acquire", bookId: data.book.id });
+    const job = data.repo.jobs.schedule({ type: "acquire", bookId: data.book.id });
     const nextRunAt = new Date(Date.now() + 60_000).toISOString();
     setJob(data.repo.jobs, job.id, {status: "queued", attempt_count: 1, next_run_at: nextRunAt});
     const client = appRouter.createCaller(rpcContext(data.repo, "book-spa-reader"));
@@ -424,7 +424,7 @@ test("a sleeping acquisition exposes its next attempt instead of looking stuck o
     expect(activity.jobs[0]?.message).toContain(
       "No need to start another acquisition",
     );
-    for (let i = 0; i < 13; i++) data.repo.jobs.createJob({ type: "import", bookId: data.book.id });
+    for (let i = 0; i < 13; i++) data.repo.jobs.schedule({ type: "import", bookId: data.book.id });
     const busyActivity = await client.book.activity({ bookId: data.book.id });
     expect(busyActivity.jobs).toHaveLength(12);
     expect(busyActivity.jobs.some((entry) => entry.state === "scheduled")).toBe(false);

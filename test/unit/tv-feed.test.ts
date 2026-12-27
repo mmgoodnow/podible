@@ -51,7 +51,7 @@ function setup() {
   repo.releaseInbox.ensureFeed(feedId, "Shared TV provider", "tv", new Date().toISOString());
   const ingest = (...results: SearchResult<IndexerMedia>[]) => repo.releaseInbox.ingest(feedId, results, new Date().toISOString());
   const ids = ingest(release("one"), release("two"));
-  const job = (releaseIds = ids) => repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds }, maxAttempts: 3 });
+  const job = (releaseIds = ids) => repo.jobs.schedule({ type: "tv_feed_match", payload: { releaseIds }, maxAttempts: 3 });
   const ctx: FeedHost = { db: repo.db, getSettings: () => settings };
   const matches: TvFeedMatcher = async ({ targets, offers }) => targets.map(t => ({
     targetId: t.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Plausible native numbering or partial pack; verify downstream",
@@ -548,7 +548,7 @@ test("invalid/cross-domain inbox batches fail before semantic routing", () => fi
   const matcher: TvFeedMatcher = async () => { calls++; return []; };
   await expect(feedTask(f.ctx, f.job([999999]), matcher)).rejects.toThrow("missing");
   await expect(feedTask(f.ctx, f.job([...f.ids, ...movieIds]), matcher)).rejects.toThrow("Not a TV feed");
-  await expect(feedTask(f.ctx, f.repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds: f.ids, offers: [] } }), matcher)).rejects.toThrow();
+  await expect(feedTask(f.ctx, f.repo.jobs.schedule({ type: "tv_feed_match", payload: { releaseIds: f.ids, offers: [] } }), matcher)).rejects.toThrow();
   await expect(feedTask(f.ctx, f.job(Array.from({ length: 101 }, () => f.ids[0]!)), matcher)).rejects.toThrow();
   expect(calls).toBe(0);
 }));

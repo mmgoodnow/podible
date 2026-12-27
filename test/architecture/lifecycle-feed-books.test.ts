@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { INDEXER_FEED_INTERVAL_MS } from "@podible/application/providers";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { scheduleTick } from "../../src/application/periodic";
-import { JOB_TYPES, type JobName } from "../../src/job-types";
+import { serviceKinds, type ServiceKind } from "../../src/service-operations";
 import * as openLibrary from "../../src/library/openlibrary";
 import { bindSchedule } from "../../src/worker";
 import { fixture } from "../fixtures/pressure";
@@ -82,7 +82,7 @@ async function recording(name: string, exercise: (control: {
     // Only the normal feed poll is due. Supply the scheduler with successive
     // deadlines, keeping the acquisition's separate retry timer in the future.
     const schedule = bindSchedule(f.db)(f.settings,false);
-    const next = new Map<JobName,number>(JOB_TYPES.map(type=>[type,Number.MAX_SAFE_INTEGER]));
+    const next = new Map<ServiceKind,number>(serviceKinds.map(type=>[type,Number.MAX_SAFE_INTEGER]));
     next.delete("indexer_feed_sync");
     let now = Date.now();
     const offered = [...first];

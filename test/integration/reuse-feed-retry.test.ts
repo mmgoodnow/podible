@@ -51,7 +51,7 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
   repo.releaseInbox.ensureFeed("fixture", "Fixture", media, now);
   const releaseIds = repo.releaseInbox.ingest("fixture", [{ title: book.title, provider: "Fixture", mediaType: media,
     guid: "candidate", url: "https://fixture.invalid/book", infoHash: null, sizeBytes: 8, seeders: 1, leechers: 0, raw: {} }], now);
-  const job = repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds }, maxAttempts: 3 });
+  const job = repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds }, maxAttempts: 3 });
   const ctx: FeedHost = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {}, bookFeedMatcher: async ({ targets }) => {
     beforeMatch();
     return targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: [0], reason: "Same work" }));
@@ -124,7 +124,7 @@ for (const change of ["url", "release", "catalog"] as const) test(`shared negati
     const settings = f.repo.settings.ensureSettings();
     settings.agents.apiKey = "fixture";
     f.repo.settings.updateSettings(settings);
-    const job = f.repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds: f.releaseIds, shareIdentity: 1 } });
+    const job = f.repo.jobs.schedule({ type: "book_feed_match", payload: { releaseIds: f.releaseIds, shareIdentity: 1 } });
     let attempts = 0;
     f.ctx.bookFeedMatcher = async () => {
       if (++attempts === 1) throw unavailable();
@@ -262,7 +262,7 @@ test.each(["movie", "tv", "ebook"] as const)("a retry reuses %s identity but che
       new Date().toISOString());
     f.db.exec("DROP TRIGGER interrupt_reuse");
     expect(f.repo.jobs.getJobStatus(f.job.id)).toBe("failed");
-    f.repo.jobs.retryJob(f.job.id);
+    f.repo.jobs.retry(f.job.id);
     f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, id]);
     await operationDispatcher(f.ctx)();
     expect(f.repo.jobs.getJobStatus(f.job.id)).toBe("succeeded");

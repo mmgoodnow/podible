@@ -1,5 +1,4 @@
 import { forStateWrite } from "./inputs";
-import { seedJob, setJob } from "../fixtures/jobs";
 import { expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -53,9 +52,12 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
   }
   const location = { rootId: "movies", relativePath: path.relative(path.join(root, "downloads"), await fs.realpath(layout.dataPath)) };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope: { media: "movie", targetId: request.targetId }, releaseId: 1 });
-  const job = seedJob(repo.jobs, { type: "torrent_reuse", status: "succeeded", payload: { operationId: command.operationId } });
+  const run = "reuse:" + command.operationId;
+  repo.operations.enqueue(run,"reuse","run",{operationId:command.operationId});
+  const id = db.query<{receipt:number}, [string]>("SELECT receipt FROM operations WHERE id=?").get(run)!.receipt;
+  db.run("UPDATE operations SET status='done' WHERE id=?", [run]);
   const ref = { clientId, nativeId: hash };
-  const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: new Date().toISOString() };
+  const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: id, createdAt: new Date().toISOString() };
   repo.crossSeed.saveReceipt(receipt);
   const record = repo.reuse.reserveReuseTorrent(ref, location, "fixture", command.scope, command.operationId);
   db.transaction(() => {
@@ -88,7 +90,7 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
     runtime ??= await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {},
       stewardshipAdapters: { connection: null, retirement: { daemon: null }, optimistic: { client: () => client } },
     });
-    const next = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 }); await runtime.reconcile();
+    const next = repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 }); await runtime.reconcile();
     const end = Date.now() + 5000;
     while (!["succeeded", "failed"].includes(repo.jobs.getJobStatus(next.id) ?? "")) {
       if (Date.now() > end) throw new Error("Monitor runtime timed out"); await Bun.sleep(10);
@@ -96,12 +98,12 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
     if (pending) expect(repo.operations.get(pending)).toEqual(before);
     expect(repo.jobs.getJob(next.id)?.error).toBeNull(); expect(repo.jobs.getJobStatus(next.id)).toBe("succeeded");
   };
-  return { root, source, bytes, command, ref, location, plan, job, record, client, collect,
+  return { root, source, bytes, command, ref, location, plan, record, client, collect,
     get repo() { return repo; }, get db() { return db; }, counts: () => ({ removals, stops }),
     tracker: () => { tracker = true; }, loseAck: () => { lostAck = true; },
     inFlight: () => {
-      inFlightJobId = job.id;
-      setJob(repo.jobs,job.id,{status:"queued",attempt_count:0,next_run_at:new Date(Date.now()+3600000).toISOString()});
+      inFlightJobId = id;
+      db.run("UPDATE operations SET status='ready',due_ms=? WHERE id=?", [Date.now()+3600000,run]);
     },
     restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = testStores(db); },
     close: async () => { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };

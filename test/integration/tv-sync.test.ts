@@ -84,12 +84,12 @@ async function setup() {
   const context = { get db() { return repo.db; }, getSettings: () => repo.settings.ensureSettings(), onLog() {}, tvSyncServices: services };
   const instance = seerrInstance(settings.movies.seerr.url), feedKey = tvSeerrFeedKey(instance);
   const sync = async (payload: Record<string, unknown> = {}) => {
-    const job = repo.jobs.createJob({ type: "tv_sync", payload, maxAttempts: 1 });
+    const job = repo.jobs.schedule({ type: "tv_sync", payload, maxAttempts: 1 });
     await dispatchSync(db, context, job.id);
     return job;
   };
-  const nativeOutbox = () => db.query(`SELECT c.job_id FROM job_executions c JOIN jobs j ON j.id=c.job_id
-    WHERE j.type='tv_acquire' ORDER BY c.job_id`).all();
+  const nativeOutbox = () => db.query(`SELECT c.receipt AS job_id FROM operations c
+    WHERE c.kind='acquisition' AND c.id LIKE 'acquisition:tv:%' ORDER BY c.receipt`).all();
   const count = (table: string) => (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   return {
     root, records, calls, services, context, instance, feedKey, sync, count, nativeOutbox,
@@ -476,7 +476,7 @@ test.each(["identity", "refs", "configuration", "cancelled"] as const)("artwork 
       if (change === "identity") s.db.query("UPDATE tv_entries SET metadata_json=json_set(metadata_json,'$.tmdbId',999) WHERE id=?").run(entry.id);
       if (change === "refs") s.db.query("UPDATE tv_entry_refs SET external_id='8' WHERE provider='sonarr'").run();
       if (change === "configuration") { settings.tv.sonarrApiKey = "rotated"; s.repo.settings.updateSettings(settings); }
-      if (change === "cancelled") s.repo.jobs.markJobCancelled(s.repo.jobs.listJobsByType("tv_sync")[0]!.id);
+      if (change === "cancelled") s.repo.jobs.cancel(s.repo.jobs.listJobsByType("tv_sync")[0]!.id);
       return Response.json({ id: 7, tvdbId: entry.tvdbId, tmdbId: entry.tmdbId, title: "Known", seriesType: "standard",
         images: [{ coverType: "poster", remoteUrl: "https://artworks.thetvdb.com/banners/posters/p.jpg" }] });
     });
@@ -576,8 +576,8 @@ test("a second anime fanout outbox failure rolls back both origins, memberships,
     await s.sync();
     const before = s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey);
     s.records.set(101, sourceRequest(101, { seasons: [{ seasonNumber: 1, status: 2 }, { seasonNumber: 2, status: 2 }] }));
-    s.db.exec(`CREATE TRIGGER fail_tv_outbox BEFORE INSERT ON job_executions
-      WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
+    s.db.exec(`CREATE TRIGGER fail_tv_outbox BEFORE INSERT ON operations
+      WHEN NEW.kind='acquisition' AND NEW.id LIKE 'acquisition:tv:%'
         AND (SELECT COUNT(*) FROM lifecycle_acquisitions)=2
       BEGIN SELECT RAISE(ABORT,'injected second TV outbox failure'); END`);
     await expect(s.sync()).rejects.toThrow("second TV outbox failure");
@@ -618,7 +618,7 @@ test("SQLite retries a failed durable TV cursor after crosswalk/fanout without r
       BEGIN SELECT RAISE(ABORT,'injected TV cursor failure'); END`);
     s.db.exec(`CREATE TRIGGER fail_tv_crosswalk_import BEFORE INSERT ON tv_request_origins
       BEGIN SELECT RAISE(ABORT,'injected crosswalk import failure'); END`);
-    const job = s.repo.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+    const job = s.repo.jobs.schedule({ type: "tv_sync", maxAttempts: 1 });
 
     runtime = await testWorker(s.context);
     const until = async (status: "failed" | "succeeded", errorIncludes?: string) => {
@@ -637,7 +637,7 @@ test("SQLite retries a failed durable TV cursor after crosswalk/fanout without r
     s.db.exec("DROP TRIGGER fail_tv_crosswalk_import");
     await runtime.stop(); runtime = undefined;
     s.reopen();
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     runtime = await testWorker(s.context);
     await until("failed");
     expect(s.repo.jobs.getJob(job.id)?.error).toBe("tv_sync-failed");
@@ -649,7 +649,7 @@ test("SQLite retries a failed durable TV cursor after crosswalk/fanout without r
     s.db.exec("DROP TRIGGER fail_tv_cursor");
     await runtime.stop(); runtime = undefined;
     s.reopen();
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     runtime = await testWorker(s.context);
     await until("succeeded");
     expect(s.repo.jobs.getJobExecution(job.id)!.run_id).toBe(runId);

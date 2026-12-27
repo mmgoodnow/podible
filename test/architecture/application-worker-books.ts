@@ -264,7 +264,7 @@ async function publish(sweep: Sweep, local: boolean) {
     url: local ? basePath : "https://fixture.invalid/" + secret, reason: local ? "manual" : "initial",
   });
   const payload = local ? { ...proof, localKey } : { basePath };
-  const { id } = repo.jobs.createJob({
+  const { id } = repo.jobs.schedule({
     type: "import", bookId, releaseId: release.id, payload: { ...payload, infoHash },
   });
   await sweep.run(f, {

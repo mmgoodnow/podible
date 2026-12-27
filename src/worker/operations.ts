@@ -1,4 +1,4 @@
-import { operations } from "../runtime/persistence/jobs";
+import { operations } from "../runtime/persistence/operations";
 import { observeTransfers } from "./metrics-operation";
 import { exclusivePending } from "./operation-admission";
 

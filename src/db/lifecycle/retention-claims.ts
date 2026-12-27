@@ -1,7 +1,6 @@
 import { typedGet, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import type { RetentionClaims } from "@podible/engine/retention";
-import { executionJoin, liveExecution } from "../execution-link";
 
 // The catalog defines the removal boundary. The same check runs in the
 // preview snapshot and inside the transaction fencing each destructive step.
@@ -19,32 +18,32 @@ export function retentionClaims(db: Database, scope: { movie: number } | { serie
       SELECT acquisition_id AS id FROM lifecycle_acquisition_items WHERE reserved=1 AND item_id IN items
       UNION SELECT ${kind + ":"} || id FROM ${sql.table(kind + "_attempt_keys")} WHERE target_id IN targets
     ),
-    attempts AS (
-      SELECT k.id,a.finished_at,j.id AS job_id FROM owners k
-      LEFT JOIN lifecycle_acquisitions a USING(id)
-      LEFT JOIN jobs j ON j.acquisition_id=k.id
-    ),
     pending AS (
       SELECT 1 FROM lifecycle_publications WHERE item_id IN items AND status='staged'
       UNION ALL SELECT 1 FROM lifecycle_publication_intents WHERE scope IN (SELECT ${kind + ":"} || id FROM targets)
     )`;
 
-  // A failed job can leave an attempt open for retry. The execution, not
-  // the attempt timestamp, decides whether a linked job can still write.
-  // Unowned open attempts and broken execution links fail closed.
-  const live = liveExecution(db);
+  // A historical receipt can coexist with a direct acquisition, whose
+  // lease can outlive the attempt's finish time. Check both independently.
+  // Missing authority on an open attempt still blocks removal.
   const row = typedGet(db, sql<{ active: number; publishing: number; writer: number }>`
     WITH targets AS (${targets}), ${sources},
     conflicts AS (
-      SELECT DISTINCT a.id FROM attempts a LEFT JOIN jobs j ON j.id=a.job_id
-      ${sql.raw(executionJoin)}
-      WHERE CASE WHEN a.job_id IS NULL THEN a.finished_at IS NULL ELSE (${sql.raw(live)}) IS NOT 0 END
+      SELECT DISTINCT k.id FROM owners k
+      LEFT JOIN lifecycle_acquisitions a ON a.id=k.id
+      LEFT JOIN operation_receipts j ON j.acquisition_id=k.id
+      LEFT JOIN operations direct ON direct.id='acquisition:'||k.id
+      WHERE (j.id IS NULL AND direct.id IS NULL AND a.finished_at IS NULL)
+         OR j.status IN ('ready','running','waiting')
+         OR (direct.id IS NOT NULL AND (
+           direct.status IN ('ready','running','waiting') OR direct.kind IS NOT 'acquisition'
+           OR direct.stage IS NOT 'run' OR (direct.input_json->>'$.acquisitionId') IS NOT k.id))
       LIMIT 101
     )
     SELECT count(*) AS active, EXISTS(SELECT 1 FROM pending) AS publishing,
-      EXISTS(SELECT 1 FROM jobs j ${sql.raw(executionJoin)}
-        WHERE j.type IN ('full_library_refresh','reconcile','import',${kind + "_reconcile"})
-          AND (${sql.raw(live)}) IS NOT 0) AS writer FROM conflicts`)!;
+      EXISTS(SELECT 1 FROM operation_receipts j
+        WHERE j.type IN ('full_library_refresh','reconcile','import','local_files',${kind + "_reconcile"})
+          AND (j.status IN ('ready','running','waiting')) IS NOT 0) AS writer FROM conflicts`)!;
   if (row.active > 100) throw new Error("Retention acquisition conflicts exceed inspection budget");
   return { activeAcquisitions: row.active, publishing: !!row.publishing, libraryWriter: !!row.writer };
 }

@@ -1,14 +1,14 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { screenIssues as reports } from "../persistence/video";
 import { createIssue, diagnoseIssue, issueInbox, listMyIssues } from "../../application/issues";
 import { queueScreenIssueDiagnosis } from "../../issues/diagnosis-job";
 import { issuesRouter } from "../../rpc/issues-router";
 import { bind } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const screenIssues = reports(db, jobs.writeFence(db));
-  const queue = { createJob: jobs.createJob.bind(jobs) };
+  const queue = { schedule: jobs.schedule.bind(jobs) };
   const { routes } = issuesRouter;
   return [
     bind(routes.create, createIssue, ({ userId }) => ({

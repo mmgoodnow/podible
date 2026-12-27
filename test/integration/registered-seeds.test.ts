@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { utimes } from "node:fs/promises";
 import { formatJobs, libraryFormats } from "@podible/application/formats";
 import { seedJobPayload } from "@podible/application/reuse-command";
-import { JobStore } from "../../src/db/job-store";
+import { LibraryStore } from "../../src/db/library-store";
 import * as registry from "../../src/media/formats";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { workerInvoker } from "../../src/worker/invoker";
@@ -99,8 +99,8 @@ test("missing worker identity leaves a lost seed add pending until its own provi
     const wake = () => f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
     {
       using inspect = spyOn(client, "inspect");
-      const bind = JobStore.prototype.forFamilies;
-      using missing = spyOn(JobStore.prototype, "forFamilies").mockImplementation(function (this: JobStore, entries) {
+      const bind = LibraryStore.prototype.forFamilies;
+      using missing = spyOn(LibraryStore.prototype, "forFamilies").mockImplementation(function (this: LibraryStore, entries) {
         return bind.call(this, entries.filter(entry => entry.family !== "movie"));
       });
       wake();

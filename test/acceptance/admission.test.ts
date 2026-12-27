@@ -68,7 +68,7 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
     const books = Array.from({length:5},(_,i) => {
       const bookId = repo.catalog.createBook({title:"Volume "+i,author:"Example"}).id;
       // Bad identity must hit the retry limit, but only once storage recovers.
-      return repo.jobs.createJob({type:"acquire",bookId,payload:{bookId:bookId+1},maxAttempts:2});
+      return repo.jobs.schedule({type:"acquire",bookId,payload:{bookId:bookId+1},maxAttempts:2});
     });
     const probe = Promise.withResolvers<void>();
     const admit = operationDispatcher(context,{async observeDisk(){

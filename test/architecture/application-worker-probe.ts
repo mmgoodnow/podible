@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { types } from "node:util";
 import { openDatabase } from "../../src/db";
-import { metricsWork as work } from "../../src/db/operation-jobs";
+import { metricsWork as work } from "../../src/db/service-operations";
 import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
 import * as collector from "../../src/media/transfer-metrics-collect";
-import { JOB_TYPES, type JobName } from "../../src/job-types";
+import { serviceKinds, type ServiceKind } from "../../src/service-operations";
 import { testStores, type TestStores } from "../fixtures/stores";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { workerInvoker } from "../../src/worker/invoker";
@@ -54,7 +54,7 @@ export function fixture() {
 const hidden = [
   "db", "database", "sqlite", "stores", "sourceStore", "context", "ctx", "services", "host",
   "credentials", "password", "apiKey", "plexToken", "token", "getSettings", "updateSettings",
-  "getJsonState", "setJsonState", "createJob", "forExecution", "operations", "claim", "claimJob",
+  "getJsonState", "setJsonState", "schedule", "forExecution", "operations", "claim", "claimJob",
   "claimIndependent", "renew", "advanceJob", "activeLocks", "lease", "dispatch", "runJobOperation",
 ];
 
@@ -162,7 +162,7 @@ function controls(repo: TestStores) {
 }
 
 type Turn<D> = {
-  kind: JobName;
+  kind: ServiceKind;
   id: number;
   operation: (dependencies: D, ...args: never[]) => unknown;
   grants: object;
@@ -173,7 +173,7 @@ type Turn<D> = {
 };
 
 export function workerSweep(hostile: boolean) {
-  const visited = new Set<JobName>();
+  const visited = new Set<ServiceKind>();
   const check = inspector(hostile);
   let observed = false;
   return {
@@ -272,7 +272,7 @@ export function workerSweep(hostile: boolean) {
     },
     verify() {
       expect(observed, "Independent metrics clock was not exercised").toBe(true);
-      expect([...visited].sort()).toEqual([...JOB_TYPES].sort());
+      expect([...visited].sort()).toEqual([...serviceKinds].sort());
       expect([...baseline.jobs].sort()).toEqual([...visited].sort());
     },
   };

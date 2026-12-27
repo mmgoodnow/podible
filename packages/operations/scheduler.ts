@@ -4,6 +4,8 @@ export type Schedule<T> = {
   readonly binding: T;
   id: string;
   dueAt: number;
+  // Stable order among equally due peers, even when their IDs are random.
+  sequence?: number;
   running: boolean;
   priority: number;
   lane: number;
@@ -12,6 +14,11 @@ export type Schedule<T> = {
   // Null means that the registration cannot currently supply a grant.
   readonly resources: readonly string[] | null;
 };
+
+type Position = Pick<Schedule<unknown>, "sequence" | "id">;
+function comparePosition(a: Position, b: Position) {
+  return (a.sequence ?? 0) - (b.sequence ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
 
 type Reservation = Pick<Schedule<unknown>, "id" | "limits"> & { resources: readonly string[] };
 type Storage = {
@@ -32,7 +39,7 @@ const held = new WeakMap<Set<string>, Map<string, Reservation>>();
 
 export class Scheduler<T> {
   private readonly local: Map<string, Reservation>;
-  private readonly served = new Map<number, string>();
+  private readonly served = new Map<number, Position>();
   private readonly since = new Map<number, number>();
   private turn = 0;
   private cursor = -1;
@@ -56,12 +63,12 @@ export class Scheduler<T> {
       const { row, reservation } = selected;
       const binding = row.binding;
       const claim = this.store.start(row.id, this.store.now(), row.leaseMs);
-      return { claim, binding, reservation, priority: row.priority, lane: row.lane };
+      return { claim, binding, reservation, priority: row.priority, lane: row.lane, sequence: row.sequence };
     });
     if (!leased) return null;
     const { claim, reservation, priority, lane } = leased;
     this.cursor = lane;
-    this.served.set(lane, claim.id);
+    this.served.set(lane, { id: claim.id, sequence: leased.sequence });
     this.since.set(lane, ++this.turn);
     this.local.set(claim.id, reservation);
     for (const key of reservation.resources) this.locks.add(key);
@@ -118,11 +125,14 @@ export class Scheduler<T> {
     const age = (row: Schedule<T>) => this.turn - this.since.get(row.lane)!;
     const overdue = (row: Schedule<T>) => age(row) >= this.maxBypasses ? age(row) : 0;
     const afterCursor = (row: Schedule<T>) => Number(row.lane <= this.cursor);
-    const afterId = (row: Schedule<T>) => Number(row.id <= (this.served.get(row.lane) ?? ""));
+    const afterPeer = (row: Schedule<T>) => {
+      const last = this.served.get(row.lane);
+      return Number(!!last && comparePosition(row, last) <= 0);
+    };
     due.sort((a, b) => overdue(b) - overdue(a) || b.priority - a.priority ||
       Number(b.id === this.drain) - Number(a.id === this.drain) ||
       afterCursor(a) - afterCursor(b) || a.lane - b.lane || a.dueAt - b.dueAt ||
-      afterId(a) - afterId(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      afterPeer(a) - afterPeer(b) || comparePosition(a, b));
 
     this.drain = undefined;
     for (const row of due) {

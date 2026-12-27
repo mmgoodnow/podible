@@ -6,11 +6,10 @@ import { createOperationRuntime } from "../worker/operation-runtime";
 import { isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
 import { openDatabase } from "../db";
 import type { Database } from "bun:sqlite";
-import { workerJobs } from "../worker/job-connection";
+import { workerStore } from "../worker/connection";
 import { settings } from "./persistence/accounts";
 import { assets, catalog, chapters } from "./persistence/books";
 import { runWorker } from "../worker";
-import { downloadNetworkProbe } from "../worker/download-network";
 import { queueStaleMetadataHydration } from "../worker/metadata-hydration";
 import { queuePendingCurationJobs } from "../library/chapter-analysis";
 import type { BackgroundWorkerInput, BackgroundWorkerMessage } from "./background-protocol";
@@ -19,27 +18,27 @@ import { linkedFamilies } from "../media/formats";
 import { bindWorkerFamilies } from "./family-host";
 
 async function startupMaintenance(db: Database, stopping: () => boolean) {
-  const jobs = workerJobs(db);
-  const books = catalog(db, jobs);
+  const repository = workerStore(db);
+  const books = catalog(db, repository);
   if (stopping()) return;
   const hydration = queueStaleMetadataHydration({
     catalog: { listBooksWithStaleOpenLibraryMetadata: books.listBooksWithStaleOpenLibraryMetadata.bind(books) },
-    listJobsByType: jobs.listJobsByType.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    listJobsByType: repository.listJobsByType.bind(repository),
+    schedule: repository.schedule.bind(repository),
   });
-  if (hydration) console.log(`[metadata-hydration] job=${hydration.id} status=${hydration.status}`);
+  if (hydration) console.log(`[metadata-hydration] receipt=${hydration.id} status=${hydration.status}`);
   if (stopping()) return;
-  const files = assets(db, jobs), analysis = chapters(db);
+  const files = assets(db, repository), analysis = chapters(db);
   const count = await queuePendingCurationJobs({
     assets: { editions: files.editions.bind(files) },
     chapters: { booksNeedingCuration: analysis.booksNeedingCuration.bind(analysis) },
-    findQueuedOrRunningJobByManifestation: jobs.findQueuedOrRunningJobByManifestation.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    findQueuedOrRunningJobByManifestation: repository.findQueuedOrRunningJobByManifestation.bind(repository),
+    schedule: repository.schedule.bind(repository),
   });
   if (count) console.log(`[chapter-analysis] queued curation for ${count} already-transcribed book(s)`);
 }
 
-/** Local fixture hooks are functions loaded inside the worker, not serialized job executors. */
+/** Local fixture hooks are functions loaded inside the worker, not serialized executors. */
 export async function bootBackgroundWorker(options: {
   families?: typeof linkedFamilies;
   startupMaintenance?: boolean;
@@ -63,7 +62,7 @@ export async function bootBackgroundWorker(options: {
     const { families = linkedFamilies } = options;
     const host = bindWorkerFamilies(families);
     db = openDatabase(data.databasePath);
-    workerJobs(db);
+    workerStore(db);
     const config = settings(db);
     bindProbeCache({ getJsonState: config.getJsonState.bind(config), setJsonState: config.setJsonState.bind(config) });
     config.ensureSettings();
@@ -77,7 +76,6 @@ export async function bootBackgroundWorker(options: {
         return settings;
       },
       shouldStop: () => stopping,
-      downloadNetworkAvailable: downloadNetworkProbe(),
       onAcquisitionChange: () => {
         acquisitionUpdate ??= setTimeout(() => {
           acquisitionUpdate = undefined;

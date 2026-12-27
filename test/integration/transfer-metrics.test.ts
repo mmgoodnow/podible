@@ -45,8 +45,7 @@ async function fixture() {
     if (crossSeed) {
       const operationId = randomUUID();
       const command = crossSeedCommandSchema.parse({ operationId, scope, releaseId: 1 });
-      const job = repo.jobs.createJob({ type: "torrent_reuse" });
-      const receipt = { command, jobId: job.id, commandHash: crossSeedCommandHash(command), createdAt: new Date(now).toISOString() };
+      const receipt = { command, commandHash: crossSeedCommandHash(command), createdAt: new Date(now).toISOString() };
       repo.crossSeed.saveReceipt(receipt);
       record = repo.reuse.reserveReuseTorrent(ref, location, `offer-${n}`, scope, operationId);
       repo.crossSeed.saveReceipt({ ...receipt,
@@ -74,8 +73,7 @@ test("an unregistered format or mismatched storage root cannot acquire a reuse r
     const ref = { clientId: f.adapters.connection.clientId, nativeId: "a".repeat(40) }, operationId = randomUUID();
     expect(crossSeedCommandSchema.safeParse({ operationId, scope: { media: "music", targetId: 1 }, releaseId: 1 }).success).toBe(false);
     const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
-    const job = f.repo.jobs.createJob({ type: "torrent_reuse" });
-    f.repo.crossSeed.saveReceipt({ command, jobId: job.id, commandHash: crossSeedCommandHash(command), createdAt: job.created_at });
+    f.repo.crossSeed.saveReceipt({ command, commandHash: crossSeedCommandHash(command), createdAt: new Date(f.now()).toISOString() });
     expect(() => f.repo.reuse.reserveReuseTorrent(ref, { rootId: "tv", relativePath: "reuse/data" }, "fixture",
       { media: "movie", targetId: 1 }, operationId)).toThrow("another media root");
     expect(f.repo.reuse.reuseTorrent(ref)).toBeFalsy();
@@ -210,14 +208,11 @@ test("a cancelled historical job stays readable and cannot restart or block the 
   const f = await fixture();
   try {
     const ctx = { db: f.repo.db, transferMetricsAdapters: f.adapters };
-    f.db.exec(`INSERT INTO jobs(id,type,created_at) VALUES(1,'torrent_metrics_collect','now');
-      INSERT INTO job_executions(job_id,run_id) VALUES(1,'job:torrent_metrics_collect:1:0');
-      INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
-      VALUES('job:torrent_metrics_collect:1:0','torrent_metrics_collect','sample',
-        '{"v":1,"jobId":1,"generation":0}','cancelled',0,0)`);
+    f.db.exec(`INSERT INTO operations(receipt,id,kind,stage,input_json,status,due_ms,updated_ms,created_at)
+      VALUES(1,'job:torrent_metrics_collect:1:0','torrent_metrics_collect','sample','null','cancelled',0,0,'now')`);
     const { jobs } = testStores(f.db);
     expect(jobs.getJobStatus(1)).toBe("cancelled");
-    expect(() => jobs.retryJob(1)).toThrow("Historical job cannot be retried");
+    expect(() => jobs.retry(1)).toThrow("Historical job cannot be retried");
     expect(await observeTransfers(ctx)).toBe(true);
     expect(f.repo.operations.get(metricsId)?.status).toBe("waiting");
     expect(jobs.getJobStatus(1)).toBe("cancelled");
@@ -250,7 +245,7 @@ test("an active clock fences duplicate sampling and exclusive jobs across SQLite
         return connection.get(...args);
       } },
     } });
-    const exclusive = f.repo.jobs.createJob({ type: "retention_cleanup" });
+    const exclusive = f.repo.jobs.schedule({ type: "retention_cleanup" });
     try {
       expect(f.repo.operations.get(metricsId)).toMatchObject({ status: "running", lease: expect.any(String) });
       expect(locks.size).toBe(1);
@@ -263,7 +258,7 @@ test("an active clock fences duplicate sampling and exclusive jobs across SQLite
     expect(f.calls()).toBe(1);
     expect(locks.size).toBe(0);
     const admission = admit()!;
-    expect(admission.jobId).toBe(exclusive.id);
+    expect(admission.receipt).toBe(exclusive.id);
     admission.release();
   } finally { await f.close(); }
 });
@@ -336,7 +331,7 @@ test("the independent worker persists samples and reuses the waiting clock acros
     expect(repo.transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
     expect(f.calls()).toBe(1);
     expect(logs).toEqual([]);
-    expect(reopened.query("SELECT id FROM jobs").all()).toEqual([]);
+    expect(reopened.query("SELECT id FROM operation_receipts").all()).toEqual([]);
   } finally { await f.close(); }
 });
 

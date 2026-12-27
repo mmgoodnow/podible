@@ -62,7 +62,7 @@ async function indexerAndMovie(sweep: Sweep) {
   let expired!: () => Promise<unknown>;
   let checkInventory!: () => Promise<void>;
   await sweep.run(f, {
-    kind: "indexer_feed_sync", id: repo.jobs.createJob({ type: "indexer_feed_sync" }).id, operation: syncIndexerFeeds,
+    kind: "indexer_feed_sync", id: repo.jobs.schedule({ type: "indexer_feed_sync" }).id, operation: syncIndexerFeeds,
     grants: { inventories: [fn], live: true },
     inspect(d, check) {
       const read = d.inventories[0]!;
@@ -112,7 +112,7 @@ async function television(sweep: Sweep) {
   entry.episodes = entry.episodes.slice(0, 1);
   const { targetId } = repo.tv.request(viewer(f), entry, settings.movies.qualityPolicy, [entry.episodes[0]!.key]);
   const id = ingest(f, "tv", entry.title + " S02E01 1080p");
-  const job = repo.jobs.createJob({ type: "tv_feed_match", payload: { releaseIds: [id] } });
+  const job = repo.jobs.schedule({ type: "tv_feed_match", payload: { releaseIds: [id] } });
   await checkDelivery(sweep, f, "tv_feed_match", job.id, id, "tv");
   expect(repo.tv.acquisitions(targetId)).toHaveLength(1);
 }
@@ -123,7 +123,7 @@ async function bookMatch(sweep: Sweep) {
   const { id: bookId } = repo.catalog.createBook(novel);
   repo.catalog.recordRequest(bookId, viewer(f));
   const id = ingest(f, "audio", novel.title + " Aster English M4B");
-  const job = repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds: [id] } });
+  const job = repo.jobs.schedule({ type: "book_feed_match", payload: { releaseIds: [id] } });
   await checkDelivery(sweep, f, "book_feed_match", job.id, id, "audio");
   expect(f.db.query("SELECT item_id FROM lifecycle_acquisition_items").values()).toEqual([["audio:" + bookId]]);
 }
@@ -143,7 +143,7 @@ async function reuse() {
   const { repo, host } = f;
   const scope = retainedBook(f);
   const id = ingest(f, "ebook", novel.title);
-  const job = repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [id] } });
+  const job = repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds: [id] } });
   host.recentWorkMatches = new RecentWorkMatches();
   host.bookFeedMatcher = async () => [{ bookId: scope.targetId, media: scope.media, releaseIndexes: [0], reason: "Owned edition" }];
   // The old callback is gone. Keep the required user-visible result on

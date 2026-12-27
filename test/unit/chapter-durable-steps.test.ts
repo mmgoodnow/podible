@@ -39,7 +39,7 @@ async function fixture() {
   const ebook = repo.assets.addAsset({ bookId: book.id, manifestationId: ebookManifestation.id,
     kind: "single", mime: "application/epub+zip", totalSize: 9,
     files: [{ path: epubPath, size: 9, start: 0, end: 8, durationMs: 0 }] });
-  const job = repo.jobs.createJob({ type: "chapter_analysis", bookId: book.id,
+  const job = repo.jobs.schedule({ type: "chapter_analysis", bookId: book.id,
     payload: { manifestationId: manifestation.id, ebookAssetId: ebook.id } });
   const ctx = { db: repo.db, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} };
   await tickJob(ctx, job.id);

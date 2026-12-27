@@ -303,7 +303,7 @@ test("SQLite worker restart recovers a completed collection through its durable 
   const { testWorker } = await import("../fixtures/native-worker");
   let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
-    const job = s.repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+    const job = s.repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 });
     const ctx = { db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), onLog() {},
       stewardshipAdapters: { connection: s.engine, now: s.now, retirement: { daemon: null } } };
     s.db.exec(`CREATE TRIGGER lose_completion BEFORE UPDATE ON operations
@@ -325,7 +325,7 @@ test("SQLite worker restart recovers a completed collection through its durable 
     expect(s.bookObservation().ownership).toBe("verified-private-binding");
     await runtime.stop(); runtime = undefined;
     s.db.exec("DROP TRIGGER lose_completion");
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     runtime = await testWorker(ctx);
     await until("succeeded");
     expect(s.calls).toHaveLength(1);
@@ -341,7 +341,7 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
   const gate = new Promise<void>((resolve) => { release = resolve; });
   let started = false;
   try {
-    const job = s.repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+    const job = s.repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 });
     runtime = await testWorker({ db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), onLog() {},
       stewardshipAdapters: { retirement: { daemon: null },
         connection: { clientId: privateId, async get(ids: string[], fields: readonly string[]) { started = true; await gate; return s.engine.get(ids, fields); } }, now: s.now,
@@ -350,7 +350,7 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
     while (!started) {
       await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Stewardship observation did not start"); await Bun.sleep(15);
     }
-    expect(() => s.repo.jobs.markJobCancelled(job.id)).toThrow("reconcile");
+    expect(() => s.repo.jobs.cancel(job.id)).toThrow("reconcile");
     s.db.query("UPDATE operations SET status='cancelled',lease=NULL WHERE id=?").run(s.repo.jobs.getJobExecution(job.id)!.run_id); await runtime.reconcile(); release();
     while (s.repo.jobs.getJob(job.id)?.status !== "cancelled") {
       await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Stewardship did not cancel"); await Bun.sleep(15);

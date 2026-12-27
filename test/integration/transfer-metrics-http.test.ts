@@ -48,7 +48,7 @@ test("metrics use admin authentication, expose no tracker editor, and reads have
     expect((await call("transferMetrics.mapTracker", { host: "tracker.example", name: "Example" })).error.code).toBe(-32601);
     expect((await request("/api/trpc/transferMetrics.mapTracker", "metrics-admin-token", { host: "tracker.example", name: "Example" })).status).toBe(404);
     expect((await call("transferMetrics.status", { hours: 1 })).error).toBeDefined();
-    expect(db.query("SELECT COUNT(*) AS n FROM jobs").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM operation_receipts").get()).toEqual({ n: 0 });
   } finally { db.close(); }
 });
 

@@ -1,5 +1,8 @@
-import { historicalBookDispatch } from "../fixtures/historical-reuse";
-import { forScheduleBookCopies, forStateRead } from "../fixtures/inputs";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
+import { forStateRead } from "../fixtures/inputs";
+import { crossSeedCommandSchema, seedCommandHash } from "../../src/media/cross-seed-state";
+import { enqueueReuse, reuseId } from "../../src/runtime/persistence/engine-reuse";
+import { sendPushoverNotification } from "../../src/notify";
 import { bookOutcome, failureMessage, jobOutcome } from "../../src/job-outcome";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import * as openLibrary from "../../src/library/openlibrary";
@@ -39,33 +42,28 @@ test("a fresh database always uses SQLite operations; pre-handoff work is never 
   using old = new Database(":memory:");
   initializeApplication(old);
   old.exec("DROP TABLE operation_cutover");
-  old.exec("INSERT INTO jobs(type,created_at) VALUES ('metadata_hydration','now')");
+  old.exec("CREATE TABLE jobs(type,created_at); INSERT INTO jobs(type,created_at) VALUES ('metadata_hydration','now')");
   expect(() => testStores(old)).toThrow("Unconverted");
   expect(old.query("SELECT type FROM jobs").get()).toEqual({type:"metadata_hydration"});
   initializeApplication(db);
   expect(db.query("SELECT version FROM operation_cutover").values()).toEqual([[1]]);
   const current = testStores(db);
-  const job = current.jobs.createJob({ type: "metadata_hydration" });
+  const job = current.jobs.schedule({ type: "metadata_hydration" });
   const link = current.jobs.getJobExecution(job.id)!;
   expect(current.operations.get(link.run_id)?.status).toBe("ready");
   expect(testStores(db).jobs.listActivityJobs().map(row => row.id)).toEqual([job.id]);
 });
 
-test.each(["foreign", "owner", "command", "orphan", "generation", "input", "extended", "boolean", "stage"])(
-  "refuses application dispatch with %s work before claiming any jobs", fault => {
+test.each(["unregistered", "missing receipt timestamp", "wrong stage", "independent kind"])(
+  "refuses application dispatch with %s work before claiming any operations", fault => {
     using db = new Database(":memory:");
     const { repo } = setup(db);
-    const job = repo.jobs.createJob({ type: "metadata_hydration" });
+    const job = repo.jobs.schedule({ type: "metadata_hydration" });
     const id = repo.jobs.getJobExecution(job.id)!.run_id;
-    if (fault === "foreign") db.exec("UPDATE job_executions SET run_id='reflow'");
-    if (fault === "owner") db.exec("UPDATE job_executions SET owner_token='another-worker'");
-    if (fault === "command") db.exec("INSERT INTO job_commands(job_id,kind,generation,created_at) SELECT id,'cancel',execution_generation,created_at FROM jobs");
-    if (fault === "orphan") db.exec("DELETE FROM jobs");
-    if (fault === "generation") db.exec("UPDATE jobs SET execution_generation=1");
-    if (fault === "extended") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.extra',0)");
-    if (fault === "boolean") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.v',json('true'))");
-    if (fault === "stage") db.exec("UPDATE operations SET stage='observe-transfer'");
-    if (fault === "input") db.exec("UPDATE operations SET input_json='{}'");
+    if (fault === "unregistered") db.exec("UPDATE operations SET kind='unregistered'");
+    if (fault === "missing receipt timestamp") db.exec("UPDATE operations SET created_at=NULL");
+    if (fault === "wrong stage") db.exec("UPDATE operations SET stage='observe-transfer'");
+    if (fault === "independent kind") db.exec("UPDATE operations SET kind='acquisition'");
     expect(() => testStores(db)).toThrow("Unconverted");
     expect(repo.operations.get(id)?.status).toBe("ready");
   });
@@ -86,17 +84,17 @@ test("a cancelled handler still occupies its slot until I/O settles, even after 
     catalog: { async resolveSeerr() { throw Error("Unexpected catalog request"); } },
     async enrich() { throw Error("Unexpected enrichment"); },
   } };
-  const first = repo.jobs.createJob({ type: "tv_sync" });
-  const next = repo.jobs.createJob({ type: "tv_sync" });
+  const first = repo.jobs.schedule({ type: "tv_sync" });
+  const next = repo.jobs.schedule({ type: "tv_sync" });
   using jobs = observeJobs();
   const dispatcher = () => operationDispatcher(worker);
   const running = dispatcher()();
   const tick = dispatcher();
   try {
     await Promise.race([entered.promise, running.then(() => { throw Error("Missed TV provider"); })]);
-    repo.jobs.markJobCancelled(first.id);
+    repo.jobs.cancel(first.id);
     expect(await tick()).toBe(false);
-    const other = repo.jobs.createJob({ type: "metadata_hydration" });
+    const other = repo.jobs.schedule({ type: "metadata_hydration" });
     expect(await tick()).toBe(true);
     expect(jobs.ids()).toEqual([first.id, other.id]);
   } finally {
@@ -109,12 +107,13 @@ test("a cancelled handler still occupies its slot until I/O settles, even after 
   expect(worker.activeLocks.size).toBe(0);
 });
 
-test("independent books can use all four writer slots without double-counting their leases", async () => {
+test("independent books can use all acquisition slots without double-counting their leases", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const jobs = Array.from({ length: 5 }, (_, i) => {
+  const ids = Array.from({ length: acquisitionWork.concurrency + 1 }, (_, i) => {
     const book = repo.catalog.createBook({ title: "Book " + i, author: "Test" });
-    return repo.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
+    const { acquisition } = repo.jobs.admit({ kind: "book", bookId: book.id, formats: ["audio"] }).primary!;
+    return "acquisition:" + acquisition.id;
   });
   const io = Promise.withResolvers<void>();
   const tick = operationDispatcher(ctx, { async observeDisk() {
@@ -122,36 +121,36 @@ test("independent books can use all four writer slots without double-counting th
     return {state:"known", device:"1", filesystem:"fixture", availableBytes:0, totalBytes:100,
       observedAt:new Date().toISOString(), reason:"Test admission"};
   } });
-  const runs = jobs.map(() => tick());
+  const runs = ids.map(() => tick());
   try {
-    const statuses = jobs.map(job => repo.jobs.getJobStatus(job.id));
-    expect(statuses.filter(s => s === "running")).toHaveLength(4);
-    expect(statuses.filter(s => s === "queued")).toHaveLength(1);
+    const statuses = ids.map(id => repo.operations.get(id)!.status);
+    expect(statuses.filter(s => s === "running")).toHaveLength(acquisitionWork.concurrency);
+    expect(statuses.filter(s => s === "ready")).toHaveLength(1);
   } finally {
     io.resolve();
     await Promise.all(runs);
   }
   expect(await tick()).toBe(true);
-  expect(jobs.every(job => repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)?.status === "waiting")).toBe(true);
+  expect(ids.every(id => repo.operations.get(id)?.status === "waiting")).toBe(true);
 });
 
 test("maintenance waits for jobs without named resources too", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.schedule({ type: "metadata_hydration" });
   // Another worker has admitted the job but hasn't started it yet.
   const held = createAdmission(repo.db, new Set())()!;
-  expect(held.jobId).toBe(job.id);
-  const maintenance = repo.jobs.createJob({ type: "tv_reconcile" });
+  expect(held.receipt).toBe(job.id);
+  const maintenance = repo.jobs.schedule({ type: "tv_reconcile" });
   const tick = operationDispatcher(ctx);
   expect(await tick()).toBe(false);
-  repo.jobs.markJobCancelled(job.id);
+  repo.jobs.cancel(job.id);
   held.release();
   expect(await tick()).toBe(true);
   expect(repo.jobs.getJobStatus(maintenance.id)).toBe("succeeded");
 });
 
-test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect", "torrent_reuse"] as const)(
+test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect", "retention_cleanup"] as const)(
   "%s drains sustained arrivals without bypassing cancelled but running I/O", async type => {
     using db = new Database(":memory:");
     const { repo, ctx } = setup(db);
@@ -160,7 +159,7 @@ test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect"
     const worker = { ...ctx, activeLocks: new Set<string>(), transferMetricsAdapters: { connection: null },
       stewardshipAdapters: { connection: null, retirement: { daemon: null } } };
     repo.catalog.createBook({ title: "Drain", author: "Fixture" });
-    const first = repo.jobs.createJob({ type: "metadata_hydration" });
+    const first = repo.jobs.schedule({ type: "metadata_hydration" });
     using jobs = observeJobs();
     const io = Promise.withResolvers<void>();
     using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
@@ -169,16 +168,13 @@ test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect"
     });
     const tick = operationDispatcher(worker);
     const running = tick();
-    // A missing reuse receipt is also an exclusive fallback, not a static job flag.
-    const exclusive = repo.jobs.createJob(type === "torrent_reuse"
-      ? { type, payload: { operationId: crypto.randomUUID() }, maxAttempts: 1 }
-      : { type });
+    const exclusive = repo.jobs.schedule({ type });
     try {
       for (let i = 0; i < 5; i++) {
-        repo.jobs.createJob({ type: "metadata_hydration" });
+        repo.jobs.schedule({ type: "metadata_hydration" });
         expect(await tick()).toBe(false);
       }
-      repo.jobs.markJobCancelled(first.id);
+      repo.jobs.cancel(first.id);
       expect(await tick()).toBe(false);
       expect(lookup).toHaveBeenCalledTimes(1);
       expect(jobs.ids()).toEqual([first.id]);
@@ -191,34 +187,39 @@ test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect"
     const stop = startOperationWorker(worker, () => {});
     await stop();
     expect(repo.operations.get(metricsId)).toBeNull();
-    if (type === "torrent_reuse") {
-      // The seed machine must take its turn, then fail closed on the absent receipt.
-      await expect(tick()).rejects.toThrow("Unknown reuse execution");
-      expect(repo.jobs.getJobStatus(exclusive.id)).toBe("failed");
-      expect(jobs.ids()).toEqual([first.id]); // Missing receipt fails selection, before invocation.
-    } else {
-      expect(await tick()).toBe(true);
-      expect(repo.jobs.getJobStatus(exclusive.id)).toBe("succeeded");
-      expect(jobs.ids()).toEqual([first.id, exclusive.id]);
-    }
+    expect(await tick()).toBe(true);
+    expect(repo.jobs.getJobStatus(exclusive.id)).toBe("succeeded");
+    expect(jobs.ids()).toEqual([first.id, exclusive.id]);
     const before = jobs.started.length;
     expect(await tick()).toBe(true);
     expect(jobs.started).toHaveLength(before + 1);
     expect(jobs.started[before]!.kind).toBe("metadata_hydration");
   });
 
+test("a reuse operation without its receipt cannot enter any binding", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const operationId = crypto.randomUUID();
+  const id = reuseId(operationId);
+  repo.operations.enqueue(id, "reuse", "run", { operationId });
+  using observed = observeJobs();
+  await expect(operationDispatcher(ctx)()).rejects.toThrow("Missing reuse operation");
+  expect(repo.operations.get(id)).toMatchObject({ status: "ready", lease: null, failures: 0 });
+  expect(observed.ids()).toEqual([]);
+});
+
 test("a cancelled exclusive turn releases the queue without waiting for unrelated work", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const active = repo.jobs.createJob({ type: "metadata_hydration" });
+  const active = repo.jobs.schedule({ type: "metadata_hydration" });
   const held = createAdmission(repo.db, new Set())()!;
-  expect(held.jobId).toBe(active.id);
-  const turn = repo.jobs.createJob({ type: "movie_reconcile" });
-  repo.jobs.createJob({ type: "tv_reconcile", nextRunAt: new Date(Date.now() + 60_000).toISOString() });
-  const next = repo.jobs.createJob({ type: "metadata_hydration" });
+  expect(held.receipt).toBe(active.id);
+  const turn = repo.jobs.schedule({ type: "movie_reconcile" });
+  repo.jobs.schedule({ type: "tv_reconcile", nextRunAt: new Date(Date.now() + 60_000).toISOString() });
+  const next = repo.jobs.schedule({ type: "metadata_hydration" });
   const tick = operationDispatcher(ctx);
   expect(await tick()).toBe(false);
-  repo.jobs.markJobCancelled(turn.id);
+  repo.jobs.cancel(turn.id);
   expect(await tick()).toBe(true);
   expect(repo.jobs.getJobStatus(next.id)).toBe("succeeded");
   expect(repo.jobs.getJobStatus(active.id)).toBe("running");
@@ -237,11 +238,11 @@ test("the saturated runtime drains every slot before maintenance, then resumes t
   const runtime = createOperationRuntime(ctx);
   try {
     for (let i = 0; i < 16; i++) {
-      repo.jobs.createJob({ type: "metadata_hydration" });
+      repo.jobs.schedule({ type: "metadata_hydration" });
       await runtime.reconcile();
     }
     expect(release).toHaveLength(8);
-    const maintenance = repo.jobs.createJob({ type: "retention_cleanup" });
+    const maintenance = repo.jobs.schedule({ type: "retention_cleanup" });
     for (let remaining = 7; remaining >= 0; remaining--) {
       release.shift()!();
       await Bun.sleep(0);
@@ -265,19 +266,19 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
   const { ctx, repo } = setup(db);
   let stopping = false;
   const tick = operationDispatcher({ ...ctx, shouldStop: () => stopping });
-  for (const type of ["unknown", "download"]) expect(() => repo.jobs.createJob({ type: type as never })).toThrow();
+  for (const type of ["unknown", "download"]) expect(() => repo.jobs.schedule({ type: type as never })).toThrow();
   expect(repo.jobs.listExecutionJobs()).toEqual([]);
-  const movie = repo.jobs.createJob({ type: "movie_reconcile" });
-  const tv = repo.jobs.createJob({ type: "tv_reconcile" });
-  const metadata = repo.jobs.createJob({ type: "metadata_hydration" });
+  const movie = repo.jobs.schedule({ type: "movie_reconcile" });
+  const tv = repo.jobs.schedule({ type: "tv_reconcile" });
+  const metadata = repo.jobs.schedule({ type: "metadata_hydration" });
   const held = createAdmission(repo.db, new Set())()!;
   const first = held.claim;
-  expect(held.jobId).toBe(movie.id);
+  expect(held.receipt).toBe(movie.id);
   expect(await tick()).toBe(false);
-  expect(repo.jobs.markJobCancelled(movie.id).status).toBe("cancelled");
+  expect(repo.jobs.cancel(movie.id).status).toBe("cancelled");
   expect(repo.operations.renew(first, 5000)).toBe(false);
   held.release();
-  expect(repo.jobs.retryJob(movie.id).status).toBe("queued");
+  expect(repo.jobs.retry(movie.id).status).toBe("queued");
   stopping = true;
   expect(await tick()).toBe(false);
   stopping = false;
@@ -294,7 +295,7 @@ test("pressure and stewardship finish on an isolated worker with no configured c
   const { repo, ctx } = setup(db);
   const tick = operationDispatcher({ ...ctx, onLog() {}, stewardshipAdapters: { connection: null, retirement: { daemon: null } } });
   for (const type of ["retention_cleanup", "torrent_stewardship_collect"] as const) {
-    const job = repo.jobs.createJob({ type, payload: {} });
+    const job = repo.jobs.schedule({ type, payload: {} });
     expect(await tick()).toBe(true);
     expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
   }
@@ -305,10 +306,10 @@ test("paid calls still count after cancellation and do not leak into unrelated w
   const { repo, ctx } = setup(db);
   const record = () => recordAgentUsage("book-selection", "responses", "gpt-6-luna", 123, { input: 1000 });
   const tick = operationDispatcher({ ...ctx, onLog() {
-    repo.jobs.markJobCancelled(job.id);
+    repo.jobs.cancel(job.id);
     record();
   } });
-  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.schedule({ type: "metadata_hydration" });
   await expect(tick()).rejects.toThrow("Operation lease expired or revoked");
   record();
   expect(repo.jobs.getJobStatus(job.id)).toBe("cancelled");
@@ -316,20 +317,20 @@ test("paid calls still count after cancellation and do not leak into unrelated w
     'podible_agent_model_calls_total{workflow="book-selection",api="responses",model="gpt-6-luna"} 1\n');
 });
 
-test("acquisition adapters cannot consume another route's lease", async () => {
-  for (const kind of ["acquire","item_lifecycle","movie_acquire","tv_acquire"] as const) {
+test("an operation cannot be redirected to another binding during admission", async () => {
+  for (const kind of ["acquisition","reuse","tv_sync","local_files"] as const) {
     using db = new Database(":memory:");
     const {ctx,repo} = setup(db);
-    const job = repo.jobs.createJob({type:"metadata_hydration"});
+    const job = repo.jobs.schedule({type:"metadata_hydration"});
     const id = repo.jobs.getJobExecution(job.id)!.run_id;
-    // Switch the job route just as SQLite grants the original lease.
+    // Switch the operation kind just as SQLite grants the original lease.
     db.exec(`CREATE TRIGGER misroute AFTER UPDATE OF status ON operations
-      WHEN NEW.status='running' BEGIN UPDATE jobs SET type='${kind}' WHERE id=${job.id}; END`);
+      WHEN NEW.status='running' BEGIN UPDATE operations SET kind='${kind}' WHERE receipt=${job.id}; END`);
     using jobs = observeJobs();
-    await expect(operationDispatcher(ctx)()).rejects.toThrow("Missing execution " + id);
+    await expect(operationDispatcher(ctx)()).rejects.toThrow("exclusive ownership");
     expect(jobs.ids()).toEqual([]);
     expect(repo.operations.get(id)).toMatchObject({
-      kind: "metadata_hydration", status: "running", failures: 0, stage: "hydrate", state_json: null,
+      kind, status: "running", failures: 0, stage: "hydrate", state_json: null,
     });
     expect(repo.operations.get(id)!.lease).not.toBeNull();
   }
@@ -338,62 +339,65 @@ test("acquisition adapters cannot consume another route's lease", async () => {
 test("new acquisitions wait under pressure without spending retries, then resume on fresh evidence", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
+  using root = mkdtempDisposableSync(join(tmpdir(), "pressure-"));
+  repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: root.path });
+  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected network call"));
   let free = 1;
   const tick = operationDispatcher(ctx, { observeDisk: async () => ({ state: "known", device: "1", filesystem: "fixture",
     availableBytes: free, totalBytes: 100 * 1024 ** 3, observedAt: new Date().toISOString(), reason: "test" }) });
   const book = repo.catalog.createBook({ title: "Test", author: "Fixture" });
-  const job = repo.jobs.createJob({ type: "acquire", bookId: book.id, maxAttempts: 1, payload: { bookId: book.id + 1 } });
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
+  const { acquisition } = repo.jobs.admit({ kind: "book", bookId: book.id, formats: ["audio"] }).primary!;
+  const id = "acquisition:" + acquisition.id;
+  const events = () => db.query("SELECT 1 FROM lifecycle_engine_events WHERE acquisition_id=?").all(acquisition.id);
   for (let i = 0; i < 2; i++) {
     expect(await tick()).toBe(true);
-    expect(repo.operations.get(id)).toMatchObject({ status: "waiting", stage: "select", failures: 0 });
+    expect(repo.operations.get(id)).toMatchObject({ status: "waiting", stage: "run", failures: 0 });
+    expect(events()).toHaveLength(0);
     expect(await tick()).toBe(false);
-    db.exec("UPDATE operations SET due_ms=0 WHERE status='waiting'");
+    repo.operations.wake(id);
   }
+  // No providers are configured. Reaching the search is the first actual
+  // failure, and the first time the operation should spend a retry.
   free = repo.settings.ensureSettings().retention.minimumFreeBytes;
-  await expect(tick()).rejects.toThrow("Book request changed");
-  expect(repo.jobs.getJobStatus(job.id)).toBe("failed");
+  await expect(tick()).rejects.toThrow("No indexers are configured");
+  expect(events().length).toBeGreaterThan(0);
+  expect(repo.operations.get(id)).toMatchObject({ status: "ready", failures: 1 });
+  expect(offline).not.toHaveBeenCalled();
 });
 
-test("requested recovery alerts fire only after terminal failure and honor dry run", async () => {
+test("recovery messages are available only on terminal failure and honor dry run", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const settings = repo.settings.ensureSettings();
   settings.notifications.delivery = "dry-run";
   settings.notifications.pushover = { lifecycleEnabled: false, enabled: true, apiToken: "test", userKey: "test" };
-  const logs: string[] = [];
-  const tick = operationDispatcher({ ...ctx, getSettings: () => settings, onLog(line) { logs.push(line); } });
-  const book = repo.catalog.createBook({ title: "Test", author: "Fixture" });
-  const job = repo.jobs.createJob({ type: "acquire", bookId: book.id, maxAttempts: 2,
-    payload: { bookId: book.id + 1, notifyOnFailure: true, media: ["audio"] } });
-  const alerts = () => logs.filter(line => line.includes("skipped reason=dry_run"));
-  await expect(tick()).rejects.toThrow("Book request changed");
-  expect(repo.jobs.getJobStatus(job.id)).toBe("queued");
-  expect(alerts()).toHaveLength(0);
-  db.exec("UPDATE operations SET due_ms=0 WHERE status='ready'");
-  await expect(tick()).rejects.toThrow("Book request changed");
-  expect(repo.jobs.getJobStatus(job.id)).toBe("failed");
+  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected network call"));
+  const tick = operationDispatcher({ ...ctx, onLog() { throw Error("private diagnostic detail"); } });
+  const receipt = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 2 });
+  await expect(tick()).rejects.toThrow("private diagnostic detail");
+  expect(failureMessage(repo.jobs.getJob(receipt.id)!)).toBeNull();
+  db.run("UPDATE operations SET due_ms=0 WHERE receipt=?", [receipt.id]);
+  await expect(tick()).rejects.toThrow("private diagnostic detail");
+  const message = failureMessage(repo.jobs.getJob(receipt.id)!)!;
+  expect(message).toBeString();
+  expect(message).not.toContain("private diagnostic detail");
+  expect(await sendPushoverNotification(settings, { title: "Operation failed", message }))
+    .toEqual({ delivered: false, reason: "dry_run" });
+  expect(offline).not.toHaveBeenCalled();
   expect(await tick()).toBe(false);
-  expect(alerts()).toHaveLength(1);
-  expect(logs.join(" ")).not.toContain("Book request changed");
 });
 
 test("retiring a job handler preserves completed history but cannot hide unfinished or misbound work", () => {
   using db = new Database(":memory:");
   const {repo} = setup(db);
-  const job = repo.jobs.createJob({type:"retention_cleanup"});
+  const job = repo.jobs.schedule({type:"retention_cleanup"});
   const original = repo.jobs.getJobExecution(job.id)!.run_id!;
-  const retired = original.replace("retention_cleanup","retired");
-  db.transaction(() => {
-    db.exec("PRAGMA defer_foreign_keys=ON");
-    db.run("UPDATE jobs SET type='retired' WHERE id=?", [job.id]);
-    db.run("UPDATE operations SET kind='retired', id=? WHERE id=?", [retired,original]);
-    db.run("UPDATE job_executions SET run_id=? WHERE job_id=?", [retired,job.id]);
-  })();
+  const retired = original;
+  db.run("UPDATE operations SET kind='retired' WHERE receipt=?", [job.id]);
   expect(() => testStores(db)).toThrow("Unconverted");
   db.run("UPDATE operations SET status='done' WHERE id=?", [retired]);
   expect(testStores(db).jobs.getJobStatus(job.id)).toBe("succeeded");
-  db.run("UPDATE operations SET input_json=json_set(input_json,'$.jobId',-1) WHERE id=?", [retired]);
+  db.run("UPDATE operations SET kind='tv_sync',status='ready' WHERE id=?", [retired]);
   expect(() => testStores(db)).toThrow("Unconverted");
 });
 
@@ -401,10 +405,14 @@ test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
   "refuses to strand a standalone %s operation after conversion", fault => {
     using db = new Database(":memory:");
     const { repo } = setup(db);
-    const id = historicalBookDispatch(forScheduleBookCopies(repo), { id: 1, book_id: 2, media_type: "audio" });
+    const command = crossSeedCommandSchema.parse({
+      operationId: crypto.randomUUID(), scope: { media: "audio", targetId: 2 }, releaseId: 1,
+    });
+    enqueueReuse(db, { command, commandHash: seedCommandHash(command), createdAt: new Date().toISOString(), offerKey: "fixture" });
+    const id = reuseId(command.operationId);
     expect(() => testStores(db)).not.toThrow();
     if (fault === "unknown") repo.operations.enqueue("future", "unknown", "scan", {});
-    if (fault === "renamed") db.exec("UPDATE operations SET id='dispatch-selected-copies:' || lower(hex(randomblob(32)))");
+    if (fault === "renamed") db.exec("UPDATE operations SET id='reuse:' || lower(hex(randomblob(32)))");
     if (fault === "wrong-input") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId',20)");
     if (fault === "wrong-stage") db.exec("UPDATE operations SET stage='scan'");
     expect(() => testStores(db)).toThrow("Unconverted");
@@ -414,7 +422,7 @@ test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
 test("a real operation persists only the safe cause and reports the same outcome across surfaces", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const job = repo.jobs.createJob({ type: "metadata_hydration", maxAttempts: 2 });
+  const job = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 2 });
   const tick = operationDispatcher({ ...ctx, onLog() {
     throw new Error("HTTP 429 https://fixture.invalid/?key=private");
   } });
@@ -437,7 +445,15 @@ test("stale failures do not survive cancellation, completion or a pending retry"
   const evidence = { type: "acquire" as const, error: "HTTP 401", next_run_at: new Date(12000).toISOString() };
   for (const status of ["cancelled", "succeeded"] as const)
     expect(jobOutcome({ ...evidence, status }, 10)).toMatchObject({ error: null, nextWakeAt: null });
-  expect(jobOutcome({ ...evidence, status: "failed" }, 10, true)).toEqual({
+  using db = new Database(":memory:");
+  const { repo } = setup(db);
+  const receipt = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 1 });
+  const ticket = createAdmission(db, new Set())()!;
+  try {
+    repo.operations.advance(ticket.claim, () => ({ to: "retry", limit: 1, reason: "provider-configuration", at: Date.now() }));
+  } finally { ticket.release(); }
+  expect(jobOutcome(repo.jobs.getJob(receipt.id)!)).toMatchObject({ status: "failed", error: { code: "provider-configuration" } });
+  expect(jobOutcome(repo.jobs.retry(receipt.id))).toEqual({
     error: null, nextWakeAt: null, recovery: "queued", status: "queued",
   });
   expect(bookOutcome({ type: "acquire", status: "queued", error: null, next_run_at: evidence.next_run_at }, true, 10).state).toBe("waiting_provider");
@@ -446,7 +462,7 @@ test("stale failures do not survive cancellation, completion or a pending retry"
 test("a job cannot save a resume step belonging to another machine", () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
-  repo.jobs.createJob({ type: "metadata_hydration" });
+  repo.jobs.schedule({ type: "metadata_hydration" });
   const admission = createAdmission(repo.db, new Set())()!;
   const { claim } = admission;
   const ops = repo.operations;
@@ -460,12 +476,12 @@ test("ownership loss aborts cooperative I/O without retrying a cancelled job", a
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   repo.catalog.createBook({ title: "Cancellation", author: "Fixture" });
-  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.schedule({ type: "metadata_hydration" });
   const id = repo.jobs.getJobExecution(job.id)!.run_id;
   let aborted = false;
   using provider = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
     const signal = currentEffects()!.signal;
-    repo.jobs.markJobCancelled(job.id);
+    repo.jobs.cancel(job.id);
     await Promise.race([new Promise<void>(resolve => signal.addEventListener("abort", () => {
       aborted = true;
       resolve();
@@ -482,11 +498,11 @@ test("a scheduled start survives reopen, duplicate enqueue and unrelated wakes",
   const { repo } = setup(db);
   const nextRunAt = new Date(Date.now() + 60_000).toISOString();
   const request = { type: "metadata_hydration", idempotencyKey: "scheduled" } as const;
-  const job = repo.jobs.createJob({ ...request, nextRunAt });
+  const job = repo.jobs.schedule({ ...request, nextRunAt });
   expect(job.next_run_at).toBe(nextRunAt);
   const reopened = testStores(db);
   const tick = operationDispatcher({ db: reopened.db, getSettings: () => reopened.settings.ensureSettings() });
-  expect(reopened.jobs.createJob(request).id).toBe(job.id);
+  expect(reopened.jobs.schedule(request).id).toBe(job.id);
   const id = reopened.jobs.getJobExecution(job.id)!.run_id;
   reopened.operations.wake(id);
   expect(await tick()).toBe(false);
@@ -495,6 +511,6 @@ test("a scheduled start survives reopen, duplicate enqueue and unrelated wakes",
   expect(await tick()).toBe(true);
   expect(reopened.jobs.getJobStatus(job.id)).toBe("succeeded");
   expect(reopened.jobs.listExecutionJobs().every(job => reopened.jobs.getJobExecution(job.id) !== null)).toBe(true);
-  expect(() => reopened.jobs.createJob({ type: "metadata_hydration", nextRunAt: "never" })).toThrow("schedule");
-  expect(db.query("SELECT id FROM jobs").all()).toEqual([{ id: job.id }]);
+  expect(() => reopened.jobs.schedule({ type: "metadata_hydration", nextRunAt: "never" })).toThrow("schedule");
+  expect(db.query("SELECT id FROM operation_receipts").all()).toEqual([{ id: job.id }]);
 });

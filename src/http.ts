@@ -6,7 +6,7 @@ import { receiveRelease, type ReleaseIntake } from "./application/release-intake
 import { identity, settings } from "./runtime/persistence/accounts";
 import { bookDelivery } from "./runtime/persistence/book-delivery";
 import { assets, catalog, chapters } from "./runtime/persistence/books";
-import { itemJobs, operations, startJobs } from "./runtime/persistence/jobs";
+import { itemJobs, operations, openLibraryStore } from "./runtime/persistence/operations";
 import { activityReads } from "./runtime/persistence/queries";
 import { releaseInbox, transferMetrics } from "./runtime/persistence/transfers";
 import { Hono } from "hono";
@@ -69,13 +69,13 @@ export function createPodibleFetchHandler(
   const itemServices = bindCatalogs(families, dependencies.lifecycleReaders);
   const app = new Hono<HttpEnv>();
 
-  const jobs = startJobs(db, undefined, [...itemServices.registrations.map(familyIdentity),
+  const jobs = openLibraryStore(db, undefined, [...itemServices.registrations.map(familyIdentity),
     ...itemServices.lifecycle?.map(entry => entry.identity) ?? []]);
   const accounts = identity(db);
   const config = settings(db);
   const transaction = jobs.transaction.bind(jobs);
-  const createJob = jobs.createJob.bind(jobs);
-  const refresh = bindLibraryRefresh({ transaction, createJob, listJobsByType: jobs.listJobsByType.bind(jobs) });
+  const schedule = jobs.schedule.bind(jobs);
+  const refresh = bindLibraryRefresh({ transaction, schedule, listJobsByType: jobs.listJobsByType.bind(jobs) });
   const getJsonState = config.getJsonState.bind(config);
   const plex = {
     transaction, getJsonState,
@@ -159,7 +159,7 @@ export function createPodibleFetchHandler(
       transaction,
       ensureFeed: (...args) => { inbox.ensureFeed(...args); },
       ingest: inbox.ingest.bind(inbox),
-      match: (...args) => acceptFeed(db,{ createJob }, ...args),
+      match: (...args) => acceptFeed(db,{ schedule }, ...args),
     };
     app.route(AUTOBRR_WEBHOOK_PATH, createAutobrrRoutes(autobrr.authorization, body => receiveRelease(intake, body)));
   }

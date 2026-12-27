@@ -2,7 +2,7 @@ import { methods } from "@podible/application/capabilities";
 import { acquisitionStreams } from "../../application/acquisition-streams";
 import type { SessionWithUserRow } from "../../app-types";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import { identity as accounts, settings } from "../persistence/accounts";
 import { catalog as books } from "../persistence/books";
@@ -15,7 +15,7 @@ import { rpcInvoker } from "./invoker";
 import { viewerIdentity } from "./viewer";
 
 type WatchReads = Parameters<typeof canWatchTransfer>[0];
-export function bindWatchReads(db: Database, jobs: JobStore): WatchReads {
+export function bindWatchReads(db: Database, jobs: LibraryStore): WatchReads {
   return {
     catalog: methods(books(db, jobs), "getBookRow", "claims"),
     movies: methods(film(db), "requestById"),
@@ -25,7 +25,7 @@ export function bindWatchReads(db: Database, jobs: JobStore): WatchReads {
 
 // transferSamples coalesces concurrent provider reads by the identity of this binding.
 type SampleReads = Parameters<typeof transferSamples>[0];
-function bindSampleReads(db: Database, jobs: JobStore): SampleReads {
+function bindSampleReads(db: Database, jobs: LibraryStore): SampleReads {
   const config = settings(db);
   return {
     ...downloadBindings(db),
@@ -37,7 +37,7 @@ function bindSampleReads(db: Database, jobs: JobStore): SampleReads {
   };
 }
 
-export function bindStreams(db: Database, jobs: JobStore, acquisitionEvents?: RpcServices["acquisitionEvents"],
+export function bindStreams(db: Database, jobs: LibraryStore, acquisitionEvents?: RpcServices["acquisitionEvents"],
   acquisitionTransmission?: RpcServices["acquisitionTransmission"], bookTorrentClient?: RpcServices["bookTorrentClient"],
   itemServices?: RpcServices["itemServices"]) {
   const grants = bindWatchReads(db, jobs);

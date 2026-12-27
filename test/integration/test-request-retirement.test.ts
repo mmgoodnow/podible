@@ -34,7 +34,7 @@ test("TV metadata refresh preserves the marker; an explicit re-request adopts th
     const request = await requestTvSelection(forRequestTvSelection(repo), catalog, admin.id, selection, { testOnly: true });
     using resolved = spyOn(configuredTvCatalog(repo.settings.ensureSettings()), "resolve").mockImplementation(id => catalog.resolve(id));
     using refresh = spyOn(native, "refreshNativeTvRequests");
-    const sync = repo.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+    const sync = repo.jobs.schedule({ type: "tv_sync", maxAttempts: 1 });
     await dispatchSync(f.db, { db: repo.db, getSettings: () => repo.settings.ensureSettings() }, sync.id);
     expect(refresh).toHaveBeenCalledTimes(1);
     const result = refresh.mock.results[0]!;
@@ -219,8 +219,8 @@ for (const kind of ["movie", "tv"] as const) {
         }
         repo[media].finishAcquisition(a.id);
         if (name === "c" && scenario === "live writer") {
-          const job = repo.jobs.createJob({type:"metadata_hydration"});
-          f.db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",[kind + ":" + a.id,job.id]);
+          const job = repo.jobs.schedule({type:"metadata_hydration"});
+          f.db.run("UPDATE operations SET acquisition_id=? WHERE receipt=?",[kind + ":" + a.id,job.id]);
         }
         if (scenario === "missing coverage" && name === "c")
           expect(f.db.run("DELETE FROM lifecycle_acquisition_items WHERE acquisition_id=?",[kind + ":" + a.id]).changes).toBeGreaterThan(0);

@@ -55,14 +55,14 @@ test("two devices recover one removal at a time with independent free space and 
   const tick=()=>operationDispatcher({...f.context,retentionAdapters:adapters})();
   const removals=()=>f.db.query<{result_json:string|null},[]>("SELECT result_json FROM lifecycle_evictions ORDER BY rowid").all();
   for (let i=0;i<2;i++) {
-    const job=f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+    const job=f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
     adapters.afterCheckpoint=name=>{if(name==="file-unlinked")throw new Error("interrupted after unlink");};
     await expect(tick()).rejects.toThrow("interrupted after unlink");
     expect(removals()).toHaveLength(i+1);
     expect(removals()[i]!.result_json).toBeNull();
     delete adapters.afterCheckpoint;
     await f.reopen();
-    f.repo.jobs.retryJob(job.id);
+    f.repo.jobs.retry(job.id);
     await tick();
     expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
     expect(removals()).toHaveLength(i+1);

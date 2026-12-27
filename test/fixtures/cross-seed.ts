@@ -70,7 +70,7 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
 }
 
 export async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command), allowFailure = false) {
-  if (allowFailure) f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(receipt.jobId);
+  if (allowFailure) f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(receipt.jobId);
   const runtime = await testWorker(f.ctx);
   try {
     await runtime.reconcile();

@@ -3,7 +3,6 @@ import { assignPart, completeParts, type PartOutput } from "@podible/engine/part
 import { ChoiceStore } from "@podible/lifecycle/coordination";
 import { fileManifest, InventoryStore, LifecycleStore, provenFiles, ReleaseStore } from "@podible/lifecycle/store";
 import { approveDestination, contributionOffer, destinationApproval, placeDestination } from "@podible/lifecycle/contributions";
-import { cancelledExecution, executionJoin } from "../execution-link";
 import { assignDestination, writerDestination, requireDestination, selfRequest } from "./writer-destinations";
 
 type BookPart = {id:string|null;writer:number;position:number;offer:string;releaseId:number;transfer:string};
@@ -17,7 +16,7 @@ export class AcquisitionParts extends ChoiceStore {
     const parts:Record<number,{releaseId:number;writer:number}> = {};
     const rows = typedAll(this.db, sql<{position:number;releaseId:number;writer:number;type:string;key:string|null}>`
       SELECT d.position,b.id AS releaseId,j.id AS writer,j.type,j.dedupe_key AS key
-      FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
+      FROM lifecycle_contributions d JOIN operation_receipts j ON j.id=d.job_id
       JOIN book_offers b ON 'book:'||b.id=d.release_id AND b.book_id=j.book_id AND b.media_type='audio'
       JOIN lifecycle_release_sources s ON s.release_id=d.release_id AND s.acquisition_id=d.acquisition_id
       WHERE d.version_id=${"book:"+version} AND ((d.requested_by=${request} AND d.purpose='specific'
@@ -35,8 +34,8 @@ export class AcquisitionParts extends ChoiceStore {
   }
 
   private cancelled(writer:number) {
-    return !!typedGet(this.db, sql`SELECT 1 FROM jobs j ${sql.raw(executionJoin)}
-      WHERE j.id=${writer} AND ${sql.raw(cancelledExecution(this.db))}`);
+    return !!typedGet(this.db, sql`SELECT 1 FROM operation_receipts j
+      WHERE j.id=${writer} AND j.status IS 'cancelled'`);
   }
 
   // The source proof and its ordered slot are one commit. A failed slot
@@ -132,7 +131,7 @@ export class AcquisitionParts extends ChoiceStore {
     // The owner can have discarded an earlier multipart offer.
     const authorized = typedGet(this.db, sql`
       SELECT 1
-      FROM lifecycle_versions v JOIN jobs j ON j.id=${writer}
+      FROM lifecycle_versions v JOIN operation_receipts j ON j.id=${writer}
       WHERE v.id=${version}
         AND ((j.acquisition_id=v.acquisition_id AND (j.type='item_lifecycle'
           OR (j.type IN ('download','import') AND 'book:'||j.release_id=${origin.release})))
@@ -152,7 +151,7 @@ export class AcquisitionParts extends ChoiceStore {
     if (!output.files.length || !output.nativeId || new Set(output.files).size !== output.files.length) return null;
     const files = typedAll(this.db, sql<{file:string}>`
       SELECT s.file_id AS file FROM lifecycle_versions v
-      JOIN jobs j USING(acquisition_id)
+      JOIN operation_receipts j USING(acquisition_id)
       JOIN lifecycle_release_sources r ON r.acquisition_id=v.acquisition_id AND r.release_id='book:'||j.release_id
       JOIN lifecycle_file_sources s ON s.version_id=v.id AND s.acquisition_id=r.acquisition_id AND s.part=r.part
       WHERE v.id=${version} AND j.id=${output.writer} AND r.release_id=${output.release} AND v.file_manifest=${sql.raw(fileManifest)}

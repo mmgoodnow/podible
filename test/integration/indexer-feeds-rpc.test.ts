@@ -133,7 +133,7 @@ test("release feed reads are admin-only and expose only safe display fields and 
   ], now);
   const book = repo.catalog.createBook({ title: "Fixture Book", author: "Author" });
   for (const revision of ["v1", "v2"]) {
-    const job = repo.jobs.createJob({ type: "acquire", payload: { secret: "private-job-payload", considerUpgrade: true } });
+    const job = repo.jobs.schedule({ type: "acquire", payload: { secret: "private-job-payload", considerUpgrade: true } });
     repo.releaseInbox.consider(routed!, "book:audio", book.id, revision, job.id, "private-matcher-note");
   }
 

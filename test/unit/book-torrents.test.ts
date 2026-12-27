@@ -804,7 +804,7 @@ test("managed reimport ignores stale payload paths and hardlinks only current ow
     await fs.writeFile(source, "ID3fixture");
     const wrong = path.join(f.root, "wrong.mp3");
     await fs.writeFile(wrong, "wrong book");
-    const job = f.repo.jobs.createJob({
+    const job = f.repo.jobs.schedule({
       type: "import",
       releaseId: release.id,
       bookId: f.book.id,

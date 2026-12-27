@@ -1,7 +1,7 @@
 import { stateReads, stewardshipReads } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { bookTorrents, testRequests } from "../persistence/books";
 import { registrations, retention } from "../persistence/lifecycle";
 import { readTorrentRetirementConsumers } from "../persistence/queries";
@@ -15,7 +15,7 @@ import type { RetirementIntentView, retirementPreviewSchema } from "../../media/
 import { torrentRetirementRouter } from "../../rpc/torrent-retirement-router";
 import { bind } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore, adapters: TorrentRetirementAdapters = {}) {
+export function bindings(db: Database, jobs: LibraryStore, adapters: TorrentRetirementAdapters = {}) {
   const inventory = {
     ...methods(jobs, "transaction", "getJobStatus"),
     ...stateReads(db),

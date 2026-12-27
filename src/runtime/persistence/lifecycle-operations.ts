@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import type { FamilyIdentity } from "@podible/application/formats";
-import { immediateTransaction, type SyncTransactionCallback } from "../../db-transaction";
 import type { IndependentWork } from "../../db/operations";
 import { sql, typedAll, typedGet } from "@podible/database";
 import { AttemptStore } from "@podible/lifecycle/store";
@@ -54,9 +53,6 @@ export function lifecycleOperations(db: Database, familyIdentities: readonly Fam
   const attempts = new AttemptStore(db);
   const familyFor = (id: string) => acquisitionFamily(db, id, familyIdentities);
   return {
-    transaction<T>(check: () => void, action: SyncTransactionCallback<T>) {
-      return immediateTransaction(db, check, action);
-    },
     pending() {
       return typedAll(db, sql<{id:string;work:string}>`
         SELECT DISTINCT a.id,i.work_id AS work FROM lifecycle_acquisitions a

@@ -156,7 +156,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   // A live import alone is insufficient. Each worker has one path through
   // leasing, adapter preparation and consumption of the committed action.
   for (const [file, pattern] of [
-    [dispatcher, /\bdispatchLifecycle\s*\(/g],
+    [dispatcher, /\blifecycle\.run\s*\(/g],
     [lifecycle, /\bdriveLifecycle\s*\(/g],
     [driver, /\bfunction\s+driveLifecycle\s*\(/g],
     [driver, /\brunEffect\s*\(/g],
@@ -215,7 +215,7 @@ export function checkDiscoveryControls() {
   edges.set(host,new Set([journal]));
   edges.set(admission, new Set([demand]));
   files.set(step, "export function step() {}");
-  files.set(dispatcher, "export function pump(work) { return dispatchLifecycle(work) }");
+  files.set(dispatcher, "export function pump(work) { return lifecycle.run(work) }");
   files.set(lifecycle, "export function dispatchLifecycle(work) { return driveLifecycle(work) }");
   files.set(driver, "export function driveLifecycle(work) { return runEffect(work.read(), work.observe, work.append) }");
   files.set(route, "export function lookup(d) { return runEffect(d, locate, save) } export function read(d) { return runEffect(d, inspect, save) }");
@@ -270,7 +270,7 @@ export function checkDiscoveryControls() {
     ["src/media/alternate.ts", "export function run() { ops.claimIndependent(policy) }"],
     [seedAdapter, "export function bypass(adapter) { return adapter.nextDecision() }"],
     [seed, "export function push(repo) { repo.createJob(command) }"],
-    [dispatcher, "export function pump() { return dispatchLifecycle(queue.claimReuse()) }"],
+    [dispatcher, "export function pump() { return lifecycle.run(queue.claimReuse()) }"],
     [lifecycle, "export function dispatchLifecycle(work) { return work.kind === 'reuse' ? driveLifecycle(work) : driveLifecycle(other) }"],
     [driver, "export function driveLifecycle(work) { return work.next() }"],
     ["src/media/alternate.ts", "export function bypass(d) { return runEffect(d, observe, commit) }"],

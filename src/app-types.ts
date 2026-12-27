@@ -9,7 +9,7 @@ export type MediaType = import("@podible/application/formats").BookFormat;
 
 export type ReleaseStatus = ReleaseRow["status"];
 
-export type JobType = (typeof import("./job-types").JOB_TYPES)[number];
+export type JobType = import("./job-types").ReadableJobType;
 
 export type JobStatus = JobRow["status"];
 

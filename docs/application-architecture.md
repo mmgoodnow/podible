@@ -2,7 +2,7 @@
 
 Podible runs as one service with one SQLite database. Application operations
 decide what people can request, play or safely remove. The endpoints and
-background jobs call those operations. [History](http://127.0.0.1:8765/#application)
+background handlers call those operations. [History](http://127.0.0.1:8765/#application)
 tracks the measured state of each commit. Production rollout is separate.
 
 The [contract](../scripts/history/application-contract.json) is the source of
@@ -15,7 +15,7 @@ on failure. A phase is complete only when all its checks pass together.
 | Phase | Question the evidence must answer |
 | --- | --- |
 | A1 Application ownership | Do clients, webhooks, live streams and scheduled work use the same decisions, even when Seerr and a viewer ask twice? |
-| A2 Dependency inversion | What can each RPC and job actually do with the values it receives? Narrow types alone are insufficient. This is not a sandbox for arbitrary code. |
+| A2 Dependency inversion | What can each RPC and service actually do with the values it receives? Narrow types alone are insufficient. This is not a sandbox for arbitrary code. |
 | A3 Persistence and recovery | Can another edit, a lost lease or an uncertain external result survive a restart without overwriting data or repeating work? |
 | A4 Media families | Do audio and ebooks, movies, TV and a test-only album use one registered integration from admission through cleanup, without shipping music? |
 | A5 Read models | Can every page use the same verified availability while keeping each account's requests, progress and permitted actions separate? |
@@ -33,7 +33,7 @@ provider recovery, plus restart and off-page request regressions.
 | Check | What has to change | What to reject in review |
 | --- | --- | --- |
 | S1 | Every worker sees the saved items, their policy, who still wants them and the versions and files we already have. | Rebuilding that state from just “initial” or “upgrade”, or filling it in after validation. |
-| S2 | Build the common worker operations once. Give each job only the reads and guarded writes it needs. | A shared name around several copies of the same work, or passing a whole store to avoid wiring individual capabilities. |
+| S2 | Build the common worker operations once. Give each service only the reads and guarded writes it needs. | A shared name around several copies of the same work, or passing a whole store to avoid wiring individual capabilities. |
 | S3 | Process raw feed results through shared discovery, including the test family. Honor provider outages for both downloads and cross-seeds. | Requiring a fourth family to supply already matched releases, charging a retry during a provider hold, or changing the selected torrent on retry. |
 | S4 | Use the same viewer-specific facts for what can be played or requested everywhere. | Blocking my request because someone else asked first, leaking their activity, or hiding a usable copy during an upgrade. |
 | S5 | Retire replaced paths. Let the next manual repair run even after 256 commands. Remember previous results. | Forgetting old receipts, repeating a repair, or meeting the size limit through line packing, moving code out of the count or dropping product behavior. |
@@ -90,7 +90,7 @@ JSON-RPC / tRPC / HTTP       Seerr sync / scheduled work
    build those functions at startup. There is no shared `BooksRepo` to pass
    down, even behind a narrower type.
 2. For background work, follow [dispatch](../src/worker/operation-dispatcher.ts)
-   into the [job bindings](../src/worker/bindings/). A delayed result from a
+   into the [service bindings](../src/worker/bindings/). A delayed result from a
    worker that lost its lease must not overwrite the new worker's decision.
    The [recovery checks](../test/architecture/application-persistence.test.ts)
    also exercise a crash after an external service succeeds but before
@@ -134,8 +134,8 @@ album through the same operation at each stage. Check the actual evidence
 consumed and effects produced, not just membership in a registry. Adding
 the album must require no central edits. Delete the indexed/catalog split:
 no separate built-in and extension paths, no adapter that calls an old
-workflow and no fallback by family or job kind. Persisted job names remain
-wire identifiers, not a second authority for choosing an implementation.
+workflow and no fallback by family or service kind. Historical names on receipts
+are wire identifiers. Only the service registry supplies executable service kinds.
 
 - **A4.1 Admission to publication.** Follow normal server requests, search
   and feed results into dispatched work, provider calls and verified publications.
@@ -163,10 +163,11 @@ Keep the [51 lifecycle outcomes](lifecycle-requirements.md), 42 architecture
 checks and 49 applicable journeys green. These are safeguards, not A1-A6
 credit. The separate [scope guard](../test/architecture/application-surface.test.ts)
 pins **133 registered JSON-RPC methods** with auth and read/write flags,
-**118 tRPC procedures** including subscriptions, and **24 durable job kinds**.
+**118 tRPC procedures** including subscriptions, and **18 service kinds**.
 The dispatch check verifies each route name and transport against that list.
 The retired comparison services account for eleven removals from each API
-and four retired job kinds.
+and four retired job kinds. Seven further names remain readable only on old receipts.
+Local file verification is a service. Acquisition and reuse each run as direct operations.
 
 ## Baseline and audit
 

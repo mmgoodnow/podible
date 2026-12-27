@@ -10,7 +10,7 @@ type CoverQueue = {
   catalog: Pick<BookCatalog, "getBookRow">;
   getSettings(): { agents: { apiKey: string } };
   listJobsByType(type: "cover_generation"): JobRow[];
-  createJob(input: { type: "cover_generation"; bookId: number; maxAttempts: number; payload: { reason: "missing_cover" } }): JobRow;
+  schedule(input: { type: "cover_generation"; bookId: number; maxAttempts: number; payload: { reason: "missing_cover" } }): JobRow;
 };
 
 export function bindCoverQueue(source: CoverQueue, bookId: number): Parameters<typeof queueMissingCoverGeneration>[0] {
@@ -22,7 +22,7 @@ export function bindCoverQueue(source: CoverQueue, bookId: number): Parameters<t
     configured: () => Boolean(source.getSettings().agents.apiKey.trim()),
     pending: () => source.listJobsByType("cover_generation").find(job =>
       job.book_id === bookId && (job.status === "queued" || job.status === "running")),
-    enqueue: () => source.createJob({ type: "cover_generation", bookId, maxAttempts: 2, payload: { reason: "missing_cover" } }),
+    enqueue: () => source.schedule({ type: "cover_generation", bookId, maxAttempts: 2, payload: { reason: "missing_cover" } }),
   };
 }
 

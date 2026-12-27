@@ -7,7 +7,7 @@ import { attemptDemand, reservationManifest } from "@podible/lifecycle/store";
 import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
-import type { Change, Demand, File, Inspection, SequenceExtent, Version } from "@podible/engine/values/engine";
+import type { Change, Defect, Demand, File, Inspection, SequenceExtent, Version } from "@podible/engine/values/engine";
 import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
@@ -235,6 +235,15 @@ export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
   return {pin: {kind: "edition", id: choice.id}};
 }
 
+// Reports are scoped to the requested item. Preserve the source rejection
+// after repair so a later feed announcement cannot reinstall the same copy.
+export function reportedDefects(db: Database, items: readonly string[]): Defect[] {
+  return typedAll(db, sql<{ value: string }>`SELECT c.value -> '$.defect' AS value
+    FROM lifecycle_engine_events e JOIN json_each(e.decision, '$.changes') c
+    WHERE e.source_job_id IS NULL AND e.target IN (SELECT 'defect:'||value FROM json_each(${JSON.stringify(items)}))
+      AND c.value ->> '$.kind'='record-defect' ORDER BY e.id`).map(row => JSON.parse(row.value) as Defect);
+}
+
 export function readRequest(db: Database, acquisitionId: string) {
   const claims = reservations(db, acquisitionId);
   const { acquisition, work, format: stored } = required(claims)[0];
@@ -256,6 +265,7 @@ export function readRequest(db: Database, acquisitionId: string) {
   const extents = stored === "audio" ? previousExtents(db, acquisitionId, ids) : [];
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
   return { acquisition, demands, active, files, inspections: media.inspections, extents, retained, manifestation,
+    defects: reportedDefects(db, ids),
     publisher: claims[0]!.publisher, ...projectCatalog(db, work, stored, ids) };
 }
 

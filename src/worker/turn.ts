@@ -1,13 +1,11 @@
 import type { Transition } from "@podible/operations/store";
-import type { JobRow } from "../app-types";
 import type { SyncTransactionCallback } from "../db-transaction";
-import type { JobName, MachineJob, jobPolicy } from "../job-types";
+import type { ServiceKind, MachineKind, servicePolicy } from "../service-operations";
 import type { FeedDecisions } from "../media/feed-decisions";
 import type { maintenanceReceipts } from "./maintenance-operation";
 
-export type AcquisitionKind = Exclude<MachineJob, "chapter_analysis" | "torrent_reuse_backfill">;
-export type MaintenanceKind = { [K in JobName]: typeof jobPolicy[K]["mode"] extends "maintenance" ? K : never }[JobName];
-export type HandlerKind = Exclude<JobName, MachineJob | MaintenanceKind>;
+export type MaintenanceKind = { [K in ServiceKind]: typeof servicePolicy[K]["mode"] extends "maintenance" ? K : never }[ServiceKind];
+export type HandlerKind = Exclude<ServiceKind, MachineKind | MaintenanceKind>;
 type FeedResult = "committed" | { status: number | null; retryAt: number | null; previous: string | null };
 type State = Parameters<import("@podible/operations/store").Operations["checkpoint"]>[1];
 export type Receipts = {
@@ -17,22 +15,30 @@ export type Receipts = {
   recordResearch(key: string, value: State): void;
 };
 
-export type BaseTurn = {
-  job: JobRow;
-  stage: string;
-  state_json: string | null;
-  generation: number;
+export type ExecutionTurn = {
   active(): void;
   check(): void;
-  checkpoint(state: State, stage?: string): void;
   transaction<T>(action: SyncTransactionCallback<T>): T;
 };
 
+export type BaseTurn = ExecutionTurn & {
+  receipt: number;
+  book_id: number | null;
+  release_id: number | null;
+  input_json: string | null;
+  dedupe_key: string | null;
+  attempt_count: number;
+  stage: string;
+  state_json: string | null;
+  generation: number;
+  checkpoint(state: State): void;
+};
+
 // Only a selector sees the turn. The operation specifies its own two arguments.
-export type Turn<K extends JobName = JobName> = BaseTurn & (
+export type Turn<K extends ServiceKind = ServiceKind> = BaseTurn & (
   K extends HandlerKind ? { feedDecisions: FeedDecisions; syncReceipts: Receipts; deferProvider(ms: number): never }
   : K extends MaintenanceKind ? { maintenance: ReturnType<typeof maintenanceReceipts> }
   : {}
 );
 
-export type JobResult = "done" | Transition | (() => Transition);
+export type ServiceResult = "done" | Transition | (() => Transition);

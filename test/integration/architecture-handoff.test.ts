@@ -1,17 +1,15 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { previous } from "../fixtures/operation-upgrade";
 import { initializeApplication } from "../../src/db";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { terminalHistoryReader } from "../../src/db/terminal-history";
 import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
 import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 // Preserve exactly the archived records the current worker still reads on Cyprus.
 function fixture() {
-  const db = new Database(":memory:");
-  initializeApplication(db);
+  const db = previous();
   db.exec(`CREATE TABLE terminal_history (
     job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL, run_id TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
@@ -28,13 +26,14 @@ function fixture() {
 
 test("the dispatcher reads detached history but only executes a fresh generation on explicit retry", async () => {
   using db = fixture();
+  initializeApplication(db);
   const repo = testStores(db);
   repo.settings.ensureSettings();
   const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings() });
   expect(await tick()).toBe(false);
   expect(repo.jobs.getJobStatus(1)).toBe("succeeded");
   expect(repo.jobs.getJob(2)).toMatchObject({ status: "failed", attempt_count: 7 });
-  expect(repo.jobs.retryJob(2).status).toBe("queued");
+  expect(repo.jobs.retry(2).status).toBe("queued");
   expect(repo.jobs.jobExecutionGeneration(2)).toBe(1);
   expect(await tick()).toBe(true);
   expect(repo.jobs.getJobStatus(2)).toBe("succeeded");
@@ -44,16 +43,26 @@ test("the dispatcher reads detached history but only executes a fresh generation
   const fresh = testStores(db);
   expect(fresh.jobs.getJobStatus(2)).toBe("succeeded");
   db.exec("UPDATE terminal_history SET generation=99 WHERE job_id=1");
-  expect(() => testStores(db)).toThrow("Unconverted");
+  // After conversion the archive is immutable input to a completed migration.
+  expect(testStores(db).jobs.getJobStatus(1)).toBe("succeeded");
+});
+
+test("a detached history generation mismatch blocks the operation upgrade", () => {
+  using db = fixture();
+  db.exec("UPDATE terminal_history SET generation=99 WHERE job_id=1");
+  expect(() => initializeApplication(db)).toThrow("Unconverted");
 });
 
 test("detached history preserves Activity failure classification and legacy retry counts", () => {
   using db = fixture();
   db.exec(`UPDATE jobs SET type='torrent_reuse' WHERE id=2;
     UPDATE terminal_history SET type='torrent_reuse',failure_json='{"stage":"metainfo","httpStatus":429}' WHERE job_id=2`);
-  const reader = terminalHistoryReader(db);
-  expect(reader.read(["failed"]).get("failed")).toMatchObject({ status: "failed", attempt_count: 7, error: "unavailable" });
-  expect(reader.activityReuseFailure!("failed")).toEqual({ stage: "metainfo", httpStatus: 429 });
+  initializeApplication(db);
+  const reader = testStores(db).jobs;
+  expect(reader.getJob(2)).toMatchObject({ status: "failed", attempt_count: 7, error: "unavailable" });
+  expect(reader.listActivityJobs()).toMatchObject([{id:2,type:"torrent_reuse",status:"failed"}]);
+  expect(() => reader.retry(2)).toThrow("Historical");
+  expect(reader.activityReuseFailure(2)).toEqual({ stage: "metainfo", httpStatus: 429 });
 });
 
 test("archived transfer jobs remain readable via RPC without becoming executable alongside the clock", async () => {
@@ -64,6 +73,7 @@ test("archived transfer jobs remain readable via RPC without becoming executable
     VALUES('periodic:transfer-metrics','torrent_metrics_collect','observe','{"v":1}','waiting',0,0)`);
   const history = db.query("SELECT * FROM terminal_history ORDER BY job_id");
   const before = history.all();
+  initializeApplication(db);
   const repo = testStores(db);
   repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "archive", username: "archive", isAdmin: true });
@@ -84,11 +94,11 @@ test("archived transfer jobs remain readable via RPC without becoming executable
   for (const filter of [{ type }, {}])
     expect(await rpc("jobs.list", filter)).toMatchObject({ result: { jobs: [failed, success] } });
   // @ts-expect-error An old result is not an executable input, even from an untyped caller.
-  expect(() => repo.jobs.createJob({ type })).toThrow("Unknown executable job type");
-  expect(() => repo.jobs.retryJob(2)).toThrow("Historical job cannot be retried");
+  expect(() => repo.jobs.schedule({ type })).toThrow("Unknown service operation");
+  expect(() => repo.jobs.retry(2)).toThrow("Historical job cannot be retried");
   expect(await operationDispatcher({ db, getSettings: () => repo.settings.ensureSettings() })()).toBe(false);
   expect(await observeTransfers({ db, transferMetricsAdapters: { connection: null } })).toBe(true);
-  expect(db.query("SELECT id,status FROM operations").all()).toEqual([{ id: metricsId, status: "waiting" }]);
+  expect(db.query("SELECT id,status FROM operations WHERE created_at IS NULL").all()).toEqual([{ id: metricsId, status: "waiting" }]);
   expect(history.all()).toEqual(before);
   expect(testStores(db).jobs.listJobsByType(type)).toMatchObject([failed, success]);
 });
@@ -101,6 +111,6 @@ test.each(["ready", "waiting", "running", "failed"])("a leftover %s metrics job 
   db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms,lease)
     VALUES(?,'torrent_metrics_collect','sample','{"v":1,"jobId":3,"generation":0}',?,0,0,?)`,
     [run, status, status === "running" ? "expired" : null]);
-  expect(() => testStores(db)).toThrow("Unconverted");
+  expect(() => initializeApplication(db)).toThrow();
   expect(db.query("SELECT status FROM operations WHERE id=?").get(run)).toEqual({ status });
 });

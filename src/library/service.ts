@@ -4,7 +4,7 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import { IndexerSearchError } from "@podible/application/providers";
 import { rankSearchResults } from "@podible/books/selection";
 import type { MediaType } from "../app-types";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import { searchInventory } from "../media/indexer-discovery";
 import type { IndexerSearchBatch, SearchOptions } from "../media/indexer-gateway";
 
@@ -23,7 +23,7 @@ export async function runSearchBatch(settings: AppSettings, request: SearchReque
   return searchInventory(settings,request.media,request.query,options);
 }
 
-export function admitBookFormats(repo: Pick<JobStore,"admit">, bookId:number, media:MediaType[] = [...bookFormats],
+export function admitBookFormats(repo: Pick<LibraryStore,"admit">, bookId:number, media:MediaType[] = [...bookFormats],
   options:AutoAcquireOptions = {}, intent:"ensure" | "attempt" = "ensure") {
   const {primary,all} = repo.admit({kind:"book",bookId,formats:media,options,intent});
   return {acquisitionId:primary?.acquisition.id ?? null, acquisitionIds:all.map(row=>row.acquisition.id)};

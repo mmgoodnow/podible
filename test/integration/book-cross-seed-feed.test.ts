@@ -94,7 +94,7 @@ test("book reuse routes audio and ebook independently for already-imported books
       return { bookId: target.bookId, media: target.media, releaseIndexes: [0], reason: "Same book identity" };
     });
     for (const media of ["audio", "ebook"] as const) {
-      const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: f.ingest(media, media === "audio" ? AUTOBRR_ID_PREFIX : "") } });
+      const job = f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds: f.ingest(media, media === "audio" ? AUTOBRR_ID_PREFIX : "") } });
       await feedTask(f.ctx, job); await feedTask(f.ctx, job);
     }
     expect(new Set(scopes)).toEqual(new Set(["audio", "ebook"]));
@@ -109,7 +109,7 @@ test("book reuse routes audio and ebook independently for already-imported books
 test("book reuse rejects cross-format and invented target matches without queuing torrents", async () => {
   const f = fixture();
   try {
-    const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: f.ingest("audio") } });
+    const job = f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds: f.ingest("audio") } });
     for (const match of [{ bookId: f.book.id, media: "ebook" as const }, { bookId: f.book.id + 1, media: "audio" as const }]) {
       f.ctx.bookFeedMatcher = async () => [{ ...match, releaseIndexes: [0], reason: "Invalid projection" }];
       await expect(feedTask(f.ctx, job)).rejects.toThrow("unknown scope/release");

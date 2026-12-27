@@ -1,12 +1,12 @@
 import { spyOn } from "bun:test";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { workerInvoker } from "../../src/worker/invoker";
-import type { JobName } from "../../src/job-types";
+import type { ServiceKind } from "../../src/service-operations";
 
 // Observe after admission, not on enqueue or claim: coalesced jobs, for
 // example, complete without entering an operation.
 export function observeJobs() {
-  const started: { kind: JobName; id: number }[] = [];
+  const started: { kind: ServiceKind; id: number }[] = [];
   const invoke = workerInvoker.invoke;
   const spy = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
     const id = currentEffects()!.jobId;

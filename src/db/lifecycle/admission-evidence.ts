@@ -6,25 +6,15 @@ import { bookFormats, type BookFormat, type FamilyAdapter } from "@podible/appli
 import { directedSearch, type AutoAcquireOptions } from "@podible/application/book-search";
 import type { ReservationRequest } from "@podible/engine/values/engine";
 import type { ItemCommand } from "@podible/application/item-command";
-import type { JobStatus } from "../../app-types";
-import type { ensureJob } from "../job-records";
 import { bookReleaseRows } from "./book-attempts";
 import { bookScope } from "./discovery";
-import type { Lookup } from "./job-links";
+import type { Lookup } from "./reservations";
 import { recordDecisionReleases } from "./releases";
 import { videoScope, videoKey } from "./video-attempts";
 import { moviePlayback } from "./video-versions";
 import { requestReads } from "./request-reads";
 
 type Reason = "initial" | "recovery" | "upgrade";
-type JobRecord = Parameters<typeof ensureJob>[1];
-export interface AdmissionJob extends JobRecord {
-  payload?:Parameters<typeof ensureJob>[2];
-  previousJobId?:number;
-  reviewAssetIds?:number[];
-  status?:JobStatus;
-  nextRunAt?:string|null;
-}
 export type VideoInput = {reason:Reason;decision?:object} & (
   | {kind:"movie";targetId:number;exclude?:number;requestId?:number}
   | {kind:"tv";requestId:number;episodes?:number[];seasons?:boolean}

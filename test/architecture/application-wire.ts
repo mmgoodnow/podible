@@ -500,13 +500,13 @@ export async function rejectInvalidWire() {
     const version = persisted.query("PRAGMA data_version");
     const before = version.get();
     const books = persisted.query("SELECT id FROM books");
-    const jobs = persisted.query("SELECT type FROM jobs");
+    const operations = persisted.query("SELECT kind FROM operations");
     const rejected = async (request: Request, status = 200, decisions = 0) => {
       const payload = await json(wire, request, status);
       expect(invocations, request.url).toHaveBeenCalledTimes(decisions);
       expect(version.get(), request.url).toEqual(before);
       expect(books.all()).toEqual([{ id: bookId }]);
-      expect(jobs.all()).toEqual([]);
+      expect(operations.all()).toEqual([]);
       return payload;
     };
     const headers = { cookie: admin.cookie, origin };
@@ -552,6 +552,6 @@ export async function rejectInvalidWire() {
     expect(version.get()).not.toEqual(before);
     expect(invocations).toHaveBeenCalledTimes(2);
     expect(books.all()).toEqual([]);
-    expect(jobs.all()).toEqual([{ type: "reconcile" }]);
+    expect(operations.all()).toEqual([{ kind: "reconcile" }]);
   }
 }

@@ -1,20 +1,20 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import { settings } from "../runtime/persistence/accounts";
-import { operations } from "../runtime/persistence/jobs";
+import { operations } from "../runtime/persistence/operations";
 import { crossSeed, transferMetrics } from "../runtime/persistence/transfers";
-import { workerJobs } from "./job-connection";
+import { workerStore } from "./connection";
 import type { TransferMetricsRepo } from "../media/transfer-metrics";
 import { storageRoots } from "../media/managed-roots";
 import { stewardshipConnection } from "../media/torrent-stewardship";
 import { metricsId } from "../db/operations";
-import { LostLease } from "../runtime/lease";
+import { executeOperation } from "./operation-dispatcher";
 import { collectTransferMetrics, metricReader, type TransferMetricsAdapters, type TransferSamples } from "../media/transfer-metrics-collect";
 import { TRANSFER_METRICS_INTERVAL_MS } from "../media/transfer-metrics-types";
-import { metricsWork } from "../db/operation-jobs";
+import { metricsWork } from "../db/service-operations";
 import { claimObservation, exclusivePending } from "./operation-admission";
 
-const { kind, leaseMs } = metricsWork;
+const { kind } = metricsWork;
 export { metricsId };
 type Context = {
   db: Database;
@@ -23,10 +23,10 @@ type Context = {
   shouldStop?: () => boolean;
 };
 
-function transferSamples(db: Database, jobs: JobStore, active: () => void,
+function transferSamples(db: Database, repository: LibraryStore, active: () => void,
   adapters: TransferMetricsAdapters | undefined, complete: (finish: () => void) => void): TransferSamples {
-  const guard = jobs.writeFence(db);
-  const config = settings(db, guard), metrics = transferMetrics(db, jobs), seeds = crossSeed(db, guard);
+  const guard = repository.writeFence(db);
+  const config = settings(db, guard), metrics = transferMetrics(db, repository), seeds = crossSeed(db, guard);
   const now = adapters?.now?.() ?? Date.now();
   const reader = metricReader(stewardshipConnection({ connection: adapters?.connection }), now, active);
   let receipts: Map<string, ReturnType<TransferMetricsRepo["receipts"]>[number]>;
@@ -37,7 +37,7 @@ function transferSamples(db: Database, jobs: JobStore, active: () => void,
       return current && storageRoots(current);
     },
     learn(at) {
-      jobs.transaction(() => metrics.learnCachedTrackers(at));
+      repository.transaction(() => metrics.learnCachedTrackers(at));
       receipts = new Map(metrics.receipts().map(row => [row.command.operationId, row]));
     },
     page: after => metrics.inventory(after, 100),
@@ -53,7 +53,7 @@ function transferSamples(db: Database, jobs: JobStore, active: () => void,
       return !!receipt && ["audio", "ebook"].includes(receipt.command.scope.media);
     },
     save(record, metric) {
-      jobs.transaction(() => {
+      repository.transaction(() => {
         metrics.writeRecord(record, metric);
         if (metric.verified) for (const tracker of metric.trackers) metrics.inferTracker(tracker.host, null, metric.observedAt);
       });
@@ -67,52 +67,29 @@ export async function observeTransfers(ctx: Context) {
   const { db } = ctx;
   const locks = ctx.activeLocks ??= new Set();
   if (ctx.shouldStop?.() || exclusivePending(locks)) return false;
-  const jobs = workerJobs(db);
+  const repository = workerStore(db);
   const ops = operations(db);
   const prior = ops.get(metricsId);
   if (!prior) ops.enqueue(metricsId, kind, "observe", { v: 1 });
   else if (prior.due_ms > Date.now()) return false;
   const reservation = claimObservation(db, locks);
   if (!reservation) return false;
-  const { claim } = reservation;
   const started = Date.now();
-  let lost = false;
-  function assertActive() {
-    const current = ops.get(metricsId);
-    if (lost || current?.status !== "running" || !metricsWork.accepts(current) ||
-        current.lease !== claim!.lease || current.due_ms <= Date.now())
-      throw new LostLease("Transfer observation expired");
-  }
-  const timer = setInterval(() => {
-    try { assertActive(); if (!ops.renew(claim, leaseMs)) lost = true; }
-    catch { lost = true; }
-  }, leaseMs / 3);
-  try {
-    const scoped = jobs.guarded(assertActive);
-    await collectTransferMetrics(transferSamples(db, scoped, assertActive, ctx.transferMetricsAdapters, finish => {
-      ops.advance(claim, () => {
-        assertActive();
-        finish();
-        return { to: "waiting", stage: "observe", deadline: started + TRANSFER_METRICS_INTERVAL_MS };
-      });
-    }));
-    return true;
-  } catch (error) {
-    if (!lost && !(error instanceof LostLease)) {
-      // Following a second failure, resume at normal cadence; observations
-      // describe the latest counters rather than a backlog of obligations.
-      ops.advance(claim, () => {
-        assertActive();
-        return claim.failures === 0
-          ? { to: "retry", at: Date.now() + 5000, limit: 2, reason: "observation-failed" }
-          : { to: "waiting", stage: "observe", deadline: Date.now() + TRANSFER_METRICS_INTERVAL_MS,
-              state: { v: 1, error: "observation-failed" } };
-      });
-    }
-    throw error;
-  } finally {
-    lost = true;
-    clearInterval(timer);
-    reservation.release();
-  }
+  await executeOperation(db, reservation, async (_, turn) => {
+    const scoped = repository.guarded(turn.check);
+    let finish: (() => void) | undefined;
+    await collectTransferMetrics(transferSamples(db, scoped, turn.active, ctx.transferMetricsAdapters, save => { finish = save; }));
+    return () => {
+      if (!finish) throw Error("Missing transfer observation");
+      finish();
+      return { to: "waiting", stage: "observe", deadline: started + TRANSFER_METRICS_INTERVAL_MS };
+    };
+  }, {
+    // Only the latest counters matter. Resume normal cadence after two failures.
+    retry: claim => claim.failures === 0
+      ? { to: "retry", at: Date.now() + 5000, limit: 2, reason: "observation-failed" }
+      : { to: "waiting", stage: "observe", deadline: Date.now() + TRANSFER_METRICS_INTERVAL_MS,
+          state: { v: 1, error: "observation-failed" } },
+  });
+  return true;
 }

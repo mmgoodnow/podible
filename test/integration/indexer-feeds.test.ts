@@ -158,7 +158,7 @@ async function setup() {
   const done = (id: number) =>
     wait(() => repo.jobs.getJob(id)?.status === "succeeded");
   const sync = async () => {
-    const job = repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
+    const job = repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await done(job.id);
     await wait(() =>
       repo.jobs.listExecutionJobs().every((job) => job.status === "succeeded"),
@@ -175,8 +175,8 @@ async function setup() {
     table:
       | "release_inbox"
       | "release_considerations"
-      | "jobs"
-      | "job_executions"
+      | "operation_receipts"
+      | "operations"
       | "movie_version_keys",
   ) =>
     (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
@@ -234,7 +234,7 @@ test("feed sync shares one paginated inbox, stops at the previous head, and repl
         .map((job) => JSON.parse(job.payload_json!).releaseIds.length)
         .sort((a, b) => a - b),
     ).toEqual([1, 2, 100]);
-    const beforeCommands = s.count("job_executions");
+    const beforeCommands = s.count("operations");
     s.requests.length = 0;
     await pollIndexers({ ...s.context, indexerFeedGateway: s.gateway() });
     expect(s.requests.map((url) => url.searchParams.get("offset"))).toEqual([
@@ -242,7 +242,7 @@ test("feed sync shares one paginated inbox, stops at the previous head, and repl
     ]);
     expect(s.count("release_inbox")).toBe(103);
     expect(s.repo.jobs.listJobsByType("movie_feed_match")).toHaveLength(3);
-    expect(s.count("job_executions")).toBe(beforeCommands);
+    expect(s.count("operations")).toBe(beforeCommands);
     expect(s.searches()).toBe(0);
   } finally {
     await s.close();
@@ -302,9 +302,9 @@ for (const deleted of [1, 4]) {
       expect(feed.head_key).toBe(feedReleaseKey(fresh[0]!));
       expect(JSON.parse(feed.boundary_json!)).toEqual(fresh.slice(0, 5).map(feedReleaseKey));
       expect(s.count("release_inbox")).toBe(109);
-      const before = s.count("job_executions");
+      const before = s.count("operations");
       await pollIndexers({ ...s.context, indexerFeedGateway: s.gateway() });
-      expect(s.count("job_executions")).toBe(before);
+      expect(s.count("operations")).toBe(before);
       expect(s.searches()).toBe(0);
     } finally { await s.close(); }
   });
@@ -447,7 +447,7 @@ test("committed anchors survive a later provider failure and restart without dup
       return gateway.page(...args);
     } };
     const runtime = await s.start();
-    const sync = s.repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
+    const sync = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await until(async () => { await runtime.reconcile(); return s.repo.jobs.getJob(sync.id)?.status === "failed"; });
     expect(failedAfterCommit).toBe(true);
     const runId = s.repo.jobs.getJobExecution(sync.id)!.run_id;
@@ -468,7 +468,7 @@ test("committed anchors survive a later provider failure and restart without dup
     let networkReads = 0;
     s.context.indexerFeedGateway = { page: async () => { networkReads++; throw new Error("Completed feed pages must replay locally"); } };
     await s.start();
-    repo.jobs.retryJob(sync.id);
+    repo.jobs.retry(sync.id);
     await s.done(sync.id);
     expect(repo.jobs.getJobExecution(sync.id)!.run_id).toBe(runId);
     expect(networkReads).toBe(0);
@@ -485,13 +485,12 @@ function pageHistory(db:Database) {
   const rows=db.query<{id:number;title:string},[]>(
     "SELECT id,payload_json->>'$.title' AS title FROM release_inbox ORDER BY id").all();
   const pages=db.query<{event_id:string;event:string;at:string;job:number;run_id:string;ids:string},[]>(`
-    SELECT e.event_id,e.event,e.at,e.source_job_id AS job,x.run_id,j.payload_json->'$.releaseIds' AS ids
-    FROM lifecycle_engine_events e LEFT JOIN jobs j ON j.id=e.source_job_id AND j.type='movie_feed_match'
-    LEFT JOIN job_executions x ON x.job_id=j.id
+    SELECT e.event_id,e.event,e.at,e.source_job_id AS job,j.id AS run_id,j.input_json->'$.releaseIds' AS ids
+    FROM lifecycle_engine_events e LEFT JOIN operations j ON j.receipt=e.source_job_id AND j.kind='movie_feed_match'
     WHERE e.event->>'$.kind'='arrived' ORDER BY e.id`).all();
   expect(pages.every(p=>!!p.run_id && !!p.job && !!p.ids)).toBe(true);
   expect(pages.flatMap(p=>JSON.parse(p.ids) as number[])).toEqual(rows.map(r=>r.id));
-  expect(db.query("SELECT id FROM jobs WHERE type='movie_feed_match' ORDER BY id").values())
+  expect(db.query("SELECT receipt FROM operations WHERE kind='movie_feed_match' ORDER BY receipt").values())
     .toEqual(pages.map(p=>[p.job]));
   expect(db.query("SELECT id FROM lifecycle_acquisitions").values()).toEqual([]);
   expect(db.query("SELECT acquisition_id FROM lifecycle_engine_deliveries").values()).toEqual([]);
@@ -516,17 +515,17 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       await pollIndexers(s.context);
       const before = s.repo.releaseInbox.feed(feedId)!;
       const original=pageHistory(s.db);
-      const jobs = s.count("jobs"),
-        commands = s.count("job_executions");
+      const jobs = s.count("operation_receipts"),
+        commands = s.count("operations");
       s.setRows([
         ...Array.from({ length: 200 }, (_, i) => result(`new-${i}`)),
         result("final-new"), result("old-head"),
       ]);
       s.db.exec(
         failureAt === "second-fanout"
-          ? `CREATE TRIGGER reject_feed BEFORE INSERT ON job_executions
-           WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='movie_feed_match'
-             AND (SELECT COUNT(*) FROM jobs WHERE type='movie_feed_match')>=3
+          ? `CREATE TRIGGER reject_feed BEFORE INSERT ON operations
+           WHEN NEW.kind='movie_feed_match'
+             AND (SELECT COUNT(*) FROM operations WHERE kind='movie_feed_match')>=2
            BEGIN SELECT RAISE(ABORT,'injected feed commit failure'); END`
           : `CREATE TRIGGER reject_feed BEFORE UPDATE OF head_key ON indexer_feeds
            WHEN NEW.head_key != OLD.head_key
@@ -540,15 +539,15 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       expect(held.rows.map(r=>r.title)).toEqual([result("old-head").title,
         ...Array.from({length:survived*100},(_,i)=>result("new-"+i).title)]);
       expect(held.pages).toHaveLength(1+survived);
-      expect(s.count("jobs")).toBe(jobs+survived);
-      expect(s.count("job_executions")).toBe(commands+survived);
+      expect(s.count("operation_receipts")).toBe(jobs+survived);
+      expect(s.count("operations")).toBe(commands+survived);
       expect(s.db.query("SELECT id FROM lifecycle_engine_events WHERE decision IS NOT NULL").values()).toEqual([]);
       expect(s.repo.releaseInbox.feed(feedId)).toEqual(before);
       s.db.exec("DROP TRIGGER reject_feed");
       await pollIndexers(s.context);
       expect(s.count("release_inbox")).toBe(202);
-      expect(s.count("jobs")).toBe(jobs + 3);
-      expect(s.count("job_executions")).toBe(commands + 3);
+      expect(s.count("operation_receipts")).toBe(jobs + 3);
+      expect(s.count("operations")).toBe(commands + 3);
       const recovered=expectPreserved(s.db,held);
       expect(recovered.rows.at(-1)!.title).toBe(result("final-new").title);
       expect(recovered.pages).toHaveLength(4);
@@ -557,7 +556,7 @@ for (const failureAt of ["second-fanout", "cursor"]) {
         feedReleaseKey(result("new-0")),
       );
       await pollIndexers(s.context);
-      expect(s.count("jobs")).toBe(jobs + 3);
+      expect(s.count("operation_receipts")).toBe(jobs + 3);
       expect(s.count("release_inbox")).toBe(202);
       expect(pageHistory(s.db)).toEqual(recovered);
     } finally {
@@ -705,7 +704,7 @@ for (const outage of ["cooldown", "429", "503", "403"] as const) {
           : new Response(xml([result(`healthy-${url.searchParams.get("cat")}`)], 0, 1));
       });
       const runtime = await s.start();
-      const job = s.repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 3 });
+      const job = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 3 });
       await s.done(job.id);
       expect(mediaCalls).toEqual(["movie", "tv", "audio", "ebook"]);
       expect(s.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
@@ -752,7 +751,7 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
       WHEN NEW.last_error IS NOT NULL
       BEGIN SELECT RAISE(ABORT,'injected failure storage outage'); END`);
     const runtime = await s.start();
-    const job = s.repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
+    const job = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await until(async () => { await runtime.reconcile(); return s.repo.jobs.getJob(job.id)?.status === "failed"; });
     const runId = s.repo.jobs.getJobExecution(job.id)!.run_id;
     const failed = s.repo.operations.get(runId);
@@ -773,7 +772,7 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
       return new Response(xml([result("healthy-first")], 0, 1));
     });
     const restarted = await s.start();
-    s.repo.jobs.retryJob(job.id);
+    s.repo.jobs.retry(job.id);
     await s.done(job.id);
     expect(s.repo.jobs.jobExecutionGeneration(job.id)).toBe(0);
     const blocked = s.repo.releaseInbox.feed(feedId)!;
@@ -839,10 +838,10 @@ for (const interruption of ["cancellation", "configuration", "programming"] as c
         throw new IndexerError(indexerFailure(source.name, 429, Date.now() + 300_000));
       } };
       const runtime = await s.start();
-      const job = s.repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
+      const job = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
       await runtime.reconcile();
       await until(() => entered);
-      if (interruption === "cancellation") s.repo.jobs.markJobCancelled(job.id, "Fixture cancellation");
+      if (interruption === "cancellation") s.repo.jobs.cancel(job.id, "Fixture cancellation");
       if (interruption === "configuration") {
         const settings = s.repo.settings.ensureSettings();
         settings.prowlarr.apiKey = "repaired-key";
@@ -909,7 +908,7 @@ test("matching dispatch rolls back acquisition/outbox with its consideration and
       .exec(`CREATE TRIGGER reject_consideration BEFORE INSERT ON release_considerations
       BEGIN SELECT RAISE(ABORT,'injected consideration failure'); END`);
     s.setRows([fromOffer(s.fixture.addOffer("atomic-recovery", 1280))]);
-    const sync = s.repo.jobs.createJob({
+    const sync = s.repo.jobs.schedule({
       type: "indexer_feed_sync",
       maxAttempts: 1,
     });
@@ -928,7 +927,7 @@ test("matching dispatch rolls back acquisition/outbox with its consideration and
     expect(s.fixture.stats.snatches).toBe(0);
     expect(s.repo.jobs.pendingJobs()).toHaveLength(0);
     s.db.exec("DROP TRIGGER reject_consideration");
-    s.repo.jobs.retryJob(match.id);
+    s.repo.jobs.retry(match.id);
     await s.done(match.id);
     await s.wait(() =>
       s.repo.jobs.listExecutionJobs().every((job) => job.status === "succeeded"),
@@ -976,7 +975,7 @@ test("retrying an interrupted dispatch after successful promotion uses the sourc
       request.targetId,
     )!.active_version_id!;
     s.setRows([fromOffer(s.fixture.addOffer("replay-upgrade", 1920))]);
-    s.repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
+    s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await until(async () => {
       await runtime.reconcile();
       return s.repo.jobs.listJobsByType("movie_feed_match")[0]?.status === "failed";
@@ -1001,7 +1000,7 @@ test("retrying an interrupted dispatch after successful promotion uses the sourc
     ).toEqual({ job_id: upgrade.job_id! });
     expect(s.repo.operations.get(sourceRunId)?.status).toBe("failed");
     s.db.exec("DROP TRIGGER interrupt_dispatch");
-    s.repo.jobs.retryJob(match.id);
+    s.repo.jobs.retry(match.id);
     await s.done(match.id);
     await s.wait(() =>
       s.repo.jobs.listExecutionJobs().every((job) => job.status === "succeeded"),
@@ -1058,7 +1057,7 @@ test("RSS routes an upgrade through SQLite without searches, keeps old content u
     const bytes = await fs.readFile(oldFile);
     const better = s.fixture.addOffer("better", 1920);
     s.setRows([fromOffer(better)]);
-    s.repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
+    s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await s.wait(() => paused);
     expect(movieRequestView(forMovieRequestView(s.repo), request.requestId)).toMatchObject({
       available: true,
@@ -1095,7 +1094,7 @@ test("RSS routes an upgrade through SQLite without searches, keeps old content u
     expect(s.fixture.stats.removals).toBe(0);
     expect(s.fixture.downloads.size).toBe(2);
     expect(await fs.readFile(oldFile)).toEqual(bytes);
-    const maintenance = s.repo.jobs.createJob({
+    const maintenance = s.repo.jobs.schedule({
       type: "movie_reconcile",
       maxAttempts: 1,
     });
@@ -1119,7 +1118,7 @@ test("redelivery of a handled release does not wait for its own movie acquisitio
     expect(s.repo.movies.currentAcquisition(request.targetId)).toBeTruthy();
     s.context.movieFeedMatcher = async () => { throw new Error("Already considered movie reached matcher"); };
     await feedTask(s.context, job!);
-    const later = s.repo.jobs.createJob({ type: "movie_feed_match", payload: JSON.parse(job!.payload_json!) });
+    const later = s.repo.jobs.schedule({ type: "movie_feed_match", payload: JSON.parse(job!.payload_json!) });
     await feedTask(s.context, later);
     expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
     expect(s.count("release_considerations")).toBe(1);
@@ -1156,7 +1155,7 @@ test("a busy acquisition durably waits, then consumes its retained RSS candidate
     await s.start();
     await s.wait(() => paused);
     s.setRows([fromOffer(better)]);
-    s.repo.jobs.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
+    s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await s.wait(async () => {
       const match = s.repo.jobs.listJobsByType("movie_feed_match")[0];
       const link = match && s.repo.jobs.getJobExecution(match.id);

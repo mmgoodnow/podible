@@ -13,7 +13,7 @@ initializeApplication(db);
 const repo = testStores(db);
 repo.settings.ensureSettings();
 repo.catalog.createBook({ title: "Stall", author: "Fixture" });
-repo.jobs.createJob({ type: "metadata_hydration", payload: { secret: "private-payload" } });
+repo.jobs.schedule({ type: "metadata_hydration", payload: { secret: "private-payload" } });
 using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
   effectPhase("private-phase");
   currentEffects()!.signal.addEventListener("abort", () => port.postMessage("aborted"), { once: true });

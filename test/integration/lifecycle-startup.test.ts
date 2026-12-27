@@ -60,8 +60,8 @@ test("first boot and offline conversion install identical application objects an
   expect(fresh.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
   expect(fresh.query("PRAGMA foreign_key_check").values()).toEqual([]);
   const repo = testStores(fresh);
-  const job = repo.jobs.createJob({ type:"metadata_hydration" });
-  expect(() => fresh.run("UPDATE jobs SET acquisition_id='missing' WHERE id=?", [job.id])).toThrow(/FOREIGN KEY/);
+  const job = repo.jobs.schedule({ type:"metadata_hydration" });
+  expect(() => fresh.run("UPDATE operations SET acquisition_id='missing' WHERE receipt=?", [job.id])).toThrow(/FOREIGN KEY/);
   using worker = openDatabase(f.file);
   expect(testStores(worker).jobs.getJob(job.id)).toEqual(job);
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);

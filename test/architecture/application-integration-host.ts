@@ -141,7 +141,7 @@ function prepare(f: Host, feedOnly: boolean) {
       title: feed, provider: tracker.name, mediaType, guid: feed, url: tracker.baseUrl + "/" + feed,
       infoHash: null, sizeBytes: 4096, seeders: 1, leechers: 0, raw: {},
     }], now);
-    return f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds } }).id;
+    return f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds } }).id;
   }
   async function drain() {
     const tick = worker();

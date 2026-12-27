@@ -50,7 +50,7 @@ async function fixture() {
     const now = new Date().toISOString();
     if (mode === "rss") repo.releaseInbox.ensureFeed("copy-feed","fixture","ebook",now);
     const feedCandidateIds = mode === "rss" ? repo.releaseInbox.ingest("copy-feed",[...selected,...alternatives],now) : undefined;
-    const job = repo.jobs.createJob({type:"acquire",bookId:book.id,payload:{
+    const job = repo.jobs.schedule({type:"acquire",bookId:book.id,payload:{
       bookId:book.id,media:["ebook"],forceAgent:true,feedCandidateIds,
     }});
     const reviewer = model([...(mode==="search" ? [{primaryQuery:"Dune Frank Herbert",alternateQuery:null}] : []),

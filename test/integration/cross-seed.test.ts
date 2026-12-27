@@ -3,8 +3,7 @@ import { historicalSeed, historicalMatches } from "../fixtures/historical-reuse"
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { storedTvAttempt } from "../fixtures/jobs";
 import {
-  forCrossSeedOffer, forCrossSeedPlan, forJobLockKeys,
-  forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
+  forCrossSeedOffer, forCrossSeedPlan, forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
   forSelectedCopyOffer, forStateRead,
 } from "../fixtures/inputs";
 import { finishFixtureVideo } from "../fixtures/pressure";
@@ -33,7 +32,7 @@ import { discoveryTick, feedTask } from "../fixtures/feed-worker";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { lockSetsConflict } from "@podible/operations/scheduler";
-import { jobLockKeys } from "../../src/worker/locks";
+import { admissionKeys } from "../fixtures/job-admission";
 import { type TorrentRef, type DownloadLocation } from "../../src/media/torrent-client";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { fixtureServices } from "../fixtures/tv-services";
@@ -50,14 +49,14 @@ test.each(["http", "network", "inventory"])("detached Activity explains a failed
       throw scenario === "http" ? new MetainfoHttpError(401, 5000) : new Error("private podible:metainfo-http:429");
     };
     const { jobId } = historicalSeed(forQueueCrossSeed(f.repo), f.command);
-    f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(jobId);
+    f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(jobId);
     const tick = operationDispatcher(f.ctx);
     await expect(tick()).rejects.toThrow();
     const reopened = testStores(f.db);
     expect(reopened.jobs.getJob(jobId)?.error).not.toContain("private");
     expect(reopened.jobs.activityReuseFailure(jobId)).toEqual(scenario === "inventory" ? { stage: "inventory" }
       : { stage: "metainfo", httpStatus: scenario === "http" ? 401 : null });
-    reopened.jobs.retryJob(jobId);
+    reopened.jobs.retry(jobId);
     expect(reopened.jobs.activityReuseFailure(jobId)).toBeNull();
     expect(f.counts().adds).toBe(0);
   } finally { await f.cleanup(); }
@@ -163,7 +162,7 @@ test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cool
     expect(f.repo.operations.get(id)?.stage).toBe("register");
     expect(f.counts().adds).toBe(0);
     if (scenario === "revoked") {
-      f.repo.jobs.markJobCancelled(jobId);
+      f.repo.jobs.cancel(jobId);
       expect(await tick()).toBe(false);
       expect(f.counts().adds).toBe(0);
       return;
@@ -220,7 +219,7 @@ test.each([false, true])("a proxy 429 parks reuse until recovery or a configurat
     if (recovered) expect(result.outcome?.kind).toBe("skipped");
     else {
       expect(f.repo.jobs.activityReuseFailure(result.jobId)).toEqual({ stage: "metainfo", httpStatus: 401 });
-      f.repo.jobs.retryJob(result.jobId);
+      f.repo.jobs.retry(result.jobId);
       expect((await execute(f, result)).outcome?.kind).toBe("skipped");
       expect(calls).toHaveLength(3);
     }
@@ -481,7 +480,7 @@ test("retrying a size-rejected historical command preserves identity and refetch
     f.adapters.fetchMetainfo = async () => { fetches++; return f.metainfo; };
     expect(f.repo.jobs.getJob(receipt.jobId)?.status).toBe("failed");
     const runId = f.repo.jobs.getJobExecution(receipt.jobId)!.run_id;
-    f.repo.jobs.retryJob(receipt.jobId);
+    f.repo.jobs.retry(receipt.jobId);
     expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
     expect(fetches).toBe(3); // initial rejection, plan and register each read current evidence
     expect(f.repo.jobs.getJobExecution(receipt.jobId)!.run_id).toBe(runId);
@@ -511,7 +510,7 @@ test("reuse does not snatch a release with an already-registered advertised iden
   try {
     const ref = { clientId: f.adapters.client!(f.command.scope).id, nativeId: f.metadata.infoHash };
     const command = { ...f.command, operationId: randomUUID() };
-    const job = f.repo.jobs.createJob({ type: "torrent_reuse" });
+    const job = f.repo.jobs.schedule({ type: "torrent_reuse" });
     f.repo.crossSeed.saveReceipt({ command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at });
     f.repo.reuse.reserveReuseTorrent(ref, { rootId: "movies", relativePath: "existing" }, "existing", f.command.scope, command.operationId);
     f.adapters.fetchMetainfo = async () => { throw new Error("Unexpected upstream fetch"); };
@@ -577,7 +576,7 @@ test("a lost add checkpoint reconciles the same owned record and never repeats p
     expect(f.counts().adds).toBe(1);
     expect(f.repo.crossSeed.optimisticRegistration(f.command.operationId)).toBeNull();
     f.db.exec("DROP TRIGGER lose_registration");
-    f.repo.jobs.retryJob(receipt.jobId);
+    f.repo.jobs.retry(receipt.jobId);
     const result = await execute(f, receipt);
     expect(result.outcome?.kind).toBe("seeding");
     expect(f.counts()).toEqual({ adds: 1, resumes: 1, stops: 0 });
@@ -634,7 +633,7 @@ test("a supplied offer keeps its receipt lane and execution despite an item-like
   try {
     const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     f.db.run("UPDATE jobs SET dedupe_key=? WHERE id=?", ["item-job:" + randomUUID(), receipt.jobId]);
-    expect(jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(receipt.jobId)!)).toEqual([`movie-target:${f.command.scope.targetId}`]);
+    expect(admissionKeys(f.repo, receipt.jobId)!).toEqual([`movie-target:${f.command.scope.targetId}`]);
     expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
     expect(f.counts().adds).toBe(1);
   } finally { await f.cleanup(); }
@@ -649,11 +648,11 @@ test.each(["extra field", "invalid UUID", "foreign receipt"])("reuse rejects an 
     if (fault === "foreign receipt") {
       operationId = randomUUID();
       const other = historicalSeed(forQueueCrossSeed(f.repo), { ...f.command, operationId });
-      f.repo.jobs.markJobCancelled(other.jobId);
+      f.repo.jobs.cancel(other.jobId);
     }
     const payload = fault === "extra field" ? { operationId, action: "reuse" } : { operationId };
     f.db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify(payload), jobId]);
-    expect(jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(jobId)!)).toEqual(["*"]);
+    expect(admissionKeys(f.repo, jobId)!).toEqual(["*"]);
     await expect(operationDispatcher(f.ctx)()).rejects.toThrow("Unknown reuse execution");
     expect(f.counts().adds).toBe(0);
   } finally { await f.cleanup(); }
@@ -663,7 +662,7 @@ test("reuse holds its target lane, not a global lock that blocks unrelated acqui
   const f = await fixture();
   try {
     const queued = historicalSeed(forQueueCrossSeed(f.repo), f.command);
-    const keys = jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(queued.jobId)!);
+    const keys = admissionKeys(f.repo, queued.jobId)!;
     expect(keys).toEqual([`movie-target:${f.command.scope.targetId}`]);
     expect(lockSetsConflict(new Set(keys), ["tv-target:99"])).toBe(false);
     expect(lockSetsConflict(new Set(keys), [`movie-target:${f.command.scope.targetId}`])).toBe(true);
@@ -675,17 +674,17 @@ test("TV reuse has an independent per-target lane while retention and unknown sc
   const f = await fixture();
   try {
     const command = crossSeedCommandSchema.parse({ ...f.command, scope: { media: "tv", targetId: 123 } });
-    const job = f.repo.jobs.createJob({ type: "torrent_reuse", payload: { operationId: command.operationId } });
+    const job = f.repo.jobs.schedule({ type: "torrent_reuse", payload: { operationId: command.operationId } });
     f.repo.crossSeed.saveReceipt({ command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at });
-    const keys = jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(job.id)!);
+    const keys = admissionKeys(f.repo, job.id)!;
     expect(keys).toEqual(["reuse:tv:123"]);
     expect(lockSetsConflict(new Set(keys), ["tv-target:123"])).toBe(false);
     expect(lockSetsConflict(new Set(keys), ["reuse:tv:123"])).toBe(true);
     expect(lockSetsConflict(new Set(keys), ["reuse:tv:124"])).toBe(false);
     expect(lockSetsConflict(new Set(keys), ["*"])).toBe(true);
     expect(lockSetsConflict(new Set(["*"]), keys)).toBe(true);
-    const unknown = f.repo.jobs.createJob({ type: "torrent_reuse", payload: { operationId: randomUUID() } });
-    expect(jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(unknown.id)!)).toEqual(["*"]);
+    const unknown = f.repo.jobs.schedule({ type: "torrent_reuse", payload: { operationId: randomUUID() } });
+    expect(admissionKeys(f.repo, unknown.id)!).toEqual(["*"]);
   } finally { await f.cleanup(); }
 });
 
@@ -843,7 +842,7 @@ test("eviction fencing and immutable inbox identity reject commands without star
 test("completed targets are considered by RSS without per-title searches or waiting for a quality upgrade", async () => {
   const f = await fixture();
   try {
-    const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] } });
+    const job = f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] } });
     const ctx = { ...f.ctx, movieFeedMatcher: async () => [{ targetId: f.command.scope.targetId, releaseIndexes: [0], reason: "Same movie, another tracker" }] };
     await feedTask(ctx, job); await feedTask(ctx, job);
     const operations = f.repo.crossSeed.receipts();
@@ -889,7 +888,7 @@ test("RSS reuse queues every routed release rather than silently dropping the fi
     const ids = f.repo.releaseInbox.ingest(entry.feed_id, Array.from({ length: 6 }, (_, i) => ({
       ...entry.result, guid: `extra-${i}`, infoHash: null,
     })), now);
-    const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: ids } });
+    const job = f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds: ids } });
     await feedTask({ ...f.ctx, movieFeedMatcher: async () => [{ targetId: f.command.scope.targetId,
       releaseIndexes: ids.map((_, i) => i), reason: "Same work" }] }, job);
     expect(f.repo.crossSeed.receipts()).toHaveLength(6);
@@ -943,7 +942,7 @@ test("retry after cleanup resumes the live record instead of trusting a cached s
     expect(f.repo.crossSeed.receipt(f.command.operationId)?.outcome).toBeUndefined();
     expect((await inspect({ clientId: client.id, nativeId: f.metadata.infoHash })).state).toBe("inactive");
     const run = f.repo.jobs.getJobExecution(receipt.jobId)!.run_id;
-    f.repo.jobs.retryJob(receipt.jobId);
+    f.repo.jobs.retry(receipt.jobId);
     expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
     expect(f.repo.jobs.getJobExecution(receipt.jobId)!.run_id).toBe(run);
     expect(f.counts()).toEqual({ adds: 1, resumes: 2, stops: 1 });
@@ -974,7 +973,7 @@ test("an old operation receipt does not permanently own a registry identity afte
     const operationId = randomUUID(), otherId = randomUUID();
     for (const id of [operationId, otherId]) {
       const command = { ...f.command, operationId: id };
-      const job = f.repo.jobs.createJob({ type: "torrent_reuse" });
+      const job = f.repo.jobs.schedule({ type: "torrent_reuse" });
       f.repo.crossSeed.saveReceipt({ command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at });
     }
     f.repo.reuse.reserveReuseTorrent(ref, JSON.parse(retired.location_json), "fresh-retained-offer", f.command.scope, operationId);
@@ -994,7 +993,7 @@ test("feed retry rematches the reduced scope after live eviction", async () => {
     await fs.writeFile(path.join(f.root, "objects", relativePath), "ijklmnop", { mode: 0o444 });
     f.repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath, sizeBytes: 8, probe: {} }]);
     finishFixtureVideo(f.repo, "movie", acquisition.id);
-    const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] }, maxAttempts: 1 });
+    const job = f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] }, maxAttempts: 1 });
     let matches = 0;
     const context: WorkerHost = { ...f.ctx, movieFeedMatcher: async ({ targets }) => {
       matches++; return targets.map(target => ({ targetId: target.targetId, releaseIndexes: [0], reason: "Fixture routing" }));
@@ -1016,7 +1015,7 @@ test("feed retry rematches the reduced scope after live eviction", async () => {
     try { await expect(run()).rejects.toThrow("Lost completion after target eviction"); }
     finally { fault.mockRestore(); }
     expect(f.repo.jobs.getJob(job.id)?.status).toBe("failed");
-    f.repo.jobs.retryJob(job.id); await run();
+    f.repo.jobs.retry(job.id); await run();
     expect(f.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
     expect(matches).toBe(2);
     expect(f.repo.crossSeed.receipts().map(r => r.command.scope.targetId).sort()).toEqual([f.command.scope.targetId, second.targetId].sort());

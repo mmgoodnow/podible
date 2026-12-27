@@ -1,6 +1,6 @@
 import type { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
 import { ensurePresentIntent } from "../media/retention-service";
 import type { TestRequests } from "../media/test-requests";
@@ -11,7 +11,7 @@ import { nativeTvRequestKey, type TvRepo } from "./repo";
 import { selectedEpisodeKeys, tvRequestSelectionSchema } from "./native";
 export { nativeTvRequestScope, nativeTvRequestSeasonNumbers, tvRequestSelectionSchema } from "./native";
 
-type SelectionSources = Parameters<typeof ensurePresentIntent>[0] & Pick<JobStore, "admit"> & {
+type SelectionSources = Parameters<typeof ensurePresentIntent>[0] & Pick<LibraryStore, "admit"> & {
   getSettings(): AppSettings;
   tv: Pick<TvRepo, "entries" | "publishedEpisodeKeys" | "requestedEpisodeKeys" | "requests" | "requestById"
     | "requestedEpisodes" | "wantedEpisodeIds" | "target" | "entry" | "recordSelection" | "claimGeneration" | "missingEpisodes">;

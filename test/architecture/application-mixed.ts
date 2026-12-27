@@ -5,7 +5,7 @@ import type { RequestView } from "../../src/application/tv";
 import type { MovieRequestView } from "../../src/movies/contracts";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { LostLease } from "../../src/runtime/lease";
-import { queuePeriodicJob } from "../../src/worker/periodic";
+import { queuePeriodic } from "../../src/worker/periodic";
 import { album, itemIds, offer, tracks, workId } from "../fixtures/album";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { type Mixed, novel, pdf, withMixed } from "./application-mixed-host";
@@ -217,7 +217,7 @@ async function interruptPublication(f: Mixed, r: Requests) {
 
 async function cleanupDuringWithdrawal(f: Mixed, r: Requests) {
   const { repo, tick, first, operation } = f.app;
-  const cleanup = queuePeriodicJob(repo.jobs, { type: "retention_cleanup", idempotencyKey: "retention-pressure:1" });
+  const cleanup = queuePeriodic(repo.jobs, { type: "retention_cleanup", idempotencyKey: "retention-pressure:1" });
   f.pressure.onFirstRead = async () => {
     expect(currentEffects()?.jobId).toBe(cleanup.id);
     expect(operation(cleanup.id).status).toBe("running");

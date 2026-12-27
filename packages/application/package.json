@@ -12,6 +12,7 @@
     "./decision-summary": "./decision-summary.ts",
     "./publication-cursor": "./publication-cursor.ts",
     "./formats": "./formats.ts",
+    "./local-files": "./local-files.ts",
     "./item-command": "./item-command.ts",
     "./reuse-command": "./reuse-command.ts",
     "./reuse-failure": "./reuse-failure.ts",

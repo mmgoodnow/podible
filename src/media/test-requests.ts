@@ -1,4 +1,5 @@
-import type { JobStore } from "../db/job-store";
+import { liveAcquisitionWriter } from "./acquisition-writers";
+import type { LibraryStore } from "../db/library-store";
 import type { BookCatalog } from "../library/book-catalog";
 import type { MovieRepo } from "../movies/repo";
 import type { TvRepo } from "../tv/repo";
@@ -14,13 +15,12 @@ import { immediateTransaction } from "../db-transaction";
 import { pendingPublications, advanceTv, clearEpisodes, clearMovie } from "../db/lifecycle/publications";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { exclusiveRequestInventory, retainedHistory } from "@podible/lifecycle/retirement";
-import { executionJoin, liveExecution } from "../db/execution-link";
 import { z } from "zod";
 import type { RetirementBinding } from "./torrent-retirement-types";
 
 import { keepRequestedItem, registration, saveTestDemand, testDemands, type TestRequest as Receipt } from "@podible/lifecycle/test-demands";
 const family = z.enum(["book","movie","tv"]);
-type TestWithdrawal = Pick<JobStore, "transaction" | "createJob"> & {
+type TestWithdrawal = Pick<LibraryStore, "transaction" | "schedule"> & {
   readonly catalog: Pick<BookCatalog, "deleteBook">;
   readonly retention: Pick<RetentionRepo, "get" | "evict">;
   readonly movies: Pick<MovieRepo, "target" | "withdrawRequest">;
@@ -63,8 +63,8 @@ export class TestRequests {
           SELECT 1 FROM lifecycle_demands d WHERE d.item_id=m.id AND d.id=${id} AND d.user_id=${userId}
             AND d.withdrawn_at IS ${sql.raw(test.phase === "testing" ? "" : "NOT ")}NULL))
         AND NOT EXISTS (SELECT 1 FROM lifecycle_demands WHERE item_id IN members AND id<>${id} AND withdrawn_at IS NULL)
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items a JOIN jobs j USING(acquisition_id)
-          ${sql.raw(executionJoin)} WHERE a.item_id IN members AND (${sql.raw(liveExecution(this.db))}) IS NOT 0)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items a JOIN operations j ON ${liveAcquisitionWriter(sql`a.acquisition_id`)}
+          WHERE a.item_id IN members)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_request_items WHERE id=${id} AND item_id NOT IN members)`) ? id : null;
   }
   private history(test: TestRequest, torrent: number, requestId: string, source: RawBuilder<unknown>) {
@@ -175,7 +175,7 @@ export class TestRequests {
         throw new Error("Test ownership changed");
       if (type === "book") {
         if (!repo.catalog.deleteBook(itemId)) throw new Error("Test book missing");
-        repo.createJob({ type: "reconcile", payload: { bookViewOnly: true } });
+        repo.schedule({ type: "reconcile", payload: { bookViewOnly: true } });
       } else {
         const resource = { namespace: type + "-target", id: String(itemId) };
         const intent = repo.retention.get(resource);
@@ -189,7 +189,7 @@ export class TestRequests {
           clearEpisodes(this.db, itemId);
           advanceTv(this.db, itemId, repo.tv.target(itemId)!.revision);
         }
-        repo.createJob({ type: type === "movie" ? "movie_reconcile" : "tv_reconcile", payload: {} });
+        repo.schedule({ type: type === "movie" ? "movie_reconcile" : "tv_reconcile", payload: {} });
       }
       saveTestDemand(this.db,{ ...test, phase: "withdrawn", registrations });
     });

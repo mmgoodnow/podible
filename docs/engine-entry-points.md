@@ -2,34 +2,37 @@
 
 [Acceptance plan](engine-acceptance.md) · [Product outcomes](lifecycle-requirements.md)
 
-This is the pre-replacement map at `29d9b4ea`. The first two tables double as inputs to `bun run acceptance:plan`. It compares the declared jobs and RPC mutations with the checkout, checks the three independent operations and compares the last table with the SQL writer audit. An unclassified or disappeared entry requires review. Record the successor and conversion path before retiring an old entry. A route with two transports must keep both authorization checks.
+The first two tables double as inputs to `bun run acceptance:plan`. It compares the service registry, RPC mutations, other operations and SQL writers with the checkout. An unclassified or disappeared entry requires review. Record the successor and conversion path before retiring an old entry. A route with two transports must keep both authorization checks.
 
 **How to use this map.** For each row marked **command** or **observation**, run a case that would actually make a lifecycle change. Repeat from the same starting state with the decision step stopped. The host may authenticate, validate, store intake and record external facts. It cannot acquire, activate, replace, notify, retire or change ownership on its own. **Service** rows must keep working independently. A service that also supplies lifecycle evidence sends it through the stated observation boundary. A **remove** row loses its dedicated workflow. Rehearse the conversion of outstanding work, including unknown results and retries, before dropping its wire format.
 
-The Sonarr and Radarr comparison services have been retired. They have no successor. On startup, unfinished comparisons are cancelled and their job records remain readable. Catalog lookups, Seerr request sync and migration previews keep their existing responsibilities.
+The Sonarr and Radarr comparison services have been retired. They have no successor. On startup, unfinished comparisons are cancelled and their receipts remain readable. Catalog lookups, Seerr request sync and migration previews keep their existing responsibilities.
 
-## Jobs and independent operations
+## Operations
+
+A service, acquisition, cross-seed or metrics sample uses one row in `operations`. The row owns the input, next run time, lease, checkpoint, attempt budget and outcome. A numeric receipt refers to that row. The `jobs.get`, `jobs.list` and `jobs.retry` names remain part of the client API. A historical name can be displayed without registering an executor.
+
+The worker and sampling timer both use the shared scheduler and `executeOperation`. Every invocation needs a single-use reservation from the same database. A cancelled handler holds its reservation until its outstanding I/O settles. The engine decides on library changes and each adapter performs only the effects it was given.
+
+Revision 62 converts revision 61 in one transaction. Startup validates old execution links, receipt numbers and foreign keys. Unfinished work without a safe translation aborts the upgrade. A pristine manual import can continue when its selection, ownership and local file proof agree. Restore the untouched backup to run the earlier worker.
 
 Current owners are relative to `src/worker` unless qualified. Owner names identify the modules to examine, including callers of the shared stores.
 
 | Kind | Registered names | Current owner | Destination and obligation |
 |---|---|---|---|
-| Job | `acquire` `movie_acquire` `tv_acquire` `item_lifecycle` | retired names in the job registry | **Remove**. New submissions are rejected. A request goes through the shared decision step even when no acquisition exists yet. |
+| Operation | `reuse` | operation-dispatcher, bindings/lifecycle | **Command** for verified reuse of existing files. Preserve playback and seeding obligations. |
 | Operation | `acquisition` | operation-dispatcher, bindings/lifecycle | **Command**. Apply the committed reservation and schedule its acquisition ID in one transaction. The operation leases execution. The acquisition owns the decision history and recovery. |
-| Job | `import` | imports, bindings/books | **Observation** of local or downloaded files. Only the engine may approve a version. |
-| Job | `torrent_reuse_backfill` | backfill-operation, bindings/discovery | **Observation** of paged historical offers. Preserve the cursor and cancellation. |
-| Job | `torrent_reuse` | bindings/ordered, src/media/seed-execution | **Command** to register matching bindings with write protection. No change to publication. |
-| Job | `movie_reconcile` `tv_reconcile` | bindings/library, src/runtime/persistence/engine-view | **Observation** of a missing view. Recheck the exact active publication, source and mount before applying the engine's local repair. |
-| Job | `reconcile` `full_library_refresh` | maintenance, bindings/library, src/library/scanner | **Observation** of contents and drift. Remove direct import and local promotion. |
-| Job | `tv_sync` `movie_dual_write_sync` | bindings/sync | **Observation** of authoritative demand or a catalog revision. Preserve source and generation. A failed sync withdraws nothing. |
-| Job | `indexer_feed_sync` | bindings/discovery, indexer-feeds | **Observation** of individual pages. Keep cursor and gap recovery. Admit eligible episodes immediately. |
-| Job | `tv_feed_match` `movie_feed_match` `book_feed_match` | bindings/discovery, src/runtime/persistence/engine-feed | **Observation** of every arrival before reference lookup. Preserve unmatched rows, then read related listings and project only committed assignments. |
-| Job | `torrent_reuse_feed` | invoker, pending integration | **Remove** the independent reuse selector. The job remains unconnected pending shared reuse and conversion of outstanding work. |
-| Job | `retention_cleanup` | bindings/maintenance, src/media/retention-execution | **Command** for device-scoped eviction. Check all owners again before unlink. |
-| Job | `torrent_stewardship_collect` | bindings/maintenance, src/media/torrent-stewardship-worker | **Observation** of tracker health, seed time and custody. Decisions about removal and test cleanup go through the engine. |
-| Job | `chapter_analysis` `cover_generation` `metadata_hydration` | bindings/library | **Service** for version-bound enrichment. Changed catalog evidence can be observed independently. |
-| Job | `screen_issue_diagnosis` | bindings/diagnosis | **Service** for diagnosis. A trusted scoped report can trigger repair without this service. |
-| Operation | `dispatch-selected-copies` | copy-clock, operations | **Remove** independent admission. Preserve outstanding reuse receipts and route saved alternatives to the step. |
+| Service | `local_files` | bindings/library | **Observation** of local files. Only the engine may approve a version. |
+| Service | `torrent_reuse_backfill` | backfill-operation, bindings/discovery | **Observation** of paged historical offers. Preserve the cursor and cancellation. |
+| Service | `movie_reconcile` `tv_reconcile` | bindings/library, src/runtime/persistence/engine-view | **Observation** of a missing view. Recheck the exact active publication, source and mount before applying the engine's local repair. |
+| Service | `reconcile` `full_library_refresh` | maintenance, bindings/library, src/library/scanner | **Observation** of contents and drift. Verify files before publication and resume downloads only for their original owner. |
+| Service | `tv_sync` `movie_dual_write_sync` | bindings/sync | **Observation** of authoritative demand or a catalog revision. Preserve source and generation. A failed sync withdraws nothing. |
+| Service | `indexer_feed_sync` | bindings/discovery, indexer-feeds | **Observation** of individual pages. Keep cursor and gap recovery. Admit eligible episodes immediately. |
+| Service | `tv_feed_match` `movie_feed_match` `book_feed_match` | bindings/discovery, src/runtime/persistence/engine-feed | **Observation** of every arrival before reference lookup. Preserve unmatched rows, then read related listings and project only committed assignments. |
+| Service | `retention_cleanup` | bindings/maintenance, src/media/retention-execution | **Command** for device-scoped eviction. Check all owners again before unlink. |
+| Service | `torrent_stewardship_collect` | bindings/maintenance, src/media/torrent-stewardship-worker | **Observation** of tracker health, seed time and custody. Decisions about removal and test cleanup go through the engine. |
+| Service | `chapter_analysis` `cover_generation` `metadata_hydration` | bindings/library | **Service** for version-bound enrichment. Changed catalog evidence can be observed independently. |
+| Service | `screen_issue_diagnosis` | bindings/diagnosis | **Service** for diagnosis. A trusted scoped report can trigger repair without this service. |
 | Operation | `torrent_metrics_collect` | metrics-operation, operations | **Service** for sampled telemetry. A completion or error becomes a separate observation. |
 
 For book upgrades, the reader reports identity and format evidence. The shared step applies the current preferences and manual choices. Publishing checks the source files and makes the approved version playable. Appending a part preserves the existing stream and its ordered prefix. Replacing a recording creates a separate stream and retains the old files. Neither model review nor an asset refresh can authorize an upgrade.
@@ -45,7 +48,7 @@ For book upgrades, the reader reports identity and format evidence. The shared s
 | Both | `library.createManifestationFromSearch` `requests.selectRelease` | library, movies | **Command** for a pinned offer. Check authorization, identity and current policy. |
 | JSON | `snatch.create` `snatch.createGroup` | search | **Command** for one offer or an ordered group, with the same admission checks. |
 | Both | `movies.request` `requests.checkUpgrade` `tv.request` | movies, tv | **Command** for scoped demand or a quality comparison. |
-| JSON | `items.request` `items.upgrade` `items.reuse` `items.withdraw` | items | **Command** for generic items. Eliminate the separate execution path. |
+| JSON | `items.request` `items.upgrade` `items.reuse` `items.withdraw` | items | **Command** for generic items through the shared dispatcher. |
 | Both | `library.withdraw` `requests.withdraw` `tv.withdraw` `library.delete` | library, movies, tv | **Command** for withdrawal or authorized deletion. Keep removal and file retirement distinct. |
 | Both | `requests.retry` `tv.retry` `tv.retryMyRequest` `downloads.retry` `jobs.retry` | movies, tv, downloads, jobs | **Command** to reconsider the current generation. Service retries stay local. Preserve admin and viewer scope. |
 | Both | `tv.sync` `tv.backfill` `movieDualWrite.sync` `movieDualWrite.backfill` | tv, movie-dual-write | **Observation** of external demand. Preserve baseline and explicit backfill consent. |
@@ -72,12 +75,12 @@ Inspect these paths separately. Enumerating RPC writes does not cover them.
 | `POST /admin/refresh` and `POST /activity/refresh` | `src/http/admin-routes`, `src/http/activity-routes`, `src/library/scanner` | Scanning may collect facts. No call to promote the local copy. |
 | `library.searchReleases`, `requests.searchReleases`, `search.run`, `import.inspect` | RPC library, movies, search and import modules | Search and inspect may issue expiring references. No acquisition or publication. |
 | Operator test intake, abandonment and cleanup | `src/test-request`, `src/media/test-requests`, `src/media/torrent-retirement-worker` | No change to live ownership, seed obligations or retention. Exercise the operator entry directly. |
-| Asset access, publisher callbacks, transfer observation, restart and expired leases | `src/http/asset-actions`, `src/worker/publish-versions`, `src/media/transfer-manager`, `src/db/operation-jobs` | Save usage, receipts and physical facts. No new selection, readiness, destructive action or competing add. |
-| Failure handling, copy dispatch and notices | `src/worker/failure`, `src/media/reuse-dispatch`, `src/notifications` | Existing delivery attempts can report results. Only a committed decision can authorize a new notice or attempt. |
+| Asset access, publisher callbacks, transfer observation, restart and expired leases | `src/http/asset-actions`, `src/worker/publish-versions`, `src/media/transfer-manager`, `src/db/operations` | Save usage, receipts and physical facts. No new selection, readiness, destructive action or competing add. |
+| Failure handling, reuse history and notices | `src/worker/operation-dispatcher`, `src/media/reuse-history`, `src/notifications` | Existing delivery attempts can report results. Only a committed decision can authorize a new notice or attempt. |
 
 ## Current SQL writers
 
-The inventory groups writes by source module. `packages/lifecycle` is the default directory. The audit includes the `lifecycle_` tables plus jobs, job executions and operations. Store functions may enforce constraints and persist changes. They cannot decide the next action. Registration and execution are part of the same ownership review.
+The inventory groups writes by source module. `packages/lifecycle` is the default directory. The audit includes the `lifecycle_` tables and the operations table. Store functions may enforce constraints and persist changes. They cannot decide the next action. Registration and execution are part of the same ownership review.
 
 | Kind | Current modules | Destination and obligation |
 |---|---|---|
@@ -91,6 +94,7 @@ The inventory groups writes by source module. `packages/lifecycle` is the defaul
 | Writer | `evictions` `recoveries` `retirement` | Record the guarded device and repair decisions, including unknown effects. |
 | Writer | `store` | Retain the shared event history. |
 | Writer | `src/db/lifecycle/demand` `src/db/lifecycle/video-versions` `src/db/lifecycle/installation` | Only catalog identity links or installation markers. No second episode owner. |
-| Writer | `src/db/job-records` `src/db/operations` | Host persists execution generation, lease and receipt. Retire old dispatch decisions after conversion. |
+| Writer | `src/db/operation-upgrade` | Startup converts revision 61 under one write lock and validates every reference. |
+| Writer | `src/db/operations` | One operation stores the input, receipt number, lease, checkpoint and retry state. |
 
 Use the writer checks alongside the stopped-step experiments. A single SQL writer can still have multiple callers making independent decisions.

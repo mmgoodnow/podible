@@ -2,7 +2,7 @@ import type { Receipt } from "@podible/lifecycle/store";
 import type { TestStores } from "./stores";
 import type { Database } from "bun:sqlite";
 import type { JobLifecycle } from "../../src/db/job-status";
-import type { JobStore } from "../../src/db/job-store";
+import type { LibraryStore } from "../../src/db/library-store";
 
 /** Resolve an admission receipt for tests that inspect the persisted TV attempt. */
 export function storedTvAttempt({ tv }: Pick<TestStores, "tv">, { acquisition, shared }: Receipt["all"][number]) {
@@ -13,7 +13,7 @@ export function storedTvAttempt({ tv }: Pick<TestStores, "tv">, { acquisition, s
   return { acquisition: row, shared };
 }
 
-export function setJob(repo: JobStore, id: number, state: Partial<JobLifecycle>) {
+export function setJob(repo: LibraryStore, id: number, state: Partial<JobLifecycle>) {
   const row = { ...repo.getJob(id)!, ...state };
   const status = row.status === "succeeded" ? "done" : row.status === "queued" ? "ready" : row.status;
   const now = Date.parse(row.updated_at);
@@ -23,18 +23,18 @@ export function setJob(repo: JobStore, id: number, state: Partial<JobLifecycle>)
   return repo.getJob(id)!;
 }
 
-export function seedJob(repo: JobStore, { status, ...input }: Parameters<JobStore["createJob"]>[0]) {
-  const job = repo.createJob(input);
+export function seedJob(repo: LibraryStore, { status, ...input }: Parameters<LibraryStore["schedule"]>[0] & { status?: JobLifecycle["status"] }) {
+  const job = repo.schedule(input);
   return status ? setJob(repo, job.id, { status }) : job;
 }
 
 /** Adjust only historical execution state or retry budget after normal admission. */
 export function admittedJob<T extends { acquisition: { job_id: number | null }; shared: boolean }>(
-  repo: JobStore, result: T, { maxAttempts, ...state }: Partial<JobLifecycle> & { maxAttempts?: number },
+  repo: LibraryStore, result: T, { maxAttempts, ...state }: Partial<JobLifecycle> & { maxAttempts?: number },
 ): T {
   const id = result.acquisition.job_id;
   if (result.shared || !id) throw Error("Expected a newly admitted job");
-  if (maxAttempts !== undefined) repo["db"].run("UPDATE jobs SET max_attempts=? WHERE id=?", [maxAttempts,id]);
+  if (maxAttempts !== undefined) repo["db"].run("UPDATE operations SET max_attempts=? WHERE receipt=?", [maxAttempts,id]);
   if (Object.keys(state).length) setJob(repo,id,state);
   return result;
 }

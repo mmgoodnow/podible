@@ -40,7 +40,7 @@ export function outcome(placements: readonly Placement[], bytes = 0, changes = 0
 
 export function playing(s: Slice): Placement[] {
   return s.versions.flatMap(v => {
-    if (v.status !== "active") return [];
+    if (v.status !== "active" || s.defects.some(d => d.item === v.item && d.version === v.id)) return [];
     const profile = s.policy.profiles.find(p => p.item === v.item)?.profile;
     if (!profile) return [];
     const transfers = members(v).map(m => s.inspections.find(i => i.id === m.inspection)?.transfer ?? m.inspection);

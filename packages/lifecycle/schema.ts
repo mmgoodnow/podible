@@ -186,7 +186,7 @@ function installTransferFiles(db: Database) {
 // still requires inspection and the inventory's version/file sources.
 function installParts(db: Database) {
   db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_choices(
-    id TEXT PRIMARY KEY, owner_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    id TEXT PRIMARY KEY, owner_job_id INTEGER REFERENCES operations(receipt) ON DELETE SET NULL,
     owner_acquisition_id TEXT REFERENCES lifecycle_acquisitions(id) CHECK(owner_acquisition_id IS NULL OR owner_job_id IS NULL),
     version_id TEXT UNIQUE REFERENCES lifecycle_versions(id) ON DELETE CASCADE,
     parts INTEGER NOT NULL CHECK(parts>1)
@@ -194,7 +194,7 @@ function installParts(db: Database) {
   CREATE TABLE IF NOT EXISTS lifecycle_choice_parts(
     choice_id TEXT NOT NULL REFERENCES lifecycle_choices(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0), offer TEXT NOT NULL,
-    writer_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    writer_job_id INTEGER REFERENCES operations(receipt) ON DELETE SET NULL,
     writer_acquisition_id TEXT REFERENCES lifecycle_acquisitions(id) CHECK(writer_acquisition_id IS NULL OR writer_job_id IS NULL),
     release_id TEXT, transfer_id TEXT,
     PRIMARY KEY(choice_id,position), UNIQUE(choice_id,offer), UNIQUE(choice_id,transfer_id),

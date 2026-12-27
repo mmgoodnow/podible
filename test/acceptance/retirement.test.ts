@@ -13,7 +13,7 @@ import { fixtureMovie,createFixtureMovieServices } from "../fixtures/movie-servi
 import { queueMovieAcquisition } from "../../src/movies/service";
 
 function maintenance(repo:TestStores,adapters:WorkerHost["stewardshipAdapters"]) {
-  return async (job: { id: number } = repo.jobs.createJob({type:"torrent_stewardship_collect",maxAttempts:1}))=>{
+  return async (job: { id: number } = repo.jobs.schedule({type:"torrent_stewardship_collect",maxAttempts:1}))=>{
     const tick=operationDispatcher({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),stewardshipAdapters:adapters});
     for(let i=0;i<5 && repo.jobs.getJobStatus(job.id)==="queued";i++) await tick();
     expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");

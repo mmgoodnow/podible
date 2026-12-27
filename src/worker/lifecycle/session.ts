@@ -1,5 +1,5 @@
 import { apply } from "@podible/engine/step";
-import type { Admission, Decision, Demand, Event, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
+import type { Admission, Decision, Defect, Demand, Event, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import type { ReleaseOffer } from "../../media/release-offer";
@@ -12,7 +12,7 @@ export function some<T>(xs: readonly T[]):Some<T> {
 }
 export type Setup = {
   catalog:Catalog; demands:Demand[]; active:Version[]; policy:Policy; fields:readonly Field[]; reader:string; schema:string
-  files?: File[]; inspections?: Inspection[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
+  defects?: Defect[]; files?: File[]; inspections?: Inspection[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
 };
 export type { FeedOffer } from "../../media/lifecycle-listings";
 export type Discovery = {
@@ -31,7 +31,7 @@ function initial(id:string, setup:Setup):Slice {
       queries:[{id:query.id,items}]}, policy, demands,
     searches:[{endpoint:"indexers",query:query.id,items,status:"due"}],
     admissions:[],devices:[],acquisitions:[],attempts:[],batches:[],fileLists:[],readings:[],
-    extents:setup.extents ?? [],transfers:[],files:setup.files ?? [],inspections:setup.inspections ?? [],versions:setup.active,publications:[],defects:[],
+    extents:setup.extents ?? [],transfers:[],files:setup.files ?? [],inspections:setup.inspections ?? [],versions:setup.active,publications:[],defects:setup.defects ?? [],
     notices:[],ownership:[],intents:[],receipts:[],wakes:[],
   };
 }

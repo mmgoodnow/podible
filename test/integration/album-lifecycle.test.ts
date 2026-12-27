@@ -397,7 +397,7 @@ test("a partial request cannot join a job whose other reservation was lost", asy
 test("album admission resumes a failed registration without another search or add", async () => {
   using f = fixture("fresh");
   const job = (await f.app.command("first")).jobId!;
-  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.app.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
   f.state.interrupt = true;
   await expect(f.app.step(job)).rejects.toThrow("Lost register response");
   const { id, state_json } = f.app.operation(job);
@@ -416,7 +416,7 @@ test.each(["album", "opening", "archived"])("album admission replaces effect-fre
   using f = fixture();
   const first = await f.app.command("first");
   const job = first.jobId!;
-  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.app.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
   const discover = f.services.discover;
   f.services.discover = async () => { throw new Error("Search unavailable"); };
   await expect(f.app.step(job)).rejects.toThrow("Search unavailable");
@@ -460,7 +460,7 @@ test.each(["fresh","converted"] as const)("only the last withdrawal settles a lo
   const job = first.jobId!;
   expect(second.jobId).toBe(job);
   const failed = storage === "converted";
-  if (failed) f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?",[job]);
+  if (failed) f.app.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?",[job]);
   f.state.interrupt = true;
   await expect(f.app.step(job)).rejects.toThrow("Lost register response");
   const {id,state_json} = f.app.operation(job);
@@ -639,7 +639,7 @@ test("registered recent offers publish missing demand after an empty search with
   await run(request.jobId!);
   expectTracks(1,null);
   f.services.discover = async ()=>{throw Error("Unexpected title search");};
-  const sync = ()=>run(repo.jobs.createJob({type:"indexer_feed_sync"}).id);
+  const sync = ()=>run(repo.jobs.schedule({type:"indexer_feed_sync"}).id);
   f.services.recent = async ()=>recentPage([offer("original")], "Unknown");
   await sync();
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
@@ -657,7 +657,7 @@ test("registered recent offers publish missing demand after an empty search with
     .toEqual(itemIds.map(()=>[match!.id,next.id]));
   const resumed = f.restart();
   await resumed.run(next.id);
-  await resumed.run(resumed.repo.jobs.createJob({type:"indexer_feed_sync"}).id);
+  await resumed.run(resumed.repo.jobs.schedule({type:"indexer_feed_sync"}).id);
   expect(resumed.repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(2);
   resumed.expectTracks(1,"version:"+JSON.parse(next.payload_json!).id);
   expect(f.registrations).toEqual(["original"]);
@@ -673,7 +673,7 @@ test("registered recent commits free items once, then resumes the busy sibling w
   const busy = (await command("second")).jobId!;
   db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,operation(busy).id]);
   f.services.recent = async ()=>recentPage([offer("original")]);
-  await run(repo.jobs.createJob({type:"indexer_feed_sync"}).id);
+  await run(repo.jobs.schedule({type:"indexer_feed_sync"}).id);
   const match = repo.jobs.latestJobByType("torrent_reuse_feed")!;
   await step(match.id);
   expect(operation(match.id).status).toBe("waiting");
@@ -729,7 +729,7 @@ test("registered recent retry follows the surviving shared item after requester 
   expect((await command("second")).jobId).toBe(first.jobId);
   db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,operation(first.jobId!).id]);
   f.services.recent = async ()=>recentPage([offer("original")]);
-  await run(repo.jobs.createJob({type:"indexer_feed_sync"}).id);
+  await run(repo.jobs.schedule({type:"indexer_feed_sync"}).id);
   const [pending] = repo.jobs.listJobsByType("torrent_reuse_feed");
   await step(pending!.id);
   expect(operation(pending!.id).status).toBe("waiting");
@@ -846,7 +846,7 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
       expect(family).toBe(album.family);
       return recentPage(mirrors);
     };
-    await app.run(app.repo.jobs.createJob({type:"indexer_feed_sync"}).id);
+    await app.run(app.repo.jobs.schedule({type:"indexer_feed_sync"}).id);
     const [feed] = app.repo.jobs.listJobsByType("torrent_reuse_feed");
     await app.run(feed!.id);
   } else {
@@ -946,7 +946,7 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
 });
 
 async function monitor({repo,services}:ReturnType<typeof host>) {
-  const job = repo.jobs.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+  const job = repo.jobs.schedule({type:"torrent_stewardship_collect",maxAttempts:1});
   await tickJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),itemServices:services,
     stewardshipAdapters:{connection:null,retirement:{daemon:null}}},job.id);
   expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
@@ -2803,7 +2803,7 @@ test("partial withdrawal revives a failed album publisher for the surviving list
   const job = first.jobId!;
   f.services.families[0]!.resolve = async () => ({ workId, items: [tracks[0]!] });
   expect((await f.app.command("second")).jobId).toBe(job);
-  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.app.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
   f.state.missingEncore = true;
   await expect(f.app.run(job)).rejects.toThrow("Publication not verified");
   expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "failed" });
@@ -2829,7 +2829,7 @@ test("last withdrawal during album verification survives restart without spendin
   using f = fixture("converted");
   const first = await f.app.command("first");
   const job = first.jobId!;
-  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.app.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
   let checkpoint = "";
   const verify = f.services.verify;
   f.services.verify = async (version, coverage) => {
@@ -2867,7 +2867,7 @@ test("album admission resumes failed upgrade retraction despite an active origin
   await expect(f.app.run(job)).rejects.toThrow("Publication not verified");
   const [original, remaster] = f.published.keys();
   await f.app.command("first", "withdraw", owner);
-  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.app.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
   const retract = f.services.retract;
   f.services.retract = async (version, ids) => {
     await retract(version, ids);
@@ -2893,7 +2893,7 @@ test("returning album demand revives a terminally failed staged publisher after 
   using f = fixture("converted");
   const first = await f.app.command("first");
   const job = first.jobId!;
-  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.app.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
   f.state.missingEncore = true;
   await expect(f.app.run(job)).rejects.toThrow("Publication not verified");
   expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "failed" });

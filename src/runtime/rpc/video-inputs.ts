@@ -1,7 +1,7 @@
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { FamilyIdentity } from "@podible/application/formats";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { movieRequestView } from "../../movies/service";
 import { retention } from "../persistence/lifecycle";
 import { movies, tv, videoProgress } from "../persistence/video";
@@ -19,10 +19,10 @@ export function movieViews(db: Database) {
   };
 }
 
-export function withdrawal(db: Database, jobs: JobStore) {
+export function withdrawal(db: Database, jobs: LibraryStore) {
   const beforeWrite = jobs.writeFence(db);
   return {
-    ...methods(jobs, "transaction", "createJob", "withdrawWork"),
+    ...methods(jobs, "transaction", "schedule", "withdrawWork"),
     retention: methods(retention(db, beforeWrite), "get", "withdraw"),
     movies: methods(movies(db, beforeWrite), "requestById", "withdrawRequest", "openJobs"),
     tv: methods(tv(db, beforeWrite), "requestById", "withdrawRequest", "openJobs"),

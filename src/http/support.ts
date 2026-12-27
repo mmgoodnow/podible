@@ -9,12 +9,12 @@ import type { PlexJwk } from "../app-types";
 import { capturePlexOwnerCredential } from "../plex-owner";
 import type { AuthorizeApp, BrowserLogin, LoginResult } from "./login-contract";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import { identity as accounts, settings } from "../runtime/persistence/accounts";
 
 const pinLifetime = 15 * 60_000;
 
-export function bindBrowserLogin(db: Database, transaction: JobStore["transaction"]): BrowserLogin {
+export function bindBrowserLogin(db: Database, transaction: LibraryStore["transaction"]): BrowserLogin {
   const identity = accounts(db);
   const config = settings(db);
   const getSettings = config.ensureSettings.bind(config);

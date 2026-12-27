@@ -13,7 +13,7 @@ test("reimports link to the original book acquisition", () => {
   const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
   const release = repo.bookReleases.create({...offer, bookId});
-  const imported = repo.jobs.createJob({ type:"import", releaseId:release.id,bookId });
+  const imported = repo.jobs.schedule({ type:"import", releaseId:release.id,bookId });
   expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([
     [imported.id,"book:" + release.id],
   ]);
@@ -33,7 +33,7 @@ test.each([
   const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
   const release = repo.bookReleases.create({...offer, bookId, reason, status:"downloaded"});
-  const job = repo.jobs.createJob({type:"import", bookId, releaseId:release.id});
+  const job = repo.jobs.schedule({type:"import", bookId, releaseId:release.id});
   expect(db.query(`SELECT a.reason, a.authority, s.reason AS source, s.authority AS sourceAuthority
     FROM lifecycle_acquisitions a JOIN lifecycle_release_sources s ON s.acquisition_id=a.id
     WHERE s.release_id=?`).get("book:"+release.id)).toEqual({
@@ -48,7 +48,7 @@ test.each(["snatch", "manual", "invalid"])("book imports reject stored acquisiti
   const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
   const release = repo.bookReleases.create({...offer, bookId, status:"imported"});
-  const job = repo.jobs.createJob({type:"import", bookId, releaseId:release.id});
+  const job = repo.jobs.schedule({type:"import", bookId, releaseId:release.id});
   expect(db.run("UPDATE lifecycle_acquisitions SET reason=? WHERE id=?", [reason, "book:"+release.id]).changes).toBe(1);
   expect(() => repo.jobs.acquisitionScope(job)).toThrow("Invalid acquisition reason");
 });

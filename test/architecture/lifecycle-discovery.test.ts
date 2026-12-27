@@ -96,8 +96,7 @@ async function setup(f: Awaited<ReturnType<typeof fixture>>, { includeFuture = f
     p.value->>'$.entry',p.value->>'$.endpoint',p.value->>'$.firstSeenAt'
     FROM lifecycle_engine_events e JOIN json_each(e.facts,'$.listings') l
     JOIN json_each(l.value,'$.foundBy') p WHERE e.acquisition_id IS NOT NULL AND p.value->>'$.via'='feed'`);
-  const operations = () => sql(`SELECT j.id,j.type,o.status,o.due_ms FROM jobs j JOIN job_executions e ON e.job_id=j.id
-    JOIN operations o ON o.id=e.run_id
+  const operations = () => sql(`SELECT receipt,kind,status,due_ms FROM operations WHERE kind NOT IN ('acquisition','reuse')
     UNION ALL
     SELECT a.id,o.kind,o.status,o.due_ms FROM lifecycle_acquisitions a JOIN operations o ON o.id='acquisition:' || a.id
     ORDER BY 1`);

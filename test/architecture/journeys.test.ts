@@ -687,7 +687,7 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   await f.reopen();
   using checks = spyOn(monitorOperations, "processOptimisticCrossSeeds");
   const monitor = async () => {
-    const maintenance = f.repo.jobs.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+    const maintenance = f.repo.jobs.schedule({type:"torrent_stewardship_collect",maxAttempts:1});
     await tickJob({ ...f.context, ...seed.services, stewardshipAdapters: {
       connection: null, retirement: { daemon: null },
       optimistic: "operationId" in seed ? { client: () => seed.client } : {},

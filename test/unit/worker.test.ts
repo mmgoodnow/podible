@@ -102,7 +102,7 @@ describe("worker acquire auto-acquire retries", () => {
     );
 
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const acquireJob = repo.jobs.createJob({
+    const acquireJob = repo.jobs.schedule({
       type: "acquire",
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] }
@@ -266,7 +266,7 @@ describe("worker acquire auto-acquire retries", () => {
     );
 
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const acquireJob = repo.jobs.createJob({
+    const acquireJob = repo.jobs.schedule({
       type: "acquire",
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] }
@@ -404,7 +404,7 @@ describe("worker import recovery", () => {
       url: "https://example.com/red-rising.torrent",
       status: "imported"
     });
-    const importJob = repo.jobs.createJob({
+    const importJob = repo.jobs.schedule({
       type: "import",
       bookId: book.id,
       releaseId: release.id,
@@ -488,7 +488,7 @@ describe("worker import recovery", () => {
       url: "https://example.com/wrong.torrent",
       status: "downloaded"
     });
-    const importJob = repo.jobs.createJob({
+    const importJob = repo.jobs.schedule({
       type: "import",
       bookId: book.id,
       releaseId: release.id,
@@ -574,7 +574,7 @@ describe("worker stalled torrent recovery", () => {
     );
 
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const acquireJob = repo.jobs.createJob({
+    const acquireJob = repo.jobs.schedule({
       type: "acquire",
       bookId: book.id,
       maxAttempts: 1,

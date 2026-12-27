@@ -1,6 +1,6 @@
 import type { MovieRepo } from "../movies/repo";
 import type { RetentionRepo } from "./retention-repo";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { underPressure, rankForRemoval, pastRequestGrace } from "@podible/engine/retention";
@@ -110,10 +110,10 @@ export async function prepareMovieEviction(repo: MovieInspection, input: MovieEv
     contentId: marker.id, device: disk.device, files, createdAt: new Date(adapters.now?.() ?? Date.now()).toISOString() });
 }
 
-export async function queueMovieEviction(repo: MovieInspection & Pick<JobStore, "createJob"> & { retention: Pick<RetentionRepo, "queueEviction"> }, input: { targetId: number; expectedRevision: number; reason: string },
+export async function queueMovieEviction(repo: MovieInspection & Pick<LibraryStore, "schedule"> & { retention: Pick<RetentionRepo, "queueEviction"> }, input: { targetId: number; expectedRevision: number; reason: string },
   adapters: RetentionAdapters = {}) {
   const plan = await prepareMovieEviction(repo, { ...input, mode: "operator" }, adapters);
-  const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.createJob({
+  const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.schedule({
     type: "retention_cleanup", payload: { evictionId }, idempotencyKey: `retention-eviction:${evictionId}`, maxAttempts: 5,
   }).id);
   return { evictionId: eviction.id, jobId: eviction.jobId };

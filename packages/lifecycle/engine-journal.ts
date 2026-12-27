@@ -20,7 +20,7 @@ export const journalSchema = `
   CREATE TABLE lifecycle_engine_deliveries (
     acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions(id),
     release_id INTEGER NOT NULL REFERENCES release_inbox(id),
-    source_job_id INTEGER NOT NULL REFERENCES jobs(id),
+    source_job_id INTEGER NOT NULL REFERENCES operations(receipt),
     event_id TEXT NOT NULL REFERENCES lifecycle_engine_events(event_id),
     PRIMARY KEY(acquisition_id,release_id)
   ) STRICT;

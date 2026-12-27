@@ -68,7 +68,7 @@ export async function retirementFixture(options: { offerKey?: string; frozenSeed
   };
   const adapters = { daemon, now: () => now, readIdentityDigest: () => identities.identityDigest };
   const service = new TorrentRetirement(forTorrentRetirement(repo), adapters);
-  const job = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+  const job = repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 });
   // Isolated service fault tests need a real claim, but scheduler tests must
   // leave the initial job unclaimed. Rebind that same claim after reopening.
   let claim: ReturnType<typeof claimMaintenance> | undefined;

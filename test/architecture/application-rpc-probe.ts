@@ -7,7 +7,7 @@ const asyncPrototype = Object.getPrototypeOf(async () => {});
 const hidden = [
   "repo", "stores", "db", "database", "sqlite", "identity", "context", "ctx", "services",
   "actor", "headers", "authorization", "cookie", "token_hash", "token", "apiKey", "password", "credentials",
-  "getSettings", "readSettings", "updateSettings", "getSessionByTokenHash", "createJob", "setJsonState", "execute",
+  "getSettings", "readSettings", "updateSettings", "getSessionByTokenHash", "schedule", "setJsonState", "execute",
 ];
 
 // Do not just enumerate visible keys: try the accesses a cast would allow,
@@ -21,10 +21,10 @@ function attack(value: object, path: string) {
   }
   const alias = value as {
     getSettings(): unknown;
-    createJob(input: { type: "reconcile" }): unknown;
+    schedule(input: { type: "reconcile" }): unknown;
   };
   expect(() => alias.getSettings(), path).toThrow(TypeError);
-  expect(() => alias.createJob({ type: "reconcile" }), path).toThrow(TypeError);
+  expect(() => alias.schedule({ type: "reconcile" }), path).toThrow(TypeError);
 }
 
 function keys(value: object, path: string, expected: string[]) {

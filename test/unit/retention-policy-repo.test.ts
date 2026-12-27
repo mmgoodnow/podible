@@ -40,7 +40,7 @@ async function fixture() {
     files: [{ id: fileId, relativePath, sizeBytes: 5000, device: String(stat.dev), inode: String(stat.ino),
       mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs), allocatedBytes: Number(stat.blocks * 512n), reclaimableBytes: Number(stat.blocks * 512n) }],
     createdAt: new Date().toISOString() });
-  const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.jobs.createJob({ type: "retention_cleanup", payload: { evictionId } }).id);
+  const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.jobs.schedule({ type: "retention_cleanup", payload: { evictionId } }).id);
   function supersede(files:{present:string[]; absent:string[]}) {
     repo.jobs.transaction(() => repo.retention.removals.finish(eviction.id,{outcome:"superseded",...files,
       restore:present => repo.retention.restoreMovie(plan,present)}));

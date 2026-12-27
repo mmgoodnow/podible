@@ -126,30 +126,6 @@ CREATE TABLE indexer_feeds (
   updated_at TEXT NOT NULL
 , boundary_json TEXT NULL, gap_diagnostics_json TEXT NULL);
 
-CREATE TABLE job_commands (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-      kind TEXT NOT NULL CHECK (kind IN ('enqueue', 'cancel', 'retry')),
-      generation INTEGER NOT NULL,
-      run_id TEXT,
-      payload_json TEXT,
-      created_at TEXT NOT NULL
-    );
-
-CREATE TABLE job_executions (
-        job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-        run_id TEXT NOT NULL UNIQUE, owner_token TEXT
-      );
-
-CREATE TABLE "jobs" (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        type TEXT NOT NULL,
-        book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
-        release_id INTEGER REFERENCES "book_offers"(id) ON DELETE CASCADE,
-        payload_json TEXT, max_attempts INTEGER NOT NULL DEFAULT 5,
-        created_at TEXT NOT NULL, dedupe_key TEXT, execution_generation INTEGER NOT NULL DEFAULT 0
-      , acquisition_id TEXT REFERENCES lifecycle_acquisitions(id) ON DELETE SET NULL);
-
 CREATE TABLE lifecycle_tv_items(
     item_id TEXT PRIMARY KEY REFERENCES lifecycle_items,
     target_id INTEGER NOT NULL, entry_id INTEGER NOT NULL, episode_id INTEGER NOT NULL,
@@ -264,8 +240,17 @@ CREATE TABLE movies (
   updated_at TEXT NOT NULL
 );
 
+-- Operation storage
 CREATE TABLE operations (
-      id TEXT PRIMARY KEY NOT NULL,
+      receipt INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT UNIQUE NOT NULL,
+      created_at TEXT,
+      book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+      release_id INTEGER REFERENCES book_offers(id) ON DELETE CASCADE,
+      acquisition_id TEXT REFERENCES lifecycle_acquisitions(id) ON DELETE SET NULL,
+      dedupe_key TEXT UNIQUE,
+      generation INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 5,
       kind TEXT NOT NULL,
       stage TEXT NOT NULL,
       input_json TEXT NOT NULL CHECK(json_valid(input_json)),
@@ -278,7 +263,21 @@ CREATE TABLE operations (
       lease TEXT, state_json TEXT
       CHECK(state_json IS NULL OR json_valid(state_json)),
       CHECK ((status='running') = (lease IS NOT NULL))
-    ) WITHOUT ROWID;
+    );
+
+CREATE INDEX operations_book ON operations(book_id,receipt) WHERE book_id IS NOT NULL;
+CREATE INDEX operations_acquisition ON operations(acquisition_id,receipt) WHERE acquisition_id IS NOT NULL;
+CREATE INDEX operations_release ON operations(release_id,kind) WHERE release_id IS NOT NULL;
+CREATE INDEX operations_due ON operations(kind, status, due_ms);
+CREATE INDEX operations_history ON operations(status, updated_ms);
+
+-- The numeric receipt is a public reference, never a dispatch input.
+CREATE VIEW operation_receipts AS
+  SELECT receipt AS id, kind AS type, book_id, release_id, NULLIF(input_json,'null') AS payload_json,
+    max_attempts, created_at, dedupe_key, generation AS execution_generation, acquisition_id,
+    id AS run_id, status, stage, state_json
+  FROM operations WHERE created_at IS NOT NULL;
+-- End operation storage
 
 CREATE TABLE plex_login_attempts (
   pin_id INTEGER PRIMARY KEY,
@@ -293,8 +292,8 @@ CREATE TABLE release_considerations (
   target_kind TEXT NOT NULL,
   target_id INTEGER NOT NULL,
   target_revision TEXT NOT NULL,
-  job_id INTEGER NOT NULL REFERENCES jobs(id),
-  source_job_id INTEGER NOT NULL REFERENCES jobs(id),
+  job_id INTEGER NOT NULL REFERENCES operations(receipt),
+  source_job_id INTEGER NOT NULL REFERENCES operations(receipt),
   decision_note TEXT NOT NULL,
   created_at TEXT NOT NULL,
   PRIMARY KEY(release_id,target_kind,target_id,target_revision),
@@ -592,10 +591,6 @@ CREATE INDEX idx_books_added_by_user ON books(added_by_user_id);
 
 CREATE INDEX idx_books_openlibrary_metadata_version ON books(openlibrary_metadata_version, id);
 
-CREATE INDEX idx_job_commands_job ON job_commands(job_id, id);
-
-CREATE UNIQUE INDEX idx_jobs_dedupe_key ON jobs(dedupe_key);
-
 CREATE UNIQUE INDEX idx_manifestations_acquisition_key ON "manifestation_keys"(acquisition_key);
 
 CREATE INDEX idx_manifestations_book ON "manifestation_keys"(book_id);
@@ -624,16 +619,6 @@ CREATE INDEX idx_torrent_cache_url ON torrent_cache(url);
 
 CREATE INDEX idx_transfer_metric_samples_time ON transfer_metric_samples(resolution,observed_at);
 
-CREATE INDEX jobs_book_acquire ON jobs(book_id) WHERE type='acquire';
-
-CREATE INDEX jobs_book_activity ON jobs(book_id,id DESC) WHERE type IN ('acquire','download','import');
-
-CREATE INDEX jobs_by_acquisition ON jobs(acquisition_id,id) WHERE acquisition_id IS NOT NULL;
-
-CREATE INDEX jobs_by_release ON jobs(release_id, type) WHERE release_id IS NOT NULL;
-
-CREATE INDEX jobs_release_download ON jobs(release_id,id DESC) WHERE type='download';
-
 CREATE UNIQUE INDEX lifecycle_managed_path ON lifecycle_files(path) WHERE id LIKE 'managed:%';
 
 CREATE INDEX lifecycle_tv_episode ON lifecycle_tv_items(episode_id);
@@ -649,26 +634,22 @@ CREATE INDEX movie_events_target ON movie_events(target_id, id);
 
 CREATE UNIQUE INDEX movie_key_by_attempt ON movie_attempt_keys('movie:' || id);
 
-CREATE INDEX operations_due ON operations(kind, status, due_ms);
-
-CREATE INDEX operations_history ON operations(status, updated_ms);
-
 CREATE INDEX release_inbox_feed ON release_inbox(feed_id,id);
 
 -- Eviction bindings
 CREATE UNIQUE INDEX retention_tv_job ON lifecycle_evictions(job_id) WHERE namespace IN ('tv-season','tv-target');
 
 CREATE TRIGGER eviction_bindings BEFORE INSERT ON lifecycle_evictions
-WHEN NOT EXISTS (SELECT 1 FROM jobs WHERE id=NEW.job_id)
+WHEN NOT EXISTS (SELECT 1 FROM operations WHERE receipt=NEW.job_id)
   OR NOT EXISTS (SELECT 1 FROM retention_resources WHERE namespace=NEW.namespace AND resource_id=NEW.resource_id)
 BEGIN SELECT RAISE(ABORT,'Invalid cleanup references'); END;
 
-CREATE TRIGGER eviction_job_delete BEFORE DELETE ON jobs
-WHEN EXISTS (SELECT 1 FROM lifecycle_evictions WHERE job_id=OLD.id)
+CREATE TRIGGER eviction_job_delete BEFORE DELETE ON operations
+WHEN EXISTS (SELECT 1 FROM lifecycle_evictions WHERE job_id=OLD.receipt)
 BEGIN SELECT RAISE(ABORT,'Reserved cleanup job'); END;
 
-CREATE TRIGGER eviction_job_update BEFORE UPDATE OF id ON jobs
-WHEN NEW.id<>OLD.id AND EXISTS (SELECT 1 FROM lifecycle_evictions WHERE job_id=OLD.id)
+CREATE TRIGGER eviction_job_update BEFORE UPDATE OF receipt ON operations
+WHEN NEW.receipt<>OLD.receipt AND EXISTS (SELECT 1 FROM lifecycle_evictions WHERE job_id=OLD.receipt)
 BEGIN SELECT RAISE(ABORT,'Reserved cleanup job'); END;
 
 CREATE TRIGGER eviction_resource_delete BEFORE DELETE ON retention_resources

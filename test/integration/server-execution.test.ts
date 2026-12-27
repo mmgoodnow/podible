@@ -32,7 +32,7 @@ test("server starts durable media execution, serves its published asset, and dra
   const source = path.join(root, "fixture.pdf");
   const bytes = "%PDF-1.4\nfixture\n%%EOF\n";
   await writeFile(source, bytes);
-  const job = repo.jobs.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { basePath: source } });
+  const job = repo.jobs.schedule({ type: "import", bookId: book.id, releaseId: release.id, payload: { basePath: source } });
   const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "fixture", username: "fixture", isAdmin: true });
   repo.identity.createSession(user.id, hashSessionToken("fixture-token"), new Date(Date.now() + 60_000).toISOString());
   const child = Bun.spawn([process.execPath, "run", "server.ts"], {

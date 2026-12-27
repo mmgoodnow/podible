@@ -5,6 +5,7 @@ import path from "node:path";
 import { openDatabase } from "../../src/db";
 
 const pins = {
+  61:"92caa59b8fd4ec79366c7abf2fce1bce415b5123",
   38:"f005bc1ccb597a6c803dd890af297bed6008501f",
   56:"618077a0b1dcb3d599fe988fef89eddb3fad279f",
   bookIntent:"3d57d72609c2b3edc315b1e34ed1714c169ddf24",

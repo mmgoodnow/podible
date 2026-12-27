@@ -47,3 +47,8 @@ export async function manualImport(d: ManualPorts, input: ManualImport) {
   await d.verifyFiles(source, input.selectedPaths);
   return d.enqueueVerified(title, uniqueManualInfoHash(input.bookId, input.mediaType, source));
 }
+
+export async function processLocalFiles(d: { importVerified(): Promise<void> }, _input: undefined) {
+  await d.importVerified();
+  return "done" as const;
+}

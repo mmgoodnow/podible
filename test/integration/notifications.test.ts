@@ -193,7 +193,7 @@ test("TV notices match exact episode membership, keep remaining watches, and nev
     expect(repo.notifications.setWatch(cancelled.id, title, true)).toBe("watching");
     expect(repo.notifications.setWatch(cancelled.id, title, false)).toBe("eligible");
     expect(repo.tv.requests(watcher.id)).toEqual([]);
-    expect(f.db.query("SELECT count(*) AS n FROM jobs").get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT count(*) AS n FROM operations").get()).toEqual({ n: 0 });
     const three = repo.tv.requestNativeSelection(laterOwner.id, show, policy, [2], [], [later]);
     const roots = tvRoots(f.root, "/plex/tv");
     const prepare = async (request: typeof one) => {

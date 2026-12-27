@@ -3,7 +3,7 @@ import { preferredBookFiles, supportsAudio, supportsEbook } from "@podible/books
 import { activateVerified, prepareActivation, publicationFiles } from "@podible/engine/activation";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+export { manualSourceHash } from "@podible/application/local-files";
 
 import { inferLanguageFromReleaseTitles } from "@podible/policy/language";
 import type { BookAssets } from "./book-assets";
@@ -48,11 +48,6 @@ export async function manualBookSource(root:string, media:MediaType, selected?:s
   return {basePath,selectedPaths,localProof};
 }
 
-export function manualSourceHash(bookId:number, media:MediaType, key:string,
-  {basePath,selectedPaths,localProof}:Awaited<ReturnType<typeof manualBookSource>>) {
-  return createHash("sha1").update(JSON.stringify([bookId,media,key,basePath,selectedPaths,localProof])).digest("hex");
-}
-
 type Destination = {catalog: Pick<BookCatalog,"getBookRow">};
 type ImportRepo = Destination & {
   transaction<T>(action:SyncTransactionCallback<T>):T;
@@ -88,7 +83,7 @@ export async function importReleaseFromPath(
   if (!book) {
     throw new Error(`Book ${release.book_id} not found`);
   }
-  if (options.localProof && !options.producerJobId) throw Error("Missing manual import writer");
+  if (options.localProof && (!options.importKey || release.provider !== "manual")) throw Error("Missing local import identity");
   const assertActive = options.assertActive ?? (() => {});
   const committed = () => {
     const asset = repo.publishedAsset(options);
@@ -165,7 +160,7 @@ export async function importReleaseFromPath(
     });
     if (existingCover) repo.updateMetadata({ coverPath: path.join(coverRoot, existingCover.name) });
     finish();
-    const published = !initial || repo.assets.promoteLocal(initial,verified,options.localProof ? options.producerJobId : undefined);
+    const published = !initial || repo.assets.promoteLocal(initial,verified);
     if (published && wordCount !== null) repo.updateMetadata({ wordCount });
     return asset;
   };

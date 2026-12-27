@@ -23,7 +23,7 @@ export async function requestSync(sweep: Sweep) {
     catalog: { resolveSeerr: unexpected }, enrich: unexpected,
   };
   await sweep.run(f, {
-    kind: "tv_sync", id: repo.jobs.createJob({ type: "tv_sync", payload: {} }).id, operation: syncTvRequests, input: {},
+    kind: "tv_sync", id: repo.jobs.schedule({ type: "tv_sync", payload: {} }).id, operation: syncTvRequests, input: {},
     grants: {
       log: fn, artwork: undefined, native: methods("requests", "cursor", "resolve", "assertCurrent", "extend", "advance"),
       bridge: { ...methods("feed", "latestId", "start", "clear", "defer", "resolveSeerr", "priorEpisodes", "enrich", "admitApproved"),
@@ -42,7 +42,7 @@ export async function requestSync(sweep: Sweep) {
   host.seerrSource = source;
   const payload = { backfillRequestIds: [41] };
   await sweep.run(f, {
-    kind: "movie_dual_write_sync", id: repo.jobs.createJob({ type: "movie_dual_write_sync", payload }).id,
+    kind: "movie_dual_write_sync", id: repo.jobs.schedule({ type: "movie_dual_write_sync", payload }).id,
     operation: syncSeerrRequests, input: payload, grants: methods("feed", "latest", "start", "imported", "movie", "admitApproved", "request"),
     inspect(d, check, hostile) {
       check(d.feed(), null, "movie feed");

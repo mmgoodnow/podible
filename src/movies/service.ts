@@ -1,14 +1,14 @@
 import { describe } from "@podible/engine/values/preference";
 import { jobActive } from "../job-outcome";
 import { movieDownload, movieProgress } from "./acquisition-state";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { MovieAcquisition, MovieAvailability, MovieRepo } from "./repo";
 import type { ReleaseOffer } from "../media/offers";
 import { videoQualityPolicySchema, videoProfile, videoTerms } from "@podible/video/quality";
 import { movieVersionLabel } from "@podible/movies/versions";
 
 export function queueMovieAcquisition(
-  repo: Pick<JobStore, "admit"> & { movies: Pick<MovieRepo, "acquisition"> },
+  repo: Pick<LibraryStore, "admit"> & { movies: Pick<MovieRepo, "acquisition"> },
   targetId: number,
   reason: MovieAcquisition["reason"],
   manualOffer?: ReleaseOffer,

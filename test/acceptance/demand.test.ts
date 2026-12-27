@@ -37,7 +37,7 @@ test("last withdrawal leaves a running download to finish silently across restar
     expect((await client.inspect(ref)).state).toBe("seeding");
     const file = (await client.files(ref))[0]!.path;
     repo.operations.signalTransfers();
-    repo.jobs.createJob({type:"movie_reconcile"});
+    repo.jobs.schedule({type:"movie_reconcile"});
     expect(await step()).toBe(true);
     expect((await stat(file)).size).toBeGreaterThan(0);
     expect(repo.movies.torrent(ref.clientId,ref.nativeId)).not.toBeNull();
@@ -76,7 +76,7 @@ test("Direct and synced seasons survive a partial sync and either withdrawal cou
       }},
       async enrich(){throw new Error("Unexpected enrichment");},
     }});
-    const job = repo.jobs.createJob({type:"tv_sync",payload:{backfillRequestIds:[1,2]},maxAttempts:2});
+    const job = repo.jobs.schedule({type:"tv_sync",payload:{backfillRequestIds:[1,2]},maxAttempts:2});
     await expect(tick()).rejects.toThrow("Catalog interrupted");
     const claims = () => repo.tv.episodeClaims(direct.targetId,direct.episodeIds);
     expect(claims().map(c => c.source).sort()).toEqual(["direct","seerr"]);

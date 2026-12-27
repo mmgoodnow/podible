@@ -5,6 +5,7 @@ import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { installEvictions } from "@podible/lifecycle/evictions";
+import { upgradeOperations } from "./db/operation-upgrade";
 import { markInstalled, requireCurrentInstallation } from "./db/lifecycle/installation";
 
 export function nowIso(): string {
@@ -33,7 +34,10 @@ export function initializeApplication(db: Database) {
   const empty = () => !typedGet(db, sql`SELECT 1 FROM sqlite_schema LIMIT 1`);
   // Journal mode is persistent. Don't even change that on a legacy backup.
   const fresh = empty();
-  if (!fresh) requireCurrentInstallation(db);
+  if (!fresh) {
+    upgradeOperations(db);
+    requireCurrentInstallation(db);
+  }
   db.exec("PRAGMA journal_mode = WAL;");
   if (fresh) {
     const schema = readFileSync(new URL("./db/catalog.sql", import.meta.url), "utf8");

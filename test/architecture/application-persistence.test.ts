@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { openDatabase } from "../../src/db";
-import { JobStore } from "../../src/db/job-store";
+import { LibraryStore } from "../../src/db/library-store";
 import { identity as openIdentity } from "../../src/runtime/persistence/accounts";
-import { itemJobs, startJobs } from "../../src/runtime/persistence/jobs";
+import { itemJobs, openLibraryStore } from "../../src/runtime/persistence/operations";
 import { OperationStore } from "../../src/db/operations";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { seerrInstance } from "../../src/movies/seerr";
@@ -94,7 +94,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
     const settings = repo.settings.ensureSettings();
     using peer = openDatabase(db.filename);
     peer.exec("PRAGMA busy_timeout=0");
-    const writer = startJobs(peer);
+    const writer = openLibraryStore(peer);
     settings.movies.seerr.url = url;
     settings.retention.minimumFreeBytes = Number.MAX_SAFE_INTEGER;
     repo.settings.updateSettings(settings);
@@ -102,7 +102,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
     function compete(jobId: number, phase: string) {
       expect(db.inTransaction).toBe(false);
       expect(writer.getJobStatus(jobId)).toBe("running");
-      const job = writer.createJob({ type: "metadata_hydration", idempotencyKey: phase,
+      const job = writer.schedule({ type: "metadata_hydration", idempotencyKey: phase,
         nextRunAt: new Date(Date.now() + 60_000).toISOString() });
       expect(repo.jobs.getJobStatus(job.id)).toBe("queued");
     }
@@ -123,11 +123,11 @@ test("A3.2 let another writer commit while the worker waits outside its transact
     expect(repo.operations.get(repo.jobs.getJobExecution(movie)!.run_id)).toMatchObject({ status: "waiting", lease: null });
     expect(f.fixture.stats.searches).toBe(0);
 
-    const sync = repo.jobs.createJob({ type: "movie_dual_write_sync" });
+    const sync = repo.jobs.schedule({ type: "movie_dual_write_sync" });
     const { source, calls } = createFixtureSeerrSource([baseline]);
     db.exec("PRAGMA busy_timeout=0");
     using invocation = observeSync();
-    using scope = spyOn(JobStore.prototype, "guarded");
+    using scope = spyOn(LibraryStore.prototype, "guarded");
     expect(await whileWaiting(pause => operationDispatcher({ ...f.context, seerrSource: {
       ...source, async changes(since) {
         expect(db.inTransaction).toBe(false);
@@ -139,7 +139,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
       compete(sync.id, "provider");
       expect(scope.mock.results).toHaveLength(1);
       const reader = scope.mock.results[0]!.value;
-      if (!(reader instanceof JobStore)) throw Error("Missing live worker scope");
+      if (!(reader instanceof LibraryStore)) throw Error("Missing live worker scope");
       const identity = openIdentity(db, reader.writeFence(db));
       const commands = invocation.commands();
       peer.transaction(() => {
@@ -171,15 +171,15 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
       const settings = repo.settings.ensureSettings();
       using peer = openDatabase(db.filename);
       peer.exec("PRAGMA busy_timeout=0");
-      const writer = startJobs(peer);
+      const writer = openLibraryStore(peer);
       const operations = new OperationStore(peer, () => {});
       settings.movies.seerr.url = url;
       repo.settings.updateSettings(settings);
-      const job = repo.jobs.createJob({ type: "movie_dual_write_sync" });
+      const job = repo.jobs.schedule({ type: "movie_dual_write_sync" });
       const id = repo.jobs.getJobExecution(job.id)!.run_id;
       const { source, calls } = createFixtureSeerrSource([baseline]);
       using invocation = observeSync();
-      using scope = spyOn(JobStore.prototype, "guarded");
+      using scope = spyOn(LibraryStore.prototype, "guarded");
       const run = whileWaiting(pause => operationDispatcher({ ...f.context, seerrSource: {
         ...source, async changes(since) {
           const page = await source.changes(since);
@@ -193,7 +193,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
         // handles with the very same live lease and generation check.
         expect(scope.mock.calls).toHaveLength(1);
         const scoped = scope.mock.results[0]!.value;
-        if (!(scoped instanceof JobStore)) throw Error("Missing live worker scope");
+        if (!(scoped instanceof LibraryStore)) throw Error("Missing live worker scope");
         const saved = scoped.transaction.bind(scoped);
         const identity = openIdentity(db, scoped.writeFence(db));
         const items = itemJobs(db, scoped).store;
@@ -227,7 +227,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
           expect(winner.lease).not.toBe(claim.lease);
           operations.checkpoint(winner, { winner: true });
         } else if (fault === "cancel") {
-          expect(writer.markJobCancelled(job.id).status).toBe("cancelled");
+          expect(writer.cancel(job.id).status).toBe("cancelled");
         } else {
           // The claim is still valid at entry. Invalidate just the generation
           // after writing the result: the final UPDATE must roll back both.

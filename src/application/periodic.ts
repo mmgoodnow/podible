@@ -1,9 +1,9 @@
 import { INDEXER_FEED_INTERVAL_MS } from "@podible/application/providers";
-import { isOperationJob, jobPolicy, type JobName } from "../job-types";
+import { isServiceKind, servicePolicy, type ServiceKind } from "../service-operations";
 import { RETENTION_PRESSURE_INTERVAL_MS } from "../media/retention-policy-types";
 import { STEWARDSHIP_INTERVAL_MS } from "../media/torrent-stewardship-types";
 
-type Job = {
+type PeriodicInput = {
   type: string;
   dedupe_key?: string | null;
   book_id: number | null;
@@ -11,27 +11,27 @@ type Job = {
   payload_json: string | null;
 };
 
-export function periodicPrefix(job: Job): string | null {
-  if (!isOperationJob(job.type)) return null;
-  const prefix = jobPolicy[job.type].periodic?.find(value => job.dedupe_key?.startsWith(value));
-  return prefix && !job.book_id && !job.release_id &&
-    (job.payload_json === null || job.payload_json === "{}") ? prefix : null;
+export function periodicPrefix(observation: PeriodicInput): string | null {
+  if (!isServiceKind(observation.type)) return null;
+  const prefix = servicePolicy[observation.type].periodic?.find(value => observation.dedupe_key?.startsWith(value));
+  return prefix && !observation.book_id && !observation.release_id &&
+    (observation.payload_json === null || observation.payload_json === "{}") ? prefix : null;
 }
 
 /** Polling observes latest state. Keep the observation if it is still outstanding. */
-export function admitPeriodic<Row extends { status: string }>(job: Job, latest: (prefix: string) => Row | null, enqueue: () => Row) {
-  const prefix = periodicPrefix(job);
+export function admitPeriodic<Row extends { status: string }>(observation: PeriodicInput, latest: (prefix: string) => Row | null, enqueue: () => Row) {
+  const prefix = periodicPrefix(observation);
   const previous = prefix && latest(prefix);
   return previous && (previous.status === "queued" || previous.status === "running") ? previous : enqueue();
 }
 
 type Observation = {
-  type: JobName;
+  type: ServiceKind;
   idempotencyKey: string;
   maxAttempts: number;
 };
 export type Schedule = {
-  enqueue(job: Observation): void;
+  enqueue(observation: Observation): void;
   hasBooks(): boolean;
   hasMovies(): boolean;
   hasTv(): boolean;
@@ -50,9 +50,9 @@ export type Schedule = {
 const hour = 3_600_000;
 
 /** Deadlines throttle local polling; only the durable slot key identifies work across restarts. */
-export function scheduleTick(access: Schedule, next: Map<JobName, number>, now: number) {
-  const due = (type: JobName) => now >= (next.get(type) ?? 0);
-  function schedule(type: JobName, prefix: string, interval: number, maxAttempts = 3) {
+export function scheduleTick(access: Schedule, next: Map<ServiceKind, number>, now: number) {
+  const due = (type: ServiceKind) => now >= (next.get(type) ?? 0);
+  function schedule(type: ServiceKind, prefix: string, interval: number, maxAttempts = 3) {
     access.enqueue({ type, idempotencyKey: prefix + ":" + Math.floor(now / interval), maxAttempts });
     next.set(type, now + interval);
   }

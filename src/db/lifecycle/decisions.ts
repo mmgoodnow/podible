@@ -1,3 +1,4 @@
+import { operationReceipts } from "@podible/database";
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { RejectedRelease, rejectionReasons } from "@podible/engine/rejections";
 import { CandidateHistory, type Choice, type CommittedRejection } from "@podible/engine/choices";
@@ -40,7 +41,7 @@ function decisions(input: { ids: number[] } | { now: number }) {
 evidence AS ${ids ? sql`MATERIALIZED` : sql``} (
   SELECT ${ids ? sql`j.id AS source,` : sql``}
     e.item_id,e.sequence,e.occurred_at,e.event,e.reference
-  FROM ${ids ? sql`sources c CROSS JOIN jobs j ON j.id=c.source CROSS JOIN` : sql``}
+  FROM ${ids ? sql`sources c CROSS JOIN operation_receipts j ON j.id=c.source CROSS JOIN` : sql``}
     lifecycle_events e
   WHERE ${sql.raw(decisionEvents)}
     AND ${owner}
@@ -67,7 +68,7 @@ evidence AS ${ids ? sql`MATERIALIZED` : sql``} (
 // decision owner, not the latest job to touch a particular item.
 export function recentStopIds(db: Database, now: number) {
   return typedAll(db, sql<{id:number}>`
-    SELECT j.id FROM lifecycle_events e CROSS JOIN jobs j
+    SELECT j.id FROM lifecycle_events e CROSS JOIN operation_receipts j
     WHERE ${sql.raw(decisionEvents)} AND e.occurred_at>${new Date(now-86_400_000).toISOString()} AND e.occurred_at<=${new Date(now).toISOString()}
       AND ${validDecision} AND reference ->> '$.action'='stop'
       AND j.id=reference ->> '$.jobId' AND j.acquisition_id=(${sql.raw(decisionOwner)})
@@ -142,7 +143,7 @@ const selected = identity.extend({
 export function candidateHistory(db: Database, beforeWrite: () => void, jobId: number, id: string, item?: string) {
   const attempts = new AttemptStore(db);
   const check = () => {
-    if (!typedGet(db, dbSql.selectFrom("jobs").select("id").where("id", "=", jobId).where("acquisition_id", "=", id)))
+    if (!typedGet(db, dbSql.selectFrom(operationReceipts.as("j")).select("id").where("id", "=", jobId).where("acquisition_id", "=", id)))
       throw new Error("Acquisition decision does not belong to this job");
   };
   check();

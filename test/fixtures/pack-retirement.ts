@@ -20,7 +20,7 @@ import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { tvSourceFiles } from "../../src/tv/source-reuse";
-import { claimMaintenance } from "./pressure";
+import { claimMaintenance, finishFixtureVideo } from "./pressure";
 
 export async function packFixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pack-retirement-")));
@@ -67,8 +67,7 @@ export async function packFixture() {
       plan: { files: coverage.map((episodeIds, fileIndex) => ({ fileIndex, episodeIds })) } }, files);
     await publishTvVersion({ repo: repo.tv, targetId, versionId, roots, library: publishLibrary,
       ...(replacement && { guard: { expectedRevision, validate() {}, verifyRoster: async () => true } }) });
-    repo.tv.finishAcquisition(acquisition.id);
-    db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
+    finishFixtureVideo(repo, "tv", acquisition.id);
     const record = { id: torrentId + 100, hashString: ref.nativeId, downloadDir: directory, labels: ["Podible TV", "Podible Seed Only"],
       status: 6, leftUntilDone: 0, secondsSeeding: MINIMUM_SEED_SECONDS, totalSize: manifest.size, sizeWhenDone: manifest.size,
       haveValid: manifest.size, haveUnchecked: 0, error: 2, trackerStats,
@@ -118,7 +117,7 @@ export async function packFixture() {
       plexCalls++;
       return plexVerified;
     } } };
-  const job = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+  const job = repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 });
   let owned: ReturnType<typeof claimMaintenance> | undefined;
   const context = (owner = repo) => (owned ??= claimMaintenance(owner, job.id))(owner);
   const locator = (index = 0) => ({ source: "screen" as const, clientId, infoHash: old[index]!.ref.nativeId,

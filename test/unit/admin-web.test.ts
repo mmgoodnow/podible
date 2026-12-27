@@ -8,6 +8,8 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
+import { importRouter } from "../../src/rpc/import-router";
 import type { AdminWebOps } from "../../src/rpc/admin-web-router";
 import { storedTvAttempt, setJob } from "../fixtures/jobs";
 import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
@@ -74,8 +76,8 @@ async function fixture() {
     lifecycle.set(key, value);
     setJob(repo.jobs, jobId, value);
   };
-  const job = (input: Parameters<TestStores["jobs"]["createJob"]>[0], patch: Partial<JobLifecycle> = {}) => {
-    const row = repo.jobs.createJob(input); setLifecycle(row.id, patch); return repo.jobs.getJob(row.id)!;
+  const job = (input: Parameters<TestStores["jobs"]["schedule"]>[0], patch: Partial<JobLifecycle> = {}) => {
+    const row = repo.jobs.schedule(input); setLifecycle(row.id, patch); return repo.jobs.getJob(row.id)!;
   };
   const cache = (ageMs = 0, token = ownerToken, devices = [server()]) => repo.settings.setJsonState("plex_server_devices", {
     ownerTokenHash: createHash("sha256").update(token).digest("hex"), fetchedAtMs: now - ageMs, servers: devices,
@@ -701,12 +703,19 @@ describe("operational facts from the execution authority", () => {
     expect(large.calls).toBeLessThan(30);
   });
 
-  test("pending cancellation cannot masquerade as active acquisition or a future automatic wake", async () => {
+  test("cancelling a scheduled retry removes its active acquisition and future automatic wake", async () => {
     await using f = await fixture();
-    const job = f.job({ type: "acquire" }, { next_run_at: new Date(NOW + 60_000).toISOString(), error: "Old retry error" });
-    f.repo.jobs.markJobCancelled(job.id, "Operator cancelled");
+    const book = f.repo.catalog.createBook({ title:"Scheduled import", author:"Writer" });
+    const source = path.join(f.root, "source.mp3");
+    await fs.writeFile(source, silentMp3());
+    const {jobId} = await f.ctx().execute(importRouter.routes.manual,
+      {bookId:book.id, mediaType:"audio", path:source}, "import.manual");
+    const claim = f.repo.operations.claim("local_files",{concurrency:1,leaseMs:60_000})!;
+    f.repo.operations.advance(claim, () => ({to:"retry",limit:2,at:Date.now()+60_000,reason:"Old retry error"}));
+    expect(f.repo.jobs.getJob(jobId)?.next_run_at).not.toBeNull();
+    f.repo.jobs.cancel(jobId);
     const result = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
-    expect(result.diagnostics.recentJobs.find(item => item.id === job.id)).toMatchObject({
+    expect(result.diagnostics.recentJobs.find(item => item.id === jobId)).toMatchObject({
       status: "cancelled", recovery: "cancelled", error: null, nextWakeAt: null,
     });
     expect(result.activeAcquisitions).toEqual([]);
@@ -758,12 +767,11 @@ describe("operational facts from the execution authority", () => {
   test("scheduled book cards retain the action and use exact saved provider waits when available", async () => {
     await using f = await fixture();
     const book = f.repo.catalog.createBook({ title: "Salt, Fat, Acid, Heat", author: "Samin Nosrat" });
-    const job = f.job({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } },
-      { next_run_at: new Date(NOW + 60_000).toISOString() });
+    const {id} = f.repo.jobs.admit({kind:"book",bookId:book.id,formats:["audio"]}).primary!.acquisition;
     let result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ title: book.title, stage: "Finding audiobook editions" });
-    const runId = f.repo.jobs.getJobExecution(job.id)!.run_id;
-    f.db.query("UPDATE operations SET status='waiting',stage='wait-provider',state_json=? WHERE id=?").run(JSON.stringify({v:1,book:book.id}),runId);
+    const claim = f.repo.operations.claimIndependent(acquisitionWork,"acquisition:"+id)!;
+    f.repo.operations.advance(claim, () => ({to:"waiting",stage:"run",deadline:Date.now()+60_000}));
     result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ stage: "Waiting for providers before retrying the audiobook search.",
       job: { recovery: "scheduled-wake" } });
@@ -771,7 +779,7 @@ describe("operational facts from the execution authority", () => {
 
   test("journal failure is explicitly unknown and read methods never initialize missing settings", async () => {
     await using f = await fixture();
-    f.job({ type: "acquire" });
+    f.repo.jobs.schedule({type:"metadata_hydration"});
     const original = f.repo.jobs.listActivityJobs;
     f.repo.jobs.listActivityJobs = () => { throw new Error(secretUrl); };
     const result = await f.ctx().execute(f.router.routes.ops, {});
@@ -790,7 +798,7 @@ describe("operational facts from the execution authority", () => {
 });
 
 describe("bounded transactional full-library refresh", () => {
-  test("repeated requests share one bounded job and one enqueue intent, while completion allows a new refresh", async () => {
+  test("repeated requests share one bounded operation while completion allows a new refresh", async () => {
     await using f = await fixture();
     const results = await Promise.all(Array.from({ length: 8 }, () => f.ctx().execute(f.router.routes.refresh, {})));
     expect(new Set(results.map((result) => result.jobId)).size).toBe(1);
@@ -804,23 +812,30 @@ describe("bounded transactional full-library refresh", () => {
     expect(next.jobId).not.toBe(first);
   });
 
-  test("a retry already persisted in the outbox is shared rather than creating duplicate work", async () => {
+  test("a persisted refresh retry is shared without scheduling duplicate work", async () => {
     await using f = await fixture();
     const job = f.job({ type: "full_library_refresh" }, { status: "failed", error: "Failed refresh" });
-    f.repo.jobs.retryJob(job.id);
+    f.repo.jobs.retry(job.id);
     expect(await f.ctx().execute(f.router.routes.refresh, {})).toEqual({ jobId: job.id, shared: true });
     const ops = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(ops.diagnostics.recentJobs.find((item) => item.id === job.id)?.recovery).toBe("queued");
   });
 
-  test("outbox failure rolls back the refresh job and a write guard prevents every refresh effect", async () => {
+  test("a rejected operation rolls back refresh and a write guard prevents all refresh effects", async () => {
     await using f = await fixture();
-    f.db.exec("CREATE TRIGGER block_enqueue BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END");
-    await expect(f.ctx().execute(f.router.routes.refresh, {})).rejects.toThrow("outbox unavailable");
+    const refreshRows = f.db.query("SELECT receipt, status FROM operations WHERE kind='full_library_refresh'");
+    f.db.exec(`CREATE TRIGGER reject_refresh AFTER INSERT ON operations WHEN NEW.kind='full_library_refresh'
+      BEGIN SELECT RAISE(ABORT, 'refresh rejected'); END`);
+    await expect(f.ctx().execute(f.router.routes.refresh, {})).rejects.toThrow("refresh rejected");
+    expect(refreshRows.all()).toEqual([]);
     expect(f.repo.jobs.listJobsByType("full_library_refresh")).toEqual([]);
-    expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
+    f.db.exec("DROP TRIGGER reject_refresh");
     const fenced = testStores(f.db, () => { throw new Error("stale execution"); });
     await expect(f.ctx({}, fenced).execute(f.router.routes.refresh, {})).rejects.toThrow("stale execution");
+    expect(refreshRows.all()).toEqual([]);
+    const accepted = await f.ctx().execute(f.router.routes.refresh, {});
+    expect(accepted.shared).toBe(false);
+    expect(refreshRows.all()).toEqual([{receipt:accepted.jobId,status:"ready"}]);
   });
 });
 

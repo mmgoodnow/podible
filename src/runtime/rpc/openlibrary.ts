@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings } from "../persistence/accounts";
 import { catalog as books } from "../persistence/books";
 import type { LibraryBook } from "../../app-types";
@@ -9,7 +9,7 @@ import { coverUrlFromId, findOpenLibraryCoverCandidates, searchOpenLibrary } fro
 import { openLibraryRouter } from "../../rpc/openlibrary-router";
 import { bindFields } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const catalog = books(db, jobs);
   const config = settings(db, jobs.writeFence(db));
   const { routes } = openLibraryRouter;

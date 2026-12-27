@@ -1,7 +1,7 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import { keepRequestedItem } from "@podible/lifecycle/test-demands";
 import { bookFormats } from "@podible/application/formats";
 import type { RequestRestoration } from "../db/retention-relations";
@@ -118,7 +118,7 @@ export class BookCatalog {
     private readonly identity: Pick<IdentityStore, "getUserById">,
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void,
-    private readonly jobs: Pick<JobStore,"withdrawWork">,
+    private readonly jobs: Pick<LibraryStore,"withdrawWork">,
     private readonly retention: RequestRestoration) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
@@ -176,13 +176,7 @@ export class BookCatalog {
       if (!request) return false;
       const plan = shared.withdraw("books", request.id, nowIso());
       if (!plan) return false;
-      this.jobs.withdrawWork(plan,{
-        ownership: {
-          job: "acquire",
-          matches: (attempt,command,_reason,_key,writer) => attempt === "discovery:"+writer &&
-            z.object({bookId:z.number()}).parse(command).bookId === bookId,
-        },
-      });
+      this.jobs.withdrawWork(plan, {});
       return true;
     });
   }

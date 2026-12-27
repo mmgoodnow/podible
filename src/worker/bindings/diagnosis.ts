@@ -7,9 +7,9 @@ import { bind, provider } from "../binding";
 
 export function bindings(db: Database, providers: { assessScreenIssue?: Assess }) {
   return [
-    bind("screen_issue_diagnosis", processScreenIssueDiagnosisJob, (turn, jobs) => {
-      const { reportId } = diagnosisPayload(turn.job.payload_json);
-      const guard = jobs.writeFence(db);
+    bind("screen_issue_diagnosis", processScreenIssueDiagnosisJob, (turn, repository) => {
+      const { reportId } = diagnosisPayload(turn.input_json);
+      const guard = repository.writeFence(db);
       const issues = screenIssues(db, guard);
       const agents = settings(db, guard).readSettings()?.agents;
       const assess = providers.assessScreenIssue ?? (agents?.apiKey.trim()

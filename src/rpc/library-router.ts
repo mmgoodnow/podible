@@ -187,7 +187,7 @@ export const libraryRouter = defineRouter({
     emptyParamsSchema, jobIdResultSchema),
 
   reportImportIssue: defineMethod(userMutation,
-    "Report wrong imported file(s), preserve the current edition, and queue async review/reacquire.",
+    "Report the wrong file in your current edition and seek a replacement while keeping playback available.",
     bookMedia.extend({
       releaseId: optionalPositiveIntSchema,
       manifestationId: optionalPositiveIntSchema,

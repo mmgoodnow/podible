@@ -36,7 +36,7 @@ export function releaseActions(db: Database, ids: number[]) {
       FROM ids CROSS JOIN release_considerations c ON c.release_id=ids.id
       LEFT JOIN ${sql.raw(sharedVideoHistory("movie"))} ma ON c.target_kind='movie' AND ma.job_id=c.job_id
       LEFT JOIN ${sql.raw(sharedVideoHistory("tv"))} ta ON c.target_kind='tv' AND ta.job_id=c.job_id
-      LEFT JOIN jobs j ON c.target_kind IN ('book:audio','book:ebook') AND j.id=c.job_id
+      LEFT JOIN operation_receipts j ON c.target_kind IN ('book:audio','book:ebook') AND j.id=c.job_id
       WHERE c.target_kind IN ('movie','tv','book:audio','book:ebook')
       UNION ALL
       SELECT ids.id,json_extract(op.value_json,'$.command.scope.media'),json_extract(op.value_json,'$.command.scope.targetId'),

@@ -7,7 +7,7 @@ import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { testWorker } from "../fixtures/native-worker";
-import { queuePeriodicJob } from "../../src/worker/periodic";
+import { queuePeriodic } from "../../src/worker/periodic";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { observeJobs } from "../fixtures/worker-observer";
 
@@ -25,23 +25,23 @@ async function until(check: () => boolean) {
 test("periodic admission reuses outstanding observation across slots and boots without merging explicit commands", async () => {
   const f = await fixture();
   try {
-    const first = queuePeriodicJob(forQueuePeriodicJob(f.repo), { type: "reconcile", idempotencyKey: "book-maintenance:boot-a:1" });
-    const second = queuePeriodicJob(forQueuePeriodicJob(f.repo), { type: "reconcile", idempotencyKey: "book-maintenance:boot-b:2" });
+    const first = queuePeriodic(forQueuePeriodicJob(f.repo), { type: "reconcile", idempotencyKey: "book-maintenance:boot-a:1" });
+    const second = queuePeriodic(forQueuePeriodicJob(f.repo), { type: "reconcile", idempotencyKey: "book-maintenance:boot-b:2" });
     expect(second.id).toBe(first.id);
-    const manual = queuePeriodicJob(forQueuePeriodicJob(f.repo), { type: "reconcile", idempotencyKey: "manual:1" });
+    const manual = queuePeriodic(forQueuePeriodicJob(f.repo), { type: "reconcile", idempotencyKey: "manual:1" });
     expect(manual.id).not.toBe(first.id);
-    const backfill = queuePeriodicJob(forQueuePeriodicJob(f.repo), { type: "tv_sync", idempotencyKey: "tv-seerr:1", payload: { backfillRequestIds: [42] } });
-    const observation = queuePeriodicJob(forQueuePeriodicJob(f.repo), { type: "tv_sync", idempotencyKey: "tv-seerr:2" });
+    const backfill = queuePeriodic(forQueuePeriodicJob(f.repo), { type: "tv_sync", idempotencyKey: "tv-seerr:1", payload: { backfillRequestIds: [42] } });
+    const observation = queuePeriodic(forQueuePeriodicJob(f.repo), { type: "tv_sync", idempotencyKey: "tv-seerr:2" });
     expect(observation.id).not.toBe(backfill.id);
-    const manualTv = queuePeriodicJob(forQueuePeriodicJob(f.repo), { type: "tv_sync", idempotencyKey: "tv-sync:operator", payload: {} });
+    const manualTv = queuePeriodic(forQueuePeriodicJob(f.repo), { type: "tv_sync", idempotencyKey: "tv-sync:operator", payload: {} });
     expect(manualTv.id).not.toBe(observation.id);
   } finally { f.db.close(); await rm(f.root, { recursive: true, force: true }); }
 });
 
 test("existing unstarted periodic backlog completes as coalesced receipts while explicit commands still run", async () => {
   const f = await fixture();
-  const jobs = Array.from({ length: 45 }, (_, i) => f.repo.jobs.createJob({ type: "retention_cleanup", idempotencyKey: `retention-pressure:${i}` }));
-  const manual = f.repo.jobs.createJob({ type: "retention_cleanup", idempotencyKey: "operator-cleanup" });
+  const jobs = Array.from({ length: 45 }, (_, i) => f.repo.jobs.schedule({ type: "retention_cleanup", idempotencyKey: `retention-pressure:${i}` }));
+  const manual = f.repo.jobs.schedule({ type: "retention_cleanup", idempotencyKey: "operator-cleanup" });
   using ran = observeJobs();
   const runtime = await testWorker(f.ctx);
   try {
@@ -52,12 +52,13 @@ test("existing unstarted periodic backlog completes as coalesced receipts while 
 
 test("a periodic execution with existing effects resumes its original receipts instead of being coalesced away", async () => {
   const f = await fixture();
-  const first = f.repo.jobs.createJob({ type: "indexer_feed_sync", idempotencyKey: "indexer-feeds:1" });
+  const first = f.repo.jobs.schedule({ type: "indexer_feed_sync", idempotencyKey: "indexer-feeds:1" });
   const effects: number[] = [], finished: number[] = [];
   const release = Promise.withResolvers<void>();
   const runtime = await testWorker({ ...f.ctx,
     async indexerFeedSources() {
-      const id = currentEffects()!.jobId;
+      const id = currentEffects()?.jobId;
+      if (id === undefined) throw Error("Missing scheduled observation receipt");
       effects.push(id);
       await release.promise;
       finished.push(id);
@@ -66,7 +67,7 @@ test("a periodic execution with existing effects resumes its original receipts i
   });
   try {
     await runtime.reconcile(); await until(() => effects.includes(first.id) && f.repo.jobs.getJob(first.id)?.status === "running");
-    const newer = f.repo.jobs.createJob({ type: "indexer_feed_sync", idempotencyKey: "indexer-feeds:2" });
+    const newer = f.repo.jobs.schedule({ type: "indexer_feed_sync", idempotencyKey: "indexer-feeds:2" });
     await runtime.reconcile();
     expect(effects).toEqual([first.id]);
     expect(f.repo.jobs.getJobStatus(newer.id)).toBe("queued");

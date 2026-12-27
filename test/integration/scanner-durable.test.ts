@@ -36,7 +36,7 @@ async function addPdf(root: string, title: string) {
 
 test("scanner retry keeps committed assets and discovers new directories", async () => {
   await fixture(async (repo, root, db) => {
-    const job = repo.jobs.createJob({ type: "full_library_refresh", maxAttempts: 2 });
+    const job = repo.jobs.schedule({ type: "full_library_refresh", maxAttempts: 2 });
     await addPdf(root, "A");
     await addPdf(root, "B");
     db.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON asset_file_keys
@@ -61,7 +61,7 @@ test("scanner retry keeps committed assets and discovers new directories", async
 
 test("scanner reconciles a published asset after losing the operation lease", async () => {
   await fixture(async (repo, root, db) => {
-    const job = repo.jobs.createJob({ type: "full_library_refresh" });
+    const job = repo.jobs.schedule({ type: "full_library_refresh" });
     await addPdf(root, "Book");
     await expect(scanBooks(db, repo, root, () => {
       db.exec("UPDATE operations SET due_ms=0 WHERE kind='full_library_refresh'");
@@ -129,7 +129,7 @@ test("scanner adopts ordered audio in place and a later scan cannot replace a pu
 
 test("scanner uses the context repository ownership guard before publication", async () => {
   await fixture(async (repo, root, db) => {
-    repo.jobs.createJob({ type: "full_library_refresh" });
+    repo.jobs.schedule({ type: "full_library_refresh" });
     await addPdf(root, "Book");
     const fetch = globalThis.fetch;
     globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {

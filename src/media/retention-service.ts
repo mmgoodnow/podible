@@ -1,7 +1,7 @@
 import type { RetentionRepo } from "./retention-repo";
 import type { MovieRepo } from "../movies/repo";
 import type { ContentLossRepo } from "./content-loss";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { MountRead } from "./recovery-filesystem";
 import type { retentionInventory } from "../db/retention-inventory";
 import type { AppSettings } from "@podible/application/settings-schema";
@@ -21,7 +21,7 @@ import {
   type RetentionResource,
 } from "./retention";
 
-type IntentRepo = Pick<JobStore, "transaction"> & { retention: Pick<RetentionRepo, "get" | "request"> };
+type IntentRepo = Pick<LibraryStore, "transaction"> & { retention: Pick<RetentionRepo, "get" | "request"> };
 
 /** Call only for explicit user request/re-request, inside the request/outbox transaction. */
 export function ensurePresentIntent(repo: IntentRepo, key: ResourceKey, reason: string): RetentionResource {

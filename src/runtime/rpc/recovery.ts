@@ -1,7 +1,7 @@
 import { stateReads } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { contentLoss, recoveryCommands, retention } from "../persistence/lifecycle";
 import { readRecoveryInventory } from "../persistence/queries";
 import { movies, tv } from "../persistence/video";
@@ -10,9 +10,9 @@ import { RecoveryService } from "../../media/recovery";
 import { recoveryRouter } from "../../rpc/recovery-router";
 import { bind, type RpcServices } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore, itemServices?: RpcServices["itemServices"]) {
+export function bindings(db: Database, jobs: LibraryStore, itemServices?: RpcServices["itemServices"]) {
   const service = new RecoveryService({
-    ...methods(jobs, "transaction", "admit", "createJob", "getJobStatus", "latestDiscovery",
+    ...methods(jobs, "transaction", "admit", "schedule", "getJobStatus", "latestDiscovery",
       "discoveryDecision"),
     ...stateReads(db),
     readRecoveryInventory: readRecoveryInventory(db),

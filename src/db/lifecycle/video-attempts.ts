@@ -1,8 +1,7 @@
 import { dbSql, typedGet, typedAll, sql, type RawBuilder } from "@podible/database";
 import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
 import { recordDecisionReleases } from "./releases";
-import { reservedAcquisitions } from "./job-links";
-import { formatJobs } from "@podible/application/formats";
+import { reservedAcquisitions } from "./reservations";
 import type { Database } from "bun:sqlite";
 import type { VideoAttempt } from "@podible/application/video-attempt";
 
@@ -36,7 +35,7 @@ export function videoScope(db:Database,kind:Video, targetId:number, requestId?:n
     if (!row.valid) throw Error("Missing acquisition reservation or authorization");
     aliases.set(row.attempt,row.id);
   }
-  return {aliases,projections,kind:formatJobs[kind].acquire,
+  return {aliases,projections,
     request:kind==="tv" && requestId!=null ? "tv:"+requestId : undefined,unscoped,exclude};
 }
 

@@ -146,7 +146,7 @@ for (const first of ["rss", "acquisition-search"] as const) {
       const now = new Date().toISOString(), feed = feedIdentity(source, scope.media);
       f.repo.releaseInbox.ensureFeed(feed, source.name, scope.media, now);
       const releaseIds = f.repo.releaseInbox.ingest(feed, [result(scope.media)], now);
-      const job = f.repo.jobs.createJob({ type: "torrent_reuse_feed", payload: { releaseIds } });
+      const job = f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds } });
       const primary = releaseOfferFromResult(result(scope.media, "primary"));
       const copy = releaseOfferFromResult({ ...result(scope.media), seeders: 12 });
       rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [copy]);
@@ -226,7 +226,7 @@ test("explicit backfill reconsiders terminal attempts but skips pending and curr
     for (const [index, book] of books.entries()) {
       const receipt = historicalSeed(forQueueCrossSeed(f.repo), { operationId: randomUUID(), scope: { media: "audio", targetId: book.id }, releaseId: releaseId! });
       if (index === 1) continue;
-      f.db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(receipt.jobId);
+      f.db.query("UPDATE operations SET status='done' WHERE receipt=?").run(receipt.jobId);
       receipt.outcome = { kind: index === 0 ? "skipped" : "seeding", reason: "Historical result", at: now };
       if (index === 2) {
         const clientId = `transmission:${randomUUID()}`, hash = "c".repeat(40);
@@ -320,7 +320,7 @@ test("start coalesces active clicks and scoped cancellation survives reload", as
     expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.requestId).toBe(id);
     expect(cancelCrossSeedBackfill(forCancelCrossSeedBackfill(f.repo), id).status).toBe("cancelled");
     expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("cancelled");
-    f.repo.jobs.retryJob(first.jobId);
+    f.repo.jobs.retry(first.jobId);
     expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("queued");
     expect(f.repo.jobs.listJobsByType("torrent_reuse_backfill")).toHaveLength(1);
   } finally { await f.close(); }
@@ -338,7 +338,7 @@ test("retry keeps the original scope snapshot and refreshes failed searches in t
     f.book("audio", "Added after snapshot");
     const { jobId } = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
     const runId = f.repo.jobs.getJobExecution(jobId)!.run_id;
-    f.repo.jobs.retryJob(jobId); fixed = true;
+    f.repo.jobs.retry(jobId); fixed = true;
     expect(f.repo.jobs.getJobExecution(jobId)!.run_id).toBe(runId);
     expect(JSON.parse(f.repo.operations.get(runId)!.state_json!)).toMatchObject({ round: 2 });
     await f.run(id, adapters);
@@ -412,7 +412,7 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
     expect(f.repo.jobs.getJobExecution(request.jobId)?.run_id).toBe(link.run_id);
     expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ queued: 1, errors: 1, status: "failed" });
     const healthyBeforeRetry = healthyCalls;
-    fixed = true; f.repo.jobs.retryJob(request.jobId);
+    fixed = true; f.repo.jobs.retry(request.jobId);
     expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("queued");
     await runtime.reconcile(); await until(() => f.repo.jobs.getJobStatus(request.jobId) === "succeeded");
     expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, errors: 0, status: "completed" });

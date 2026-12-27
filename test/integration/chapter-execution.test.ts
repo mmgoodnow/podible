@@ -77,7 +77,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
     totalSize: 13, durationMs: 31 * 60_000,
     files: [{ path: audioPath, size: 13, start: 0, end: 12, durationMs: 31 * 60_000 }],
   });
-  const job = repo.jobs.createJob({ type: "chapter_analysis", bookId: book.id, maxAttempts: 1,
+  const job = repo.jobs.schedule({ type: "chapter_analysis", bookId: book.id, maxAttempts: 1,
     payload: { manifestationId: manifestation.id } });
   const calls: number[] = [];
   let fixed = false;
@@ -127,7 +127,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
     db = new Database(domainPath);
     repo = testStores(db);
     fixed = true;
-    repo.jobs.retryJob(job.id);
+    repo.jobs.retry(job.id);
     runtime = await start();
     await runtime.reconcile();
     await until(async () => repo.jobs.getJob(job.id)?.status === "succeeded");

@@ -2,7 +2,6 @@ import type { DecisionSummary } from "@podible/application/decision-summary";
 import { underPressure } from "@podible/engine/retention";
 import type { JobRow, JobStatus } from "../app-types";
 import { explainFailure, jobActive, jobOutcome } from "../job-outcome";
-import { isOperationJob, jobPolicy } from "../job-types";
 import type { FeedGapDiagnostics } from "../media/feed-gap";
 import { reuseItem, describeReuseIncident, type ReuseItem, type ReuseIncident } from "./activity-reuse-incident";
 
@@ -62,7 +61,6 @@ export type Activity = {
   reuseIncident(id: number): ReuseIncident | null;
   jobs(): Job[];
   recentStops(now: number, exclude: number[]): Job[];
-  jobCommands(): { kind: "retry" | "cancel"; job_id: number }[];
   movieAcquisitions(ids: number[]): Movie[];
   tvAcquisitions(ids: number[]): Tv[];
   tvBatchScopes(batches: { jobId: number; entryId: number; episodeIds: number[] }[]): Map<number, string>;
@@ -88,10 +86,10 @@ export type Activity = {
 const iso = (value: string | null | undefined) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const active = (job: Job) => jobActive(job.status);
 
-function publicJob(job: Job, now: number, retryPending = false): PublicJob {
+function publicJob(job: Job, now: number): PublicJob {
   return {
     id: job.id, type: job.type, bookId: job.book_id, releaseId: job.release_id,
-    attempts: job.attempt_count, maxAttempts: job.max_attempts, ...jobOutcome(job, now, retryPending),
+    attempts: job.attempt_count, maxAttempts: job.max_attempts, ...jobOutcome(job, now),
   };
 }
 
@@ -123,10 +121,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
   try {
     stopped = reads.recentStops(now, [...byId.keys()]).filter(row => row.status === "cancelled");
   } catch { warnings.push("Recent stopped downloads could not be read."); }
-  const commands = reads.jobCommands();
-  const retryPending = new Set(commands.filter(command => command.kind === "retry").map(command => command.job_id));
-  const canceled = new Set(commands.filter(command => command.kind === "cancel").map(command => command.job_id));
-  const activeIds = jobs.filter(job => active(job) && !canceled.has(job.id)).map(job => job.id);
+  const activeIds = jobs.filter(job => active(job)).map(job => job.id);
   const relevantIds = jobs.map(job => job.id);
   let waiting = 0;
   try {
@@ -175,7 +170,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
   const sources: Registration[] = [];
   for (const job of jobs) {
     const context = contexts.get(job.id);
-    if (!active(job) || canceled.has(job.id) || (context?.media !== "movie" && context?.media !== "tv")) continue;
+    if (!active(job) || (context?.media !== "movie" && context?.media !== "tv")) continue;
     for (const id of torrents.get(job.id) ?? []) sources.push({ media: context.media, id });
   }
   const [inventory, storage] = await Promise.all([reads.observe(sources, now), reads.storage()]);
@@ -193,10 +188,10 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
   if (inventory.truncated) warnings.push("Managed torrent inventory exceeded the bounded read budget; current download counts are incomplete.");
 
   let jobWaits = new Map<number, Wait[]>();
-  try { jobWaits = reads.jobWaits(jobs.filter(job => active(job) && job.type === "acquire" && job.book_id).slice(0, 100).map(job => job.id)); }
+  try { jobWaits = reads.jobWaits(jobs.filter(job => active(job) && job.type === "acquisition" && job.book_id).slice(0, 100).map(job => job.id)); }
   catch { warnings.push("Some scheduled search reasons could not be read; no provider wait is inferred."); }
   const bookJobs = reads.bookJobs([...jobs,...stopped].filter(job => job.book_id).map(job => job.id));
-  const inspecting = (job: Job) => job.type === "acquire" && bookJobs.get(job.id)?.stage === "inspect";
+  const inspecting = (job: Job) => job.type === "acquisition" && bookJobs.get(job.id)?.stage === "inspect";
   function contextFor(job: Job): Context {
     const associated = contexts.get(job.id);
     if (associated) return associated;
@@ -210,13 +205,13 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
       const formats = media.map(kind => kind === "audio" ? "audiobook" : kind === "ebook" ? "ebook" : "edition").join(" and ");
       const waits = (jobWaits.get(job.id) ?? []).filter(wait => !ready(wait.media));
       const stage = waits.length ? `Waiting for providers before retrying the ${waits.map(wait => wait.media === "audio" ? "audiobook" : "ebook").join(" and ")} search.`
-        : job.type === "import" || inspecting(job) ? `Importing the ${formats}`
+        : job.type === "local_files" || inspecting(job) ? `Importing the ${formats}`
         : bookTransfers.has(job.id) ? "downloading"
-        : job.type === "acquire" ? `Finding ${formats} editions`
+        : job.type === "acquisition" ? `Finding ${formats} editions`
         : "Updating this book";
       return { key: `job:${job.id}`, title: book?.title ?? "Unavailable book title", media: "book", targetId: job.book_id,
         href: book?.title != null ? `/book/${job.book_id}` : null, stage,
-        suppressIncident: ["acquire", "download", "import"].includes(job.type) && available };
+        suppressIncident: ["acquisition", "local_files", "acquire", "download", "import"].includes(job.type) && available };
     }
     return { key: `job:${job.id}`, title: job.type.replaceAll("_", " "), media: "system", targetId: null, href: null, stage: job.type, suppressIncident: false };
   }
@@ -224,16 +219,14 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
   const supersededJobs = reads.newerJobs(jobs.filter(job => !contexts.has(job.id) &&
     (job.status === "failed" || (active(job) && Boolean(job.error)))).map(job => job.id));
   for (const job of jobs) {
-    if (canceled.has(job.id)) continue;
     const mayHaveIncident = job.status === "failed" || (active(job) && Boolean(job.error));
     const superseded = supersededJobs.has(job.id);
     if (!active(job) && (!mayHaveIncident || superseded)) continue;
     let context: Context;
     try { context = contextFor(job); } catch { warnings.push("An operation's domain metadata is unavailable."); continue; }
     const { suppressIncident, ...work } = context;
-    const view = publicJob(job, now, retryPending.has(job.id));
-    const activity = isOperationJob(job.type) ? jobPolicy[job.type].activity : undefined;
-    if (active(job) && activity === "acquisition") acquisitions.push({ ...work, job: view });
+    const view = publicJob(job, now);
+    if (active(job) && (job.type === "acquisition" || job.type === "local_files")) acquisitions.push({ ...work, job: view });
     const registrations = new Set<number>();
     for (const { registrationId: torrentId, snapshot } of inspecting(job) ? [] : bookTransfers.get(job.id) ?? []) {
       if (torrentId === null || registrations.has(torrentId)) continue;
@@ -259,11 +252,12 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
         incidents.push({ key: `torrent:${torrentId}`, title: work.title, detail: problem.message, code: problem.code,
           jobId: job.id, href: work.href, recovery: view.recovery, nextWakeAt: view.nextWakeAt });
     }
-    if (!mayHaveIncident || suppressIncident || superseded || retryPending.has(job.id)) continue;
+    if (!mayHaveIncident || suppressIncident || superseded) continue;
     const error = view.error ?? explainFailure("Operation failed")!;
     const reuse = job.type === "torrent_reuse" && job.status === "failed" ? describeReuseIncident(reads.reuseIncident(job.id)) : null;
     incidents.push({ key: `job:${job.id}`, title: reuse?.title ?? work.title, detail: reuse?.detail ?? error.message, code: reuse?.code ?? error.code,
-      jobId: job.id, href: reuse ? reuse.href : work.href, recovery: view.recovery, nextWakeAt: view.nextWakeAt });
+      jobId: job.id, href: reuse ? reuse.href : work.href,
+      recovery: job.type === "torrent_reuse" || job.type === "acquisition" ? "unknown" : view.recovery, nextWakeAt: view.nextWakeAt });
   }
   let feeds: (Feed & { state: "cooldown" | "unavailable" | "healthy" | "unknown"; nextPollAt: string | null; gap: boolean })[] = [];
   try {
@@ -298,16 +292,16 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
       code: store.identityState === "mismatch" ? "storage-identity" : "storage-capacity", jobId: null, href: "/retention", recovery: "manual-retry", nextWakeAt: null });
   let recentJobs: PublicJob[] = [];
   if (includeJobs && reads.recentJobs) {
-    try { recentJobs = reads.recentJobs().map((job) => publicJob(canceled.has(job.id) ? { ...job, status: "cancelled" } : job, now, !canceled.has(job.id) && retryPending.has(job.id))); }
+    try { recentJobs = reads.recentJobs().map((job) => publicJob(job, now)); }
     catch { warnings.push("Recent execution diagnostics could not be read."); }
   }
-  const wakes = jobs.filter((job) => active(job) && !canceled.has(job.id))
+  const wakes = jobs.filter((job) => active(job))
     .flatMap((job) => iso(job.next_run_at) ? [iso(job.next_run_at)!] : []).sort();
   const truncated = inventory.truncated || acquisitions.length > 100 || downloads.length > 100 || incidents.length > 100 || feeds.length > 100;
   const activeAcquisitions = acquisitions.slice(0, 100), visibleDownloads = downloads.slice(0, 100), visibleIncidents = incidents.slice(0, 100);
   const stops = stopped.map(row => {
     const {title,href} = contextFor(row);
-    return {title,href,job:publicJob(row,now,false)};
+    return {title,href,job:publicJob(row,now)};
   });
   const visibleJobs = [...activeAcquisitions.map(work => work.job), ...visibleDownloads.map(work => work.job),
     ...recentJobs, ...stops.map(work => work.job)];

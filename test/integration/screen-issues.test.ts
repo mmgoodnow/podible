@@ -199,13 +199,13 @@ test("report, job and enqueue command commit atomically; a missing agent does no
       return reject ? Response.json({ error: { message: "private-provider-detail" } }, { status: 500 }) : modelResponse("publication-gap");
     }) as typeof fetch;
     s.repo.settings.updateSettings(defaultSettings({ agents: { apiKey: "fake-worker-key" } }));
-    s.repo.jobs.retryJob(job!.id);
+    s.repo.jobs.retry(job!.id);
     await runUntil(runtime, () => s.repo.jobs.getJob(job!.id)?.status === "failed");
     expect(s.repo.jobs.getJob(job!.id)).toMatchObject({ status: "failed" });
     expect(JSON.stringify(s.repo.jobs.getJob(job!.id))).not.toContain("private-provider-detail");
     expect(modelCalls).toBe(1);
     reject = false;
-    s.repo.jobs.retryJob(job!.id);
+    s.repo.jobs.retry(job!.id);
     await runUntil(runtime, () => s.repo.jobs.getJob(job!.id)?.status === "succeeded");
     expect(modelCalls).toBe(2);
     expect(diagnosisJobs(s.repo)).toHaveLength(1);
@@ -299,7 +299,7 @@ test("untrusted agent output and provider errors leave the movie report intact a
       expect(calls).toBe(1);
       expect(s.repo.jobs.getJob(jobId)).toMatchObject({ status: "failed", error: "screen_issue_diagnosis-failed" });
       expect((await s.rpc("inbox", {}, "admin")).result).toEqual({ reports: [{ ...saved, assessment: null }], nextBeforeId: null });
-      s.repo.jobs.retryJob(jobId);
+      s.repo.jobs.retry(jobId);
     };
     for (const candidate of [{ focus: "delete-files" }, { focus: "playback-unverified" },
       { focus: "publication-gap", command: "recovery.recover" }]) {

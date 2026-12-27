@@ -1,7 +1,7 @@
 import { stateReads } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { contentLoss, retention } from "../persistence/lifecycle";
 import { retentionInventory } from "../persistence/queries";
 import { movies } from "../persistence/video";
@@ -14,7 +14,7 @@ import {
 import { retentionRouter } from "../../rpc/retention-router";
 import { bind } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore, adapters: RetentionAdapters = {}) {
+export function bindings(db: Database, jobs: LibraryStore, adapters: RetentionAdapters = {}) {
   const presence = retention(db, jobs.writeFence(db));
   const reads = {
     ...stateReads(db),
@@ -24,7 +24,7 @@ export function bindings(db: Database, jobs: JobStore, adapters: RetentionAdapte
     retention: methods(presence, "get", "retiredFileIds", "seedDownloads", "lastRequestAt"),
   };
   const eviction = {
-    ...reads, createJob: jobs.createJob.bind(jobs),
+    ...reads, schedule: jobs.schedule.bind(jobs),
     retention: { ...reads.retention, queueEviction: presence.queueEviction.bind(presence) },
   };
   const { routes } = retentionRouter;

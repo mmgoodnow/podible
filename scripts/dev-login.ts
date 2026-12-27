@@ -4,7 +4,7 @@ import { ensureConfigDir } from "../src/config";
 import { createSessionToken, hashSessionToken } from "../src/auth";
 import { openDatabase } from "../src/db";
 import { identity, settings } from "../src/runtime/persistence/accounts";
-import { startJobs } from "../src/runtime/persistence/jobs";
+import { openLibraryStore } from "../src/runtime/persistence/operations";
 import type { AuthProvider } from "../src/app-types";
 
 function usage(): never {
@@ -88,7 +88,7 @@ const db = openDatabase(booksDbPath);
 
 try {
   // Refuse to modify an installation the service cannot start.
-  startJobs(db);
+  openLibraryStore(db);
   settings(db).ensureSettings();
   const users = identity(db);
   const provider = "local" as AuthProvider;

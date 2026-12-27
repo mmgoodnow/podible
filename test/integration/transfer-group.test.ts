@@ -34,7 +34,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     if (scenario==="manual") expect(f.queue([0])).toMatchObject({idempotent:true,jobId:writer});
     if (scenario==="manual" || scenario==="withdrawn") expect(f.withdraw()).toBe(true);
     if (scenario==="exhausted") {
-      expect(f.repo.jobs.retryJob(writer)).toMatchObject({id:writer,status:"queued"});
+      expect(f.repo.jobs.retry(writer)).toMatchObject({id:writer,status:"queued"});
     } else f.expireBackoff(0);
     expect(await f.tick()).toBe(true);
     f.reopen();

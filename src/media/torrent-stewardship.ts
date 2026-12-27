@@ -1,5 +1,5 @@
 import { boundedBytes } from "../integrations/http-body";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { SettingsStore } from "../db/settings-store";
 import type { setStewardshipBindingProof } from "../db/lifecycle/transfers";
 import type { MovieRepo } from "../movies/repo";
@@ -238,7 +238,7 @@ export function hasTorrentStewardshipBindings(repo: InventoryRead): boolean {
   return repo.readStewardshipInventory({ source: "all", offset: 0, limit: 1 }).total > 0;
 }
 
-type StewardshipStore = InventoryRead & TitleRead & SettingsRead & Pick<JobStore, "transaction"> &
+type StewardshipStore = InventoryRead & TitleRead & SettingsRead & Pick<LibraryStore, "transaction"> &
   Pick<SettingsStore, "getJsonState" | "setJsonState"> & {
     setStewardshipBindingProof: BoundQuery<typeof setStewardshipBindingProof>;
   };

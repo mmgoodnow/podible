@@ -1,6 +1,6 @@
 import { downloadBindings } from "./book-inputs";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { downloads } from "../persistence/books";
 import type { DownloadView, JobRow } from "../../app-types";
 import { getDownload, listDownloads, retryDownload } from "../../application/downloads";
@@ -12,7 +12,7 @@ import { jobResult } from "./jobs";
 
 const downloadRow = downloadRpcViewSchema.omit({ fullPseudoProgress: true, downloadProgress: true });
 
-export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcServices["bookTorrentClient"]) {
+export function bindings(db: Database, jobs: LibraryStore, bookTorrentClient?: RpcServices["bookTorrentClient"]) {
   const source = downloads(db, jobs);
   const inspection = downloadBindings(db);
   const { routes } = downloadsRouter;

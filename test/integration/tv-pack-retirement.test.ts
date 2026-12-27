@@ -47,8 +47,8 @@ test("a live writer after a long job history blocks pack retirement only until i
   try {
     const writer = s.repo.jobs.transaction(() => {
       const jobs = Array.from({length:105},() => {
-        const job = s.repo.jobs.createJob({type:"metadata_hydration"});
-        s.db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",["tv:" + s.old[0]!.acquisitionId,job.id]);
+        const job = s.repo.jobs.schedule({type:"metadata_hydration"});
+        s.db.run("UPDATE operations SET acquisition_id=? WHERE receipt=?",["tv:" + s.old[0]!.acquisitionId,job.id]);
         return job.id;
       });
       for (const job of jobs.slice(0,-1)) setJob(s.repo.jobs,job,{status:"succeeded"});
@@ -164,7 +164,7 @@ test("dispatcher discovers an eligible later candidate on a books observation pa
     const context = { db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), onLog() {},
       stewardshipAdapters: { connection: null, retirement: s.adapters } };
     for (const index of [0, 1]) {
-      const job = index === 0 ? s.job : s.repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+      const job = index === 0 ? s.job : s.repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 });
       const runtime = await testWorker(context);
       try {
         const until = Date.now() + 6000;

@@ -1,4 +1,4 @@
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { RegistrationJournal } from "@podible/lifecycle/registration";
 import type { TestRequests } from "./test-requests";
 import type { readConsumerCount } from "./torrent-retirement-query";
@@ -10,7 +10,7 @@ import { findBinding } from "./torrent-stewardship";
 import { retirementDigest } from "./torrent-retirement-evidence";
 import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFence } from "./torrent-retirement-types";
 
-type OrphanFence = Parameters<typeof findBinding>[0] & Pick<JobStore, "getJobStatus" | "transaction"> & {
+type OrphanFence = Parameters<typeof findBinding>[0] & Pick<LibraryStore, "getJobStatus" | "transaction"> & {
   registrations: Pick<RegistrationJournal, "state" | "claim" | "finish">;
   testRequests: Pick<TestRequests, "historicalLinks">;
   readTorrentRetirementConsumers(binding: RetirementBinding, history?: Parameters<typeof readConsumerCount>[2]): ReturnType<typeof readConsumerCount>;

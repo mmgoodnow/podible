@@ -249,7 +249,7 @@ for (const media of ["movie", "tv"] as const) test(
       ]);
     } catch (error) {
       console.error(media, { acquisitions: acquisitions(), active: current(), turns: app.turns().slice(-10),
-        recent: calls(root).slice(-6), jobs: app.sql("SELECT j.id,j.type,o.status FROM jobs j JOIN job_executions e ON j.id=e.job_id JOIN operations o ON o.id=e.run_id") });
+        recent: calls(root).slice(-6), jobs: app.sql("SELECT receipt,kind,status FROM operations") });
       throw error;
     } finally {
       setSystemTime();

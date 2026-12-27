@@ -27,7 +27,7 @@ import { RetirementStore } from "@podible/lifecycle/retirement";
 import { testStores, type TestStores } from "../fixtures/stores";
 
 function recoveryTurn(repo: TestStores) {
-  const { id } = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+  const { id } = repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 });
   const { active, key } = claimMaintenance(repo, id)();
   return { ctx: { active, key }, job: { id } };
 }
@@ -302,7 +302,7 @@ test("durable claim blocks producer admission and settings writes; safe pre-disp
     } });
     await expect(service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toThrow("Crash before dispatch");
     expect(service.intent(operationId)?.phase).toBe("planned"); expect(s.removeCount()).toBe(0);
-    expect(() => s.repo.jobs.markJobCancelled(s.job.id, "Fixture cancellation")).toThrow("reconcile");
+    expect(() => s.repo.jobs.cancel(s.job.id, "Fixture cancellation")).toThrow("reconcile");
     // A prior release could still have persisted a cancelled maintenance run.
     expect(s.repo.operations.cancel(s.repo.jobs.getJobExecution(s.job.id)!.run_id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);
@@ -493,7 +493,7 @@ test("crash/cancellation after dispatch intent never opens admission or resends 
     const crashing = new TorrentRetirement(forTorrentRetirement(s.repo), { ...s.adapters, afterCheckpoint: async stage => { if (stage === "dispatch-committed") throw new Error("Crash before RPC"); } });
     await expect(crashing.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toThrow("Crash before RPC");
     expect(s.removeCount()).toBe(0); expect(crashing.intent(operationId)?.phase).toBe("dispatching");
-    expect(() => s.repo.jobs.markJobCancelled(s.job.id, "Cancel uncertain dispatch")).toThrow("reconcile");
+    expect(() => s.repo.jobs.cancel(s.job.id, "Cancel uncertain dispatch")).toThrow("reconcile");
     // A prior release could still have persisted a cancelled maintenance run.
     expect(s.repo.operations.cancel(s.repo.jobs.getJobExecution(s.job.id)!.run_id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);

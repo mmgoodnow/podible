@@ -12,17 +12,17 @@ type DownloadRetry = {
   getDownload(jobId?: number, contributionId?: number): DownloadView | null;
   getJob(jobId: number): JobRow | null;
   acquisitionParts: { destination(job: JobRow, part: number): { contributionId: number } | null };
-  retryJob(jobId: number): JobRow;
+  retry(jobId: number): JobRow;
 };
 
 export function hasBookWork(db: Database, jobs: WorkStatus, bookId: number, downloadsOnly = false) {
   if (hasOpenBookAcquisition(db,bookId)) return true;
-  const rows = typedAll(db, dbSql.selectFrom("jobs").select(["id", "type"]).where("book_id", "=", bookId));
+  const rows = typedAll(db, dbSql.selectFrom("operations").select(["receipt as id", "kind as type"]).where("book_id", "=", bookId));
   const statuses = jobs.getJobStatuses(rows.map(row => row.id));
   return rows.some(({ id, type }) => {
     const status = statuses.get(id);
     return (status === "queued" || status === "running") &&
-      (!downloadsOnly || ["acquire", "download", "import", "reconcile"].includes(type));
+      (!downloadsOnly || ["acquisition", "local_files", "reconcile"].includes(type));
   });
 }
 
@@ -48,6 +48,6 @@ export function retryDownload(store: DownloadRetry,
     if (!row?.current || row.release_status === "imported") return null;
     const job = store.getJob(row.job_id)!;
     if (store.acquisitionParts.destination(job, row.part)?.contributionId !== row.contribution_id) return null;
-    return store.retryJob(job.id);
+    return store.retry(job.id);
   });
 }

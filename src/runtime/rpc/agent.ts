@@ -1,7 +1,7 @@
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import { defaultSettings } from "@podible/application/settings";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings as configuration } from "../persistence/accounts";
 import { catalog, assets, bookReleases } from "../persistence/books";
 import { planImport, planSearch } from "../../application/agent";
@@ -12,7 +12,7 @@ import { runSearch } from "../../library/service";
 import { agentRouter } from "../../rpc/agent-router";
 import { bindFields, bindPrivate } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const books = catalog(db, jobs);
   const config = configuration(db);
   const inspection = {

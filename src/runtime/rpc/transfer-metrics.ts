@@ -1,6 +1,6 @@
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings } from "../persistence/accounts";
 import { assets, catalog } from "../persistence/books";
 import { movies, tv } from "../persistence/video";
@@ -11,7 +11,7 @@ import { defaultSettings } from "@podible/application/settings";
 import { transferMetricsRouter } from "../../rpc/transfer-metrics-router";
 import { bind } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const config = settings(db);
   const metrics = transferMetrics(db, jobs);
   const inventory = {

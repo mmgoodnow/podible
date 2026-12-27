@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
-import { startJobs } from "../../src/runtime/persistence/jobs";
+import { openLibraryStore } from "../../src/runtime/persistence/operations";
 import { acquisitionLatency } from "../../src/runtime/persistence/queries";
 
 test("captured latency writes use the caller's transaction and recheck execution ownership", () => {
   using db = openDatabase(":memory:");
-  const jobs = startJobs(db);
+  const jobs = openLibraryStore(db);
   let owned = true;
   const scoped = jobs.guarded(() => {
     if (!owned) throw new Error("lease lost");

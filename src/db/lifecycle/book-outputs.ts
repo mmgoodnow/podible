@@ -27,7 +27,7 @@ export function editionPublisher(db:Database, input:{
     LEFT JOIN lifecycle_version_files vf ON vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
       AND vf.file_id=f.inventory_id
     LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-    JOIN lifecycle_contributions x ON x.id=b.contribution_id JOIN jobs j ON j.id=x.job_id
+    JOIN lifecycle_contributions x ON x.id=b.contribution_id JOIN operation_receipts j ON j.id=x.job_id
     JOIN lifecycle_release_sources r ON r.release_id=x.release_id AND r.acquisition_id=x.acquisition_id
       AND r.release_id='book:' || b.source_release_id
     JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id AND (
@@ -43,7 +43,7 @@ export function editionPublisher(db:Database, input:{
   if (direct === "manual") return writers.length === 1 && !request && !first.parent && first.independent
     ? {version,item,acquisition:source} : null;
   // Handing off a choice releases its reservation, not its membership.
-  const discovery = sql`SELECT a.id,j.id AS job FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+  const discovery = sql`SELECT a.id,j.id AS job FROM operation_receipts j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id AND i.item_id=${item}
     WHERE j.type='acquire' AND a.id='discovery:' || j.id AND a.authority<>'unknown'
       AND a.status<>'cancelled' AND a.reservation_manifest=${sql.raw(reservationManifest)}`;
@@ -57,7 +57,7 @@ export function editionPublisher(db:Database, input:{
 // The old worker dispatched an import child; newer downloads publish directly.
 // Neither a release nor its acquisition uniquely identifies the publishing job.
 const bookOutputJoin = `
-  FROM jobs j JOIN lifecycle_contributions d ON d.job_id=j.id
+  FROM operation_receipts j JOIN lifecycle_contributions d ON d.job_id=j.id
   JOIN lifecycle_release_sources r ON r.acquisition_id=d.acquisition_id AND r.release_id=d.release_id
   JOIN assets a ON a.book_id=j.book_id AND d.release_id='book:' || a.source_release_id
   JOIN book_offers b ON b.id=a.source_release_id AND b.book_id=j.book_id

@@ -10,7 +10,7 @@ import { graph } from "./boundaries";
 const repo = resolve(import.meta.dir, "../..");
 const source = /\.[cm]?[jt]sx?$/;
 const excluded = /(^|\/)(tests?|__tests__|node_modules)\/|\.(test|spec)\./;
-const policy = "src/job-types.ts";
+const services = "src/service-operations.ts";
 
 // Tarjan's components partition the modules, even when several cycles overlap.
 function cycles(edges: Map<string, Set<string>>) {
@@ -48,11 +48,11 @@ function cycles(edges: Map<string, Set<string>>) {
   return { rpcCycle, workerCycle, cyclicModules };
 }
 
-function workerKinds(file: ts.SourceFile) {
+function workerKinds(file: ts.SourceFile, policy: string, name: string) {
   for (const statement of file.statements) {
     if (!ts.isVariableStatement(statement)) continue;
     for (const decl of statement.declarationList.declarations) {
-      if (!ts.isIdentifier(decl.name) || decl.name.text !== "jobPolicy" || !decl.initializer) continue;
+      if (!ts.isIdentifier(decl.name) || decl.name.text !== name || !decl.initializer) continue;
       const value = ts.skipOuterExpressions(decl.initializer);
       if (!ts.isObjectLiteralExpression(value)) break;
       const keys = value.properties.map(property => {
@@ -61,16 +61,18 @@ function workerKinds(file: ts.SourceFile) {
           if (ts.isIdentifier(key) || ts.isStringLiteralLikeNode(key)) return key.text;
           if (ts.isComputedPropertyName(key) && ts.isStringLiteralLikeNode(key.expression)) return key.expression.text;
         }
-        throw Error("Cannot statically enumerate jobPolicy in " + policy);
+        throw Error("Cannot statically enumerate " + name + " in " + policy);
       });
       return new Set(keys).size;
     }
   }
-  throw Error("Missing literal jobPolicy in " + policy);
+  throw Error("Missing literal " + name + " in " + policy);
 }
 
 // Count syntax sites, not routes generated at runtime or indirect aliases.
 async function inventory(root: string, files: string[]) {
+  // Older commits in History predate direct service operations.
+  const policy = files.includes(services) ? services : "src/job-types.ts";
   const sources = files.filter(f => f === policy || (f.startsWith("src/rpc/") && !/\.d\.[cm]?ts$/.test(f)));
   const fs = createVirtualFileSystem({
     ...Object.fromEntries(sources.map(f => ["/audit/" + f, readFileSync(join(root, f), "utf8")])),
@@ -80,7 +82,7 @@ async function inventory(root: string, files: string[]) {
   try {
     const snapshot = await api.updateSnapshot({ openProject: "/audit/tsconfig.json" });
     const { program } = snapshot.getProjects()[0];
-    if ((await program.getSyntacticDiagnostics()).length) throw Error("Invalid RPC or job policy syntax");
+    if ((await program.getSyntacticDiagnostics()).length) throw Error("Invalid RPC or worker policy syntax");
     let rpcMethods = 0, rpcRepoRefs = 0;
     function named(expr: ts.Expression, name: string) {
       const value = ts.skipOuterExpressions(expr);
@@ -99,7 +101,7 @@ async function inventory(root: string, files: string[]) {
     for (const file of sources) {
       const ast = await program.getSourceFile("/audit/" + file);
       if (!ast) throw Error("Missing source: " + file);
-      if (file === policy) kinds = workerKinds(ast);
+      if (file === policy) kinds = workerKinds(ast, policy, policy === services ? "servicePolicy" : "jobPolicy");
       else visit(ast);
     }
     if (kinds === undefined) throw Error("Missing " + policy);

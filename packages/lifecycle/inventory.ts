@@ -20,7 +20,7 @@ export const choiceSlots = `
     CASE WHEN p.writer_job_id IS NULL THEN p.release_id IS NULL AND p.transfer_id IS NULL
       ELSE j.id IS NOT NULL AND x.release_id IS NOT NULL END AS valid
   FROM lifecycle_choice_parts p JOIN lifecycle_choices c ON c.id=p.choice_id
-  LEFT JOIN jobs j ON j.id=p.writer_job_id AND j.id=c.owner_job_id
+  LEFT JOIN operation_receipts j ON j.id=p.writer_job_id AND j.id=c.owner_job_id
   LEFT JOIN lifecycle_contributions d ON d.job_id=j.id AND d.position=p.position
     AND d.version_id=c.version_id AND d.transfer_id=p.transfer_id AND d.release_id=p.release_id
   LEFT JOIN lifecycle_release_sources s ON s.release_id=d.release_id AND s.acquisition_id=d.acquisition_id

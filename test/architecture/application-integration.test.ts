@@ -446,7 +446,7 @@ test("A4.3 reject missing families without alternate lifecycle routing", async (
         app.retained(media);
         await expect(tick()).rejects.toThrow("Unsupported or ambiguous media family");
       }
-      const cleanupJob = f.repo.jobs.createJob({ type: "retention_cleanup", maxAttempts: 1 });
+      const cleanupJob = f.repo.jobs.schedule({ type: "retention_cleanup", maxAttempts: 1 });
       await expect(tick()).rejects.toThrow("Unsupported or ambiguous media family");
       expect(f.repo.jobs.getJobStatus(cleanupJob.id)).toBe("failed");
       expect(resolve.mock.calls.filter(([id]) => id === missing).length).toBeGreaterThanOrEqual(3);

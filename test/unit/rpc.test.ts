@@ -1,8 +1,8 @@
+import { reportImportIssue } from "../../src/application/library";
 import { forTorrentCache } from "../fixtures/inputs";
 import { rpcContext } from "../fixtures/rpc";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { model } from "../fixtures/model";
-import { processImportJob } from "../fixtures/acquisition-plans";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { storedBookTorrent } from "../fixtures/book-transfer";
 import { manualSnatch } from "../fixtures/snatch";
@@ -158,8 +158,8 @@ describe("json-rpc handler", () => {
     expect(JSON.parse(acquireJob?.payload_json ?? "{}").rejectedGuids).toEqual([]);
     expect(JSON.parse(acquireJob?.payload_json ?? "{}").rejectedInfoHashes).toEqual([]);
 
-    const queued = repo.jobs.createJob({ type: "full_library_refresh" });
-    const chapter = repo.jobs.createJob({ type: "chapter_analysis", bookId: book.id, payload: { assetId: 1, ebookAssetId: 2 } });
+    const queued = repo.jobs.schedule({ type: "full_library_refresh" });
+    const chapter = repo.jobs.schedule({ type: "chapter_analysis", bookId: book.id, payload: { assetId: 1, ebookAssetId: 2 } });
     const jobs = await callRpc(repo, {
       jsonrpc: "2.0",
       id: 3,
@@ -187,7 +187,7 @@ describe("json-rpc handler", () => {
     const db = new Database(":memory:");
     initializeApplication(db);
     const repo = testStores(db);
-    const job = repo.jobs.createJob({ type: "metadata_hydration" });
+    const job = repo.jobs.schedule({ type: "metadata_hydration" });
 
     const response = await callRpc(
       repo,
@@ -386,7 +386,7 @@ describe("json-rpc handler", () => {
     });
     expect(result.result.items).toEqual([]);
 
-    const recoveryJob = repo.jobs.createJob({
+    const recoveryJob = repo.jobs.schedule({
       type: "acquire",
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] },
@@ -509,7 +509,7 @@ describe("json-rpc handler", () => {
       algorithmVersion: "test",
       fingerprint: "tfp",
     });
-    repo.jobs.createJob({ type: "acquire", bookId: book.id });
+    repo.jobs.schedule({ type: "acquire", bookId: book.id });
     repo.settings.setJsonState("probe_cache_v1", [{ file: assetPath, mtimeMs: 123, data: null, error: "boom" }]);
 
     const callers = (["admin", "user", "none"] as const).map((role) => {
@@ -548,7 +548,7 @@ describe("json-rpc handler", () => {
     const repo = testStores(db);
     repo.settings.ensureSettings();
 
-    const failed = repo.jobs.createJob({ type: "metadata_hydration", maxAttempts: 1 });
+    const failed = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 1 });
     repo.catalog.createBook({ title: "Retry", author: "Fixture" });
     using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata")
       .mockRejectedValueOnce(new Error("temporary failure")).mockResolvedValue({});
@@ -574,7 +574,7 @@ describe("json-rpc handler", () => {
       await until("succeeded");
       expect(lookup).toHaveBeenCalledTimes(2);
 
-      const queued = repo.jobs.createJob({ type: "acquire", status: "queued" });
+      const queued = repo.jobs.schedule({ type: "acquire", status: "queued" });
       const notRetryable = await callRpc(repo, {
         jsonrpc: "2.0",
         id: 2,
@@ -612,14 +612,14 @@ describe("json-rpc handler", () => {
     db.close();
   });
 
-  test("library.reportImportIssue queues async wrong-file review import job", async () => {
-    const originalFetch = globalThis.fetch;
+  test("library.reportImportIssue preserves an unverified legacy recording without scheduling another import", async () => {
+    const db = new Database(":memory:");
+    await using folder = await mkdtempDisposable(path.join(os.tmpdir(), "books-report-issue-"));
     try {
-      const db = new Database(":memory:");
       initializeApplication(db);
       const repo = testStores(db);
 
-      const root = await mkdtemp(path.join(os.tmpdir(), "books-report-issue-"));
+      const root = folder.path;
       const badPath = path.join(root, "download");
       const libraryPath = path.join(root, "library");
       await mkdir(badPath, { recursive: true });
@@ -631,16 +631,6 @@ describe("json-rpc handler", () => {
         defaultSettings({
           auth: { mode: "plex" },
           libraryRoot: libraryPath,
-          rtorrent: {
-            transport: "http-xmlrpc",
-            url: "http://mock.local/RPC2",
-            username: "",
-            password: "",
-          },
-          agents: {
-            ...defaultSettings().agents,
-            apiKey: "",
-          },
         })
       );
 
@@ -676,41 +666,6 @@ describe("json-rpc handler", () => {
         ],
       });
 
-      // Force base_path to our temp folder.
-      globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-        const body = String(init?.body ?? "");
-        const method = /<methodName>([^<]+)<\/methodName>/.exec(body)?.[1] ?? "";
-        const xml = (() => {
-          switch (method) {
-            case "d.name":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><string>Dune</string></value></param></params></methodResponse>';
-            case "d.hash":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><string>ABC123</string></value></param></params></methodResponse>';
-            case "d.complete":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><i8>1</i8></value></param></params></methodResponse>';
-            case "d.is_active":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-            case "d.base_path":
-              return `<?xml version="1.0"?><methodResponse><params><param><value><string>${badPath}</string></value></param></params></methodResponse>`;
-            case "d.directory":
-              return `<?xml version="1.0"?><methodResponse><params><param><value><string>${badPath}</string></value></param></params></methodResponse>`;
-            case "d.is_multi_file":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-            case "d.bytes_done":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><i8>100</i8></value></param></params></methodResponse>';
-            case "d.size_bytes":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><i8>100</i8></value></param></params></methodResponse>';
-            case "d.left_bytes":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-            case "d.down.rate":
-              return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-            default:
-              return '<?xml version="1.0"?><methodResponse><params><param><value><string></string></value></param></params></methodResponse>';
-          }
-        })();
-        return new Response(xml, { status: 200, headers: { "Content-Type": "text/xml" } });
-      }) as unknown as typeof fetch;
-
       const result = await callRpc(repo, {
         jsonrpc: "2.0",
         id: 1,
@@ -721,205 +676,52 @@ describe("json-rpc handler", () => {
         },
       }, "user");
 
-      expect(result.result.action).toBe("wrong_file_review_queued");
-      expect(result.result.releaseId).toBe(release.id);
-      expect(result.result.mediaType).toBe("audio");
-      expect(result.result.jobId).toBeGreaterThan(0);
-      expect(result.result.rejectedSourcePathsCount).toBe(1);
-      expect(result.result.deletedAssetCount).toBe(0);
-      expect(result.result.deletedAssetFileCount).toBe(0);
-      expect(result.result.deletedAssetPaths).toEqual([]);
+      expect(result.error.code).toBe(-32000);
+      expect(db.query("SELECT * FROM operations").all()).toEqual([]);
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("imported");
       expect(repo.assets.getAsset(asset.id)).not.toBeNull();
-      expect(await Bun.file(importedPath).exists()).toBe(true);
-
-      const reviewJob = repo.jobs.getJob(result.result.jobId);
-      expect(reviewJob?.type).toBe("import");
-      expect(reviewJob?.release_id).toBe(release.id);
-      const payload = JSON.parse(reviewJob?.payload_json ?? "{}");
-      expect(payload.reason).toBe("user_reported_wrong_file");
-      expect(payload.userReportedIssue).toBe(true);
-      expect(payload.rejectedSourcePaths).toEqual([path.join(badPath, "Dune - Part 01.mp3")]);
-
-      db.close();
+      expect(await Bun.file(importedPath).text()).toBe("wrong import link target");
     } finally {
-      globalThis.fetch = originalFetch;
+      db.close();
     }
   });
 
-  test("library.reportImportIssue targets imported release when releaseId is omitted", async () => {
-    const originalFetch = globalThis.fetch;
-    try {
-      const db = new Database(":memory:");
-      initializeApplication(db);
-      const repo = testStores(db);
-      repo.settings.updateSettings(
-        defaultSettings({
-          auth: { mode: "plex" },
-          rtorrent: {
-            transport: "http-xmlrpc",
-            url: "http://mock.local/RPC2",
-            username: "",
-            password: "",
-          },
-          agents: {
-            ...defaultSettings().agents,
-            apiKey: "",
-          },
-        })
-      );
-
-      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-      const importedRelease = repo.bookReleases.create({
-        bookId: book.id,
-        provider: "mock",
-        providerGuid: "guid-imported",
-        title: "Dune Imported",
-        mediaType: "audio",
-        infoHash: "1111111111111111111111111111111111111111",
-        url: "https://example.com/imported-audio.torrent",
-        status: "imported",
-      });
-      const root = await mkdtemp(path.join(os.tmpdir(), "books-report-issue-target-"));
-      const importedPath = path.join(root, "Dune.mp3");
-      await writeFile(importedPath, Buffer.from("wrong import"));
-      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
-      repo.assets.addAsset({
-        bookId: book.id,
-        kind: "single",
-        mime: "audio/mpeg",
-        totalSize: 1234,
-        sourceReleaseId: importedRelease.id,
-        manifestationId: manifestation.id,
-        files: [
-          {
-            path: importedPath,
-            sourcePath: "/downloads/raw/Dune/Dune - Part 01.mp3",
-            size: 1234,
-            start: 0,
-            end: 1233,
-            durationMs: 1000,
-            title: "Part 1",
-          },
-        ],
-      });
-      const newerRelease = repo.bookReleases.create({
-        bookId: book.id,
-        provider: "mock",
-        providerGuid: "guid-newer",
-        title: "Dune Newer Attempt",
-        mediaType: "audio",
-        infoHash: "2222222222222222222222222222222222222222",
-        url: "https://example.com/newer-audio.torrent",
-        status: "snatched",
-      });
-
-      globalThis.fetch = (async () => {
-        throw new Error("rTorrent unavailable");
-      }) as unknown as typeof fetch;
-
-      const result = await callRpc(repo, {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "library.reportImportIssue",
-        params: {
-          bookId: book.id,
-          mediaType: "audio",
-        },
-      });
-
-      expect(result.result.action).toBe("wrong_file_review_queued");
-      expect(result.result.releaseId).toBe(importedRelease.id);
-      expect(result.result.releaseId).not.toBe(newerRelease.id);
-      expect(result.result.deletedAssetCount).toBe(0);
-
-      const failedImported = repo.bookReleases.get(importedRelease.id);
-      expect(failedImported?.status).toBe("imported");
-      const untouchedNewer = repo.bookReleases.get(newerRelease.id);
-      expect(untouchedNewer?.status).toBe("snatched");
-      expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
-      expect(await Bun.file(importedPath).exists()).toBe(true);
-
-      const reviewJob = repo.jobs.getJob(result.result.jobId);
-      expect(reviewJob?.type).toBe("import");
-      expect(reviewJob?.release_id).toBe(importedRelease.id);
-      const payload = JSON.parse(reviewJob?.payload_json ?? "{}");
-      expect(payload.rejectedSourcePaths).toEqual(["/downloads/raw/Dune/Dune - Part 01.mp3"]);
-
-      db.close();
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  test("library.reportImportIssue scopes reports to a manifestation when provided", async () => {
-    const db = new Database(":memory:");
-    initializeApplication(db);
-    const repo = testStores(db);
-    repo.settings.updateSettings(defaultSettings({ auth: { mode: "plex" } }));
-
-    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const release = repo.bookReleases.create({
-      bookId: book.id,
-      provider: "mock",
-      providerGuid: "guid-red",
-      title: "Red Rising by Pierce Brown [ENG / MP3]",
-      mediaType: "audio",
-      infoHash: "3333333333333333333333333333333333333333",
-      url: "https://example.com/red-rising.torrent",
-      status: "imported",
-    });
-    const oldManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Old narration" });
-    const newManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "New narration" });
-    const oldAsset = repo.assets.addAsset({
-      bookId: book.id,
-      kind: "single",
-      mime: "audio/mp4",
-      totalSize: 100,
-      manifestationId: oldManifestation.id,
-      sourceReleaseId: release.id,
-      files: [{ path: "/tmp/red-old.m4b", sourcePath: "/raw/red-old.m4b", size: 100, start: 0, end: 99, durationMs: 1000 }],
-    });
-    const newAsset = repo.assets.addAsset({
-      bookId: book.id,
-      kind: "single",
-      mime: "audio/mp4",
-      totalSize: 100,
-      manifestationId: newManifestation.id,
-      sourceReleaseId: release.id,
-      files: [{ path: "/tmp/red-new.m4b", sourcePath: "/raw/red-new.m4b", size: 100, start: 0, end: 99, durationMs: 1000 }],
-    });
-
-    const result = await callRpc(
-      repo,
-      {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "library.reportImportIssue",
-        params: {
-          bookId: book.id,
-          mediaType: "audio",
-          releaseId: release.id,
-          manifestationId: newManifestation.id,
-        },
+  test("library.reportImportIssue targets imported release when releaseId is omitted", () => {
+    const result = reportImportIssue({
+      bookExists: () => true,
+      manifestation: () => null,
+      releases: () => [
+        { id: 22, mediaType: "audio", status: "snatched" },
+        { id: 11, mediaType: "audio", status: "imported" },
+      ],
+      assets: () => [{ id: 7, mime: "audio/mpeg", source_release_id: 11, manifestation_id: 3 }],
+      repair(release, assets) {
+        expect(release).toBe(11);
+        expect(assets).toEqual([7]);
+        return { jobId: 42, rejectedSourcePathsCount: assets.length };
       },
-      "user"
-    );
+    }, { bookId: 1, mediaType: "audio" });
+    expect(result).toMatchObject({ releaseId: 11, jobId: 42, deletedAssetCount: 0 });
+  });
 
-    expect(result.result.rejectedSourcePathsCount).toBe(1);
-    expect(result.result.deletedAssetCount).toBe(0);
-    expect(repo.assets.getAsset(oldAsset.id)).not.toBeNull();
-    expect(repo.assets.getAsset(newAsset.id)).not.toBeNull();
-
-    const reviewJob = repo.jobs.getJob(result.result.jobId);
-    const payload = JSON.parse(reviewJob?.payload_json ?? "{}");
-    expect(payload.rejectedSourcePaths).toEqual(["/raw/red-new.m4b"]);
-    expect(payload.rejectedManifestationId).toBe(newManifestation.id);
-    expect(payload.rejectedSourcePaths).not.toContain("/raw/red-old.m4b");
-
-    db.close();
+  test("library.reportImportIssue scopes reports to a manifestation when provided", () => {
+    const result = reportImportIssue({
+      bookExists: () => true,
+      manifestation: () => ({ bookId: 1, kind: "audio" }),
+      releases: () => [{ id: 11, mediaType: "audio", status: "imported" }],
+      assets: () => [
+        { id: 7, mime: "audio/mp4", source_release_id: 11, manifestation_id: 3 },
+        { id: 8, mime: "audio/mp4", source_release_id: 11, manifestation_id: 4 },
+      ],
+      repair(release, assets) {
+        expect(release).toBe(11);
+        expect(assets).toEqual([8]);
+        return { jobId: 43, rejectedSourcePathsCount: assets.length };
+      },
+    }, { bookId: 1, mediaType: "audio", releaseId: 11, manifestationId: 4 });
+    expect(result).toMatchObject({ jobId: 43, rejectedSourcePathsCount: 1, deletedAssetCount: 0 });
   });
 
   test("library.requestTranscription targets the requested audio manifestation", async () => {
@@ -1745,19 +1547,24 @@ describe("json-rpc handler", () => {
     await writeFile(file,"original");
     const queue = () => callRpc(repo,{jsonrpc:"2.0",id:1,method:"import.manual",
       params:{bookId:book.id,mediaType:"ebook",path:root.path,selectedPaths:["book.pdf"]}});
-    db.exec(`CREATE TRIGGER stop_local BEFORE INSERT ON jobs WHEN NEW.type='import'
+    db.exec(`CREATE TRIGGER stop_local BEFORE INSERT ON operations WHEN NEW.kind='local_files'
       BEGIN SELECT RAISE(ABORT,'admission interrupted'); END`);
     expect((await queue()).error).toBeDefined();
     expect(repo.bookReleases.forBook(book.id)).toEqual([]);
-    expect(repo.jobs.listJobsByType("import")).toEqual([]);
+    expect(repo.jobs.listJobsByType("local_files")).toEqual([]);
     db.exec("DROP TRIGGER stop_local");
     const {jobId} = (await queue()).result;
     const review = model([]);
     await rm(file);
     await writeFile(file,"modified");
     await writeFile(path.join(root.path,"better.epub"),"other");
-    await expect(processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){},modelProvider:review.provider},
-      repo.jobs.getJob(jobId)!)).rejects.toThrow("Selected local book files changed");
+    const before = repo.jobs.getJob(jobId)!.payload_json;
+    expect(JSON.parse(before!).localProof).toBeString();
+    repo.jobs.cancel(jobId);
+    expect((await callRpc(repo, {jsonrpc:"2.0",id:2,method:"jobs.retry",params:{jobId}})).result.job.status).toBe("queued");
+    expect(repo.jobs.getJob(jobId)!.payload_json).toBe(before);
+    await expect(operationDispatcher({db, getSettings:()=>repo.settings.ensureSettings(), onLog(){}, modelProvider:review.provider})())
+      .rejects.toThrow("Selected local book files changed");
     expect(review.calls).toEqual([]);
     expect(repo.jobs.listJobsByType("acquire")).toEqual([]);
     expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
@@ -1776,15 +1583,24 @@ describe("json-rpc handler", () => {
     const {jobId,release} = (await callRpc(repo,{jsonrpc:"2.0",id:1,method:"import.manual",
       params:{bookId:book.id,mediaType:"audio",path:root.path,selectedPaths:files}})).result;
     const context = (repo:TestStores) => ({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}});
-    await processImportJob(context(repo),repo.jobs.getJob(jobId)!,"before-completion");
-    const asset = repo.assets.findAssetByProducer(jobId)!;
+    const proof = repo.jobs.getJob(jobId)!.payload_json;
+    db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(jobId);
+    db.exec(`CREATE TRIGGER lose_ack BEFORE UPDATE OF status ON operations
+      WHEN NEW.kind='local_files' AND NEW.status='done'
+      BEGIN SELECT RAISE(ABORT,'lost acknowledgement'); END`);
+    await expect(operationDispatcher(context(repo))()).rejects.toThrow("lost acknowledgement");
+    expect(repo.jobs.getJobStatus(jobId)).toBe("failed");
+    const asset = repo.assets.findAssetByImportKey("local:" + jobId)!;
     expect(asset.kind).toBe("multi");
     expect(repo.assets.getAssetFiles(asset.id).map(file=>file.source_path)).toEqual(files);
     db.close();
     for (const file of files) await rm(file);
     using reopened = new Database(database);
     const resumed = testStores(reopened);
-    await processImportJob(context(resumed),resumed.jobs.getJob(jobId)!);
+    reopened.exec("DROP TRIGGER lose_ack");
+    expect((await callRpc(resumed, {jsonrpc:"2.0",id:2,method:"jobs.retry",params:{jobId}})).result.job.status).toBe("queued");
+    expect(resumed.jobs.getJob(jobId)!.payload_json).toBe(proof);
+    expect(await operationDispatcher(context(resumed))()).toBe(true);
     expect(resumed.jobs.getJobStatus(jobId)).toBe("succeeded");
     expect(resumed.bookReleases.get(release.id)?.status).toBe("imported");
     expect(resumed.assets.listAssetsByBook(book.id).map(row=>row.id)).toEqual([asset.id]);
@@ -1810,8 +1626,8 @@ describe("json-rpc handler", () => {
       });
       const {release,jobId} = result.result;
       expect(release.status).toBe("downloaded");
-      expect(repo.jobs.listJobsByType("import").map(job=>job.id)).toEqual([jobId]);
-      await processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}},repo.jobs.getJob(jobId)!);
+      expect(repo.jobs.listJobsByType("local_files").map(job=>job.id)).toEqual([jobId]);
+      await operationDispatcher({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}})();
       expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
       expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
       expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
@@ -1858,10 +1674,10 @@ describe("json-rpc handler", () => {
     expect(result.result.release.status).toBe("downloaded");
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
     const job = repo.jobs.getJob(result.result.jobId)!;
-    expect(job).toMatchObject({type:"import",book_id:book.id,release_id:result.result.release.id,status:"queued"});
-    await processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}},job);
+    expect(job).toMatchObject({type:"local_files",book_id:book.id,release_id:result.result.release.id,status:"queued"});
+    await operationDispatcher({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}})();
     expect(repo.bookReleases.get(job.release_id!)?.status).toBe("imported");
-    expect(repo.assets.findAssetByProducer(job.id)?.id).toBeGreaterThan(0);
+    expect(repo.assets.findAssetByImportKey("local:" + job.id)?.id).toBeGreaterThan(0);
 
     const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets.length).toBe(1);
@@ -1953,7 +1769,7 @@ describe("json-rpc handler", () => {
 
     const job = repo.jobs.getJob(imported.result.jobId)!;
     expect(JSON.parse(job.payload_json!).selectedPaths).toEqual([part2]);
-    await processImportJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}},job);
+    await operationDispatcher({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}})();
     expect(repo.bookReleases.get(imported.result.release.id)?.status).toBe("imported");
     const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets.length).toBe(1);

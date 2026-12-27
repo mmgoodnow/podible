@@ -133,7 +133,7 @@ test("a historical handoff carries only the decisions about that item made befor
   using db = openDatabase(":memory:");
   const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Shared title",author:"Fixture"}).id;
-  const search = repo.jobs.createJob({type:"acquire",bookId});
+  const search = repo.jobs.schedule({type:"acquire",bookId});
   const decisions = new AttemptStore(db);
   const at = new Date().toISOString();
   const choose = (format:string,reason:string) => repo.jobs.transaction(() =>
@@ -144,11 +144,11 @@ test("a historical handoff carries only the decisions about that item made befor
     infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
   const input = {type:"import" as const,bookId,releaseId:release.id};
   const child = repo.jobs.transaction(() => {
-    const job = repo.jobs.createJob(input);
+    const job = repo.jobs.schedule(input);
     repo.jobs.linkContinuation(search.id,job.id);
     return job;
   });
-  const sibling = repo.jobs.createJob(input);
+  const sibling = repo.jobs.schedule(input);
   choose("ebook","capacity");
   const item = "ebook:"+bookId;
   expect(() => repo.jobs.transaction(() => {
@@ -162,13 +162,13 @@ test("a historical handoff carries only the decisions about that item made befor
   expect(history.get(search.id)?.map(row => row.reason)).toEqual(["capacity","unsupported","oversize"]);
   expect(repo.activityReads.decisionCounts(Date.now())?.reduce((total,row) => total+row.count,0)).toBe(4);
   const audio = {type:"acquire" as const,bookId,payload:{media:["audio"]}};
-  expect(repo.jobs.createJob(audio).id).toBe(search.id);
-  const unrelated = repo.jobs.createJob({...audio,payload:{...audio.payload,forceAgent:true}});
+  expect(repo.jobs.schedule(audio).id).toBe(search.id);
+  const unrelated = repo.jobs.schedule({...audio,payload:{...audio.payload,forceAgent:true}});
   expect(unrelated.id).not.toBe(search.id);
   const before = repo.jobs.listJobsByType("import").length;
-  expect(() => repo.jobs.transaction(() => repo.jobs.linkContinuation(unrelated.id,repo.jobs.createJob(input).id))).toThrow("no common items");
+  expect(() => repo.jobs.transaction(() => repo.jobs.linkContinuation(unrelated.id,repo.jobs.schedule(input).id))).toThrow("no common items");
   expect(repo.jobs.listJobsByType("import")).toHaveLength(before);
-  repo.jobs.markJobCancelled(child.id);
+  repo.jobs.cancel(child.id);
   repo.settings.ensureSettings();
   const overview = await rpcContext(repo, rpcToken(repo, "admin"), { providers: { "admin-web": { transmission: null } } })
     .execute(adminWebRouter.routes.ops, { includeJobs: false });
@@ -182,7 +182,7 @@ test("wrong-file rejection names the exact release on a finished discovery", () 
   using db = openDatabase(":memory:");
   const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Fixture",author:"Fixture"}).id;
-  const search = repo.jobs.createJob({type:"acquire",bookId,payload:{media:["audio"]}});
+  const search = repo.jobs.schedule({type:"acquire",bookId,payload:{media:["audio"]}});
   const acquisitionId = "discovery:"+search.id;
   const item = "audio:"+bookId;
   const part = (hash:string) => repo.bookReleases.create({writer:search.id,bookId,mediaType:"audio",
@@ -191,7 +191,7 @@ test("wrong-file rejection names the exact release on a finished discovery", () 
   const second = part("b");
   const attempts = new AttemptStore(db);
   attempts.finish(acquisitionId,new Date().toISOString());
-  const review = repo.jobs.createJob({type:"import",bookId,releaseId:second.id});
+  const review = repo.jobs.schedule({type:"import",bookId,releaseId:second.id});
   const reject = (job:typeof review) => repo.jobs.transaction(() =>
     repo.jobs.recordTransferRejection(job,item,"wrong-file","next"));
   reject(review);
@@ -210,24 +210,24 @@ test("wrong-file review follows the asset producer across jobs on the same acqui
   using db = openDatabase(":memory:");
   const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Fixture",author:"Fixture"}).id;
-  const search = repo.jobs.createJob({type:"acquire",bookId});
+  const search = repo.jobs.schedule({type:"acquire",bookId});
   repo.jobs.transaction(() => new AttemptStore(db).decision("discovery:"+search.id,
     {releaseId:"offer:first"},new Date().toISOString(),"ebook:"+bookId));
   const release = repo.bookReleases.create({bookId,mediaType:"ebook",title:"Fixture",provider:"fixture",
     infoHash:"b".repeat(40),url:"fixture",status:"imported"});
   const input = {bookId,releaseId:release.id};
-  const producer = repo.jobs.createJob({...input,type:"import"});
+  const producer = repo.jobs.schedule({...input,type:"import"});
   repo.jobs.transaction(() => repo.jobs.linkContinuation(search.id,producer.id));
   const asset = repo.assets.addAsset({bookId,kind:"single",mime:"application/pdf",totalSize:1,
     manifestationId:repo.assets.addManifestation({bookId,kind:"ebook"}).id,
     sourceReleaseId:release.id,producerJobId:producer.id,files:[{path:"example.pdf",size:1,start:0,end:0,durationMs:0}]});
-  repo.jobs.createJob({...input,type:"import"});
-  const review = repo.jobs.createJob({...input,type:"import",reviewAssetIds:[asset.id]});
-  const ambiguous = repo.jobs.createJob({...input,type:"import",reviewAssetIds:[asset.id,9999]});
+  repo.jobs.schedule({...input,type:"import"});
+  const review = repo.jobs.schedule({...input,type:"import",reviewAssetIds:[asset.id]});
+  const ambiguous = repo.jobs.schedule({...input,type:"import",reviewAssetIds:[asset.id,9999]});
   repo.jobs.transaction(() => repo.jobs.recordTransferRejection(review,"ebook:"+bookId,"wrong-file","next"));
-  expect(() => repo.jobs.createJob({type:"acquire",bookId,previousJobId:search.id}))
+  expect(() => repo.jobs.schedule({type:"acquire",bookId,previousJobId:search.id}))
     .toThrow("Recovery requires an import for the same book");
-  const repair = repo.jobs.createJob({type:"acquire",bookId,previousJobId:review.id});
+  const repair = repo.jobs.schedule({type:"acquire",bookId,previousJobId:review.id});
   expect(repair.id).not.toBe(search.id);
   const history = repo.activityReads.decisions([repair.id,ambiguous.id,producer.id]);
   expect(history.get(repair.id)?.map(row => row.reason)).toEqual(["wrong-file",null]);

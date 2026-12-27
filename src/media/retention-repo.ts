@@ -1,5 +1,5 @@
+import { liveAcquisitionWriter } from "./acquisition-writers";
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
-import { executionJoin, liveExecution } from "../db/execution-link";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { bookClaims, latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { moviePublicationConflict, movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
@@ -229,8 +229,8 @@ export class RetentionRepo implements TransactionalRepository {
           OR EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE work_id=w.id)
           OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=i.id AND status='staged')
           OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items a JOIN lifecycle_acquisitions x ON x.id=a.acquisition_id
-            LEFT JOIN jobs j ON j.acquisition_id=x.id ${sql.raw(executionJoin)}
-            WHERE a.item_id=i.id AND a.reserved=1 AND (x.finished_at IS NULL OR (j.id IS NOT NULL AND (${sql.raw(liveExecution(this.db))}) IS NOT 0)))
+            WHERE a.item_id=i.id AND a.reserved=1 AND (x.finished_at IS NULL
+              OR EXISTS (SELECT 1 FROM operations j WHERE ${liveAcquisitionWriter(sql`x.id`)})))
           OR NOT EXISTS (SELECT 1 FROM lifecycle_version_files WHERE item_id=i.id AND version_id=v.id)))
       AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files f JOIN lifecycle_files l ON l.id=f.file_id
         WHERE f.version_id=v.id AND (

@@ -88,7 +88,7 @@ async function interruptedAdd(outcome: string) {
         if (hash === second && submissions.filter(item => item === second).length === 1) client.failAddReplyOnce = true;
       };
       const parent = service.admitBookFormats(forBookAdmission(repo), book.id, ["ebook"]).jobId;
-      if (withdrawal) db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [parent]);
+      if (withdrawal) db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [parent]);
       await expect(turn(parent)).rejects.toThrow("Lost add acknowledgment");
       expect(client.adds).toEqual(single ? [second] : [first, second]);
       expect(bindings()).toEqual([]);
@@ -101,7 +101,7 @@ async function interruptedAdd(outcome: string) {
         const other = queueBookSelection(forQueueBookSelection(repo), { bookId: book.id, mediaType: "ebook", parts: [offers[3]!] });
         await turn(other.jobId);
         expect(repo.operations.get(run(other.jobId))).toMatchObject({status:"waiting",stage:"observe-transfer"});
-        expect(() => repo.jobs.retryJob(parent)).toThrow(/already owns/);
+        expect(() => repo.jobs.retry(parent)).toThrow(/already owns/);
         expect(repo.jobs.getJobStatus(parent)).toBe("failed");
         expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
         reopen();

@@ -9,7 +9,7 @@ import { fixtureServices as createFixtureTvServices } from "./tv-services";
 
 export async function retirementSweep({ db, repo }: { db: Database; repo: TestStores }, source: "books" | "screen",
   retirement: TorrentRetirementAdapters,
-  jobId = repo.jobs.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 }).id) {
+  jobId = repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 }).id) {
   // Nominate the same inventory page on each pass. Only the retirement daemon
   // supplies observations here; the independent telemetry provider is offline.
   repo.settings.setJsonState("torrent-stewardship:v1:cursor", { source, offset: 0 });

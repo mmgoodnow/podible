@@ -254,7 +254,7 @@ test.each([false, true])("managed review cannot publish by fallback or select an
     await fs.writeFile(file, "%PDF-1.4\n%");
     const other = path.join(path.dirname(file), "unowned.pdf");
     await fs.writeFile(other, "%PDF-1.4\n%");
-    const job = repo.jobs.createJob({ type: "import", bookId: book.id, releaseId: release.id,
+    const job = repo.jobs.schedule({ type: "import", bookId: book.id, releaseId: release.id,
       payload: { preferAgentFirst: true, basePath: other, selectedPaths: [other] } });
     await expect(processImportJob({ db: repo.db, getSettings: () => config, bookTorrentClient: client, onLog() {} }, job))
       .rejects.toThrow(invalid ? "out-of-range file index" : "did not confirm a safe file");

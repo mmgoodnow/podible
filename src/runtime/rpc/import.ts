@@ -1,18 +1,18 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { catalog, bookReleases } from "../persistence/books";
 import { inspectImport, manualImport, reconcileImports } from "../../application/import";
 import { inspectImportPath, manualBookSource, manualSourceHash } from "../../library/importer";
 import { importRouter } from "../../rpc/import-router";
 import { bindFields } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const books = catalog(db, jobs);
   const releases = bookReleases(db, jobs.writeFence(db));
   const { routes } = importRouter;
   return [
     bindFields(routes.reconcile, reconcileImports, [], () => ({
-      enqueueReconciliation: () => jobs.createJob({ type: "reconcile" }).id,
+      enqueueReconciliation: () => jobs.schedule({ type: "reconcile" }).id,
     })),
     bindFields(routes.inspect, inspectImport, ["path"], () => ({
       inspect: source => inspectImportPath(source),
@@ -34,8 +34,8 @@ export function bindings(db: Database, jobs: JobStore) {
               bookId, provider: "manual", providerGuid: null, title, mediaType, infoHash,
               sizeBytes: null, url: local.basePath, status: "downloaded", reason: "manual",
             });
-            const job = jobs.createJob({
-              type: "import", bookId, releaseId: release.id, payload: { ...local, localKey, infoHash },
+            const job = jobs.schedule({
+              type: "local_files", bookId, releaseId: release.id, payload: { ...local, mediaType, localKey, infoHash },
             });
             return { release, jobId: job.id };
           });

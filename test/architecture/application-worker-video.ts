@@ -141,7 +141,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     expect(target.active_version_id).toBeGreaterThan(0);
     const restored = removeLink(roots.viewRoot, movieViewEntries(repo.movies, roots), target.active_version_id!);
     const scans = movie.stats.scans;
-    const repair = repo.jobs.createJob({ type: "movie_reconcile" });
+    const repair = repo.jobs.schedule({ type: "movie_reconcile" });
     await tickJob(host, repair.id);
     expect(repo.jobs.getJobStatus(repair.id)).toBe("succeeded");
     restored();
@@ -196,7 +196,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
     expect(episodes.map(row => row.episode_id)).toEqual(request.episodeIds);
     const restored = removeLink(roots.viewRoot, tvViewEntries(repo.tv, roots), episodes[0].version_id);
     const scans = tv.stats.scans;
-    const repair = repo.jobs.createJob({ type: "tv_reconcile" });
+    const repair = repo.jobs.schedule({ type: "tv_reconcile" });
     await tickJob(host, repair.id);
     expect(repo.jobs.getJobStatus(repair.id)).toBe("succeeded");
     restored();

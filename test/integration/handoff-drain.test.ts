@@ -67,7 +67,7 @@ test("drain sleeping work and restart from a closed single-file backup", async (
     using db = openDatabase(app);
     const repo = testStores(db);
     repo.settings.ensureSettings();
-    jobId = repo.jobs.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 5500).toISOString() }).id;
+    jobId = repo.jobs.schedule({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 5500).toISOString() }).id;
   }
   await run(f.root, async base => {
     f.fence.begin();
@@ -96,7 +96,7 @@ test("drain sleeping work and restart from a closed single-file backup", async (
     using db = openDatabase(staged);
     const repo = testStores(db);
     expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
-    next = repo.jobs.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 2500).toISOString() }).id;
+    next = repo.jobs.schedule({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 2500).toISOString() }).id;
     expect(drainBlocker(db)).toBe("operations");
   }
   await run(destination, async () => { native.begin(); });

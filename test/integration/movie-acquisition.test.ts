@@ -170,7 +170,7 @@ for (const store of ["converted", "fresh"] as const) {
         const original = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
         const job = original.job_id!;
         // A second automatic attempt would reconcile the landed add before the viewer returns.
-        if (fault === "unresolved registration") s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+        if (fault === "unresolved registration") s.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job]);
         const run = repo.jobs.getJobExecution(job)!.run_id;
         const tick = operationDispatcher(s.context);
         for (let step = 0; step < 12 && repo.jobs.getJobStatus(job) !== "failed"; step++) {
@@ -341,7 +341,7 @@ test(`movie upgrade retry retires the old Plex link after post-selection cleanup
     const repo = testStores(db);
     if (migration !== "shared") {
       expect(repo.jobs.getJobStatus(upgrade.job_id!)).toBe("failed");
-      repo.jobs.retryJob(upgrade.job_id!);
+      repo.jobs.retry(upgrade.job_id!);
     }
     expect(repo.movies.publishedItems(upgrade).map(row => row.itemId)).toEqual(["movie:" + targetId]);
     const run = repo.jobs.getJobExecution(upgrade.job_id!)!.run_id;
@@ -483,7 +483,7 @@ for (const same of [true,false]) test(`a saved movie link can only refresh from 
       if (current.url === offer.url) throw new MetainfoHttpError(410, 0);
       return fetch(current);
     };
-    s.repo.jobs.retryJob(acquisition.job_id!);
+    s.repo.jobs.retry(acquisition.job_id!);
     const tick = operationDispatcher(s.context);
     if (same) expect(await tick()).toBe(true);
     else await expect(tick()).rejects.toThrow("HTTP 410");
@@ -530,7 +530,7 @@ for (const change of ["review", "limit"] as const) {
       }
       services.search = async () => { throw new Error("New search under changed rules"); };
       const repo = testStores(s.db);
-      repo.jobs.retryJob(acquisition.job_id!);
+      repo.jobs.retry(acquisition.job_id!);
       await expect(operationDispatcher({...s.context,db: repo.db})()).rejects.toThrow(
         change === "review" ? "Mismatched selection checkpoint" : "New search under changed rules",
       );
@@ -606,12 +606,12 @@ test("movie restart consumes an absent add rejected for capacity before searchin
       s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF stage ON operations
         WHEN OLD.stage='register' AND NEW.stage!='register'
         BEGIN SELECT RAISE(ABORT, 'Cannot clear movie pin'); END`);
-      s.repo.jobs.retryJob(job);
+      s.repo.jobs.retry(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear movie pin");
       expect(pin().cache.infoHash).toBe(first.infoHash);
       expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
       s.db.exec("DROP TRIGGER fail_clear");
-      s.repo.jobs.retryJob(job);
+      s.repo.jobs.retry(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted fallback search");
     } finally { space.mockRestore(); }
     expect(observed).toEqual([first.infoHash!, first.infoHash!]);
@@ -621,7 +621,7 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     client.inspect = inspect;
     services.search = search;
     const repo = testStores(s.db);
-    repo.jobs.retryJob(job);
+    repo.jobs.retry(job);
     expect(await operationDispatcher({ ...s.context, db: repo.db })()).toBe(true);
     expect(repo.movies.downloads(s.request.targetId).map(row => row.offer_key)).toEqual([fallback.key]);
   } finally { await s.close(); }
@@ -649,7 +649,7 @@ test("a capacity rejection before restart leaves the movie blocked, not waiting 
     } finally { space.mockRestore(); }
     expect(s.repo.activityReads.decisions([job]).get(job)?.[0]).toMatchObject({ reason: "capacity", outcome: "next" });
     const repo = testStores(s.db);
-    repo.jobs.retryJob(job);
+    repo.jobs.retry(job);
     expect(await operationDispatcher({...s.context,db: repo.db})()).toBe(true);
     expect(repo.jobs.getJobStatus(job)).toBe("succeeded");
     const last = repo.movies.events(s.request.targetId).at(-1);
@@ -699,7 +699,7 @@ for (const ranked of [false,true]) test("a rejected movie and its torrent aliase
     services.search = async () => { throw new Error("Restart repeated search"); };
     services.decider.select = async () => { throw new Error("Restart repeated selection"); };
     const repo = testStores(s.db);
-    repo.jobs.retryJob(acquisition.job_id!);
+    repo.jobs.retry(acquisition.job_id!);
     const tick = operationDispatcher({...s.context,db: repo.db});
     for (let i=0; i<10 && repo.jobs.getJobStatus(acquisition.job_id!) !== "succeeded"; i++) {
       repo.operations.signalTransfers();
@@ -896,7 +896,7 @@ test("a restart during replacement search never re-enters the rejected download"
     expect(failed.stage).toBe("acquire");
     expect(JSON.parse(failed.state_json ?? "null")).toBeNull();
     s.db.exec("DROP TRIGGER interrupt_replacement");
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     await acquireMovie(s.context,s.repo.jobs.getJob(job)!,services);
     expect(s.fixture.stats.snatches).toBe(2);
     expect(s.fixture.stats.quiesces).toBe(1);
@@ -1077,7 +1077,7 @@ test("movie replay uses the live transfer and publication over the initial searc
     expect(s.repo.movies.downloads(s.request.targetId)).toHaveLength(1);
     expect(s.repo.jobs.getJobStatus(job)).toBe("failed");
     client.inspect = inspect;
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     const verify = library.verify;
     library.verify = async () => { throw new Error("Interrupted after staging"); };
     await expect(run())
@@ -1085,7 +1085,7 @@ test("movie replay uses the live transfer and publication over the initial searc
     const staged = s.repo.movies.publications()[0]!;
     expect(staged.version_id).toBe(s.repo.movies.importedVersion(acquisition.id)!);
     library.verify = verify;
-    s.repo.jobs.retryJob(job);
+    s.repo.jobs.retry(job);
     await run();
     expect(s.repo.jobs.getJobStatus(job)).toBe("succeeded");
     expect(s.fixture.stats.snatches).toBe(1);

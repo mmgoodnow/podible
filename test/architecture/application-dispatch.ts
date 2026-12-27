@@ -17,7 +17,7 @@ import { moviesRouter } from "../../src/rpc/movies-router";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { LostLease } from "../../src/runtime/lease";
 import { identity, settings } from "../../src/runtime/persistence/accounts";
-import { operations, startJobs } from "../../src/runtime/persistence/jobs";
+import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
 import { registrations } from "../../src/runtime/persistence/lifecycle";
 import { movies, screenIssues } from "../../src/runtime/persistence/video";
 import { createRpcDispatcher } from "../../src/runtime/rpc/dispatch";
@@ -175,7 +175,7 @@ export async function dispatchAndRecover() {
     inspectValue(grants, {
       saved: method, fetchMovie: method, transaction: method, qualityPolicy: method, claim: method,
     }, name, true);
-    const run = startJobs(db).getJobExecution(job)!.run_id!;
+    const run = openLibraryStore(db).getJobExecution(job)!.run_id!;
     const queue = operations(db);
     expect(queue.get(run)).toMatchObject({ status: "ready", stage: "acquire" });
 
@@ -315,7 +315,7 @@ export async function denyAlternativeDispatch() {
     return { focus: "publication-gap" as const };
   } };
   const kind = "screen_issue_diagnosis";
-  const jobs = startJobs(db);
+  const jobs = openLibraryStore(db);
   const run = bindJobRunner(worker, {});
   const held = createAdmission(db, new Set())()!;
   expect(held.kind).toBe(kind);

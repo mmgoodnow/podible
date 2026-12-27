@@ -2,7 +2,7 @@ import type { TRPCRouterRecord } from "@trpc/server";
 import { expect, test } from "bun:test";
 import { z } from "zod";
 import { openDatabase } from "../../src/db";
-import { JOB_TYPES } from "../../src/job-types";
+import { serviceKinds } from "../../src/service-operations";
 import { handleRpcMethod } from "../../src/rpc";
 import { createRpcDispatcher } from "../../src/runtime/rpc/dispatch";
 import { appRouter } from "../../src/trpc";
@@ -48,9 +48,9 @@ test("Application scope preserves RPC access, tRPC procedures and durable jobs",
   const expected = [
     ...expand("RPC", baseline.rpc),
     ...expand("tRPC", baseline.trpc),
-    ...baseline.jobs.map(name => `job ${name}`),
+    ...baseline.services.map(name => `service ${name}`),
   ];
-  const actual = [...rpc, ...trpc, ...JOB_TYPES.map(name => `job ${name}`)];
+  const actual = [...rpc, ...trpc, ...serviceKinds.map(name => `service ${name}`)];
   expect(
     actual.sort(),
     "Review scope and access changes before updating test/architecture/application-surface.json",

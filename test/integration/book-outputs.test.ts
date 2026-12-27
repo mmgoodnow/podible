@@ -20,7 +20,7 @@ function fixture(db: Database) {
   }).id;
   const releaseId = release("a");
   const job = (source = releaseId) =>
-    repo.jobs.createJob({type:"import",bookId,releaseId:source}).id;
+    repo.jobs.schedule({type:"import",bookId,releaseId:source}).id;
   const manifestationId = repo.assets.addManifestation({bookId,kind:"ebook"}).id;
   const input = (path: string) => ({
     bookId, sourceReleaseId:releaseId, manifestationId, kind:"single" as const, mime:"application/pdf",
@@ -151,7 +151,7 @@ test("inline downloads follow slot custody, not the original registration offer"
   f.db.run("UPDATE lifecycle_transfers SET offer_key=CASE WHEN native_id=? THEN '' ELSE 'prior-offer' END",[f.hashes[0]!]);
   const rows = f.repo.downloads.listDownloads();
   expect(rows.filter(row => row.current)).toHaveLength(3);
-  const other = f.repo.jobs.createJob({type:"import",bookId:f.book.id,releaseId:rows[0]!.release_id!});
+  const other = f.repo.jobs.schedule({type:"import",bookId:f.book.id,releaseId:rows[0]!.release_id!});
   expect(f.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0",[other.id]).changes).toBe(1);
   expect(f.repo.downloads.getDownload(undefined,rows[0]!.contribution_id)?.current).toBe(false);
 });
@@ -276,7 +276,7 @@ test("one acquisition publishes distinct ordered releases across restarts withou
   }
   expect(f.db.query("SELECT type FROM jobs WHERE type IN ('acquire','import','download')").values()).toEqual([["acquire"]]);
   expect(publication()).toMatchObject({kind:"mapped",choice:{publisher:{acquisition:"discovery:"+writer}}});
-  const review = f.repo.jobs.createJob({type:"import",bookId,releaseId:sources[1]!});
+  const review = f.repo.jobs.schedule({type:"import",bookId,releaseId:sources[1]!});
   const middle = f.repo.assets.findAssetByProducer(writer,1)!;
   expect(reviewProducer(f.db,review.id,[middle.id])).toBe(writer);
   expect(reviewProducer(f.db,review.id,[f.repo.assets.findAssetByProducer(writer,0)!.id])).toBeUndefined();

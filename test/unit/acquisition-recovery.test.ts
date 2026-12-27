@@ -48,7 +48,7 @@ test("a private book claim cannot publish a vanished object", async () => {
       title:"Edition",provider:"fixture",url:"https://example.invalid/edition",status:"downloaded"});
     const basePath = join(root,"edition.pdf");
     await writeFile(basePath,"%PDF-1.4\n%");
-    const job = repo.jobs.createJob({type:"import",bookId:book.id,releaseId:release.id,payload:{basePath}});
+    const job = repo.jobs.schedule({type:"import",bookId:book.id,releaseId:release.id,payload:{basePath}});
     const publish = importer.importReleaseFromPath;
     let removed: string | undefined;
     using interrupt = spyOn(importer,"importReleaseFromPath").mockImplementation(async (...args) => {

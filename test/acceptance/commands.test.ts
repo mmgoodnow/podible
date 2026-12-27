@@ -46,7 +46,7 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
         db=openDatabase(path);
         repo=testStores(db);
       };
-      const snapshot=()=>["lifecycle_requests","lifecycle_request_items","lifecycle_acquisitions","jobs","job_executions","operations"]
+      const snapshot=()=>["lifecycle_requests","lifecycle_request_items","lifecycle_acquisitions","operations"]
         .map(table=>db.query("SELECT count(*) FROM "+table).values()[0]![0]);
       const tv = tvRouter.routes.request;
       const commands=[

@@ -44,10 +44,10 @@ async function setup() {
   function count(table: string) { return (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n; }
   const outbox = () => db.query("SELECT * FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:tv:%'").all();
   const refreshJobs = new Set<number>();
-  const otherExecutions = () => db.query<{ job_id: number }, []>("SELECT job_id FROM job_executions")
+  const otherExecutions = () => db.query<{ job_id: number }, []>("SELECT id AS job_id FROM operation_receipts")
     .all().filter(row => !refreshJobs.has(row.job_id));
   async function refresh(owner = repo) {
-    const job = owner.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+    const job = owner.jobs.schedule({ type: "tv_sync", maxAttempts: 1 });
     using resolved = spyOn(configuredTvCatalog(owner.settings.ensureSettings()), "resolve").mockImplementation(id => fixture.catalog.resolve(id));
     const original = native.refreshNativeTvRequests;
     let result: ReturnType<typeof original> | undefined;
@@ -432,7 +432,7 @@ test("native outbox failure atomically rolls back catalog identity, requests, re
       WHEN NEW.kind='acquisition' AND NEW.id LIKE 'acquisition:tv:%'
       BEGIN SELECT RAISE(ABORT,'injected native TV outbox failure'); END`);
     await expect(s.call("request", { tmdbId: 70, seasonNumbers: [1] })).rejects.toThrow("outbox failure");
-    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "lifecycle_requests", "lifecycle_request_items", "tv_target_keys", "lifecycle_acquisitions", "retention_resources", "jobs", "job_executions", "operations"])
+    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "lifecycle_requests", "lifecycle_request_items", "tv_target_keys", "lifecycle_acquisitions", "retention_resources", "operations"])
       expect(s.count(table)).toBe(0);
     s.db.exec("DROP TRIGGER fail_native_tv_outbox");
     await s.call("request", { tmdbId: 70, seasonNumbers: [1] });
@@ -473,8 +473,8 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     expect(s.repo.tv.activeRequestCount(first.targetId)).toBe(1);
     expect(s.count("tv_episodes")).toBe(5);
     expect(s.repo.retention.get({ namespace: "tv-target", id: String(first.targetId) })?.desiredPresence).toBe("present");
-    const commands = s.count("job_executions");
-    await rpc("withdraw", { requestId: first.requestId }); expect(s.count("job_executions")).toBe(commands);
+    const commands = s.count("operation_receipts");
+    await rpc("withdraw", { requestId: first.requestId }); expect(s.count("operation_receipts")).toBe(commands);
     const before = Date.now();
     const restored = (await s.call("request", { tmdbId: 70, seasonNumbers: [1] }) as any).request;
     expect(Date.parse(s.repo.tv.requestById(first.requestId)!.created_at)).toBeGreaterThanOrEqual(before);
@@ -619,7 +619,7 @@ test("normal tv_sync refreshes native season intent without Seerr and checkpoint
       numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null, source: "verified-catalog" }] });
     s.fixture.setEntry(entry);
     const sync = async (tvSyncServices?: TvSyncServices) => {
-      const job = s.repo.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+      const job = s.repo.jobs.schedule({ type: "tv_sync", maxAttempts: 1 });
       using catalog = spyOn(configuredTvCatalog(s.repo.settings.ensureSettings()), "resolve").mockImplementation(id => s.fixture.catalog.resolve(id));
       await dispatchSync(s.db, { db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), tvSyncServices, onLog() {} }, job.id);
     };
@@ -648,7 +648,7 @@ test("native metadata intake logs unavailable mapping and fences configuration c
     const logs: string[] = [];
     const ctx = { db: s.repo.db, getSettings: () => s.repo.settings.ensureSettings(), onLog: (line: string) => { logs.push(line); } };
     const sync = async (resolve: TvCatalog["resolve"]) => {
-      const job = s.repo.jobs.createJob({ type: "tv_sync", maxAttempts: 1 });
+      const job = s.repo.jobs.schedule({ type: "tv_sync", maxAttempts: 1 });
       using catalog = spyOn(configuredTvCatalog(s.repo.settings.ensureSettings()), "resolve").mockImplementation(resolve);
       await dispatchSync(s.db, ctx, job.id);
     };
@@ -727,7 +727,7 @@ test.each(["withdrawn", "unconfigured"] as const)("normal scheduler skips %s nat
     });
     await worker;
     expect(s.repo.jobs.listJobsByType("tv_sync")).toEqual([]);
-    expect(s.repo.db.query("SELECT id FROM jobs WHERE type LIKE '%_shadow_%'").all()).toEqual([]);
+    expect(s.repo.db.query("SELECT id FROM operations WHERE kind LIKE '%_shadow_%'").all()).toEqual([]);
     expect(s.fixture.calls.resolve).toBe(1);
   } finally { stop = true; await worker; await s.close(); }
 });

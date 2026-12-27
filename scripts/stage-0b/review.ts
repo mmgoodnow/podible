@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { TRPCRouterRecord } from "@trpc/server";
-import { dispatch } from "@podible/application/reuse-command";
-import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
-import { JOB_TYPES, metricsKind } from "../../src/job-types";
+import { acquisitionWork, reuseWork } from "../../src/db/lifecycle/acquisition-schedule";
+import { serviceKinds } from "../../src/service-operations";
+import { metricsKind } from "../../src/job-types";
 import { jsonMethods } from "../../src/rpc/contracts";
 import { appRouter } from "../../src/trpc";
 import { inspectWrites, sources } from "../history/writers";
@@ -30,8 +30,8 @@ async function verifyInventory() {
     ["jobs", "job_executions", "operations"].includes(w.table));
   const owners = new Set(writes.map(w => w.file.replace(/^packages\/lifecycle\//, "").replace(/\.ts$/, "")));
   const expected = {
-    Job: JOB_TYPES,
-    Operation: [metricsKind, dispatch.kind, acquisitionWork.kind],
+    Service: serviceKinds,
+    Operation: [metricsKind, acquisitionWork.kind, reuseWork.kind],
     Both: [...json].filter(k => web.has(k)),
     JSON: [...json].filter(k => !web.has(k)),
     tRPC: [...web].filter(k => !json.has(k)),
@@ -49,7 +49,7 @@ async function verifyInventory() {
     });
     assert.deepEqual(keys.sort(), [...names].sort(), kind + " inventory differs from the checkout");
   }
-  console.log("Inventory checked:", JOB_TYPES.length, "jobs,", expected.Operation.length, "independent operations,",
+  console.log("Inventory checked:", serviceKinds.length, "services,", expected.Operation.length, "independent operations,",
     new Set([...json, ...web]).size, "RPC writes across both transports,", writes.length, "writes in", owners.size, "modules.");
 }
 

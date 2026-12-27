@@ -3,10 +3,11 @@ import type { Database } from "bun:sqlite";
 import { familyIdentity, type FamilyIdentity } from "@podible/application/formats";
 import { defaultSettings } from "@podible/application/settings";
 import { settings } from "../persistence/accounts";
+import { repairBook } from "../persistence/engine-import";
 import { assets as bookFiles, catalog as books, chapters, bookReleases, testRequests } from "../persistence/books";
 import { selectionWrites, downloadBindings } from "./book-inputs";
 import type { LibraryBook, ReleaseRow } from "../../app-types";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { librarySelections, playbackEditions } from "../../db/lifecycle/library";
 import { bindFamily, familyById, linkedFamilies } from "../../media/formats";
 import { familyFor } from "../../media/item-family";
@@ -115,7 +116,7 @@ export function registeredLibrary(db: Database, host?: RpcServices["itemServices
   };
 }
 
-export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcServices["bookTorrentClient"],
+export function bindings(db: Database, jobs: LibraryStore, bookTorrentClient?: RpcServices["bookTorrentClient"],
   itemServices?: RpcServices["itemServices"]) {
   const { routes } = libraryRouter;
   const registered = registeredLibrary(db, itemServices);
@@ -125,7 +126,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
   const analysis = chapters(db);
   const releases = bookReleases(db);
   const forBook = releases.forBook.bind(releases);
-  const { transaction, admit, createJob, listJobsByType } = methods(jobs, "transaction", "admit", "createJob", "listJobsByType");
+  const { transaction, admit, schedule, listJobsByType } = methods(jobs, "transaction", "admit", "schedule", "listJobsByType");
   const selection = selectionWrites(db, jobs);
   const inspection = downloadBindings(db);
   const transfers = { activeBookDownloads: jobs.activeBookDownloads.bind(jobs),
@@ -136,7 +137,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
     findQueuedOrRunningJobByManifestation: jobs.findQueuedOrRunningJobByManifestation.bind(jobs),
   };
   const hydration = {
-    transaction, createJob, listJobsByType, getSettings: config.ensureSettings.bind(config),
+    transaction, schedule, listJobsByType, getSettings: config.ensureSettings.bind(config),
     catalog: methods(catalog, "getBookRow", "getBookMetadata", "updateBookMetadata"),
   };
   const requests = testRequests(db, jobs);
@@ -327,26 +328,14 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
         },
       };
     }),
-    bindFields(routes.refresh, queueRefresh, [], () => bindLibraryRefresh({ transaction, listJobsByType, createJob })),
+    bindFields(routes.refresh, queueRefresh, [], () => bindLibraryRefresh({ transaction, listJobsByType, schedule })),
     bindFields(routes.reportImportIssue, reportImportIssue,
-      ["bookId", "mediaType", "releaseId", "manifestationId"], (_, { bookId, manifestationId }) => ({
+      ["bookId", "mediaType", "releaseId", "manifestationId"], ({ userId }, { bookId, mediaType, manifestationId }) => ({
       ...lookup(bookId, manifestationId),
       releases: () => forBook(bookId).map(({ id, media_type, status }) =>
         ({ id, mediaType: media_type, status })),
-      assets: () => assets.listAssetsByBook(bookId).map(({ id, mime, source_release_id, manifestation_id }) =>
-        ({ id, mime, source_release_id, manifestation_id })),
-      enqueueReview(releaseId, reviewAssetIds) {
-        const rejectedSourcePaths = reviewAssetIds.flatMap(id =>
-          assets.getAssetFiles(id).map(file => file.source_path ?? file.path));
-        const job = createJob({
-          type: "import", bookId, releaseId, reviewAssetIds,
-          payload: {
-            reason: "user_reported_wrong_file", userReportedIssue: true,
-            rejectedSourcePaths, rejectedManifestationId: manifestationId ?? null,
-          },
-        });
-        return { jobId: job.id, rejectedSourcePathsCount: rejectedSourcePaths.length };
-      },
+      assets: () => assets.editions(bookId)[mediaType]?.containers ?? [],
+      repair: (releaseId, assetIds) => repairBook(db, jobs, { userId, bookId, mediaType, releaseId, assetIds }),
     })),
     bindFields(routes.rehydrate, rehydrateBooks, ["bookId"], (_, { bookId }) => {
       // Preserve the original metadata snapshot across asynchronous hydration.
@@ -370,7 +359,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
     })),
     bindFields(routes.requestTranscription, requestTranscription, ["bookId", "manifestationId", "force"], (_, { bookId, manifestationId }) => ({
       ...lookup(bookId, manifestationId),
-      requestTranscript: force => requestBookTranscription({ ...transcript, createJob }, bookId, { ...transcription(manifestationId), force }),
+      requestTranscript: force => requestBookTranscription({ ...transcript, schedule }, bookId, { ...transcription(manifestationId), force }),
     })),
     bindFields(routes.withdraw, withdrawBook, [], ({ userId }, { bookId }) => ({
       withdrawMine: () => catalog.withdrawRequest(bookId, userId),
@@ -379,7 +368,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
       transaction: work => transaction(() => work()),
       deleteBook: () => catalog.deleteBook(bookId),
       reconcileBookView() {
-        createJob({ type: "reconcile", payload: { bookViewOnly: true } });
+        schedule({ type: "reconcile", payload: { bookViewOnly: true } });
       },
     })),
     bindPrivate(releasesRouter.routes.list, listReleases, (_, input) => {

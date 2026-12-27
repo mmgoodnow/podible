@@ -81,7 +81,7 @@ const transport = /^src\/((t?rpc|http)\/|t?rpc\.ts$)/;
 const assembly = /^(server\.ts|src\/(http|worker)\.ts|src\/runtime\/(worker-entry|worker-bootstrap|background-worker|family-host)\.ts)$/;
 const rpc = /^src\/runtime\/rpc\//;
 const persistence = /^src\/runtime\/persistence\//;
-const admission = /^src\/worker\/(operation-admission|job-operation|job-connection)\.ts$/;
+const admission = /^src\/worker\/(operation-admission|connection)\.ts$/;
 const worker = /^src\/worker\/(bindings\/|(binding|invoker|operations|operation-dispatcher|operation-runtime|metrics-operation|copy-clock)\.ts$)/;
 const composition = (file: string) => assembly.test(file) || admission.test(file) ||
   rpc.test(file) || persistence.test(file) || worker.test(file) || file === "src/http/support.ts";
@@ -126,11 +126,11 @@ export function applicationViolations({ edges, runtime }: ApplicationGraph) {
 
   // DTOs still refer to leaf stores in erased signatures. They must not
   // introduce an executable path to SQLite or the lease-issuing store.
-  const database = (file: string) => /^(bun:sqlite|node:sqlite|src\/db(\/job-store)?\.ts)$/.test(file);
+  const database = (file: string) => /^(bun:sqlite|node:sqlite|src\/db(\/library-store)?\.ts)$/.test(file);
   check(runtime, [...handlers, ...routes], database);
   for (const from of [...handlers, ...routes]) {
     for (const dep of edges.get(from) ?? [])
-      if (database(dep) && dep !== "src/db/job-store.ts") errors.add(from + " -> " + dep);
+      if (database(dep) && dep !== "src/db/library-store.ts") errors.add(from + " -> " + dep);
   }
   for (const file of cyclicFiles(runtime)) errors.add("runtime cycle: " + file);
   for (const file of cyclicFiles(edges))

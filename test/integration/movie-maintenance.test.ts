@@ -1,4 +1,4 @@
-import { forJobLockKeys, forMovieAdmission, forMovieRequestView } from "../fixtures/inputs";
+import { forMovieAdmission, forMovieRequestView } from "../fixtures/inputs";
 import { historicalWriter, setJob } from "../fixtures/jobs";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { tickJob, type WorkerHost } from "../fixtures/native-worker";
@@ -18,18 +18,18 @@ import {
 } from "../../src/movies/service";
 import { acquireMovie } from "../fixtures/acquisition-plans";
 import { workerInvoker } from "../../src/worker/invoker";
-import { jobAdmissionBlocked } from "../../src/worker/locks";
+import { admissionKeys } from "../fixtures/job-admission";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import {
   createFixtureMovieServices,
   fixtureMovie,
 } from "../fixtures/movie-services";
 
-import { startJobs } from "../../src/runtime/persistence/jobs";
+import { openLibraryStore } from "../../src/runtime/persistence/operations";
 
 async function runReconciliation(ctx: WorkerHost) {
-  const jobs = startJobs(ctx.db);
-  const job = jobs.createJob({ type: "movie_reconcile", maxAttempts: 1 });
+  const jobs = openLibraryStore(ctx.db);
+  const job = jobs.schedule({ type: "movie_reconcile", maxAttempts: 1 });
   await tickJob(ctx, job.id);
   expect(jobs.getJobStatus(job.id)).toBe("succeeded");
 }
@@ -55,7 +55,7 @@ test("a reused movie belongs to its publisher, not the original downloader or a 
     const earlier = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial").acquisition;
     repo.movies.decision(earlier.id,{reusedVersionId:version});
     repo.movies.stagePublication(targetId,version,earlier.id);
-    repo.jobs.markJobCancelled(earlier.job_id!);
+    repo.jobs.cancel(earlier.job_id!);
     repo.movies.abortPublication(targetId,version);
     const publisher = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial").acquisition;
     const job = repo.jobs.getJob(publisher.job_id!)!;
@@ -65,10 +65,10 @@ test("a reused movie belongs to its publisher, not the original downloader or a 
     }})).rejects.toThrow("Plex interrupted");
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(() => repo.movies.stagePublication(targetId,version,initial.id)).toThrow("Another publication");
-    repo.jobs.retryJob(earlier.job_id!);
+    repo.jobs.retry(earlier.job_id!);
     initializeApplication(db);
-    expect(jobAdmissionBlocked(forJobLockKeys(repo),repo.jobs.getJob(earlier.job_id!)!)).toBe(true);
-    repo.jobs.markJobCancelled(earlier.job_id!);
+    expect(admissionKeys(repo, earlier.job_id!) === undefined).toBe(true);
+    repo.jobs.cancel(earlier.job_id!);
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(db.query("SELECT publisher_id FROM lifecycle_publication_intents").values()).toEqual([["movie:" + publisher.id]]);
     // Two attempts reference this version. The surviving live job is not
@@ -76,23 +76,23 @@ test("a reused movie belongs to its publisher, not the original downloader or a 
     db.run("UPDATE lifecycle_publication_intents SET publisher_id=NULL WHERE scope=?", ["movie:" + targetId]);
     initializeApplication(db);
     expect(() => repo.movies.publicationAcquisitionId(targetId)).toThrow("Incomplete staged publication");
-    expect(jobAdmissionBlocked(forJobLockKeys(repo),job)).toBe(true);
+    expect(admissionKeys(repo, job.id) === undefined).toBe(true);
     await expect(runReconciliation(ctx)).rejects.toThrow("Incomplete staged publications");
     expect(repo.movies.publications()).toHaveLength(1);
     db.run("UPDATE lifecycle_publication_intents SET publisher_id=? WHERE scope=?", ["movie:" + publisher.id, "movie:" + targetId]);
-    expect(jobAdmissionBlocked(forJobLockKeys(repo),job)).toBe(false);
+    expect(admissionKeys(repo, job.id) === undefined).toBe(false);
     await runReconciliation(ctx);
     expect(repo.movies.publications()).toHaveLength(1);
-    repo.jobs.markJobCancelled(job.id);
+    repo.jobs.cancel(job.id);
     const next = queueMovieAcquisition(forMovieAdmission(repo),targetId,"recovery").acquisition;
     const contender = repo.jobs.getJob(next.job_id!)!;
-    expect(jobAdmissionBlocked(forJobLockKeys(repo),contender)).toBe(true);
+    expect(admissionKeys(repo, contender.id) === undefined).toBe(true);
     db.run("UPDATE jobs SET acquisition_id=NULL WHERE id=?",[job.id]);
     await expect(runReconciliation(ctx)).rejects.toThrow("Incomplete staged publications");
-    expect(jobAdmissionBlocked(forJobLockKeys(repo),contender)).toBe(true);
+    expect(admissionKeys(repo, contender.id) === undefined).toBe(true);
     db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",["movie:" + publisher.id,job.id]);
     await runReconciliation(ctx);
-    expect(jobAdmissionBlocked(forJobLockKeys(repo),contender)).toBe(false);
+    expect(admissionKeys(repo, contender.id) === undefined).toBe(false);
     expect(repo.movies.publications()).toEqual([]);
     expect(repo.movies.target(first.targetId)?.active_version_id).toBe(version);
     expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
@@ -466,7 +466,7 @@ for (const lostOrigin of [false,true]) test(lostOrigin
     expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
     await fs.rename(directory + ".missing", directory);
     expect(repo.jobs.getJobStatus(jobId)).toBe("failed");
-    repo.jobs.retryJob(jobId);
+    repo.jobs.retry(jobId);
     await run(repo, jobId);
     expect(repo.movies.target(targetId)!.active_version_id).toBe(version);
     expect(repo.movies.acquisition(acquisitionId)!.finished_at).not.toBeNull();
@@ -504,8 +504,8 @@ test("an aborted movie search holds its lane until the provider actually exits",
     } }, { leaseMs: 600 });
     const first = tick();
     await started.promise;
-    repo.jobs.markJobCancelled(id);
-    repo.jobs.retryJob(id);
+    repo.jobs.cancel(id);
+    repo.jobs.retry(id);
     await aborted.promise;
     try {
       expect(await tick()).toBe(false);
@@ -548,7 +548,7 @@ test("two SQLite workers serialize the same item and share writer slots across a
     const conflict = second.transaction(() => historicalWriter(second, { type: kind, acquisitionId: first.id }))();
     expect(claim(b)).toBeNull();
     const book = a.catalog.createBook({ title: "Book", author: "Author" });
-    a.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
+    a.jobs.schedule({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
     const tv = a.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
     a.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds });
     const itemId = "album:1:track";
@@ -720,7 +720,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       db.exec(`CREATE TRIGGER takeover AFTER UPDATE OF status ON operations WHEN NEW.status='running'
         BEGIN UPDATE job_executions SET owner_token='other' WHERE run_id=NEW.id; END`);
       await expect(resume()).rejects.toThrow("exclusive ownership");
-      expect(() => repo.jobs.markJobCancelled(jobId)).toThrow("another execution owner");
+      expect(() => repo.jobs.cancel(jobId)).toThrow("another execution owner");
       db.exec("DROP TRIGGER takeover");
       db.exec("UPDATE job_executions SET owner_token=NULL");
       db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
@@ -888,7 +888,7 @@ test("explicit movie retry renews the Plex verification budget after errors past
     expect(failed.window.scanAt).toBeGreaterThan(Date.now());
     const scans = fixture.stats.scans;
     library.verify = verify;
-    expect(repo.jobs.retryJob(jobId).status).toBe("queued");
+    expect(repo.jobs.retry(jobId).status).toBe("queued");
     expect(JSON.parse(repo.operations.get(id)!.state_json!)).toMatchObject({v:2,identity,seal,window:null});
     expect(await tick()).toBe(true);
     const retried = repo.operations.get(id)!;
@@ -933,8 +933,8 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     expect(repo.operations.get(first)).toMatchObject({ status: "waiting", stage: "wait-provider", lease: null });
     expect(repo.operations.signalTransfers()).toBe(0);
     expect(claim()).toBeNull();
-    expect(repo.jobs.markJobCancelled(jobId).status).toBe("cancelled");
-    expect(repo.jobs.retryJob(jobId).status).toBe("queued");
+    expect(repo.jobs.cancel(jobId).status).toBe("cancelled");
+    expect(repo.jobs.retry(jobId).status).toBe("queued");
     const next = repo.jobs.getJobExecution(jobId)!.run_id;
     expect(next).not.toBe(first);
     const grant = invoked.mock.calls[0]![2];
@@ -948,7 +948,7 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
       throw new Error("offline");
     } }},jobId,limits)).rejects.toThrow("offline");
     expect(repo.jobs.getJobStatus(jobId)).toBe("failed");
-    expect(repo.jobs.retryJob(jobId).status).toBe("queued");
+    expect(repo.jobs.retry(jobId).status).toBe("queued");
     const retry = claim();
     expect(retry?.claim.id).toBe(next);
     retry?.release();

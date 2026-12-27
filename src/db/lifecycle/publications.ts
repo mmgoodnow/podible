@@ -5,16 +5,22 @@ import { videoMembers } from "./video-members";
 import type { Database } from "bun:sqlite";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { videoQualityPolicySchema } from "@podible/video/quality";
-import { executionJoin, liveExecution } from "../execution-link";
 
 type Family = "movie" | "tv";
 
 export function publisherExecution(db: Database, family: Family, owner: number) {
-  const jobs = typedAll(db, sql<{live:number|null}>`
+  const acquisition = family + ":" + owner;
+  // A malformed or missing identity is inconclusive. Never take over an
+  // unresolved publication based on another acquisition's completion.
+  const writers = typedAll(db, sql<{live:number|null}>`
+    SELECT CASE WHEN kind='acquisition' AND stage='run' AND input_json->>'$.acquisitionId'=${acquisition}
+      THEN status IN ('ready','running','waiting') END AS live
+    FROM operations WHERE id=${"acquisition:" + acquisition}
+    UNION ALL
     SELECT CASE WHEN j.type=${family + "_acquire"} AND json_extract(j.payload_json,'$.acquisitionId') IS ${owner}
-      THEN ${sql.raw(liveExecution(db))} END AS live FROM jobs j ${sql.raw(executionJoin)}
-    WHERE j.acquisition_id=${family + ":" + owner} LIMIT 2`);
-  return jobs.length === 1 ? jobs[0]!.live : null;
+      THEN j.status IN ('ready','running','waiting') END AS live FROM operation_receipts j
+    WHERE j.acquisition_id=${acquisition} LIMIT 2`);
+  return writers.length === 1 ? writers[0]!.live : null;
 }
 
 export function publicationOwner(db: Database, family: Family, target: number) {

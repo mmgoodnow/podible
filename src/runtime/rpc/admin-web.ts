@@ -1,7 +1,7 @@
 import { stateWrites } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { identity, settings as configuration } from "../persistence/accounts";
 import { intake } from "../persistence/lifecycle";
 import { readMigrationCoverage } from "../persistence/queries";
@@ -30,7 +30,7 @@ export type AdminWebDependencies = {
   transmission?: AdminTransmissionReader | null;
 };
 
-export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcServices["bookTorrentClient"],
+export function bindings(db: Database, jobs: LibraryStore, bookTorrentClient?: RpcServices["bookTorrentClient"],
   options: AdminWebDependencies = {}) {
   const accounts = identity(db);
   const beforeWrite = jobs.writeFence(db);
@@ -45,7 +45,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
     ...state,
     ...methods(config, "readSettings", "selectPlexMachine"),
   };
-  const refresh = methods(jobs, "transaction", "createJob", "listJobsByType");
+  const refresh = methods(jobs, "transaction", "schedule", "listJobsByType");
 
   // Each validated call owns a lazy snapshot. Commits and owner checks read again.
   const readCurrent = () => config.readSettings() ?? defaultSettings();

@@ -2,7 +2,7 @@ import { activeItems } from "../../src/runtime/persistence/engine-seed-scope";
 import { historicalSeed } from "../fixtures/historical-reuse";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import {
-  forCrossSeedOffer, forCrossSeedPlan, forJobLockKeys, forQueueCrossSeed,
+  forCrossSeedOffer, forCrossSeedPlan, forQueueCrossSeed,
   forQueueSelectedCrossSeeds, forRememberSelectedCopies, forSelectedCopyOffer, forSettingsRead,
   forStewardshipBindingPage, forTorrentStewardship,
 } from "../fixtures/inputs";
@@ -26,7 +26,7 @@ import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { lockSetsConflict } from "@podible/operations/scheduler";
-import { jobLockKeys } from "../../src/worker/locks";
+import { admissionKeys } from "../fixtures/job-admission";
 import type { DownloadLocation, TorrentClient } from "../../src/media/torrent-client";
 
 async function fixture(media: "audio" | "ebook", withRelease = false) {
@@ -114,7 +114,7 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     const plan = await crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo);
     expect(plan.sources.map(source => source.path)).toEqual([f.canonical]);
     const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
-    const locks = jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(receipt.jobId)!);
+    const locks = admissionKeys(f.repo, receipt.jobId)!;
     expect(locks).toContain(`book:${f.book.id}:media:${media}`);
     expect(lockSetsConflict(new Set(locks), [`book:${f.book.id}:media:${media}`])).toBe(true);
     expect(lockSetsConflict(new Set(locks), [`book:${f.book.id}:media:${media === "audio" ? "ebook" : "audio"}`])).toBe(false);

@@ -16,7 +16,7 @@ test("cover resumes from generated artifact without another paid request", async
   const repo = testStores(db);
   repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: root });
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
-  const job = repo.jobs.createJob({ type: "cover_generation", bookId: book.id });
+  const job = repo.jobs.schedule({ type: "cover_generation", bookId: book.id });
   let requests = 0;
   const deps = {
     generateImage: async () => { requests++; return Buffer.from("image"); },
@@ -45,7 +45,7 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
   const repo = testStores(db);
   repo.settings.updateSettings({ ...repo.settings.ensureSettings(), libraryRoot: root });
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
-  const job = repo.jobs.createJob({ type: "cover_generation", bookId: book.id });
+  const job = repo.jobs.schedule({ type: "cover_generation", bookId: book.id });
   try {
     await libraryTask(db, repo, job, { coverDeps: {
       generateImage: async () => {
@@ -56,10 +56,10 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
     } });
     expect(repo.catalog.getBookRow(book.id)?.cover_path).toBe("/user/cover.jpg");
     const cancelledBook = repo.catalog.createBook({ title: "Cancelled", author: "Author" });
-    const cancelledJob = repo.jobs.createJob({ type: "cover_generation", bookId: cancelledBook.id });
+    const cancelledJob = repo.jobs.schedule({ type: "cover_generation", bookId: cancelledBook.id });
     await expect(libraryTask(db, repo, cancelledJob, { coverDeps: {
       generateImage: async () => {
-        repo.jobs.markJobCancelled(cancelledJob.id);
+        repo.jobs.cancel(cancelledJob.id);
         return Buffer.from("image");
       },
       watermark: async (bytes) => Buffer.from(bytes),
@@ -78,7 +78,7 @@ test("metadata retry skips books already hydrated in SQLite", async () => {
   const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL123W" } });
-  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.schedule({ type: "metadata_hydration" });
   const originalFetch = globalThis.fetch;
   let requests = 0;
   globalThis.fetch = (async (input: unknown) => {
@@ -110,7 +110,7 @@ test("reconciliation retry after handoff does not duplicate its import handoff",
     bookId: book.id, mediaType: "ebook", provider: "fixture", title: "Book",
     url: "https://unused.invalid", infoHash: "c".repeat(40), status: "downloaded",
   });
-  const job = repo.jobs.createJob({ type: "reconcile" });
+  const job = repo.jobs.schedule({ type: "reconcile" });
   try {
     await loseLibraryReply(db, repo, job);
     expect(repo.jobs.listJobsByType("import")).toHaveLength(1);
@@ -118,7 +118,7 @@ test("reconciliation retry after handoff does not duplicate its import handoff",
     const imports = repo.jobs.listJobsByType("import");
     expect(imports).toHaveLength(1);
     expect(imports[0]?.release_id).toBe(release.id);
-    repo.jobs.markJobCancelled(imports[0]!.id);
+    repo.jobs.cancel(imports[0]!.id);
     repo.bookReleases.setStatus(release.id, "imported");
     await libraryTask(db, repo, job);
     expect(repo.jobs.listJobsByType("import")).toHaveLength(1);
@@ -134,7 +134,7 @@ test("one missing metadata result does not prevent later books from hydrating", 
   const missing = repo.catalog.createBook({ title: "Missing", author: "Author" });
   const found = repo.catalog.createBook({ title: "Found", author: "Author" });
   repo.catalog.updateBookMetadata(found.id, { identifiers: { openlibrary: "/works/OL123W" } });
-  const job = repo.jobs.createJob({ type: "metadata_hydration" });
+  const job = repo.jobs.schedule({ type: "metadata_hydration" });
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
     const url = new URL(String(input));

@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { distinctReadings } from "../application/progress";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { BookCatalog } from "../library/book-catalog";
 import type { MovieRepo } from "../movies/repo";
 import type { TvRepo } from "../tv/repo";
@@ -9,7 +9,7 @@ import type { TorrentClient } from "../media/torrent-client";
 import { adminTorrentKey, readAdminTorrents, type AdminTorrentSource, type AdminTransmissionReader } from "./admin-torrents";
 import { transferEvent, transferIntervalMs, type AcquisitionTransferScope as Scope, type AcquisitionTransferSample as Sample } from "./acquisition-transfer-contracts";
 
-type BookTransferReads = Pick<JobStore, "activeBookDownloads"> & Parameters<typeof bookTransfer>[0];
+type BookTransferReads = Pick<LibraryStore, "activeBookDownloads"> & Parameters<typeof bookTransfer>[0];
 type TransferAuthorization = {
   readonly catalog: Pick<BookCatalog, "getBookRow" | "claims">;
   readonly movies: Pick<MovieRepo, "requestById">;

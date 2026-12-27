@@ -1,5 +1,5 @@
 import { methods } from "@podible/application/capabilities";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { settings } from "../persistence/accounts";
@@ -23,7 +23,7 @@ import type { FamilyIdentity } from "@podible/application/formats";
 // Never pass raw torrent locators, offer URLs or client diagnostics to the operation.
 const label = (value: string | null) => value?.replace(/(?:https?:\/\/|magnet:\?)[^\s]+/gi, "").trim().slice(0, 350) || null;
 
-function showProgress(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv">) {
+function showProgress(db: Database, jobs: LibraryStore, binding: FamilyIdentity<"tv">) {
   const config = settings(db);
   const shows = tv(db);
   return {
@@ -86,7 +86,7 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
   };
 }
 
-export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"], transmission?: AdminTransmissionReader | null,
+export function bindings(db: Database, jobs: LibraryStore, movieServices?: RpcServices["movieServices"], transmission?: AdminTransmissionReader | null,
   itemServices?: RpcServices["itemServices"]) {
   const film = movies(db);
   const shows = tv(db);

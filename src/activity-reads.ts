@@ -29,17 +29,11 @@ export class ActivityReads {
   recentStopIds(now: number) { return recentStopIds(this.db,now); }
   decisionCounts(now: number) { return decisionCounts(this.db,now); }
 
-  jobCommands() {
-    return typedAll(this.db, dbSql.selectFrom("job_commands as c").innerJoin("jobs as j", "j.id", "c.job_id")
-      .select(["c.job_id", "c.kind"]).whereRef("j.execution_generation", "=", "c.generation")
-      .where("c.kind", "in", ["retry", "cancel"]).$narrowType<{ kind: "retry" | "cancel" }>());
-  }
-
   newerJobs(ids: number[]) {
     if (!ids.length) return new Set<number>();
     return new Set(typedAll(this.db, sql<{ id: number }>`SELECT j.id
-      FROM json_each(${JSON.stringify(ids)}) ids JOIN jobs j ON j.id=ids.value
-      WHERE EXISTS (SELECT 1 FROM jobs n WHERE n.id>j.id AND n.type=j.type
+      FROM json_each(${JSON.stringify(ids)}) ids JOIN operation_receipts j ON j.id=ids.value
+      WHERE EXISTS (SELECT 1 FROM operation_receipts n WHERE n.id>j.id AND n.type=j.type
         AND n.book_id IS j.book_id AND n.release_id IS j.release_id)`).map(row => row.id));
   }
 
@@ -48,12 +42,15 @@ export class ActivityReads {
     const rows = typedAll(this.db, sql<{
       job_id: number; stage: string | null; title: string | null; media_type: string | null; audio_ready: number; ebook_ready: number;
     }>`WITH published AS (${publishedBooks(this.db)})
-      SELECT j.id AS job_id,o.stage,b.title,r.media_type,
+      SELECT j.receipt AS job_id,j.stage,b.title,coalesce(r.media_type,i.format) AS media_type,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='audio') AS audio_ready,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
-      FROM json_each(${JSON.stringify(jobIds)}) ids JOIN jobs j ON j.id=ids.value
-      LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations o ON o.id=e.run_id
-      LEFT JOIN books b ON b.id=j.book_id LEFT JOIN book_offers r ON r.id=j.release_id`);
+      FROM json_each(${JSON.stringify(jobIds)}) ids JOIN operations j ON j.receipt=ids.value
+      LEFT JOIN lifecycle_acquisition_items m ON j.kind='acquisition' AND j.id='acquisition:'||m.acquisition_id
+        AND m.acquisition_id=j.input_json->>'$.acquisitionId' AND m.reserved=1
+      LEFT JOIN lifecycle_items i ON i.id=m.item_id AND i.format IN ('audio','ebook')
+      LEFT JOIN books b ON b.id=j.book_id OR (i.work_id='book:'||b.id AND i.id=i.format||':'||b.id)
+      LEFT JOIN book_offers r ON r.id=j.release_id`);
     return new Map(rows.map(row => [row.job_id, row]));
   }
 

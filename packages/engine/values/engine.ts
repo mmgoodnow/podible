@@ -124,6 +124,7 @@ export type Publication = {
 }
 export type Defect = {
   id: Id, item: Id, version: Id, position?: number, file?: Id
+  source?: { release: Id, identity: Id }
   problem: "wrong-content" | "missing-part" | "unplayable" | "wrong-language" | "other"
   evidence: { kind: "report", actor: Id, demand: Id, generation: number }
           | { kind: "check", inspection: Id }

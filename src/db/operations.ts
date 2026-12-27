@@ -1,27 +1,33 @@
 import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
 import { operationSnapshot } from "./operation-schedule";
-import { isJobStage } from "../job-types";
+import { isServiceStage, isServiceKind, serviceKinds, servicePolicy, type ServiceKind } from "../service-operations";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
 import { bookAcquisitions } from "./lifecycle/demand";
-import { retireSyncJobs } from "./job-records";
-import { validExecutionLink } from "./execution-link";
 import { LostLease } from "../runtime/lease";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
-import { transitionWriter } from "./lifecycle/job-links";
 import { verificationStage, publicationCursor } from "@podible/application/publication-cursor";
 
 export type { Claim, IndependentWork, Transition } from "@podible/operations/store";
 export const metricsId = "periodic:transfer-metrics";
+export type ScheduleInput = {
+  type: ServiceKind;
+  bookId?: number | null;
+  releaseId?: number | null;
+  payload?: unknown;
+  maxAttempts?: number;
+  idempotencyKey?: string;
+  nextRunAt?: string | null;
+};
 const terminal = ["done", "cancelled"] as const;
 
 const policy: OperationPolicy = {
-  checkStage(id, kind, stage) {
-    if (id.startsWith("job:") && !isJobStage(kind, stage)) throw new Error("Invalid job stage");
+  checkStage(_id, kind, stage) {
+    if (isServiceKind(kind) && !isServiceStage(kind, stage)) throw new Error("Invalid service stage");
   },
-  isIndependent: row => !row.id.startsWith("job:"),
+  isIndependent: row => !isServiceKind(row.kind),
   encodeState: state => JSON.stringify(z.json().parse(state)),
   manualRetryState(row) {
     // Explicit retry renews the verification budget, not the staged version.
@@ -39,15 +45,8 @@ function wakeQuery(now: number) {
 }
 
 function operationRows(db: Database, guard: () => void): OperationRows {
-  // Claims, renewals and the final handoff can use the dispatcher's unscoped
-  // store. A token on a detached generation cannot authorize a job write.
   function currentOperation(id: string) {
-    const row = dbSql.updateTable("operations").where("id", "=", id);
-    if (!id.startsWith("job:")) return row;
-    return row.where(sql<boolean>`EXISTS (
-      SELECT 1 FROM operations o JOIN job_executions e ON e.run_id=o.id
-      JOIN jobs j ON j.id=e.job_id
-      WHERE o.id=${id} AND ${sql.raw(validExecutionLink(false))})`);
+    return dbSql.updateTable("operations").where("id", "=", id);
   }
 
   return {
@@ -60,19 +59,14 @@ function operationRows(db: Database, guard: () => void): OperationRows {
     snapshot: now => operationSnapshot(db, now),
     start(id, change) {
       if (!typedRun(db, currentOperation(id).set(change)).changes)
-        throw new LostLease("Operation no longer owns this job generation");
+        throw new LostLease("Operation no longer exists");
     },
     update(where, change) {
       const row = currentOperation(where.id).set(change);
       const fenced = "kind" in where ? row.where("kind","=",where.kind).where("status","=",where.status)
         : "lease" in where ? row.where("status", "=", "running").where("lease", "=", where.lease).where("due_ms", ">", where.unexpiredAt)
         : row.where("status", "in", where.statuses);
-      if (!typedRun(db,fenced).changes) return 0;
-      const status = "kind" in where ? "retry" : change.status;
-      if (status && (status==="retry" || status==="failed" || status==="cancelled" || status==="done" ||
-          (status==="ready" && change.stage==="settle-add")))
-        transitionWriter(db,where.id,status,new Date(change.updated_ms).toISOString(),guard);
-      return 1;
+      return typedRun(db, fenced).changes;
     },
     wake: (id, now) => typedRun(db, wakeQuery(now).where("id", "=", id).where("status", "in", live)).changes,
   };
@@ -83,13 +77,65 @@ export class OperationStore extends Operations {
     super(operationRows(db, guard), policy, clock);
   }
 
+  schedule(input: ScheduleInput) {
+    if (!isServiceKind(input.type)) throw Error("Unknown service operation");
+    const config = servicePolicy[input.type];
+    const book_id = input.bookId ?? null, release_id = input.releaseId ?? null;
+    const max_attempts = input.maxAttempts ?? config.attempts;
+    if (!Number.isSafeInteger(max_attempts) || max_attempts < 1) throw Error("Invalid retry limit");
+    const input_json = JSON.stringify(input.payload ?? null);
+    return immediateTransaction(this.db, this.guard, () => {
+      const now = this.clock();
+      const due = input.nextRunAt == null ? now : Date.parse(input.nextRunAt);
+      if (!Number.isSafeInteger(due)) throw Error("Invalid operation schedule");
+      const row = typedGet(this.db, dbSql.insertInto("operations").values({
+        id: "service:" + crypto.randomUUID(), kind: input.type, stage: config.stage, status:"ready",
+        created_at: new Date(now).toISOString(), due_ms: Math.max(now, due), updated_ms: now,
+        book_id, release_id, input_json, max_attempts, dedupe_key: input.idempotencyKey ?? null,
+      }).onConflict(oc => oc.column("dedupe_key").doUpdateSet(eb => ({
+        dedupe_key: eb.ref("excluded.dedupe_key"),
+      }))).returning(["receipt","kind","book_id","release_id"]));
+      if (!row || row.kind !== input.type || row.book_id !== book_id || row.release_id !== release_id)
+        throw Error("Receipt identity reused for another operation");
+      return row.receipt;
+    });
+  }
+
+  control(receipt: number, action: "cancel" | "retry") {
+    return immediateTransaction(this.db, this.guard, () => {
+      const op = typedGet(this.db, dbSql.selectFrom("operations")
+        .select(["kind","id","status","stage"]).where("receipt","=",receipt).where("created_at","is not",null));
+      if (!op) throw Error("Missing service operation");
+      if (!isServiceKind(op.kind)) throw Error("Historical job cannot be retried");
+      const config = servicePolicy[op.kind];
+      if (action === "cancel") {
+        if (["done","failed","cancelled"].includes(op.status)) return;
+        if (config.mode === "maintenance") throw Error("Maintenance must reconcile its effects before stopping");
+        if (!this.cancel(op.id)) throw Error("Operation not cancellable");
+        return;
+      }
+      if (op.status === "failed" && op.stage !== "archived") {
+        if (!isServiceStage(op.kind,op.stage) || !this.retryFailed(op.kind,op.id))
+          throw Error("Invalid operation checkpoint");
+      } else if (op.status === "cancelled" || (op.status === "failed" && op.stage === "archived")) {
+        // Revocation discarded the checkpoint. Keep the same receipt and
+        // opaque operation id. An old lease can never finish the new run.
+        const now = this.clock();
+        const restarted = typedRun(this.db, dbSql.updateTable("operations").set(eb => ({
+          generation: eb("generation","+",1), status:"ready", stage:config.stage, state_json:null,
+          due_ms:now, updated_ms:now, failures:0, failure:null, wake_seq:0,
+        })).where("receipt","=",receipt).where("status","=",op.status));
+        if (!restarted.changes) throw Error("Operation restart rejected");
+      }
+    });
+  }
+
   // Include expired leases and due wakeups, not scheduled starts,
   // sleeping retries or independent observation timers.
   queueAgeSeconds(now = this.clock()) {
     const row = typedGet(this.db, dbSql.selectFrom("operations as o")
-      .innerJoin("job_executions as e", "e.run_id", "o.id")
       .select(eb => eb.fn.min("o.due_ms").as("oldest"))
-      .where("e.owner_token", "is", null)
+      .where("o.created_at", "is not", null)
       .where("o.status", "in", live)
       .where("o.due_ms", "<=", now));
     return (now - (row?.oldest ?? now)) / 1000;
@@ -128,15 +174,13 @@ export class OperationStore extends Operations {
       .where("kind", "=", kind).where("status", "=", "failed").orderBy("updated_ms", "desc").limit(101));
   }
 
-  // Deleting a book cascades through releases and execution links, but not
-  // operations. Fence the whole set before SQLite removes those links.
+  // Fence both direct acquisitions and service work before deleting a book.
   retireBookJobs(bookId: number) {
     if (!this.db.inTransaction) throw new Error("Book removal requires a transaction");
     this.guard();
-    const runs = dbSql.selectFrom("job_executions as e")
-      .innerJoin("jobs as j", "j.id", "e.job_id")
+    const runs = dbSql.selectFrom("operations as j")
       .leftJoin(bookReleaseRows(this.db), "r.id", "j.release_id")
-      .select("e.run_id")
+      .select("j.id as run_id")
       .where(eb => eb.or([eb("j.book_id", "=", bookId), eb("r.book_id", "=", bookId)]))
       .unionAll(dbSql.selectFrom(bookAcquisitions(bookId).as("grant"))
         .select(sql<string>`'acquisition:'||acquisition_id`.as("run_id")));
@@ -149,7 +193,17 @@ export class OperationStore extends Operations {
 
   pruneSyncHistory(before: number) {
     return immediateTransaction(this.db, this.guard, () => {
-      const runs = retireSyncJobs(this.db, before);
+      const routine = serviceKinds.filter(kind => servicePolicy[kind].expireRoutineSuccess);
+      if (!this.db.query<{foreign_keys:number}, []>("PRAGMA foreign_keys").get()?.foreign_keys)
+        throw new Error("Sync cleanup requires foreign keys");
+      const runs = typedAll(this.db,dbSql.selectFrom("operations").select("id")
+        .where("status","=","done").where("updated_ms","<",before).where("stage","=","sync")
+        .where("created_at","is not",null).where("book_id","is",null).where("release_id","is",null)
+        .where("input_json","=","null").where("generation","=",0)
+        .where(eb => eb.or(routine.flatMap(kind => (servicePolicy[kind].periodic ?? []).map(prefix =>
+          eb.and([eb("kind","=",kind),sql<boolean>`substr(dedupe_key,1,${prefix.length})=${prefix}
+            AND substr(dedupe_key,-1) GLOB '[0-9]'`])))))
+        .orderBy("updated_ms").limit(20)).map(row=>row.id);
       if (!runs.length) return 0;
       const removed = typedRun(this.db, dbSql.deleteFrom("operations")
         .where("id", "in", runs).where("status", "=", "done").where("updated_ms", "<", before));
@@ -161,8 +215,7 @@ export class OperationStore extends Operations {
   prune(before: number) {
     return immediateTransaction(this.db, this.guard, () => typedRun(this.db,
       dbSql.deleteFrom("operations").where("id", "in", dbSql.selectFrom("operations").select("id")
-        .where(eb => eb.not(eb.exists(eb.selectFrom("job_executions").select("job_id")
-          .whereRef("job_executions.run_id", "=", "operations.id"))))
+        .where("created_at", "is", null)
         .where("status", "in", terminal).where("updated_ms", "<", before).orderBy("updated_ms").limit(100))).changes);
   }
 }

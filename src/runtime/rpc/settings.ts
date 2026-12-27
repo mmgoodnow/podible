@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { settings } from "../persistence/accounts";
 import { defaultSettings, resolveLibraryStorage } from "@podible/application/settings";
 import type { AppSettings } from "@podible/application/settings-schema";
@@ -8,7 +8,7 @@ import { indexerDiscoveryStatus } from "../../media/indexer-discovery";
 import { settingsRouter } from "../../rpc/settings-router";
 import { bindFields, bindPrivate } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: LibraryStore) {
   const config = settings(db, jobs.writeFence(db));
   const routes = settingsRouter.routes;
   const currentSettings = () => config.readSettings() ?? defaultSettings();

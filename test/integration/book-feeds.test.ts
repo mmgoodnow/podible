@@ -90,7 +90,7 @@ function setup() {
     return repo.releaseInbox.ingest(feed, items, new Date().toISOString());
   };
   const job = (releaseIds: number[]) =>
-    repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds } });
+    repo.jobs.schedule({ type: "book_feed_match", payload: { releaseIds } });
   const ready = (bookId: number, media: MediaType) => {
     const manifestation = repo.assets.addManifestation({
       bookId,
@@ -116,7 +116,7 @@ function setup() {
     return { manifestation, asset };
   };
   const finish = (id: number) =>
-    db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(id);
+    db.query("UPDATE operations SET status='done' WHERE receipt=?").run(id);
   return {
     db,
     repo,
@@ -413,9 +413,9 @@ test("SQLite feed dispatch preserves a paid decision when a sibling commits befo
     const book = f.book();
     const sibling = f.book("Foundation and Empire");
     const releaseIds = f.ingest([release("one")]);
-    const busy = f.repo.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
+    const busy = f.repo.jobs.schedule({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
     f.db.query("UPDATE operations SET due_ms=? WHERE id=?").run(Date.now() + 60_000, f.repo.jobs.getJobExecution(busy.id)!.run_id);
-    const feed = f.repo.jobs.createJob({ type: "book_feed_match", payload: { releaseIds, shareIdentity: 1 } });
+    const feed = f.repo.jobs.schedule({ type: "book_feed_match", payload: { releaseIds, shareIdentity: 1 } });
     const id = f.repo.jobs.getJobExecution(feed.id)!.run_id;
     const matcher = f.ctx.bookFeedMatcher!;
     let calls = 0;
@@ -427,7 +427,7 @@ test("SQLite feed dispatch preserves a paid decision when a sibling commits befo
     expect(dispatched).toBeDefined();
     f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, f.repo.jobs.getJobExecution(dispatched!.id)!.run_id]);
     expect(f.repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
-    f.repo.jobs.markJobCancelled(busy.id);
+    f.repo.jobs.cancel(busy.id);
     f.repo.operations.wake(id);
     expect(await step()).toBe(true);
     expect(f.repo.jobs.getJobStatus(feed.id)).toBe("succeeded");
@@ -461,7 +461,7 @@ test("busy book acquisition waits durably and then dispatches, rather than losin
   try {
     const book = f.book(),
       ids = f.ingest([release("one")]);
-    const busy = f.repo.jobs.createJob({
+    const busy = f.repo.jobs.schedule({
       type: "acquire",
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] },
@@ -478,7 +478,7 @@ test("a queued ebook-only acquisition does not block RSS audio for the same book
   try {
     const book = f.book(),
       ids = f.ingest([release("audio")]);
-    const ebookOutage = f.repo.jobs.createJob({
+    const ebookOutage = f.repo.jobs.schedule({
       type: "acquire",
       bookId: book.id,
       payload: {
@@ -506,7 +506,7 @@ test("an acquisition with absent or empty media still blocks both formats", asyn
     try {
       const book = f.book(),
         ids = f.ingest([release("audio")]);
-      const busy = f.repo.jobs.createJob({
+      const busy = f.repo.jobs.schedule({
         type: "acquire",
         bookId: book.id,
         payload: { bookId: book.id, media },
@@ -532,7 +532,7 @@ test("an in-flight import waits, then a newly-ready book is skipped without anot
       infoHash: "a".repeat(40),
       url: "https://old.invalid/torrent",
     });
-    const busy = f.repo.jobs.createJob({
+    const busy = f.repo.jobs.schedule({
       type: "import",
       bookId: book.id,
       releaseId: released.id,
@@ -567,7 +567,7 @@ test("busy book feed matching survives a SQLite restart and consumes retained of
   try {
     const book = f.book(),
       ids = f.ingest([release("one")]);
-    const busy = f.repo.jobs.createJob({
+    const busy = f.repo.jobs.schedule({
       type: "acquire",
       bookId: book.id, nextRunAt: new Date(Date.now()+3600000).toISOString(),
       payload: { bookId: book.id, media: ["audio"] },
@@ -585,7 +585,7 @@ test("busy book feed matching survives a SQLite restart and consumes retained of
     expect(f.repo.jobs.listJobsByType("acquire")).toHaveLength(1);
     await runtime.stop();
     runtime = await start();
-    f.repo.jobs.markJobCancelled(busy.id, "Original acquisition was cancelled");
+    f.repo.jobs.cancel(busy.id, "Original acquisition was cancelled");
     await runtime.reconcile();
     await until(() => f.repo.jobs.getJob(busy.id)?.status === "cancelled");
     offset = 61_000;
@@ -1056,7 +1056,7 @@ test("feed acquisition refuses missing, wrong-media and client-shaped candidate 
       await expect(
         processAcquireJob(
           f.ctx,
-          f.repo.jobs.createJob({ type: "acquire", bookId: book.id, payload }),
+          f.repo.jobs.schedule({ type: "acquire", bookId: book.id, payload }),
         ),
       ).rejects.toThrow();
     expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);

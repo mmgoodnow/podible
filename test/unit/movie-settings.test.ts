@@ -42,7 +42,7 @@ test("movie maintenance does not require configuration when there are no native 
   const repo = testStores(db);
   repo.settings.ensureSettings();
   try {
-    const job = repo.jobs.createJob({ type: "movie_reconcile" });
+    const job = repo.jobs.schedule({ type: "movie_reconcile" });
     await tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings() }, job.id);
     expect(repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)?.status).toBe("done");
   } finally {

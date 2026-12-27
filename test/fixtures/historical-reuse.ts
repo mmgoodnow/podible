@@ -10,6 +10,16 @@ import type { forItemMatches, forQueueCrossSeed, forScheduleBookCopies } from ".
 
 // Data only for tests that open databases containing pre-engine operation
 // receipts. New admission and worker behavior are exercised through RPC.
+function pastReceipt(db: History["db"], kind: "torrent_reuse" | "torrent_reuse_feed", payload: unknown, key: string) {
+  // Represent an already completed row on an upgraded installation. Retired
+  // names are intentionally absent from the live service registry.
+  const now = Date.now();
+  return db.query<{id:number}, [string,string,string,string,string,number,number]>(`INSERT INTO operations
+    (id,kind,stage,status,input_json,created_at,dedupe_key,max_attempts,due_ms,updated_ms)
+    VALUES(?,?,'plan','done',?,?,?,3,?,?)
+    ON CONFLICT(dedupe_key) DO UPDATE SET dedupe_key=excluded.dedupe_key RETURNING receipt AS id`)
+    .get("historical:"+key,kind,JSON.stringify(payload),new Date(now).toISOString(),key,now,now)!;
+}
 type Legacy = CrossSeedReceipt & {jobId:number};
 type History = ReturnType<typeof forQueueCrossSeed>;
 function historical(receipt:CrossSeedReceipt):Legacy {
@@ -31,7 +41,7 @@ export function historicalSeed(repo:History, input:z.input<typeof crossSeedComma
       return historical(existing);
     }
     const offer=crossSeedOffer(repo.db,command);
-    const {id:jobId}=repo.createJob({type:"torrent_reuse",payload:{operationId},idempotencyKey:"torrent-reuse:"+operationId,maxAttempts:3});
+    const {id:jobId}=pastReceipt(repo.db,"torrent_reuse",{operationId},"torrent-reuse:"+operationId);
     const row:Legacy={command,commandHash:seedCommandHash(command),jobId,origin,inventoryRevision,
       offerKey:offer.key,advertisedHash:offer.infoHash ?? undefined,feedReleaseId:offer.inboxId,createdAt:new Date().toISOString()};
     repo.crossSeed.saveReceipt(row);
@@ -73,5 +83,5 @@ export function historicalItemFeed(repo:ReturnType<typeof forItemMatches>,servic
       offer.release.id,JSON.stringify({workId,offer}),new Date().toISOString()).id;
   });
   const payload={family,workId,releaseIds,...(itemIds.length && {itemIds})};
-  return repo.createJob({type:"torrent_reuse_feed",payload,idempotencyKey:"historical-feed:"+reuseDigest(payload),maxAttempts:3});
+  return pastReceipt(repo.db,"torrent_reuse_feed",payload,"historical-feed:"+reuseDigest(payload));
 }

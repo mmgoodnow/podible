@@ -37,7 +37,7 @@ function assertUnchanged(app: App, root: string, baseline: {
   expect(app.count("model")).toBe(0);
   expect(app.count("client-recheck")).toBe(0);
   expect(app.count("prefill")).toBe(0);
-  expect(app.sql("SELECT id FROM jobs WHERE type IN ('torrent_reuse', 'torrent_reuse_feed')")).toEqual([]);
+  expect(app.sql("SELECT id FROM operations WHERE kind IN ('torrent_reuse', 'torrent_reuse_feed')")).toEqual([]);
   const actions = effects(app);
   expect(actions).not.toContain("publish");
   expect(actions.filter(a => a === "reuse-add")).toHaveLength(subjects(root, "linked-add").length);

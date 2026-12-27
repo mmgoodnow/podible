@@ -124,7 +124,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
           { selections:[{parts:[0]}], confidence:1, reason:"New edition" },
         ] : [{ selections:[{ parts:[0] },{ parts:[1] }], confidence:1, reason:"Complete editions" }]),
           { selectedIndices:[0], confidence:1, reason:"Complete PDF" }]).provider };
-      repo.jobs.createJob({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:available(offers).flatMap(o => o.ids) } });
+      repo.jobs.schedule({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:available(offers).flatMap(o => o.ids) } });
       return { services, listings:offers.map(o=>o.offer), failed:offers[0]!.infoHash, alternate:offers[1]!.infoHash, items:["ebook:"+bookId],
         root:settings.libraryRoot, bytes:[offers[1]!.bytes] };
     }

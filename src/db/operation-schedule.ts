@@ -14,8 +14,8 @@ export function dueHint(db: Database, kinds: readonly string[], now: number) {
 export function operationSnapshot(db: Database, now: number) {
   if (!db.inTransaction) throw Error("Operation snapshot requires a transaction");
   return typedAll(db, dbSql.selectFrom("operations as o")
-    .leftJoin("job_executions as e", "e.run_id", "o.id")
-    .select(["o.id", "o.kind", "o.stage", "o.input_json", "o.status", "o.due_ms", "e.job_id", "e.owner_token"])
+    .select(["o.id", "o.kind", "o.stage", "o.input_json", "o.status", "o.due_ms", "o.receipt",
+      "o.book_id", "o.release_id", "o.max_attempts", "o.dedupe_key", "o.generation", "o.created_at"])
     .where("o.status", "in", live)
     .where(eb => eb.or([eb("o.status", "=", "running"), eb("o.due_ms", "<=", now)])));
 }

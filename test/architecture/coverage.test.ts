@@ -437,7 +437,7 @@ async function acquiredDisc(f:Host) {
   // A daemon view pointing back at the object is not an independent seed.
   const now = Date.now()+91*86400000;
   f.adapters.now = ()=>now;
-  const protectedJob = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  const protectedJob = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
   await until(f,services,()=>f.repo.jobs.getJobStatus(protectedJob.id)==="succeeded");
   expect(f.db.query("SELECT id FROM lifecycle_evictions").values()).toEqual([]);
   expect(active(f)).toEqual(itemIds);
@@ -473,7 +473,7 @@ for (const family of families) test(family+": reconcile interrupted disk cleanup
   expect(before.length).toBeGreaterThan(0);
   const journal = ()=>f.db.query<{id:string;result_json:string|null},[]>("SELECT id,result_json FROM lifecycle_evictions").all();
   const services = {retentionAdapters:f.adapters,tvRetentionAdapters:tv?.adapters,itemServices:acquired?.disc.services};
-  const job = f.repo.jobs.createJob({type:"retention_cleanup",maxAttempts:1});
+  const job = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
   const interrupted = (step:string)=>{ if (step==="file-unlinked") throw Error("Interrupted cleanup"); };
   f.adapters.afterCheckpoint = interrupted;
   if (tv) tv.adapters.afterCheckpoint = interrupted;
@@ -485,7 +485,7 @@ for (const family of families) test(family+": reconcile interrupted disk cleanup
   if (tv) delete tv.adapters.afterCheckpoint;
   await f.reopen();
   expect(journal()).toEqual(intent);
-  f.repo.jobs.retryJob(job.id);
+  f.repo.jobs.retry(job.id);
   await until(f,services,()=>f.repo.jobs.getJobStatus(job.id)==="succeeded");
   await f.reopen();
   expect(journal()).toEqual([{id:intent[0]!.id,result_json:expect.any(String)}]);

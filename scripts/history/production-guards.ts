@@ -23,6 +23,7 @@ function setup(text: string, catalog?: string) {
     if (/^create\s+(?:unique\s+)?(?:index|view)\s|^create trigger$|^(?:alter|drop)\s+(?:index|table|view|trigger)\s/i.test(part)) return true;
     if (/^create\s+(?:temp(?:orary)?\s+)?table\s/i.test(part)) return !/\bas\s+(?:with|select)\b/i.test(part);
     if (/^(?:begin(?:\s+(?:immediate|exclusive|deferred))?|end|commit|rollback)(?:\s+transaction)?$/i.test(part)) return true;
+    if (/^pragma\s+foreign_key_check$/i.test(part)) return true;
     if (/^pragma\s+(?:foreign_keys|busy_timeout|journal_mode|synchronous|temp_store|cache_size|wal_autocheckpoint|user_version|table_x?info|index_(?:list|info)|foreign_key_list)\b/i.test(part))
       return !/\b(?:select|insert|update|delete|with)\b/i.test(part);
     if (!/^select\b/i.test(part)) return false;
@@ -79,6 +80,24 @@ function structuralSql(files: Map<string, string>, checker: Checker) {
     if (ts.isPrefixUnaryExpression(expr) && ts.isNumericLiteral(expr.operand)) return expr.getText();
     if (ts.isAsExpression(expr) || ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)
         || ts.isSatisfiesExpression(expr)) return next(expr.expression);
+    // Upgrades reuse the same catalog DDL as a fresh installation. Recognize
+    // only these literal extractions and still check each extracted statement.
+    if (mode === "setup" && ts.isElementAccessExpression(expr) && ts.isCallExpression(expr.expression)) {
+      const call = expr.expression;
+      const access = call.expression;
+      if (ts.isPropertyAccessExpression(access) && access.name.text === "match" && call.arguments.length === 1) {
+        const source = await next(access.expression);
+        const index = expr.argumentExpression.getText();
+        const pattern = call.arguments[0]!.getText();
+        for (const [allowed, group] of [
+          [/-- Operation storage([\s\S]*?)-- End operation storage/, 1],
+          [/CREATE TRIGGER eviction_bindings[\s\S]*?(?=CREATE TRIGGER eviction_resource_delete)/, 0],
+        ] as const) {
+          if (source !== undefined && pattern === String(allowed) && index === String(group))
+            return source.match(allowed)?.[group];
+        }
+      }
+    }
     if (ts.isTemplateExpression(expr)) {
       let value = expr.head.text;
       for (const span of expr.templateSpans) {

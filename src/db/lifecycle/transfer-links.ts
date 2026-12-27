@@ -80,7 +80,7 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string,
     AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id
       AND (s.operation_id IS NOT ${operation} OR s.acquisition_id IS NOT NULL OR s.registration_no IS NOT ${torrent}))
     AND (${Number(!!reuse)}=0 OR (
-      (EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_reuse_operations o ON o.job_id=j.id
+      (EXISTS (SELECT 1 FROM operation_receipts j JOIN lifecycle_reuse_operations o ON o.job_id=j.id
         WHERE o.operation_id=${operation} AND j.id=${reuse?.jobId ?? null} AND j.type='torrent_reuse' AND j.acquisition_id IS NULL)
         OR EXISTS (SELECT 1 FROM lifecycle_reuse_operations o JOIN operations a ON a.id='reuse:' || o.operation_id
           WHERE o.operation_id=${operation} AND o.job_id IS NULL AND a.kind='reuse'

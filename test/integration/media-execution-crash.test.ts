@@ -69,7 +69,7 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
       })
     );
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const acquire = repo.jobs.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
+    const acquire = repo.jobs.schedule({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
     const launch = (stop: string) =>
       Bun.spawn([process.execPath, "run", "test/fixtures/media-execution-process.ts", root, stop], {
         cwd: path.resolve(import.meta.dir, "../.."),
@@ -92,7 +92,7 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
           const asset = repo.assets.listAssetsByBook(book.id)[0]!;
           expect(repo.assets.producerForAsset(asset.id)).toBe(acquire.id);
         }
-        repo.jobs.markJobCancelled(acquire.id, "User cancelled");
+        repo.jobs.cancel(acquire.id, "User cancelled");
         await writeFile(`${root}/resume`, "yes");
         first.kill("SIGCONT");
         const exit = await Promise.race([first.exited, Bun.sleep(5_000).then(() => -1)]);
@@ -106,7 +106,7 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
           expect(bookTorrentClient.adds).toHaveLength(0);
         }
         if (mode === "cancel") return;
-        repo.jobs.retryJob(acquire.id);
+        repo.jobs.retry(acquire.id);
       }
       // Takeover boundaries suspend the first worker at the checkpoint itself.
       if (mode !== "takeover") first.kill("SIGKILL");

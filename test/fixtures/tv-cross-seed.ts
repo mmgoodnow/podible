@@ -16,10 +16,10 @@ export function seedTvCrossSeed(repo: TestStores, targetId: number, title: strin
     provider: "Fixture Indexer", url: "https://private.invalid/download",
   }]).copies[0]!.id;
   const command = crossSeedCommandSchema.parse({ operationId, selectionCopyId, scope });
-  const job = repo.jobs.createJob({ type: "torrent_reuse" });
+  const createdAt = new Date().toISOString();
   const ref = { clientId: "transmission:fixture", nativeId: infoHash };
   const location = { rootId: "tv", relativePath: "private-path" };
-  const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at };
+  const receipt = { command, commandHash: crossSeedCommandHash(command), createdAt };
   repo.crossSeed.saveReceipt(receipt);
   const record = repo.reuse.reserveReuseTorrent(ref, location, "selected-copy", scope, operationId);
   let planId: string | undefined;
@@ -38,7 +38,7 @@ export function seedTvCrossSeed(repo: TestStores, targetId: number, title: strin
     planId = plan.id;
   }
   repo.crossSeed.recordOutcome(receipt, {
-    kind: "seeding", at: job.created_at, torrentId: record.id, reusedBytes: 42, infoHash, planId, reason: "private diagnostic",
+    kind: "seeding", at: createdAt, torrentId: record.id, reusedBytes: 42, infoHash, planId, reason: "private diagnostic",
   }, fileIds);
   return { operationId, infoHash, torrentId: record.id, transferId: record.transfer_id };
 }

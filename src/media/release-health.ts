@@ -1,6 +1,6 @@
 import { accepts } from "@podible/engine/values/preference";
 import type { IdentityStore } from "../db/identity-store";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { SettingsStore } from "../db/settings-store";
 import type { MovieRepo } from "../movies/repo";
 import type { RetentionRepo } from "./retention-repo";
@@ -186,7 +186,7 @@ export class ReleaseHealthRepo {
 }
 
 /** The caller supplies the authenticated actor, never an actor ID from RPC parameters. */
-type NukeReportStore = Pick<JobStore, "transaction" | "admit"> & Pick<SettingsStore, "getJsonState" | "setJsonState"> & {
+type NukeReportStore = Pick<LibraryStore, "transaction" | "admit"> & Pick<SettingsStore, "getJsonState" | "setJsonState"> & {
   readonly identity: Pick<IdentityStore, "getUserById">;
   readonly releaseHealth: Pick<ReleaseHealthRepo, "recordConfirmedNuke" | "activeMovieTargets">;
   readonly movies: Pick<MovieRepo, "activeRequestCount" | "event">;

@@ -12,7 +12,7 @@ import type { ModelProvider } from "@openai/agents-core";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { bookFormats, libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import type { BookFeedMatcher } from "../../library/feed-matcher";
 import type { MovieFeedMatcher } from "../../movies/agents";
 import type { TvFeedMatcher } from "../../tv/feed";
@@ -32,13 +32,13 @@ import { backfillLedger } from "../../media/backfill-ledger";
 import { advanceBackfill, type Discovery, type Search } from "../backfill-operation";
 import { syncIndexerFeeds, type FeedInventory, type Poll } from "../indexer-feeds";
 import { bind, methods, provider } from "../binding";
-import type { JobResult, Turn } from "../turn";
+import type { ServiceResult, Turn } from "../turn";
 
-function reuseCommands(db: Database, jobs: JobStore) {
-  const guard = jobs.writeFence(db);
+function reuseCommands(db: Database, repository: LibraryStore) {
+  const guard = repository.writeFence(db);
   return {
     ...methods(settings(db, guard), "getJsonState", "setJsonState"),
-    catalog: methods(catalog(db, jobs), "listAllBooks", "getBookRow"),
+    catalog: methods(catalog(db, repository), "listAllBooks", "getBookRow"),
     movies: methods(movies(db, guard), "targets", "target", "movie"),
     tv: methods(tv(db, guard), "targets", "target", "entry", "activeEpisodes"),
     releaseInbox: methods(releaseInbox(db, guard), "ensureFeed", "entries", "retainedHighWater",
@@ -68,8 +68,8 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 type SyncTurn = Turn<"indexer_feed_sync">;
 type Page<T> = (offset: number, limit: number) => Promise<{results: T[]; count: number; total: number | null}>;
 
-function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: SyncTurn) {
-  const guard = jobs.writeFence(db);
+function pollScope(db: Database, repository: LibraryStore, providers: Providers, turn: SyncTurn) {
+  const guard = repository.writeFence(db);
   const inbox = releaseInbox(db, guard);
   const current = () => {
     const { prowlarr, torznab } = providers.getSettings();
@@ -81,7 +81,7 @@ function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: Syn
     if (configuration !== current()) throw new Error("Indexer configuration changed; start a new feed sync");
   }
   const inventory = {
-    catalog: { hasBooks: () => catalog(db, jobs).hasBooks() },
+    catalog: { hasBooks: () => catalog(db, repository).hasBooks() },
     movies: { hasTargets: () => movies(db, guard).hasTargets() },
     tv: { hasTargets: () => tv(db, guard).hasTargets() },
   };
@@ -143,7 +143,7 @@ function pollScope(db: Database, jobs: JobStore, providers: Providers, turn: Syn
     };
   }
 
-  return {db, guard, turn, active, inventory, providers, poll, jobs, inbox};
+  return {db, guard, turn, active, inventory, providers, poll, repository, inbox};
 }
 
 type Scope = ReturnType<typeof pollScope>;
@@ -161,7 +161,7 @@ export function indexerSources(registration: FamilyRegistration<"book" | "movie"
       if (providers.indexerFeedMediaSources) return true;
       return providers.indexerFeedSources ? media === "movie" : registration.active(inventory);
     },
-    async discover({db, providers, jobs, inbox, poll}) {
+    async discover({db, providers, repository, inbox, poll}) {
       const {sources, failure} = providers.indexerFeedMediaSources
         ? {sources: await providers.indexerFeedMediaSources(media), failure: null}
         : providers.indexerFeedSources ? {sources: await providers.indexerFeedSources(), failure: null}
@@ -176,7 +176,7 @@ export function indexerSources(registration: FamilyRegistration<"book" | "movie"
             pagination: indexer.supportsPagination, key: feedReleaseKey,
             page: (offset, limit) => gateway.page(indexer, media, offset, limit),
             retain(rows, now) {
-              acceptFeed(db,jobs,id,media,inbox.ingest(id,rows,now));
+              acceptFeed(db,repository,id,media,inbox.ingest(id,rows,now));
             },
           });
         },
@@ -225,9 +225,9 @@ function query(source: ReuseCommands, target: Target) {
 function backfill(db: Database, source: ReuseCommands, providers: Providers, turn: Turn<"torrent_reuse_backfill">): {
   dependencies: Parameters<typeof advanceBackfill>[0]; input: Parameters<typeof advanceBackfill>[1];
 } {
-  const {requestId} = z.strictObject({ requestId: z.string().uuid() }).parse(JSON.parse(turn.job.payload_json!));
+  const {requestId} = z.strictObject({ requestId: z.string().uuid() }).parse(JSON.parse(turn.input_json!));
   const store = { getJsonState: source.getJsonState, setJsonState: source.setJsonState, transaction: turn.transaction };
-  const ledger = backfillLedger({ ...store, active: turn.active }, requestId, turn.job.id);
+  const ledger = backfillLedger({ ...store, active: turn.active }, requestId, turn.receipt);
   const {active} = ledger;
   const eligible = (scope: Target["scope"]) => activeItems(db,scope).length > 0;
   const origin = turn.stage === "inventory" ? "backfill-history" : "backfill-search";
@@ -325,17 +325,17 @@ function backfill(db: Database, source: ReuseCommands, providers: Providers, tur
   }};
 }
 
-export function deliverFeed(dependencies: { deliver(): boolean }, stage: string): JobResult {
+export function deliverFeed(dependencies: { deliver(): boolean }, stage: string): ServiceResult {
   return dependencies.deliver() ? { to: "waiting", stage, deadline: Date.now() + 1000 } : "done";
 }
 
 function feedBinding<K extends "book_feed_match" | "movie_feed_match" | "tv_feed_match">(db: Database, kind: K) {
-  return bind(kind, deliverFeed, (turn, jobs) => {
-    const { releaseIds } = feedBatch.parse(JSON.parse(turn.job.payload_json ?? "{}"));
+  return bind(kind, deliverFeed, (turn, repository) => {
+    const { releaseIds } = feedBatch.parse(JSON.parse(turn.input_json ?? "{}"));
     return {
       input: turn.stage,
       dependencies: { deliver: () => turn.transaction(() => {
-        return routeFeed(db, jobs, registrationFor, turn.job.id, releaseIds);
+        return routeFeed(db, repository, registrationFor, turn.receipt, releaseIds);
       }) },
     };
   });
@@ -348,8 +348,8 @@ export function discoveryBindings(db: Database, providers: Providers, feeds: Fee
     feedBinding(db, "book_feed_match"),
     feedBinding(db, "movie_feed_match"),
     feedBinding(db, "tv_feed_match"),
-    bind("indexer_feed_sync", syncIndexerFeeds, (turn, jobs) => {
-      const scope = pollScope(db, jobs, providers, turn);
+    bind("indexer_feed_sync", syncIndexerFeeds, (turn, repository) => {
+      const scope = pollScope(db, repository, providers, turn);
       const wanted = wantedFormats(db);
       const enabled = feeds.filter(feed => feed.enabled(scope));
       const priority = (feed: FeedSlot) => !feed.media || !wanted.has(feed.media) ? 0 : feed.media === "tv" ? 2 : 1;
@@ -357,6 +357,6 @@ export function discoveryBindings(db: Database, providers: Providers, feeds: Fee
       const inventories = enabled.map(feed => provider(scope, () => feed.discover(scope)));
       return {dependencies: {inventories, live: enabled.some(priority)}, input: undefined};
     }),
-    bind("torrent_reuse_backfill", advanceBackfill, (turn, jobs) => backfill(db, reuseCommands(db, jobs), providers, turn)),
+    bind("torrent_reuse_backfill", advanceBackfill, (turn, repository) => backfill(db, reuseCommands(db, repository), providers, turn)),
   ] as const;
 }

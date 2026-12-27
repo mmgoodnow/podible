@@ -60,7 +60,7 @@ def main():
         run(folder, JOBLESS)
         schedule = "attempts.start({id,reason,createdAt:at,itemIds,authority,requiredRequest});"
         mutate(folder, "src/db/lifecycle/admission.ts", schedule,
-               'try { db.run("INSERT INTO jobs DEFAULT VALUES"); } catch (e) { console.error(e); throw e; }' + schedule,
+               'try { db.run("INSERT INTO operations(kind) VALUES (\'movie_acquire\')"); } catch (e) { console.error(e); throw e; }' + schedule,
                JOBLESS, "This movie must be acquired without a job")
         print("Blocked reintroducing an acquisition job", flush=True)
         run(folder, MOVIE)

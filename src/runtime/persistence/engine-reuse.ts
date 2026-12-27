@@ -8,7 +8,7 @@ import { immediateTransaction } from "../../db-transaction";
 import { seedCommandHash, type SeedReceipt, type OptimisticRegistration } from "../../media/cross-seed-state";
 import { reserveReuseTorrent } from "../../media/reuse-registration";
 import { crossSeed, releaseHealth, transfers } from "./transfers";
-import { operations } from "./jobs";
+import { operations } from "./operations";
 import { readActive } from "./engine-request";
 import type { ReleaseOffer } from "../../media/release-offer";
 import type { CrossSeedCommand } from "../../media/cross-seed-state";

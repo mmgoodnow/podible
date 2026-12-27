@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { RegistrationCache } from "../../db/registration-cache";
 import { TorrentRecordsRepo } from "../../db/torrent-records";
 import { CrossSeedRepo } from "../../media/cross-seed-state";
@@ -32,13 +32,13 @@ export function releaseInbox(db: Database, beforeWrite?: () => void) {
   return new ReleaseInboxRepo(db, beforeWrite);
 }
 
-export function transferMetrics(db: Database, jobs: JobStore) {
+export function transferMetrics(db: Database, jobs: LibraryStore) {
   const guard = jobs.writeFence(db);
   const config = settings(db, guard);
   return new TransferMetricsRepo(db, guard, jobs.getJob.bind(jobs), () => config.readSettings()?.prowlarr.url ?? null);
 }
 
-export function registrationCache(db: Database, jobs: JobStore) {
+export function registrationCache(db: Database, jobs: LibraryStore) {
   const guard = jobs.writeFence(db);
   return new RegistrationCache(db, guard, registrationPolicy({
     trackerAnnounces: trackerAnnounces(db, guard),
@@ -46,7 +46,7 @@ export function registrationCache(db: Database, jobs: JobStore) {
   }));
 }
 
-export function reuse(db: Database, jobs: JobStore) {
+export function reuse(db: Database, jobs: LibraryStore) {
   const guard = jobs.writeFence(db);
   const records = transfers(db, guard);
   return {

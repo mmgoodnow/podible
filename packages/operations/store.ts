@@ -61,7 +61,7 @@ export interface OperationRows {
 
 export interface OperationPolicy {
   checkStage(id: string, kind: string, stage: string): void;
-  isIndependent(row: Pick<Operation, "id">): boolean;
+  isIndependent(row: Pick<Operation, "kind">): boolean;
   encodeState(state: Json): string;
   manualRetryState?(row: Operation): Json | undefined;
   LostLease: new (message: string) => Error;

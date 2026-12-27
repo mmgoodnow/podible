@@ -1,3 +1,4 @@
+import { operationReceipts } from "@podible/database";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { sourceOrigin, SourceStore } from "./contributions";
 import { ReleaseStore } from "./releases";
@@ -191,7 +192,7 @@ export class AttemptStore {
       JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
       WHERE r.id=${request}
         AND NOT EXISTS (
-          SELECT 1 FROM lifecycle_contributions c JOIN jobs writer ON writer.id=c.job_id
+          SELECT 1 FROM lifecycle_contributions c JOIN operation_receipts writer ON writer.id=c.job_id
           WHERE c.acquisition_id=a.id AND c.release_id=a.id AND c.purpose<>'history' AND writer.acquisition_id<>a.id
         )`).map(row => this.reservation(row.id));
   }
@@ -308,7 +309,7 @@ export class AttemptStore {
       if (!row || this.authority(row.id)==="unknown") throw Error("Missing release writer");
       owner = row.id;
     } else {
-      const row = typedGet(this.db, dbSql.selectFrom("jobs as j")
+      const row = typedGet(this.db, dbSql.selectFrom(operationReceipts.as("j"))
         .innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")
         .innerJoin("lifecycle_acquisition_items as m", "m.acquisition_id", "a.id")
         .select("a.id").where("m.reserved", "=", 1)

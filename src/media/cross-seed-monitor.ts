@@ -1,4 +1,4 @@
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { TorrentRecordsRepo } from "../db/torrent-records";
 import type { CrossSeedRepo } from "./cross-seed-state";
@@ -26,7 +26,7 @@ type SeedCheck = {
   receipt(): { jobId?: number; running?: boolean; source: { scope: CrossSeedScope } | { transferId: string } | { rootId:RootId } } | null;
   registrationFiles: ItemJobs["registrationFiles"];
   reuseTorrent(ref: { clientId: string; nativeId: string }): ReturnType<TorrentRecordsRepo["get"]>;
-  getJobStatus: JobStore["getJobStatus"];
+  getJobStatus: LibraryStore["getJobStatus"];
   releaseHealth: Parameters<typeof seedBlocked>[0]["releaseHealth"];
   roots: Parameters<typeof validateSeedLayout>[0]["getSettings"];
   itemDownloads?: string;

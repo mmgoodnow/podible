@@ -6,10 +6,10 @@ import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { openDatabase } from "../../src/db";
 import { crossSeedCommandSchema, seedCommandHash } from "../../src/media/cross-seed-state";
 import { metricsId } from "../../src/db/operations";
-import { metricsWork } from "../../src/db/operation-jobs";
+import { metricsWork } from "../../src/db/service-operations";
 import { claimObservation, createWorkerAdmission } from "../../src/worker/operation-admission";
 import { enqueueReuse } from "../../src/runtime/persistence/engine-reuse";
-import { operations } from "../../src/runtime/persistence/jobs";
+import { operations } from "../../src/runtime/persistence/operations";
 import { testStores } from "../fixtures/stores";
 import { fixtureMovie } from "../fixtures/movie-services";
 
@@ -42,7 +42,7 @@ test("acquisition and reuse claims exclude each other on the same target across 
     if (!("work" in next)) throw Error("Missing lifecycle grant");
     expect(next.work.kind).toBe(first === "acquisition" ? "reuse" : "acquisition");
     next.release();
-    expect(db.query("SELECT id FROM jobs").values()).toEqual([]);
+    expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('jobs','job_executions','job_commands')").values()).toEqual([]);
   }
 });
 
@@ -56,7 +56,7 @@ test("exclusive background and lifecycle work exclude one another across connect
     const { targetId, requestId } = repo.movies.request(viewer.id, fixtureMovie, defaultVideoQualityPolicy);
     const enqueue = {
       lifecycle: () => repo.jobs.admit({ kind: "movie", targetId, requestId, reason: "initial" }),
-      exclusive: () => repo.jobs.createJob({ type: "tv_reconcile" }),
+      exclusive: () => repo.jobs.schedule({ type: "tv_reconcile" }),
     };
     const a = createWorkerAdmission(db, repo.jobs.familyIdentities, new Set());
     const b = createWorkerAdmission(other, repo.jobs.familyIdentities, new Set());
@@ -78,9 +78,9 @@ test("an exclusive worker prevents a second connection claiming the observation 
   using db = openDatabase(join(root.path, "library.db"));
   using other = openDatabase(db.filename);
   const repo = testStores(db);
-  repo.jobs.createJob({ type: "tv_reconcile" });
+  repo.jobs.schedule({ type: "tv_reconcile" });
   const owner = createWorkerAdmission(db, repo.jobs.familyIdentities, new Set())()!;
-  expect("jobId" in owner && owner.exclusive).toBe(true);
+  expect("receipt" in owner && owner.exclusive).toBe(true);
   operations(other).enqueue(metricsId, metricsWork.kind, "observe", { v: 1 });
   const locks = new Set<string>();
   expect(claimObservation(other, locks)).toBeNull();
@@ -100,7 +100,7 @@ test("an idle poll needs no SQLite writer lock", () => {
   using other = openDatabase(db.filename);
   const repo = testStores(db);
   const poll = createWorkerAdmission(other, repo.jobs.familyIdentities, new Set());
-  repo.jobs.createJob({ type: "tv_reconcile", nextRunAt: new Date(Date.now() + 60_000).toISOString() });
+  repo.jobs.schedule({ type: "tv_reconcile", nextRunAt: new Date(Date.now() + 60_000).toISOString() });
   other.exec("PRAGMA busy_timeout=0");
   db.transaction(() => expect(poll()).toBeNull()).immediate();
 });

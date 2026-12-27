@@ -348,7 +348,7 @@ describe("chapter analysis", () => {
           },
         ],
       });
-      const job = repo.jobs.createJob({
+      const job = repo.jobs.schedule({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id },
@@ -403,7 +403,7 @@ describe("chapter analysis", () => {
         manifestationId: manifestation.id,
         files: [{ path: audioPath, size: 16, start: 0, end: 15, durationMs: 31 * 60_000, title: "Audio" }],
       });
-      const job = repo.jobs.createJob({
+      const job = repo.jobs.schedule({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id },
@@ -491,7 +491,7 @@ describe("chapter analysis", () => {
         fingerprint,
         error: "old failure",
       });
-      const job = repo.jobs.createJob({
+      const job = repo.jobs.schedule({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id },
@@ -589,7 +589,7 @@ describe("chapter analysis", () => {
         files: [{ path: epubPath, size: 100, start: 0, end: 99, durationMs: 0, title: "EPUB" }],
       });
 
-      const job = repo.jobs.createJob({
+      const job = repo.jobs.schedule({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: audioManifestation.id, ebookAssetId: ebookAsset.id },
@@ -668,7 +668,7 @@ describe("chapter analysis", () => {
         files: [{ path: epubPath, size: 100, start: 0, end: 99, durationMs: 0, title: "EPUB" }],
       });
 
-      const job = repo.jobs.createJob({
+      const job = repo.jobs.schedule({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: audioManifestation.id, ebookAssetId: ebookAsset.id },
@@ -763,7 +763,7 @@ describe("chapter analysis", () => {
         files: [{ path: audioPath, size: 16, start: 0, end: 15, durationMs: 90_000, title: "Audio" }],
       });
 
-      const job = repo.jobs.createJob({
+      const job = repo.jobs.schedule({
         type: "chapter_analysis",
         bookId: book.id,
         payload: { manifestationId: manifestation.id }, // no ebookAssetId

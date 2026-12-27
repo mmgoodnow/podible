@@ -7,7 +7,7 @@ import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
 import { admitOnce, AttemptStore, LifecycleStore, type Owner, type Receipt } from "@podible/lifecycle/store";
 import { scheduleAcquisition } from "./acquisition-schedule";
 import { admissionEvidence, type AdmissionInput, type Coverage } from "./admission-evidence";
-import { reservedAcquisitions } from "./job-links";
+import { reservedAcquisitions } from "./reservations";
 
 export type { VideoInput } from "./admission-evidence";
 export type AdmissionCommand = AdmissionInput & {commandId?:string; signal?:true};

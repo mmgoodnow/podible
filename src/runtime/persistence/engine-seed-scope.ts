@@ -3,7 +3,7 @@ import { sql, typedAll } from "@podible/database";
 import { reuseDigest } from "@podible/application/reuse-digest";
 import type { CrossSeedScope, SeedCommand } from "../../media/cross-seed-state";
 import { scopes } from "./engine-feed-targets";
-import { itemJobs, startJobs } from "./jobs";
+import { itemJobs, openLibraryStore } from "./operations";
 
 export function seedClaims(db: Database, {media,targetId}: CrossSeedScope) {
   const rows=typedAll(db,sql<{work:string}>`
@@ -17,7 +17,7 @@ export function seedClaims(db: Database, {media,targetId}: CrossSeedScope) {
 export function scopeItems(db: Database, command: SeedCommand): string[] {
   if ("grant" in command) {
     const {requestId,userId,workId,family,version,revision}=command.grant;
-    const jobs=itemJobs(db,startJobs(db));
+    const jobs=itemJobs(db,openLibraryStore(db));
     try {
       const scope=jobs.seedScope(requestId,userId);
       if (scope.workId!==workId || jobs.family(workId)!==family || reuseDigest(scope)!==revision ||
@@ -39,7 +39,7 @@ export function activeItems(db:Database, scope:CrossSeedScope) {
 }
 
 export function registeredGrant(db:Database, requestId:string, userId:number) {
-  const jobs=itemJobs(db,startJobs(db));
+  const jobs=itemJobs(db,openLibraryStore(db));
   const scope=jobs.seedScope(requestId,userId);
   const {workId}=scope;
   return {requestId,userId,workId,family:jobs.family(workId),version:scope.items[0]!.active!,revision:reuseDigest(scope)};

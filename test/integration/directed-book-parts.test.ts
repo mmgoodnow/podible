@@ -45,13 +45,13 @@ function directed(media: "audio" | "ebook", count: number) {
       else {
         const release = f.repo.bookReleases.create({ bookId, mediaType: media, title: "Wrong book",
           provider: "fixture", url: "https://fixture.invalid/wrong", infoHash: "a".repeat(40), status: "imported" });
-        const report = f.repo.jobs.createJob({ type: "import", bookId, releaseId: release.id,
+        const report = f.repo.jobs.schedule({ type: "import", bookId, releaseId: release.id,
           payload: { userReportedIssue: true, rejectedSourcePaths: [] } });
         expect(await tick()).toBe(true);
         expect(JSON.parse(f.repo.jobs.listJobsByType("acquire")[0]!.payload_json!).repairReviewJobId).toBe(report.id);
       }
       const [job] = f.repo.jobs.listJobsByType("acquire");
-      f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job!.id]);
+      f.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [job!.id]);
       expect(await tick()).toBe(true);
       expect(f.client.adds).toEqual(f.hashes.slice(0, count));
       return job!.id;
@@ -102,7 +102,7 @@ for (const media of ["audio", "ebook"] as const) {
       expect(f.db.run("DELETE FROM lifecycle_contributions WHERE job_id=?", [owner]).changes).toBe(1);
     f.reopen();
     if (scenario === "intact") {
-      expect(f.repo.jobs.retryJob(owner).status).toBe("queued");
+      expect(f.repo.jobs.retry(owner).status).toBe("queued");
       expect(await d.tick()).toBe(true);
       expect(d.visible()).toBe(candidate);
       expect(f.repo.assets.findAssetByProducer(owner)?.id).toBe(asset.id);
@@ -110,7 +110,7 @@ for (const media of ["audio", "ebook"] as const) {
       if (media === "audio")
         await expect(finalizeAudioEdition(forFinalizeAudioEdition(f.repo), owner, candidate)).rejects.toThrow("ordered parts");
       else {
-        expect(f.repo.jobs.retryJob(owner).status).toBe("queued");
+        expect(f.repo.jobs.retry(owner).status).toBe("queued");
         await d.tick();
         expect(f.repo.assets.getManifestationWithContainers(candidate)).toBeNull();
       }
@@ -132,7 +132,7 @@ for (const media of ["audio", "ebook"] as const) {
     expect(d.visible()).toBeUndefined();
     f.complete(1);
     if (scenario === "cancel") {
-      f.repo.jobs.markJobCancelled(owner);
+      f.repo.jobs.cancel(owner);
       f.reopen();
       expect(f.repo.jobs.getJobStatus(owner)).toBe("cancelled");
       expect(f.signal(1)).toBe(0);
@@ -161,7 +161,7 @@ for (const media of ["audio", "ebook"] as const) {
     expect(d.visible()).toBeUndefined();
     const second = f.repo.assets.findAssetByProducer(owner, 1);
     expect(Boolean(second)).toBe(scenario === "promotion");
-    expect(f.repo.jobs.retryJob(owner).status).toBe("queued");
+    expect(f.repo.jobs.retry(owner).status).toBe("queued");
     expect(await d.tick()).toBe(true);
     expect(f.repo.jobs.getJobStatus(owner)).toBe("succeeded");
     expect(d.visible()).toBe(candidate);

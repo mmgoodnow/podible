@@ -68,7 +68,7 @@ test("raw video jobs cannot bypass admission", () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
   for (const type of ["movie_acquire", "tv_acquire"] as const)
-    expect(() => repo.jobs.createJob({ type, payload: { acquisitionId: 1 } })).toThrow("require admission");
+    expect(() => repo.jobs.schedule({ type, payload: { acquisitionId: 1 } })).toThrow("require admission");
   expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
   expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
 });
@@ -102,7 +102,7 @@ test("admission and withdrawal use live shared attempts without old history view
   expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_acquisitions','tv_acquisitions')").all()).toEqual([]);
   const first = queueMovieAcquisition(forMovieAdmission(repo),movie.targetId,"initial").acquisition;
   expect(queueMovieAcquisition(forMovieAdmission(repo),movie.targetId,"initial")).toMatchObject({shared:true,acquisition:{id:first.id}});
-  repo.jobs.markJobCancelled(first.job_id!);
+  repo.jobs.cancel(first.job_id!);
   const next = queueMovieAcquisition(forMovieAdmission(repo),movie.targetId,"recovery").acquisition;
   expect(next.id).not.toBe(first.id);
   const pack = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds }).primary!).acquisition;

@@ -314,7 +314,7 @@ type IssuePorts = Lookup & {
   manifestation(): Destination | null;
   releases(): { id: number; mediaType: MediaType; status: string }[];
   assets(): Pick<AssetRow, "id" | "mime" | "source_release_id" | "manifestation_id">[];
-  enqueueReview(releaseId: number, assetIds: number[]): { jobId: number; rejectedSourcePathsCount: number };
+  repair(releaseId: number, assetIds: number[]): { jobId: number; rejectedSourcePathsCount: number };
 };
 
 export function reportImportIssue(d: IssuePorts, input: IssueInput) {
@@ -334,16 +334,18 @@ export function reportImportIssue(d: IssuePorts, input: IssueInput) {
     const ebook = asset.mime === "application/epub+zip" || asset.mime === "application/pdf";
     return mediaType === "ebook" ? ebook : !ebook;
   });
-  const source = assets[0]?.source_release_id;
+  const source = assets.find(a => manifestationId === undefined || a.manifestation_id === manifestationId)?.source_release_id;
   const release = releaseId !== undefined
     ? releases.find(row => row.id === releaseId)
-    : releases.find(row => row.id === source) ?? releases.find(row => row.status === "imported") ?? releases[0];
+    : releases.find(row => row.id === source);
   if (!release) {
     throw new ApplicationError(-32000, "Release not found for media", { error: "not_found", bookId, mediaType, releaseId });
   }
   const ids = assets.filter(asset => asset.source_release_id === release.id &&
     (manifestationId === undefined || asset.manifestation_id === manifestationId)).map(asset => asset.id);
-  const review = d.enqueueReview(release.id, ids);
+  if (!ids.length || release.status !== "imported")
+    throw new ApplicationError(-32000, "Release is not in the selected edition", { error: "not_found" });
+  const review = d.repair(release.id, ids);
   return {
     action: "wrong_file_review_queued" as const,
     jobId: review.jobId,

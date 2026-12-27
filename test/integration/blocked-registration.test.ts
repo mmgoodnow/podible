@@ -113,7 +113,7 @@ test("TV binds a blocked pack after a lost add before resuming selection", async
     return search(...args);
   };
   calls.length = 0;
-  f.repo.jobs.retryJob(job.id);
+  f.repo.jobs.retry(job.id);
   await run();
   expect(calls).toEqual(["search", "select"]);
   expect(f.repo.tv.torrent(services.client.id, cache.infoHash)).not.toBeNull();
@@ -133,7 +133,7 @@ test("an unbatched TV add retries interrupted settlement only until absence is c
   f.db.run(`CREATE TEMP TRIGGER interrupt_settlement BEFORE UPDATE OF stage ON operations
     WHEN OLD.stage='register' AND NEW.stage='acquire'
     BEGIN SELECT RAISE(ABORT, 'Interrupted settlement'); END`);
-  f.repo.jobs.retryJob(job.id);
+  f.repo.jobs.retry(job.id);
   await expect(run()).rejects.toThrow("Interrupted settlement");
   f.db.run("DROP TRIGGER interrupt_settlement");
   expect(checks).toBe(1);
@@ -141,11 +141,11 @@ test("an unbatched TV add retries interrupted settlement only until absence is c
   expect(f.db.query("SELECT count(*) FROM lifecycle_events WHERE event='candidate-rejected'").values()).toEqual([[0]]);
   const search = services.search;
   services.search = async () => { throw new Error("Lost replacement search"); };
-  f.repo.jobs.retryJob(job.id);
+  f.repo.jobs.retry(job.id);
   await expect(run()).rejects.toThrow("Lost replacement search");
   expect(checks).toBe(2);
   services.search = search;
-  f.repo.jobs.retryJob(job.id);
+  f.repo.jobs.retry(job.id);
   await run();
   expect(adds).toBe(1);
   expect(checks).toBe(2);

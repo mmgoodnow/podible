@@ -34,7 +34,7 @@ test("A wanted release on page one reaches a new owner before a later page fails
     },
   });
   const sync = () => {
-    repo.jobs.createJob({ type: "indexer_feed_sync" });
+    repo.jobs.schedule({ type: "indexer_feed_sync" });
     return tick();
   };
   expect(await sync()).toBe(true);
@@ -84,7 +84,7 @@ test("Live polling shares an indexer cooldown across formats while another endpo
         : new Response("<rss><channel><title>Empty</title></channel></rss>");
     }),
   });
-  f.repo.jobs.createJob({ type: "indexer_feed_sync" });
+  f.repo.jobs.schedule({ type: "indexer_feed_sync" });
   expect(await tick()).toBe(true);
   expect(attempts.filter(path => path === "/1/api")).toHaveLength(1);
   for (const format of ["movie", "tv", "audio", "ebook"] as const) {
@@ -112,7 +112,7 @@ test("A scoped performance without a supported owner cannot broaden the base rec
       },
     },
   });
-  repo.jobs.createJob({ type:"indexer_feed_sync" });
+  repo.jobs.schedule({ type:"indexer_feed_sync" });
   expect(await tick()).toBe(true);
   expect(await tick()).toBe(true);
   const item = "audio:" + id;

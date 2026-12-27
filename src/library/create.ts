@@ -1,5 +1,5 @@
 import type { BookCatalog } from "./book-catalog";
-import type { JobStore } from "../db/job-store";
+import type { LibraryStore } from "../db/library-store";
 import type { TestRequests } from "../media/test-requests";
 import { bindHydration, type HydrationSource } from "./hydration-source";
 
@@ -8,7 +8,7 @@ import { resolveOpenLibraryCandidate } from "./openlibrary";
 import { admitBookFormats } from "./service";
 
 export async function createOrReuseBookFromOpenLibrary(
-  repo: HydrationSource & Pick<JobStore, "transaction" | "admit"> & {
+  repo: HydrationSource & Pick<LibraryStore, "transaction" | "admit"> & {
     testRequests: Pick<TestRequests, "mark" | "adopt">;
     catalog: Pick<BookCatalog, "findBookByOpenLibraryKey" | "findBookByTitleAuthor" | "recordRequest" | "createBook" | "getBook">;
   },

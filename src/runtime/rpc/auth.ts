@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { JobStore } from "../../db/job-store";
+import type { LibraryStore } from "../../db/library-store";
 import { identity as accounts, settings } from "../persistence/accounts";
 import { defaultSettings } from "@podible/application/settings";
 import { beginAppLogin, describeMethods, exchangeCode, logout } from "../../application/auth";
@@ -13,7 +13,7 @@ export function profileFields(row: ProfileFields): ProfileFields {
   return { user_id, provider, username, display_name, thumb_url, is_admin, kind, expires_at };
 }
 
-export function bindings(db: Database, jobs: JobStore, methods: Parameters<typeof describeMethods>[0]["methods"]) {
+export function bindings(db: Database, jobs: LibraryStore, methods: Parameters<typeof describeMethods>[0]["methods"]) {
   const identity = accounts(db, jobs.writeFence(db));
   const config = settings(db);
   const { routes } = authRouter;
