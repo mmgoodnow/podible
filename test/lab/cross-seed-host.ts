@@ -1,3 +1,4 @@
+import { historicalSeed } from "../fixtures/historical-reuse";
 import {
   forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
   forStateWrite,
@@ -18,7 +19,6 @@ import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmissi
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { testWorker } from "../fixtures/native-worker";
-import { queueCrossSeed } from "../../src/media/cross-seed";
 import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
@@ -107,7 +107,7 @@ try {
     repo.releaseInbox.ensureFeed("lab", "Another tracker", "movie", new Date().toISOString());
     const [releaseId] = repo.releaseInbox.ingest("lab", [{ title: "Fixture pack on another tracker", provider: "Another tracker", mediaType: "movie",
       sizeBytes: metadata.size, url: "https://fixture.invalid/metainfo", guid: "lab-candidate", infoHash: metadata.infoHash, seeders: 1, leechers: 0, raw: {} }], new Date().toISOString());
-    return queueCrossSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope, releaseId,
+    return historicalSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope, releaseId,
       policy: { minimumReuseRatio: 0.9, maximumExtraBytes: 64 * 1024 } });
   })();
   const command = receipt.command;

@@ -1,3 +1,4 @@
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import {
   forCrossSeedOffer, forMovieAdmission, forMovieRequestView, forQueueMovieEviction,
   forQueueSelectedCrossSeeds, forRememberSelectedCopies, forScreenWithdrawal, forSelectedCopies,
@@ -20,7 +21,6 @@ import { movieViewEntries } from "../../src/movies/publication";
 import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { testWorker } from "../fixtures/native-worker";
-import { crossSeedOffer } from "../../src/media/cross-seed";
 import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
 import { MetainfoHttpError } from "../../src/media/metainfo-client";
@@ -376,7 +376,8 @@ test("movie completion queues selected tracker copies before Plex, without dupli
     expect(crossSeedOffer(forCrossSeedOffer(s.repo), receipt!.command).key).toBe(copy.key);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).toBeNull();
-    expect(queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(s.repo), { media: "movie", targetId: s.request.targetId }, acquisition.id, primary.key)[0]?.jobId).toBe(receipt!.jobId);
+    expect(receipt!.jobId).toBeDefined();
+    expect(queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(s.repo), { media: "movie", targetId: s.request.targetId }, acquisition.id, primary.key)[0]?.jobId).toBe(receipt!.jobId!);
     expect(s.repo.crossSeed.receipts()).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
   } finally { await s.close(); }

@@ -314,7 +314,10 @@ export class TransferMetricsRepo {
       // Durable validated outcomes take precedence over a later execution-state change.
       if (receipt.outcome) outcomeCounts[receipt.outcome.kind === "incompatible" ? "failed" : receipt.outcome.kind]++;
       else {
-        const status = this.jobState(receipt.jobId)?.status;
+        const status = receipt.jobId===undefined ?
+          typedGet(this.db,dbSql.selectFrom("operations").select("status")
+            .where("id","=","reuse:"+receipt.command.operationId).where("kind","=","reuse"))?.status :
+          this.jobState(receipt.jobId)?.status;
         outcomeCounts[status === "failed" || status === "cancelled" ? status : "pending"]++;
       }
     }

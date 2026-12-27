@@ -1,6 +1,9 @@
+import { activeItems } from "../../src/runtime/persistence/engine-seed-scope";
+import { historicalSeed, historicalMatches } from "../fixtures/historical-reuse";
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { storedTvAttempt } from "../fixtures/jobs";
 import {
-  forCanReuse, forCrossSeedDemand, forCrossSeedOffer, forCrossSeedPlan, forJobLockKeys,
+  forCrossSeedOffer, forCrossSeedPlan, forJobLockKeys,
   forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
   forSelectedCopyOffer, forStateRead,
 } from "../fixtures/inputs";
@@ -22,13 +25,11 @@ import { MetainfoHttpError } from "../../src/media/offers";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
-import { queueCrossSeed, crossSeedPlan, crossSeedOffer, queueMatchedReuse, reuseCandidate } from "../../src/media/cross-seed";
+import { crossSeedPlan, reuseCandidate } from "../../src/media/cross-seed";
 import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 import { rememberSelectedCopies, selectedCopyId, selectedCopyOffer } from "../../src/media/selected-copies";
 import { discoveryTick, feedTask } from "../fixtures/feed-worker";
-import { canReuse } from "../../src/media/reuse-policy";
-import { assertCrossSeedDemand } from "../../src/media/cross-seed";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
@@ -47,7 +48,7 @@ test.each(["http", "network", "inventory"])("detached Activity explains a failed
     } else f.adapters.fetchMetainfo = async () => {
       throw scenario === "http" ? new MetainfoHttpError(401, 5000) : new Error("private podible:metainfo-http:429");
     };
-    const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const { jobId } = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(jobId);
     const tick = operationDispatcher(f.ctx);
     await expect(tick()).rejects.toThrow();
@@ -66,7 +67,7 @@ test("a crash saving seed file ownership cannot expose a half-bound transfer or 
   try {
     await fs.utimes(f.canonical,1,1);
     const {operationId} = f.command;
-    const {jobId} = queueCrossSeed(forQueueCrossSeed(f.repo),f.command);
+    const {jobId} = historicalSeed(forQueueCrossSeed(f.repo),f.command);
     const tick = () => operationDispatcher({...f.ctx,db: f.db})();
     await tick();
     f.db.exec(`CREATE TEMP TRIGGER interrupt_seed BEFORE INSERT ON lifecycle_reuse_plans
@@ -81,7 +82,7 @@ test("a crash saving seed file ownership cannot expose a half-bound transfer or 
     const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
     f.db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60000,run]);
     const other = randomUUID();
-    queueCrossSeed(forQueueCrossSeed(f.repo),{...f.command,operationId:other});
+    historicalSeed(forQueueCrossSeed(f.repo),{...f.command,operationId:other});
     await tick();
     if (!f.repo.crossSeed.receipt(other)?.outcome) await tick();
     expect(f.counts().adds).toBe(1);
@@ -112,7 +113,7 @@ test("a defect confirmed during seed admission prevents resume of the registered
         f.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: source.id, reason: "Bad copy" }, admin.id);
       return seen;
     };
-    queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    historicalSeed(forQueueCrossSeed(f.repo), f.command);
     const tick = operationDispatcher(f.ctx);
     expect(await tick()).toBe(true);
     await expect(tick()).rejects.toThrow("no longer eligible");
@@ -142,7 +143,7 @@ test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cool
       if (scenario === "hold then cooldown" && calls === 2 || calls === 1 && scenario === "cooldown") throw new MetainfoHttpError(429, 60_000);
       return f.metainfo;
     };
-    const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const { jobId } = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     const id = f.repo.jobs.getJobExecution(jobId)!.run_id;
     const tick = () => operationDispatcher({ ...f.ctx, db: f.db })();
     const expire = () => f.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(id);
@@ -274,7 +275,7 @@ test("lost seed-only flags after resume still quiesce the exact owned symlink to
       return snapshot;
     };
     client.quiesce = async ref => { stopped.push(ref); await quiesce(ref); };
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     await execute(f, receipt, true);
     const ref = { clientId: client.id, nativeId: f.metadata.infoHash };
     expect(lostFlags).toBe(true);
@@ -315,7 +316,7 @@ test("one admission batch preserves the selected operation when an RSS alias has
     const selectionCopyId = group.copies[0]!.id;
     const revision = f.repo.crossSeed.contentRevision(scope);
     const operationId = selectedCopyId(JSON.stringify([scope.media, scope.targetId, alias.key, revision, null]));
-    const results = queueMatchedReuse(forQueueCrossSeed(f.repo), scope, [
+    const results = historicalMatches(forQueueCrossSeed(f.repo), scope, [
       { selectionCopyId, origin: "acquisition-search" }, { releaseId: releaseId!, origin: "rss" },
     ]);
     expect(results.map(r => r.queued)).toEqual([true, false]);
@@ -346,7 +347,7 @@ test("selection-discovered copies use the same verified executor without an RSS 
     expect(f.command.releaseId).toBeUndefined();
     expect(crossSeedOffer(forCrossSeedOffer(testStores(f.db)), f.command)).toEqual(copy);
     expect(() => selectedCopyOffer(forSelectedCopyOffer(f.repo), { media: "tv", targetId: 1 }, group.copies[0]!.id)).toThrow("another target");
-    expect(() => queueCrossSeed(forQueueCrossSeed(f.repo), { ...f.command, selectionCopyId: randomUUID() })).toThrow();
+    expect(() => historicalSeed(forQueueCrossSeed(f.repo), { ...f.command, selectionCopyId: randomUUID() })).toThrow();
     expect(() => crossSeedCommandSchema.parse({ ...f.command, releaseId: 1 })).toThrow("exactly one");
     const result = await execute(f, receipt!);
     expect(result.outcome?.kind).toBe("seeding");
@@ -396,9 +397,9 @@ test("later imports inherit source copies and reconsider a skipped reuse plan on
 test("cross-seed durable pipeline reuses renamed media without a full scan or changing library selection", async () => {
   const f = await fixture();
   try {
-    const first = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
-    expect(queueCrossSeed(forQueueCrossSeed(f.repo), f.command).jobId).toBe(first.jobId);
-    expect(() => queueCrossSeed(forQueueCrossSeed(f.repo), { ...f.command, policy: { ...f.command.policy, maximumExtraBytes: 2 } })).toThrow("another command");
+    const first = historicalSeed(forQueueCrossSeed(f.repo), f.command);
+    expect(historicalSeed(forQueueCrossSeed(f.repo), f.command).jobId).toBe(first.jobId);
+    expect(() => historicalSeed(forQueueCrossSeed(f.repo), { ...f.command, policy: { ...f.command.policy, maximumExtraBytes: 2 } })).toThrow("another command");
     const result = await execute(f, first);
     expect(result.outcome).toMatchObject({ kind: "seeding", reusedBytes: 8, downloadedBytes: 0, totalBytes: 8, verification: "assumed" });
     expect(result.outcome?.accountingVersion).toBeUndefined();
@@ -473,7 +474,7 @@ test("retrying a size-rejected historical command preserves identity and refetch
     const oldHash = createHash("sha256").update(JSON.stringify(legacy)).digest("hex");
     expect(crossSeedCommandHash(f.command)).toBe(oldHash);
     let fetches = 0;
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     f.adapters.fetchMetainfo = async () => { fetches++; throw new Error("Reuse candidate exceeds policy bounds"); };
     await execute(f, receipt, true);
     f.adapters.fetchMetainfo = async () => { fetches++; return f.metainfo; };
@@ -483,8 +484,8 @@ test("retrying a size-rejected historical command preserves identity and refetch
     expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
     expect(fetches).toBe(3); // initial rejection, plan and register each read current evidence
     expect(f.repo.jobs.getJobExecution(receipt.jobId)!.run_id).toBe(runId);
-    expect(queueCrossSeed(forQueueCrossSeed(f.repo), legacy).jobId).toBe(receipt.jobId);
-    expect(queueCrossSeed(forQueueCrossSeed(f.repo), { ...legacy, policy: { version: 2, minimumReuseRatio: 0.4, maximumExtraBytes: 8 } }).jobId).toBe(receipt.jobId);
+    expect(historicalSeed(forQueueCrossSeed(f.repo), legacy).jobId).toBe(receipt.jobId);
+    expect(historicalSeed(forQueueCrossSeed(f.repo), { ...legacy, policy: { version: 2, minimumReuseRatio: 0.4, maximumExtraBytes: 8 } }).jobId).toBe(receipt.jobId);
     expect(f.repo.crossSeed.receipt(f.command.operationId)?.commandHash).toBe(oldHash);
     expect(f.repo.crossSeed.receipt(f.command.operationId)?.command).toEqual(legacy);
   } finally { await f.cleanup(); }
@@ -495,10 +496,10 @@ test("a lost default-policy enqueue acknowledgement replays across versions with
   try {
     const legacy = { ...f.command, policy: { version: 1 as const, minimumReuseRatio: 0.8,
       maximumExtraBytes: 512 * 1024 ** 2, maximumCandidateBytes: 100 * 1024 ** 3 } };
-    const before = queueCrossSeed(forQueueCrossSeed(f.repo), legacy), { policy, ...implicit } = legacy;
-    expect(queueCrossSeed(forQueueCrossSeed(f.repo), implicit)).toEqual(before);
-    expect(() => queueCrossSeed(forQueueCrossSeed(f.repo), { ...implicit, scope: { ...implicit.scope, targetId: 999 } })).toThrow("another command");
-    expect(() => queueCrossSeed(forQueueCrossSeed(f.repo), { ...implicit, policy: { maximumExtraBytes: 1 } })).toThrow("another command");
+    const before = historicalSeed(forQueueCrossSeed(f.repo), legacy), { policy, ...implicit } = legacy;
+    expect(historicalSeed(forQueueCrossSeed(f.repo), implicit)).toEqual(before);
+    expect(() => historicalSeed(forQueueCrossSeed(f.repo), { ...implicit, scope: { ...implicit.scope, targetId: 999 } })).toThrow("another command");
+    expect(() => historicalSeed(forQueueCrossSeed(f.repo), { ...implicit, policy: { maximumExtraBytes: 1 } })).toThrow("another command");
     expect(f.repo.crossSeed.receipt(legacy.operationId)?.command.policy).toEqual(policy);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
   } finally { await f.cleanup(); }
@@ -567,7 +568,7 @@ test("same-length tail mismatch removes only its incompatible registration when 
 test("a lost add checkpoint reconciles the same owned record and never repeats publication", async () => {
   const f = await fixture();
   try {
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     f.db.exec(`CREATE TEMP TRIGGER lose_registration BEFORE INSERT ON lifecycle_reuse_plans
       BEGIN SELECT RAISE(ABORT, 'lost add checkpoint'); END`);
     await execute(f, receipt, true);
@@ -621,9 +622,8 @@ test("a movie cannot authorize TV reuse for the same numeric ID, even with inven
     const tv = { media: "tv" as const, targetId: movie.targetId };
     const inventory = spyOn(f.repo.crossSeed, "hasFiles").mockReturnValue(true);
     try {
-      expect(canReuse(forCanReuse(f.repo), movie)).toBe(true);
-      expect(canReuse(forCanReuse(f.repo), tv)).toBe(false);
-      expect(() => assertCrossSeedDemand(forCrossSeedDemand(f.repo), tv)).toThrow("missing");
+      expect(activeItems(f.db,movie)).toHaveLength(1);
+      expect(activeItems(f.db,tv)).toEqual([]);
     } finally { inventory.mockRestore(); }
   } finally { await f.cleanup(); }
 });
@@ -631,7 +631,7 @@ test("a movie cannot authorize TV reuse for the same numeric ID, even with inven
 test("a supplied offer keeps its receipt lane and execution despite an item-like dedupe key", async () => {
   const f = await fixture(undefined, undefined, "", true);
   try {
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     f.db.run("UPDATE jobs SET dedupe_key=? WHERE id=?", ["item-job:" + randomUUID(), receipt.jobId]);
     expect(jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(receipt.jobId)!)).toEqual([`movie-target:${f.command.scope.targetId}`]);
     expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
@@ -642,12 +642,12 @@ test("a supplied offer keeps its receipt lane and execution despite an item-like
 test.each(["extra field", "invalid UUID", "foreign receipt"])("reuse rejects an unowned payload: %s", async fault => {
   const f = await fixture(undefined, undefined, "", true);
   try {
-    const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const { jobId } = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     let operationId = f.command.operationId;
     if (fault === "invalid UUID") operationId = "invalid";
     if (fault === "foreign receipt") {
       operationId = randomUUID();
-      const other = queueCrossSeed(forQueueCrossSeed(f.repo), { ...f.command, operationId });
+      const other = historicalSeed(forQueueCrossSeed(f.repo), { ...f.command, operationId });
       f.repo.jobs.markJobCancelled(other.jobId);
     }
     const payload = fault === "extra field" ? { operationId, action: "reuse" } : { operationId };
@@ -661,7 +661,7 @@ test.each(["extra field", "invalid UUID", "foreign receipt"])("reuse rejects an 
 test("reuse holds its target lane, not a global lock that blocks unrelated acquisitions", async () => {
   const f = await fixture();
   try {
-    const queued = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const queued = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     const keys = jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(queued.jobId)!);
     expect(keys).toEqual([`movie-target:${f.command.scope.targetId}`]);
     expect(lockSetsConflict(new Set(keys), ["tv-target:99"])).toBe(false);
@@ -717,7 +717,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
     const [releaseId] = f.repo.releaseInbox.ingest(feed.id, [{ ...f.repo.releaseInbox.entries([f.command.releaseId!])[0]!.result,
       mediaType: "tv", guid: "tv-concurrent-copy" }], new Date().toISOString());
     const command = crossSeedCommandSchema.parse({ ...f.command, operationId: randomUUID(), scope: { media: "tv", targetId: request.targetId }, releaseId });
-    const first = queueCrossSeed(forQueueCrossSeed(f.repo), command);
+    const first = historicalSeed(forQueueCrossSeed(f.repo), command);
     let firstHeld = false;
     f.adapters.materialize = async input => {
       if (!firstHeld) { firstHeld = true; await hold; }
@@ -736,7 +736,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
       while (!check()) { if (Date.now() > end) throw new Error("Concurrent TV publication timed out"); await Bun.sleep(10); }
     };
     await runtime.reconcile(); await until(() => firstHeld);
-    const second = queueCrossSeed(forQueueCrossSeed(f.repo), { ...command, operationId: randomUUID() });
+    const second = historicalSeed(forQueueCrossSeed(f.repo), { ...command, operationId: randomUUID() });
     // Unpublish the episode, not its intact source. Only a missing episode
     // is eligible for a real recovery acquisition.
     f.repo.jobs.transaction(() => {
@@ -788,7 +788,7 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
     publishFixtureMovie(f.repo.movies, request.targetId, version, f.repo.movies.target(request.targetId)!.revision);
     finishFixtureVideo(f.repo, "movie", acquisition.id);
     const secondCommand = crossSeedCommandSchema.parse({ ...f.command, operationId: randomUUID(), scope: { media: "movie", targetId: request.targetId } });
-    const first = queueCrossSeed(forQueueCrossSeed(f.repo), f.command), second = queueCrossSeed(forQueueCrossSeed(f.repo), secondCommand);
+    const first = historicalSeed(forQueueCrossSeed(f.repo), f.command), second = historicalSeed(forQueueCrossSeed(f.repo), secondCommand);
     const client = f.adapters.client!(f.command.scope), ensureAdded = client.ensureAdded.bind(client);
     let calls = 0, winningLocation: DownloadLocation | undefined;
     client.ensureAdded = async input => {
@@ -831,10 +831,10 @@ test("an unsupported CoW filesystem has an explicit no-action outcome, not a ful
 test("eviction fencing and immutable inbox identity reject commands without starting torrents", async () => {
   const f = await fixture();
   try {
-    expect(() => queueCrossSeed(forQueueCrossSeed(f.repo), { ...f.command, releaseId: 9999 })).toThrow("retained");
+    expect(() => historicalSeed(forQueueCrossSeed(f.repo), { ...f.command, releaseId: 9999 })).toThrow("retained");
     const intent = f.repo.retention.get({ namespace: "movie-target", id: String(f.command.scope.targetId) })!;
     f.repo.retention.evict({ namespace: "movie-target", id: String(f.command.scope.targetId) }, { expectedRevision: intent.revision, reason: "fixture" });
-    expect(() => queueCrossSeed(forQueueCrossSeed(f.repo), f.command)).toThrow("evicted");
+    expect(() => historicalSeed(forQueueCrossSeed(f.repo), f.command)).toThrow("evicted");
     expect(f.counts().adds).toBe(0);
   } finally { await f.cleanup(); }
 });
@@ -936,7 +936,7 @@ test("retry after cleanup resumes the live record instead of trusting a cached s
       if (f.counts().resumes && !failed) { failed = true; throw new Error("Transient observation failure after start"); }
       return inspect(ref);
     };
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     await execute(f, receipt, true);
     expect(f.repo.jobs.getJob(receipt.jobId)?.status).toBe("failed");
     expect(f.repo.crossSeed.receipt(f.command.operationId)?.outcome).toBeUndefined();

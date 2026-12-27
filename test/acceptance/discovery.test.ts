@@ -1,3 +1,4 @@
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { forCrossSeedOffer, forMovieAdmission } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { defaultSettings } from "@podible/application/settings";
@@ -8,7 +9,6 @@ import { libraryFormats } from "@podible/application/formats";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { crossSeedOffer } from "../../src/media/cross-seed";
 import { movieLibrary } from "../fixtures/movie-library";
 import { fixtureMovie } from "../fixtures/movie-services";
 

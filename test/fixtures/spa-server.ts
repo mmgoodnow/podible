@@ -1,7 +1,7 @@
+import { historicalBookDispatch } from "./historical-reuse";
 import { describe } from "@podible/engine/values/preference";
 import { forMovieAdmission, forScheduleBookCopies, forTorrentCache } from "./inputs";
 import { dispatch } from "@podible/application/reuse-command";
-import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { storedTvAttempt, seedJob, admittedJob } from "./jobs";
 import { manualSnatch } from "./snatch";
@@ -101,7 +101,7 @@ if (process.env.ADMIN_FIXTURE) {
   await getOrFetchCachedTorrentBytes(forTorrentCache(repo), part, { fetchBytes: async () => bookTorrentMetainfo("fixture.mp3") });
   const { release } = await manualSnatch(repo, settings, { ...part, bookId: downloadBook.id, mediaType: "audio" },
     { bookTorrentClient: new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads")) });
-  const copyId = scheduleBookCopies(forScheduleBookCopies(repo), release);
+  const copyId = historicalBookDispatch(forScheduleBookCopies(repo), release);
   const claim = repo.operations.claimIndependent(dispatch, copyId)!;
   repo.operations.advance(claim, () => ({ to: "retry", at: Date.now(), reason: "reuse-enqueue-failed", limit: 1 }));
   const failedBook = repo.catalog.createBook({ title: "Fixture Import Failure", author: "Operational author" });

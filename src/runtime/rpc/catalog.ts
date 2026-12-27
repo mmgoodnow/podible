@@ -53,7 +53,7 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
   const acquisitions = tv.showAcquisitions(entry.id).filter(a => relevant.has(a.id));
   const events = tv.showProgressEvents(entry.id);
   const seeds = source.crossSeed.showRegistrations(entry.id);
-  const seedStatuses = source.getJobStatuses(seeds.flatMap(s => s.registered ? [] : [s.jobId]));
+  const seedStatuses = source.getJobStatuses(seeds.flatMap(s => s.registered || s.jobId===null ? [] : [s.jobId]));
   const operations = source.progress(acquisitions.map(a => a.id));
   const jobStatuses = new Map([...operations].map(([id,row]) => [id,row.status]));
   const requestByEpisode = new Map(items.map(item => [item.episode_id, item.request_id]));
@@ -81,7 +81,7 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
     }),
     seeds: seeds.map(s => ({
       title: label(s.title), provider: label(s.provider), reusedBytes: s.reusedBytes, episodeIds: s.episodeIds,
-      registered: Boolean(s.registered), jobStatus: seedStatuses.get(s.jobId),
+      registered: Boolean(s.registered), jobStatus: s.jobId===null ? s.operationStatus ?? undefined : seedStatuses.get(s.jobId),
     })),
   };
 }

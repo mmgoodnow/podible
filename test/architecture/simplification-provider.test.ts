@@ -1,6 +1,7 @@
+import { historicalSeed } from "../fixtures/historical-reuse";
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { expect, test } from "bun:test";
 import { utimes } from "node:fs/promises";
-import { crossSeedOffer, queueCrossSeed } from "../../src/media/cross-seed";
 import { fetchAutobrrTorrentBytes, MetainfoHttpError } from "../../src/media/metainfo-client";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -16,7 +17,7 @@ test("S3 provider holds apply to acquisition and reuse", async () => {
       await utimes(seed.canonical, 1, 1);
       movie.fixture.addOffer("selected", 1920);
       const acquire = movie.enqueue().job_id!;
-      const { jobId } = queueCrossSeed(forQueueCrossSeed(seed.repo), seed.command);
+      const { jobId } = historicalSeed(forQueueCrossSeed(seed.repo), seed.command);
       const transport = Object.assign(async () => {
         if (!status) throw Object.assign(new Error("private"), { code: "ECONNRESET" });
         return new Response(null, { status, headers: { "Retry-After": "120" } });
@@ -97,7 +98,7 @@ test("S3 recovery cannot substitute an unrelated offer", async () => {
     const copy = { ...crossSeedOffer(forCrossSeedOffer(seed.repo), seed.command), inboxId: releaseId };
     const group = rememberSelectedCopies(forRememberSelectedCopies(seed.repo), scope, 1,
       { ...copy, key: "selected" }, [copy]);
-    const { jobId } = queueCrossSeed(forQueueCrossSeed(seed.repo), {
+    const { jobId } = historicalSeed(forQueueCrossSeed(seed.repo), {
       scope, operationId: seed.command.operationId, selectionCopyId: group.copies[0]!.id,
     });
     seed.adapters.fetchMetainfo = expired;

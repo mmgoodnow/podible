@@ -1,6 +1,8 @@
+import { operationDispatcher as runWorker } from "../../src/worker/operation-dispatcher";
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { episodeBatches } from "@podible/tv/episodes";
 import {
-  forCrossSeedOffer, forReadSelection, forRecoveryService, forRunCopyDispatch, forScreenWithdrawal,
+  forCrossSeedOffer, forReadSelection, forRecoveryService, forScreenWithdrawal,
   forSelectedCopies, forStateRead, forStateWrite,
 } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
@@ -35,9 +37,7 @@ import { tvSourceSchema } from "../../src/tv/source-reuse";
 import { testWorker, tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { RecoveryService } from "../../src/media/recovery";
 import { randomUUID } from "node:crypto";
-import { crossSeedOffer } from "../../src/media/cross-seed";
 import { readSelection, selectedCopies } from "../../src/media/selected-copies";
-import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { copyId } from "@podible/application/reuse-command";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -1409,8 +1409,8 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         expect(s.repo.tv.acquisition(upgrade.id)!.finished_at).not.toBeNull();
         expect(s.repo.crossSeed.receipts()).toEqual([]);
         expect(sharedCopies().map(copy => copy.offer.inboxId)).toEqual([releaseIds[1]!]);
-        expect(runCopyDispatch(forRunCopyDispatch(s.repo), dispatchId)).toBe(true);
-        expect(runCopyDispatch(forRunCopyDispatch(s.repo), dispatchId)).toBe(false);
+        expect(await runWorker({db:s.repo.db,getSettings:()=>s.repo.settings.ensureSettings()})()).toBe(true);
+        expect(await runWorker({db:s.repo.db,getSettings:()=>s.repo.settings.ensureSettings()})()).toBe(false);
       } else await finish;
       expect(metainfoReads).toBe(1);
       if (reviewCopies) {

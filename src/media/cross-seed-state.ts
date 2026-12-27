@@ -7,7 +7,8 @@ import { videoHistory } from "../db/lifecycle/video-attempts";
 import { versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { FileInventory, isBookFormat } from "./file-inventory";
 import { inventoryScopeSchema } from "@podible/application/reuse-command";
-import { formatJobs } from "@podible/application/formats";
+import { releaseOfferSchema } from "./release-offer";
+import { formatJobs, libraryFormats } from "@podible/application/formats";
 import { managedRoots } from "./managed-roots";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
@@ -51,11 +52,15 @@ export const crossSeedCommandSchema = z.object({
   "Provide exactly one retained release or server-owned selected copy");
 export type CrossSeedCommand = z.infer<typeof crossSeedCommandSchema>;
 const hashSchema = z.string().regex(/^[a-f0-9]{40}$/), planIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const grant=z.strictObject({requestId:z.string().uuid(),userId:id,workId:z.string(),family:z.string(),version:z.string(),revision:planIdSchema});
+const exact=z.strictObject({version:z.literal(2),minimumReuseRatio:z.literal(1),maximumExtraBytes:z.literal(0)});
 export const seedCommandSchema = z.union([crossSeedCommandSchema,z.strictObject({
+  operationId:z.string().uuid(), grant, listing:releaseOfferSchema, sourceFormat:z.enum(libraryFormats), policy:exact,
+}),z.strictObject({
   operationId:z.string().uuid(), offer:itemOffer,
-  grant:z.strictObject({requestId:z.string().uuid(),userId:id,workId:z.string(),family:z.string(),version:z.string(),revision:planIdSchema}),
+  grant,
   source:z.union([z.strictObject({releaseId:id}),z.strictObject({selectionCopyId:z.string().uuid()})]).optional(),
-  policy:z.strictObject({version:z.literal(2),minimumReuseRatio:z.literal(1),maximumExtraBytes:z.literal(0)}),
+  policy:exact,
 })]);
 export type SeedCommand = z.infer<typeof seedCommandSchema>;
 const outcomeSchema = z.object({
@@ -70,7 +75,8 @@ export const crossSeedOrigins = ["acquisition-search", "rss", "autobrr", "backfi
 export const crossSeedOriginSchema = z.enum(crossSeedOrigins);
 export type CrossSeedOrigin = z.infer<typeof crossSeedOriginSchema>;
 export type SeedReceipt<C extends SeedCommand = SeedCommand> = {
-  command: C; commandHash: string; jobId: number; createdAt: string;
+  command: C; commandHash: string; jobId?: number; createdAt: string;
+  items?: string[]; versions?: string[];
   offerKey?: string; inventoryRevision?: string;
   advertisedHash?: string; origins?: CrossSeedOrigin[];
   origin?: CrossSeedOrigin; feedReleaseId?: number; outcome?: CrossSeedOutcome };
@@ -80,6 +86,7 @@ export function crossSeedOrigin(receipt: CrossSeedReceipt): CrossSeedOrigin | "u
   return origin.success ? origin.data : receipt.command.selectionCopyId ? "acquisition-search" : "unknown";
 }
 export type OptimisticRegistration = {
+  registrationDigest?: string;
   removalDigest?: string;
   removedBeforeConfirmation?: boolean;
   operationId: string; planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan;
@@ -92,15 +99,16 @@ export const seedCommandHash = (command: SeedCommand) => createHash("sha256").up
 export const crossSeedCommandHash = seedCommandHash;
 
 const receiptSchema = z.looseObject({
-  command: seedCommandSchema, commandHash: z.string().min(1), jobId: id, createdAt: z.string().min(1),
+  command: seedCommandSchema, commandHash: z.string().min(1), jobId: id.optional(), items:z.string().array().optional(), versions:z.string().array().optional(), createdAt: z.string().min(1),
   offerKey: z.string().optional(), advertisedHash: z.string().optional(), inventoryRevision: z.string().optional(),
   origin: crossSeedOriginSchema.optional(), origins: crossSeedOriginSchema.array().optional(), feedReleaseId: id.optional(),
   outcome: outcomeSchema.optional(),
 }).refine(({command,commandHash,offerKey,advertisedHash,origin,feedReleaseId}) => commandHash === seedCommandHash(command) &&
-  ("scope" in command || (command.offer.release.id === offerKey && command.offer.transfer.nativeId === advertisedHash &&
+  ("scope" in command || ("listing" in command ? (command.listing.key===offerKey &&
+    (command.listing.infoHash ?? undefined)===advertisedHash) : (command.offer.release.id === offerKey && command.offer.transfer.nativeId === advertisedHash &&
     (!command.source || ("releaseId" in command.source
       ? origin==="rss" && feedReleaseId===command.source.releaseId
-      : origin==="acquisition-search")))),
+      : origin==="acquisition-search"))))),
   "Seed selection changed");
 
 function scopedReceipt(receipt: SeedReceipt): receipt is CrossSeedReceipt {
@@ -235,6 +243,15 @@ export class CrossSeedRepo {
         status: this.isIncompatible(input.ref.nativeId, input.planId) ? "removing" : "monitoring", recordedAt: new Date().toISOString() });
     });
   }
+  bindRegistrationDigest(operationId:string, registrationDigest:string) {
+    return immediateTransaction(this.db,this.beforeWrite,()=>{
+      const previous=this.optimisticRegistration(operationId);
+      if (!registrationDigest || !previous || previous.status!=="monitoring" ||
+          (previous.registrationDigest && previous.registrationDigest!==registrationDigest))
+        throw Error("Changed optimistic registration");
+      if (!previous.registrationDigest) this.writes.plan(operationId,{...previous,registrationDigest});
+    });
+  }
   optimisticRegistration(operationId: string): OptimisticRegistration | null {
     z.string().uuid().parse(operationId);
     const row = typedGet(this.db, dbSql.selectFrom("lifecycle_reuse_plans").select("value_json").where("operation_id", "=", operationId));
@@ -265,8 +282,8 @@ export class CrossSeedRepo {
     if (outcome && (outcome.torrentId !== row.id || outcome.infoHash !== row.native_id || outcome.planId !== planId)) return false;
     if (status === "monitoring" ? outcome && outcome.kind !== "seeding" && outcome.kind !== "stalled"
         : outcome?.kind !== "incompatible") return false;
-    if ("scope" in command) {
-      const { rootId } = formatJobs[command.scope.media];
+    if ("scope" in command || "listing" in command) {
+      const { rootId } = formatJobs["scope" in command ? command.scope.media : command.sourceFormat];
       return location.rootId === rootId && row.backend === "transmission" && row.ownership_tag === managedRoots[rootId].label &&
         !hasOtherOwner(this.db,row.id,operationId);
     }
@@ -314,7 +331,7 @@ export class CrossSeedRepo {
       .where(eb => "media" in scope
         ? eb.and([eb("media", "=", scope.media), eb("scope_id", "=", scope.targetId)])
         : eb.and([eb("media", "is", null), eb(sql<string>`value_json->>'$.command.grant.workId'`, "=", scope.workId)]))
-      .orderBy("job_id desc"))
+      .orderBy("updated_at desc").orderBy("operation_id"))
       .map(row=>receiptSchema.parse(JSON.parse(row.value_json)));
   }
   hasRegistration(receipt: SeedReceipt): boolean {
@@ -333,7 +350,7 @@ export class CrossSeedRepo {
     // A plan can veto a stale registration, but only confirmed inventory links
     // establish episode coverage, including for registrations predating plans.
     const rows = typedAll(this.db, sql<{
-      title: string | null; provider: string | null; jobId: number; registered: 0 | 1;
+      title: string | null; provider: string | null; jobId: number | null; operationStatus: "queued"|"running"|"failed"|"cancelled"|"succeeded"|null; registered: 0 | 1;
       reusedBytes: number | null; episodeIds: string | null;
       clientId: string | null; nativeId: string | null; owner: string | null;
     }>`
@@ -369,9 +386,12 @@ export class CrossSeedRepo {
       SELECT COALESCE(json_extract(copy.copy_json,'$.offer.title'),json_extract(release.payload_json,'$.title')) AS title,
         COALESCE(json_extract(copy.copy_json,'$.offer.provider'),json_extract(release.payload_json,'$.provider')) AS provider,
         json_extract(op.value_json,'$.jobId') AS jobId,op.torrent_id IS NOT NULL AS registered,
+        CASE w.status WHEN 'waiting' THEN 'queued' WHEN 'ready' THEN 'queued' WHEN 'done' THEN 'succeeded'
+          ELSE w.status END AS operationStatus,
         op.client_id AS clientId,op.native_id AS nativeId,owner.registration_digest AS owner,
         json_extract(op.value_json,'$.outcome.reusedBytes') AS reusedBytes,coverage.episode_ids AS episodeIds
       FROM operations op
+      LEFT JOIN main.operations w ON w.id='reuse:' || op.operation_id AND w.kind='reuse'
       LEFT JOIN lifecycle_reuse_owners owner ON op.torrent_id IS NOT NULL AND owner.operation_id=op.operation_id
       LEFT JOIN coverage ON coverage.operation_id=op.operation_id
       LEFT JOIN release_inbox release ON release.id=json_extract(op.value_json,'$.command.releaseId')

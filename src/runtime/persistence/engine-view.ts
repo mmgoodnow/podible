@@ -9,7 +9,7 @@ import { observeRecoveryMount, observeRecoveryView, recoveryIdentity, recoverySt
   repairRecoveryView, type RecoveryMount } from "../../media/recovery-filesystem";
 import { withKeyedMutex } from "../keyed-mutex";
 import { settings as settingsStore } from "./accounts";
-import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
+import { decide, emptySlice, lastDecision, runEffect } from "@podible/lifecycle/engine-decision";
 import { readViewSource } from "./engine-request";
 import { videoView } from "./engine-video-output";
 
@@ -62,39 +62,30 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
     check();
     const current = mount();
     const entries = videoView(db, family, current.contentRoot).filter(entry => entry.visible);
-    // Read and validate the full manifest once on the healthy path. Only a
-    // discrepancy needs a per-entry snapshot and publication proof.
-    const scan = observeRecoveryView(current, entries);
     const failures: unknown[] = [];
-    for (const [index, entry] of entries.entries()) {
-      if (scan.files[index]?.presence === "present") continue;
-      check();
-      const observation = observe(db, family, current, entry);
-      if (!observation || observation.view.state === "present") continue;
-      const { event } = observation;
-      const state = emptySlice([{ scope: "publication", id: event.target, revision: event.revision }]);
-      const input = { id: randomUUID(), event, at: new Date().toISOString() };
-      let next = state;
-      const grant = db.transaction(() => {
-        check();
-        return decide(db, state, input, (_, projected) => { next = projected; }).effects[0];
-      }).immediate();
-      if (!grant || next === state) continue;
-      const action = grant.action;
-      if (action.kind !== "repair-view" || action.target !== event.target || action.revision !== event.revision)
-        throw Error("Unexpected library view authorization");
+    const origin = { target: "view-repair:" + family };
 
-      // Commit the grant first. Repeat the ownership and physical checks
-      // under the writer lock immediately before the additive link operation.
-      db.transaction(() => {
-        check();
+    // Serialize repairs to this view. If the worker stopped after committing
+    // a grant, report against that exact intent, even if its item disappeared.
+    // Another connection may already have settled it while we were waiting.
+    const settle = () => {
+      check();
+      const pending = lastDecision(db, origin.target);
+      if (!pending?.last || pending.input.event.kind !== "view-observed") return;
+      const { event } = pending.input;
+      return runEffect(pending.last, action => {
+        if (action.kind !== "repair-view" || action.target !== event.target || action.revision !== event.revision)
+          throw Error("Unexpected library view authorization");
         const freshMount = mount();
-        const fresh = observe(db, family, freshMount, entry);
+        const matches = entries.filter(e => e.items.includes(action.target)).flatMap(entry => {
+          const fresh = observe(db, family, freshMount, entry);
+          return fresh && fresh.event.revision === action.revision ? [{ entry, view: fresh.view }] : [];
+        });
         let result: Receipt["result"] = { kind: "refused", reason: "stale" };
-        if (fresh && fresh.event.revision === action.revision &&
-            store.readSettings()?.[kind].managedRoot === root) {
+        if (matches.length === 1 && store.readSettings()?.[kind].managedRoot === root) {
+          const { entry, view } = matches[0]!;
           try {
-            repairRecoveryView(freshMount, [entry], fresh.view);
+            repairRecoveryView(freshMount, [entry], view);
             result = { kind: "view-repaired", target: action.target, revision: action.revision };
           } catch (error) {
             // A write can fail after creating the link. Preserve that uncertainty
@@ -103,11 +94,32 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
             result = { kind: "unknown", reason: "uncertain-effect" };
           }
         }
-        const at = new Date().toISOString();
-        const receipt = { intent: grant.id, at, result };
-        decide(db, next,
-          { id: grant.id + ":receipt", at, event: { kind: "receipt", receipt } });
+        return { result };
+      }, receipt => decide(db, pending.state, {
+        id: receipt.receipt.intent + ":receipt", at: receipt.receipt.at, event: receipt,
+      }, undefined, origin));
+    };
+    if (lastDecision(db, origin.target)?.input.event.kind === "view-observed")
+      db.transaction(settle).immediate();
+    // Read and validate the full manifest once on the healthy path. Only a
+    // discrepancy needs a per-entry snapshot and publication proof.
+    const scan = observeRecoveryView(current, entries);
+    for (const [index, entry] of entries.entries()) {
+      if (scan.files[index]?.presence === "present") continue;
+      check();
+      const observation = observe(db, family, current, entry);
+      if (!observation || observation.view.state === "present") continue;
+      const { event } = observation;
+      const state = emptySlice([{ scope: "publication", id: event.target, revision: event.revision }]);
+      const input = { id: randomUUID(), event, at: new Date().toISOString() };
+      db.transaction(() => {
+        // Finish a racing grant before recording a new head for this view.
+        settle();
+        decide(db, state, input, undefined, origin);
       }).immediate();
+      // Commit before touching the filesystem. Repeat the ownership and
+      // physical checks under the writer lock before the additive link.
+      db.transaction(settle).immediate();
     }
     if (failures.length) throw new AggregateError(failures, "Could not verify every library view");
   });

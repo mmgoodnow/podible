@@ -1,3 +1,5 @@
+import { historicalSeed, historicalMatches } from "../fixtures/historical-reuse";
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import {
   forCrossSeedOffer, forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds,
   forRememberSelectedCopies,
@@ -11,10 +13,8 @@ import { openDatabase } from "../../src/db";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { testStores } from "../fixtures/stores";
 import { fixtureFacts } from "../fixtures/movie-services";
-import { queueCrossSeed, crossSeedOffer } from "../../src/media/cross-seed";
 import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
-import { queueMatchedReuse } from "../../src/media/cross-seed";
 import { fixture, execute } from "../fixtures/cross-seed";
 
 test("restart reconciles a lost seed add before rejecting a newly confirmed bad release", async () => {
@@ -23,7 +23,7 @@ test("restart reconciles a lost seed add before rejecting a newly confirmed bad 
     await fs.utimes(f.canonical, 1, 1);
     const client = f.adapters.client!(f.command.scope);
     const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
-    const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const { jobId } = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     const tick = operationDispatcher(f.ctx);
     expect(await tick()).toBe(true);
     f.db.exec(`CREATE TEMP TRIGGER lose_checkpoint BEFORE INSERT ON lifecycle_reuse_plans
@@ -66,8 +66,8 @@ test("saved search, RSS and rescan share one live add in either order", async ()
       rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [copy]);
       const routes = [
         () => queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(f.repo), scope, 1, primary.key)[0]!,
-        () => queueMatchedReuse(forQueueCrossSeed(f.repo), scope, [{ releaseId: releaseId!, origin: "rss" }])[0]!.receipt,
-        () => queueMatchedReuse(forQueueCrossSeed(f.repo), scope, [{ releaseId: releaseId!, origin: "backfill-search", backfillId: randomUUID() }])[0]!.receipt,
+        () => historicalMatches(forQueueCrossSeed(f.repo), scope, [{ releaseId: releaseId!, origin: "rss" }])[0]!.receipt,
+        () => historicalMatches(forQueueCrossSeed(f.repo), scope, [{ releaseId: releaseId!, origin: "backfill-search", backfillId: randomUUID() }])[0]!.receipt,
       ];
       const [first,...rest] = reverse ? routes.reverse() : routes;
       const receipt = first!();
@@ -95,7 +95,7 @@ test("a changed torrent behind a discovery link never replaces the selected offe
   const f = await fixture(undefined, undefined, "", true);
   const impostor = await fixture("abcdefgh", "abcdefgX", "", true);
   try {
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     f.adapters.fetchMetainfo = async () => impostor.metainfo;
     await expect(operationDispatcher(f.ctx)()).rejects.toThrow("does not match its advertised identity");
     expect(f.repo.crossSeed.receipt(receipt.command.operationId)?.command).toEqual(f.command);

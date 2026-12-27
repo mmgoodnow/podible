@@ -84,7 +84,8 @@ export async function selectServer(d: { selection(): Parameters<typeof selectPle
   }
 }
 
-export function retryCopyDispatch(d: { retryStopped(id: string): boolean }, { id }: { id: string }) {
-  if (!d.retryStopped(id)) throw new ApplicationError(-32602, "This check is no longer stopped. Refresh Activity.");
-  return { queued: true as const };
+// Keep the wire method for clients displaying historical failures. An old
+// dispatch ID cannot authorize new work on the current library.
+export function retryCopyDispatch(_d: object, _input: { id: string }): never {
+  throw new ApplicationError(-32602, "This saved check has retired. Start a cross-seed backfill to check current files.");
 }

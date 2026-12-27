@@ -268,7 +268,7 @@ export function seedControls(client: SeedControlClient,
   const { location, operationId, planId, plan } = registration;
   const ref = registration.ref;
   const locked = (send:()=>Promise<void>) => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},send);
-  let digest = registration.removalDigest;
+  let digest = registration.removalDigest ?? registration.registrationDigest;
   function owned() {
     assertActive();
     if (client.id !== ref.clientId || !client.capabilities.optimisticSeeding || !client.capabilities.readOnlySeeding ||

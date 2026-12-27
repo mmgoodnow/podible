@@ -1,4 +1,4 @@
-import { familyById, familyIdentity, orderedJobs } from "@podible/application/formats";
+import { familyIdentity } from "@podible/application/formats";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../db/job-store";
 import { catalog } from "../runtime/persistence/books";
@@ -22,7 +22,7 @@ import { JOB_TYPES, isMachineJob, isOperationJob, jobPolicy, type JobName } from
 import { methods, type Binding } from "./binding";
 
 import type { BaseTurn, JobResult, MaintenanceKind } from "./turn";
-import { discoveryBindings, feedOwner, indexerSources, type DiscoveryProviders } from "./bindings/discovery";
+import { discoveryBindings, indexerSources, type DiscoveryProviders } from "./bindings/discovery";
 import type { TorrentClient } from "../media/torrent-client";
 import type { MovieServices } from "../movies/operations";
 import type { TvServices } from "../tv/runtime";
@@ -165,15 +165,9 @@ export function bindJobRunner(host: WorkerStartup, options: Options) {
   const { db, onLog } = host;
   const getSettings = host.getSettings.bind(host);
   const jobs = workerJobs(db).forFamilies(identities);
-  for (const job of jobs.pendingJobs()) {
-    if (job.type === orderedJobs.feed) {
-      const family = feedOwner(job.payload_json);
-      if (family !== null) familyById(family, identities);
-    }
-  }
   const titles = catalog(db, jobs);
   const { stallMs } = options;
-  return async function runJobOperation(admission: Admission, copies: Set<string>) {
+  return async function runJobOperation(admission: Admission) {
     const lease = holdJobLease(db, admission);
     const { job, generation } = lease;
     const { kind, claim } = admission;

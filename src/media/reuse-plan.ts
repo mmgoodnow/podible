@@ -1,3 +1,4 @@
+import { reuseBudget, reuseMatcher, validReusePolicy } from "@podible/engine/reuse-match";
 import { reuseDigest } from "@podible/application/reuse-digest";
 import path from "node:path";
 
@@ -126,14 +127,9 @@ export function planContentReuse(input: {
 }): ReusePlan {
   const { candidate, policy } = structuredClone(input);
   validateManifest(candidate);
-  if (policy.version !== 1 || !Number.isFinite(policy.minReuseRatio) ||
-    policy.minReuseRatio < 0 || policy.minReuseRatio > 1)
-    throw new Error("Invalid reuse policy");
-  safeSize(policy.maxExtraDownloadBytes);
+  if (policy.version !== 1 || !validReusePolicy(policy)) throw new Error("Invalid reuse policy");
   const sources = structuredClone(input.sources).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const byId = new Map<string, ReuseSourceFile>();
-  const bySize = new Map<number, ReuseSourceFile[]>();
-  const bySizeAndName = new Map<number, Map<string, ReuseSourceFile | null>>();
   for (const source of sources) {
     safeSize(source.size);
     if (!source.id || byId.has(source.id) || source.size !== source.identity.size ||
@@ -143,14 +139,8 @@ export function planContentReuse(input: {
       !source.path.startsWith(`${source.root.path}${path.sep}`))
       throw new Error("Invalid owned source snapshot");
     byId.set(source.id, source);
-    const sized = bySize.get(source.size);
-    if (sized) sized.push(source);
-    else bySize.set(source.size, [source]);
-    const names = bySizeAndName.get(source.size) ?? new Map();
-    const name = path.basename(source.path);
-    names.set(name, names.has(name) ? null : source);
-    bySizeAndName.set(source.size, names);
   }
+  const match = reuseMatcher(sources, s => s.size, s => path.basename(s.path));
   const candidatePaths = new Set(candidate.files.map(file => file.path));
   const explicit = new Map<string, string>();
   for (const binding of input.bindings ?? []) {
@@ -161,12 +151,9 @@ export function planContentReuse(input: {
   }
   let offset = 0;
   const files = candidate.files.map((file): ReusePlanFile => {
-    const candidates = bySize.get(file.size) ?? [];
-    const named = bySizeAndName.get(file.size)?.get(path.posix.basename(file.path));
+    const { candidates, source: likely } = match(file.size, path.posix.basename(file.path), file.role);
     const selected = explicit.get(file.path);
-    // Ambiguous equal-size matches need an explicit domain-level binding.
-    const source = selected ? byId.get(selected) : file.role === "sidecar" ? undefined :
-      named ?? (candidates.length === 1 ? candidates[0] : undefined);
+    const source = selected ? byId.get(selected) : likely;
     const result: ReusePlanFile = {
       candidatePath: file.path, size: file.size, role: file.role ?? "content", offset,
       source, alternatives: candidates.slice(0, 32).map((entry) => entry.id),
@@ -183,9 +170,10 @@ export function planContentReuse(input: {
   const reasons: string[] = [];
   if (files.some(file => !file.source && file.role === "content" && file.alternatives.length > 1))
     reasons.push("Several files have the same size and no unique name matches");
-  if ((offset ? likely / offset : 1) < policy.minReuseRatio)
+  const budget = reuseBudget(policy, offset, likely, offset - likely);
+  if (!budget.enough)
     reasons.push("Reuse ratio is below policy minimum");
-  if (offset - likely > policy.maxExtraDownloadBytes)
+  if (!budget.withinBudget)
     reasons.push("Extra download exceeds policy budget");
   return {
     ...definition, version: 1, id: reuseDigest(definition), files, verification: "pending",

@@ -1,8 +1,8 @@
-import { forItemMatches, forRunCopyDispatch } from "../fixtures/inputs";
+import { operationDispatcher as runWorker } from "../../src/worker/operation-dispatcher";
+import { historicalItemFeed } from "../fixtures/historical-reuse";
+import { forItemMatches } from "../fixtures/inputs";
 import { ProviderFailure } from "@podible/application/providers";
 import { tickJob } from "../fixtures/native-worker";
-import { enqueueItemMatches } from "../../src/media/reuse-items";
-import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import type { Database } from "bun:sqlite";
@@ -703,7 +703,7 @@ test("registered recent rolls back the acquisition if consideration fails and de
   const {repo,command,run,db,step,operation} = f.app;
   f.services.discover = async ()=>[];
   await run((await command("first")).jobId!);
-  const match = enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("original")])!;
+  const match = historicalItemFeed(forItemMatches(repo),f.services,workId,[offer("original")])!;
   db.run("CREATE TEMP TRIGGER reject_match BEFORE INSERT ON release_considerations BEGIN SELECT RAISE(ABORT,'receipt lost'); END");
   await expect(step(match.id)).rejects.toThrow("receipt lost");
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
@@ -761,7 +761,7 @@ test("registered recent miss never widens discovery or displaces a busy writer",
   const rows = [offer("remaster")];
   const second = await command("second");
   expect(second.jobId).toBe(first.jobId);
-  enqueueItemMatches(forItemMatches(repo),f.services,workId,rows);
+  historicalItemFeed(forItemMatches(repo),f.services,workId,rows);
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
   const [pending] = repo.jobs.listJobsByType("torrent_reuse_feed");
   expect(pending).toBeDefined();
@@ -779,7 +779,7 @@ test("registered recent miss never widens discovery or displaces a busy writer",
   const [user,requestId] = first.requestId<second.requestId
     ? ["first",first.requestId] as const : ["second",second.requestId] as const;
   await command(user,"withdraw",{requestId});
-  expect(enqueueItemMatches(forItemMatches(repo),f.services,workId,rows)?.id).toBe(pending!.id);
+  expect(historicalItemFeed(forItemMatches(repo),f.services,workId,rows)?.id).toBe(pending!.id);
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(2);
   expect(f.registrations).toEqual([]);
   f.app.expectTracks(1,null);
@@ -792,7 +792,7 @@ test("registered recent admission excludes suspended items and respects late wit
   const first = await command("first");
   await run(first.jobId!);
   repo.retention.evict({namespace:"item",id:itemIds[0]!},{expectedRevision:0,reason:"Storage pressure"});
-  const match = enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("original")]);
+  const match = historicalItemFeed(forItemMatches(repo),f.services,workId,[offer("original")]);
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
   await run(match!.id);
   const job = repo.jobs.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
@@ -800,7 +800,7 @@ test("registered recent admission excludes suspended items and respects late wit
     .values(JSON.parse(job.payload_json!).id)).toEqual([[itemIds[1]!]]);
   await command("first","withdraw",{requestId:first.requestId});
   expect(repo.jobs.getJobStatus(job.id)).toBe("cancelled");
-  expect(enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("replacement")])).toBeUndefined();
+  expect(historicalItemFeed(forItemMatches(repo),f.services,workId,[offer("replacement")])).toBeUndefined();
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(2);
   expect(f.registrations).toEqual([]);
 });
@@ -811,7 +811,7 @@ test.each(["payload","inbox"])("registered recent rejects changed %s before sele
   f.services.discover = async ()=>[];
   const first = await command("first");
   await run(first.jobId!);
-  const match = enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("original")]);
+  const match = historicalItemFeed(forItemMatches(repo),f.services,workId,[offer("original")]);
   await run(match!.id);
   const job = repo.jobs.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
   if (fault==="payload") db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.feed') WHERE id=?",[job.id]);
@@ -840,7 +840,7 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
   f.services.discover = async ()=>{throw Error("Unexpected rediscovery");};
   if (origin==="feed") {
     const mirrors = rows.filter(row=>row.release.externalId.startsWith("mirror-")).reverse();
-    expect(()=>enqueueItemMatches(forItemMatches(app.repo),f.services,workId,[{...mirrors[0]!,
+    expect(()=>historicalItemFeed(forItemMatches(app.repo),f.services,workId,[{...mirrors[0]!,
       release:{...mirrors[0]!.release,externalId:"https://private.invalid/token"}}])).toThrow();
     f.services.recent = async family=>{
       expect(family).toBe(album.family);
@@ -851,8 +851,8 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
     await app.run(feed!.id);
   } else {
     expect(app.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(0);
-    expect(runCopyDispatch(forRunCopyDispatch(app.repo),undefined,f.services)).toBe(true);
-    expect(runCopyDispatch(forRunCopyDispatch(app.repo),undefined,f.services)).toBe(false);
+    expect(await runWorker({db:app.repo.db,getSettings:()=>app.repo.settings.ensureSettings(),itemServices:f.services})()).toBe(true);
+    expect(await runWorker({db:app.repo.db,getSettings:()=>app.repo.settings.ensureSettings(),itemServices:f.services})()).toBe(false);
     expect(app.db.query("SELECT DISTINCT target_id FROM lifecycle_selected_copies").values()).toEqual([[workId]]);
   }
   const [job] = app.repo.jobs.listJobsByType("torrent_reuse");
@@ -889,12 +889,12 @@ test.each(["decision","feed","policy","foreign"] as const)("registered reuse rej
   await run((await command("first")).jobId!);
   if (fault==="foreign") {
     const mirror = mirrors[0]!;
-    expect(()=>enqueueItemMatches(forItemMatches(repo),f.services,workId,[{...mirror,transfer:{...mirror.transfer,clientId:"foreign"}}]))
+    expect(()=>historicalItemFeed(forItemMatches(repo),f.services,workId,[{...mirror,transfer:{...mirror.transfer,clientId:"foreign"}}]))
       .toThrow("Foreign seed client");
     expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(0);
     return;
   }
-  const feed = enqueueItemMatches(forItemMatches(repo),f.services,workId,mirrors);
+  const feed = historicalItemFeed(forItemMatches(repo),f.services,workId,mirrors);
   expect(feed).toBeDefined();
   await run(feed!.id);
   const [job] = repo.jobs.listJobsByType("torrent_reuse");
@@ -930,7 +930,7 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
   await expect(step(job)).rejects.toThrow("Lost register response");
   const {clientId,nativeId} = mirror!.transfer;
   expect(repo.registrations.state({clientId,infoHash:nativeId}).users).toMatchObject([{operationId}]);
-  const feed = enqueueItemMatches(forItemMatches(repo),f.services,workId,[mirror!]);
+  const feed = historicalItemFeed(forItemMatches(repo),f.services,workId,[mirror!]);
   expect(feed).toBeDefined();
   await run(feed!.id);
   expect(repo.jobs.listJobsByType("torrent_reuse").map(row=>row.id)).toEqual([job]);

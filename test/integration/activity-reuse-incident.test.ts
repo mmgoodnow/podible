@@ -1,3 +1,4 @@
+import { historicalSeed } from "../fixtures/historical-reuse";
 import { forQueueCrossSeed } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
@@ -7,7 +8,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
-import { queueCrossSeed } from "../../src/media/cross-seed";
 import { testStores } from "../fixtures/stores";
 import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
@@ -29,7 +29,7 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
     const [releaseId] = repo.releaseInbox.ingest(feed.id, [{ mediaType: "tv", title: "raw-release-title",
       provider: "PrivateHD", url: settings.prowlarr.url + "/download?apikey=offer-secret", guid: "candidate",
       infoHash: null, sizeBytes: 100, seeders: 1, leechers: 0, raw: {} }], at);
-    const receipt = queueCrossSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope: { media: "tv", targetId: request.targetId }, releaseId });
+    const receipt = historicalSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope: { media: "tv", targetId: request.targetId }, releaseId });
     const fail = (code: string) => db.query("UPDATE operations SET status='failed',failure=?,failures=3 WHERE id=?")
       .run(code,repo.jobs.getJobExecution(receipt.jobId)!.run_id);
     fail("podible:metainfo-http:429");

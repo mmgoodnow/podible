@@ -10,10 +10,6 @@ import { managedRoots, type StorageRoots } from "./managed-roots";
 import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
-import { scopeSeedEvidence,
-  queueMatchedReuse, queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue } from "./seed-queue";
-import type { FamilyRegistration } from "./formats";
-export { queueMatchedReuse, queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue };
 import type { ReleaseOffer } from "./release-offer";
 import { assertVideoStorage } from "../media/video-storage";
 import type { TorrentClient } from "./torrent-client";
@@ -21,7 +17,6 @@ import { isBookCrossSeedScope,
   type CrossSeedCommand, type CrossSeedScope, type CrossSeedPolicy } from "./cross-seed-state";
 import { planContentReuse, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate } from "./reuse-layout";
-import { selectedCopies } from "./selected-copies";
 import { completedCanonicalReuseSources } from "./reuse-source-inventory";
 import { effectCheckpoint } from "../runtime/execution-effects";
 
@@ -42,18 +37,10 @@ export const configuredClient = async (settings: StorageRoots, scope: CrossSeedS
 export const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
-export function selectedSeedEvidence(repo: Parameters<typeof scopeSeedEvidence>[0] & Parameters<typeof selectedCopies>[0],
-  binding: FamilyRegistration, scope: CrossSeedScope, acquisitionId: number, keys: string[]) {
-  const copies = [...new Set(keys)].flatMap(key => selectedCopies(repo, scope, acquisitionId, key));
-  return scopeSeedEvidence(repo, binding, scope, copies.map(copy => ({
-    selectionCopyId: copy.id, origin: "acquisition-search",
-  })));
-}
-
 export { reuseCandidate } from "./reuse-layout";
 
 /** Read a bounded pool of exact registered objects, not a synthetic season/torrent. */
-type SeedSources = Parameters<typeof assertCrossSeedDemand>[0] & Parameters<typeof assertVideoStorage>[0]
+type SeedSources = Parameters<typeof assertVideoStorage>[0]
   & Parameters<typeof completedCanonicalReuseSources>[0]["repo"]
   & {crossSeed:Pick<CrossSeedRepo,"filePages">};
 
@@ -95,7 +82,6 @@ async function availableSources(inventory:CatalogSources | ExactInventory,
     return sources;
   }
   const {repo,scope,settings} = inventory;
-  assertCrossSeedDemand(repo,scope);
   const {contentRoot,downloadRoot} = await storageRoots(settings,scope);
   if (!isBookCrossSeedScope(scope)) await assertVideoStorage(repo, contentRoot);
   const ownedRoot = await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });

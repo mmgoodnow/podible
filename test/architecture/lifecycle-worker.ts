@@ -10,6 +10,7 @@ import { fixtureServices } from "../fixtures/tv-services";
 import { probeVideo } from "../../src/media/probe-video";
 import { configuredTvCatalog } from "../../src/tv/catalog";
 import * as engine from "@podible/engine/step";
+import * as gateway from "@podible/lifecycle/engine-decision";
 import { registrations } from "../../src/worker/lifecycle/readers";
 import { calls, external, feedSource, record } from "./lifecycle-client";
 
@@ -48,6 +49,23 @@ function served(serverPath:string, kind:"movies"|"tv") {
 }
 movies.library.verify=async (_movie,paths)=>paths.length===1 && served(paths[0],"movies");
 tv.library.verify=async (_entry,files)=>files.length===1 && served(files[0].serverPath,"tv");
+// Stop after a decision is durable and before the worker invokes its actor.
+// Both kinds of work must traverse this same dispatch boundary.
+if (mode.startsWith("crash-shared-")) {
+  const wanted=mode==="crash-shared-acquisition" ? "get-file-list" : mode==="crash-shared-reuse" ? "reuse-add" :
+    mode==="crash-shared-rss" ? "read-listings" : "repair-view";
+  const next=gateway.runEffect;
+  spyOn(gateway,"runEffect").mockImplementation((decision,observe,commit,at)=>{
+    const effect=decision.effects[0];
+    if (effect?.action.kind===wanted) {
+      const saved=db.query("SELECT id FROM lifecycle_engine_events WHERE decision->>'$.effects[0].id'=?").get(effect.id);
+      if (!saved || (db.inTransaction && !["read-listings","repair-view"].includes(wanted))) throw Error("Action was not durably committed");
+      record(root,"stopped-effect",wanted);
+      process.kill(process.pid,"SIGKILL");
+    }
+    return Reflect.apply(next,gateway,[decision,observe,commit,at]);
+  });
+}
 const original=engine.step;
 function traced(...[state,input]:Parameters<typeof original>) {
   assertData(state);

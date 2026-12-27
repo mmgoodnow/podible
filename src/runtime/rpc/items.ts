@@ -1,13 +1,12 @@
-import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
 import { itemJobs } from "../persistence/jobs";
 import { requireCatalogHost } from "../family-host";
-import { crossSeed } from "../persistence/transfers";
+import { reuseSavedItems } from "../persistence/engine-seed";
 import { requestItems, reuseItems, upgradeItems, withdrawItems } from "../../application/items";
 import { familyFor } from "../../media/item-family";
 import { familyById, familyByStorage, linkedFamilies, type FamilyRegistration } from "../../media/formats";
-import { discoverSeed, seedListings } from "../../media/reuse-items";
+import { restore } from "../../worker/lifecycle/session";
 import { itemsRouter } from "../../rpc/items-router";
 import { bind, type RpcServices } from "./binding";
 
@@ -23,13 +22,6 @@ export function bindings(db: Database, queue: JobStore, itemServices?: RpcServic
     if (entry.sources.family !== binding.family) throw Error("Mismatched catalog binding");
     return entry;
   }
-  const seeds = crossSeed(db, queue.writeFence(db));
-  const discovery = {
-    ...methods(queue, "transaction", "getJobStatus", "createJob"),
-    itemJobs: methods(jobs, "owned", "seedScope", "family"),
-    crossSeed: methods(seeds, "optimisticRegistration", "hasRegistration", "saveReceipt", "attemptsForOffer",
-        "seedReceipt"),
-  };
   const { routes } = itemsRouter;
   const ownedProvider = (userId: number) => (id: string) => {
     const { workId } = jobs.owned(id, userId);
@@ -72,12 +64,8 @@ export function bindings(db: Database, queue: JobStore, itemServices?: RpcServic
     })),
     bind(routes.reuse, reuseItems, ({ userId }) => ({
       requireRegisteredFamily: requireRegisteredFamily(userId),
-      discoverMine(id) {
-        const entry = ownedProvider(userId)(id);
-        return discoverSeed(discovery, {
-          registrations, sources: seedListings(entry.sources),
-          client: itemServices?.client && { id: itemServices.client.id }, discover: itemServices?.discover,
-        }, id, userId);
+      async discoverMine(id) {
+        return queue.transaction(()=>reuseSavedItems(db,id,userId,restore));
       },
     })),
     bind(routes.withdraw, withdrawItems, ({ userId }) => ({

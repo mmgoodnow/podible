@@ -180,20 +180,18 @@ async function backfill(sweep: Sweep) {
   const requestId = randomUUID();
   const { jobId: id } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
   const common = {
-    ...methods("eligible", "receipt", "progress", "update", "record"),
-    matching: methods("book", "movie", "series", "matchBooks", "matchMovies", "matchSeries"),
+    ...methods("receipt", "progress", "update", "record"),
   };
   await sweep.run(f, {
     kind: "torrent_reuse_backfill", id, operation: advanceBackfill, status: "ready", stage: "providers",
     grants: { ...common, inventory: fn, retained: fn },
     inspect(d, check) {
       if (!("retained" in d)) throw Error("Missing retained history");
-      check(d.matching.book(scope.targetId), { ...novel, language: null }, "backfill work");
       check(d.retained("ebook", 0, old), [listing(old, "ebook", "Unrelated")], "backfill history");
-      expect(d.eligible(scope)).toBe(true);
+      expect("matching" in d || "eligible" in d).toBe(false);
     },
   });
-  expect(reviewed).toEqual(["Unrelated"]);
+  expect(reviewed).toEqual([]);
   expect(searched).toEqual([]);
   await sweep.run(f, {
     kind: "torrent_reuse_backfill", id, operation: advanceBackfill,
@@ -209,9 +207,9 @@ async function backfill(sweep: Sweep) {
       check(lookup.cached(), null, "empty search cache");
     },
   });
-  expect(planner.calls).toHaveLength(1);
-  expect(searched).toEqual([[[tracker], "Aster Tide", "ebook", 50]]);
-  expect(reviewed).toEqual(["Unrelated", novel.title]);
+  expect(planner.calls).toHaveLength(0);
+  expect(searched).toEqual([[[tracker], target.query, "ebook", 50]]);
+  expect(reviewed).toEqual([]);
   expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(repo), { requestId })).toMatchObject({
     status: "completed", scanned: 1, queued: 1, skipped: 1, errors: 0,
   });

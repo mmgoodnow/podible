@@ -1,3 +1,4 @@
+import { historicalSeed } from "./historical-reuse";
 import { forMovieAdmission, forQueueCrossSeed, forStateWrite } from "./inputs";
 import { finishFixtureVideo } from "./pressure";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -14,7 +15,7 @@ import { prepareVideoStorage } from "../../src/media/video-storage";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
-import { queueCrossSeed, type CrossSeedAdapters } from "../../src/media/cross-seed";
+import { type CrossSeedAdapters } from "../../src/media/cross-seed";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { TorrentNotFoundError, type TorrentClient, type DownloadLocation } from "../../src/media/torrent-client";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
@@ -68,7 +69,7 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
     counts: () => ({ adds, resumes, stops }), cleanup: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-export async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command), allowFailure = false) {
+export async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command), allowFailure = false) {
   if (allowFailure) f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(receipt.jobId);
   const runtime = await testWorker(f.ctx);
   try {
@@ -81,6 +82,8 @@ export async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = 
       expect(f.repo.jobs.getJob(receipt.jobId)?.error).toBeNull();
       expect(f.repo.jobs.getJob(receipt.jobId)?.status).toBe("succeeded");
     }
-    return f.repo.crossSeed.receipt(f.command.operationId)!;
+    const completed=f.repo.crossSeed.receipt(f.command.operationId)!;
+    if (!completed.jobId) throw Error("Missing historical job");
+    return {...completed,jobId:completed.jobId};
   } finally { await runtime.stop(); }
 }

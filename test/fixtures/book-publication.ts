@@ -1,8 +1,8 @@
+import { historicalBookDispatch } from "./historical-reuse";
 import { forBookViewEntries, forScheduleBookCopies } from "./inputs";
 import type { TestStores } from "./stores";
 import type { importReleaseFromPath } from "../../src/library/importer";
 import { reconcileBookView } from "../../src/library/book-storage";
-import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import type { ReleaseRow } from "../../src/app-types";
 
 // Direct importer tests use an import key instead of a running job. Job tests
@@ -21,7 +21,7 @@ export function publication(repo:TestStores, release:ReleaseRow, root:string):Pa
     publishedAsset:({importKey})=>importKey ? repo.assets.findAssetByImportKey(importKey) : null,
     updateMetadata:changes=>{ repo.catalog.updateBookMetadata(release.book_id,changes); },
     imported:id=>{ repo.bookReleases.setStatus(id,"imported"); },
-    approveCopies:()=>{scheduleBookCopies(forScheduleBookCopies(repo),release);},
+    approveCopies:()=>{historicalBookDispatch(forScheduleBookCopies(repo),release);},
     reconcileView:async asset=>{await reconcileBookView(forBookViewEntries(repo),root,undefined,asset);},
   };
 }

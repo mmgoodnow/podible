@@ -1,3 +1,4 @@
+import { historicalBookDispatch } from "../fixtures/historical-reuse";
 import { forScheduleBookCopies, forStateRead } from "../fixtures/inputs";
 import { bookOutcome, failureMessage, jobOutcome } from "../../src/job-outcome";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -7,7 +8,6 @@ import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
-import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
@@ -401,7 +401,7 @@ test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
   "refuses to strand a standalone %s operation after conversion", fault => {
     using db = new Database(":memory:");
     const { repo } = setup(db);
-    const id = scheduleBookCopies(forScheduleBookCopies(repo), { id: 1, book_id: 2, media_type: "audio" });
+    const id = historicalBookDispatch(forScheduleBookCopies(repo), { id: 1, book_id: 2, media_type: "audio" });
     expect(() => testStores(db)).not.toThrow();
     if (fault === "unknown") repo.operations.enqueue("future", "unknown", "scan", {});
     if (fault === "renamed") db.exec("UPDATE operations SET id='dispatch-selected-copies:' || lower(hex(randomblob(32)))");

@@ -11,7 +11,7 @@ import type { Database } from "bun:sqlite";
 import type { JobStatus } from "../app-types";
 import type { JobReader, JobLifecycle } from "./job-status";
 import { bindExecution } from "./job-records";
-import { acquisitionWork } from "./lifecycle/acquisition-schedule";
+import { acquisitionWork, reuseWork } from "./lifecycle/acquisition-schedule";
 
 // A linked operation is the job's lifecycle. It is never also an outbox job.
 // Waiting is queued with a deadline, not a worker holding a concurrency slot.
@@ -55,7 +55,7 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     .select(["o.id", "o.kind", "o.stage", "o.input_json"])
     .where("e.job_id", "is", null)
     .where("o.status", "not in", ["done", "cancelled"]));
-  const registry = new Map([metricsWork, copyWork, acquisitionWork].map(work => [work.kind, work]));
+  const registry = new Map([metricsWork, copyWork, acquisitionWork, reuseWork].map(work => [work.kind, work]));
   for (const work of extra) {
     if (registry.has(work.kind) || isOperationJob(work.kind)) throw new Error("Reserved operation kind");
     registry.set(work.kind, work);

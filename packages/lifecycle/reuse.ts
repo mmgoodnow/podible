@@ -44,7 +44,7 @@ export class ReuseStore {
       operation_id: value.command.operationId, value_json: JSON.stringify(value), updated_at: new Date().toISOString(),
     }).onConflict(oc => oc.column("operation_id").doUpdateSet(eb => ({
       value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
-    })).whereRef("lifecycle_reuse_operations.job_id", "=", "excluded.job_id")
+    })).where(sql<boolean>`lifecycle_reuse_operations.job_id IS excluded.job_id`)
       .where(sql<boolean>`lifecycle_reuse_operations.value_json->>'$.commandHash'=excluded.value_json->>'$.commandHash'`)));
     if (!result.changes) throw Error("Reuse operation UUID belongs to another command");
   }

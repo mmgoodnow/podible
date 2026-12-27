@@ -1,3 +1,4 @@
+import { historicalSeed } from "../fixtures/historical-reuse";
 import { forBookAdmission, forQueueCrossSeed } from "../fixtures/inputs";
 import { scenario, book } from "./lifecycle-library";
 import { calls } from "./lifecycle-client";
@@ -12,7 +13,6 @@ import * as engine from "@podible/engine/step";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
-import { queueCrossSeed } from "../../src/media/cross-seed";
 import * as monitorOperations from "../../src/media/cross-seed-monitor";
 import { storagePaths } from "../../src/media/managed-storage";
 import { formatJobs } from "@podible/application/formats";
@@ -529,7 +529,7 @@ async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number
   const [releaseId] = f.repo.releaseInbox.ingest("mirror",[{ mediaType:media, provider:"Mirror", guid:"copy",
     title:"Mirror", url:"https://fixture.invalid/copy", infoHash, sizeBytes:data.length, seeders:1, leechers:0, raw:{} }],now);
   const operationId = crypto.randomUUID();
-  const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo),{ operationId, scope:{ media,targetId }, releaseId });
+  const { jobId } = historicalSeed(forQueueCrossSeed(f.repo),{ operationId, scope:{ media,targetId }, releaseId });
   let location: DownloadLocation | undefined, running = false, damaged = false;
   const paths = () => names.map(name => join(downloadRoot,location!.relativePath,"Mirror",name));
   const forbidden = async () => { throw Error("Unexpected repair or removal"); };

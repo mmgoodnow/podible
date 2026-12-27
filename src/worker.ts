@@ -80,7 +80,7 @@ export async function runWorker(
   const stopNotifications = startNotificationDelivery(notifications(ctx.db).delivery, log);
   const stopOperations = startOperationWorker({
     db: ctx.db, activeLocks: ctx.activeLocks ??= new Set(), shouldStop: ctx.shouldStop,
-    itemServices: ctx.itemServices, transferMetricsAdapters: ctx.transferMetricsAdapters,
+    transferMetricsAdapters: ctx.transferMetricsAdapters,
   }, log, options.draining);
   try {
     const next = new Map<JobName, number>();

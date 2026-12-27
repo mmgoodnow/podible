@@ -21,14 +21,24 @@ const intake = "src/runtime/persistence/engine-intake.ts";
 const view = "src/runtime/persistence/engine-view.ts";
 const invoker = "src/worker/invoker.ts";
 const lifecycle = "src/worker/bindings/lifecycle.ts";
+const driver = "src/worker/lifecycle/driver.ts";
+const seedAdapter = "src/worker/lifecycle/reuse.ts";
+const seed = "src/runtime/persistence/engine-seed.ts";
+const seedStore = "src/runtime/persistence/engine-reuse.ts";
+const seedDecision = "packages/engine/reuse.ts";
+const candidates = "packages/engine/reuse-candidates.ts";
+const matcher = "packages/engine/reuse-match.ts";
+const layout = "src/media/reuse-plan.ts";
 const required = new Map([
-  [route, [intake, matching, targets, reservation, journal, gateway]],
+  [route, [intake, matching, targets, reservation, journal, gateway, seed]],
   [intake, [journal]], [binding, [intake]], ["src/http.ts", [intake]],
-  [allocation,[gateway]], [dispatcher,[lifecycle,scheduling]], [scheduling,[reservation]], [step,[demand]],
-  [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, host]],
+  [allocation,[gateway]], [dispatcher,[lifecycle,scheduling]], [scheduling,[reservation]], [step,[demand, seedDecision, candidates]],
+  [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, driver, host, seedAdapter, seedStore, seed]],
+  [seed, [gateway, seedStore]], [driver, [gateway]],
+  [seedDecision, [matcher]], [candidates, [matcher]], [layout, [matcher]],
 ]);
-const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling];
-const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|plans|consolidation|receipts|apply)\.ts$/;
+const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling, driver, seed, seedStore, seedAdapter, seedDecision, candidates, matcher, layout];
+const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|plans|consolidation|receipts|apply|reuse|reuse-candidates)\.ts$/;
 // Readers and catalog adapters translate names into evidence. A decision
 // must survive substituting an opaque family and quality vocabulary.
 const familyLiteral = /^["'`](?:book|movie|tv|audio|audiobook|ebook|mp3|m4b|epub|pdf|season|season-pack|episode|1080p|720p|tvdb:aired)["'`]$/i;
@@ -36,8 +46,8 @@ const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
 const retiredBookWorkflow = /\b(?:assessBookUpgrade|assessBookQuality|bookQualityAssessmentSchema|reviewBookCandidate|stageBookUpgrade|finalizeBookUpgrade|currentBookQualityBaseline|planSnatchGroup|bookAutomaticUpgradeAllowed|chooseBookPublications|selectPreferredAudioManifestation)\b/;
 // Keep retired orchestration off the production graph, including relocated entry points.
 const retiredPreferences = /\b(?:evaluateVideoQuality|compareVideoQuality|assessVideoUpgrade|assessCompatibleUpgrade|movieEligibility|minimumGain)\b/;
-const retiredWorkflow = /\b(?:stageInitialBook|stageBookRepair|finalizeBookPublication|queueTvAcquisition|queueTvSeasons|queueTvPackFallback|registerLibraryDownload|inspectPinnedDownload|submitDownloads|executeSeed)\b/;
-const isolated = /^src\/(?:worker\/(?:provider-step|publication-wait|video-maintenance|media-completion)|library\/quality-state|tv\/acquisition-input|media\/(?:transfer-manager|seed-execution))\.ts$/;
+const retiredWorkflow = /\b(?:stageInitialBook|stageBookRepair|finalizeBookPublication|queueTvAcquisition|queueTvSeasons|queueTvPackFallback|registerLibraryDownload|inspectPinnedDownload|submitDownloads|executeSeed|queueCrossSeed|enqueueSeed|admitSeeds|scopeSeedEvidence|queueMatchedReuse|selectedSeedEvidence|canReuse|runCopyDispatch|selectedItemEvidence|claimReuse|dispatchReuse|driveReuse)\b/;
+const isolated = /^src\/(?:worker\/(?:provider-step|publication-wait|video-maintenance|media-completion|copy-clock)|library\/quality-state|tv\/acquisition-input|media\/(?:transfer-manager|seed-execution|seed-queue|reuse-matching|reuse-dispatch|reuse-items))\.ts$/;
 
 // The existing graph includes type imports, re-exports and resolved relative
 // paths. No helper, even an apparently innocuous barrel, can widen the
@@ -52,6 +62,9 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   for (const [file, imports] of edges) for (const dep of imports) {
     if (file === matching || isolated.test(dep) || (file === targets && !allowed.has(dep)) ||
         (dep === reservation && ![route, scheduling].includes(file)) ||
+        (dep === matcher && file !== layout && !file.startsWith("packages/engine/")) ||
+        (dep === seedStore && ![lifecycle, seed].includes(file)) ||
+        (dep === seedAdapter && file !== lifecycle) ||
         (dep === step && ![gateway, session].includes(file)) ||
         (privateDecisions.test(dep) && !file.startsWith("packages/engine/")) ||
         (([admission, reservation, binding, gateway, "src/worker/indexer-feeds.ts"].includes(file) ||
@@ -74,6 +87,32 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
       reject(file, retiredPreferences, "uses a retired quality evaluator or relative threshold");
     if (retiredWorkflow.test(source) && !file.endsWith(".sql"))
       reject(file, retiredWorkflow, "uses a retired workflow");
+    if (!file.endsWith(".sql") && file !== gateway) {
+      // Check every production helper, including one moved outside the worker.
+      // JSON paths in SQL and worker telemetry are observations, not actions.
+      if (/\b(?:effects|receipt|committedEffect|receiptFor|runEffect|driveLifecycle|dispatchLifecycle|enqueueReuse|submitSeed|claimIndependent)\b|reuse-/.test(source)) {
+        const code = sources.transformSync(source);
+        if (!["packages/engine/apply.ts", "packages/engine/step.ts", "src/runtime/execution-effects.ts", "src/runtime/worker-bootstrap.ts", "src/worker/operation-runtime.ts"].includes(file) &&
+            /(?<!\$)\.effects\b|\[\s*["']effects["']\s*\]|[{,]\s*effects\s*[,}:]/.test(code))
+          errors.push(file + " reads pending engine effects outside the gateway");
+        if (/\bkind["']?\s*:\s*["']receipt["']/.test(code))
+          errors.push(file + " constructs an engine receipt outside the gateway");
+        if (/\b(?:committedEffect|receiptFor)\b/.test(code) ||
+            (![driver, route, view].includes(file) && /\brunEffect\b/.test(code)))
+          errors.push(file + " bypasses the shared lifecycle driver");
+        if (![driver, lifecycle, invoker].includes(file) && /\bdriveLifecycle\b/.test(code) ||
+            ![dispatcher, lifecycle, invoker].includes(file) && /\bdispatchLifecycle\b/.test(code))
+          errors.push(file + " runs lifecycle work outside the shared dispatcher");
+        if (file !== seedStore && file !== seed && /\b(?:enqueueReuse|submitSeed)\b/.test(code))
+          errors.push(file + " schedules unapproved reuse");
+        if (!["packages/operations/store.ts", "src/worker/metrics-operation.ts", scheduling].includes(file) &&
+            /\bclaimIndependent\b/.test(code))
+          errors.push(file + " claims work outside the shared scheduler");
+        if (file !== step && file !== seedDecision &&
+            /\bkind["']?\s*:\s*["'](?:queue-reuse|reuse-add|reuse-reconcile|reuse-metadata)["']/.test(code))
+          errors.push(file + " manufactures reuse authority outside the engine");
+      }
+    }
     if (file === "src/library/quality-agent.ts") errors.push("Retired book reviewer " + file);
     if (retiredBookWorkflow.test(source) && !file.endsWith(".sql"))
       reject(file, retiredBookWorkflow, "uses the retired book upgrade workflow");
@@ -114,6 +153,29 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     const source = files.get(file);
     if (source && pattern.test(sources.transformSync(source))) errors.push(file + " " + message);
   }
+  // A live import alone is insufficient. Each worker has one path through
+  // leasing, adapter preparation and consumption of the committed action.
+  for (const [file, pattern] of [
+    [scheduling, /\.claimIndependent\s*\(/g],
+    [dispatcher, /\bdispatchLifecycle\s*\(/g],
+    [lifecycle, /\bdriveLifecycle\s*\(/g],
+    [driver, /\bfunction\s+driveLifecycle\s*\(/g],
+    [driver, /\brunEffect\s*\(/g],
+    [view, /\brunEffect\s*\(/g],
+    [route, /\brunEffect\s*\(/g],
+    [gateway, /\bfunction\s+runEffect\s*\(/g],
+  ] as const) {
+    const count = file === route ? 2 : 1; // Feed lookup and reading are separate turns.
+    if (sources.transformSync(files.get(file) ?? "").match(pattern)?.length !== count)
+      errors.push(file + " expected " + count + " lifecycle calls or declarations matching " + pattern);
+  }
+  for (const file of [seed, seedStore, driver, seedAdapter, host, lifecycle]) {
+    reject(file, /\b(?:createJob|ensureJob|linkJob|enqueueExecution|job_executions|torrent_reuse|torrent_reuse_feed)\b|INSERT\s+INTO\s+jobs\b/i,
+      "creates a separate lifecycle job");
+  }
+  for (const file of [seedAdapter, host])
+    reject(file, /\b(?:decide|nextDecision|step|commitEvent|driveLifecycle|dispatchLifecycle)\s*\(/,
+      "adapter advances the lifecycle instead of reporting an observation");
   reject(allocation, /\b(?:ensureJob|linkJob|enqueueExecution|createJob|jobId|job_executions|dispatchAdmission|planAdmission)\b/,
     "admission assigned work to a job or planned outside step");
   reject(scheduling, /\b(?:jobs|JobStore|jobId|job_executions|job_id)\b/, "acquisition scheduling depends on a job");
@@ -154,11 +216,30 @@ export function checkDiscoveryControls() {
   edges.set(host,new Set([journal]));
   edges.set(admission, new Set([demand]));
   files.set(step, "export function step() {}");
+  files.set(scheduling, "export function claim(work) { return registry.claimIndependent(work) }");
+  files.set(dispatcher, "export function pump(work) { return dispatchLifecycle(work) }");
+  files.set(lifecycle, "export function dispatchLifecycle(work) { return driveLifecycle(work) }");
+  files.set(driver, "export function driveLifecycle(work) { return runEffect(work.read(), work.observe, work.append) }");
+  files.set(route, "export function lookup(d) { return runEffect(d, locate, save) } export function read(d) { return runEffect(d, inspect, save) }");
+  files.set(view, "export function repair(d) { return runEffect(d, link, save) }");
+  files.set(gateway, 'export function runEffect(d, observe, save) { const i = d.effects[0]; return save({kind:"receipt",receipt:{intent:i.id,result:observe(i.action)}}) }');
+  files.set(seedAdapter, "export function observe(action) { return { result: run(action) } }");
+  files.set(seed, 'export function forward(decision) { for (const c of decision.changes) if (c.kind==="queue-reuse") enqueueReuse(c) }');
   assert.deepEqual(discoveryViolations(files, edges), []);
+  for (const file of [driver, route, view]) {
+    for (const bypass of [
+      "return d.effects[0]", "return committedEffect(d)", "return receiptFor(d, result)",
+      'return {kind:"receipt",receipt}', "return runEffect(d, fake, save)",
+    ]) {
+      const broken = new Map(files).set(file, files.get(file) + " export function bypass(d) {" + bypass + "}");
+      assert.equal(discoveryViolations(broken, edges).length, 1, "Missed " + bypass + " in " + file);
+    }
+  }
   for (const [from, to] of [[matching, "bun:sqlite"], [matching, "src/public-barrel.ts"],
     [targets, "src/runtime/persistence/engine-request.ts"], [binding, reservation],
     [admission, "packages/video/quality.ts"], [host, "packages/engine/offer.ts"],
     [host, "packages/engine/plans.ts"], [route, "packages/engine/consolidation.ts"], [route, "packages/engine/quality.ts"],
+    [seed, seedDecision], [host, candidates], [seed, matcher], [route, seedStore], [route, seedAdapter],
     [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
     const graph = new Map(edges).set(from, new Set([...(edges.get(from) ?? []), to]));
     assert.deepEqual(discoveryViolations(files, graph), [from + " -> " + to]);
@@ -174,11 +255,27 @@ export function checkDiscoveryControls() {
     [step, "export function step(i: string): void; export function step(i: unknown) {}"],
     [step, "export function step() {} type FeedDecision = unknown"],
     [session, 'import { step as evaluate } from "@podible/engine/step"'],
-    [route, 'import { commitEvent as save } from "@podible/lifecycle/engine-journal"'],
+    [route, files.get(route)! + '; import { commitEvent as save } from "@podible/lifecycle/engine-journal"'],
     [admission, 'import {reserveItems as choose} from "@podible/engine/demand"'],
     [allocation, 'function project() { ensureJob() }'],
     [host, 'export const owner = input.jobId'],
     [invoker, 'dispatchLifecycle(db, job)'],
+    ["src/media/seed-queue.ts", ""],
+    ["src/worker/copy-clock.ts", ""],
+    ["src/media/alternate.ts", "export function queueMatchedReuse(command) {}"],
+    ["src/media/alternate.ts", "export function run(decision) { return dispatch(decision.effects[0]) }"],
+    ["src/media/alternate.ts", 'export function run(d) { return d["effects"].at(0) }'],
+    ["src/media/alternate.ts", "export function run({effects: pending}) { return pending[0] }"],
+    ["src/media/alternate.ts", 'export function save(receipt) { return {kind:"receipt", receipt} }'],
+    ["src/media/alternate.ts", "export function run(decision) { return committedEffect(decision) }"],
+    ["src/media/alternate.ts", 'export function run() { return {kind:"reuse-add"} }'],
+    ["src/media/alternate.ts", "export function run() { ops.claimIndependent(policy) }"],
+    [seedAdapter, "export function bypass(adapter) { return adapter.nextDecision() }"],
+    [seed, "export function push(repo) { repo.createJob(command) }"],
+    [dispatcher, "export function pump() { return dispatchLifecycle(queue.claimReuse()) }"],
+    [lifecycle, "export function dispatchLifecycle(work) { return work.kind === 'reuse' ? driveLifecycle(work) : driveLifecycle(other) }"],
+    [driver, "export function driveLifecycle(work) { return work.next() }"],
+    ["src/media/alternate.ts", "export function bypass(d) { return runEffect(d, observe, commit) }"],
     ["src/library/quality-agent.ts", "export function review() {}"],
     ["src/library/quality-state.ts", ""],
     ["src/tv/acquisition-input.ts", ""],
@@ -203,7 +300,7 @@ export function checkDiscoveryControls() {
     [intake, "db.query('SELECT * FROM lifecycle_demands')"],
     [route, "if (bestClaim(state, claims, item)) enqueue()"],
   ] as const) {
-    const broken = new Map(files).set(file, "export function example() { " + bad + " }");
+    const broken = new Map(files).set(file, files.get(file) + " export function example() { " + bad + " }");
     assert.equal(discoveryViolations(broken, edges).length, 1, "Missed discovery shortcut in " + file);
   }
 }

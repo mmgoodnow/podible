@@ -1,4 +1,3 @@
-import { reuseOffers } from "./shared-inputs";
 import type { Database } from "bun:sqlite";
 import { catalog } from "../persistence/books";
 import { activityReads } from "../persistence/queries";
@@ -7,7 +6,7 @@ import { movies, tv } from "../persistence/video";
 import { z } from "zod";
 import type { ReuseIncident, ReuseItem } from "../../application/activity-reuse-incident";
 import type { JobStore } from "../../db/job-store";
-import { crossSeedOffer } from "../../media/cross-seed";
+import { crossSeedOffer } from "../persistence/engine-seed";
 import { crossSeedCommandSchema, type CrossSeedScope } from "../../media/cross-seed-state";
 
 const payload = z.object({ operationId: z.uuid() }).strict();
@@ -18,7 +17,6 @@ export function bindIncidents(db: Database, jobs: JobStore) {
   const shows = tv(db);
   const activity = activityReads(db);
   const seeds = crossSeed(db);
-  const offers = reuseOffers(db);
 
   function reuseTitle(scope: CrossSeedScope, label: (value: string) => string): ReuseItem {
     if (scope.media === "tv") {
@@ -49,7 +47,7 @@ export function bindIncidents(db: Database, jobs: JobStore) {
       try { failure = jobs.activityReuseFailure(jobId); } catch { /* Missing evidence cannot establish the failing step. */ }
       if (!failure) return { item, failure: null };
       if (failure.stage === "inventory") return { item, failure: { stage: "inventory" } };
-      const offer = crossSeedOffer(offers, command);
+      const offer = crossSeedOffer(db, command);
       let viaProwlarr = false;
       try {
         const url = new URL(offer.url), base = new URL(prowlarr);

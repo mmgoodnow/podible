@@ -1,12 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll } from "@podible/database";
 import type { LibraryFormat } from "@podible/application/formats";
-import type { BatchIndex, Decision, Event, Facts, File, Inspection, Intent, Receipt, Slice } from "@podible/engine/values/engine";
+import type { BatchIndex, Decision, Event, Facts, File, Inspection, Slice } from "@podible/engine/values/engine";
 import type { Catalog } from "@podible/engine/values/evidence";
 import type { Registration } from "@podible/engine/values/family";
 import { assignFeed, indexTerms, type Commit } from "@podible/lifecycle/engine-journal";
 import { fingerprint } from "@podible/lifecycle/rankings";
-import type { FeedOffer } from "../../media/lifecycle-listings";
+import { listing, type FeedOffer } from "../../media/lifecycle-listings";
+import type { ReleaseOffer } from "../../media/release-offer";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
 import { arrival, describe, offers, type Offer } from "./engine-intake";
@@ -14,9 +15,12 @@ import { previousExtents, projectCatalog, readActive, selectionPin } from "./eng
 import { aliases, scopes, type Claim } from "./engine-feed-targets";
 import { openOwners, projectAssignments, type Registry } from "./engine-feed-storage";
 import { signalFeed } from "./engine-feed-signal";
-import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
+import { decide, emptySlice, runEffect } from "@podible/lifecycle/engine-decision";
 import { cachedReading } from "@podible/lifecycle/engine-readings";
 import { operations } from "./jobs";
+import { forwardCandidates } from "./engine-seed";
+import { seedClaims } from "./engine-seed-scope";
+import type { CrossSeedScope } from "../../media/cross-seed-state";
 
 export { wantedFormats } from "./engine-feed-targets";
 export type { FeedOffer } from "../../media/lifecycle-listings";
@@ -69,10 +73,6 @@ export function retainedFeed(db: Database, catalog: Catalog, source: string, lim
   return [...matches,...offers(db,adjacent.map(r=>r.id))].sort((a,b)=>a.inboxId-b.inboxId);
 }
 
-function receipt(intent:Intent,result:Receipt["result"],at:string): Event {
-  return {kind:"receipt",receipt:{intent:intent.id,at,result}};
-}
-
 type Group = ReturnType<typeof describe> & {media:LibraryFormat; ids:number[]; works:Map<string,string[]>};
 function lookup(db:Database, rows:Offer[]) {
   const groups:Group[]=[];
@@ -104,13 +104,15 @@ export function routeFeed(db: Database, registry: Registry, registrationFor: (fo
     observed=next;
     for (const row of rows) indexTerms(db,page.id,row.media,row.inboxId,titleTerms(row.title));
   },origin);
-  const intent=attempted.effects[0];
-  if (!intent || intent.action.kind!=="lookup" || intent.action.page!==page.id) return false;
-  const groups=lookup(db,rows);
-  if (observed) {
+  let groups:Group[]=[];
+  runEffect(attempted,action=>{
+    if (action.kind!=="lookup" || action.page!==page.id) throw Error("Unexpected page lookup");
+    groups=lookup(db,rows);
     const matches=groups.flatMap(g=>[...g.works].map(([work,listings])=>({work,listings})));
-    decide(db,observed,{id:page.id+":lookup",at,event:receipt(intent,{kind:"references",page:page.id,matches},at)},undefined,origin);
-  }
+    return {result:{kind:"references",page:page.id,matches} as const};
+  },event=>{
+    if (observed) decide(db,observed,{id:page.id+":lookup",at,event},undefined,origin);
+  },at);
   let retry=false;
   for (const group of groups) {
     if (!group.works.size) continue;
@@ -123,13 +125,13 @@ export function routeFeed(db: Database, registry: Registry, registrationFor: (fo
   return retry;
 }
 
-function readGroup(db: Database, registry: Registry, registration: Registration, group: Group,
-  sourceJobId:number, target:number, claims:Claim[]) {
-  const {media,ids,listings,revision,index}=group;
+function evidenceFor(db:Database, registration:Registration,
+  group: Pick<Group,"media"|"ids"|"revision">, claims:Claim[], sourceJobId?:number) {
+  const {media,ids,revision}=group;
   const itemIds=claims.map(c=>c.item);
   const {catalog,format,profile}=projectCatalog(db,claims[0]!.work,media,itemIds);
   if (registration.format!==format) throw Error("Mismatched feed reader");
-  const owners=openOwners(db,itemIds,sourceJobId);
+  const owners=sourceJobId===undefined ? [] : openOwners(db,itemIds,sourceJobId);
   const evidence:{files:File[];inspections:Inspection[]}={files:[],inspections:[]};
   const current=claims.map(c=>readActive(db,c.item,evidence));
   const at=new Date().toISOString();
@@ -159,8 +161,45 @@ function readGroup(db: Database, registry: Registry, registration: Registration,
   };
   const key:BatchIndex["key"]={work:catalog.work,catalog:catalog.revision,format,reader:registration.readerVersion,
     schema:registration.schema,kind:"listings",batch:"feed:"+revision,revision};
+  return {catalog,key,state,at};
+}
+
+export function manualEvidence(db: Database, registration: Registration, scope:CrossSeedScope, offer:ReleaseOffer) {
+  const claims=seedClaims(db,scope);
+  if (!claims.some(c=>c.demand)) throw Error("No active request for this target");
+  const row=listing(offer,[{via:"manual",source:offer.provider}]);
+  const revision=fingerprint([row]);
+  const {catalog,state,key}=evidenceFor(db,registration,{media:scope.media,ids:[],revision},claims);
+  const reading=registration.reader.readListings({catalog,listings:[row],key});
+  const source={source:offer.provider,externalId:row.id,revision:row.revision};
+  const input:BatchIndex={key,listings:[{id:row.id,source,...(row.bytes!==undefined && {bytes:row.bytes})}]};
+  return {...state,batches:[input],readings:[reading]};
+}
+
+// A backfill supplies retained observations for a known work. Use the same
+// reader and claim projection as live RSS, without admitting acquisitions.
+export function backfillCandidates(db:Database, registration:Registration, scope:CrossSeedScope,
+  ids:number[], origin:"backfill-history"|"backfill-search", backfillId:string) {
+  if (!ids.length) return 0;
+  const claims=seedClaims(db,scope);
+  if (!claims.some(c=>c.demand)) return 0;
+  const rows=offers(db,ids);
+  if (rows.some(row=>row.media!==scope.media)) throw Error("Mixed backfill formats");
+  const {listings,index,revision}=describe(rows);
+  const {catalog,state,key}=evidenceFor(db,registration,{media:scope.media,ids,revision},claims);
+  const reading=cachedReading(db,key) ?? registration.reader.readListings({catalog,listings,key});
+  return forwardCandidates(db,{...state,batches:[{key,listings:index}],readings:[reading]},
+    {scope,rows,origin,backfillId});
+}
+
+function readGroup(db: Database, registry: Registry, registration: Registration, group: Group,
+  sourceJobId:number, target:number, claims:Claim[]) {
+  const {media,ids,listings,index}=group;
+  const {catalog,key,state,at}=evidenceFor(db,registration,group,claims,sourceJobId);
   const origin={sourceJobId,target:String(target)};
-  function project(decision: Decision,_next: Facts,commit:Commit) {
+  function project(decision: Decision,next: Facts,commit:Commit) {
+    if (next.versions.length && next.readings.length)
+      forwardCandidates(db,next,{scope:{media,targetId:target},rows:offers(db,ids)});
     const assigned=new Set(decision.changes.flatMap(c=>c.kind==="assign"?[c.item]:[]));
     if (!assigned.size) return;
     const recipients=projectAssignments(db,registry,media,target,claims.filter(c=>assigned.has(c.item)),commit);
@@ -174,9 +213,9 @@ function readGroup(db: Database, registry: Registry, registration: Registration,
   const event:Event={kind:"batch",input:{key,listings:index},...(reading && {reading})};
   let next:Facts=state;
   const decision=decide(db,state,{id:crypto.randomUUID(),at,event},(d,s,c)=>{next=s;project(d,s,c);},origin);
-  const instruction=decision.effects[0];
-  if (!instruction) return decision;
-  if (instruction.action.kind!=="read-listings" || fingerprint(instruction.action.key)!==fingerprint(key)) throw Error("Unexpected discovery action");
-  const value=registration.reader.readListings({catalog,listings,key});
-  return decide(db,next,{id:crypto.randomUUID(),at,event:receipt(instruction,{kind:"listings-read",value},at)},project,origin);
+  return runEffect(decision,action=>{
+    if (action.kind!=="read-listings" || fingerprint(action.key)!==fingerprint(key)) throw Error("Unexpected discovery action");
+    const value=registration.reader.readListings({catalog,listings,key});
+    return {result:{kind:"listings-read",value} as const};
+  },event=>decide(db,next,{id:crypto.randomUUID(),at,event},project,origin),at) ?? decision;
 }

@@ -855,7 +855,7 @@ test("normalized errors never return raw messages or misclassify credential-bear
   expect(explainFailure(null)).toBeNull();
 });
 
-test("Activity retries only the failed copy dispatch, never the original import or unrelated operations", async () => {
+test("Activity preserves stopped legacy checks without reviving a retired dispatch or unrelated work", async () => {
   await using f = await fixture();
   const book = f.repo.catalog.createBook({ title: "Example", author: "Writer" });
   const store = f.repo.operations;
@@ -872,14 +872,14 @@ test("Activity retries only the failed copy dispatch, never the original import 
   const incidents = await read();
   expect(incidents).toHaveLength(1);
   expect(incidents[0]).toMatchObject({ title: "Example: cross-seeding", href: "/book/" + book.id,
-    copyDispatchId: id, jobId: null, recovery: "manual-retry" });
+    copyDispatchId: id, jobId: null, recovery: "unknown" });
   expect(JSON.stringify(incidents)).not.toContain(providerKey);
   const retry = (id: string) => f.ctx().execute(f.router.routes.retryCopyDispatch, { id });
   await expect(retry(other)).rejects.toMatchObject({ code: -32602 });
-  expect(await retry(id)).toEqual({ queued: true });
   await expect(retry(id)).rejects.toMatchObject({ code: -32602 });
-  expect(await read()).toEqual([]);
-  expect(store.get(id)).toMatchObject({ stage: "enqueue", status: "ready", failures: 0, failure: null });
+  expect(await read()).toEqual(incidents);
+  expect(incidents[0]!.detail).toContain("backfill");
+  expect(store.get(id)).toMatchObject({ stage: "enqueue", status: "failed", failures: 1 });
   expect(store.get(other)?.status).toBe("failed");
   expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
 });

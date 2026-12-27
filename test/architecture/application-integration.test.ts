@@ -11,7 +11,7 @@ import * as library from "../../src/db/lifecycle/library";
 import * as registry from "../../src/media/formats";
 import type { RecoveryResource, RecoveryResult } from "../../src/media/recovery-types";
 import * as cleanup from "../../src/media/retention-execution";
-import * as reuse from "../../src/media/seed-queue";
+import * as reuse from "../../src/runtime/persistence/engine-seed";
 import type { catalogPage } from "../../src/rpc/library-router";
 import { workerInvoker } from "../../src/worker/invoker";
 import { album, offer, workId, recentPage } from "../fixtures/album";
@@ -361,7 +361,7 @@ test("A4.3 trace identity recovery reuse and cleanup through each registered fam
     await f.reopen();
     const rpc = app.serve();
     const tick = app.worker(true);
-    using seeds = spyOn(reuse, "admitSeeds");
+    using seeds = spyOn(reuse, "forwardCandidates");
     for (const job of feeds) {
       // Inspect durable admissions without asking an external daemon to seed.
       f.db.run("UPDATE operations SET due_ms=? WHERE kind='torrent_reuse'", [Date.now() + 86_400_000]);
@@ -369,7 +369,7 @@ test("A4.3 trace identity recovery reuse and cleanup through each registered fam
       expect(f.repo.jobs.getJobStatus(job)).toBe("succeeded");
     }
     await rpc("items.reuse", { requestId: ordered.requestId });
-    expect(seeds.mock.calls.map(([, batch]) => batch?.target)).toEqual([
+    expect(seeds.mock.calls.map(([, , batch]) => "scope" in batch ? [batch.scope.media,batch.scope.targetId] : [batch.grant.family,batch.grant.workId])).toEqual([
       ["movie", filmRequest.targetId], ["tv", show.targetId], ["audio", book.id], ["ebook", book.id], [album.family, workId],
     ]);
     const receipts = () => f.db.query(`SELECT r.operation_id,r.job_id,r.value_json FROM lifecycle_reuse_operations r
@@ -431,7 +431,7 @@ test("A4.3 reject missing families without alternate lifecycle routing", async (
     expect(published).toHaveLength(6);
     const lookup = registry.familyByStorage;
     using pressure = spyOn(cleanup, "runRetentionCleanup");
-    using seeds = spyOn(reuse, "admitSeeds");
+    using seeds = spyOn(reuse, "forwardCandidates");
     for (const [i, media] of (["audio", "ebook", "movie", "tv", "album"] as const).entries()) {
       const missing = ["books", "books", "movies", "tv", album.family][i]!;
       using resolve = spyOn(registry, "familyByStorage").mockImplementation((key, registrations) =>

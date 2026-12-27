@@ -11,6 +11,7 @@
     "./retention": "./retention.ts",
     "./eviction": "./eviction.ts",
     "./rejections": "./rejections.ts",
+    "./reuse-match": "./reuse-match.ts",
     "./step": "./step.ts",
     "./values/*": "./values/*.ts",
     "./choices": "./choices.ts",

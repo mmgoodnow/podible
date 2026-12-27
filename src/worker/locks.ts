@@ -4,7 +4,7 @@ import type { TvRepo } from "../tv/repo";
 import { isOperationJob, jobPolicy } from "../job-types";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import { itemCommand } from "@podible/application/item-command";
-import { bookLockKey, seedAdmission, videoLockKey } from "../media/reuse-policy";
+import { bookLockKey, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
 
 const GLOBAL_LOCK_KEY = "*";
@@ -40,7 +40,7 @@ type ResourceStores = {
   bookReleases: Pick<BookReleases, "get">;
   movies: Pick<MovieRepo, "acquisition" | "publicationAcquisitionId">;
   tv: Pick<TvRepo, "acquisition" | "publicationAcquisitionId">;
-} & Parameters<typeof seedAdmission>[0];
+};
 type Resources = { keys: string[]; blocked?: () => boolean };
 
 
@@ -48,7 +48,7 @@ export function jobResources(repo: ResourceStores, job: JobRow): Resources {
   if (!isOperationJob(job.type)) throw Error("Retired operation");
   const { resource, exclusive } = jobPolicy[job.type];
   if (exclusive || resource === "exclusive" || resource === "stewardship") return { keys: [GLOBAL_LOCK_KEY] };
-  if (resource === "reuse") return { keys: [seedAdmission(repo,job)?.key ?? GLOBAL_LOCK_KEY] };
+  if (resource === "reuse") return { keys: [GLOBAL_LOCK_KEY] };
   if (resource === "work") {
     const parsed = itemCommand.safeParse(parseJson(job.payload_json));
     return { keys: parsed.success

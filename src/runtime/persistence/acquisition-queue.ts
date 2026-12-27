@@ -5,27 +5,35 @@ import { OperationStore } from "../../db/operations";
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { acquisitionFamily } from "../../db/lifecycle/admission-scope";
-import { acquisitionWork } from "../../db/lifecycle/acquisition-schedule";
-import { bookLockKey, videoLockKey } from "../../media/reuse-policy";
+import { acquisitionWork, reuseWork } from "../../db/lifecycle/acquisition-schedule";
+import { targetLock } from "../../media/reuse-policy";
+import { crossSeed } from "./transfers";
 import { lockSetsConflict } from "@podible/operations/admission";
 import { projectContinuation } from "./engine-feed-storage";
+
+type Operation = { id: string, kind: string };
+type Work = { kind: "acquisition", id: string, family: FamilyIdentity } | { kind: "reuse", id: string };
 
 export function acquisitionQueue(db: Database, familyIdentities: readonly FamilyIdentity[], locks: Set<string>, leaseMs = acquisitionWork.leaseMs) {
   const ops = new OperationStore(db, () => {});
   const attempts = new AttemptStore(db);
-  const work = { ...acquisitionWork, leaseMs };
+  const kinds = [acquisitionWork.kind, reuseWork.kind];
   const familyFor = (id: string) => acquisitionFamily(db, id, familyIdentities);
-  const keys = (id: string) => {
+  function describe(row: Operation) {
+    const id = row.id.slice(row.kind.length + 1);
+    if (row.kind === "reuse") {
+      const command = crossSeed(db).seedReceipt(id)?.command;
+      if (!command) throw Error("Missing reuse operation");
+      const key = "grant" in command ? "work:" + command.grant.workId :
+        targetLock(command.scope);
+      return { id, resources: [row.id, key], policy: reuseWork };
+    }
     const rows = typedAll(db, sql<{item:string;work:string;format:string}>`
       SELECT i.id AS item,i.work_id AS work,i.format FROM lifecycle_acquisition_items m
       JOIN lifecycle_items i ON i.id=m.item_id WHERE m.acquisition_id=${id} AND m.reserved=1`);
-    return new Set(["acquisition:" + id, ...rows.map(row => {
-      const target = Number(row.item.split(":")[1]);
-      if (row.format === "audio" || row.format === "ebook") return bookLockKey(row.format, target);
-      if (row.format === "movie" || row.format === "tv") return videoLockKey(row.format, target);
-      return "work:" + row.work;
-    })]);
-  };
+    const resources = new Set([row.id, ...rows.map(r => targetLock(r))]);
+    return { id, resources: [...resources], policy: acquisitionWork };
+  }
   return {
     transaction<T>(check: () => void, action: SyncTransactionCallback<T>) {
       return immediateTransaction(db, check, action);
@@ -40,21 +48,25 @@ export function acquisitionQueue(db: Database, familyIdentities: readonly Family
     },
     claim() {
       if (locks.has("*")) return null;
-      const due = dbSql.selectFrom("operations").select("id").where("kind","=",work.kind)
-        .where("status","in",["ready","waiting","running"]).where("due_ms","<=",Date.now());
-      if (!typedGet(db,due.limit(1))) return null;
+      const operations = dbSql.selectFrom("operations").select(["id", "kind"]).where("kind", "in", kinds);
+      const now = Date.now();
+      const due = operations.where("status", "in", ["ready", "waiting", "running"]).where("due_ms", "<=", now);
+      if (!typedGet(db, due.limit(1))) return null;
       const admitted = immediateTransaction(db, () => {}, () => {
+        // Rebuild both kinds of live ownership under the SQLite writer lock.
+        // Another process has a different in-memory set, even for this target.
         const busy = new Set(locks);
-        for (const row of typedAll(db,dbSql.selectFrom("operations").select("id")
-          .where("kind","=",work.kind).where("status","=","running").where("due_ms",">",Date.now())))
-          for (const key of keys(row.id.slice("acquisition:".length))) busy.add(key);
-        for (const row of typedAll(db,due.orderBy("due_ms").orderBy("id"))) {
-          const id = row.id.slice("acquisition:".length);
-          const resources = [...keys(id)];
+        for (const row of typedAll(db, operations.where("status", "=", "running").where("due_ms", ">", now)))
+          for (const key of describe(row).resources) busy.add(key);
+        // A newly released item can start before background seed inspections.
+        for (const row of typedAll(db, due.orderBy("kind").orderBy("due_ms").orderBy("id"))) {
+          const { id, resources, policy } = describe(row);
           if (lockSetsConflict(busy, resources)) continue;
-          const family = familyFor(id);
-          const claim = ops.claimIndependent(work, row.id);
-          if (claim) return {id,family,claim,resources};
+          const claim = ops.claimIndependent({ ...policy, leaseMs }, row.id);
+          if (!claim) continue;
+          const work: Work = row.kind === "reuse" ? { kind: "reuse", id } :
+            { kind: "acquisition", id, family: familyFor(id) };
+          return { work, claim, resources };
         }
         return null;
       });

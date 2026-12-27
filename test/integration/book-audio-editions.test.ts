@@ -1,10 +1,10 @@
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { forBuildManifestationChapters, forCrossSeedOffer, forReadSelection } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-intent";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { crossSeedOffer } from "../../src/media/cross-seed";
 import { readSelection } from "../../src/media/selected-copies";
 import { rm } from "node:fs/promises";
 import { fixture, matching, releases } from "../fixtures/audio-editions";

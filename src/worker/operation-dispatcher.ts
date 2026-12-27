@@ -1,6 +1,5 @@
 import { withAgentUsageAccounting } from "../agent-usage";
 import { currentEffects, defaultStallMs, StepDeadlineError, validateStallMs, withExecutionEffects } from "../runtime/execution-effects";
-import { isExecutionInterruption } from "../runtime/execution-control";
 import { settings } from "../runtime/persistence/accounts";
 import { acquisitionQueue } from "../runtime/persistence/acquisition-queue";
 import { operations } from "../runtime/persistence/jobs";
@@ -14,7 +13,6 @@ import { storagePressure } from "../media/download-capacity";
 import { LostLease } from "../runtime/lease";
 import { holdOperation } from "./job-operation";
 import { dispatchLifecycle } from "./bindings/lifecycle";
-import { bindCopyDispatch } from "./copy-clock";
 import { workerJobs } from "./job-connection";
 import { jobPolicy } from "../job-types";
 import { createAdmission, exclusivePending } from "./operation-admission";
@@ -23,8 +21,7 @@ import { periodicPrefix } from "./periodic";
 
 type Options = Parameters<typeof bindJobRunner>[1] & { leaseMs?: number };
 
-// The scheduler is the only owner of the claim loop and independent copy
-// clock. Neither is available to the selected operation.
+// The scheduler is the only owner of the claim loop.
 export function operationDispatcher(host: WorkerStartup, options: Options = {}) {
   if ("processJob" in options) throw new Error("Cannot replace worker dispatch");
   if (options.stallMs !== undefined) validateStallMs(options.stallMs);
@@ -39,22 +36,20 @@ export function operationDispatcher(host: WorkerStartup, options: Options = {}) 
     getJsonState: config.getJsonState.bind(config),
     setJsonState: config.setJsonState.bind(config),
   };
-  const dispatchCopy = bindCopyDispatch(db, host.itemServices);
   const nextJob = createAdmission(db, locks, options.leaseMs);
-  const acquire = bindAcquisitions(host, options, locks);
-  let preferAcquisition = false;
+  const acquire = bindLifecycle(host, options, locks);
+  let preferLifecycle = false;
   return async () => {
     if (shouldStop?.()) return false;
-    if (preferAcquisition && !exclusivePending(locks)) {
-      preferAcquisition = false;
+    if (preferLifecycle && !exclusivePending(locks)) {
+      preferLifecycle = false;
       const pending = acquire();
       if (pending) return pending;
     }
     const admitted = nextJob();
     if (!admitted) return !exclusivePending(locks) && (acquire() ?? false);
-    preferAcquisition = true;
+    preferLifecycle = true;
     const { kind, claim, jobId, release } = admitted;
-    const copies = new Set<string>();
     try {
       if (jobPolicy[kind].periodic && !claim.failures && !claim.state_json && !jobs.jobExecutionGeneration(jobId)) {
         const job = jobs.getJob(jobId)!;
@@ -66,25 +61,16 @@ export function operationDispatcher(host: WorkerStartup, options: Options = {}) 
         }
       }
       // A model response is billable even if the job loses its lease mid-call.
-      await withAgentUsageAccounting(accounting, () => runJobOperation(admitted, copies));
-    } catch (error) {
-      // Approved copies survive ordinary publication failures. After lease
-      // loss only the independent clock may pick up a committed approval.
-      if (isExecutionInterruption(error)) copies.clear();
-      throw error;
+      await withAgentUsageAccounting(accounting, () => runJobOperation(admitted));
     } finally {
       release();
-      for (const id of copies) {
-        try { dispatchCopy(id); }
-        catch { onLog?.("[operations] Copy check deferred to independent clock"); }
-      }
       onAcquisitionChange?.();
     }
     return true;
   };
 }
 
-function bindAcquisitions(host: WorkerStartup, options: Options, locks: Set<string>) {
+function bindLifecycle(host: WorkerStartup, options: Options, locks: Set<string>) {
   const {db, lifecycleReaders} = host;
   const families = [...workerRegistrations(host).map(familyIdentity), ...lifecycleIdentities(lifecycleReaders)];
   const queue = acquisitionQueue(db, families, locks, options.leaseMs);
@@ -97,7 +83,7 @@ function bindAcquisitions(host: WorkerStartup, options: Options, locks: Set<stri
   return function acquire() {
     const admitted = queue.claim();
     if (!admitted) return;
-    const {id, family, claim, release} = admitted;
+    const { work, claim, release } = admitted;
     let lease: ReturnType<typeof holdOperation>;
     try { lease = holdOperation(ops, claim, () => locks.has(claim.id)); }
     catch (error) { release(); throw error; }
@@ -117,7 +103,9 @@ function bindAcquisitions(host: WorkerStartup, options: Options, locks: Set<stri
           const settings = host.getSettings();
           // A storage check may delay a first search, never recovery of an
           // outstanding add. Its receipt must be reconciled at any capacity.
-          if (options.observeDisk && settings.retention.minimumFreeBytes > 0 && !queue.started(id)) {
+          if (work.kind === "acquisition" && options.observeDisk && settings.retention.minimumFreeBytes > 0 &&
+              !queue.started(work.id)) {
+            const { family } = work;
             const root = family.adapter === "book" ? settings.libraryRoot :
               family.adapter === "movie" ? settings.movies.managedRoot :
               family.adapter === "tv" ? settings.tv.managedRoot : undefined;
@@ -129,17 +117,17 @@ function bindAcquisitions(host: WorkerStartup, options: Options, locks: Set<stri
             }
           }
           return dispatchLifecycle(db, {
-            acquisitionId:id, check, active() { lease.assertOwned(); effects.progress(); },
+            check, active() { lease.assertOwned(); effects.progress(); },
             transaction:action => queue.transaction(check, action),
           }, settings, {
-            movie:host.movieServices?.library, tv:host.tvServices?.library,
-            probe:family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
-          }, family, lifecycleReaders);
+            movie:host.movieServices?.library, tv:host.tvServices?.library, items:host.itemServices,
+            probe:work.kind === "acquisition" && work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
+          }, work, lifecycleReaders);
         });
         ops.advance(claim, () => {
           lease.assertOwned();
           if (next.to !== "done" && next.to !== "handoff") return next;
-          queue.finish(id,next.to === "handoff");
+          if (work.kind === "acquisition") queue.finish(work.id,next.to === "handoff");
           return {to:"done"};
         });
       } catch (error) {

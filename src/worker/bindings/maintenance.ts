@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
 import { assets, bookTorrents, catalog, testRequests } from "../../runtime/persistence/books";
-import { itemJobs as orderedJobs } from "../../runtime/persistence/jobs";
+import { itemJobs as orderedJobs, operations } from "../../runtime/persistence/jobs";
 import { contentLoss, registrations as registrationJournal, retention as retentionStore, tvRetention } from "../../runtime/persistence/lifecycle";
 import { readStewardshipInventory, readTorrentRetirementConsumers, retentionInventory, setStewardshipBindingProof } from "../../runtime/persistence/queries";
 import { crossSeed, releaseHealth, reuse, trackerAnnounces, transferMetrics } from "../../runtime/persistence/transfers";
@@ -421,10 +421,10 @@ function collection(db: Database, jobs: JobStore, services: Providers, turn: Ste
       operationId, clientId: ref.clientId, infoHash: ref.nativeId,
       check: () => checkOptimisticSeed({
         ...inspection,
-        client: provider({ active }, async (scope, downloads) => {
+        client: provider({ active }, async (scope, downloads, rootId) => {
           const client = scope
             ? await (services.stewardshipAdapters?.optimistic?.client?.(scope) ?? managedClient(formatJobs[scope.media].rootId, downloads))
-            : services.itemServices?.client;
+            : rootId ? managedClient(rootId,downloads) : services.itemServices?.client;
           if (!client) throw Error("Seed client not configured");
           return scopedSeedClient(client, { ref, location }, active, "monitor");
         }),
@@ -432,7 +432,10 @@ function collection(db: Database, jobs: JobStore, services: Providers, turn: Ste
           const receipt = records.seedReceipt(operationId);
           if (!receipt) return null;
           const { jobId, command } = receipt;
-          return { jobId, source: "scope" in command ? { scope: command.scope } : { transferId: command.offer.transfer.id } };
+          const status = jobId === undefined && operations(db).get("reuse:"+operationId)?.status;
+          const running = status==="running" || status==="ready" || status==="waiting";
+          return { jobId, running, source: "scope" in command ? { scope: command.scope } :
+            "listing" in command ? {rootId:formatJobs[command.sourceFormat].rootId} : { transferId: command.offer.transfer.id } };
         },
       }, operationId),
     })),

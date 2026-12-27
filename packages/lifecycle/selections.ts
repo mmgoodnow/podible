@@ -87,7 +87,7 @@ export class SelectionStore {
     for (const id of [scope.targetId,acquisitionId]) {
       if (typeof id==="number" ? !Number.isSafeInteger(id) || id<=0 : !id.trim()) throw Error("Invalid selection identity");
     }
-    if (typeof scope.targetId!==typeof acquisitionId) throw Error("Mismatched selection identities");
+    if (typeof scope.targetId==="string" && typeof acquisitionId!=="string") throw Error("Mismatched selection identities");
     return this.db.transaction(() => {
       this.beforeWrite();
       const previous = this.get(scope.media, acquisitionId, selected.key);

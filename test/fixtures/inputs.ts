@@ -90,13 +90,6 @@ export function forCancelCrossSeedBackfill({ jobs, settings }: TestStores) {
   };
 }
 
-export function forCanReuse(s: TestStores) {
-  return {
-    crossSeed: { hasFiles: s.crossSeed.hasFiles.bind(s.crossSeed) },
-    ...forCrossSeedDemand(s),
-  };
-}
-
 export function forCanWatchTransfer({ catalog, movies, tv }: TestStores) {
   return {
     catalog: { claims: catalog.claims.bind(catalog), getBookRow: catalog.getBookRow.bind(catalog) },
@@ -159,12 +152,7 @@ export function forCrossSeedDemand({ catalog, movies, tv, retention }: TestStore
   };
 }
 
-export function forCrossSeedOffer({ selections, releaseInbox }: TestStores) {
-  return {
-    selections: { copy: selections.copy.bind(selections) },
-    releaseInbox: { entries: releaseInbox.entries.bind(releaseInbox) },
-  };
-}
+export function forCrossSeedOffer({db}: TestStores) { return db; }
 
 export function forCrossSeedPlan(s: TestStores) {
   return {
@@ -339,6 +327,7 @@ export function forQueueBookSelection({ jobs, catalog, assets, rankings }: TestS
 
 export function forQueueCrossSeed(s: TestStores) {
   return {
+    db:s.db,
     ...forCrossSeedDemand(s),
     selections: { copy: s.selections.copy.bind(s.selections) },
     releaseInbox: { entries: s.releaseInbox.entries.bind(s.releaseInbox) },
@@ -604,33 +593,6 @@ export function forReusableTvSources({ settings, jobs, releaseHealth, tv }: Test
     jobExecutionGeneration: jobs.jobExecutionGeneration.bind(jobs),
     releaseHealth: { isOfferBlocked: releaseHealth.isOfferBlocked.bind(releaseHealth) },
     tv: { versionSources: tv.versionSources.bind(tv) },
-  };
-}
-
-export function forRunCopyDispatch(s: TestStores) {
-  const queue = forQueueSelectedCrossSeeds(s);
-  return {
-    ...queue,
-    selections: {
-      ...queue.selections,
-      get: s.selections.get.bind(s.selections),
-      keys: s.selections.keys.bind(s.selections),
-    },
-    crossSeed: {
-      ...queue.crossSeed,
-      reuseOwner: s.crossSeed.reuseOwner.bind(s.crossSeed),
-      seedReceipt: s.crossSeed.seedReceipt.bind(s.crossSeed),
-    },
-    itemJobs: {
-      family: s.itemJobs.family.bind(s.itemJobs),
-      owned: s.itemJobs.owned.bind(s.itemJobs),
-      seedScope: s.itemJobs.seedScope.bind(s.itemJobs),
-    },
-    operations: {
-      claimIndependent: s.operations.claimIndependent.bind(s.operations),
-      advance: s.operations.advance.bind(s.operations),
-    },
-    assets: { listAssetsByBook: s.assets.listAssetsByBook.bind(s.assets) },
   };
 }
 

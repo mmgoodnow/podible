@@ -104,10 +104,10 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
     for (const failure of reads.failedCopies()) {
       const item = reuseItem(failure.item);
       incidents.push({ ...item, key: failure.id, copyDispatchId: failure.id, jobId: null, nextWakeAt: null,
-        recovery: "manual-retry", code: failure.invalid ? "invalid-copy-evidence" : "reuse-enqueue-failed",
+        recovery: "unknown", code: failure.invalid ? "invalid-copy-evidence" : "reuse-enqueue-failed",
         detail: (failure.invalid ? "Podible could not read the saved alternatives for this release."
           : `Podible couldn't queue checks for additional trackers after ${failure.attempts} attempts.`)
-          + " Retrying checks the alternatives without downloading the original again." });
+          + " Start a cross-seed backfill to check current files." });
     }
   } catch { warnings.push("Some cross-seeding failures could not be read."); }
   let jobs: Job[] = [];

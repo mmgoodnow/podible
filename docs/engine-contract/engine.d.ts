@@ -73,6 +73,7 @@ export type Placement = {
 }
 export type Binding = { index: number, file: Id, revision: Revision }
 export type Transfer = {
+  identity?: Id
   id: Id, release: Id, placement: Placement, authority: "managed" | "external" | "unknown"
   bindings: readonly Binding[]
   protection: "isolated-writes" | "read-only" | "unverified"
@@ -126,8 +127,32 @@ export type Admission = {
   approval: "granted" | "required" | "denied", reserveBytes?: number
 }
 
+// A saved prospect is a reason to inspect a release, never authority to add it.
+export type ReuseCandidate = {
+  release: Id, revision: Revision, key: BatchKey, items: Some<Id>, versions: Some<Id>, origins: Some<Id>
+}
+export type ReuseFile = {
+  file: Id, revision: Revision, bytes: number, name: Id, items: readonly Id[], blocked?: boolean
+}
+export type ReusePolicy = { minReuseRatio: number, maxExtraDownloadBytes: number }
+export type ReuseRequest = {
+  release: Id, revision: Revision, identity?: Id, items: readonly Id[], sources: readonly ReuseFile[]
+  placement: Placement, blocked: boolean, registered: boolean, wanted: boolean
+  bytes?: number, origin?: "saved" | "rss" | "backfill" | "manual", inspected?: number
+  policy: ReusePolicy & { isolatedWrites?: boolean, maxInspections?: number }
+}
+export type ReuseManifest = {
+  kind: "reuse-manifest", identity: Id, blocked: boolean, registered: boolean
+  members: readonly { index: number, bytes: number, name: Id, role: "content" | "sidecar", items?: readonly Id[] }[]
+  pieceLength?: number
+}
+
 // Each intent requests one action. Dispatchers return observations and never pick a fallback.
 export type Action =
+  | { kind: "reuse-metadata", release: Id, revision: Revision }
+  | { kind: "reuse-add", release: Id, identity: Id, placement: Placement, bindings: Some<Binding>,
+      access: "read-only" | "isolated-writes", extraBytes: number }
+  | { kind: "reuse-reconcile", original: Id, identity: Id, placement: Placement, release: Id }
   | { kind: "search", endpoint: Id, query: Id, items: Some<Id> }
   | { kind: "read-listings", key: BatchKey, reply?: Revision }
   | { kind: "read-files", key: FileKey, reply?: Revision }
@@ -148,6 +173,7 @@ export type Intent = { id: Id, guards: Some<Guard>, action: Action }
 export type Receipt = {
   intent: Id, at: Instant
   result:
+    | ReuseManifest
     | { kind: "discovery", search: Search, batches: readonly BatchIndex[] }
     | { kind: "hints", input: InputKey, model: ModelRevision, reply: Revision }
     | { kind: "listings-read", value: ListingReading }
@@ -167,6 +193,9 @@ export type Wake = {
      | "no-progress" | "publication-poll" | "seed-commitment" | "retention"
 }
 export type Event =
+  | { kind: "reuse", request: ReuseRequest }
+  | { kind: "reuse-candidates", keys: readonly BatchKey[], policy: ReusePolicy, limit?: number,
+      known?: readonly { release: Id, provider?: Id, identity?: Id, registered?: boolean, blocked?: boolean, selected?: boolean }[] }
   | { kind: "requested" | "withdrawn", demand: Demand }
   | { kind: "catalog", catalog: CatalogIndex }
   | { kind: "policy", policy: Policy }
@@ -186,6 +215,8 @@ export type Reason =
 
 export interface Slice {
   guards: Some<Guard>
+  reuse?: readonly ReuseRequest[]
+  reuseCandidates?: readonly ReuseCandidate[]
   catalog: CatalogIndex
   policy: Policy
   demands: readonly Demand[]
@@ -211,6 +242,8 @@ export interface Slice {
   wakes: readonly Wake[]
 }
 export type Change =
+  | ({ kind: "queue-reuse" } & ReuseCandidate)
+  | { kind: "set-reuse", request: ReuseRequest }
   | { kind: "set-demand", demand: Demand }
   | { kind: "set-catalog", catalog: CatalogIndex }
   | { kind: "set-policy", policy: Policy }

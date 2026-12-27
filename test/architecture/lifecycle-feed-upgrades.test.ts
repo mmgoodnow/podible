@@ -6,11 +6,12 @@ import type { Decision, Event, Facts } from "@podible/engine/values/engine";
 import { fixture } from "../fixtures/pressure";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { scenario } from "./lifecycle-library";
-import { calls, completeTransfer, presentFeed, sourceRow, type Offering } from "./lifecycle-client";
+import { alternateEncoding, calls, completeTransfer, presentFeed, sourceRow, type Offering } from "./lifecycle-client";
 import { stoppedCopy, worker } from "./lifecycle-probes";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 
 type App = Awaited<ReturnType<typeof scenario>>;
+
 function observations(app: App, root: string) {
   const rows = app.sql(`SELECT id,event_id,state,event,decision
     FROM lifecycle_engine_events WHERE acquisition_id IS NULL ORDER BY id`);
@@ -89,7 +90,7 @@ for (const media of ["movie", "tv"] as const) test(
       return { title, path: title + ".mkv", media, file, visible: false };
     };
     const first = { ...offer("WEB 720p", "small.mkv"), visible: true };
-    const equal = offer("WEB-DL 720p", "small.mkv");
+    const equal = alternateEncoding(root, offer("WEB-DL 720p", "small.mkv"));
     const better = { ...offer("1080p", "video.mkv"), incomplete: true };
     const weaker = offer("BluRay 720p", "small.mkv");
     const accepted = () => calls(root).filter(c => c.kind === "accepted").map(c => c.subject);
@@ -267,7 +268,7 @@ for (const media of ["movie", "tv"] as const) test(
     };
     const baseline = offer("1080p", true);
     const upgrade = offer("WEB 1080p");
-    const tie = offer("1080p WEB-DL");
+    const tie = alternateEncoding(root, offer("1080p WEB-DL"));
     const alternate = offer("Director's Cut BluRay 1080p");
     await app.present([baseline, upgrade, tie, alternate]);
     await requestCopy(app, media);

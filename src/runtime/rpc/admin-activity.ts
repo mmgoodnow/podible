@@ -19,7 +19,7 @@ import type { SettingsStore } from "../../db/settings-store";
 import { explainFailure } from "../../job-outcome";
 import { bookDownloadClient } from "../../media/book-torrents";
 import { readFeedGapDiagnostics } from "../../media/feed-gap";
-import { failedCopyDispatches } from "../../media/reuse-dispatch";
+import { failedCopyDispatches } from "../../media/reuse-history";
 import { seerrInstance } from "../../media/seerr";
 import type { TorrentClient } from "../../media/torrent-client";
 import { assertVideoStorage } from "../../media/video-storage";

@@ -6,7 +6,7 @@ import { releaseOfferSchema as offerSchema, type ReleaseOffer } from "./release-
 import { crossSeedScopeSchema, isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 
 const copySchema = z.object({
-  scope: crossSeedScopeSchema, acquisitionId: z.number().int().positive(),
+  scope: crossSeedScopeSchema, acquisitionId: z.union([z.number().int().positive(), z.string().min(1)]),
   selectedOfferKey: z.string(), offer: offerSchema,
 });
 const groupSchema = z.object({

@@ -1,4 +1,4 @@
-import { reuseOffers, stateWrites } from "./shared-inputs";
+import { stateWrites } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
@@ -20,7 +20,9 @@ import {
 import type { CrossSeedReceipt } from "../../media/cross-seed-state";
 import { cachedReleaseMetainfo } from "../../media/offers";
 import { reportConfirmedReleaseNuke } from "../../media/release-health";
-import { crossSeedOffer, queueCrossSeed } from "../../media/seed-queue";
+import { activeItems, crossSeedOffer, manualSeed } from "../persistence/engine-seed";
+import { registrationFor } from "../../worker/lifecycle/readers";
+import { manualEvidence } from "../persistence/engine-feed";
 import { crossSeedRouter } from "../../rpc/cross-seed-router";
 import { bind, bindPrivate, type RpcServices } from "./binding";
 
@@ -48,7 +50,6 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
     movies: methods(film, "activeRequestCount", "event"),
     retention: methods(presence, "get"),
   };
-  const offers = reuseOffers(db);
   const demand = {
     catalog: methods(catalog(db, jobs), "getBookRow"),
     movies: methods(film, "target"),
@@ -59,11 +60,6 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
     ...demand, getJsonState,
     crossSeed: methods(seeds, "filePages", "sourceDownloadPages", "sourceProofs"),
     releaseHealth: methods(health, "isOfferBlocked", "isContentFileBlocked"),
-  };
-  const queue = {
-    ...demand, ...offers, transaction, createJob, getJobStatus,
-    crossSeed: methods(seeds, "optimisticRegistration", "hasRegistration", "saveReceipt", "contentRevision",
-        "receipt", "hasFiles", "attemptsForOffer"),
   };
   const { routes } = crossSeedRouter;
   return [
@@ -81,7 +77,8 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
     }),
     bind(routes.preview, previewCrossSeed, () => ({
       async loadCandidate(command) {
-        const offer = crossSeedOffer(offers, command);
+        if (!activeItems(db,command.scope).length) throw Error("No active requested files for this target");
+        const offer = crossSeedOffer(db, command);
         const bytes = await (movieServices?.fetchMetainfo(offer, "preview") ?? cachedReleaseMetainfo(cache, offer, "preview"));
         return {
           async estimate() {
@@ -96,7 +93,11 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
       },
     })),
     bind(routes.create, createCrossSeed, () => ({
-      queue: command => receipt(queueCrossSeed(queue, command, "manual")),
+      queue: command => transaction(()=>{
+        const {scope}=command;
+        const reader=registrationFor(scope.media==="audio"?"audiobook":scope.media);
+        return receipt(manualSeed(db,command,row=>manualEvidence(db,reader,scope,row)));
+      }),
     })),
     bind(routes.status, crossSeedStatus, (_, { operationId, limit }) => operationId ? {
       selected() {

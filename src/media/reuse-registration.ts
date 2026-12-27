@@ -16,9 +16,9 @@ type Registration = {
 
 export function reserveReuseTorrent(db: Database, store: Registration,
   ref: TorrentRef, location: DownloadLocation, offerKey: string,
-  scope: CrossSeedScope | { transfer: Transfer }, operationId: string) {
+  scope: CrossSeedScope | { transfer: Transfer } | { rootId: keyof typeof managedRoots }, operationId: string) {
   return store.transaction(() => {
-    const rootId = "media" in scope ? formatJobs[scope.media].rootId : "items";
+    const rootId = "media" in scope ? formatJobs[scope.media].rootId : "rootId" in scope ? scope.rootId : "items";
     if (rootId !== location.rootId) throw new Error("Reuse location belongs to another media root");
     const owner = store.crossSeed.registrationOwner(ref);
     const records = store.transfers;
@@ -28,7 +28,7 @@ export function reserveReuseTorrent(db: Database, store: Registration,
       inventory.register(scope.transfer);
       inventory.registerReservedTransfer(scope.transfer.id, ref.clientId, ref.nativeId, JSON.stringify(location), offerKey);
     } else {
-      records.reserve(ref, location, offerKey, { ownership_tag: managedRoots[formatJobs[scope.media].rootId].label });
+      records.reserve(ref, location, offerKey, { ownership_tag: managedRoots["rootId" in scope ? scope.rootId : formatJobs[scope.media].rootId].label });
     }
     store.crossSeed.bind(ref, operationId);
     return records.get(ref.clientId, ref.nativeId)!;

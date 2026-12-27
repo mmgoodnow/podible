@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Binding, File } from "@podible/engine/values/engine";
 import { captureReuseFile, captureReuseRoot, matchesReusePieces, prefillReuseFile } from "../../media/reuse-layout";
 import { assertReusePath, type ReuseSourceFile } from "../../media/reuse-plan";
-import type { TorrentManifest, TorrentSnapshot } from "../../media/torrent-client";
+import type { TorrentManifest, TorrentSnapshot, TorrentGuard, SeedClient, TorrentRef } from "../../media/torrent-client";
 import type { Providers } from "./providers";
 
 // The reducer specifies every source. Neither a matching filename nor a
@@ -63,6 +63,16 @@ export async function assertPrivateLayout(directory: string, manifest: TorrentMa
   }
 }
 
+export async function startProtectedSeed(client: Pick<SeedClient, "resumeSeedOnly">, ref: TorrentRef,
+  verify: TorrentGuard) {
+  if (!client.resumeSeedOnly) throw Error("Missing seed-only control");
+  await client.resumeSeedOnly(ref, row => {
+    if (row.ref.clientId !== ref.clientId || row.ref.nativeId !== ref.nativeId || row.state !== "inactive" ||
+        !row.seedOnly || !row.complete || row.downloadedEver !== 0) throw Error("Seed changed before start");
+    verify(row);
+  });
+}
+
 export async function verifySeed(client: Providers["client"], seen: TorrentSnapshot, size: number,
   manifest: TorrentManifest, initial: boolean, check: () => void, blocked: () => boolean): Promise<TorrentSnapshot | "piece-mismatch" | null> {
   const { ref, location, registrationDigest } = seen;
@@ -102,9 +112,9 @@ export async function verifySeed(client: Providers["client"], seen: TorrentSnaps
   if (seen.state === "inactive") {
     if (blocked()) return seen;
     if (!client.resumeSeedOnly) return null;
-    await client.resumeSeedOnly(ref, row => {
+    await startProtectedSeed(client, ref, row => {
       check();
-      if (blocked() || row.state !== "inactive" || !verified(row)) throw Error("Seed changed before start");
+      if (blocked() || !verified(row)) throw Error("Seed changed before start");
     });
     seen = await client.inspect(ref, manifest);
     if (!verified(seen)) return null;

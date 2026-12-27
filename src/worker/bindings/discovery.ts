@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
-import { routeFeed, wantedFormats } from "../../runtime/persistence/engine-feed";
+import { backfillCandidates, routeFeed, wantedFormats } from "../../runtime/persistence/engine-feed";
 import { registrationFor } from "../lifecycle/readers";
 import { catalog } from "../../runtime/persistence/books";
-import { retention, selections } from "../../runtime/persistence/lifecycle";
-import { crossSeed, releaseInbox } from "../../runtime/persistence/transfers";
+import { activeItems } from "../../runtime/persistence/engine-seed";
+import { releaseInbox } from "../../runtime/persistence/transfers";
 import { movies, tv } from "../../runtime/persistence/video";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -13,45 +13,36 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import { bookFormats, libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import type { JobStore } from "../../db/job-store";
-import { createBookFeedMatcher, type BookFeedMatcher } from "../../library/feed-matcher";
-import { createMovieFeedMatcher, type MovieFeedMatcher } from "../../movies/agents";
+import type { BookFeedMatcher } from "../../library/feed-matcher";
+import type { MovieFeedMatcher } from "../../movies/agents";
 import type { TvFeedMatcher } from "../../tv/feed";
-import { createTvFeedMatcher } from "../../tv/feed-agent";
 import type { FamilyRegistration } from "../../media/formats";
 import { acceptFeed } from "../../runtime/persistence/engine-intake";
 import { endpointIdentity, sourceInventory } from "../../media/indexer-discovery";
 import { indexerGateway, type IndexerGateway, type SearchResult } from "../../media/indexer-gateway";
 import type { DiscoveredIndexer } from "../../media/prowlarr";
 import { feedIdentity, feedReleaseKey, type FeedMedia } from "../../media/release-inbox";
-import { feedBatch, identityReceipt, type RecentWorkMatches } from "../../media/feed-identity";
+import { feedBatch, type RecentWorkMatches } from "../../media/feed-identity";
 import type { Listing } from "../../media/feed-routing";
-import { itemFeed, workBatch } from "../../media/reuse-items";
-import { canReuse } from "../../media/reuse-policy";
-import { queueMatchedReuse } from "../../media/seed-queue";
 import type { CrossSeedBackfillAdapters } from "../../media/cross-seed-backfill";
-import { movieQueryEvidence, movieSearchIds, planIndexerQuery, tvSearchEvidence } from "../../media/indexer-query-plan";
+import { movieQueryEvidence, movieSearchIds, tvSearchEvidence } from "../../media/indexer-query-plan";
 import { recordIndexerTraffic } from "../../media/indexer-traffic";
 import { key, providerCursor, type Snapshot, type Target } from "../../media/backfill-progress";
 import { backfillLedger } from "../../media/backfill-ledger";
 import { advanceBackfill, type Discovery, type Search } from "../backfill-operation";
 import { syncIndexerFeeds, type FeedInventory, type Poll } from "../indexer-feeds";
 import { bind, methods, provider } from "../binding";
-import type { BaseTurn, JobResult, Turn } from "../turn";
+import type { JobResult, Turn } from "../turn";
 
 function reuseCommands(db: Database, jobs: JobStore) {
   const guard = jobs.writeFence(db);
   return {
-    ...methods(jobs, "getJobStatus", "createJob"),
     ...methods(settings(db, guard), "getJsonState", "setJsonState"),
     catalog: methods(catalog(db, jobs), "listAllBooks", "getBookRow"),
     movies: methods(movies(db, guard), "targets", "target", "movie"),
     tv: methods(tv(db, guard), "targets", "target", "entry", "activeEpisodes"),
-    retention: methods(retention(db, guard), "get"),
     releaseInbox: methods(releaseInbox(db, guard), "ensureFeed", "entries", "retainedHighWater",
       "retainedPage", "retainSearchResults"),
-    selections: methods(selections(db, guard), "copy"),
-    crossSeed: methods(crossSeed(db, guard), "hasFiles", "contentRevision", "attemptsForOffer",
-      "optimisticRegistration", "hasRegistration", "saveReceipt", "receipt"),
   };
 }
 type ReuseCommands = ReturnType<typeof reuseCommands>;
@@ -199,60 +190,6 @@ function listing({id, result}: Listing): Listing {
   return {id, result: {mediaType, title, provider, sizeBytes, seeders, infoHash, raw: {attr: raw.attr}}};
 }
 
-function matchBooks(turn: BaseTurn, providers: Providers): BookFeedMatcher {
-  return provider(turn, input => (providers.bookFeedMatcher ?? createBookFeedMatcher(providers.getSettings(), providers.modelProvider))(input));
-}
-
-function matchMovies(turn: BaseTurn, providers: Providers): MovieFeedMatcher {
-  return provider(turn, input => (providers.movieFeedMatcher ?? createMovieFeedMatcher(providers.getSettings(), providers.modelProvider))(input));
-}
-
-function matchSeries(turn: BaseTurn, providers: Providers): TvFeedMatcher {
-  return provider(turn, input => (providers.tvFeedMatcher ?? createTvFeedMatcher(providers.getSettings(), providers.modelProvider, "reuse"))(input));
-}
-
-function movie(source: ReuseCommands, id: number) {
-  return source.movies.movie(source.movies.target(id)!.movie_id)!;
-}
-function series(source: ReuseCommands, id: number) {
-  return source.tv.entry(source.tv.target(id)!.entry_id)!;
-}
-
-function memory(providers: Providers) {
-  return providers.recentWorkMatches ? { identify: providers.recentWorkMatches.identify.bind(providers.recentWorkMatches) } : {};
-}
-
-function reuse(source: ReuseCommands, turn: BaseTurn) {
-  const demand = {
-    catalog: methods(source.catalog, "getBookRow"),
-    movies: methods(source.movies, "target"),
-    tv: methods(source.tv, "target"),
-    retention: source.retention,
-    crossSeed: methods(source.crossSeed, "hasFiles"),
-  };
-  const queue = {
-    ...demand, transaction: turn.transaction,
-    releaseInbox: methods(source.releaseInbox, "entries"),
-    selections: source.selections, crossSeed: source.crossSeed,
-    ...methods(source, "getJobStatus", "createJob"),
-  };
-  return {
-    eligible: (scope: Target["scope"]) => canReuse(demand, scope),
-    queue: (scope: Target["scope"], matches: Parameters<typeof queueMatchedReuse>[2]) =>
-      queueMatchedReuse(queue, scope, matches).filter(row => row.queued).length,
-  };
-}
-
-const retainedBatch = feedBatch.pick({ releaseIds: true }).extend({ identity: identityReceipt.optional() });
-const sharedBatch = z.union([retainedBatch, itemFeed, workBatch]);
-
-// A legacy reuse receipt has no work identity. Only its complete, strict
-// payload can select that codec; never fall back after a bad work receipt.
-export function feedOwner(payload: string | null) {
-  const batch = sharedBatch.parse(JSON.parse(payload ?? "null"));
-  return "workId" in batch ? batch.family : null;
-}
-
 function snapshot(source: ReuseCommands, eligible: (scope: Target["scope"]) => boolean): Snapshot {
   const targets: Target[] = [];
   for (const book of source.catalog.listAllBooks()) for (const media of bookFormats) {
@@ -285,37 +222,24 @@ function query(source: ReuseCommands, target: Target) {
   return { evidence, options };
 }
 
-function backfill(source: ReuseCommands, providers: Providers, turn: Turn<"torrent_reuse_backfill">): {
+function backfill(db: Database, source: ReuseCommands, providers: Providers, turn: Turn<"torrent_reuse_backfill">): {
   dependencies: Parameters<typeof advanceBackfill>[0]; input: Parameters<typeof advanceBackfill>[1];
 } {
   const {requestId} = z.strictObject({ requestId: z.string().uuid() }).parse(JSON.parse(turn.job.payload_json!));
   const store = { getJsonState: source.getJsonState, setJsonState: source.setJsonState, transaction: turn.transaction };
   const ledger = backfillLedger({ ...store, active: turn.active }, requestId, turn.job.id);
   const {active} = ledger;
-  const admission = reuse(source, turn);
+  const eligible = (scope: Target["scope"]) => activeItems(db,scope).length > 0;
   const origin = turn.stage === "inventory" ? "backfill-history" : "backfill-search";
   const common = {
-    matching: {
-      ...memory(providers),
-      book(id: number) {
-        const {title, author, language} = source.catalog.getBookRow(id)!;
-        return {title, author, language};
-      },
-      movie: (id: number) => movie(source, id),
-      series: (id: number) => series(source, id),
-      matchBooks: matchBooks(turn, providers),
-      matchMovies: matchMovies(turn, providers),
-      matchSeries: matchSeries(turn, providers),
-    },
-    eligible: admission.eligible,
     receipt: ledger.receipt, progress: ledger.progress, update: ledger.update,
     record: (step: string, scope: Target["scope"], ids: number[], considered: number) =>
       ledger.record(step, scope, ids, considered, (scope, ids) =>
-        admission.queue(scope, ids.map(releaseId => ({releaseId, origin, backfillId: requestId})))),
+        backfillCandidates(db, registrationFor(scope.media === "audio" ? "audiobook" : scope.media), scope, ids, origin, requestId)),
   };
   if (turn.stage === "inventory") return { input: undefined, dependencies: {
     ...common,
-    inventory: () => ledger.inventory(() => snapshot(source, admission.eligible)),
+    inventory: () => ledger.inventory(() => snapshot(source, eligible)),
     retained: (media, after, through) => source.releaseInbox.retainedPage(media, after, through, 25).map(listing),
   }};
   if (turn.stage !== "providers") throw new Error("Invalid backfill stage");
@@ -370,9 +294,8 @@ function backfill(source: ReuseCommands, providers: Providers, turn: Turn<"torre
         async search() {
           const endpoint = (await list(media)).sources.find(item => feedIdentity(item, media) === indexer.key);
           if (!endpoint) throw new IndexerError(indexerFailure(indexer.provider, 400, null));
-          const plan = await provider({active}, () => planIndexerQuery(providers.getSettings(), evidence, providers.modelProvider))();
-          const batch = await provider({active}, () => gateway.search([endpoint], plan.primaryQuery, media, {
-            limit: state.limitPerProvider, ...options, alternateQuery: plan.alternateQuery,
+          const batch = await provider({active}, () => gateway.search([endpoint], evidence.query, media, {
+            limit: state.limitPerProvider, ...options,
             onRequest: mode => recordIndexerTraffic(store, "reuse", mode === "id" ? "search_id" : "search_text"),
           }))();
           return () => turn.transaction(() => {
@@ -434,6 +357,6 @@ export function discoveryBindings(db: Database, providers: Providers, feeds: Fee
       const inventories = enabled.map(feed => provider(scope, () => feed.discover(scope)));
       return {dependencies: {inventories, live: enabled.some(priority)}, input: undefined};
     }),
-    bind("torrent_reuse_backfill", advanceBackfill, (turn, jobs) => backfill(reuseCommands(db, jobs), providers, turn)),
+    bind("torrent_reuse_backfill", advanceBackfill, (turn, jobs) => backfill(db, reuseCommands(db, jobs), providers, turn)),
   ] as const;
 }

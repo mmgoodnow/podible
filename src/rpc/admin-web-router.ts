@@ -3,7 +3,7 @@ import { decisionSummary, historyLimit } from "@podible/application/decision-sum
 import { machineId, serverSchema } from "../application/plex-selection";
 import { waitingPackSchema } from "../tv/decision";
 import { feedGapDiagnosticsSchema } from "../media/feed-gap";
-import { copyDispatchId } from "../media/reuse-dispatch";
+import { copyDispatchId } from "../media/reuse-history";
 import { reviewInput, reviewOutput, scanInput, confirmInput } from "../media/library-intake";
 import { migrationPlanParams, migrationPlanSchema, migrationPreviewParams, migrationPreviewSchema } from "../application/admin-migration";
 import { rehearsalAdvanceInput, rehearsalInput, rehearsalStatusResult } from "../application/admin-rehearsal";
@@ -97,7 +97,7 @@ export const adminWebRouter = defineRouter({
   ops: defineMethod(adminQuery,
     "Read active media work, genuine failures, provider cooldowns, and verified/unknown storage facts.",
     z.object({ includeJobs: z.boolean().default(false) }).strict(), adminWebOpsSchema),
-  retryCopyDispatch: defineMethod(adminMutation, "Retry only a stopped check for selected release alternatives.",
+  retryCopyDispatch: defineMethod(adminMutation, "Explain how to replace a retired release check with a backfill.",
     z.object({ id: copyDispatchId }).strict(), z.object({ queued: z.literal(true) })),
   refresh: defineMethod(adminMutation, "Queue one bounded full-library refresh through the existing transactional outbox.",
     empty, z.object({ jobId: id, shared: z.boolean() })),

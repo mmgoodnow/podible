@@ -52,15 +52,15 @@ export const publicationHandoff = `(
     ))
 )`;
 
-export type Origin = { sourceJobId?: number; target?: string };
+export type Origin = { sourceJobId?: number; target?: string; metainfo?: Uint8Array; state?: Facts };
 type Turn = { acquisitionId:string; turn:number; facts?:object; metainfo?:Uint8Array };
 export function appendEvent(db: Database, input: Input, origin: Origin = {}, turn?: Turn) {
   if (!db.inTransaction) throw Error("Unfenced engine observation");
   typedRun(db, sql`INSERT INTO lifecycle_engine_events
-    (event_id,at,event,source_job_id,target,acquisition_id,turn,facts,metainfo)
+    (event_id,at,event,source_job_id,target,acquisition_id,turn,facts,metainfo,state)
     VALUES(${input.id},${input.at},${JSON.stringify(input.event)},${origin.sourceJobId ?? null},${origin.target ?? null},
       ${turn?.acquisitionId ?? null},${turn?.turn ?? null},
-      ${turn?.facts ? JSON.stringify(turn.facts) : null},${turn?.metainfo ?? null})`);
+      ${turn?.facts ? JSON.stringify(turn.facts) : null},${turn?.metainfo ?? origin.metainfo ?? null},${origin.state ? JSON.stringify(origin.state) : null})`);
 }
 
 export function recorded(db: Database, input: Input) {

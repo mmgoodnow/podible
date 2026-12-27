@@ -11,7 +11,7 @@ import { fetchReleaseMetainfo, releaseOfferFromResult, type ReleaseOffer } from 
 import type { TorrentClient } from "../../media/torrent-client";
 
 export interface Providers {
-  client: Pick<TorrentClient, "id" | "inspect" | "ensureAdded" | "resume" | "resumeSeedOnly"> & Partial<Pick<TorrentClient,"recheck">>;
+  client: Pick<TorrentClient, "id" | "inspect" | "ensureAdded" | "resume" | "resumeSeedOnly"> & Partial<Pick<TorrentClient,"recheck"|"capabilities">>;
   rootId: RootId;
   root: string;
   contentRoot?: string;

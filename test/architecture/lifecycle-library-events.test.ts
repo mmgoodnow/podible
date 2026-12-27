@@ -6,7 +6,7 @@ import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { operations } from "../../src/runtime/persistence/jobs";
 import { fixture } from "../fixtures/pressure";
 import { fixtureMovie } from "../fixtures/movie-services";
-import { calls, completeTransfer, presentFeed, sourceRow, type Offering } from "./lifecycle-client";
+import { alternateEncoding, calls, completeTransfer, presentFeed, sourceRow, type Offering } from "./lifecycle-client";
 import { scenario } from "./lifecycle-library";
 import { stoppedCopy, worker } from "./lifecycle-probes";
 
@@ -15,9 +15,6 @@ const film = (title: string, file = "video.mkv"): Offering => ({
 });
 const initial = { ...film("A Fixture Film 2024 WEB 720p", "small.mkv"), visible: true };
 const unknown = film("A Related Film 2024 1080p");
-const tie = film("A Fixture Film 2024 WEB-DL 720p", "small.mkv");
-const otherTie = film("A Fixture Film 2024 720p WEB-DL", "small.mkv");
-const neighbor = film("A Fixture Film 2024 WEB 1080p");
 const episode: Offering = { ...film("A Work S02E01 1080p"), media: "tv" };
 const upgrade = { ...film("A Fixture Film 2024 1080p WEB-DL"), incomplete: true };
 
@@ -146,6 +143,9 @@ test("one RSS page records every arrival and acts promptly before a job exists",
     return join(managedRoot, "views/plex/movies", relative(plexViewPath, latest.subject));
   };
   const movie = async () => (await app.rpc("movies.get", { tmdbId: fixtureMovie.tmdbId })).availableCopies;
+  const tie = alternateEncoding(root, film("A Fixture Film 2024 WEB-DL 720p", "small.mkv"));
+  const otherTie = film("A Fixture Film 2024 720p WEB-DL", tie.file);
+  const neighbor = alternateEncoding(root, film("A Fixture Film 2024 WEB 1080p"));
   const rows = [unknown, tie, episode];
   try {
     at(0);

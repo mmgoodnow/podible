@@ -1,5 +1,8 @@
+import { activeItems } from "../../src/runtime/persistence/engine-seed-scope";
+import { historicalSeed } from "../fixtures/historical-reuse";
+import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import {
-  forCrossSeedDemand, forCrossSeedOffer, forCrossSeedPlan, forJobLockKeys, forQueueCrossSeed,
+  forCrossSeedOffer, forCrossSeedPlan, forJobLockKeys, forQueueCrossSeed,
   forQueueSelectedCrossSeeds, forRememberSelectedCopies, forSelectedCopyOffer, forSettingsRead,
   forStewardshipBindingPage, forTorrentStewardship,
 } from "../fixtures/inputs";
@@ -15,7 +18,7 @@ import { stewardshipBindingPage, TorrentStewardship, verifyStewardshipDirectory 
 import { adoptBookContent, bookContentRoot } from "../../src/library/book-storage";
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
-import { assertCrossSeedDemand, crossSeedOffer, crossSeedPlan, queueCrossSeed } from "../../src/media/cross-seed";
+import { crossSeedPlan } from "../../src/media/cross-seed";
 import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
@@ -109,7 +112,7 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     expect(f.repo.crossSeed.files(f.scope, [8])).toEqual([expect.objectContaining({ relative_path: f.canonical, size_bytes: 8 })]);
     const plan = await crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo);
     expect(plan.sources.map(source => source.path)).toEqual([f.canonical]);
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     const locks = jobLockKeys(forJobLockKeys(f.repo), f.repo.jobs.getJob(receipt.jobId)!);
     expect(locks).toContain(`book:${f.book.id}:media:${media}`);
     expect(lockSetsConflict(new Set(locks), [`book:${f.book.id}:media:${media}`])).toBe(true);
@@ -146,7 +149,7 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
     expect(f.repo.assets.getAssetFiles(f.asset.id)).toEqual(before);
     expect(f.repo.assets.listManifestationsByBook(f.book.id)).toEqual(manifests);
-    expect(queueCrossSeed(forQueueCrossSeed(f.repo), f.command)).toMatchObject({ jobId: receipt.jobId });
+    expect(historicalSeed(forQueueCrossSeed(f.repo), f.command)).toMatchObject({ jobId: receipt.jobId });
     await fs.unlink(path.join(path.dirname(binding.directory), ".podible-reuse-layout.json"));
     await expect(verifyStewardshipDirectory(forSettingsRead(f.repo), binding)).rejects.toThrow();
   } finally { await f.close(); }
@@ -169,7 +172,7 @@ for (const media of ["audio", "ebook"] as const) test(`${media} initial canonica
     f.repo.assets.relocateAssetFile(assetFile.id, assetFile.path, canonical);
     f.db.run("UPDATE asset_file_keys SET source_path=? WHERE id=?", [view, assetFile.id]);
     expect((await crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo)).sources.map(source => source.path)).toEqual([canonical]);
-    const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const receipt = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     const runtime = await testWorker(f.ctx);
     try {
       await runtime.reconcile();
@@ -232,6 +235,6 @@ test("book scopes enforce retained media, release association, deletion fencing,
     expect(f.repo.crossSeed.owns(f.scope, f.client.id, release.info_hash)).toBe(true);
     expect(f.repo.crossSeed.owns({ ...f.scope, media: "audio" }, f.client.id, release.info_hash)).toBe(false);
     expect(f.repo.catalog.deleteBook(f.book.id)).toBe(true);
-    expect(() => assertCrossSeedDemand(forCrossSeedDemand(f.repo), f.scope)).toThrow("book is missing");
+    expect(activeItems(f.db,f.scope)).toEqual([]);
   } finally { await f.close(); }
 });

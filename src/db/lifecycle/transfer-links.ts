@@ -67,7 +67,7 @@ export function sharedVideoTransfers(kind: Video) {
 
 // Only the matching reuse attempt itself can be exempted from the consumer veto.
 export function hasOtherOwner(db: Database, torrent: number, operation: string,
-  reuse?: { jobId:number; files:Set<string>; confirmed:boolean }) {
+  reuse?: { jobId?:number; files:Set<string>; confirmed:boolean }) {
   const files = JSON.stringify(reuse ? [...reuse.files] : []);
   return !typedGet(db, sql`${intactRegistration(torrent)}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
@@ -79,9 +79,12 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string,
     AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id
       AND (s.operation_id IS NOT ${operation} OR s.acquisition_id IS NOT NULL OR s.registration_no IS NOT ${torrent}))
-    AND (${reuse?.jobId ?? null} IS NULL OR (
-      EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_reuse_operations o ON o.job_id=j.id
+    AND (${Number(!!reuse)}=0 OR (
+      (EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_reuse_operations o ON o.job_id=j.id
         WHERE o.operation_id=${operation} AND j.id=${reuse?.jobId ?? null} AND j.type='torrent_reuse' AND j.acquisition_id IS NULL)
+        OR EXISTS (SELECT 1 FROM lifecycle_reuse_operations o JOIN operations a ON a.id='reuse:' || o.operation_id
+          WHERE o.operation_id=${operation} AND o.job_id IS NULL AND a.kind='reuse'
+            AND a.input_json->>'$.operationId'=o.operation_id))
       AND json_array_length(${files})>0
       AND (SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id=t.id)=json_array_length(${files})
       AND NOT EXISTS (SELECT value FROM json_each(${files}) EXCEPT

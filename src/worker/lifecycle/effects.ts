@@ -11,7 +11,7 @@ import { some, type Discovery, type FeedOffer, type Session, type Setup } from "
 import type { ReleaseOffer } from "../../media/release-offer";
 import { feedOrigin, listing as describeListing } from "../../media/lifecycle-listings";
 import { AdvertisedHashMismatch, inspectMetainfo } from "../../media/metainfo";
-import { TorrentNotFoundError } from "../../media/torrent-client";
+import { TorrentNotFoundError, type TorrentClient, type TorrentRef } from "../../media/torrent-client";
 import { downloadDirectory } from "../../media/storage-paths";
 
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
@@ -27,6 +27,14 @@ const digest = (v:unknown) => createHash("sha256").update(JSON.stringify(v)).dig
 export function requireValue<T>(v:T|undefined):T {
   if (v===undefined) throw Error("Missing reserved lifecycle input");
   return v;
+}
+
+// Both a new download and an optimistic registration must come back with
+// the exact client and native identity bound by the committed action.
+export async function submitTransfer(client: Pick<TorrentClient,"ensureAdded">, ref: TorrentRef,
+  input: Parameters<TorrentClient["ensureAdded"]>[0]) {
+  const added=await client.ensureAdded(input);
+  if (added.nativeId!==ref.nativeId || added.clientId!==ref.clientId) throw Error("Unexpected client receipt");
 }
 
 type DiscoveryBoundary = Pick<Boundary,"io"|"blocked"|"minimumFree"|"check">;
@@ -169,7 +177,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       let denied=admission.approval==="denied";
       const blocked=()=>denied ||= boundary.blocked(release,meta.infoHash);
       const seedOnly = "protection" in selected ? selected.protection === "read-only" :
-        "access" in selected && selected.access.kind === "read-only";
+        "access" in selected && typeof selected.access==="object" && selected.access.kind === "read-only";
       const conflict = {result:{kind:"invalid",reason:"conflict"}} as const;
       if (action.kind==="add") {
         if (action.expected.revision!==meta.infoHash)
@@ -199,8 +207,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         }
         check();
         if (blocked()) throw Error("Release no longer eligible");
-        const added=await io.client.ensureAdded({metainfo,location,...(seedOnly && {seedOnly:true})});
-        if (added.nativeId!==ref.nativeId || added.clientId!==ref.clientId) throw Error("Unexpected client receipt");
+        await submitTransfer(io.client,ref,{metainfo,location,...(seedOnly && {seedOnly:true})});
       }
       check();
       let row;

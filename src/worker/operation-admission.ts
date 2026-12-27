@@ -5,7 +5,6 @@ import { metricsId } from "../db/operations";
 import { operations } from "../runtime/persistence/jobs";
 import { bookReleases } from "../runtime/persistence/books";
 import { movies, tv } from "../runtime/persistence/video";
-import { crossSeed } from "../runtime/persistence/transfers";
 import { JOB_TYPES, isOperationJob, jobPolicy, type JobName } from "../job-types";
 import { jobResources } from "./locks";
 import { workerJobs } from "./job-connection";
@@ -21,11 +20,9 @@ export function exclusivePending(locks: Set<string>) {
 export function createAdmission(db: Database, locks: Set<string>, leaseMs?: number) {
   const jobs = workerJobs(db);
   const ops = operations(db);
-  const releases = bookReleases(db), films = movies(db), series = tv(db), seeds = crossSeed(db);
+  const releases = bookReleases(db), films = movies(db), series = tv(db);
   const resources = {
-    ownsSeed: jobs.ownsSeed.bind(jobs),
     bookReleases: { get: releases.get.bind(releases) },
-    crossSeed: { seedReceipt: seeds.seedReceipt.bind(seeds) },
     movies: { acquisition: films.acquisition.bind(films), publicationAcquisitionId: films.publicationAcquisitionId.bind(films) },
     tv: { acquisition: series.acquisition.bind(series), publicationAcquisitionId: series.publicationAcquisitionId.bind(series) },
   };

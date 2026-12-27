@@ -5,6 +5,8 @@ import { bestClaim, collect, compareId, contribution, currentPlan, replacementPl
 import { bindPlan, failedPreflight } from "./plans";
 import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
+import { alternatives } from "./reuse-candidates";
+import { confirmsReuse, reusePlan, reuseRefusal } from "./reuse";
 import { reserveItems } from "./demand";
 
 export { apply } from "./apply";
@@ -61,6 +63,29 @@ export function step(state: Facts, input: Input): Decision {
   function setAttempt(attempt: Attempt) { record({ kind: "set-attempt", attempt }); }
   function setAcquisition(acquisition: Acquisition) { record({ kind: "set-acquisition", acquisition }); }
 
+  if (event.kind === "reuse-candidates") {
+    if (!scoped(s)) {
+      why(input.id, "awaiting-evidence");
+      return finish();
+    }
+    for (const candidate of alternatives(s, event)) {
+      record({ kind: "queue-reuse", ...candidate });
+      why(candidate.release, "reuse", candidate.versions);
+    }
+    if (!changes.length) why(input.id, "unmatched");
+    return finish();
+  }
+  if (event.kind === "reuse") {
+    const { request } = event;
+    const { release, revision } = request;
+    const reason = reuseRefusal(s, request) ??
+      (s.reuse?.some(r => r.release === release || (request.identity && request.identity === r.identity))
+        ? "duplicate" : undefined);
+    why(release, reason ?? "reuse", [revision]);
+    if (reason) return finish();
+    record({ kind: "set-reuse", request });
+    return finish({ kind: "reuse-metadata", release, revision });
+  }
   if (event.kind === "reserve-items") {
     const allocation = reserveItems(event.request, Date.parse(input.at));
     record({ kind: "admit", allocation });
@@ -72,12 +97,44 @@ export function step(state: Facts, input: Input): Decision {
   }
   if (event.kind === "receipt") {
     const { receipt } = event;
-    const action = s.intents.find(i => i.id === receipt.intent)?.action;
+    const intent = s.intents.find(i => i.id === receipt.intent);
+    const action = intent?.action;
     if (!action || s.receipts.some(r => r.intent === receipt.intent)) {
       why(receipt.intent, "stale");
       return finish();
     }
     const result = receipt.result;
+    if (action.kind === "reuse-metadata" || action.kind === "reuse-add" || action.kind === "reuse-reconcile") {
+      const request = s.reuse?.find(r => r.release === action.release);
+      if (!request || intent.guards.some(g => !s.guards.some(r =>
+        r.scope === g.scope && r.id === g.id && r.revision === g.revision)) ||
+          (action.kind === "reuse-metadata" && action.revision !== request.revision)) {
+        why(receipt.intent, "stale");
+        return finish();
+      }
+      record({ kind: "record-receipt", receipt });
+      if (result.kind === "unknown" && action.kind === "reuse-add") {
+        why(action.release, "uncertain-effect", [receipt.intent]);
+        return finish({ kind: "reuse-reconcile", original: receipt.intent, release: action.release,
+          identity: action.identity, placement: action.placement });
+      }
+      if ("reason" in result) {
+        why(action.release, result.reason);
+        return finish();
+      }
+      if (action.kind === "reuse-metadata" && result.kind === "reuse-manifest") {
+        const plan = reusePlan(s, request, result);
+        why(action.release, typeof plan === "string" ? plan : "reuse", [result.identity]);
+        return finish(typeof plan === "string" ? undefined : plan);
+      }
+      const original = action.kind === "reuse-reconcile" ?
+        s.intents.find(i => i.id === action.original)?.action : action;
+      if (original?.kind === "reuse-add" && result.kind === "transfer" && confirmsReuse(original, result.value)) {
+        record({ kind: "record-transfer", transfer: result.value });
+        why(action.release, "reuse", [result.value.id]);
+      } else why(action.release, "conflict");
+      return finish();
+    }
     const observations = receiptChanges(s, action, result);
     record({ kind: "record-receipt", receipt });
     for (const c of observations) record(c);

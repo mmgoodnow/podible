@@ -3,7 +3,6 @@ import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
 import { identity, settings as configuration } from "../persistence/accounts";
-import { operations } from "../persistence/jobs";
 import { intake } from "../persistence/lifecycle";
 import { readMigrationCoverage } from "../persistence/queries";
 import { defaultSettings } from "@podible/application/settings";
@@ -16,7 +15,6 @@ import { bindLibraryRefresh, refreshLibrary } from "../../application/library-re
 import { bindPlexSelection, cachedServers, labelSanitizer, machineId, publicServers, storeServers } from "../../application/plex-selection";
 import { planReads, previewReads } from "../../media/library-migration";
 import { bindAdvance, bindPreparation, latestRehearsal } from "../../media/library-rehearsal";
-import { retryCopyDispatch as retryStopped } from "../../media/reuse-dispatch";
 import { stewardshipConnection, type StewardshipConnection } from "../../media/torrent-stewardship";
 import { decodePlexTokenExpiry, fetchPlexServerDevices, type PlexServerDevice } from "../../plex";
 import { adminWebRouter } from "../../rpc/admin-web-router";
@@ -38,7 +36,6 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
   const beforeWrite = jobs.writeFence(db);
   const config = configuration(db, beforeWrite);
   const imports = intake(db, beforeWrite);
-  const queue = operations(db, beforeWrite);
   const coverage = readMigrationCoverage(db);
   const activity = bindActivity(db, jobs, options.transmission, bookTorrentClient);
   const state = stateWrites(jobs, config);
@@ -49,7 +46,6 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
     ...methods(config, "readSettings", "selectPlexMachine"),
   };
   const refresh = methods(jobs, "transaction", "createJob", "listJobsByType");
-  const retry = { operations: methods(queue, "retryFailed") };
 
   // Each validated call owns a lazy snapshot. Commits and owner checks read again.
   const readCurrent = () => config.readSettings() ?? defaultSettings();
@@ -139,7 +135,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
     })),
     bind(routes.ops, operationalView, ({ userId }, { includeJobs }) =>
       activity(snapshot(), userId, includeJobs, now)),
-    bind(routes.retryCopyDispatch, retryCopyDispatch, () => ({ retryStopped: id => retryStopped(retry, id) })),
+    bind(routes.retryCopyDispatch, retryCopyDispatch, () => ({})),
     bind(routes.refresh, refreshLibrary, () => bindLibraryRefresh(refresh)),
   ];
 }

@@ -3,7 +3,6 @@ import { expireCurrentLease, feedTask, type FeedHost } from "../fixtures/feed-wo
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { RecentWorkMatches } from "../../src/media/feed-identity";
-import { matchRetainedItem } from "../../src/media/reuse-matching";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { APIError, APIUserAbortError } from "openai";
@@ -89,35 +88,33 @@ test("reuse matcher outages outlive the job retry budget, back off durably, and 
   } finally { await f.close(); }
 });
 
-for (const media of ["movie", "tv", "ebook"] as const) test(media + ": backfill reuses RSS work identity, not its batch positions", async () => {
-  let calls = 0;
-  const f = await fixture(() => { calls++; }, media);
+for (const media of ["movie", "tv", "ebook"] as const) test(media + ": cached work identity follows the retained release across batch positions", async () => {
+  const f=await fixture(undefined,media);
   try {
-    const ctx = { ...f.ctx, recentWorkMatches: new RecentWorkMatches() };
-    await feedTask(ctx, f.job);
-    const scope = f.repo.crossSeed.receipts()[0]!.command.scope;
-    const [entry] = f.repo.releaseInbox.entries(f.releaseIds);
-    const rotated = { ...entry!, result: { ...entry!.result, url: "https://fixture.invalid/new" } };
-    const check = (...entries: typeof rotated[]) => matchRetainedItem({
-      identify: ctx.recentWorkMatches.identify.bind(ctx.recentWorkMatches),
-      book: id => {
-        const {title, author, language} = f.repo.catalog.getBookRow(id)!;
-        return {title, author, language};
-      },
-      movie: id => f.repo.movies.movie(f.repo.movies.target(id)!.movie_id)!,
-      series: id => f.repo.tv.entry(f.repo.tv.target(id)!.entry_id)!,
-      matchBooks: ctx.bookFeedMatcher!, matchSeries: ctx.tvFeedMatcher!, matchMovies: ctx.movieFeedMatcher!,
-    }, scope, entries);
+    const cache=new RecentWorkMatches();
+    const [entry]=f.repo.releaseInbox.entries(f.releaseIds);
+    const rotated={...entry!,result:{...entry!.result,url:"https://fixture.invalid/new"}};
+    let calls=0;
+    const check=async (...entries:typeof rotated[])=>{
+      const matches=await cache.identify([1],entries,{
+        reference:()=>({media,id:1}),fields:()=>[f.book.title],
+        restore:(_,releaseIndexes)=>({releaseIndexes,reason:"same work"}),
+      }, async ()=>{
+        calls++;
+        return [{releaseIndexes:[0],reason:"same work"}];
+      });
+      return matches.flatMap(row=>row.releaseIndexes);
+    };
+    expect(await check(entry!)).toEqual([0]);
     expect(await check(rotated)).toEqual([0]);
     expect(calls).toBe(1);
-    const other = { ...rotated, id: 600, result: { ...rotated.result, title: "Another release" } };
-    const third = { ...other, id: 601 };
-    expect(await check(other, rotated, third)).toEqual([0, 1]);
-    expect(await check(third, rotated, other)).toEqual([1, 2]);
+    const other={...rotated,id:600,result:{...rotated.result,title:"Another release"}};
+    const third={...other,id:601};
+    expect(await check(other,rotated,third)).toEqual([0,1]);
+    expect(await check(third,rotated,other)).toEqual([1,2]);
     expect(calls).toBe(2);
-    expect(await check({ ...rotated, result: { ...rotated.result, sizeBytes: 77 } })).toEqual([0]);
+    expect(await check({...rotated,result:{...rotated.result,sizeBytes:77}})).toEqual([0]);
     expect(calls).toBe(3);
-    expect(f.repo.crossSeed.receipts()).toHaveLength(1);
   } finally { await f.close(); }
 });
 

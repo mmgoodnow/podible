@@ -325,16 +325,16 @@ export async function denyAlternativeDispatch() {
     const before = operations(db).get(held.claim.id);
     expect(() => Reflect.apply(binding.select, undefined, [held, { job }, jobs])).toThrow("Missing worker selection");
     using tasks = spyOn(workerInvoker, "invoke");
-    await expect(run({ ...held }, new Set())).rejects.toThrow("Missing worker admission");
+    await expect(run({ ...held })).rejects.toThrow("Missing worker admission");
     expect(operations(db).get(held.claim.id)).toEqual(before);
     expect(calls).toEqual([]);
     expect(tasks).not.toHaveBeenCalled();
-    await run(held, new Set());
+    await run(held);
     expect(operations(db).get(held.claim.id)?.status).toBe("done");
     expect(tasks).toHaveBeenCalledTimes(1);
     const [jobKind, operation, grants, input] = tasks.mock.calls[0];
     expect(() => workerInvoker.invoke(jobKind, operation, grants, input)).toThrow("Missing worker invocation");
-    await expect(run(held, new Set())).rejects.toThrow("Missing worker admission");
+    await expect(run(held)).rejects.toThrow("Missing worker admission");
     expect(calls).toEqual([evidence]);
   } finally {
     held.release();

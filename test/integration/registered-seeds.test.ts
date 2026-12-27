@@ -1,10 +1,10 @@
+import { historicalSeed } from "../fixtures/historical-reuse";
 import { expect, spyOn, test } from "bun:test";
 import { utimes } from "node:fs/promises";
 import { formatJobs, libraryFormats } from "@podible/application/formats";
 import { seedJobPayload } from "@podible/application/reuse-command";
 import { JobStore } from "../../src/db/job-store";
 import * as registry from "../../src/media/formats";
-import { queueCrossSeed } from "../../src/media/seed-queue";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { workerInvoker } from "../../src/worker/invoker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -86,7 +86,7 @@ test("missing worker identity leaves a lost seed add pending until its own provi
       await add(input);
       throw Error("Lost seed reply");
     };
-    const { jobId } = queueCrossSeed(forQueueCrossSeed(f.repo), f.command);
+    const { jobId } = historicalSeed(forQueueCrossSeed(f.repo), f.command);
     const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
     const tick = operationDispatcher(f.ctx);
     expect(await tick()).toBe(true);

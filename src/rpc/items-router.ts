@@ -13,7 +13,7 @@ export const itemsRouter = defineRouter({
   ),
   upgrade: change("Look for a better version while keeping the current one available."),
   reuse: defineMethod(userMutation, "Check for a seed-only registration of the existing files.",
-    z.strictObject({requestId:z.string().uuid()}), z.strictObject({requestId:z.string().uuid(),jobId:z.number().int().positive().nullable()})),
+    z.strictObject({requestId:z.string().uuid()}), z.strictObject({requestId:z.string().uuid(),jobId:z.number().int().positive().nullable(),operationId:z.uuid().nullable().optional()})),
   withdraw: defineMethod(userMutation, "Withdraw only this user's request.",
     z.strictObject({requestId:z.string().uuid()}), z.strictObject({requestId:z.string().uuid(),jobId:z.number().int().positive().nullable()})),
 });

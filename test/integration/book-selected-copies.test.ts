@@ -1,7 +1,7 @@
-import { forQueueBookSelection, forRunCopyDispatch, forSelectedCopies } from "../fixtures/inputs";
+import { operationDispatcher as runWorker } from "../../src/worker/operation-dispatcher";
+import { forQueueBookSelection, forSelectedCopies } from "../fixtures/inputs";
 import { publication } from "../fixtures/book-publication";
 import { queueBookSelection, readBookSelection } from "../../src/media/book-selection";
-import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { model } from "../fixtures/model";
@@ -115,7 +115,7 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
     f.db.exec("CREATE TRIGGER fail_reuse BEFORE INSERT ON jobs WHEN NEW.type='torrent_reuse' BEGIN SELECT RAISE(ABORT,'reuse queue failed'); END");
     const publish = async () => {
       const result = await importReleaseFromPath(publication(f.repo,release,f.settings.libraryRoot), release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
-      runCopyDispatch(forRunCopyDispatch(f.repo));
+      await runWorker({db:f.repo.db,getSettings:()=>f.settings})();
       return result;
     };
     const first = await publish();
@@ -124,9 +124,9 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
     expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
     expect(f.db.query("SELECT status, failures, failure FROM operations WHERE id LIKE 'dispatch-selected-copies:%'").get())
       .toEqual({ status: "ready", failures: 1, failure: "reuse-enqueue-failed" });
-    expect(runCopyDispatch(forRunCopyDispatch(f.repo))).toBe(false);
+    expect(await runWorker({db:f.repo.db,getSettings:()=>f.settings})()).toBe(false);
     f.db.exec("DROP TRIGGER fail_reuse; UPDATE operations SET due_ms = 0");
-    expect(runCopyDispatch(forRunCopyDispatch(testStores(f.db)))).toBe(true);
+    expect(await runWorker({db:f.db,getSettings:()=>f.settings})()).toBe(true);
     expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
     const imported = await publish();
     await publish();

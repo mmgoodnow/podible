@@ -1,3 +1,4 @@
+import { historicalSeed } from "../fixtures/historical-reuse";
 import {
   forCancelCrossSeedBackfill, forCrossSeedBackfillStatus, forMovieAdmission, forQueueCrossSeed,
   forQueueSelectedCrossSeeds, forRememberSelectedCopies, forStartCrossSeedBackfill,
@@ -21,7 +22,6 @@ import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/appl
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { queueCrossSeed } from "../../src/media/cross-seed";
 import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { discoveryTick, feedTask } from "../fixtures/feed-worker";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
@@ -155,6 +155,7 @@ for (const first of ["rss", "acquisition-search"] as const) {
       if (first === "rss") await rss();
       else selected();
       const [receipt] = f.repo.crossSeed.receipts();
+      if (!receipt?.jobId) throw Error("Expected historical job");
       // The opposite discovery path must recognize the same durable command.
       using reader = openDatabase(path.join(f.root, "app.sqlite"));
       expect(testStores(reader).crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
@@ -223,7 +224,7 @@ test("explicit backfill reconsiders terminal attempts but skips pending and curr
     f.repo.releaseInbox.ensureFeed(feedId, source.name, "audio", now);
     const [releaseId] = f.repo.releaseInbox.ingest(feedId, [result("audio")], now);
     for (const [index, book] of books.entries()) {
-      const receipt = queueCrossSeed(forQueueCrossSeed(f.repo), { operationId: randomUUID(), scope: { media: "audio", targetId: book.id }, releaseId: releaseId! });
+      const receipt = historicalSeed(forQueueCrossSeed(f.repo), { operationId: randomUUID(), scope: { media: "audio", targetId: book.id }, releaseId: releaseId! });
       if (index === 1) continue;
       f.db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(receipt.jobId);
       receipt.outcome = { kind: index === 0 ? "skipped" : "seeding", reason: "Historical result", at: now };

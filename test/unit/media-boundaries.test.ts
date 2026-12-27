@@ -79,10 +79,16 @@ test("only inventory writes claims, the release store saves book releases and pu
   for (const file of ["library/importer.ts", "media/publication.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<[^\n]+>)?\(/);
   expect(await Bun.file(path.join(src, "media/publication.ts")).text()).toContain("publishProjection");
+  const driver = await Bun.file(path.join(src, "worker/lifecycle/driver.ts")).text();
+  expect(driver).toContain("decide(state,input,work.project)");
+  const gateway = await Bun.file(path.join(src, "../packages/lifecycle/engine-decision.ts")).text();
+  expect(gateway).toMatch(/const decision=step\(state,input\);[\s\S]+commitEvent\(db,input,state,decision,commit=>project\?\.\(decision,next,commit\)\)/);
   const host = await Bun.file(path.join(src, "worker/lifecycle/host.ts")).text();
-  expect(host.indexOf("decide(state,")).toBeGreaterThan(0);
-  for (const change of ["media.activate(", "media.register("])
-    expect(host.indexOf(change)).toBeGreaterThan(host.indexOf("decide(state,"));
+  const projection = host.match(/project\(decision,next\) \{([\s\S]*?)\n    \},/)?.[1];
+  for (const change of ["media.activate(", "media.register("]) {
+    expect(projection).toContain(change);
+    expect(host.split(change)).toHaveLength(2);
+  }
   expect(await Bun.file(path.join(src, "worker/publish-versions.ts")).exists()).toBe(false);
   expect(await Bun.file(path.join(src,"worker/item-publication.ts")).exists()).toBe(false);
 });
@@ -104,7 +110,7 @@ test("one gateway commits decisions and only the shared feed route delivers them
   expect(gateway.match(/\bstep\s*\(/g)).toHaveLength(1);
   expect(owners.assignFeed).toEqual([route]);
   expect(owners.step).toBeUndefined();
-  expect(owners.driveLifecycle.sort()).toEqual(["worker/bindings/lifecycle.ts", "worker/lifecycle/host.ts"]);
+  expect(owners.driveLifecycle.sort()).toEqual(["worker/bindings/lifecycle.ts", "worker/lifecycle/driver.ts"]);
   expect(owners.beginRetirementPass).toEqual(["media/torrent-retirement-worker.ts"]);
 });
 
@@ -135,7 +141,7 @@ test("media workflows share the attempt loop and screen registration checkpoints
     "video-selection", "selection", "imports", "book-feeds", "feed-matching", "work-feed", "downloads"])
     expect(await Bun.file(path.join(src, "worker", name + ".ts")).exists(), name).toBe(false);
   expect(await Bun.file(path.join(src, "../packages/engine/acquisition.ts")).exists()).toBe(false);
-  const host = await Bun.file(path.join(src, "worker/lifecycle/host.ts")).text();
+  const host = await Bun.file(path.join(src, "worker/lifecycle/driver.ts")).text();
   expect(host).not.toMatch(/\b(book|movie|tv|video|ordered|audiobook|ebook)\b/);
   expect(host).toContain('action.kind==="add"');
   expect(host).toContain('reason:"uncertain-effect"');

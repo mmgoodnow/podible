@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { appendFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, stat, writeFile } from "node:fs/promises";
 import bencode from "bencode";
 import JSZip from "jszip";
 import { spyOn } from "bun:test";
@@ -14,8 +14,22 @@ import type { IndexerMedia, SearchResult } from "../../src/media/indexer-gateway
 import type { DiscoveryProviders } from "../../src/worker/bindings/discovery";
 
 export type Offering = { title:string; path:string; media:IndexerMedia; file:string; visible?:boolean;
-  incomplete?:boolean;
+  incomplete?:boolean; provider?:string;
   members?: readonly { path:string; file:string }[] };
+// Keep the playback tie distinct from a valid extra seed. Re-encode the
+// same clip with every frame a keyframe, preserving source and resolution.
+// The cross-seeding suite separately exercises byte-identical renames.
+export function alternateEncoding(root: string, offer: Offering): Offering {
+  const file = "alternate-" + offer.file;
+  const encoded = Bun.spawnSync(["ffmpeg", "-nostdin", "-v", "error", "-i", join(root, offer.file),
+    "-c:v", "libx264", "-threads", "1", "-g", "1", "-c:a", "copy", join(root, file)]);
+  if (encoded.exitCode !== 0) throw Error(encoded.stderr.toString());
+  const alternative = { ...offer, file };
+  if (!(sourceRow(root, alternative).sizeBytes! > sourceRow(root, offer).sizeBytes! * 1.25))
+    throw Error("Fixture must be a distinct encoding, outside the reuse budget");
+  return alternative;
+}
+
 export async function prepare(root:string) {
   const generate=(file:string,inputs:string[])=>{
     const result=Bun.spawnSync(["ffmpeg","-v","error","-nostdin",...inputs,"-threads","1","-t","1",join(root,file)]);
@@ -122,7 +136,7 @@ export function external(root:string, mode:string) {
     if(candidate.incomplete)partial.add(infoHash);
     releases.set(infoHash,{meta,data,members});
     if (candidate.visible === false) continue;
-    sets[candidate.media].push({mediaType:candidate.media,title:candidate.title,infoHash,provider:"Fixture",
+    sets[candidate.media].push({mediaType:candidate.media,title:candidate.title,infoHash,provider:candidate.provider ?? "Fixture",
       guid:infoHash,url:"https://tracker.invalid/"+infoHash,sizeBytes:size,seeders:1,leechers:0,raw:{}});
   }
   for (const media of ["audio","ebook","movie","tv"] as const) {
@@ -169,8 +183,9 @@ export function external(root:string, mode:string) {
       throw Error("This operation must not require a download client");
     }
     const id="transmission:11111111-1111-4111-8111-111111111111";
-    const client:Pick<TorrentClient,"id"|"ensureAdded"|"inspect"|"resume"|"recheck"|"resumeSeedOnly">={
-      id,
+    const client:Pick<TorrentClient,"id"|"capabilities"|"ensureAdded"|"inspect"|"resume"|"recheck"|"resumeSeedOnly"|"quiesce"|"removeRecord">={
+      id, capabilities:{pausedAdd:true, recheck:true, derivedLayouts:true, metainfoVersions:[1],
+        readOnlySeeding:true, optimisticSeeding:true},
       async ensureAdded({metainfo,location,seedOnly}) {
         const {infoHash,files}=inspectMetainfo(metainfo);
         record(root,"add-request",infoHash);
@@ -192,8 +207,17 @@ export function external(root:string, mode:string) {
             writeFileSync(join(root,infoHash+".partial"),file,{flag:"wx"});
           } else await writeFile(file,bytes,{flag:"wx"});
         }
-        writeFileSync(join(root,infoHash+".json"),JSON.stringify({ref,location,...(seedOnly && {seedOnly,layout})}),{flag:"wx"});
+        // A read-only link can be offered immediately. An ordinary private
+        // prefill still needs the client's separate piece verification.
+        const optimistic=seedOnly && layout.length>0 && layout.every(file=>lstatSync(file).isSymbolicLink());
+        const registrationDigest=createHash("sha256").update(JSON.stringify([ref,location,process.pid])).digest("hex");
+        writeFileSync(join(root,infoHash+".json"),JSON.stringify({ref,location,registrationDigest,
+          ...(seedOnly && {seedOnly,layout,optimistic})}),{flag:"wx"});
         record(root,"accepted",infoHash);
+        if(optimistic) {
+          record(root,"linked-add",infoHash);
+          if(mode==="crash-linked-add")process.kill(process.pid,"SIGKILL");
+        }
         if(mode==="crash" || (mode==="crash-four" && files.some(f=>f.path.includes("Part 4."))))
           process.kill(process.pid,"SIGKILL");
         return ref;
@@ -204,6 +228,13 @@ export function external(root:string, mode:string) {
         record(root,"inspect-client",ref.nativeId);
         const {size}=inspectMetainfo(releases.get(ref.nativeId)!.meta);
         const row=JSON.parse(readFileSync(entry,"utf8"));
+        if(row.optimistic) {
+          return {ref,location:row.location,seedOnly:true,registrationDigest:row.registrationDigest,
+            state:row.started?"seeding":"inactive",verifiedBytes:0,uncheckedBytes:size,downloadedEver:0,
+            complete:true,bytesDone:size,sizeBytes:size,downloadBytesPerSecond:0,message:null,
+            integrityError:existsSync(join(root,ref.nativeId+".mismatch"))?"piece-mismatch":null,
+            observedAt:new Date().toISOString()};
+        }
         if(row.seedOnly) {
           const checking = mode==="hold-verification" && row.verified!==undefined;
           const valid = row.verified === true && !checking ? size : 0;
@@ -227,7 +258,8 @@ export function external(root:string, mode:string) {
       async recheck(ref) {
         const entry=join(root,ref.nativeId+".json");
         const row=JSON.parse(readFileSync(entry,"utf8"));
-        if(!row.seedOnly || row.started) throw Error("Unexpected recheck");
+        record(root,"client-recheck",ref.nativeId);
+        if(!row.seedOnly || row.optimistic || row.started) throw Error("Unexpected recheck");
         const release=releases.get(ref.nativeId)!;
         const files=inspectMetainfo(release.meta).files;
         const bytes=Buffer.concat(files.map((member,index)=>{
@@ -243,9 +275,25 @@ export function external(root:string, mode:string) {
         const entry=join(root,ref.nativeId+".json");
         const row=JSON.parse(readFileSync(entry,"utf8"));
         guard?.(await client.inspect(ref));
-        if(!row.seedOnly || !row.verified || row.started)throw Error("Unsafe seed start");
+        if(!row.seedOnly || (!row.verified && !row.optimistic) || row.started)throw Error("Unsafe seed start");
         writeFileSync(entry,JSON.stringify({...row,started:true}));
         record(root,"seed-start",ref.nativeId);
+      },
+      async quiesce(ref,guard) {
+        const path=join(root,ref.nativeId+".json");
+        const row=JSON.parse(readFileSync(path,"utf8"));
+        guard?.(await client.inspect(ref));
+        if(!row.optimistic)throw Error("Unexpected pause of ordinary download");
+        writeFileSync(path,JSON.stringify({...row,started:false}));
+        record(root,"client-paused",ref.nativeId);
+      },
+      async removeRecord(ref,guard) {
+        const path=join(root,ref.nativeId+".json");
+        const row=JSON.parse(readFileSync(path,"utf8"));
+        guard?.(await client.inspect(ref));
+        if(!row.optimistic || row.started)throw Error("Unsafe removal");
+        await rename(path,path+".retired");
+        record(root,"client-removed",ref.nativeId);
       },
       async resume() {throw Error("Unexpected resume")}
     };

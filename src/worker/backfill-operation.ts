@@ -1,14 +1,11 @@
 import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/application/providers";
 import type { LibraryFormat } from "@podible/application/formats";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { matchRetainedItem, type ReuseMatching } from "../media/reuse-matching";
 import type { Listing } from "../media/feed-routing";
 import { providerCursor, type Snapshot, type Target, type TargetProgress } from "../media/backfill-progress";
 
 type Count = { queued: number; skipped: number };
 type Routing = {
-  matching: ReuseMatching;
-  eligible(scope: Target["scope"]): boolean;
   receipt(step: string): Count | null;
   record(step: string, scope: Target["scope"], ids: number[], considered: number): Count;
   progress(index: number): TargetProgress;
@@ -38,8 +35,9 @@ type Round = { generation: number; round: number; inventory: Snapshot };
 async function route(ctx: Routing, scope: Target["scope"], entries: Listing[], step: string) {
   const saved = ctx.receipt(step);
   if (saved) return saved;
-  const indexes = ctx.eligible(scope) ? await matchRetainedItem(ctx.matching, scope, entries) : [];
-  return ctx.record(step, scope, indexes.map(index => entries[index]!.id), entries.length);
+  if (entries.some(entry=>entry.result.mediaType!==scope.media || !Number.isSafeInteger(entry.id) || entry.id<=0))
+    throw Error("Backfill contains an unknown scope/release");
+  return ctx.record(step, scope, [...new Set(entries.map(entry => entry.id))], entries.length);
 }
 
 async function prepareBackfill(ctx: Inventory) {

@@ -665,6 +665,7 @@
     "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-view-driver.test.ts#local view repair stops at the shared effect boundary before creating the link and resumes without a download",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
       "unit/lifecycle-consider.test.ts#Local repair requires a missing view, verified source, continued demand and exclusive ownership",
       "integration/movie-acquisition.test.ts#lost acknowledgement of a reused movie repairs the missing target view without republishing",
@@ -683,6 +684,15 @@
     "requirement": "Cross-seeding means using files we already have to seed another torrent without changing the edition people see. Find matches from saved search results, RSS or rescans. Add each matching torrent to the client only once.",
     "remaining": "",
     "checks": [
+      "unit/engine-reuse.test.ts#saved alternatives use active item evidence, prefer the closest sizes and bound inspections per source",
+      "architecture/lifecycle-cross-seeding.test.ts#the shared driver fences both acquisition and reuse after commit and before dispatch",
+      "unit/lifecycle-claims.test.ts#acquisition and reuse claims exclude each other on the same target across connections in either order",
+      "architecture/lifecycle-cross-seeding.test.ts#A saved movie alternative survives a lost registration reply without another search, add or publication",
+      "architecture/lifecycle-cross-seeding.test.ts#RSS reuses a published episode on a second tracker and ignores duplicate delivery",
+      "architecture/lifecycle-cross-seeding.test.ts#Audiobook and ebook alternatives seed their respective active files without a second acquisition",
+      "architecture/lifecycle-seed-ingress.test.ts#An explicit seed request is bound to the active movie, survives retries and rejects an unrelated title",
+      "architecture/lifecycle-seed-ingress.test.ts#An explicit backfill can be cancelled and rescanned without registering a retained or fresh candidate twice",
+      "architecture/lifecycle-seed-ingress.test.ts#An ordered catalog reuses a saved release through the owning request without a second search",
       "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
       "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs",
@@ -698,6 +708,10 @@
     "requirement": "Match using existing file names, sizes, layout and known sources within reuse and download limits. Use one matcher across media types. It should recognize renamed files and reorganized folders, explain uncertain matches and leave them out rather than guess. Keep matching separate from searching, adding torrents and monitoring them. Do not reread or hash the files before or after adding a torrent. Only investigate the affected data if Transmission actually tries to transfer it and reports a mismatch.",
     "remaining": "",
     "checks": [
+      "unit/engine-reuse.test.ts#pack reuse counts shared files once, applies both byte limits, and retains every matched item",
+      "unit/engine-reuse.test.ts#stale, blocked, duplicate and ambiguous reuse cannot authorize a new transfer or a download fallback",
+      "architecture/lifecycle-cross-seeding.test.ts#Audiobook and ebook alternatives seed their respective active files without a second acquisition",
+      "architecture/lifecycle-seed-ingress.test.ts#An ordered catalog reuses a saved release through the owning request without a second search",
       "integration/cross-seed.test.ts#optimistic seed-only symlinks avoid CoW and recover a lost layout checkpoint without hashing",
       "integration/cross-seed.test.ts#cross-seed durable pipeline reuses renamed media without a full scan or changing library selection",
       "integration/cross-seed.test.ts#a 400 GiB reusable source is admitted without reading its payload; extra downloads remain bounded",
@@ -713,6 +727,8 @@
     "requirement": "Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.",
     "remaining": "",
     "checks": [
+      "unit/engine-reuse.test.ts#partial layouts require isolated writes and a hard cap covering the union of touched pieces",
+      "unit/engine-reuse.test.ts#stale, blocked, duplicate and ambiguous reuse cannot authorize a new transfer or a download fallback",
       "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
       "integration/cross-seed.test.ts#lost seed-only flags after resume still quiesce the exact owned symlink torrent",
       "integration/cross-seed.test.ts#tail differences do not trigger an up-front hash or repair of shared files",
@@ -728,6 +744,9 @@
     "requirement": "Keep track of every torrent Transmission accepts, even if Podible crashes before saving the reply. If a source is later confirmed wrong or corrupt, stop relying on that source and account for affected torrents. Don’t kick off a full disk check.",
     "remaining": "",
     "checks": [
+      "unit/engine-reuse.test.ts#a lost optimistic add response reconciles once and confirms only the original registration and bindings",
+      "architecture/lifecycle-cross-seeding.test.ts#A saved movie alternative survives a lost registration reply without another search, add or publication",
+      "architecture/lifecycle-cross-seeding.test.ts#the shared driver fences both acquisition and reuse after commit and before dispatch",
       "unit/lifecycle-coverage.test.ts#a failed read-only verification keeps the registration and ends the entire attempt on add, reconciliation or poll",
       "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
@@ -745,6 +764,7 @@
     "requirement": "Several torrents can seed the same files. Count torrents actually added to the client, not possible matches. Removing one must leave the others working.",
     "remaining": "",
     "checks": [
+      "architecture/lifecycle-cross-seeding.test.ts#RSS reuses a published episode on a second tracker and ignores duplicate delivery",
       "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",
       "integration/cross-seed.test.ts#same-length tail mismatch removes only its incompatible registration when the client detects it",
       "integration/lifecycle-provenance.test.ts#offline conversion preserves a pack's offer aliases and independent seed history"

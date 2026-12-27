@@ -13,6 +13,15 @@ export const acquisitionWork: IndependentWork = {
   },
 };
 
+export const reuseWork: IndependentWork = {
+  kind:"reuse", concurrency:1, leaseMs:acquisitionWork.leaseMs,
+  accepts(row) {
+    const id=row.id.slice("reuse:".length);
+    return /^[a-f0-9-]{36}$/i.test(id) && row.id==="reuse:"+id && row.kind==="reuse" &&
+      row.stage==="run" && row.input_json===JSON.stringify({operationId:id});
+  },
+};
+
 export function scheduleAcquisition(db: Database, acquisitionId: string) {
   if (!db.inTransaction || !acquisitionId) throw Error("Unfenced acquisition schedule");
   const ops = new OperationStore(db, () => {});
