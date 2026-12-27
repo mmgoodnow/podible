@@ -2,20 +2,20 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { Binding, File } from "@podible/engine/values/engine";
-import { captureReuseFile, captureReuseRoot, prefillReuseFile } from "../../media/reuse-layout";
-import { assertReusePath } from "../../media/reuse-plan";
+import { captureReuseFile, captureReuseRoot, matchesReusePieces, prefillReuseFile } from "../../media/reuse-layout";
+import { assertReusePath, type ReuseSourceFile } from "../../media/reuse-plan";
 import type { TorrentManifest, TorrentSnapshot } from "../../media/torrent-client";
 import type { Providers } from "./providers";
 
 // The reducer specifies every source. Neither a matching filename nor a
 // matching length on its own authorizes copying anything from the library.
-export async function prefillBoundFiles(contentRoot: string, directory: string, manifest: TorrentManifest,
+export async function verifiedSources(contentRoot: string, manifest: TorrentManifest, metainfo: Uint8Array, hash: string,
   existing: readonly Binding[], files: readonly File[], check: () => void) {
   const bindings = new Map(existing.map(binding => [binding.index, binding]));
   if (existing.length !== manifest.length || bindings.size !== existing.length)
     throw Error("Missing or duplicate file binding");
   const root = await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
-  const created = new Set<string>();
+  const sources: ReuseSourceFile[] = [];
   for (const [index, member] of manifest.entries()) {
     check();
     const binding = bindings.get(index);
@@ -26,6 +26,16 @@ export async function prefillBoundFiles(contentRoot: string, directory: string, 
     if (source.identity.device !== file.device || source.size !== file.bytes || revision !== file.revision)
       throw Error("Prefill source changed");
     assertReusePath(member.path);
+    sources.push(source);
+  }
+  return await matchesReusePieces(sources, metainfo, hash, check) ? sources : null;
+}
+
+export async function prefillBoundFiles(directory: string, manifest: TorrentManifest,
+  sources: readonly ReuseSourceFile[], check: () => void) {
+  const created = new Set<string>();
+  for (const [index, member] of manifest.entries()) {
+    check();
     let parent = directory;
     for (const segment of member.path.split("/").slice(0, -1)) {
       if (await realpath(parent) !== parent) throw Error("Prefill destination redirected");
@@ -37,7 +47,7 @@ export async function prefillBoundFiles(contentRoot: string, directory: string, 
     }
     if (await realpath(parent) !== parent) throw Error("Prefill destination redirected");
     check();
-    await prefillReuseFile(source, path.join(directory, member.path), check);
+    await prefillReuseFile(sources[index]!, path.join(directory, member.path), check);
   }
   check();
 }

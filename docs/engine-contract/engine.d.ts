@@ -178,7 +178,7 @@ export type Event =
   | { kind: "due", wake: Wake }
 export type Reason =
   | "awaiting-evidence" | "ambiguous" | "conflict" | "excluded" | "gap" | "open-end"
-  | "best-effort" | "new-parts" | "complete-cover" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
+  | "best-effort" | "new-parts" | "complete-cover" | "reuse-mismatch" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
   | "stale" | "unavailable" | "uncertain-effect" | "deadline" | "no-progress"
   | "unverified" | "not-better" | "defect" | "protected" | "exhausted" | "cancelled"
 

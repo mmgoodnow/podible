@@ -157,12 +157,12 @@ test("an upgrade requiring local reuse never falls back to a full download", asy
   expect(f.client.resumes).toEqual([]);
 });
 
-async function seedAction(f:Awaited<ReturnType<typeof transferAction>>) {
+async function seedAction(f:Awaited<ReturnType<typeof transferAction>>, contents="abc") {
   const root = path.join(f.root,"objects");
   await mkdir(root);
   await writeFile(path.join(root,".podible-content.json"),JSON.stringify({id:crypto.randomUUID()}));
   const file = path.join(root,"source.mkv");
-  await writeFile(file,"abc");
+  await writeFile(file,contents);
   const {dev,mtimeNs} = await stat(file,{bigint:true});
   const revision = createHash("sha256").update(JSON.stringify(["source",String(mtimeNs),3])).digest("hex");
   const session = f.feed.session();
@@ -172,6 +172,22 @@ async function seedAction(f:Awaited<ReturnType<typeof transferAction>>) {
   io.contentRoot = root;
   return {session,action,io};
 }
+
+test("a read-only mismatch is reported before creating a destination and never starts a download", async () => {
+  await using f = await transferAction();
+  const {session,action,io} = await seedAction(f,"xyz");
+  io.client = {
+    id:f.client.id, ensureAdded:f.client.ensureAdded.bind(f.client), resume:f.client.resume.bind(f.client),
+    inspect:f.client.inspect.bind(f.client), async resumeSeedOnly() { throw Error("Unexpected seed start"); },
+  };
+  const send = () => execute(action,session,f.host);
+  expect((await send()).result).toEqual({kind:"invalid",reason:"reuse-mismatch"});
+  await expect(stat(path.join(f.root,f.location.relativePath))).rejects.toMatchObject({code:"ENOENT"});
+  await writeFile(session.state.files[0]!.pathRef,"changed");
+  await expect(send()).rejects.toThrow("Prefill source changed");
+  expect(f.client.adds).toEqual([]);
+  expect(f.client.resumes).toEqual([]);
+});
 
 test.each(["add","lost reply","poll","recheck"])("a blocked read-only %s never starts the seed", async phase => {
   await using f = await transferAction();

@@ -92,6 +92,6 @@ test("version specs preserve unrelated policy and reject missing or unrecognized
   const policy = policyForMovieVersion(defaultVideoQualityPolicy, spec);
   expect(policy.tiers.every(tier => tier.resolution === 2160)).toBe(true);
   expect(policy).toMatchObject({ cut: "extended", audioLanguages: ["ja"], allowHdr: false,
-    allowedCodecs: defaultVideoQualityPolicy.allowedCodecs, minimumPreferenceGain: defaultVideoQualityPolicy.minimumPreferenceGain });
+    allowedCodecs: defaultVideoQualityPolicy.allowedCodecs, preferredCodecs: defaultVideoQualityPolicy.preferredCodecs });
   expect(defaultVideoQualityPolicy.cut).toBeNull();
 });

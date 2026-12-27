@@ -1,9 +1,10 @@
+import { describe } from "@podible/engine/values/preference";
 import { jobActive } from "../job-outcome";
 import { movieDownload, movieProgress } from "./acquisition-state";
 import type { JobStore } from "../db/job-store";
 import type { MovieAcquisition, MovieAvailability, MovieRepo } from "./repo";
 import type { ReleaseOffer } from "../media/offers";
-import { evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
+import { videoQualityPolicySchema, videoProfile, videoTerms } from "@podible/video/quality";
 import { movieVersionLabel } from "@podible/movies/versions";
 
 export function queueMovieAcquisition(
@@ -46,7 +47,7 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
   const target = repo.movies.target(request.target_id, "availability")!;
   const movie = repo.movies.movie(target.movie_id)!;
   const policy = videoQualityPolicySchema.parse(JSON.parse(target.policy_json));
-  const quality = target.facts_json ? evaluateVideoQuality(policy, JSON.parse(target.facts_json)) : null;
+  const quality = target.facts_json ? describe(videoProfile(policy), videoTerms(JSON.parse(target.facts_json))) : null;
   const available = quality !== null;
   const acquisition = repo.movies.acquisitions(target.id)[0];
   const operation = acquisition && repo.progress(acquisition.id);

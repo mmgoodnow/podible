@@ -1,13 +1,10 @@
+import { accepts, compare, describe, unambiguousOrder } from "@podible/engine/values/preference";
 import type { FileRecord, ItemScope, Listing, Inspection } from "@podible/engine/rules";
 import type { ImportDecision, ImportEvidence } from "./import";
-import { assessConfirmedNukeReplacement, evaluateVideoQuality, upgradeEvidence, type VideoFacts, type VideoQualityPolicy } from "./quality";
+import { type VideoFacts, type VideoQualityPolicy, videoProfile, videoTerms } from "./quality";
 
-type ReviewedVideo = {
-  id:string; seeders:number|null; sizeBytes:number|null; infoHash:string|null; facts?:VideoFacts;
-};
 export type VideoEvidence = {
-  rank: { policy: VideoQualityPolicy; facts: readonly VideoFacts[] } |
-    { policy:VideoQualityPolicy; releases:readonly ReviewedVideo[]; maximumBytes?:number|null };
+  rank: { policy: VideoQualityPolicy; facts: readonly VideoFacts[] };
   assess: { policy: VideoQualityPolicy; facts: VideoFacts; current: VideoFacts | null; confirmedDefect: boolean };
 };
 
@@ -44,48 +41,12 @@ export function videoAssignments<M>(scope: ItemScope, files: readonly FileRecord
 
 export function assessVideo(policy: VideoQualityPolicy, facts: VideoFacts, current: VideoFacts | null = null,
   confirmedDefect = false) {
-  const quality = evaluateVideoQuality(policy, facts);
-  const from = current && evaluateVideoQuality(policy, current);
-  const improvement = from ? upgradeEvidence(from, quality, policy.minimumPreferenceGain) : "unknown";
-  const improvesOrRepairs = !current || (confirmedDefect
-    ? assessConfirmedNukeReplacement(policy, current, facts).allowed
-    : quality.eligibility === "eligible" && improvement === "better");
-  return { ...quality, improvement, improvesOrRepairs } as const;
+  const profile = videoProfile(policy), terms = videoTerms(facts), previous = current && videoTerms(current);
+  return { ...describe(profile, terms), improvement: previous ? compare(profile, previous, terms) : "unknown" as const,
+    improvesOrRepairs: accepts(profile, previous, terms, confirmedDefect) } as const;
 }
 
-// A tie requires semantic review. Do not turn provider order into a preference.
-export function rankVideo(scope: ItemScope, offers: readonly Listing[], evidence: VideoEvidence["rank"]) {
-  const {policy} = evidence;
-  if ("releases" in evidence) {
-    const {releases,maximumBytes} = evidence;
-    if (offers.length !== releases.length) throw Error("Mismatched video offer evidence");
-    // Inspection, not a title guess, supplies TV facts. Preserve semantic
-    // order on ties and the release inbox order for opt-in season upgrades.
-    const promotion = scope.action === "upgrade" && scope.items.every(item=>item.format === "tv");
-    const ranked = releases.flatMap((release,index)=>{
-      if (release.id !== offers[index]!.id) throw Error("Mismatched video offer evidence");
-      if ((release.sizeBytes ?? 0) > (maximumBytes ?? Infinity)) return [];
-      const quality = release.facts && evaluateVideoQuality(policy,release.facts);
-      return [{index,identity:release.infoHash?.toLowerCase() || release.id,
-        unavailable:release.seeders === 0, tier:quality?.tier ?? 0, score:quality?.preferenceScore ?? 0,
-        unsuitable:!!quality && quality.eligibility !== "eligible"}];
-    });
-    if (!promotion) ranked.sort((a,b)=>Number(a.unsuitable)-Number(b.unsuitable) ||
-      Number(a.unavailable)-Number(b.unavailable) || b.tier-a.tier || b.score-a.score);
-    const seen = new Set<string>();
-    return ranked.flatMap(({index,identity})=>{
-      if (seen.has(identity)) return [];
-      seen.add(identity);
-      return [[index]];
-    });
-  }
-  const {facts} = evidence;
-  if (offers.length !== facts.length) throw new Error("Mismatched video offer evidence");
-  const ranked = facts.map((row, index) => ({ ...evaluateVideoQuality(policy, row), index }));
-  if (ranked.some(row => row.eligibility !== "eligible" || row.tier === null)) return [];
-  const compare = (a: typeof ranked[number], b: typeof ranked[number]) =>
-    b.tier! - a.tier! || b.preferenceScore - a.preferenceScore;
-  ranked.sort(compare);
-  if (ranked.length > 1 && compare(ranked[0]!, ranked[1]!) === 0) return [];
-  return ranked.map(row => [row.index]);
+export function rankVideo(_scope: ItemScope, offers: readonly Listing[], {policy, facts}: VideoEvidence["rank"]) {
+  if (offers.length !== facts.length) throw Error("Mismatched video offer evidence");
+  return unambiguousOrder(videoProfile(policy), facts.map(videoTerms)).map(index => [index]);
 }

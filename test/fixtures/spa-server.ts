@@ -1,3 +1,4 @@
+import { describe } from "@podible/engine/values/preference";
 import { forMovieAdmission, forScheduleBookCopies, forTorrentCache } from "./inputs";
 import { dispatch } from "@podible/application/reuse-command";
 import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
@@ -24,7 +25,7 @@ import { seerrInstance } from "../../src/media/seerr";
 import { tvSeerrFeedKey, tvSeerrMappingKey } from "../../src/tv/sync";
 import { observedFiles } from "../../src/media/observed-files";
 import { factsFromVideoProbe } from "@podible/video/facts";
-import { evaluateVideoQuality } from "@podible/video/quality";
+import { videoProfile, videoTerms } from "@podible/video/quality";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { tvShadowInputSchema } from "../../src/tv/shadow-types";
 import { createHash } from "node:crypto";
@@ -227,7 +228,7 @@ if (process.env.TV_FIXTURE) {
   repo.tvShadow.attachJob(captured.caseId, auditJob.id);
   repo.tvShadow.finish(captured.caseId, auditJob.id, { decision: "import", reason: "Fixture independent episode and probe evidence agrees",
     files: [{ index: 0, name: "tv-audit.mkv", episodeIds: [native.episodeIds[1]!], facts,
-      quality: evaluateVideoQuality(settings.movies.qualityPolicy, facts), reason: "Exact provider episode maps to the observed file" }],
+      quality: describe(videoProfile(settings.movies.qualityPolicy), videoTerms(facts)), reason: "Exact provider episode maps to the observed file" }],
     unmappedEpisodeIds: [], probes: [{ index: 0, name: "tv-audit.mkv", probe }], probeErrors: [], model: "fixture", evaluatedAt: now });
 }
 const fixture = createFixtureMovieServices(root);

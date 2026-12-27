@@ -1,3 +1,4 @@
+import { accepts, describe } from "@podible/engine/values/preference";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { FamilyIdentity } from "@podible/application/formats";
 import { assertPublicationLinks, availableMovies, checkSharedLinks, movieAvailability, publicationSql } from "../db/lifecycle/publication-reads";
@@ -30,7 +31,7 @@ import {
   type VideoFacts,
   type VideoQualityPolicy,
 } from "@podible/video/quality";
-import { assessVideoUpgrade, evaluateVideoQuality } from "@podible/video/quality";
+import { videoProfile, videoTerms } from "@podible/video/quality";
 import { RetentionRepo } from "../media/retention-repo";
 import { assertVersionContentAvailable } from "../media/version-content";
 import { canReplaceConfirmedNuke } from "../media/release-health";
@@ -125,7 +126,7 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     const key = createHash("sha256").update(policyJson).digest("hex");
     return this.transaction(() => {
       const stored = this.upsertMovie(movie);
-      const target = publicationScope(this.db, "movie", stored.id, key, policyJson, new Date().toISOString());
+      const target = publicationScope(this.db, "movie", stored.id, key, policyJson, new Date().toISOString(), userId);
       const requestId = requests(this.db).request({ family: "movies", userId,
         scopeId: target.id, source: origin ? "seerr" : "direct", at: new Date().toISOString(),
         requestKey: origin ? JSON.stringify(["seerr",origin.instance,origin.externalRequestId]) : "direct" });
@@ -289,11 +290,11 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   private publicationQuality(target:NonNullable<ReturnType<MovieRepo["target"]>>, versionId:number) {
     const policy = videoQualityPolicySchema.parse(JSON.parse(target.policy_json));
     const version = this.version(versionId)!;
-    if (evaluateVideoQuality(policy, version.facts).eligibility !== "eligible")
+    if (describe(videoProfile(policy), videoTerms(version.facts)).eligibility !== "eligible")
       throw new Error("Version does not satisfy quality policy");
     const repair = canReplaceConfirmedNuke(this.db, target.id, versionId);
     const active = target.active_version_id;
-    return !active || active===versionId || repair || assessVideoUpgrade(policy,this.version(active)!.facts,version.facts).upgrade;
+    return !active || active===versionId || repair || accepts(videoProfile(policy), videoTerms(this.version(active)!.facts), videoTerms(version.facts));
   }
 
   selectVersion(

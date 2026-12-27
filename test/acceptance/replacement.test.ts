@@ -1,10 +1,11 @@
+import { accepts } from "@podible/engine/values/preference";
 import { forJobCreation, forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
-import { defaultVideoQualityPolicy, assessVideoUpgrade } from "@podible/video/quality";
+import { defaultVideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
 import { queueScreenIssueDiagnosis } from "../../src/issues/diagnosis-job";
 import { reportConfirmedReleaseNuke } from "../../src/media/release-health";
 import { randomUUID } from "node:crypto";
@@ -37,7 +38,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     expect(repo.releaseHealth.evidence(source.id)).toBeNull();
     expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
     const second=fixture.addOffer("replacement",1920);
-    expect(assessVideoUpgrade(defaultVideoQualityPolicy,{...fixtureFacts(),width:null,height:null},fixtureFacts(1920)).upgrade).toBe(false);
+    expect(accepts(videoProfile(defaultVideoQualityPolicy), videoTerms({...fixtureFacts(),width:null,height:null}), videoTerms(fixtureFacts(1920)))).toBe(false);
     s.enqueue("upgrade");
     await tick();
     expect(fixture.stats.snatches).toBe(1);

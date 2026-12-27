@@ -1,8 +1,9 @@
+import { accepts } from "@podible/engine/values/preference";
 import { z } from "zod";
 import { fileClaims } from "@podible/engine/rules";
 import { assessImportFile, importClaims, type Accepted, type Candidate, type ImportDecision, type ImportEvidence } from "@podible/video/import";
 import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/facts";
-import { compareVideoQuality, evaluateVideoQuality, type VideoQualityPolicy } from "@podible/video/quality";
+import { type VideoFacts, type VideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
 import { contradictsSeason, episodeFileSchema } from "./episodes";
 
 export const tvImportPlanSchema = z.object({
@@ -26,22 +27,7 @@ export function validateTvImportPlan(raw: unknown, files: Candidate[], episodes:
     { files: accepted, reason: "Excluded files whose episode numbers and year match a different season." };
 }
 
-export type Quality = { tier: number; preference: number };
-type Season = { policy: VideoQualityPolicy; qualities: ReadonlyMap<number, Quality>; intent: { episodeIds: readonly number[] } };
-
-export function quality(policy: VideoQualityPolicy, rawProbe: unknown, claims: Mapping["facts"]): Quality | null {
-  const probe = videoProbeSchema.safeParse(rawProbe);
-  if (!probe.success || !probe.data.streams.some(stream => stream.codec_type === "audio")) return null;
-  const result = evaluateVideoQuality(policy, factsFromVideoProbe(probe.data, claims));
-  return result.eligibility === "eligible" && result.tier !== null ? { tier: result.tier, preference: result.preferenceScore } : null;
-}
-
-export function nonRegressing(from: Quality | undefined, to: Quality | null) {
-  if (!from || !to) return false;
-  const score = (row: Quality) => ({ tier: row.tier, preferenceScore: row.preference });
-  const change = compareVideoQuality(score(from), score(to), 1);
-  return change === "better" || change === "equal";
-}
+type Season = { policy: VideoQualityPolicy; qualities: ReadonlyMap<number, VideoFacts>; intent: { episodeIds: readonly number[] } };
 
 export function eligibleTvSeasonPlan(selection: Season, plan: TvImportPlan, files: Candidate[], memberCount: number) {
   const wanted = new Set(selection.intent.episodeIds);
@@ -52,8 +38,14 @@ export function eligibleTvSeasonPlan(selection: Season, plan: TvImportPlan, file
     const file = remaining.get(mapping.fileIndex);
     if (!file) return false;
     remaining.delete(mapping.fileIndex);
-    const grade = quality(selection.policy, file.probe, mapping.facts);
-    if (!mapping.episodeIds.every(id => wanted.delete(id) && nonRegressing(selection.qualities.get(id), grade))) return false;
+    const probe = videoProbeSchema.safeParse(file.probe);
+    if (!probe.success || !probe.data.streams.some(s => s.codec_type === "audio")) return false;
+    const terms = videoTerms(factsFromVideoProbe(probe.data, mapping.facts));
+    const profile = videoProfile(selection.policy);
+    if (!mapping.episodeIds.every(id => {
+      const prior = selection.qualities.get(id);
+      return wanted.delete(id) && prior && accepts(profile, videoTerms(prior), terms, true);
+    })) return false;
   }
   return !wanted.size && !remaining.size;
 }

@@ -1,6 +1,7 @@
 import { inputKey, sameBindings } from "./apply";
-import { consolidation, reuseFiles, type Reuse } from "./consolidation";
-import { evaluate, has, sameTerms, score } from "./quality";
+import { bindPlan, comparePlans, compareQuality, cover, failedPreflight, playing, projectedPlans, replacement, type Placement, type Replacement } from "./plans";
+import { rate } from "./values/preference";
+import { evaluate, has, sameTerms } from "./quality";
 import type { Admission, Attempt, Playable, SequenceExtent, Slice, VerifiedMember, Version } from "./values/engine";
 import type { Bundle, Coverage, Description, End, FileReading, Id, ListingReading, Member, Prospect, Some } from "./values/evidence";
 
@@ -62,8 +63,9 @@ export function grade(s: Evaluation, claim: Bundle | Prospect, final = false): n
       sameEdition(s, previous, claim)) return rank;
   if (previous) {
     if (!replacementIdentity(s, previous, claim)) return;
-    const current = score(profile, [...previous.edition, ...previous.quality]).rank;
-    if (!current || rank <= current || rank - current < profile.minimumGain) return;
+    const current = rate(profile, [...previous.edition, ...previous.quality]).rank;
+    // A contribution cannot claim any savings until the entire plan is known.
+    if (!current || compareQuality([rank], [current]) >= 0) return;
   }
   return rank;
 }
@@ -188,7 +190,7 @@ export function validDeclared(s: Slice, { release, item, candidate }: Attempt) {
 }
 
 type Checked = Pick<Bundle, "edition" | "quality" | "id" | "item"> & {
-  release: Id, rank: number, content: Coverage<Some<VerifiedMember>>
+  release: Id, rank: number, replace?: true, content: Coverage<Some<VerifiedMember>>
 };
 
 // The exact declared and observed member indexes must agree for every position.
@@ -204,7 +206,7 @@ function verifiedItem(s: Slice, attempt: Attempt, reuse?: Bundle): Checked[] {
   const accepted = reuse ? [reuse] : validDeclared(s, attempt);
   const result: Checked[] = [];
   for (const choice of compatibleBundles(reading, item)) {
-    const rank = reuse ? 0 : grade(s, choice, true);
+    const rank = reuse ? evaluate(s, choice, "final")?.rank : grade(s, choice, true);
     if (rank === undefined || !permitsChoice(s, release, choice)) continue;
     const coverage = choice.coverage;
     const expected = accepted.some(bundle => {
@@ -239,44 +241,53 @@ function verifiedItem(s: Slice, attempt: Attempt, reuse?: Bundle): Checked[] {
   return result;
 }
 
-export function currentReuse(s: Slice, release: Id, eligible: readonly Id[]) {
-  if (!s.catalog.itemSets?.length) return;
+export function replacementPlan(s: Slice, row: ListingReading["results"][number], eligible: readonly Id[]) {
+  return replacement(s, row, eligible, (v, p) => replacementIdentity(s, v, p));
+}
+
+export function currentPlan(s: Slice, release: Id, eligible: readonly Id[]) {
+  if (!s.versions.some(v => v.status === "active")) return;
   const batch = [...s.batches].reverse().find(b => b.key.catalog === s.catalog.revision && b.key.work === s.catalog.work &&
     b.listings.some(l => l.id === release));
   if (!batch) return;
   const reading = s.readings.find((r): r is ListingReading => "results" in r &&
     r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(batch.key));
   const row = reading?.results.find(r => r.listing === release);
-  if (row) return consolidation(s, row, eligible);
+  if (row) return replacementPlan(s, row, eligible);
 }
 
-// A read-only add was authorized as a set. Never convert a failed reuse to
-// an ordinary download or publish a subset, even after a later policy change.
+// Recheck the outcome as a whole even if the transfer required fresh bytes.
+// An isolated download cannot turn a partial or downgraded set into a win.
 export function verified(s: Slice, attempts: readonly Attempt[], eligible: readonly Id[]): Checked[] {
   const { release, transfer } = attempts[0]!;
   const add = [...s.intents].reverse().find(i => i.action.kind === "add" && i.action.release === release)?.action;
-  if (add?.kind !== "add" || add.access.kind !== "read-only") return attempts.flatMap(a => verifiedItem(s, a));
-  const reuse = currentReuse(s, release, eligible);
+  if (add?.kind !== "add") return [];
+  const plan = currentPlan(s, release, eligible);
+  if (!plan) {
+    if (add.access.kind === "read-only" || attempts.some(a => !validDeclared(s, a).length)) return [];
+    return attempts.flatMap(a => verifiedItem(s, a));
+  }
   const t = s.transfers.find(t => t.id === transfer && t.release === release);
   const declared = fileReading(s, release, "declared"), observed = fileReading(s, release, "observed");
-  if (!reuse || attempts.length !== reuse.length || !declared?.reading || !observed?.reading ||
-      inputKey(add.expected) !== inputKey(declared.files.key) || !t || t.protection !== "read-only" ||
-      t.authority !== "managed" || t.state !== "seeding" || reuse.some(r => r.transfer === t.id)) return [];
-  const before = reuseFiles(s, reuse, declared.files, declared.reading);
-  const after = reuseFiles(s, reuse, observed.files, observed.reading);
+  if (attempts.length !== plan.sources.length || !declared?.reading || !observed?.reading ||
+      inputKey(add.expected) !== inputKey(declared.files.key) || !t || t.protection !== add.access.kind ||
+      t.authority !== "managed" || t.state !== "seeding" || plan.sources.some(r => r.transfers.includes(t.id))) return [];
+  const before = bindPlan(s, plan, declared.files, declared.reading);
+  const after = bindPlan(s, plan, observed.files, observed.reading);
   const inspection = s.inspections.find(i => i.transfer === transfer && inputKey(i.input) === inputKey(observed.files.key));
-  if (!inspection || inspection.bindings.length !== reuse.length ||
-      new Set(inspection.bindings.map(b => b.file)).size !== reuse.length ||
+  if (!inspection || inspection.bindings.length !== declared.files.members.length ||
+      new Set(inspection.bindings.map(b => b.file)).size !== declared.files.members.length ||
       !declared.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)) ||
-      !before || !after || !sameBindings(before.map(m => m.binding), add.access.existing) ||
-      !sameBindings(after.map(m => m.binding), add.access.existing)) return [];
+      !before || !after) return [];
+  if (add.access.kind === "read-only" && (!before.reuse || !after.reuse ||
+      !sameBindings(before.reuse, add.access.existing) || !sameBindings(after.reuse, add.access.existing))) return [];
   const results: Checked[] = [];
-  for (const { bundle } of before) {
+  for (const bundle of before.bundles) {
     const attempt = attempts.find(a => a.item === bundle.item && a.transfer === transfer);
     if (!attempt || attempt.candidate.kind !== "bundle" || attempt.candidate.bundle !== bundle.id) return [];
     const checked = verifiedItem(s, attempt, bundle);
     if (checked.length !== 1) return [];
-    results.push(checked[0]!);
+    results.push({ ...checked[0]!, replace: true });
   }
   return results;
 }
@@ -367,12 +378,12 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       const declared = fileReading(s, listing.id, "declared");
       const bytes = declared?.files.members.reduce((sum, member) => sum + member.bytes, 0) ?? listing.bytes;
       const approved = permitted(s, listing.id, bytes)?.revision === listing.source.revision;
-      const reuse = approved && consolidation(s, row, eligible);
-      if (reuse) {
+      const plan = approved && replacementPlan(s, row, eligible);
+      if (plan) {
         if (!attempts.some(a => (a.release === listing.id && a.phase === "rejected") ||
-            (a.phase === "checked" && reuse.some(r => r.prospect.item === a.item))))
+            (a.phase === "checked" && plan.sources.some(r => r.prospect.item === a.item))))
           offers.push({ release: listing.id, revision: listing.source.revision, reading,
-            bytes: bytes ?? Number.MAX_SAFE_INTEGER, prospects: reuse.map(r => r.prospect), reuse });
+            bytes: bytes ?? Number.MAX_SAFE_INTEGER, prospects: plan.sources.map(r => r.prospect), plan });
         continue;
       }
       for (const item of items) {
@@ -388,7 +399,7 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
           prospects.push(claim);
       }
       if (prospects.length) offers.push({ release: listing.id, revision: listing.source.revision,
-        reading, bytes: listing.bytes ?? Number.MAX_SAFE_INTEGER, prospects });
+        reading, bytes: bytes ?? Number.MAX_SAFE_INTEGER, prospects });
     }
   }
 
@@ -401,6 +412,10 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     if (c.kind !== "parts") continue;
     const seq = sequence(entry, c.group, c.end, c.parts.map(p => p.position), entry.id);
     if (seq.selected && !sameEdition(s, seq.selected, entry)) continue;
+    if (entry.replace) {
+      seq.held.clear();
+      seq.selected = entry;
+    }
     // An early file can omit a join field. Once a later file establishes it,
     // that value must constrain every subsequent contribution and extension.
     if (seq.selected) {
@@ -464,38 +479,58 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
   return { offers, sequences, versions, extents, gaps };
 }
 
-type Offer = { release: Id, revision: Id, reading: ListingReading, bytes: number, prospects: Prospect[], reuse?: Reuse[] };
+type Offer = { release: Id, revision: Id, reading: ListingReading, bytes: number, prospects: Prospect[], plan?: Replacement };
 
-export function rankOffers(s: Slice, collected: ReturnType<typeof collect>) {
-  const ranked = collected.offers.flatMap(offer => {
-    let rank = 0, complete = 0, positions = 0, first = Infinity;
+export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targets: readonly Id[]) {
+  const current = playing(s);
+  const costs = new Map<Id, number>();
+  const limit = Math.max(1, s.policy.maxPlans);
+  const options = collected.offers.flatMap(offer => {
+    const proposed: Placement[] = [];
+    let positions = 0, first = Infinity;
     const prospects = offer.prospects.filter(p => {
+      if (!targets.includes(p.item)) return false;
       const c = p.coverage;
       const held = [...collected.sequences.values()].find(seq => seq.item === p.item &&
         seq.held.size > (seq.base?.content.kind === "parts" ? seq.base.content.parts.length : 0));
-      if (c.kind === "parts") {
-        const seq = collected.sequences.get(sequenceKey(s, p, c.group))!;
+      const rank = evaluate(s, p, "partial")?.rank;
+      if (rank === undefined) return false;
+      if (c.kind === "parts" && !offer.plan) {
+        const key = sequenceKey(s, p, c.group);
+        const seq = collected.sequences.get(key)!;
         if ((held && held !== seq) || (seq.selected && !sameEdition(s, p, seq.selected))) return false;
         const needed = new Set(c.parts.map(part => part.position).filter(pos => !seq.held.has(pos)));
         if (!needed.size || seq.conflict) return false;
         for (const position of needed) first = Math.min(first, position);
-        if (enough(s, seq, seq.available)) complete++;
-        else if (!seq.base && s.versions.some(v => v.item === p.item && v.status === "active")) return false;
+        const alternatives = collected.offers.flatMap(o => o.prospects.flatMap(other => {
+          const parts = other.coverage;
+          if (parts.kind !== "parts" || sequenceKey(s, other, parts.group) !== key || !sameEdition(s,p,other)) return [];
+          return [{release:o.release, positions:parts.parts.map(x => x.position), bytes:o.bytes}];
+        }));
+        const releases = enough(s, seq, seq.available) && cover(seq.held, seq.through,
+          { release:offer.release, bytes:offer.bytes, positions:[...needed] }, alternatives, limit);
+        if (releases) {
+          const retained = seq.base ? current.find(v => v.item === p.item)?.transfers ?? [] : [];
+          proposed.push({item:p.item, rank, transfers:[...retained, ...releases]});
+        } else if (!seq.base && current.some(v => v.item === p.item)) return false;
         positions += needed.size;
       } else {
         if (held || collected.gaps.has(p.item)) return false;
-        complete++;
+        proposed.push({ item:p.item, rank, transfers:[offer.release] });
         positions++;
       }
-      rank += grade(s, p) ?? 0;
       return true;
     });
-    if (offer.reuse && prospects.length !== offer.reuse.length) return [];
-    return prospects.length ? [{ ...offer, prospects, rank, complete, positions, first }] : [];
+    if (!prospects.length || (offer.plan && prospects.length !== offer.plan.sources.length)) return [];
+    const declared = fileReading(s, offer.release, "declared");
+    const reusable = offer.plan && declared?.reading && !failedPreflight(s, declared.files.key) &&
+      bindPlan(s, offer.plan, declared.files, declared.reading)?.reuse;
+    costs.set(offer.release, reusable ? 0 : offer.bytes);
+    return [{ ...offer, prospects, proposed, indivisible:!!offer.plan, positions, first }];
   });
-  return ranked.sort((a, b) => Number(!!a.reuse) - Number(!!b.reuse) ||
-    b.complete - a.complete || b.prospects.length - a.prospects.length ||
-    b.rank - a.rank || b.positions - a.positions || a.first - b.first || a.bytes - b.bytes ||
+  const ranked = projectedPlans(options, current, costs, limit);
+  return ranked.sort((a, b) => comparePlans(a.outcome, b.outcome) ||
+    b.positions - a.positions || a.first - b.first || a.bytes - b.bytes ||
     compareId(a.release, b.release) || compareId(inputKey(a.reading.key.input), inputKey(b.reading.key.input)));
 }
 

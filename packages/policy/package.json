@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./language": "./language.ts",
-    "./quality": "./quality.ts"
+    "./language": "./language.ts"
   }
 }

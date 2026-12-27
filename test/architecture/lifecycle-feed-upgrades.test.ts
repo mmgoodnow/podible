@@ -54,7 +54,9 @@ async function waitingControl(root: string, media: "movie" | "tv", better: Offer
   expect(rows).toHaveLength(1);
   const available = observations(original, root);
   expect(available.map(r => r.state.versions.find(v => v.status === "active")?.quality)).toEqual(
-    ["720p", "720p", "720p", "1080p"].map(width => [["resolution", width]]));
+    ["720p", "720p", "720p", "1080p"].map(width => [
+      ["resolution", width], ["probe-resolution", width], ["probe-codec", "h264"], ["probe-language", ""],
+    ]));
   const { state, reading, assignments } = rows[0]!;
   expect(reading.results).toEqual(available[1]!.reading.results);
   expect(state.versions).toEqual([]);

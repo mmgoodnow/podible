@@ -46,9 +46,9 @@ export function admit(db:Database, command:AdmissionCommand, registry:Registry) 
     const store = new LifecycleStore(db);
     const attempts = new AttemptStore(db);
     const {lookup,existing,missingOwner} = scope.facts();
-    const members = search ? [] : scope.members.map(({id,eligibleAt,eligibility,group}) => ({
+    const members = search ? [] : scope.members.map(({id,eligibleAt,playback,group}) => ({
       id, active:store.item(id).active,
-      ...(eligibleAt!==undefined && {eligibleAt}), ...(eligibility && {eligibility}), ...(group && {group}),
+      ...(eligibleAt!==undefined && {eligibleAt}), ...(playback!==undefined && {playback}), ...(group && {group}),
     }));
     const writers = reservedAcquisitions(db, search ? [search] : members.map(m=>m.id), lookup);
     const request:ReservationRequest = {

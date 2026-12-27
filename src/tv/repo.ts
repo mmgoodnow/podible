@@ -36,6 +36,11 @@ import {
   type TvVersion,
 } from "./types";
 
+function tvPolicyJson(value: unknown) {
+  const { minimumPreferenceGain: _retired, ...requirements } = z.record(z.string(), z.unknown()).parse(value);
+  return json(requirements);
+}
+
 function json(value: unknown): string {
   const result = JSON.stringify(value, (_key, item) =>
     item && typeof item === "object" && !Array.isArray(item)
@@ -471,7 +476,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
   requestEpisodes(userId: number, entryId: number, policy: TvPolicy, episodeIds: number[], origin?: TvRequestOrigin, nativeRequestKey?: string): TvRequestResult {
     const selected = ids(episodeIds);
     if (!selected.length) throw new Error("A TV request needs selected episodes resolved upstream");
-    const policyJson = json(z.record(z.string(), z.unknown()).parse(policy));
+    const policyJson = tvPolicyJson(policy);
     if (origin) {
       z.string().min(1).parse(origin.instance);
       z.number().int().positive().parse(origin.externalRequestId);
@@ -485,7 +490,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       if (prior) {
         const request = this.requestById(prior.requestId)!;
         const target = this.target(request.target_id)!;
-        if (request.user_id !== userId || target.entry_id !== entryId || target.policy_json !== policyJson)
+        if (request.user_id !== userId || target.entry_id !== entryId || tvPolicyJson(JSON.parse(target.policy_json)) !== policyJson)
           throw new Error("Seerr origin conflicts with its original principal, entry or policy");
         demand.extendTv(request.id, selected);
         typedRun(this.db, dbSql.updateTable("tv_request_origins").set({ source_json: json(origin.source) })
@@ -494,7 +499,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
         return { requestId: request.id, targetId: target.id, entryId, episodeIds: this.requestedEpisodeIds(request.id) };
       }
       const now = new Date().toISOString();
-      const target = publicationScope(this.db, "tv", entryId, createHash("sha256").update(policyJson).digest("hex"), policyJson, now);
+      const target = publicationScope(this.db, "tv", entryId, createHash("sha256").update(policyJson).digest("hex"), policyJson, now, userId);
       const requestKey = origin ? json(["seerr", origin.instance, origin.externalRequestId]) : nativeRequestKey ?? "direct";
       const requestId = demand.request({ family: "tv", userId, scopeId: target.id, requestKey,
         source: origin ? "seerr" : "direct", episodeIds: selected, at: now });

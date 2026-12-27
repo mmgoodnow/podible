@@ -8,7 +8,7 @@ const items = ["one", "two"] as const;
 const batch: BatchKey = { kind: "listings", work: "work", catalog: "c", format: "arbitrary",
   batch: "batch", revision: "r", reader: "r", schema: "s" };
 const quality = (id: string): Terms => [["quality", id]];
-const profile: Profile = { tiers: [quality("A"), quality("B")], prefer: [], exclude: [], minimumGain: 1 };
+const profile: Profile = { tiers: [quality("A"), quality("B")], prefer: [], exclude: [] };
 const search = { endpoint: "source", query: "q", items, status: "due" } as const;
 const placement = { client: "client", device: "drive", target: "target", root: "root" };
 const listings = ["A", "B"].map(id => ({ id, source: { source: "source", externalId: id, revision: "1" }, bytes: 2 }));

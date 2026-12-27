@@ -318,7 +318,6 @@ export function QualitySettings({ form }: { form: SettingsForm }) {
     <SettingsGroup title="Video preferences">
       <Grid>
         <TextField label="Required cut" field={quality.field("cut")} nullable help="Require a cut such as theatrical. Leave blank to allow any cut." />
-        <NumberField label="Minimum preference gain" field={quality.field("minimumPreferenceGain")} help="Minimum score improvement for a same-tier upgrade." />
         <ListField label="Audio languages" field={quality.field("audioLanguages")} help="Allowed audio languages, one code per line (such as en). Leave blank to allow any." />
         <ListField label="Allowed codecs" field={quality.field("allowedCodecs")} help="Eligible video codecs, one per line (such as h264, hevc, or av1)." />
         <ListField label="Preferred codecs" field={quality.field("preferredCodecs")} help="Rank eligible codecs, one per line, most preferred first." />

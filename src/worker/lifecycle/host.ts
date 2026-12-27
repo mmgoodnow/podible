@@ -6,7 +6,7 @@ import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
 import type { SyncTransactionCallback } from "../../db-transaction";
 import { execute, feedObservation, requireValue } from "./effects";
-import type { BatchKey, Catalog, Listing, ListingReading } from "@podible/engine/values/evidence";
+import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
 import type { Demand, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
@@ -24,6 +24,8 @@ export type AcquisitionTurn = {
 export type Media = {
   format: string;
   catalog: Catalog;
+  profile?: Profile;
+  readProperties?(file: File): Promise<Terms>;
   demands: Demand[];
   active: Version[];
   files?: File[];
@@ -99,7 +101,7 @@ export async function driveLifecycle(turn:AcquisitionTurn, settings:AppSettings,
     const { readerVersion, schema, fields, source }=registration;
     const {catalog,demands,active,files,inspections,extents}=media;
     initial={catalog,demands,active,files,inspections,extents,source,fields,reader:readerVersion,schema,
-      policy:defaultPolicy(catalog,registration)};
+      policy:defaultPolicy(catalog,registration,media.profile)};
   }
   const io=providers(settings,initial.source ?? media.format);
   if (!saved.length) {
@@ -210,7 +212,7 @@ export async function driveLifecycle(turn:AcquisitionTurn, settings:AppSettings,
       turn.transaction(()=>store.append(session.turn+1,receipt({kind:"unknown",reason:"uncertain-effect"})));
     } else {
       check();
-      const boundary={io,check,blocked,readers,minimumFree,publish:media.publish};
+      const boundary={io,check,blocked,readers,minimumFree,publish:media.publish,readProperties:media.readProperties};
       const observation=await observe(action,session,boundary,{pending,watch,cached});
       turn.transaction(()=>store.append(session.turn+1,receipt(observation.result),observation.facts,observation.metainfo));
     }

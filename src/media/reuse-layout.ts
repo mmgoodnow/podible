@@ -124,6 +124,50 @@ async function assertSource(source: ReuseSourceFile) {
   if (reuseDigest(current) !== reuseDigest(source)) throw new Error("Owned reuse source identity or digest changed");
 }
 
+// V1 pieces can span files. Retain only a bounded read buffer and one digest,
+// and distinguish unequal bytes from a source or ownership change.
+export async function matchesReusePieces(sources: readonly ReuseSourceFile[], metainfo: Uint8Array,
+  expectedHash: string, active: () => void) {
+  const candidate = reuseCandidate(metainfo, expectedHash);
+  if (!candidate.v1 || sources.length !== candidate.files.length ||
+      sources.some((source,i) => source.size !== candidate.files[i]!.size)) throw Error("Changed prefill manifest");
+  const { pieceHashes, pieceLength } = candidate.v1;
+  const buffer = Buffer.allocUnsafe(Math.min(pieceLength, 1024 * 1024));
+  let hash = createHash("sha1"), index = 0, used = 0, matches = true;
+  for (const source of sources) {
+    active();
+    const handle = await fs.open(source.path, READ);
+    try {
+      const stat = statIdentity(await handle.stat({ bigint: true }));
+      if (stat.device !== source.identity.device || stat.inode !== source.identity.inode ||
+          stat.size !== source.size || stat.mtimeNs !== source.identity.mtimeNs || stat.ctimeNs !== source.identity.ctimeNs)
+        throw Error("Reuse source changed before verification");
+      let remaining = source.size, checked = 0;
+      while (remaining && matches) {
+        const length = Math.min(buffer.length, pieceLength - used, remaining);
+        const { bytesRead } = await handle.read(buffer, 0, length, null);
+        if (!bytesRead) throw Error("Truncated reuse source");
+        hash.update(buffer.subarray(0, bytesRead));
+        remaining -= bytesRead;
+        checked += bytesRead;
+        if (checked >= 64 * 1024 * 1024) { active(); checked = 0; }
+        used += bytesRead;
+        if (used === pieceLength) {
+          matches = hash.digest("hex") === pieceHashes[index++];
+          hash = createHash("sha1");
+          used = 0;
+        }
+      }
+    } finally { await handle.close(); }
+    if (!matches) break;
+  }
+  if (used) matches = hash.digest("hex") === pieceHashes[index++];
+  // An interrupted read or a changed source must never authorize a fresh add.
+  for (const source of sources) await assertSource(source);
+  active();
+  return matches && index === pieceHashes.length;
+}
+
 /** Prepopulate a private writable reservation; never give a downloader a shared inode. */
 export async function prefillReuseFile(source: ReuseSourceFile, destination: string, active: () => void) {
   await assertSource(source);

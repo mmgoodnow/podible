@@ -6,6 +6,9 @@ const fields: Field[] = [
   ...identityFields("year", "cut", "spoken", "language"),
   { key: "resolution", values: "name", evidence: "either", use: ["quality"] },
   { key: "source", values: "name", evidence: "either", use: ["quality"] },
+  { key: "proper", values: "name", evidence: "label", use: ["quality"] },
+  ...["resolution", "codec", "language", "range", "cut", "source-resolution"].map((field): Field =>
+    ({ key: "probe-" + field, values: "name", evidence: "observed", use: ["quality"] })),
 ];
 
 // Find whole titles using the same normalization as titles(). In a collision,
@@ -23,7 +26,7 @@ function occurrences(text: string, names: readonly string[]) {
 }
 
 export const movie: Registration = {
-  format: "movie", fields, schema: "1", readerVersion: "movies-2",
+  format: "movie", fields, schema: "1", readerVersion: "movies-3",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("movie", fields, (catalog, source) => {
     const name = source.text.split(/[\\/]/).pop()!;
@@ -49,6 +52,7 @@ export const movie: Registration = {
     if (year) inferred.push(["year", year]);
     const resolution = /(?:^|[ ._(-])(\d{3,4}p)(?:[ ._)-]|$)/i.exec(name)?.[1];
     if (resolution) inferred.push(["resolution", resolution.toLowerCase()]);
+    if (/(?:^|[ ._(-])(?:proper|repack)(?:[ ._)-]|$)/i.test(name)) inferred.push(["proper", "yes"]);
     return { matches, inferred };
   }),
 };

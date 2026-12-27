@@ -1,10 +1,11 @@
+import { describe } from "@podible/engine/values/preference";
 import type { movieImportPlan } from "@podible/movies/import";
 import type { VideoProbe } from "@podible/video/facts";
 import type { z } from "zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { observedFiles, type ObservedPathMapping } from "../media/observed-files";
 import { factsFromVideoProbe } from "@podible/video/facts";
-import { evaluateVideoQuality, videoFactsSchema, type VideoFacts } from "@podible/video/quality";
+import { videoFactsSchema, type VideoFacts, videoProfile, videoTerms } from "@podible/video/quality";
 import type { ShadowInput, ShadowObservation, ShadowResult } from "./shadow-types";
 import type { Movie } from "./types";
 
@@ -130,7 +131,7 @@ export async function evaluateMovieShadow(d: {
           throw new Error("Shadow agent selected an unknown file index");
         result.selectedFile = file.name;
         result.facts = factsFromVideoProbe(file.probe, decision.facts);
-        result.quality = evaluateVideoQuality(input.policy, result.facts);
+        result.quality = describe(videoProfile(input.policy), videoTerms(result.facts));
         result.decision =
           result.quality.eligibility === "eligible"
             ? "import"

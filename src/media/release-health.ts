@@ -1,3 +1,4 @@
+import { accepts } from "@podible/engine/values/preference";
 import type { IdentityStore } from "../db/identity-store";
 import type { JobStore } from "../db/job-store";
 import type { SettingsStore } from "../db/settings-store";
@@ -18,7 +19,7 @@ import { assertEligible, blockedOffer, evidenceSchema, sourceSchema, stateKey, I
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { ReleaseOffer } from "../media/offers";
-import { assessConfirmedNukeReplacement, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
+import { videoFactsSchema, videoProfile, videoTerms } from "@podible/video/quality";
 
 const id = z.number().int().positive().safe();
 export const confirmedReleaseNukeSchema = z.object({
@@ -230,7 +231,7 @@ export function canReplaceConfirmedNuke(db: Database, targetId: number, versionI
   const target = typedGet(db, sql<{ policy_json: string }>`SELECT policy_json FROM ${sql.raw(publicationSql().moviePolicies)} WHERE id=${targetId}`)!;
   const query = (id: number) => typedGet(db, sql<{ facts_json: string }>`SELECT facts_json FROM ${sql.raw(videoVersionKeys(db,"movie"))} WHERE id=${id}`);
   const facts = (id: number) => videoFactsSchema.parse(JSON.parse(query(id)!.facts_json));
-  const assessment = assessConfirmedNukeReplacement(videoQualityPolicySchema.parse(JSON.parse(target.policy_json)), facts(current.versionId), facts(versionId));
-  if (!assessment.allowed) throw new Error(assessment.reason);
+  if (!accepts(videoProfile(JSON.parse(target.policy_json)), videoTerms(facts(current.versionId)), videoTerms(facts(versionId)), true))
+    throw new Error("Replacement does not satisfy the active profile or would regress quality");
   return true;
 }

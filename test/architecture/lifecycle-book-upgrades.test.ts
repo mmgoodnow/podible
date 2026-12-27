@@ -214,8 +214,9 @@ test("A compatible EPUB replaces a PDF through RSS while the original file survi
   await app.save({ item, notices, formats: ["pdf", "epub"] });
 }, 45_000);
 
-function replaceParts(shape: "whole" | "parts") {
-  return exercise("rss-recording-to-" + shape, async ({ app, item, original, baseline, active, poll, unchanged, listen, upgrades, sources, old }, f) => {
+function replaceParts(shape: "whole" | "parts", prior = originalParts) {
+  const name = prior === originalParts ? "rss-recording-to-" + shape : "rss-recording-consolidation";
+  return exercise(name, async ({ app, item, original, baseline, active, poll, unchanged, listen, upgrades, sources, old }, f) => {
     const better = shape === "parts" ? replacement : [offer(credit, "m4b", "whole.m4b")];
     if (shape === "whole") {
       const audio = Bun.spawnSync(["ffmpeg", "-v", "error", "-nostdin",
@@ -239,7 +240,7 @@ function replaceParts(shape: "whole" | "parts") {
     expect(await listen()).toEqual([1, 2]);
     const selected = sources();
     expect(selected).toHaveLength(better.length);
-    for (const [files, entries] of [[old, originalParts], [selected, better]] as const)
+    for (const [files, entries] of [[old, prior], [selected, better]] as const)
       for (const [index, file] of files.entries())
         expect((await readFile(file.path)).equals(await readFile(join(f.root, entries[index]!.file)))).toBe(true);
     expect(f.db.query(`SELECT DISTINCT o.acquisition_id FROM lifecycle_publications p
@@ -249,7 +250,7 @@ function replaceParts(shape: "whole" | "parts") {
     expect(active()).toEqual(current);
     expect(app.notices()).toBe(baseline.notices);
     expect(app.count("accepted")).toBe(baseline.accepted + better.length);
-  }, { original: originalParts });
+  }, { original: prior });
 }
 
 test("A complete set of M4B parts replaces a multipart MP3 audiobook without mixing sources", () =>
@@ -257,6 +258,9 @@ test("A complete set of M4B parts replaces a multipart MP3 audiobook without mix
 
 test("One whole M4B replaces a multipart MP3 audiobook", () =>
   replaceParts("whole"), 45_000);
+
+test("One whole M4B consolidates equivalent M4B parts without interrupting playback", () =>
+  replaceParts("whole", replacement), 45_000);
 
 test("Short or gapped M4B replacements leave all existing MP3 parts playable", async () => {
   for (const [label, rows] of [

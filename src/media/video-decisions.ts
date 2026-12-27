@@ -1,3 +1,4 @@
+import { describe, unambiguousOrder } from "@podible/engine/values/preference";
 import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
 import { modelEvidenceText } from "./model-evidence";
@@ -5,7 +6,7 @@ import { DECISION_MAX_CANDIDATES } from "./decisions";
 import type { ReleaseOffer } from "../media/offers";
 import type { MovieFileCandidate } from "../movies/operations";
 import { factsFromVideoProbe } from "@podible/video/facts";
-import { evaluateVideoQuality, type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
+import { type VideoFacts, type VideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
 import type { TvEntry, TvEpisode } from "../tv/types";
 
 const words = (text: string) => text.normalize("NFC").toLowerCase().replace(/[ ._()[\]-]+/g, " ").trim();
@@ -17,7 +18,7 @@ export function videoPolicyEvidence(policy: VideoQualityPolicy) {
   return { tiers: policy.tiers.slice(0, 40).map(({ source, resolution }) => ({ source, resolution })),
     cut: policy.cut === null ? null : label(policy.cut), audioLanguages: policy.audioLanguages.slice(0, 30).map(label),
     allowedCodecs: policy.allowedCodecs.slice(0, 30).map(label), preferredCodecs: policy.preferredCodecs.slice(0, 30).map(label),
-    allowHdr: policy.allowHdr, minimumPreferenceGain: policy.minimumPreferenceGain, preferProper: true };
+    allowHdr: policy.allowHdr, preferProper: true };
 }
 
 export function videoProbeEvidence(file: MovieFileCandidate, offset = 0, limit = 12) {
@@ -74,22 +75,17 @@ function advertised(identity: Identity, title: string): VideoFacts | null {
 
 export function screenedVideoOffers(identity: Identity, offers: ReleaseOffer[], policy: VideoQualityPolicy, maximumBytes = Infinity) {
   if (!offers.length || offers.length > DECISION_MAX_CANDIDATES || new Set(offers.map(offer => offer.key)).size !== offers.length) return null;
-  const screened: { offer: ReleaseOffer; facts: VideoFacts; tier: number; preference: number }[] = [];
+  const screened: { offer: ReleaseOffer; facts: VideoFacts }[] = [];
   for (const offer of offers) {
     if (!Number.isSafeInteger(offer.sizeBytes) || offer.sizeBytes! <= 0 || offer.sizeBytes! > maximumBytes ||
         !Number.isFinite(offer.seeders) || offer.seeders! <= 0) return null;
     const facts = advertised(identity, offer.title);
     if (!facts) return null;
-    const quality = evaluateVideoQuality(policy, facts);
-    if (quality.eligibility !== "eligible" || quality.tier === null) return null;
-    screened.push({ offer, facts, tier: quality.tier, preference: quality.preferenceScore });
+    screened.push({ offer, facts });
   }
-  const compare = (a: typeof screened[number], b: typeof screened[number]) => a.tier - b.tier || a.preference - b.preference;
-  const best = screened.reduce((a, b) => compare(a, b) >= 0 ? a : b);
-  // Do not bypass the evidence needed for viable same-tier and same-preference ties.
-  if (screened.some(candidate => candidate !== best && compare(candidate, best) === 0)) return null;
-  const preferredIndex = screened.indexOf(best);
-  return { ...best, preferredIndex,
+  const [preferredIndex] = unambiguousOrder(videoProfile(policy), screened.map(row => videoTerms(row.facts)));
+  if (preferredIndex === undefined) return null;
+  return { ...screened[preferredIndex]!, preferredIndex,
     candidates: screened.map(({ offer }, index) => ({ title: offer.title, ...(screened.length > 1 ? { preferred: index === preferredIndex } : {}) })) };
 }
 
@@ -107,8 +103,8 @@ export function screenedVideoFile(identity: Identity, releaseTitle: string, file
   if (!Number.isFinite(ratio) || ratio < 0.94 || ratio > 1.1 || !file.probe.streams.some(stream => stream.codec_type === "audio")) return null;
   const { identityVerified, cut, source, proper } = named;
   const claims = { identityVerified, cut, source, proper };
-  const facts = factsFromVideoProbe(file.probe, claims), assessed = evaluateVideoQuality(policy, facts);
-  const advertisedTier = policy.tiers.findIndex(tier => tier.source === named.source && tier.resolution === named.height);
+  const facts = factsFromVideoProbe(file.probe, claims), assessed = describe(videoProfile(policy), videoTerms(facts));
+  const advertisedTier = describe(videoProfile(policy), videoTerms(named)).tier;
   return assessed.eligibility === "eligible" && assessed.tier === advertisedTier && facts.videoCodec === named.videoCodec
     ? { file, title, claims } : null;
 }

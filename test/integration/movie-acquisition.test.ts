@@ -255,7 +255,7 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
 
     const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse" });
     const { targetId } = s.repo.movies.request(user.id, fixtureMovie, {
-      ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1,
+      ...policy, preferredCodecs: ["h264"],
     });
     expect(targetId).not.toBe(s.request.targetId);
     const reuse = queueMovieAcquisition(forMovieAdmission(s.repo), targetId, "initial").acquisition;

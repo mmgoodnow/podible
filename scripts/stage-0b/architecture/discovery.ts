@@ -28,13 +28,14 @@ const required = new Map([
   [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, host]],
 ]);
 const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling];
-const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|consolidation|receipts|apply)\.ts$/;
+const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|plans|consolidation|receipts|apply)\.ts$/;
 // Readers and catalog adapters translate names into evidence. A decision
 // must survive substituting an opaque family and quality vocabulary.
 const familyLiteral = /^["'`](?:book|movie|tv|audio|audiobook|ebook|mp3|m4b|epub|pdf|season|season-pack|episode|1080p|720p|tvdb:aired)["'`]$/i;
 const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
 const retiredBookWorkflow = /\b(?:assessBookUpgrade|assessBookQuality|bookQualityAssessmentSchema|reviewBookCandidate|stageBookUpgrade|finalizeBookUpgrade|currentBookQualityBaseline|planSnatchGroup|bookAutomaticUpgradeAllowed|chooseBookPublications|selectPreferredAudioManifestation)\b/;
 // Keep retired orchestration off the production graph, including relocated entry points.
+const retiredPreferences = /\b(?:evaluateVideoQuality|compareVideoQuality|assessVideoUpgrade|assessCompatibleUpgrade|movieEligibility|minimumGain)\b/;
 const retiredWorkflow = /\b(?:stageInitialBook|stageBookRepair|finalizeBookPublication|queueTvAcquisition|queueTvSeasons|queueTvPackFallback|registerLibraryDownload|inspectPinnedDownload|submitDownloads|executeSeed)\b/;
 const isolated = /^src\/(?:worker\/(?:provider-step|publication-wait|video-maintenance|media-completion)|library\/quality-state|tv\/acquisition-input|media\/(?:transfer-manager|seed-execution))\.ts$/;
 
@@ -67,6 +68,10 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
       errors.push(file + " writes the engine journal");
     if (source.includes("lifecycle_engine_feed_decisions")) errors.push(file + " uses the separate feed journal");
     if (isolated.test(file)) errors.push("Retired workflow " + file);
+    if (file === "packages/engine/consolidation.ts" || file === "packages/policy/quality.ts")
+      errors.push("Retired comparison module " + file);
+    if (!file.endsWith(".sql") && retiredPreferences.test(source))
+      reject(file, retiredPreferences, "uses a retired quality evaluator or relative threshold");
     if (retiredWorkflow.test(source) && !file.endsWith(".sql"))
       reject(file, retiredWorkflow, "uses a retired workflow");
     if (file === "src/library/quality-agent.ts") errors.push("Retired book reviewer " + file);
@@ -77,7 +82,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     let declarations = 0, previous = "";
     while (scan.scan() !== SyntaxKind.EndOfFile) {
       const token = scan.getTokenText();
-      if (file.startsWith("packages/engine/") && !file.startsWith("packages/engine/values/") &&
+      if ((file === "packages/engine/values/preference.ts" || (file.startsWith("packages/engine/") && !file.startsWith("packages/engine/values/"))) &&
           familyLiteral.test(token)) {
         errors.push(file + " uses a media-specific value in a shared decision");
         break;
@@ -153,12 +158,17 @@ export function checkDiscoveryControls() {
   for (const [from, to] of [[matching, "bun:sqlite"], [matching, "src/public-barrel.ts"],
     [targets, "src/runtime/persistence/engine-request.ts"], [binding, reservation],
     [admission, "packages/video/quality.ts"], [host, "packages/engine/offer.ts"],
-    [route, "packages/engine/consolidation.ts"], [route, "packages/engine/quality.ts"],
+    [host, "packages/engine/plans.ts"], [route, "packages/engine/consolidation.ts"], [route, "packages/engine/quality.ts"],
     [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
     const graph = new Map(edges).set(from, new Set([...(edges.get(from) ?? []), to]));
     assert.deepEqual(discoveryViolations(files, graph), [from + " -> " + to]);
   }
   for (const [file, source] of [
+    ["packages/engine/values/preference.ts", 'if (item.format === "tv") rate(offer)'],
+    ["packages/engine/plans.ts", "if (gain >= profile.minimumGain) promote()"],
+    ["packages/video/quality.ts", "export function evaluateVideoQuality() {}"],
+    ["packages/engine/consolidation.ts", ""],
+    ["packages/policy/quality.ts", ""],
     ["packages/engine/offer.ts", 'if (item.format === "tv") consolidate(offer)'],
     ["packages/engine/group.ts", "export const upgrade = format === 'm4b'"],
     [step, "export function step(i: string): void; export function step(i: unknown) {}"],
@@ -180,7 +190,7 @@ export function checkDiscoveryControls() {
     ["src/media/relocated.ts", "export function registerLibraryDownload() {}"],
     ["src/media/relocated.ts", "export function executeSeed() {}"],
     ["src/db/lifecycle/book-versions.ts", "export const winner = chooseBookPublications(db, id)"],
-    ["src/runtime/persistence/engine-book-output.ts", "if (assessCompatibleUpgrade(copy)) publish(copy)"],
+    ["src/runtime/persistence/engine-book-output.ts", "if (acceptCandidate(copy)) publish(copy)"],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],
   ] as const) {
     assert.equal(discoveryViolations(new Map(files).set(file, source), edges).length, 1, source);

@@ -12,7 +12,7 @@ import type { moviesRouter, movieRequestsRouter } from "../src/rpc/movies-router
 import type { settingsRouter } from "../src/rpc/settings-router";
 import type { Movie, CatalogMovie } from "../src/movies/types";
 import type { MovieRequestView } from "../src/movies/contracts";
-import type { VideoQualityPolicy, VideoFacts, QualityEvaluation } from "@podible/video/quality";
+import type { VideoQualityPolicy, VideoFacts } from "@podible/video/quality";
 import type { MovieCatalog } from "../src/movies/catalog";
 import type { MovieServices as RuntimeMovieServices } from "../src/movies/operations";
 import type { ReleaseOffer, fetchReleaseMetainfo } from "../src/media/offers";
@@ -25,7 +25,9 @@ import type { initializeManagedContent, reconcileLibraryView } from "../src/medi
 import type { inspectMetainfo } from "../src/media/metainfo";
 import type { probeVideo } from "../src/media/probe-video";
 import type { factsFromVideoProbe } from "@podible/video/facts";
-import type { evaluateVideoQuality, assessVideoUpgrade } from "@podible/video/quality";
+import type { videoProfile, videoTerms } from "@podible/video/quality";
+import type { describe } from "@podible/engine/values/preference";
+type QualityEvaluation = ReturnType<typeof describe>;
 import type { queueMovieAcquisition, movieRequestView } from "../src/movies/service";
 import type { step } from "@podible/engine/step";
 import type { createOperationRuntime } from "../src/worker/operation-runtime";
@@ -92,8 +94,9 @@ export interface PrivateMovieApi {
     inspectMetainfo: typeof inspectMetainfo;
     probeVideo: typeof probeVideo;
     factsFromVideoProbe: typeof factsFromVideoProbe;
-    evaluateVideoQuality: typeof evaluateVideoQuality;
-    assessVideoUpgrade: typeof assessVideoUpgrade;
+    videoProfile: typeof videoProfile;
+    videoTerms: typeof videoTerms;
+    describe: typeof describe;
   };
   content: {
     initializeManagedContent: typeof initializeManagedContent;

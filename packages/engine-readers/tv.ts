@@ -6,6 +6,9 @@ const fields: Field[] = [
   ...identityFields("spoken", "language"),
   { key: "resolution", values: "name", evidence: "either", use: ["quality"] },
   { key: "source", values: "name", evidence: "either", use: ["quality"] },
+  { key: "proper", values: "name", evidence: "label", use: ["quality"] },
+  ...["resolution", "codec", "language", "range", "cut", "source-resolution"].map((field): Field =>
+    ({ key: "probe-" + field, values: "name", evidence: "observed", use: ["quality"] })),
 ];
 
 function lookup(tables: readonly NumberTable[], label: string, source: Source, start: number, end: number): LabelEvidence {
@@ -31,6 +34,7 @@ function episodes(catalog: Catalog, source: Source) {
   const inferred: Term[] = [];
   const resolution = /(?:^|[ ._(-])(\d{3,4}p)(?:[ ._)-]|$)/i.exec(name)?.[1];
   if (resolution) inferred.push(["resolution", resolution.toLowerCase()]);
+  if (/(?:^|[ ._(-])(?:proper|repack)(?:[ ._)-]|$)/i.test(name)) inferred.push(["proper", "yes"]);
   const matches: Match[] = [];
   const add = (first: LabelEvidence, second?: LabelEvidence) => {
     const possible = first.possibilities.filter(a => !second || second.possibilities.some(b => b.subject === a.subject));
@@ -94,7 +98,7 @@ function episodes(catalog: Catalog, source: Source) {
 }
 
 export const tv: Registration = {
-  format: "tv", fields, schema: "1", readerVersion: "tv-2",
+  format: "tv", fields, schema: "1", readerVersion: "tv-3",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("tv", fields, episodes),
 };

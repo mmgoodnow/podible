@@ -1,4 +1,4 @@
-import type { Catalog, Field } from "@podible/engine/values/evidence";
+import type { Catalog, Field, Term } from "@podible/engine/values/evidence";
 import type { Registration } from "@podible/engine/values/family";
 import { hasName, positions, profile, reader, titles } from "@podible/engine/values/reading";
 
@@ -21,6 +21,7 @@ export const albumOffers = [
 ] as const;
 
 const fields: Field[] = [
+  { key: "performance", values: [["live"], ["studio"]], evidence: "either", use: ["identity", "join"] },
   { key: "container", values: [["m4b"], ["mp3"]], evidence: "either", use: ["quality", "join"] },
 ];
 
@@ -38,6 +39,8 @@ export const albumRegistration: Registration = {
     if (!part) return "inconsistent-parts";
     const container = ["m4b", "mp3"].find(value => hasName(name, value));
     if (source.file && !container) return "wrong-identity";
-    return { matches, part, inferred: container ? [["container", container]] : [] };
+    const inferred: Term[] = container ? [["container", container]] : [];
+    for (const label of ["live", "studio"]) if (hasName(name,label)) inferred.push(["performance",label]);
+    return { matches, part, inferred };
   }),
 };

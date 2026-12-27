@@ -1,3 +1,4 @@
+import { accepts, describe } from "@podible/engine/values/preference";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
@@ -6,10 +7,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import type { MovieServices } from "../../src/movies/operations";
 import type { ReleaseOffer } from "../../src/media/offers";
 import type { VideoFacts } from "@podible/video/quality";
-import {
-  assessVideoUpgrade,
-  evaluateVideoQuality,
-} from "@podible/video/quality";
+import { videoProfile, videoTerms } from "@podible/video/quality";
 import type { Movie } from "../../src/movies/types";
 import type {
   DownloadLocation,
@@ -126,13 +124,13 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
           }))
           .filter(
             ({ facts }) =>
-              evaluateVideoQuality(policy, facts).eligibility === "eligible" &&
-              (!current || assessVideoUpgrade(policy, current, facts).upgrade),
+              describe(videoProfile(policy), videoTerms(facts)).eligibility === "eligible" &&
+              (!current || accepts(videoProfile(policy), videoTerms(current), videoTerms(facts))),
           );
         suitable.sort(
           (a, b) =>
-            evaluateVideoQuality(policy, b.facts).tier! -
-            evaluateVideoQuality(policy, a.facts).tier!,
+            describe(videoProfile(policy), videoTerms(b.facts)).tier! -
+            describe(videoProfile(policy), videoTerms(a.facts)).tier!,
         );
         return {
           offerKey: suitable[0]?.offer.key ?? null,

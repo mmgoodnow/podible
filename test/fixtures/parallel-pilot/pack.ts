@@ -11,11 +11,7 @@ import { inspectMetainfo } from "../../../src/media/metainfo";
 import { finalizeCanonicalDownloadFile, sealCanonicalDownload } from "../../../src/media/canonical-download";
 import { torrentLocation } from "@podible/lifecycle/registration";
 import { videoProbeSchema, factsFromVideoProbe } from "@podible/video/facts";
-import {
-  defaultVideoQualityPolicy,
-  evaluateVideoQuality,
-  videoQualityPolicySchema,
-} from "@podible/video/quality";
+import { defaultVideoQualityPolicy, videoQualityPolicySchema } from "@podible/video/quality";
 import { assertVideoStorage, prepareVideoStorage } from "../../../src/media/video-storage";
 import { tvImportPlanSchema, validateTvImportPlan } from "@podible/tv/import";
 import { publishTvVersion, tvRoots } from "../../../src/tv/publication";

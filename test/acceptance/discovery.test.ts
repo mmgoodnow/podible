@@ -80,7 +80,7 @@ test("a second acquisition joining during the last stall check keeps the origina
       const seen = await inspect(current);
       if (!joined && fixture.stats.searches > 1 && current.nativeId === ref.nativeId) {
         const {targetId} = repo.movies.request(s.user.id,fixtureMovie,{
-          ...policy,minimumPreferenceGain:policy.minimumPreferenceGain+1,
+          ...policy,preferredCodecs: ["h264"],
         });
         const other = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial").acquisition;
         repo.movies.bindDownload(other.id,ref,original.location,first.key);
@@ -112,7 +112,7 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     const version = repo.movies.importedVersion(initial.id);
     expect(version).toBeGreaterThan(0);
     const second = repo.movies.request(s.user.id, fixtureMovie, {
-      ...policy, minimumPreferenceGain:policy.minimumPreferenceGain + 1,
+      ...policy, preferredCodecs: ["h264"],
     });
     expect(second.targetId).not.toBe(s.request.targetId);
     const local = queueMovieAcquisition(forMovieAdmission(repo), second.targetId, "initial").acquisition;

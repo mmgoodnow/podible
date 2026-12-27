@@ -49,7 +49,7 @@ async function controls() {
   assert(bypass.some(c => c.id === "WR02" && !c.pass && c.detail.includes("shortcut.ts")));
 
   const guards = [{ scope: "item", id: "one", revision: "1" }] as const;
-  const profile = { tiers: [[["quality", "high"]], [["quality", "low"]]], prefer: [], exclude: [], minimumGain: 1 } as const;
+  const profile = { tiers: [[["quality", "high"]], [["quality", "low"]]], prefer: [], exclude: [] } as const;
   const reverse = { ...profile, tiers: [...profile.tiers].reverse() };
   const selection = (release: string) => ({
     profile, process: 2, format: "tv", loadedReaders: [], rejected: [],

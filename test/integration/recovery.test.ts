@@ -462,7 +462,7 @@ test("reused movie repair restores only the selecting target's link", async () =
   const version = await f.addVersion("movies");
   await f.addVersion("movies", false);
   const other = f.repo.movies.request(f.user.id, movie, {
-    ...defaultVideoQualityPolicy, minimumPreferenceGain: defaultVideoQualityPolicy.minimumPreferenceGain + 1,
+    ...defaultVideoQualityPolicy, preferredCodecs: ["h264"],
   });
   const key = { namespace: "movie-target", id: String(other.targetId) } as const;
   expect(f.preview(key).canonical.files).toEqual([]);

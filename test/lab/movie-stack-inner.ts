@@ -1,3 +1,4 @@
+import { accepts, describe } from "@podible/engine/values/preference";
 import { forStateTransaction } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -13,10 +14,7 @@ import { hashSessionToken } from "../../src/auth";
 import { searchMovieReleases } from "../../src/movies/runtime";
 import { fetchReleaseMetainfo } from "../../src/media/offers";
 import { probeVideo } from "../../src/media/probe-video";
-import {
-  assessVideoUpgrade,
-  evaluateVideoQuality,
-} from "@podible/video/quality";
+import { videoProfile, videoTerms } from "@podible/video/quality";
 import type { MovieServices } from "../../src/movies/operations";
 import type { Movie } from "../../src/movies/types";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -238,13 +236,13 @@ const services: MovieServices = {
         })
         .filter(
           (r) =>
-            evaluateVideoQuality(policy, r.facts).eligibility === "eligible" &&
-            (!current || assessVideoUpgrade(policy, current, r.facts).upgrade),
+            describe(videoProfile(policy), videoTerms(r.facts)).eligibility === "eligible" &&
+            (!current || accepts(videoProfile(policy), videoTerms(current), videoTerms(r.facts))),
         );
       ranked.sort(
         (a, b) =>
-          evaluateVideoQuality(policy, b.facts).tier! -
-          evaluateVideoQuality(policy, a.facts).tier!,
+          describe(videoProfile(policy), videoTerms(b.facts)).tier! -
+          describe(videoProfile(policy), videoTerms(a.facts)).tier!,
       );
       return {
         offerKey: ranked[0]?.offer.key ?? null,

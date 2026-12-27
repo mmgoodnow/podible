@@ -34,7 +34,7 @@ function reply(intent: string, result: Receipt["result"]): Input {
 }
 type Item = Omit<Claim, "active"> & { active: Version | null | "unverified" };
 function state(...items: Item[]): Slice {
-  const profile = { tiers: [quality("gold"), quality("silver"), quality("bronze")], prefer: [], exclude: [], minimumGain: 1 };
+  const profile = { tiers: [quality("gold"), quality("silver"), quality("bronze")], prefer: [], exclude: [] };
   return {
     ...emptySlice([{ scope: "catalog", id: basis.work, revision: basis.catalog }]),
     catalog: { work: basis.work, revision: basis.catalog, fields: [], queries: [],
@@ -92,7 +92,7 @@ test("Changing policy reverses the decision before a job exists", () => {
   const incoming = input(candidate("a","silver"));
   expect(step(s, incoming).reasons[0]?.reason).toBe("upgrade");
   const profile = s.policy.profiles[0]!.profile;
-  for (const adjustment of [{ tiers:[...profile.tiers].reverse() }, { minimumGain:2 }, { exclude:quality("silver") }]) {
+  for (const adjustment of [{ tiers:[...profile.tiers].reverse() }, { exclude:quality("silver") }]) {
     const policy = { ...s.policy, profiles: [{ item:"a", profile:{ ...profile, ...adjustment } }] };
     expect(step({ ...s, policy }, incoming).reasons[0]?.reason).toBe("not-better");
   }

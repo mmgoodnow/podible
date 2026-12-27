@@ -32,7 +32,7 @@ export function titles(catalog: Catalog, text: string): Match[] {
 }
 
 export function profile(field: string, values: readonly string[]): Profile {
-  return { tiers: values.map(value => [[field, value]]), prefer: [], exclude: [], minimumGain: 1 };
+  return { tiers: values.map(value => [[field, value]]), prefer: [], exclude: [] };
 }
 
 export function identityFields(...keys: string[]): Field[] {

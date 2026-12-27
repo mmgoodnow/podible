@@ -201,7 +201,8 @@ export type ReservationRequest = {
   intent: "ensure" | "attempt"
   members: readonly {
     id: Id, active: Id | null, eligibleAt?: Instant | null, group?: Id
-    eligibility?: "eligible" | "ineligible" | "needs-verification"
+    // Omitted when there are no further requirements. Null means unproven.
+    playback?: { profile: Profile, terms: Terms } | null
   }[]
   owners: readonly {
     id: Id, items: readonly Id[], footprint: readonly Id[]
@@ -239,7 +240,7 @@ export type Reason =
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"
   | "repair" | "repaired"
   | "awaiting-evidence" | "ambiguous" | "conflict" | "excluded" | "gap" | "open-end"
-  | "best-effort" | "new-parts" | "complete-cover" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
+  | "best-effort" | "new-parts" | "complete-cover" | "reuse-mismatch" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
   | "stale" | "unavailable" | "uncertain-effect" | "deadline" | "no-progress"
   | "unverified" | "not-better" | "defect" | "protected" | "exhausted" | "cancelled"
 

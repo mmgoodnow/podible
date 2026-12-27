@@ -1,3 +1,4 @@
+import { eligibility } from "./values/preference";
 import type { Allocation, ReservationRequest } from "./values/engine";
 import type { LibraryItemRef } from "./item";
 import { requestGraceEnd } from "./retention";
@@ -79,14 +80,12 @@ export function ownsReservation(writer: Writer<unknown>) {
 // attempt, a repair or a decision to improve it can still require work.
 // A missing date (null) means no known release time. Absence of the field
 // means that this item has no calendar restriction.
-export function admissionEligibility(members: readonly {
-  id: string; active: string | null; eligibleAt?: string | null; group?: string;
-  eligibility?: "eligible" | "ineligible" | "needs-verification";
-}[], intent: "ensure" | "attempt", reason: "initial" | "upgrade" | "recovery", at: number) {
+export function admissionEligibility(members: ReservationRequest["members"], intent: "ensure" | "attempt", reason: "initial" | "upgrade" | "recovery", at: number) {
   const satisfied = new Set<string>(), deferred: string[] = [];
   for (const member of members) {
     if (intent === "ensure" && reason === "initial" && member.active &&
-        (member.eligibility === undefined || member.eligibility === "eligible")) satisfied.add(member.id);
+        (member.playback === undefined || (member.playback &&
+          eligibility(member.playback.profile, member.playback.terms) === "eligible"))) satisfied.add(member.id);
     else if (member.eligibleAt !== undefined && (!member.eligibleAt || !(Date.parse(member.eligibleAt) <= at)))
       deferred.push(member.id);
   }

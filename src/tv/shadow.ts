@@ -1,7 +1,8 @@
+import { describe } from "@podible/engine/values/preference";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import type { ObservedInventory } from "../media/observed-files";
 import { factsFromVideoProbe, videoProbeSchema, type VideoProbe } from "@podible/video/facts";
-import { evaluateVideoQuality } from "@podible/video/quality";
+import { videoProfile, videoTerms } from "@podible/video/quality";
 import { validateTvImportPlan, type TvImportPlan } from "@podible/tv/import";
 import type { SonarrObservation } from "./sonarr";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
@@ -133,7 +134,7 @@ export async function evaluateTvShadow(d: {
         const probe = result.probes.find((candidate) => candidate.index === selected.fileIndex)!;
         const facts = factsFromVideoProbe(probe.probe, selected.facts);
         result.files.push({ index: probe.index, name: probe.name, episodeIds: selected.episodeIds, reason: selected.reason,
-          facts, quality: evaluateVideoQuality(input.policy, facts) });
+          facts, quality: describe(videoProfile(input.policy), videoTerms(facts)) });
       }
       const mapped = new Set(result.files.flatMap((file) => file.episodeIds));
       result.unmappedEpisodeIds = input.episodeIds.filter((id) => !mapped.has(id));

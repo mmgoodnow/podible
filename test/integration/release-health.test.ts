@@ -1,6 +1,7 @@
+import { accepts } from "@podible/engine/values/preference";
 import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { assessConfirmedNukeReplacement } from "@podible/video/quality";
+import { videoProfile, videoTerms } from "@podible/video/quality";
 import { expect, spyOn, test } from "bun:test";
 import { OperationStore } from "../../src/db/operations";
 import { LostLease } from "../../src/runtime/lease";
@@ -562,10 +563,10 @@ test("enqueue failure rolls back trusted evidence and report receipt rather than
 test("replacement policy does not use nuke evidence to waive quality or identity constraints", () => {
   const policy = { ...defaultVideoQualityPolicy, cut: "theatrical", audioLanguages: ["en"] };
   const current = fixtureFacts(1920);
-  expect(assessConfirmedNukeReplacement(policy, current, fixtureFacts(1920)).allowed).toBe(true);
-  expect(assessConfirmedNukeReplacement(policy, current, fixtureFacts(1280)).allowed).toBe(false);
-  expect(assessConfirmedNukeReplacement(policy, current, { ...current, identityVerified: false }).allowed).toBe(false);
-  expect(assessConfirmedNukeReplacement(policy, current, { ...current, cut: "extended" }).allowed).toBe(false);
-  expect(assessConfirmedNukeReplacement(policy, current, { ...current, audioLanguages: ["spa"] }).allowed).toBe(false);
-  expect(assessConfirmedNukeReplacement(policy, { ...current, proper: true }, current).allowed).toBe(false);
+  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms(fixtureFacts(1920)), true)).toBe(true);
+  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms(fixtureFacts(1280)), true)).toBe(false);
+  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms({ ...current, identityVerified: false }), true)).toBe(false);
+  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms({ ...current, cut: "extended" }), true)).toBe(false);
+  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms({ ...current, audioLanguages: ["spa"] }), true)).toBe(false);
+  expect(accepts(videoProfile(policy), videoTerms({ ...current, proper: true }), videoTerms(current), true)).toBe(false);
 });

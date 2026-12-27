@@ -27,13 +27,13 @@ test("a confirmed defect permits equal movie quality, not a blocked or missing f
 test("an ordinary pack can be partial but a promotion needs every episode without regression", () => {
   const episodes = files.map(({ index }) => ({ id: index, airDate: null, numbering: [] }));
   const checked = validateTvImportPlan(plan, files, episodes, { year: null, episodes });
-  const qualities = new Map(episodes.map(({ id }) => [id, { tier: 1, preference: 0 }]));
+  const qualities = new Map(episodes.map(({ id }) => [id, factsFromVideoProbe(probe, facts)]));
   const promotion = { intact: true, selection: { policy, qualities, intent: { episodeIds: [3, 8] } } };
   expect(assessTvImport(checked, evidence, false, promotion)).toHaveProperty("eligible");
   const partial = { ...checked, files: checked.files.slice(1) };
   expect(assessTvImport(partial, evidence, false)).toMatchObject({ eligible: [{ file: files[1] }] });
   expect(assessTvImport(partial, evidence, false, promotion)).toMatchObject({ rejection: "coverage" });
-  qualities.set(8, { tier: 3, preference: 0 });
+  qualities.set(8, { ...factsFromVideoProbe(probe, facts), width: 1920, height: 1080 });
   expect(assessTvImport(checked, evidence, false, promotion)).toMatchObject({ rejection: "coverage" });
   expect(() => validateTvImportPlan({ ...plan, files: [plan.files[0], plan.files[0]] }, files, episodes,
     { year: null, episodes })).toThrow("duplicate file");

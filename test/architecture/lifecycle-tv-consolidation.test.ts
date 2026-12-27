@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { copyFile, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fixture } from "../fixtures/pressure";
 import { bindSchedule } from "../../src/worker";
@@ -11,7 +11,7 @@ import { worker } from "./lifecycle-probes";
 
 const episodes = ["S01E01", "S01E02", "S01E03"];
 const singles: Offering[] = episodes.map(code => ({
-  title: "A Work " + code + " 1080p", media: "tv", file: code + ".mkv", path: "A Work " + code + " 1080p.mkv",
+  title: "A Work " + code + " 1080p", media: "tv", file: "original-" + code + ".mkv", path: "A Work " + code + " 1080p.mkv",
 }));
 function pack(title: string, order = [2, 0, 1]): Offering {
   return { title, media: "tv", file: "", path: title, visible: false,
@@ -20,18 +20,33 @@ function pack(title: string, order = [2, 0, 1]): Offering {
       : {path: singles[i]!.path, file: singles[i]!.file}) };
 }
 
+function remux(root: string, title: string, file: string, input = "video.mkv") {
+  const result = Bun.spawnSync(["ffmpeg", "-v", "error", "-nostdin", "-i", join(root, input),
+    "-c", "copy", "-metadata", "title=" + title, join(root, file)]);
+  if (result.exitCode !== 0) throw Error(result.stderr.toString());
+}
+
 type Copy = { item: string; version: string; owner: string; transfer: string; hash: string; path: string };
-async function season(f: Awaited<ReturnType<typeof fixture>>, name: string) {
+async function season(f: Awaited<ReturnType<typeof fixture>>, name: string, includeFinale = true, startAt720p = false) {
   const { db, root, settings, repo } = f;
   const app = await scenario(f, name);
   // The episode bytes are different, and each one must end up at its own
   // exact Plex path even when the torrent lists its members out of order.
-  for (const episode of singles) {
-    const remux = Bun.spawnSync(["ffmpeg", "-v", "error", "-nostdin", "-i", join(root, "video.mkv"),
-      "-c", "copy", "-metadata", "title=" + episode.title, join(root, episode.file)]);
-    if (remux.exitCode !== 0) throw Error(remux.stderr.toString());
+  for (const episode of singles) remux(root,episode.title,episode.file);
+  const originals = startAt720p ? singles.map(row => {
+    const title = row.title.replace("1080p", "720p"), file = "small-" + row.file;
+    remux(root, title, file, "small.mkv");
+    return { ...row, title, file, path: title + ".mkv" };
+  }) : singles;
+  for (const [i,episode] of originals.entries())
+    await copyFile(join(root,episode.file),join(root,episodes[i]+".mkv"));
+  if (!includeFinale) {
+    const entry = app.tv.entry();
+    entry.episodes.find(ep => ep.numbering.some(n=>n.episode===3))!.airDate = "2999-01-01";
+    app.tv.setEntry(entry);
   }
-  await app.present([singles[1]!, singles[2]!, singles[0]!]);
+  const offered = includeFinale ? [originals[1]!,originals[2]!,originals[0]!] : [originals[1]!,originals[0]!];
+  await app.present(offered);
   const { request } = await app.rpc("tv.request", { tmdbId: 70, seasonNumbers: [1] });
   const items = repo.tv.requestedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
   expect(items).toHaveLength(3);
@@ -46,11 +61,11 @@ async function season(f: Awaited<ReturnType<typeof fixture>>, name: string) {
   const { managedRoot, plexViewPath } = settings.tv;
   const object = (copy: Copy) => join(managedRoot, "objects", copy.path);
   const plex = () => calls(root).filter(c => c.kind === "plex").map(c => c.subject);
-  const assertPlayback = async (copies: Copy[]) => {
+  const assertPlayback = async (copies: Copy[], files = originals.map(o=>o.file)) => {
     const view = await app.rpc("tv.myRequest", { requestId: request.requestId });
-    expect(view.request.availableEpisodes).toBe(items.length);
+    expect(view.request.availableEpisodes).toBe(copies.length);
     expect(active()).toEqual(copies);
-    expect(copies.map(row => row.item)).toEqual(items);
+    expect(copies.map(row => row.item)).toEqual(items.slice(0,copies.length));
     for (const [index, copy] of copies.entries()) {
       const verified = plex().filter(path => path.includes(" - " + episodes[index] + " - "));
       const paths = await Promise.all(verified.map(async path => {
@@ -58,18 +73,18 @@ async function season(f: Awaited<ReturnType<typeof fixture>>, name: string) {
         return realpath(local).catch(() => null);
       }));
       expect(paths).toContain(object(copy));
-      expect((await readFile(object(copy))).equals(await readFile(join(root, singles[index]!.file)))).toBe(true);
+      expect((await readFile(object(copy))).equals(await readFile(join(root, files[index]!)))).toBe(true);
     }
     expect(app.notices()).toBe(1);
   };
   await app.run();
   const before = active();
-  expect(before.map(row => row.hash)).toEqual(singles.map(row => sourceRow(root, row).infoHash!));
-  expect(new Set(before.map(row => row.transfer)).size).toBe(3);
-  expect(app.count("accepted")).toBe(3);
+  expect(before.map(row => row.hash)).toEqual(originals.slice(0,offered.length).map(row => sourceRow(root, row).infoHash!));
+  expect(new Set(before.map(row => row.transfer)).size).toBe(offered.length);
+  expect(app.count("accepted")).toBe(offered.length);
   await assertPlayback(before);
   const metadata = app.count("file-list");
-  const offers = [...singles];
+  const offers = [...offered];
   const poll = async (row: Offering, provider: string, mode = "finish") => {
     const searches = app.count("search");
     offers.push(row);
@@ -128,6 +143,95 @@ test("RSS consolidates three 1080p episode transfers into one verified season pa
   await app.save({ before, after });
 }, 45_000);
 
+for (const sameSize of [false,true]) test(
+  `A complete equal-quality pack with ${sameSize ? "different bytes of the same size" : "different file sizes"} replaces singles in one fresh download`, async () => {
+  await using f = await fixture();
+  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
+  const {app,active,before,object,metadata,poll,assertPlayback} = await season(f,"tv-pack-download-"+(sameSize?"pieces":"sizes"));
+  const packFiles = singles.map((o,i) => {
+    const file = "new-"+i+".mkv";
+    remux(f.root,o.title.replace("A Work","B Work")+(sameSize?"":" complete season"),file);
+    return file;
+  });
+  const complete = pack("A Work S01 1080p");
+  for (const member of complete.members!) {
+    const index = singles.findIndex(o => o.path === member.path);
+    const original = await readFile(join(f.root,member.file));
+    member.file = packFiles[index]!;
+    const replacement = await readFile(join(f.root,member.file));
+    expect(original.length === replacement.length).toBe(sameSize);
+    expect(original.equals(replacement)).toBe(false);
+  }
+  const hash = sourceRow(f.root,complete).infoHash!;
+  const registration = (id:string) => readFile(join(f.root,id+".json"),"utf8");
+  const seeding = await Promise.all(before.map(row=>registration(row.hash)));
+  await poll(complete,"Complete","crash");
+  expect(app.count("accepted")).toBe(4);
+  expect(app.count("add-request")).toBe(4);
+  expect(JSON.parse(await registration(hash)).seedOnly).toBeUndefined();
+  await assertPlayback(before);
+  // The independent Plex fixture verifies the exact expected bytes. Keep
+  // the original torrent fixtures untouched for restart and seeding checks.
+  for (const [i,file] of packFiles.entries()) await copyFile(join(f.root,file),join(f.root,episodes[i]+".mkv"));
+  await app.run();
+  const after = active();
+  expect(new Set(after.map(row=>row.owner)).size).toBe(1);
+  expect(after.map(row=>row.hash)).toEqual([hash,hash,hash]);
+  expect(after.every((copy,i) => copy.version!==before[i]!.version)).toBe(true);
+  await assertPlayback(after,packFiles);
+  for (const [i,copy] of before.entries()) {
+    expect(await registration(copy.hash)).toBe(seeding[i]!);
+    expect(await readFile(object(copy))).toEqual(await readFile(join(f.root,singles[i]!.file)));
+    expect((await stat(object(after[i]!))).ino).not.toBe((await stat(object(copy))).ino);
+  }
+  expect(app.sql("SELECT native_id FROM lifecycle_transfers ORDER BY native_id").flat())
+    .toEqual([...before.map(c=>c.hash),hash].sort());
+  const access = app.sql(`SELECT json_extract(decision,'$.effects[0].action.access.kind')
+    FROM lifecycle_engine_events WHERE json_extract(decision,'$.effects[0].action.expected.revision')='${hash}'
+    AND json_extract(decision,'$.effects[0].action.kind')='add' ORDER BY turn`).flat();
+  expect(access).toEqual(sameSize ? ["read-only","isolated-writes"] : ["isolated-writes"]);
+  expect(app.count("seed-start")).toBe(0);
+  expect(app.count("prefill")).toBe(0);
+  await poll(pack("A Work S01E01-E03 WEB 1080p", [0, 1, 2]),"Another");
+  await assertPlayback(after,packFiles);
+  expect(app.count("add-request")).toBe(4);
+  expect(app.count("file-list")).toBe(metadata+1);
+  expect(offline).not.toHaveBeenCalled();
+  await app.save({before,after,access});
+}, 45_000);
+
+for (const higher of [false, true]) test(higher ?
+  "A higher-quality pack upgrades existing episodes and fills the missing finale in one add" :
+  "A complete pack fills a missing finale and consolidates earlier episodes in one add", async () => {
+  await using f = await fixture();
+  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
+  const { app, active, before, poll, assertPlayback } = await season(f, higher ? "tv-pack-upgrade-finale" : "tv-pack-finale", false, higher);
+  expect(before).toHaveLength(2);
+  const entry = app.tv.entry();
+  entry.episodes.find(ep => ep.numbering.some(n=>n.episode===3))!.airDate = "2020-01-03";
+  await writeFile(join(f.root,"tv-catalog.json"), JSON.stringify(entry));
+  const next = new Map<JobName,number>(JOB_TYPES.map(type => [type,Number.MAX_SAFE_INTEGER]));
+  next.delete("tv_sync");
+  scheduleTick(bindSchedule(f.db)(f.settings,false), next, Date.now());
+  await app.run();
+  await assertPlayback(before);
+  const row = pack("A Work S01 1080p");
+  const hash = sourceRow(f.root,row).infoHash!;
+  if (higher) for (const [i, episode] of singles.entries())
+    await copyFile(join(f.root,episode.file),join(f.root,episodes[i]+".mkv"));
+  await poll(row,"Complete","crash");
+  await assertPlayback(before);
+  await app.run();
+  const after = active();
+  expect(after.map(o=>o.hash)).toEqual([hash,hash,hash]);
+  await assertPlayback(after, singles.map(o => o.file));
+  expect(app.count("accepted")).toBe(3);
+  expect(app.count("add-request")).toBe(3);
+  expect(app.count("prefill")).toBe(0);
+  expect(offline).not.toHaveBeenCalled();
+  await app.save({before,after});
+},45_000);
+
 test("Partial or lower quality season packs cannot displace working episodes", async () => {
   await using f = await fixture();
   using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
@@ -149,12 +253,18 @@ test("A same-size pack that fails local piece verification never starts or displ
   await using f = await fixture();
   using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected live network request"));
   const { app, before, poll, assertPlayback } = await season(f, "tv-consolidation-mismatch");
-  const different = await readFile(join(f.root, singles[0]!.file));
-  different[different.length - 1] = different.at(-1)! ^ 1;
-  await writeFile(join(f.root, "other.mkv"), different);
   const row = pack("A Work S01 1080p", [0, 1, 2]);
-  row.members![0]!.file = "other.mkv";
-  await poll(row, "WrongBytes");
+  await poll(row, "WrongBytes", "crash");
+  // Damage only the private copy after dispatch. The client has accepted
+  // a read-only add, so a failed recheck must never authorize new writes.
+  const record = JSON.parse(await readFile(join(f.root,sourceRow(f.root,row).infoHash+".json"),"utf8"));
+  expect(record.seedOnly).toBe(true);
+  const file = record.layout[0];
+  expect((await stat(file)).nlink).toBe(1);
+  const different = await readFile(file);
+  different[different.length - 1] = different.at(-1)! ^ 1;
+  await writeFile(file,different);
+  await app.run();
   const checks = calls(f.root).filter(call => call.kind === "prefill").map(call => JSON.parse(call.subject));
   expect(checks).toEqual([expect.objectContaining({hash:sourceRow(f.root, row).infoHash,
     bytes:sourceRow(f.root, row).sizeBytes,downloaded:0,verified:false})]);

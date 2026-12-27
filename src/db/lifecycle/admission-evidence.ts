@@ -13,7 +13,7 @@ import { bookScope } from "./discovery";
 import type { Lookup } from "./job-links";
 import { recordDecisionReleases } from "./releases";
 import { videoScope, videoKey } from "./video-attempts";
-import { movieEligibility } from "./video-versions";
+import { moviePlayback } from "./video-versions";
 import { requestReads } from "./request-reads";
 
 type Reason = "initial" | "recovery" | "upgrade";
@@ -40,7 +40,7 @@ export type AdmissionInput = ((Book | VideoInput) & {family?:never}) | Ordered;
 
 type Member = {
   id:string; format?:string; policyKey?:string; group?:string; eligibleAt?:string|null;
-  eligibility?:"eligible"|"ineligible"|"needs-verification";
+  playback?:ReservationRequest["members"][number]["playback"];
 };
 type Grant = {id:string;key?:number;authority?:"independent"|"request";itemIds:readonly string[]};
 type Encoding = {
@@ -125,7 +125,7 @@ function movie(db:Database,{targetId:target,requestId,reason,exclude,decision}:E
   return {
     intent:requestId === undefined ? "attempt" : "ensure",
     workId:"movie:"+row.movie_id,members:[{id,format:"movie",policyKey:row.policy_key,
-      eligibility:requestId === undefined || reason !== "initial" ? undefined : movieEligibility(db,target)}],
+      playback:requestId === undefined || reason !== "initial" ? undefined : moviePlayback(db,target)}],
     reason,qualification:shared,
     facts() {
       return {lookup:videoScope(db,"movie",target,undefined,false,exclude)};

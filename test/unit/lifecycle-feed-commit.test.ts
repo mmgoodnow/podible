@@ -100,10 +100,12 @@ test("changing a nested admission reason invalidates the saved authorization", (
 });
 
 test("an eligible copy satisfies ordinary demand while recovery and approved replacements can still proceed", () => {
+  const profile = { tiers:[], prefer:[], exclude:[], require:[[["format","suitable"]]] } as const;
   const members = [
-    {id:"ready",active:"one",eligibility:"eligible"},
-    {id:"mismatch",active:"two",eligibility:"ineligible"},
-    {id:"unknown",active:"three",eligibility:"needs-verification"},
+    {id:"ready",active:"one",playback:{profile,terms:[["format","suitable"]]}},
+    {id:"mismatch",active:"two",playback:{profile,terms:[["format","different"]]}},
+    {id:"unknown",active:"three",playback:{profile,terms:[]}},
+    {id:"unproven",active:"four",playback:null},
     {id:"future",active:null,eligibleAt:"2026-02-01T00:00:00Z"},
     {id:"undated",active:null,eligibleAt:null},
   ] as const;

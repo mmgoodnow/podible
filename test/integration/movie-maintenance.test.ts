@@ -51,7 +51,7 @@ test("a reused movie belongs to its publisher, not the original downloader or a 
     const initial = queueMovieAcquisition(forMovieAdmission(repo),first.targetId,"initial").acquisition;
     await acquireMovie(ctx,repo.jobs.getJob(initial.job_id!)!,fixture.services);
     const version = repo.movies.target(first.targetId)!.active_version_id!;
-    const {targetId} = repo.movies.request(user.id,fixtureMovie,{...policy,minimumPreferenceGain:policy.minimumPreferenceGain+1});
+    const {targetId} = repo.movies.request(user.id,fixtureMovie,{...policy,preferredCodecs: ["h264"]});
     const earlier = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial").acquisition;
     repo.movies.decision(earlier.id,{reusedVersionId:version});
     repo.movies.stagePublication(targetId,version,earlier.id);
@@ -121,7 +121,7 @@ test("staged movie reuse resumes the original publisher and version after a sibl
     expect(repo.movies.version(original)?.facts.height).toBe(720);
 
     const { targetId } = repo.movies.request(user.id, fixtureMovie, {
-      ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1,
+      ...policy, preferredCodecs: ["h264"],
     });
     const publisher = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
     expect(repo.movies.publishedVersionsForMovie(first.movieId).map(v => v.id)).toEqual([original]);
@@ -197,7 +197,7 @@ test("a damaged sibling policy holds the original torrent without stopping other
     const policy = settings.movies.qualityPolicy;
     for (const delta of [1, 2]) {
       const sibling = repo.movies.request(user.id, fixtureMovie, {
-        ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + delta,
+        ...policy, preferredCodecs: [delta === 1 ? "h264" : "hevc"],
       });
       repo.movies.stagePublication(sibling.targetId, version);
     }

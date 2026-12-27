@@ -78,7 +78,6 @@ interface VideoQualityPolicy {
   allowedCodecs: string[];
   preferredCodecs: string[];
   allowHdr: boolean;
-  minimumPreferenceGain: number;
   preferProper: boolean;
 }
 interface VideoFacts {
@@ -95,6 +94,7 @@ interface VideoFacts {
 interface QualityEvaluation {
   eligibility: "eligible" | "ineligible" | "needs-verification";
   tier: number | null; // Zero-based index in the ordered policy tiers
+  rank: number;
   preferenceScore: number;
   reasons: string[];
   breakdown: Array<{ rule: string; contribution: number }>;
@@ -317,13 +317,9 @@ interface EvidenceFunctions {
     probe: VideoProbe,
     semanticClaims: ImportDecision["facts"],
   ): VideoFacts;
-  evaluateVideoQuality(policy: VideoQualityPolicy, facts: VideoFacts): QualityEvaluation;
-  assessVideoUpgrade(policy: VideoQualityPolicy, current: VideoFacts, candidate: VideoFacts): {
-    upgrade: boolean;
-    reason: string;
-    from: QualityEvaluation;
-    to: QualityEvaluation;
-  };
+  videoProfile(policy: VideoQualityPolicy): Profile;
+  videoTerms(facts: VideoFacts): Terms;
+  describe(profile: Profile, terms: Terms): QualityEvaluation;
 }
 ```
 

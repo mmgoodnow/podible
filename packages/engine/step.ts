@@ -1,8 +1,8 @@
 import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
 import type { Id, ListingReading, Some } from "./values/evidence";
 import { change, inputKey, sameBindings } from "./apply";
-import { bestClaim, collect, compareId, contribution, currentReuse, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
-import { consolidation, reuseFiles } from "./consolidation";
+import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
+import { bindPlan, failedPreflight } from "./plans";
 import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
 import { reserveItems } from "./demand";
@@ -99,7 +99,15 @@ export function step(state: Facts, input: Input): Decision {
       why(action.release, "uncertain-effect", [receipt.intent]);
       return finish({ kind: "reconcile", original: receipt.intent, placement: action.placement });
     }
-    if (result.kind === "invalid" || result.kind === "refused") {
+    // A byte mismatch can only be reported by a preflight which performed
+    // no client or filesystem mutation. Reconsider the full proposal and
+    // authorize a separate write only if demand, capacity and quality hold.
+    if (result.kind === "invalid" && result.reason === "reuse-mismatch" &&
+        action.kind === "add" && action.access.kind === "read-only") {
+      for (const a of s.attempts) if (a.release === action.release && a.phase === "adding")
+        setAttempt({ ...a, phase:"inspecting" });
+      why(receipt.intent, result.reason);
+    } else if (result.kind === "invalid" || result.kind === "refused") {
       why(receipt.intent, result.reason);
       const original = action.kind === "reconcile" ? s.intents.find(i => i.id === action.original)?.action :
         action.kind === "observe-transfer" ? [...s.intents].reverse().find(i => i.action.kind === "add" &&
@@ -172,7 +180,7 @@ export function step(state: Facts, input: Input): Decision {
     // its ordinary work without authorizing just a fragment of a reuse.
     const free = claims.filter(c => !c.active && !c.owners.length && eligible(c.item) &&
       catalog.items.some(i => i.id === c.item && i.format === key.format)).map(c => c.item);
-    const reuse = new Set(reading?.results.filter(row => consolidation(evaluation, row, free)));
+    const replacements = new Set(reading?.results.filter(row => replacementPlan(evaluation, row, free)));
     for (const { item, owners, active } of [...claims].sort((a, b) => compareId(a.item, b.item))) {
       const blocked = !catalog.items.some(i => i.id === item && i.format === key.format) ? "stale" :
         owners.some(o => o.delivered) ? "duplicate" : !eligible(item) ? "ineligible" :
@@ -184,7 +192,7 @@ export function step(state: Facts, input: Input): Decision {
       if (!reading) return finish({ kind: "read-listings", key });
       const incumbent = s.versions.find(v => v.item === item && v.status === "active");
       const entries = reading.results.filter(row => {
-        if (reuse.has(row) && row.prospects.some(p => p.item === item)) return true;
+        if (replacements.has(row) && row.prospects.some(p => p.item === item)) return true;
         const claim = contribution(evaluation, row, item);
         const current = incumbent?.content;
         if (!claim || current?.kind !== "parts") return !!claim;
@@ -195,9 +203,12 @@ export function step(state: Facts, input: Input): Decision {
            next.parts.some(p => p.position > current.parts.length) ||
            (next.end.kind === "stated" && next.end.total > current.parts.length));
       });
+      // Reserve all participating items together, including a missing
+      // member which could otherwise open a separate acquisition.
+      const replacing = !!incumbent || entries.some(r => replacements.has(r));
       const reason = !entries.length ? (incumbent ? "not-better" : "unresolved") :
         owners.length > 1 || owners[0]?.busy ? "busy" :
-        owners[0]?.pendingAfterDelivery > policy.maxBatch ? "capacity" : incumbent ? "upgrade" : "initial";
+        owners[0]?.pendingAfterDelivery > policy.maxBatch ? "capacity" : replacing ? "upgrade" : "initial";
       why(item, reason, entries.map(row => row.listing));
       if (reason === "initial" || reason === "upgrade")
         record({ kind: "assign", item, reason, key, ...(owners.length && { owner: owners[0].owner }) });
@@ -266,7 +277,7 @@ export function step(state: Facts, input: Input): Decision {
     return s.attempts.filter(a => a.acquisition === owner.id && a.phase !== "rejected" && items.includes(a.item));
   }
   const existing = attempts();
-  const eligibleSet = owner.reason === "upgrade" ? items.filter(item => owner.items.includes(item)) : [];
+  const eligibleSet = items.filter(item => owner.items.includes(item));
   if (existing.some(a => a.phase === "unknown" || a.phase === "adding")) {
     why(owner.id, "uncertain-effect");
     return finish();
@@ -319,10 +330,10 @@ export function step(state: Facts, input: Input): Decision {
   for (const release of new Set(inspections.map(a => a.release))) {
     const declared = fileReading(s, release, "declared");
     if (!declared?.reading) continue;
-    const reuse = currentReuse(s, release, eligibleSet);
-    if (reuse && reuseFiles(s, reuse, declared.files, declared.reading)) continue;
+    const plan = currentPlan(s, release, eligibleSet);
+    if (plan && bindPlan(s, plan, declared.files, declared.reading)) continue;
     for (const attempt of inspections) {
-      if (attempt.release !== release || (!reuse && validDeclared(s, attempt).length)) continue;
+      if (attempt.release !== release || (!plan && validDeclared(s, attempt).length)) continue;
       setAttempt({ ...attempt, phase: "rejected", reason: "conflict" });
       why(attempt.item, "conflict", [release]);
     }
@@ -358,12 +369,9 @@ export function step(state: Facts, input: Input): Decision {
       version.content.availability === "complete" ? "complete-cover" : "best-effort", [version.id]);
   }
   const unresolved = items.filter(item => !pending.has(item) && !versions.some(v => v.item === item) &&
-    (owner.reason !== "obtain" || !s.versions.some(v => v.item === item && v.status === "active")));
-  const offer = unresolved.length ? rankOffers(s, coverage).find(o =>
-    !o.prospects.some(p => pending.has(p.item)) && (o.reuse ? o.prospects.every(p => unresolved.includes(p.item)) :
-      o.prospects.some(p => unresolved.includes(p.item)))) : undefined;
-  // A credible but incomplete replacement waits for later evidence before
-  // inspecting anything. Keep the independent retry clock for missing parts.
+    (owner.reason !== "obtain" || !s.versions.some(v => v.item === item && v.status === "active") ||
+      coverage.offers.some(o => o.plan && o.prospects.some(p => p.item === item))));
+  const offer = unresolved.length ? rankOffers(s, coverage, unresolved)[0] : undefined;
   const partial = new Set([...coverage.sequences.values()].filter(seq => !seq.base && !seq.conflict &&
     seq.available.size && s.versions.some(v => v.item === seq.item && v.status === "active")).map(seq => seq.item));
   if (offer || partial.size) for (const pendingSearch of s.searches)
@@ -452,17 +460,17 @@ export function step(state: Facts, input: Input): Decision {
     return finish();
   }
   const candidates = attempts().filter(a => a.release === release && a.phase === "inspecting");
-  const matches = offer.reuse && reuseFiles(s, offer.reuse, declared.files, declared.reading);
-  if (offer.reuse && (!matches || matches.length !== candidates.length || !offer.reuse.every(r =>
-      candidates.some(a => a.item === r.prospect.item && a.candidate.kind === "prospect" &&
-        a.candidate.prospect === r.prospect.id)))) {
+  const bound = offer.plan && bindPlan(s, offer.plan, declared.files, declared.reading);
+  if (offer.plan && (!bound || bound.bundles.length !== candidates.length || !offer.plan.sources.every(r =>
+      candidates.some(a => a.item === r.prospect.item && (a.candidate.kind === "bundle" ?
+        bound.bundles.find(b => b.item === a.item)?.id === a.candidate.bundle :
+        a.candidate.prospect === r.prospect.id))))) {
     for (const a of candidates) setAttempt({ ...a, phase: "rejected", reason: "conflict" });
     why(release, "conflict");
     return finish();
   }
   for (const a of candidates) {
-    const bundle = matches ? matches.find(m => m.bundle.item === a.item)?.bundle :
-      bestClaim(s, validDeclared(s, a), a.item)?.claim;
+    const bundle = bound ? bound.bundles.find(b => b.item === a.item) : bestClaim(s, validDeclared(s, a), a.item)?.claim;
     if (!bundle) {
       why(release, "conflict");
       for (const failed of attempts().filter(f => f.release === release)) setAttempt({ ...failed, phase: "rejected", reason: "conflict" });
@@ -471,6 +479,6 @@ export function step(state: Facts, input: Input): Decision {
     setAttempt({ ...a, phase: "adding", candidate: { kind: "bundle", key: declared.reading.key, bundle: bundle.id } });
   }
   return finish({ kind: "add", release, expected: declared.files.key, placement: admission.placement,
-    access: matches ? { kind: "read-only", existing: nonempty(matches.map(m => m.binding)) } :
+    access: bound?.reuse && !failedPreflight(s, declared.files.key) ? { kind: "read-only", existing: nonempty(bound.reuse) } :
       { kind: "isolated-writes" } });
 }

@@ -1,9 +1,10 @@
+import { describe } from "@podible/engine/values/preference";
 import { forStateRead, forStateTransaction } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
 import { initializeApplication } from "../../src/db";
 import { factsFromVideoProbe } from "@podible/video/facts";
-import { defaultVideoQualityPolicy, evaluateVideoQuality } from "@podible/video/quality";
+import { defaultVideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { createTvDecider, type TvDecider, type TvFileCandidate } from "../../src/tv/agents";
@@ -81,7 +82,7 @@ async function replay(fixture: Fixture, format: "compact" | "objects", apiKey: s
     .reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0);
   const actual = plan.files.flatMap(file => {
     const probe = fixture.input.files.find(candidate => candidate.index === file.fileIndex)!.probe;
-    if (evaluateVideoQuality(fixture.input.policy, factsFromVideoProbe(probe, file.facts)).eligibility !== "eligible") return [];
+    if (describe(videoProfile(fixture.input.policy), videoTerms(factsFromVideoProbe(probe, file.facts))).eligibility !== "eligible") return [];
     return file.episodeIds.map(id => `${file.fileIndex}:${id}`);
   });
   const expected = fixture.expected.map(([file, episode]) => `${file}:${episode}`);

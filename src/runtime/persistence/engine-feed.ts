@@ -127,7 +127,7 @@ function readGroup(db: Database, registry: Registry, registration: Registration,
   sourceJobId:number, target:number, claims:Claim[]) {
   const {media,ids,listings,revision,index}=group;
   const itemIds=claims.map(c=>c.item);
-  const {catalog,format}=projectCatalog(db,claims[0]!.work,media,itemIds);
+  const {catalog,format,profile}=projectCatalog(db,claims[0]!.work,media,itemIds);
   if (registration.format!==format) throw Error("Mismatched feed reader");
   const owners=openOwners(db,itemIds,sourceJobId);
   const evidence:{files:File[];inspections:Inspection[]}={files:[],inspections:[]};
@@ -137,7 +137,7 @@ function readGroup(db: Database, registry: Registry, registration: Registration,
     ...emptySlice([{scope:"catalog",id:catalog.work,revision:catalog.revision},
       {scope:"owners",id:catalog.work,revision:fingerprint(owners)}]),
     catalog:{work:catalog.work,revision:catalog.revision,fields:registration.fields,items:catalog.items,...(catalog.itemSets && {itemSets:catalog.itemSets}),queries:[]},
-    policy:defaultPolicy(catalog,registration),
+    policy:defaultPolicy(catalog,registration,profile),
     demands:claims.flatMap(c=>c.demand && c.created && c.source ? [{
       id:JSON.stringify([c.demand,c.item]),actor:c.actor===null?c.demand:String(c.actor),item:c.item,
       generation:Date.parse(c.created),source:c.source,purpose:"library" as const,state:"wanted" as const,

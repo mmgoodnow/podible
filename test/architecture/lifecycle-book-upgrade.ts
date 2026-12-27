@@ -21,8 +21,12 @@ type Host = Awaited<ReturnType<typeof fixture>>;
 async function recording(f: Host, name: string, originalOffers: Offering[]) {
   const app = await scenario(f, name);
   const { root, db } = f;
+  // The two M4B source files encode tones 1 and 2. An MP3 baseline has
+  // independent tones 3 and 4 so a mixed replacement is audible.
   await app.tones(2);
+  const m4b = originalOffers[0]!.file.endsWith(".m4b");
   for (const [position, row] of originalOffers.entries()) {
+    if (m4b) continue;
     const mp3 = Bun.spawnSync(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
       "sine=frequency=" + (position + 3) * 300 + ":sample_rate=16000", "-t", "30", "-c:a", "libmp3lame",
       "-write_xing", "0", "-id3v2_version", "0", join(root, row.file)]);
@@ -52,7 +56,8 @@ async function recording(f: Host, name: string, originalOffers: Offering[]) {
     expect((await audio()).streamUrl).toBe(current.streamUrl);
     if (originalOffers.length === 1)
       expect((await app.download(current.streamUrl)).equals(await readFile(join(root, originalOffers[0]!.file)))).toBe(true);
-    else expect(await app.stream(current.streamUrl, name, [3, 42], "mp3")).toEqual([3, 4]);
+    else expect(await app.stream(current.streamUrl, name, [3, 42], m4b ? "m4b" : "mp3"))
+      .toEqual(m4b ? [1, 2] : [3, 4]);
   };
   await unchanged();
   const baseline = { notices: app.notices(), accepted: app.count("accepted"), metadata: app.count("file-list") };

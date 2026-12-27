@@ -1,8 +1,9 @@
+import { describe } from "@podible/engine/values/preference";
 import { z } from "zod";
-import { evaluateVideoQuality, videoQualityPolicySchema, type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
+import { resolutionTiers, videoQualityPolicySchema, type VideoFacts, type VideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
 
 export function assessMovieFile(policy: VideoQualityPolicy, facts: VideoFacts) {
-  const quality = evaluateVideoQuality(policy, facts);
+  const quality = describe(videoProfile(policy), videoTerms(facts));
   const nextAction = {
     eligible: "import",
     ineligible: "try-another-release",
@@ -30,8 +31,7 @@ export const movieVersionSpecSchema = z.object({
 export function policyForMovieVersion(base: VideoQualityPolicy, spec: z.infer<typeof movieVersionSpecSchema>): VideoQualityPolicy {
   const policy = videoQualityPolicySchema.parse(base);
   return videoQualityPolicySchema.parse({ ...policy,
-    tiers: spec.resolution === undefined ? policy.tiers : [...new Set(policy.tiers.map(tier => tier.source))]
-      .map(source => ({ source, resolution: spec.resolution! })),
+    tiers: spec.resolution === undefined ? policy.tiers : resolutionTiers(policy, spec.resolution),
     cut: spec.cut ?? policy.cut,
     audioLanguages: spec.audioLanguage ? [spec.audioLanguage] : policy.audioLanguages,
     allowHdr: spec.sdrOnly ? false : policy.allowHdr,

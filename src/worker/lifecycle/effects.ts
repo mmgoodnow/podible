@@ -3,9 +3,9 @@ import { lstat, mkdir, realpath, statfs } from "node:fs/promises";
 import path from "node:path";
 import { assertReadable } from "@podible/engine/observation";
 import type { Action, Admission, BatchIndex, Event, File, Publication, Receipt, Transfer, Version } from "@podible/engine/values/engine";
-import type { Discovery as Origin, FileEntry, Listing } from "@podible/engine/values/evidence";
+import type { Discovery as Origin, FileEntry, Listing, Terms } from "@podible/engine/values/evidence";
 import type { Providers } from "./providers";
-import { assertPrivateLayout, prefillBoundFiles, verifySeed } from "./isolated-seed";
+import { assertPrivateLayout, prefillBoundFiles, verifiedSources, verifySeed } from "./isolated-seed";
 import type { Registration } from "@podible/engine/values/family";
 import { some, type Discovery, type FeedOffer, type Session, type Setup } from "./session";
 import type { ReleaseOffer } from "../../media/release-offer";
@@ -20,6 +20,7 @@ type Boundary = {
   readers?: readonly Registration[];
   io:Providers; minimumFree:number; check():void;
   blocked(key:string,hash:string|null):boolean;
+  readProperties?(file:File):Promise<Terms>;
   publish(version:Version, files:readonly File[], destination:string, versions:readonly Version[]):Promise<Publication>;
 };
 const digest = (v:unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -123,8 +124,19 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const source=listing(action.key.release);
       const context=[...state.batches].reverse().find(batch=>batch.listings.some(l=>l.id===source.id));
       const neighbors=context?.listings.filter(l=>l.id!==source.id).map(l=>listing(l.id)) ?? [];
+      const files = entries(source.id);
+      if (action.key.stage === "observed" && boundary.readProperties) {
+        const inspection = requireValue(state.inspections.find(i => i.input.release === source.id &&
+          i.input.revision === action.key.revision));
+        for (const entry of files) {
+          const binding = requireValue(inspection.bindings.find(b => b.index === entry.index));
+          const file = requireValue(state.files.find(f => f.id === binding.file && f.revision === binding.revision));
+          entry.properties = await boundary.readProperties(file);
+          check();
+        }
+      }
       return {result:{kind:"files-read",value:reg.reader.readFiles({key:action.key,catalog,listing:source,
-        title:source.title,neighbors,files:some(entries(source.id))})}};
+        title:source.title,neighbors,files:some(files)})}};
     }
     case "get-file-list": {
       const o=offer(action.release);
@@ -168,17 +180,26 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           throw Error("Unexpected existing registration");
         } catch(e) { if (!(e instanceof TorrentNotFoundError)) throw e; }
         check();
+        const metainfo=requireValue(descriptors.get(release));
+        let sources;
+        if (action.access.kind==="read-only") {
+          if (!io.client.resumeSeedOnly || !io.contentRoot) return conflict;
+          sources=await verifiedSources(io.contentRoot,meta.files,metainfo,meta.infoHash,action.access.existing,state.files,check);
+          if (blocked()) throw Error("Release no longer eligible");
+          // This is the only conclusive mismatch before any external mutation.
+          // A writable add, if warranted, requires a separate engine intent.
+          if (!sources) return {result:{kind:"invalid",reason:"reuse-mismatch"}};
+        }
         await mkdir(io.root,{recursive:true});
         if (await realpath(io.root)!==io.root) throw Error("Download root changed");
         await mkdir(directory);
-        if (action.access.kind==="read-only") {
-          if (!io.client.resumeSeedOnly || !io.contentRoot) return conflict;
-          await prefillBoundFiles(io.contentRoot,directory,meta.files,action.access.existing,state.files,check);
+        if (sources) {
+          await prefillBoundFiles(directory,meta.files,sources,check);
           await assertPrivateLayout(directory,meta.files);
         }
         check();
         if (blocked()) throw Error("Release no longer eligible");
-        const added=await io.client.ensureAdded({metainfo:requireValue(descriptors.get(release)),location,...(seedOnly && {seedOnly:true})});
+        const added=await io.client.ensureAdded({metainfo,location,...(seedOnly && {seedOnly:true})});
         if (added.nativeId!==ref.nativeId || added.clientId!==ref.clientId) throw Error("Unexpected client receipt");
       }
       check();

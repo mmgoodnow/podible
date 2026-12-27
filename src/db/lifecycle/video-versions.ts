@@ -1,5 +1,6 @@
 import { dbSql, typedGet, typedRun, sql } from "@podible/database";
-import { evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
+import { videoFactsSchema, videoProfile, videoTerms } from "@podible/video/quality";
+import { playbackRecord } from "./playback-record";
 import { DemandStore, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 
@@ -42,15 +43,27 @@ export function attributedVideoVersions(db: Database, kind: Video) {
 // Existing targets keep the user's selected policy. Return only the
 // interpretation of the stored facts. The engine decides whether a request
 // still needs work, including when the evidence is incomplete.
-export function movieEligibility(db:Database, target:number) {
-  const row = typedGet(db, sql<{policy_json:string;facts_json:string}>`
-    SELECT t.policy_json,v.facts_json FROM movie_target_keys t
+export function moviePlayback(db:Database, target:number) {
+  const row = typedGet(db, sql<{policy_json:string; facts_json:string; active:string; publisher:string|null; item:string}>`
+    SELECT t.policy_json,v.facts_json,p.version_id AS active,p.publisher_id AS publisher,p.item_id AS item
+    FROM movie_target_keys t
     JOIN lifecycle_publications p ON p.item_id=t.scope AND p.status='active'
     JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=t.movie_id
     JOIN ${sql.raw(attributedVideoVersions(db,"movie"))} h ON h.version_id=v.id
     WHERE t.id=${target}`);
-  return row ? evaluateVideoQuality(videoQualityPolicySchema.parse(JSON.parse(row.policy_json)),
-    videoFactsSchema.parse(JSON.parse(row.facts_json))).eligibility : "needs-verification";
+  if (!row) return null;
+  const facts = videoFactsSchema.parse(JSON.parse(row.facts_json));
+  let evidence: "candidate" | "published-without-source" = "candidate";
+  if (!facts.source && row.publisher) {
+    try {
+      const { proof } = playbackRecord(db, { ...row, publisher:row.publisher });
+      if (row.active === "movie:" + proof.output.id) evidence = "published-without-source";
+    } catch (error) {
+      if (!(error instanceof Error) || error.name === "SQLiteError") throw error;
+      return null;
+    }
+  }
+  return { profile:videoProfile(JSON.parse(row.policy_json), evidence), terms:videoTerms(facts) };
 }
 
 export function recordMovieVersion(db: Database, target: { id: number; movie_id: number },

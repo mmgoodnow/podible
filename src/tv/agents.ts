@@ -1,3 +1,4 @@
+import { describe } from "@podible/engine/values/preference";
 import { importClaims as claimsSchema } from "@podible/video/import";
 import { tvImportPlanSchema, validateTvImportPlan, type TvImportPlan } from "@podible/tv/import";
 import { episodeFileSchema } from "@podible/tv/episodes";
@@ -11,7 +12,7 @@ import { decisionAgent } from "../media/decision-agent";
 import { inspectionTool, pageParams, releaseEvidence } from "../media/decision-tools";
 import { alternativeSchema, reviewedAlternatives, createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
 import { fetchReleaseMetainfo, type ReleaseOffer, type ReleaseSearch } from "../media/offers";
-import { evaluateVideoQuality, type VideoQualityPolicy } from "@podible/video/quality";
+import { type VideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
 import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
 import type { TvEntry, TvEpisode } from "./types";
 import { compactTvImportEvidence, compactTvImportLegend, evidencePage, inlineTvImportEvidence, tvEpisodeEvidence, tvFileEvidence, tvProbeEvidence, tvWorkEvidence } from "./agent-evidence";
@@ -168,13 +169,13 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
       const assess = tool({ name: "assessCandidate", description: "Assess actual probe-derived quality under the supplied policy before mapping a file to episodes.",
         parameters: z.object({ fileIndex: z.number().int().nonnegative(), facts: claimsSchema }), async execute({ fileIndex, facts }) {
           const file = input.files.find((candidate) => candidate.index === fileIndex);
-          return file ? evaluateVideoQuality(input.policy, factsFromVideoProbe(file.probe, facts)) : { error: "Unknown file" };
+          return file ? describe(videoProfile(input.policy), videoTerms(factsFromVideoProbe(file.probe, facts))) : { error: "Unknown file" };
         } });
       const assessments = tool({ name: "assessCandidates", description: "Assess probe-derived quality for up to sixteen pack members in one call. Policies and probe facts remain authoritative; include factual identity/source claims for each member.",
         parameters: z.object({ candidates:z.array(z.object({fileIndex:z.number().int().nonnegative(),facts:claimsSchema})).min(1).max(16) }),
         execute: async ({candidates})=>candidates.map(({fileIndex,facts})=>{
           const file=input.files.find(file=>file.index===fileIndex);
-          return {fileIndex,assessment:file?evaluateVideoQuality(input.policy,factsFromVideoProbe(file.probe,facts)):{error:"Unknown file"}};
+          return {fileIndex,assessment:file?describe(videoProfile(input.policy), videoTerms(factsFromVideoProbe(file.probe,facts))):{error:"Unknown file"}};
         }) });
       const inline = inlineTvImportEvidence(input.files, input.episodes);
       const packed = inline && inlineFormat === "compact" ? compactTvImportEvidence(inline) : undefined;

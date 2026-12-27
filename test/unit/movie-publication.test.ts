@@ -45,7 +45,7 @@ test.each(["fresh", "converted"] as const)("movie publication checks only the st
       library: { async scan() {}, async verify() { return true; } } });
     movies.finishAcquisition(source.id);
 
-    const { targetId } = movies.request(user.id, fixtureMovie, { ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1 });
+    const { targetId } = movies.request(user.id, fixtureMovie, { ...policy, preferredCodecs: ["h264"] });
     expect(targetId).not.toBe(initial.targetId);
     const publisher = start(targetId);
     movies.decision(publisher.id, { reusedVersionId: versionId });

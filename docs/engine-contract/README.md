@@ -116,7 +116,18 @@ A higher-quality recording can arrive in one file or in parts. The engine checks
 
 **Integration addendum to revision 3.1.** The optional `itemSets` field on `Catalog` and `CatalogIndex` lists the items known to belong together at this catalog revision. For example, a season might contain episodes 1–10 even when a viewer has requested only 1–3. Membership grants no permission to acquire anything. If episode 11 appears later, the catalog revision changes. Each wanted episode can still be acquired and played independently.
 
-For S06, a complete set can improve even when each individual file ties. A season title can justify inspecting a pack. To replace several transfers with one at the same quality, require every known member to be wanted and eligible, verify the exact files against the new transfer without downloading payload, and preserve existing seeding obligations. A partial pack, an unknown set or a second equivalent transfer for an already consolidated set earns no such preference. Individual quality improvements still stand on their own.
+For S06, reject any plan that violates a pin, loses known coverage, mixes incompatible editions or lowers the quality of an item it replaces. Each required group of terms must have at least one match. An excluded term rules out the candidate. A field requiring direct observation cannot be proved by a listing label.
+
+Compare the resulting library in this order.
+
+1. Cover more wanted items. A gap in an ordered item prevents it from counting as playable.
+2. Prefer higher absolute quality, comparing the weakest item first. The first matching tier wins. Within a tier, each preferred property outranks all later ones combined. A copy has the same rank regardless of what arrived earlier.
+3. Prefer fewer distinct transfers. A single release can replace several equivalent parts. A complete set can replace separate transfers at equal quality when all known members are wanted, eligible and verified together. A partial set or an unknown membership list grants no such preference.
+4. Prefer fewer new bytes, then fewer changes. Keep an equivalent incumbent. Resolve a fresh tie by stable release identity after accounting for ordered positions.
+
+Use bounded alternatives when comparing overlapping covers. Execute only the next action, then reconsider the plan with the new evidence. A new episode can start immediately. When the finale and a full pack arrive together, compare both against the same existing episodes.
+
+Try verified local files first when they match the incoming layout. A different size or a conclusive piece mismatch before any side effect allows the engine to authorize an isolated download. An uncertain client reply or a failed check after registration grants no such permission. Keep the old playback and seeding records until publication succeeds, and honor the old seeding obligations after the switch.
 
 ## 5. One place to change state
 

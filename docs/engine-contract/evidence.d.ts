@@ -13,9 +13,9 @@ export type Item = {
 }
 export type Profile = {
   tiers: readonly Terms[]       // best first, each tier is a conjunction
-  prefer: Terms
+  prefer: Terms               // ordered flags, strongest first within each tier
   exclude: Terms
-  minimumGain: number
+  require?: readonly Terms[]  // at least one matching alternative in every group
 }
 export type Field = {
   key: string

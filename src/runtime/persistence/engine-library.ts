@@ -9,7 +9,7 @@ import { writeBookRelease } from "../../db/lifecycle/book-attempts";
 import { NotificationOutbox } from "../../notifications/outbox";
 import { fileIdentity, readRequest, reservations, type Origin, type Retained } from "./engine-request";
 import { activateBook, checkBook } from "./engine-book-output";
-import { activateVideo, publishVideo, type VideoClients } from "./engine-video-output";
+import { activateVideo, publishVideo, videoInspection, type VideoClients } from "./engine-video-output";
 
 export type LibraryTarget = {
   acquisition: string; catalog: Catalog; title: string; rootId: "books" | "movies" | "tv";
@@ -82,7 +82,9 @@ export function resolveMembers(db: Database, request: LibraryTarget, version: Ve
         throw Error("Inconsistent repeated publication file");
       continue;
     }
-    selected.push(file);
+    // A retained member is read via its managed object. Its immutable
+    // inspection identity still includes the original transfer path.
+    selected.push(retained?.file ?? file);
     origins.push(origin);
     bindings.push({ index: m.index, file: m.file, revision: m.revision });
   }
@@ -110,6 +112,7 @@ export function queueNotice(db: Database, request: LibraryTarget, notice: Notice
 export function library(db: Database, acquisitionId: string, settings: AppSettings, clients: VideoClients = {}, check: () => void) {
   const request = readRequest(db, acquisitionId);
   const { catalog, demands, active, format, files, inspections, extents } = request;
+  const inspection = request.book ? undefined : videoInspection(clients, check);
   const projection: LibraryTarget = {
     acquisition: request.acquisition, catalog, title: request.title, retained: request.retained,
     rootId: request.book ? "books" : request.movie ? "movies" : "tv",
@@ -128,6 +131,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   };
   return {
     catalog, demands, active, format, files, inspections, extents,
+    profile: request.profile, readProperties: inspection?.readProperties,
     register(transfer: Transfer, listing: Listing, nativeId: string) {
       registerTransfer(db, projection, transfer, listing, nativeId, guard);
     },
@@ -137,7 +141,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       // A TV pack has a single storage version, even when the engine stages
       // and verifies each of its items separately.
       const output = request.book ? await checkBook(settings.libraryRoot, request, selected)
-        : await publishVideo(db, request, settings, clients, version,
+        : await publishVideo(db, request, settings, clients, inspection!, version,
             versions.filter(v => v.status === "private").map(v => {
               const member = resolveMembers(db, projection, v, files);
               if (member.selected.length !== 1) throw Error("Inconsistent video pack");

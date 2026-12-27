@@ -9,7 +9,8 @@ import { fingerprint } from "@podible/lifecycle/rankings";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { movieLink } from "@podible/movies/plex";
 import { tvdbAiredNumber, tvLink } from "@podible/tv/plex";
-import { isVideoExtension } from "@podible/video/containers";
+import { videoMeasurements } from "@podible/video/quality";
+import { isVideoExtension, playableVideoMember } from "@podible/video/containers";
 import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
 import { stagePublication, promoteVideo, clearPublication } from "../../db/lifecycle/publications";
 import { recordMovieVersion, recordTvVersion } from "../../db/lifecycle/video-versions";
@@ -25,10 +26,36 @@ import { withKeyedMutex } from "../../runtime/keyed-mutex";
 import { PlexTvLibrary } from "../../tv/plex";
 import type { TvLibrary } from "../../tv/publication";
 import { TvRepo } from "../../tv/repo";
-import type { LibraryRequest, Origin } from "./engine-request";
+import { fileIdentity, type LibraryRequest, type Origin } from "./engine-request";
 import { sealTransfers } from "./engine-sources";
 
 export type VideoClients = { movie?: MovieLibrary; tv?: TvLibrary; probe?: typeof probeVideo };
+
+// A turn may inspect several episodes mapped to one physical file. Reuse
+// probes only while the exact approved inode and revision still match.
+export function videoInspection(clients: VideoClients, check: () => void) {
+  const cache = new Map<string, VideoProbe>();
+  async function probe(file: File) {
+    check();
+    fileIdentity(file);
+    const prior = cache.get(file.revision);
+    if (prior) return prior;
+    const value = await (clients.probe ?? probeVideo)(file.pathRef);
+    check();
+    fileIdentity(file);
+    cache.set(file.revision, value);
+    return value;
+  }
+  return {
+    probe,
+    async readProperties(file: File) {
+      if (!playableVideoMember(file.pathRef)) return [];
+      return videoMeasurements(factsFromVideoProbe(await probe(file), {
+        identityVerified: false, cut: null, source: null, proper: null,
+      }));
+    },
+  };
+}
 
 function objectFor(file: File) {
   const extension = path.extname(file.pathRef).toLowerCase();
@@ -134,7 +161,7 @@ export function videoView(db: Database, family: "movie" | "tv", contentRoot: str
 }
 
 export async function publishVideo(db: Database, request: LibraryRequest, settings: AppSettings, clients: VideoClients,
-  version: Version, files: Member[],
+  inspection: ReturnType<typeof videoInspection>, version: Version, files: Member[],
   guard: { current(): void; check(): void }) {
   const file = files.find(member => member.item === version.item)?.file;
   if (!file || new Set(files.map(f => f.item)).size !== files.length) throw Error("Expected one video file per item");
@@ -146,7 +173,7 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
   const object = path.join(contentRoot, objectFor(file).relativePath);
   const prepared: (Member & { probe: VideoProbe })[] = [];
   if (!privateVersion(db, request, version.item)) for (const member of files) {
-    const probe = prepared.find(p => p.file.id === member.file.id)?.probe ?? await (clients.probe ?? probeVideo)(member.file.pathRef);
+    const probe = prepared.find(p => p.file.id === member.file.id)?.probe ?? await inspection.probe(member.file);
     if (!probe.streams.some(s => s.codec_type === "video" && !s.disposition?.attached_pic)) throw Error("Missing video stream");
     prepared.push({ ...member, probe });
   }
