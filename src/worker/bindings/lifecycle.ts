@@ -2,7 +2,7 @@ import { familyIdentity } from "@podible/application/formats";
 import { underPressure } from "@podible/engine/retention";
 import { workerRegistrations } from "../../runtime/family-host";
 import { lifecycleIdentities } from "../../runtime/lifecycle-catalog";
-import { lifecycleOperations, transferPolls } from "../../runtime/persistence/lifecycle-operations";
+import { lifecycleOperations, searchCooldown, transferPolls } from "../../runtime/persistence/lifecycle-operations";
 import type { WorkerOptions, WorkerStartup } from "../invoker";
 import type { LifecycleAdmission } from "../operation-admission";
 import { reuseStore } from "../../runtime/persistence/engine-reuse";
@@ -15,6 +15,7 @@ import { library } from "../../runtime/persistence/engine-library";
 import { readRequest } from "../../runtime/persistence/engine-request";
 import { decide } from "@podible/lifecycle/engine-decision";
 import { cachedReading } from "@podible/lifecycle/engine-readings";
+import { offers } from "../../runtime/persistence/engine-intake";
 import { pendingFeed, retainedFeed } from "../../runtime/persistence/engine-feed";
 import { watchFeed } from "../../runtime/persistence/engine-feed-signal";
 import { acquisitionSession } from "../lifecycle/host";
@@ -58,13 +59,13 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
     const { check } = turn;
     const settings = host.getSettings();
     if (await preflight(work, settings, check))
-      return { to: "waiting", stage: "run", deadline: Date.now() + 60_000 } as const;
+      return { to: "defer", at: Date.now() + 60_000, wakeable: true } as const;
     const session = work.kind === "reuse"
       ? await reuseSession(reuseStore(db, work.id, check, crossSeedOffer), settings, host.itemServices, turn)
       : await prepareAcquisition(db, turn, settings, {
         movie: host.movieServices?.library, tv: host.tvServices?.library,
         probe: work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
-      }, work, lifecycleReaders);
+      }, work, lifecycleReaders, admitted.claim);
     const polls = work.kind==="acquisition" ? transferPolls(db,admitted.claim) : undefined;
     const next = await driveLifecycle(turn, session, (state, input, project) => decide(db, state, input, project), () => {
       check();
@@ -82,7 +83,7 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
 
 function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
   clients:Parameters<typeof library>[3],{id:acquisitionId,family}:Extract<Work,{kind:"acquisition"}>,
-  readers:readonly Registration[]) {
+  readers:readonly Registration[], claim:LifecycleAdmission["claim"]) {
   const health=releaseHealth(db);
   const pending=()=>pendingFeed(db,acquisitionId);
   const output = family.adapter === "ordered"
@@ -90,6 +91,8 @@ function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
     : { media: library(db,acquisitionId,settings,clients,turn.check), current: () => readRequest(db,acquisitionId) };
   return acquisitionSession(acquisitionId,turn,settings,{
     store:journal(db,acquisitionId),
+    searchHold:searchCooldown(db,claim,turn.check),
+    currentFeed:id=>offers(db,[id])[0]!,
     forwardSaved:session=>forwardSaved(db,session,turn.check),
     cached:key=>cachedReading(db,key),
     retained:setup=>retainedFeed(db,setup.catalog,setup.source ?? output.media.format,setup.policy.maxBatch),

@@ -2,6 +2,7 @@ import type { Claim, Transition } from "@podible/operations/store";
 import type { Wake } from "@podible/engine/values/engine";
 import { ownsTransfer, transferSignals } from "../../db/lifecycle/transfer-signals";
 import { operations } from "./operations";
+import { immediateTransaction } from "../../db-transaction";
 import type { Database } from "bun:sqlite";
 import type { FamilyIdentity } from "@podible/application/formats";
 import type { IndependentWork } from "../../db/operations";
@@ -73,6 +74,22 @@ export function lifecycleOperations(db: Database, familyIdentities: readonly Fam
       if (handoff) projectContinuation(db, { familyIdentities }, id);
     },
   };
+}
+
+// The engine journal gives each search a unique turn within this operation.
+// Keep its minimum network time even if a feed wake moves the runnable time.
+export function searchCooldown(db: Database, claim: Claim, check: () => void) {
+  const prior = JSON.parse(claim.state_json ?? "{}")?.searchHold;
+  return (turn: number) => ({
+    until: prior?.turn === turn ? prior.until : 0,
+    save(until: number) {
+      immediateTransaction(db, check, () => {
+        const ops = operations(db);
+        const latest = JSON.parse(ops.get(claim.id)!.state_json ?? "{}");
+        ops.checkpoint(claim, { ...latest, searchHold: { turn, until } });
+      });
+    },
+  });
 }
 
 // Only hints present on admission belong to this turn. A completion that

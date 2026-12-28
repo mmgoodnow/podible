@@ -15,6 +15,21 @@ test("movie, book and RSS requests share a provider cooldown and sanitize upstre
   await client.search([source], "Book", "audio");
   expect(calls).toBe(2);
 });
+test("refreshing an expired locator bypasses cached XML but respects provider cooldown", async () => {
+  let calls = 0;
+  const client = new IndexerGateway(async () => {
+    if (++calls > 1) return new Response("", {status:429});
+    return new Response('<rss><channel><item><title>Film</title><link>https://download.invalid/stale</link></item></channel></rss>');
+  });
+  const search = (refresh=false) => client.search([source], "Film", "movie", {refresh});
+  expect((await search()).results).toHaveLength(1);
+  expect((await search()).results).toHaveLength(1);
+  expect(calls).toBe(1);
+  expect((await search(true)).failures[0]?.status).toBe(429);
+  expect((await search(true)).failures[0]?.status).toBe(429);
+  expect(calls).toBe(2);
+});
+
 test("feed pages omit per-title queries, retain pagination and use normal normalized releases", async () => {
   const client = new IndexerGateway(async (url) => {
     expect(url.searchParams.has("q")).toBe(false);

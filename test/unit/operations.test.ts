@@ -45,6 +45,34 @@ function fixture() {
     [Symbol.dispose]() { second.close(); db.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
+test("a deferral resumes the last checkpoint without consuming or forgiving a failure", () => {
+  using f = fixture();
+  const {a,b} = f;
+  const first = a.claim(kind,limits)!;
+  a.advance(first, () => ({ to: "retry", reason: "offline", limit: 2, at: 100 }));
+  const claim = b.claim(kind,limits)!;
+  b.checkpoint(claim, { page: 3 });
+  a.wake(first.id);
+  expect(() => b.advance(claim, () => ({ to: "defer", at: NaN }))).toThrow("Invalid operation timing");
+  b.advance(claim, () => ({ to: "defer", at: 130 }));
+  a.wake(first.id);
+  const held = { stage: first.stage, input_json: first.input_json, state_json: '{"page":3}', failures: 1, failure: "offline" };
+  expect(a.get(first.id)).toMatchObject({ ...held, status: "ready", lease: null, due_ms: 130 });
+  f.tick(29);
+  expect(a.claim(kind,limits)).toBeNull();
+  f.tick(1);
+  const retry = a.claim(kind,limits)!;
+  expect(retry).toMatchObject(held);
+  // New evidence can wake a subscription even when it races the commit.
+  b.wake(first.id);
+  a.advance(retry, () => ({ to: "defer", at: 200, wakeable: true }));
+  expect(b.get(first.id)).toMatchObject({ ...held, status: "waiting", lease: null, due_ms: 130 });
+  const last = b.claim(kind,limits)!;
+  expect(a.cancel(first.id)).toBe(true);
+  expect(() => b.advance(last, () => ({ to: "defer", at: 300 }))).toThrow(LostLease);
+  expect(a.get(first.id)?.status).toBe("cancelled");
+});
+
 test("one observed group can advance idle siblings but not absorb a concurrent signal or lease", () => {
   using f = fixture();
   const {a,b} = f;

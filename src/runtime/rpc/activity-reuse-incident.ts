@@ -3,13 +3,12 @@ import { catalog } from "../persistence/books";
 import { activityReads } from "../persistence/queries";
 import { crossSeed } from "../persistence/transfers";
 import { movies, tv } from "../persistence/video";
-import { z } from "zod";
+import { reuseId, reusePayload } from "@podible/application/reuse-command";
 import type { ReuseIncident, ReuseItem } from "../../application/activity-reuse-incident";
 import type { LibraryStore } from "../../db/library-store";
 import { crossSeedOffer } from "../persistence/engine-seed";
-import { crossSeedCommandSchema, type CrossSeedScope } from "../../media/cross-seed-state";
-
-const payload = z.object({ operationId: z.uuid() }).strict();
+import { reuseFailure, type ReuseFailure } from "@podible/application/reuse-failure";
+import type { CrossSeedScope } from "../../media/cross-seed-state";
 
 export function bindIncidents(db: Database, jobs: LibraryStore) {
   const books = catalog(db, jobs);
@@ -35,25 +34,36 @@ export function bindIncidents(db: Database, jobs: LibraryStore) {
     return book ? { media: "book", id: scope.targetId, title: label(book.title) } : null;
   }
 
-  function readIncident(jobId: number, raw: string | null,
+  function readIncident(owner: number | { id: string; failure: string | null }, raw: string | null,
     prowlarr: string, label: (value: string) => string): ReuseIncident | null {
     try {
-      const { operationId } = payload.parse(JSON.parse(raw ?? "{}"));
-      const receipt = seeds.receipt(operationId);
-      if (!receipt || receipt.jobId !== jobId || receipt.command.operationId !== operationId) return null;
-      const command = crossSeedCommandSchema.parse(receipt.command);
-      const item = reuseTitle(command.scope, label);
-      let failure = null;
-      try { failure = jobs.activityReuseFailure(jobId); } catch { /* Missing evidence cannot establish the failing step. */ }
-      if (!failure) return { item, failure: null };
-      if (failure.stage === "inventory") return { item, failure: { stage: "inventory" } };
-      const offer = crossSeedOffer(db, command);
-      let viaProwlarr = false;
+      const { operationId } = reusePayload.parse(JSON.parse(raw ?? "{}"));
+      const receipt = seeds.seedReceipt(operationId);
+      if (!receipt || receipt.command.operationId !== operationId) return null;
+      let failure: ReuseFailure | null = null;
+      if (typeof owner === "number") {
+        if (receipt.jobId !== owner) return null;
+        try { failure = jobs.activityReuseFailure(owner); } catch { /* Missing historical evidence. */ }
+      } else {
+        if (receipt.jobId !== undefined || owner.id !== reuseId(operationId)) return null;
+        failure = reuseFailure(owner.failure);
+      }
+      const { command } = receipt;
+      const item = "scope" in command ? reuseTitle(command.scope, label) : null;
+      if (!failure || failure.stage === "inventory") return { item, failure };
+      let provider = "", viaProwlarr = false;
       try {
-        const url = new URL(offer.url), base = new URL(prowlarr);
-        viaProwlarr = url.origin === base.origin && url.pathname.startsWith(base.pathname.replace(/\/+$/, "") + "/");
-      } catch { /* No known proxy. */ }
-      return { item, failure: { stage: "metainfo", provider: label(offer.provider), viaProwlarr, httpStatus: failure.httpStatus } };
+        if ("offer" in command) provider = label(command.offer.release.provider);
+        else {
+          const offer = "listing" in command ? command.listing : crossSeedOffer(db, command);
+          if (!receipt.offerKey || receipt.offerKey === offer.key) {
+            provider = label(offer.provider);
+            const url = new URL(offer.url), base = new URL(prowlarr);
+            viaProwlarr = url.origin === base.origin && url.pathname.startsWith(base.pathname.replace(/\/+$/, "") + "/");
+          }
+        }
+      } catch { /* An expired offer need not hide a known failed step. */ }
+      return { item, failure: { stage: "metainfo", provider, viaProwlarr, httpStatus: failure.httpStatus } };
     } catch { return null; }
   }
   return { reuseTitle, readIncident };

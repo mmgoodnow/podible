@@ -222,6 +222,8 @@
     "requirement": "Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.",
     "remaining": "",
     "checks": [
+      "unit/indexer-gateway.test.ts#refreshing an expired locator bypasses cached XML but respects provider cooldown",
+      "integration/movie-acquisition.test.ts#a replayed metadata read refreshes only the original provider after expiry",
       "integration/indexer-feeds.test.ts#a failed later page preserves the prior head/batch and durable cooldown survives a fresh gateway and repo",
       "integration/indexer-feeds.test.ts#real SQLite replays a later-page failure after storage repair/restart, then retries only the due feed",
       "integration/lifecycle-feed-cursor.test.ts#Live polling shares an indexer cooldown across formats while another endpoint stays available",
@@ -553,6 +555,8 @@
     "requirement": "When the internet is down, disk is full or an indexer asks us to wait, resume when conditions improve. Don’t mark the release bad or use up retries. If one torrent stops progressing while the connection works, try another eligible release if available. Keep the only viable download alive.",
     "remaining": "",
     "checks": [
+      "integration/movie-acquisition.test.ts#a held RSS download reads the renewed inbox URL without searching again",
+      "unit/lifecycle-feed.test.ts#space waits keep the budget and let a smaller feed release through immediately",
       "integration/registered-seeds.test.ts#a persisted reuse request waits for its own storage root without fetching or adding",
       "integration/tv-acquisition.test.ts#a stalled pack stays live when one episode has no other source",
       "integration/tv-acquisition.test.ts#exhausted stalled packs hand off once to smaller missing-only searches",
@@ -950,6 +954,8 @@
     "requirement": "Limit how many jobs run at once, how long they can go without progress and how often they retry. A job waiting for Plex shouldn’t hold up unrelated requests. A timeout doesn’t mean the old job stopped. Before another job takes over, prevent the old one from making further changes and check what it already did.",
     "remaining": "",
     "checks": [
+      "unit/operations.test.ts#a deferral resumes the last checkpoint without consuming or forgiving a failure",
+      "unit/operation-dispatcher.test.ts#a cooldown and a storage wait survive restart without changing the retry budget",
       "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: cooldown",
       "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: hold then cooldown",
       "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: 401 after cooldown",

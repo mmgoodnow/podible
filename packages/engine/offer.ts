@@ -73,7 +73,7 @@ function grade(s: Evaluation, claim: Bundle | Prospect, evidence: Parameters<typ
   return rank;
 }
 
-export function permitted(s: Slice, release: Id, bytes?: number): Admission | undefined {
+export function admissionFor(s: Slice, release: Id, bytes?: number): { admission: Admission; fits: boolean } | undefined {
   if (s.defects.some(d => d.source?.release === release)) return;
   const admission = s.admissions.find(a => a.release === release);
   if (admission?.approval !== "granted") return;
@@ -93,10 +93,10 @@ export function permitted(s: Slice, release: Id, bytes?: number): Admission | un
   }
   // A feed might omit size. Permit inspection with space available, then use
   // the complete declared byte count for the transfer admission.
-  if (!device?.online || device.availableBytes === undefined || device.availableBytes <= device.reservedBytes + outstanding ||
-      (bytes !== undefined && bytes <= 0) ||
-      need > device.availableBytes - device.reservedBytes - outstanding) return;
-  return admission;
+  if (bytes !== undefined && bytes <= 0) return;
+  const free = device?.online && device.availableBytes !== undefined ?
+    device.availableBytes - device.reservedBytes - outstanding : 0;
+  return { admission, fits: free > 0 && need <= free };
 }
 
 export function compareId(a: Id, b: Id) { return a < b ? -1 : a > b ? 1 : 0; }
@@ -365,6 +365,7 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
   // Use all credible evidence for the extent. A capacity limit or missing file
   // can make a source unavailable without making the known ending disappear.
   const offers: Offer[] = [];
+  const capacity = new Map<Id, Id>();
   // A later batch re-reads prior listings with their new neighbors. Keep the
   // history for replay, but never rank both versions of the same claim.
   const latest = new Map<Id, string>();
@@ -383,7 +384,9 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       const prospects: Prospect[] = [];
       const declared = fileReading(s, listing.id, "declared");
       const bytes = declared?.files.members.reduce((sum, member) => sum + member.bytes, 0) ?? listing.bytes;
-      const approved = permitted(s, listing.id, bytes)?.revision === listing.source.revision;
+      const placement = admissionFor(s, listing.id, bytes);
+      const approved = placement?.admission.revision === listing.source.revision;
+      if (approved && !placement.fits) capacity.set(listing.id, placement.admission.placement.device);
       const plan = approved && replacementPlan(s, row, eligible);
       if (plan) {
         if (!attempts.some(a => (a.release === listing.id && a.phase === "rejected") ||
@@ -399,7 +402,7 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
         const c = claim.coverage;
         if (c.kind === "parts") {
           const seq = sequence(claim, c.group, c.end, c.parts.map(p => p.position), claim.id);
-          if (approved) for (const p of c.parts) seq.available.add(p.position);
+          if (approved && placement.fits) for (const p of c.parts) seq.available.add(p.position);
         }
         if (approved && !attempts.some(a => a.release === listing.id && a.phase === "checked"))
           prospects.push(claim);
@@ -500,12 +503,13 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     if (!s.versions.some(v => v.id === id && v.status === "active"))
       versions.push({ id, item, edition, quality, status: "private", content });
   }
-  return { offers, sequences, versions, extents, gaps, pending, receiving };
+  return { offers, sequences, versions, extents, gaps, pending, receiving, capacity };
 }
 
 type Offer = { release: Id, revision: Id, reading: ListingReading, bytes: number, prospects: Prospect[], plan?: Replacement };
 
-export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targets: readonly Id[]) {
+export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targets: readonly Id[],
+  space: "available" | "after-measurement" = "available") {
   const current = playing(s);
   const costs = new Map<Id, number>();
   const limit = Math.max(1, s.policy.maxPlans);
@@ -529,6 +533,7 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targ
     });
   }
   const eligible = collected.offers.filter(offer => {
+    if (space === "available" && collected.capacity.has(offer.release)) return false;
     if (!collected.pending.size) return true;
     if (collected.receiving.has(offer.release) || !offer.prospects.every(complements)) return false;
     // A title may not mention every member. Recheck before committing an add.
@@ -561,7 +566,9 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targ
         for (const bundle of collected.pending.get(p.item) ?? []) {
           if (bundle.coverage.kind === "parts") for (const part of bundle.coverage.parts) claimed.add(part.position);
         }
-        const releases = enough(s, seq, seq.available) && cover(claimed, seq.through,
+        const available = space === "available" ? seq.available :
+          new Set([...claimed, ...alternatives.flatMap(a => a.positions)]);
+        const releases = enough(s, seq, available) && cover(claimed, seq.through,
           { release:offer.release, bytes:offer.bytes, positions:[...needed] }, alternatives, limit);
         if (releases) {
           const retained = seq.base ? current.find(v => v.item === p.item)?.transfers ?? [] : [];

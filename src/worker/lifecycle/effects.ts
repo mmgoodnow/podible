@@ -4,11 +4,12 @@ import path from "node:path";
 import { assertReadable } from "@podible/engine/observation";
 import type { Action, Admission, BatchIndex, Event, File, Publication, Receipt, Transfer, Version } from "@podible/engine/values/engine";
 import type { Discovery as Origin, FileEntry, Listing, Terms } from "@podible/engine/values/evidence";
-import type { Providers } from "./providers";
+import { providerRead, type Providers, type SearchHold } from "./providers";
 import { assertPrivateLayout, prefillBoundFiles, verifiedSources, verifySeed } from "./isolated-seed";
 import type { Registration } from "@podible/engine/values/family";
 import { some, type Discovery, type FeedOffer, type Session, type Setup } from "./session";
 import type { ReleaseOffer } from "../../media/release-offer";
+import { fetchRetainedMetainfo, readRelease, retainedRelease } from "../../media/release-retrieval";
 import { feedOrigin, listing as describeListing } from "../../media/lifecycle-listings";
 import { AdvertisedHashMismatch, inspectMetainfo } from "../../media/metainfo";
 import { TorrentNotFoundError, type TorrentClient, type TorrentRef } from "../../media/torrent-client";
@@ -18,6 +19,9 @@ type Conflict = { rejected: { release:string; revision:string; expected:string|n
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
 type Boundary = {
   readers?: readonly Registration[];
+  searchHold?: SearchHold;
+  restored?: boolean;
+  currentFeed?(id: number): FeedOffer;
   io:Providers; minimumFree:number; check():void;
   blocked(key:string,hash:string|null):boolean;
   readProperties?(file:File):Promise<Terms>;
@@ -38,6 +42,12 @@ export async function submitTransfer(client: Pick<TorrentClient,"ensureAdded">, 
 }
 
 type DiscoveryBoundary = Pick<Boundary,"io"|"blocked"|"minimumFree"|"check">;
+
+async function measure({ io, check, minimumFree }: DiscoveryBoundary) {
+  const disk = await statfs(path.dirname(io.root)).catch(()=>statfs(path.dirname(path.dirname(io.root))));
+  check();
+  return { device:io.root, online:true, availableBytes:disk.bavail*disk.bsize, reservedBytes:minimumFree };
+}
 
 // Search and push are different sources of evidence for the same listing.
 // Neither the transport URL nor the arrival time changes the release revision.
@@ -73,10 +83,8 @@ async function observeListings(rows: readonly { offer:ReleaseOffer; origin:Origi
   const input:BatchIndex = {key,listings:some(listings.map(({id,revision,bytes})=>({
     id,source:{source:requireValue(context.get(id)).provider,externalId:id,revision},
     ...(bytes!==undefined?{bytes}:{})})))};
-  const disk = await statfs(path.dirname(io.root)).catch(()=>statfs(path.dirname(path.dirname(io.root))));
-  boundary.check();
+  const devices=[await measure(boundary)];
   const device=io.root;
-  const devices=[{device,online:true,availableBytes:disk.bavail*disk.bsize,reservedBytes:boundary.minimumFree}];
   const admissions:Admission[] = listings.map(({id,revision})=>({
     release:id,revision,approval:boundary.blocked(id,requireValue(context.get(id)).infoHash)?"denied":"granted",
     placement:{client:io.client.id,root:io.root,device,target:"release-"+digest(id)},
@@ -104,10 +112,13 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
   const entries = (id:string):FileEntry[] => descriptor(id).files.map(({path, size},index)=>
     ({index, path, bytes:size, tracks:[], properties:[]}));
   switch(action.kind) {
+    case "measure": {
+      if (action.device!==io.root) throw Error("Changed storage device");
+      return {result:{kind:"measured",resource:await measure(boundary)}};
+    }
     case "search": {
       const query = requireValue(catalog.searches.find(q=>q.id===action.query));
-      const offers = await io.search(query.text);
-      check();
+      const offers = await providerRead(check, () => io.search(query.text), boundary.searchHold?.(session.turn));
       const search = {endpoint:action.endpoint,query:query.id,items:action.items};
       if (!offers.length) return {result:{kind:"discovery",search:{...search,status:"empty"},batches:[]},
         facts:{offers:[],listings:[],admissions:[],devices:[]}};
@@ -148,10 +159,16 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     }
     case "get-file-list": {
       const o=offer(action.release);
-      if (listing(o.key).revision!==action.revision) throw Error("Stale listing");
+      const source=listing(o.key);
+      if (source.revision!==action.revision) throw Error("Stale listing");
+      const current=o.inboxId !== undefined && boundary.currentFeed ?
+        retainedRelease(o,boundary.currentFeed(o.inboxId)) : o;
+      const origin=source.foundBy.find(v=>v.via==="search" && v.endpoint===o.provider);
+      const refresh=boundary.restored && o.inboxId===undefined && origin?.via==="search" ?
+        () => io.search(origin.text,o.provider) : undefined;
       try {
-        const metainfo=await io.metainfo(o);
-        const meta=inspectMetainfo(metainfo,o.infoHash);
+        const bytes=await providerRead(check, () => fetchRetainedMetainfo(check,current,offer=>io.metainfo(offer),refresh));
+        const {metainfo,metadata:meta}=readRelease(bytes,o.infoHash);
         check();
         if (boundary.blocked(o.key,meta.infoHash)) return {result:{kind:"invalid",reason:"conflict"}};
         const key={...basis,kind:"files" as const,stage:"declared" as const,release:o.key,revision:meta.infoHash};

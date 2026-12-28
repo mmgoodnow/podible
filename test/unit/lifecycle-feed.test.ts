@@ -161,9 +161,49 @@ test("unknown announced size permits a file list while actual capacity still gat
   expect((await j.reply()).effects[0]!.action.kind).toBe("get-file-list");
   const decision=await j.reply();
   expect(decision.effects).toEqual([]);
-  expect(decision.wakes[0]!.why).toBe("retry");
-  expect(j.session().state.fileLists[0]!.members[0].bytes).toBe(3);
-  expect(j.session().state.intents.some(i=>i.action.kind==="add")).toBe(false);
+  const wake = decision.wakes[0]!;
+  expect(wake.why).toBe("capacity");
+  const prior = j.session().state;
+  expect(prior.fileLists[0]!.members[0].bytes).toBe(3);
+  expect(prior.intents.some(i=>i.action.kind==="add")).toBe(false);
+  j.append({kind:"due",wake},undefined,undefined,wake.at);
+  const measure = j.decide().effects[0]!;
+  expect(measure.action).toEqual({kind:"measure",device:boundary.io.root});
+  expect(() => step(j.session().state,{id:"wrong",at:wake.at,event:{kind:"receipt",receipt:{
+    intent:measure.id,at:wake.at,result:{kind:"measured",resource:{...facts.devices[0]!,device:"other"}},
+  }}})).toThrow("Receipt does not match");
+  expect((await j.reply(wake.at)).effects[0]?.action.kind).toBe("read-files");
+  expect((await j.reply(wake.at)).effects[0]?.action).toMatchObject({kind:"add",release:candidate.key});
+  const after=j.session().state;
+  expect(after.acquisitions[0]?.remaining).toEqual(prior.acquisitions[0]!.remaining);
+  expect(after.attempts.map(a=>a.id)).toEqual(prior.attempts.map(a=>a.id));
+  expect(after.wakes).toEqual([]);
+});
+
+test("space waits keep the budget and let a smaller feed release through immediately",async()=>{
+  const j=journal();
+  const large={...offer(40),sizeBytes:Number.MAX_SAFE_INTEGER};
+  await j.observe([large]);
+  const wait=await j.reply();
+  expect(wait.wakes[0]?.why).toBe("capacity");
+  expect(j.session().state.attempts).toEqual([]);
+  const budget=j.session().state.acquisitions[0]!.remaining;
+  const wake=wait.wakes[0]!;
+  await j.observe([offer(42,false)],later);
+  expect((await j.reply(later)).wakes).toEqual([wake]);
+  j.append({kind:"due",wake},undefined,undefined,wake.at);
+  expect(j.decide().effects[0]?.action.kind).toBe("measure");
+  const again=await j.reply(wake.at);
+  expect(again.wakes[0]?.why).toBe("capacity");
+  expect(again.wakes[0]!.at>wake.at).toBe(true);
+  expect(j.session().state.acquisitions[0]!.remaining).toEqual(budget);
+  expect(j.session().state.attempts).toEqual([]);
+  const fits=offer(41);
+  await j.observe([fits],wake.at);
+  const ready=await j.reply(wake.at);
+  expect(ready.effects[0]?.action).toMatchObject({kind:"get-file-list",release:fits.key});
+  expect(j.session().state.wakes).toEqual([]);
+  expect(j.session().state.intents.some(i=>i.action.kind==="search")).toBe(false);
 });
 
 test("a parked request accepts an additional viewer on a retry but never a changed grant", () => {

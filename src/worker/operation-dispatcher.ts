@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
-import type { Claim, Transition } from "@podible/operations/store";
+import { OperationDeferred, type Claim, type Transition } from "@podible/operations/store";
 import { DestinationPending, PublicationDemandChanged } from "@podible/engine/activation";
 import { changedSignals } from "../db/lifecycle/transfer-signals";
 import { immediateTransaction } from "../db-transaction";
-import { operationFailure } from "../job-outcome";
+import { OperationFailure, operationFailure } from "../job-outcome";
 import { storagePressure } from "../media/download-capacity";
 import { currentEffects, defaultStallMs, StepDeadlineError, validateStallMs, withExecutionEffects } from "../runtime/execution-effects";
 import { LostLease } from "../runtime/lease";
@@ -92,26 +92,27 @@ export async function executeOperation<T extends Operation>(db: Database, admitt
         });
       });
       if (typeof next === "function" || next.to !== "yielded") finish(next);
-    } catch (error) {
+    } catch (caught) {
+      const error = caught instanceof OperationFailure ? caught.cause : caught;
       // A yielded, expired or cancelled claim can already have a new owner.
       // Never retry or finish on that owner's behalf.
       if (error instanceof LostLease) throw error;
       held.assertOwned();
+      if (error instanceof OperationDeferred) {
+        finish({ to: "defer", at: Date.now() + error.delayMs, wakeable: error.wakeable });
+        return;
+      }
       if (options.retry) {
         finish(options.retry(claim));
         throw error;
       }
       const pressure = storagePressure(error);
       if (pressure || error instanceof DestinationPending || error instanceof PublicationDemandChanged) {
-        finish(() => {
-          const current = ops.get(claim.id)!;
-          return { to: "waiting", stage: current.stage, deadline: Date.now() + (pressure ? 60_000 : 5_000),
-            state: current.state_json === null ? undefined : JSON.parse(current.state_json) };
-        });
+        finish({ to: "defer", at: Date.now() + (pressure ? 60_000 : 5_000), wakeable: true });
         return;
       }
       const fallback = admitted.failureCode ?? claim.kind + "-failed";
-      const reason = error instanceof StepDeadlineError ? "operation-stalled" : operationFailure(error, fallback);
+      const reason = error instanceof StepDeadlineError ? "operation-stalled" : operationFailure(caught, fallback);
       finish({ to: "retry", reason, limit: admitted.max_attempts ?? 5,
         at: Date.now() + Math.min(300_000, 5_000 * 2 ** claim.failures) });
       throw error;

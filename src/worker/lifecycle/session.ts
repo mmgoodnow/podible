@@ -86,13 +86,13 @@ export function restore(id:string, rows:Row[], prior?:Session): Session {
       if (!incoming) throw Error("Missing discovery observation");
       // A retry or feed might supply only the missing pieces. Retain the
       // original descriptors and references for every earlier contribution.
-      const merge = <T>(old:T[], added:T[], key:(value:T)=>string) =>
+      const merge = <T>(old:readonly T[], added:T[], key:(value:T)=>string) =>
         [...new Map([...old,...added].map(v=>[key(v),v])).values()];
       discovery = {
         offers:merge(discovery.offers,incoming.offers,o=>o.key),
         listings:merge(discovery.listings,incoming.listings,l=>l.id),
         admissions:merge(discovery.admissions,incoming.admissions,a=>a.release),
-        devices:merge(discovery.devices,incoming.devices,d=>d.device),
+        devices:merge(state.devices,incoming.devices,d=>d.device),
       };
       state = {...state, admissions:discovery.admissions, devices:discovery.devices};
     }

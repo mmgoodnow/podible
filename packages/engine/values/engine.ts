@@ -216,7 +216,7 @@ export type Receipt = {
 }
 export type Wake = {
   id: Id, at: Instant, subject: Id
-  why: "air-date" | "retry" | "assist-deadline" | "reconcile" | "transfer-poll"
+  why: "air-date" | "retry" | "capacity" | "assist-deadline" | "reconcile" | "transfer-poll"
      | "no-progress" | "publication-poll" | "seed-commitment" | "retention"
 }
 export type Input = { id: Id, at: Instant, event: Event }

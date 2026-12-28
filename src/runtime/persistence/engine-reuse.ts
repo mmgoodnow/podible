@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll, typedGet } from "@podible/database";
 import { formatJobs } from "@podible/application/formats";
+import { reuseId } from "@podible/application/reuse-command";
 import { appendEvent } from "@podible/lifecycle/engine-journal";
 import { emptySlice, lastDecision } from "@podible/lifecycle/engine-decision";
 import type { Decision, Event } from "@podible/engine/values/engine";
@@ -13,8 +14,6 @@ import { readActive } from "./engine-request";
 import type { ReleaseOffer } from "../../media/release-offer";
 import type { CrossSeedCommand } from "../../media/cross-seed-state";
 import { scopeItems } from "./engine-seed-scope";
-
-export const reuseId = (operationId:string) => "reuse:" + operationId;
 
 // Persist the command and schedule exactly one attempt. The operation owns
 // the lease only. All authorization and subsequent observations use decide().

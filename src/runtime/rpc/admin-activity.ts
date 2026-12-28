@@ -118,9 +118,15 @@ export function bindActivity(db: Database, jobs: LibraryStore, transmission?: Ad
     const label = (value: string) => (sanitize ??= labelSanitizer(settings()))(value);
     return {
       now,
-      failedCopies: () => failedCopyDispatches(failures).map(({ id, attempts, invalid, scope }) => ({
-        id, attempts, invalid, item: scope ? reuseTitle(scope, label) : null,
-      })),
+      failedCopies: () => [
+        ...failures.operations.failed("reuse").flatMap(row => {
+          const incident = readIncident(row, row.input_json, settings().prowlarr.url, label);
+          return incident ? [{ id: row.id, incident }] : [];
+        }),
+        ...failedCopyDispatches(failures).map(({ id, attempts, invalid, scope }) => ({
+          id, attempts, invalid, item: scope ? reuseTitle(scope, label) : null,
+        })),
+      ],
       reuseIncident: id => readIncident(id, reuse.get(id) ?? null, settings().prowlarr.url, label),
       jobs: () => jobs.listActivityJobs().map(job => {
         if (job.type === "torrent_reuse" && job.status === "failed") reuse.set(job.id, job.payload_json);

@@ -1,13 +1,15 @@
 import { expect, spyOn, test } from "bun:test";
-import { indexerFailure, IndexerSearchError } from "@podible/application/providers";
+import { indexerFailure } from "@podible/application/providers";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { readFile, stat, unlink } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fixture } from "../fixtures/pressure";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { scenario } from "../architecture/lifecycle-library";
-import { calls, presentFeed, sourceRow, type Offering } from "../architecture/lifecycle-client";
+import { calls, external, feedSource, presentFeed, release, sourceRow, type Offering } from "../architecture/lifecycle-client";
 import { worker } from "../architecture/lifecycle-probes";
+import * as offers from "../../src/media/offers";
+import { videoClock } from "../fixtures/video-providers";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { indexerGateway } from "../../src/media/indexer-gateway";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
@@ -62,19 +64,108 @@ test("Plex infrastructure failure retains the current version and does not reacq
 test("partial provider deferrals survive replay and do not consume acquisition attempts or become no-results", async () => {
   await using f = await fixture();
   const app = await scenario(f,"movie-deferred");
+  f.settings.torznab.push({name:"Empty",baseUrl:"https://empty.invalid/api"});
   await request(app);
   using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network request"));
   using search = spyOn(indexerGateway,"search").mockResolvedValue({results:[],failures:[
     indexerFailure("Fixture",429,Date.now()+60_000),
   ]});
   const tick = () => operationDispatcher({db:f.db,getSettings:()=>f.settings})();
-  try { await tick(); }
-  catch (error) { if (!(error instanceof IndexerSearchError)) throw error; }
-  await tick();
+  expect(await tick()).toBe(true);
+  expect(await tick()).toBe(false);
   expect(search).toHaveBeenCalledTimes(1);
+  expect(search.mock.calls[0]![0].map(source=>source.name)).toEqual(["Fixture","Empty"]);
   expect(offline).not.toHaveBeenCalled();
   expect(app.sql("SELECT status,failures FROM operations WHERE kind='acquisition'")).toEqual([["waiting",0]]);
   expect(app.sql("SELECT status FROM lifecycle_acquisitions")).toEqual([["open"]]);
+
+  // An early wake survives restart but cannot contact a cooling indexer.
+  // A matching RSS delivery can still finish the pending search immediately.
+  const [id] = app.sql("SELECT id FROM operations WHERE kind='acquisition'").flat();
+  expect(f.repo.operations.wake(String(id))).toBe(true);
+  await app.present([movie]);
+  await app.run();
+  expect(app.count("search")).toBe(0);
+  expect(app.count("accepted")).toBe(0);
+  await presentFeed(f.root,"movie",[movie]);
+  await app.rpc("indexerFeeds.sync",{});
+  await app.run();
+  expect(app.count("search")).toBe(0);
+  expect(app.count("accepted")).toBe(1);
+  expect(app.active()).toHaveLength(1);
+  expect(app.sql("SELECT status,failures FROM operations WHERE kind='acquisition'")).toEqual([["done",0]]);
+},20_000);
+
+test("a replayed metadata read refreshes only the original provider after expiry", async () => {
+  await using f = await fixture();
+  const app = await scenario(f,"metadata-replay");
+  f.settings.torznab.push({name:"Other",baseUrl:"https://other.invalid/api"});
+  await app.present([{...movie,incomplete:true}]);
+  await request(app);
+  using ports = external(f.root,"finish");
+  using clock = videoClock(f.db);
+  const original = sourceRow(f.root,movie);
+  const rotated = original.url + "?fresh";
+  const queries: string[] = [];
+  const sources: string[][] = [];
+  using search = spyOn(indexerGateway,"search").mockImplementation(async (providers,query,media) => {
+    queries.push(query);
+    sources.push(providers.map(p=>p.name));
+    return {results:[{...original,mediaType:media,url:queries.length===1 ? original.url : rotated}],failures:[]};
+  });
+  const urls: string[] = [];
+  const failures = [429,401,403,410];
+  using metadata = spyOn(offers,"fetchReleaseMetainfo").mockImplementation(async offer=>{
+    urls.push(offer.url);
+    const status = failures.shift();
+    if (status) throw new offers.MetainfoHttpError(status,60_000);
+    return release(f.root,movie).meta;
+  });
+  const tick = () => operationDispatcher({db:f.db,getSettings:()=>f.settings})();
+  expect(await tick()).toBe(true);
+  expect(await tick()).toBe(false);
+  for (const status of [401,403]) {
+    clock.advance();
+    await expect(tick()).rejects.toThrow("HTTP "+status);
+    expect(queries).toHaveLength(1);
+    expect(app.count("accepted")).toBe(0);
+  }
+  expect(app.sql("SELECT failures FROM operations WHERE kind='acquisition'")).toEqual([[2]]);
+  clock.advance();
+  expect(await tick()).toBe(true);
+  expect(queries).toEqual([queries[0]!,queries[0]!]);
+  expect(sources).toEqual([["Fixture","Other"],["Fixture"]]);
+  expect(urls).toEqual([original.url,original.url,original.url,original.url,rotated]);
+  expect(app.count("accepted")).toBe(1);
+},20_000);
+
+test("a held RSS download reads the renewed inbox URL without searching again", async () => {
+  await using f = await fixture();
+  const app = await scenario(f,"feed-replay");
+  await app.present([{...movie,incomplete:true,visible:false}]);
+  await request(app);
+  await presentFeed(f.root,"movie",[movie]);
+  await app.rpc("indexerFeeds.sync",{});
+  using ports = external(f.root,"finish");
+  using clock = videoClock(f.db);
+  const urls: string[] = [];
+  using metadata = spyOn(offers,"fetchReleaseMetainfo").mockImplementation(async offer=>{
+    urls.push(offer.url);
+    if (urls.length===1) throw new offers.MetainfoHttpError(429,60_000);
+    return release(f.root,movie).meta;
+  });
+  const tick = () => operationDispatcher({...f.context,...feedSource(f.root)})();
+  for (let i=0;i<8 && !urls.length;i++) expect(await tick()).toBe(true);
+  const [entry] = app.sql("SELECT id FROM release_inbox").flat();
+  const saved = f.repo.releaseInbox.entries([Number(entry)])[0]!;
+  expect(urls).toEqual([saved.result.url]);
+  const rotated = saved.result.url+"?fresh";
+  f.repo.releaseInbox.ingest(saved.feed_id,[{...saved.result,url:rotated}],new Date().toISOString());
+  clock.advance();
+  expect(await tick()).toBe(true);
+  expect(urls).toEqual([saved.result.url,rotated]);
+  expect(app.count("search")).toBe(0);
+  expect(app.count("accepted")).toBe(1);
 },20_000);
 
 test("a stalled manual movie selection never authorizes an automatic replacement", async () => {

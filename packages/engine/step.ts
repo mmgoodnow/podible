@@ -1,7 +1,7 @@
 import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
 import type { Id, ListingReading, Some } from "./values/evidence";
 import { change, inputKey, sameBindings } from "./apply";
-import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, permitted, rankOffers, validDeclared, verified, versionBindings } from "./offer";
+import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, admissionFor, rankOffers, validDeclared, verified, versionBindings } from "./offer";
 import { bindPlan, failedPreflight } from "./plans";
 import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
@@ -331,6 +331,8 @@ export function step(state: Facts, input: Input): Decision {
     acquisition = { ...acquisition, reason: "repair", revision: input.id };
     setAcquisition(acquisition);
   }
+  const capacityId = identity("capacity", acquisition.id);
+  const priorCapacity = s.wakes.find(w => w.id === capacityId);
   if (acquisition.phase === "waiting") {
     acquisition = { ...acquisition, phase: "open", revision: input.id };
     setAcquisition(acquisition);
@@ -345,6 +347,8 @@ export function step(state: Facts, input: Input): Decision {
     }
   }
   let owner: Unsettled = acquisition;
+  if (event.kind === "due" && event.wake.why === "capacity" && event.wake.id === capacityId)
+    return finish({ kind: "measure", device: event.wake.subject });
   if (event.kind === "due" && event.wake.why === "retry" && event.wake.subject === owner.id) {
     const source = s.searches.find(r => r.status !== "disallowed" && r.items.some(item => items.includes(item)));
     if (source) {
@@ -466,9 +470,27 @@ export function step(state: Facts, input: Input): Decision {
   // when a fresh release would exceed this acquisition's budget.
   const inspecting = offer && attempts().some(a => a.release === offer.release && a.phase === "inspecting");
   const atLimit = !!offer && !inspecting && (!owner.remaining.alternatives || (!declared && !owner.remaining.inspections));
+  // Preserve the original deadline through an intervening read-listings.
+  if (priorCapacity) record({ kind: "cancel-wake", id: capacityId });
   // Compatible, disjoint contributions can start while others are receiving.
   // A reservation never authorizes publication, handoff or exhaustion.
   if (coverage.pending.size && (!offer || atLimit)) return finish();
+  // Only wait for space when a real offer would win with room available.
+  // Keep the discovery and any paid inspection. A fresh listing can still
+  // win immediately, and unrelated arrivals cannot postpone the measurement.
+  if (!offer && unresolved.length && coverage.capacity.size) {
+    const blocked = rankOffers(s, coverage, unresolved, "after-measurement").find(o => coverage.capacity.has(o.release) &&
+      (inspections.some(a => a.release === o.release) ||
+        (owner.remaining.alternatives && (owner.remaining.inspections || fileReading(evaluation, o.release, "declared")))));
+    if (blocked) {
+      const device = coverage.capacity.get(blocked.release)!;
+      why(blocked.release, "capacity", [device]);
+      setAcquisition({ ...owner, phase: "waiting", revision: input.id });
+      wakes.push({ id: capacityId, subject: device, why: "capacity",
+        at: priorCapacity?.at ?? new Date(Date.parse(input.at) + 60_000).toISOString() });
+      return finish();
+    }
+  }
   // Ordered positions never become new demands or leave their acquisition.
   const handoff = unresolved.length > 0 && (atLimit || (!offer && !search)) && owner.reason === "obtain" &&
     !coverage.sequences.size && versions.every(v => v.content.kind === "whole");
@@ -541,8 +563,8 @@ export function step(state: Facts, input: Input): Decision {
   }
   if (!declared) return finish({ kind: "get-file-list", release, revision: offer.revision });
   if (!declared.reading) return finish({ kind: "read-files", key: declared.files.key });
-  const admission = permitted(s, release, declared.files.members.reduce((n, f) => n + f.bytes, 0));
-  if (!admission) {
+  const placement = admissionFor(s, release, declared.files.members.reduce((n, f) => n + f.bytes, 0));
+  if (!placement?.fits) {
     why(release, "capacity");
     return finish();
   }
@@ -565,7 +587,7 @@ export function step(state: Facts, input: Input): Decision {
     }
     setAttempt({ ...a, phase: "adding", candidate: { kind: "bundle", key: declared.reading.key, bundle: bundle.id } });
   }
-  return finish({ kind: "add", release, expected: declared.files.key, placement: admission.placement,
+  return finish({ kind: "add", release, expected: declared.files.key, placement: placement.admission.placement,
     access: bound?.reuse && !failedPreflight(s, declared.files.key) ? { kind: "read-only", existing: nonempty(bound.reuse) } :
       { kind: "isolated-writes" } });
 }

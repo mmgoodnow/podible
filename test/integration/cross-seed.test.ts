@@ -2,7 +2,7 @@ import { activeItems } from "../../src/runtime/persistence/engine-seed-scope";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { forCrossSeedOffer, forCrossSeedPlan, forSelectedCopyOffer } from "../fixtures/inputs";
 import { MetainfoHold } from "../../src/media/metainfo-client";
-import { test, expect, spyOn } from "bun:test";
+import { test, expect, setSystemTime, spyOn } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import bencode from "bencode";
@@ -36,14 +36,36 @@ test.each(["http","network"])("detached Activity explains a failed reuse step an
   const error=fault==="http" ? new MetainfoHttpError(401,5000) : new Error("private podible:metainfo-http:429");
   using metainfo=spyOn(offers,"fetchReleaseMetainfo").mockRejectedValue(error);
   const {id}=app.owner(command);
-  for (let n=0;n<6 && app.owner(command).status==="ready";n++) {
-    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[id]);
-    await expect(ports.tick()).rejects.toThrow(error.message);
-  }
-  expect(app.count("linked-add")).toBe(0);
-  expect(app.owner(command).status).toBe("failed");
   const token=rpcToken(f.repo,"admin");
   const activity=async()=>(await rpcContext(f.repo,token).execute(adminWebRouter.routes.ops,{})).incidents;
+  const code=fault==="http" ? "podible:metainfo-http:401" : "reuse-metainfo";
+  // Interleave each genuine failure with a provider hold. Only the fifth
+  // failure should exhaust the budget and appear in Activity.
+  try {
+    setSystemTime(Date.now());
+    for (let failures=1;failures<=5;failures++) {
+      await expect(ports.tick()).rejects.toBe(error);
+      const failed=app.owner(command);
+      expect(failed).toMatchObject({failures,failure:code,lease:null,status:failures===5 ? "failed" : "ready"});
+      if (failures===5) break;
+      setSystemTime(failed.due_ms);
+      metainfo.mockRejectedValueOnce(new MetainfoHttpError(429,60_000));
+      expect(await ports.tick()).toBe(true);
+      const held=app.owner(command);
+      expect(held).toMatchObject({failures,failure:code,lease:null,status:"ready",due_ms:Date.now()+60_000});
+      expect((await activity()).some(row=>row.code==="reuse-metainfo" || row.code==="provider-cooldown")).toBe(false);
+      expect(f.repo.operations.wake(id)).toBe(true);
+      setSystemTime(held.due_ms-1);
+      expect(await ports.tick()).toBe(false);
+      expect(metainfo).toHaveBeenCalledTimes(failures*2);
+      setSystemTime(held.due_ms);
+    }
+  } finally { setSystemTime(); }
+  expect(metainfo).toHaveBeenCalledTimes(9);
+  expect(app.count("linked-add")).toBe(0);
+  expect(app.count("seed-start")).toBe(0);
+  expect(app.receipt(command).outcome).toBeUndefined();
+  await app.assertPlayback();
   const incidents=await activity();
   expect(JSON.stringify(incidents)).not.toContain("private");
   expect(incidents).toContainEqual(expect.objectContaining({
@@ -177,13 +199,15 @@ test.each(["cooldown","hold then cooldown","401 after cooldown"])("a busy tracke
   });
   const id=app.owner(command).id;
   const rotated="https://tracker.invalid/refreshed";
-  const observed=[];
+  const token=rpcToken(f.repo,"admin");
   while (responses.length) {
     const next=Date.now()+60_000;
-    const dispatched=ports.tick();
-    await dispatched.catch(error=>{if (!(error instanceof MetainfoHold || error instanceof MetainfoHttpError)) throw error;});
+    expect(await ports.tick()).toBe(true);
     const operation=app.owner(command);
-    observed.push({failures:operation.failures,lease:operation.lease,deferred:operation.due_ms>=next});
+    expect(operation).toMatchObject({failures:0,failure:null,lease:null});
+    expect(operation.due_ms).toBeGreaterThanOrEqual(next);
+    const {incidents}=await rpcContext(f.repo,token).execute(adminWebRouter.routes.ops,{});
+    expect(incidents.some(row=>row.code==="reuse-metainfo" || row.code==="provider-cooldown")).toBe(false);
     expect(await ports.tick()).toBe(false);
     const saved=f.repo.releaseInbox.entries([command.releaseId!])[0]!;
     f.repo.releaseInbox.ingest("retained-"+mirror.provider,[{...saved.result,url:rotated}],new Date().toISOString());
@@ -191,6 +215,7 @@ test.each(["cooldown","hold then cooldown","401 after cooldown"])("a busy tracke
   }
   if (fault==="401 after cooldown") {
     await expect(ports.tick()).rejects.toThrow("401");
+    expect(app.owner(command)).toMatchObject({failures:1,failure:"podible:metainfo-http:401",lease:null});
     expect(app.count("linked-add")).toBe(0);
   } else {
     expect(await ports.tick()).toBe(true);
@@ -198,7 +223,6 @@ test.each(["cooldown","hold then cooldown","401 after cooldown"])("a busy tracke
   }
   expect(urls[0]).toContain(app.hash(mirror));
   expect(urls.slice(1)).toEqual(fault==="hold then cooldown" ? [rotated,rotated] : [rotated]);
-  for (const step of observed) expect(step).toEqual({failures:0,lease:null,deferred:true});
   await app.assertPlayback();
 },30000);
 

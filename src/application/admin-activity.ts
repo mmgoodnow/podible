@@ -57,7 +57,7 @@ type Wait = { media: "audio" | "ebook" };
 
 export type Activity = {
   now(): number;
-  failedCopies(): { id: string; attempts: number; invalid: boolean; item: ReuseItem }[];
+  failedCopies(): ({ id: string; incident: ReuseIncident } | { id: string; attempts: number; invalid: boolean; item: ReuseItem })[];
   reuseIncident(id: number): ReuseIncident | null;
   jobs(): Job[];
   recentStops(now: number, exclude: number[]): Job[];
@@ -99,6 +99,13 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
   const incidents: Incident[] = [];
   try {
     for (const failure of reads.failedCopies()) {
+      if ("incident" in failure) {
+        const item = describeReuseIncident(failure.incident)!;
+        incidents.push({ key: failure.id, jobId: null, nextWakeAt: null, recovery: "unknown",
+          title: item.title, href: item.href, code: item.code ?? "reuse-failed",
+          detail: item.detail ?? "Podible could not finish cross-seeding. Check the torrent client and library storage." });
+        continue;
+      }
       const item = reuseItem(failure.item);
       incidents.push({ ...item, key: failure.id, copyDispatchId: failure.id, jobId: null, nextWakeAt: null,
         recovery: "unknown", code: failure.invalid ? "invalid-copy-evidence" : "reuse-enqueue-failed",

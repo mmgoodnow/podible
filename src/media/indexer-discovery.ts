@@ -77,8 +77,13 @@ export async function sourceInventory(settings: AppSettings, media: IndexerMedia
 // Discovery is an independent provider. A failure must survive alongside
 // direct results so an empty partial search doesn't exhaust the request.
 export async function searchInventory<T extends IndexerMedia>(settings: AppSettings, media: T, query: string,
-  options?: SearchOptions) {
-  const { sources, failure } = await sourceInventory(settings, media);
+  options?: SearchOptions & { provider?: string }) {
+  const inventory = await sourceInventory(settings, media);
+  // An expired locator can only be refreshed at its original provider.
+  const sources = options?.provider === undefined ? inventory.sources :
+    inventory.sources.filter(source => source.name === options.provider);
+  if (options?.provider !== undefined && sources.length > 1) throw Error("Ambiguous release provider");
+  const failure = options?.provider !== undefined && sources.length ? null : inventory.failure;
   const batch = await indexerGateway.search(sources, query, media, options);
   if (failure) batch.failures.push(failure);
   else if (!sources.length) batch.failures.push({

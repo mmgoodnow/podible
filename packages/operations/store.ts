@@ -24,11 +24,24 @@ export type IndependentWork = {
   accepts(row: Pick<Operation, "id" | "kind" | "stage" | "input_json">): boolean;
 };
 export type Claim = Operation & { lease: string };
+
+// A typed request to release the lease and resume the same work later.
+// Explicit holds are minimum delays. A subscription may opt into early wakes.
+export class OperationDeferred extends Error {
+  readonly wakeable: boolean;
+  constructor(readonly delayMs: number, { wakeable = false } = {}) {
+    super("Operation deferred");
+    if (!Number.isSafeInteger(delayMs) || delayMs < 1) throw Error("Invalid operation delay");
+    this.wakeable = wakeable;
+  }
+}
+
 export type Transition =
   | { to: "done" }
   | { to: "cancelled" }
   | { to: "ready"; stage: string; state?: Json }
   | { to: "waiting"; stage: string; deadline: number; state?: Json }
+  | { to: "defer"; at: number; wakeable?: boolean }
   | { to: "retry"; reason: string; at: number; limit: number };
 
 export const live = ["ready", "waiting", "running"] as const;
@@ -219,12 +232,21 @@ export class Operations {
   private commit(current:Operation, step:Transition, wakeSeq:number, fence:(now:number) => Fence) {
     if ("stage" in step) this.policy.checkStage(current.id, current.kind, step.stage);
     const now = this.clock();
-    const failures = step.to === "retry" ? current.failures + 1 : 0;
+    let failures = 0;
+    let failure: string | null = null;
     let status: Status, due = now;
     switch (step.to) {
       case "retry":
+        failures = current.failures + 1;
+        failure = step.reason;
         status = failures >= step.limit ? "failed" : "ready";
         due = step.at;
+        break;
+      case "defer":
+        failures = current.failures;
+        failure = current.failure;
+        status = step.wakeable ? "waiting" : "ready";
+        if (!step.wakeable || current.wake_seq === wakeSeq) due = step.at;
         break;
       case "waiting":
         status = "waiting";
@@ -235,14 +257,14 @@ export class Operations {
     }
     if (!Number.isSafeInteger(due) || (step.to === "retry" && (!Number.isSafeInteger(step.limit) || step.limit < 1)))
       throw new Error("Invalid operation timing or retry limit");
-    // Never carry one stage's cursor into a different handler. A retry, in
-    // contrast, must resume the exact input and cursor that failed.
-    const state_json = step.to === "retry" ? current.state_json :
+    // Both retries and deferrals resume the latest durable checkpoint, even
+    // when the operation updated it after admission.
+    const state_json = step.to === "retry" || step.to === "defer" ? current.state_json :
       step.to === "done" || step.to === "cancelled" || step.state === undefined ? null : this.policy.encodeState(step.state);
     const changed = this.rows.update(fence(now), {
       state_json,
-      stage: "stage" in step ? step.stage : current.stage, status, failures,
-      failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
+      stage: "stage" in step ? step.stage : current.stage, status, failures, failure,
+      due_ms: due, updated_ms: now, lease: null,
     });
     if (!changed) throw new this.policy.LostLease("Operation lease lost during commit");
     return status;

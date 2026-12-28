@@ -1,10 +1,6 @@
-import type { RegistrationCache, RegistrationCacheRef } from "../db/registration-cache";
-import { providerStep, type ProviderContext } from "@podible/application/providers";
-import { refreshFeedOffer } from "./feed-offers";
-import type { MetainfoFetcher, ReleaseOffer, ReleaseSearch } from "./offers";
+import type { MetainfoFetcher, ReleaseOffer } from "./offers";
 import { MetainfoHttpError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
-import type { DownloadLocation } from "./torrent-client";
 
 function sameRelease(a: ReleaseOffer, b: ReleaseOffer) {
   return a.key === b.key && a.provider === b.provider && a.infoHash === b.infoHash &&
@@ -21,35 +17,17 @@ export function readRelease(metainfo: Uint8Array, expected?: string | null) {
   return { metainfo, metadata: inspectMetainfo(metainfo, expected) };
 }
 
-export async function downloadDescriptor(
-  ctx: ProviderContext & { repo: Parameters<typeof refreshFeedOffer>[0] & {
-    registrationCache: Pick<RegistrationCache<ReturnType<typeof inspectMetainfo>>, "resolve">;
-  } },
-  media: "movie" | "tv",
-  release: { offer: ReleaseOffer; restored?: boolean } | { cache: RegistrationCacheRef;
-    location: DownloadLocation; offer: Pick<ReleaseOffer, "provider" | "key" | "inboxId"> },
-  fetch: MetainfoFetcher,
-  rediscover?: () => Promise<ReleaseSearch>,
-) {
-  if ("cache" in release) {
-    return readRelease(ctx.repo.registrationCache.resolve(release.cache, release.offer.provider), release.cache.infoHash);
+// A restored search result may have an expired download URL. Refresh at
+// most once, without substituting a new release or retrying a credential error.
+export async function fetchRetainedMetainfo(check: () => void, offer: ReleaseOffer, fetch: MetainfoFetcher,
+  refresh?: () => Promise<readonly ReleaseOffer[]>) {
+  try { return await fetch(offer); }
+  catch (error) {
+    if (!refresh || !(error instanceof MetainfoHttpError) || ![404, 410].includes(error.status)) throw error;
+    check();
+    const fresh = (await refresh()).find(o => sameRelease(offer,o) && o.url !== offer.url);
+    check();
+    if (!fresh) throw error;
+    return fetch(retainedRelease(offer,fresh));
   }
-  const { offer } = release;
-  const bytes = await providerStep(ctx, async () => {
-    try {
-      return await fetch(retainedRelease(offer, refreshFeedOffer(ctx.repo, media, offer)));
-    } catch (error) {
-      // Only the transport URL can change. Never substitute another release
-      // or mistake a rate limit for an expired link.
-      if (!release.restored || !rediscover || offer.inboxId !== undefined ||
-          !(error instanceof MetainfoHttpError) || ![403, 404, 410].includes(error.status)) throw error;
-      ctx.assertOperationActive?.();
-      const { offers } = await rediscover();
-      const fresh = offers.find(o => sameRelease(offer, o) && o.url !== offer.url);
-      if (!fresh) throw error;
-      ctx.assertOperationActive?.();
-      return fetch(retainedRelease(offer, fresh));
-    }
-  });
-  return readRelease(bytes, offer.infoHash);
 }

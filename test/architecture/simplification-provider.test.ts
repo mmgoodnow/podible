@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { fetchAutobrrTorrentBytes, MetainfoHttpError } from "../../src/media/metainfo-client";
 import * as offers from "../../src/media/offers";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
@@ -17,7 +17,7 @@ import { release } from "./lifecycle-client";
 async function independently(...checks: Array<() => Promise<void>>) {
   const errors = [];
   for (const check of checks) {
-    try { await check(); } catch (error) { errors.push(error); }
+    try { await check(); } catch (error) { errors.push(error); } finally { setSystemTime(); }
   }
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, "Provider checks failed");
@@ -32,17 +32,26 @@ function unavailable(status: Status) {
   return () => fetchAutobrrTorrentBytes("https://fixture.invalid/private", transport);
 }
 
+async function resumeAtDeadline(repo: TestStores, tick: () => Promise<boolean>, id: string) {
+  const due = repo.operations.get(id)!.due_ms;
+  expect(repo.operations.wake(id)).toBe(true);
+  expect(repo.operations.get(id)?.due_ms).toBe(due);
+  setSystemTime(due - 1);
+  expect(await tick()).toBe(false);
+  setSystemTime(due);
+}
+
 async function holds(repo: TestStores, tick: () => Promise<boolean>, id: string, status: Status) {
   const delay = status ? 120_000 : 60_000;
   for (let turn = 0; turn < 4; turn++) {
     const before = Date.now();
     expect(await tick()).toBe(true);
     const row = repo.operations.get(id)!;
-    expect(row).toMatchObject({ status: "waiting", stage: "run", failures: 0, lease: null, failure: null });
+    expect(row).toMatchObject({ status: "ready", stage: "run", failures: 0, lease: null, failure: null });
     expect(row.due_ms).toBeGreaterThanOrEqual(before + delay);
     expect(row.due_ms).toBeLessThanOrEqual(Date.now() + delay);
     expect(row.state_json ?? "").not.toContain("private");
-    expect(repo.operations.wake(id)).toBe(true);
+    await resumeAtDeadline(repo, tick, id);
   }
 }
 
@@ -112,7 +121,7 @@ async function acquisitionRecovery() {
       requests.push(offer.url);
       return expired();
     };
-    movie.repo.operations.wake(id);
+    await resumeAtDeadline(movie.repo, operationDispatcher(movie.context), id);
     await expect(operationDispatcher(movie.context)()).rejects.toThrow("HTTP 410");
     expect(searches).toBe(1);
     expect(requests).toEqual([chosen.url]);

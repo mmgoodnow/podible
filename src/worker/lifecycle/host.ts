@@ -6,7 +6,7 @@ import { inspectMetainfo } from "../../media/metainfo";
 import { execute, feedObservation, requireValue } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
 import type { Defect, Demand, Event, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
-import { providers } from "./providers";
+import { providers, type SearchHold } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { SequenceExtent } from "@podible/engine/values/engine";
 
@@ -72,7 +72,9 @@ async function observe(action: Parameters<typeof execute>[0], session: Session,
 }
 
 export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:AppSettings,
-  { store, media, current, blocked: globallyBlocked, readers, pending, watch, cached, retained, forwardSaved }:Incoming & {
+  { store, media, current, blocked: globallyBlocked, readers, pending, watch, cached, retained, forwardSaved, searchHold, currentFeed }:Incoming & {
+    searchHold: SearchHold;
+    currentFeed(id: number): FeedOffer;
     forwardSaved(session:Session):void;
     retained(setup:Setup): readonly FeedOffer[];
     readers?: readonly Registration[];
@@ -180,12 +182,13 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     },
     async observe(action) {
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
-      const boundary={io,check,blocked,readers,minimumFree,publish:media.publish,readProperties:media.readProperties};
+      const boundary={io,check,blocked,readers,minimumFree,searchHold,currentFeed,restored:prior?.turn===session.turn,
+        publish:media.publish,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },
     async interrupt(wake) {
       // A fresh listing can cover an independent item without moving a poll.
-      if (wake.why!=="retry" && wake.why!=="transfer-poll") return false;
+      if (wake.why!=="retry" && wake.why!=="capacity" && wake.why!=="transfer-poll") return false;
       const {setup}=session;
       const incoming=pending().slice(0,setup.policy.maxBatch);
       if (!incoming.length) return false;

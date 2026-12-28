@@ -12,7 +12,8 @@ import { inspectIfPresent, type TorrentSnapshot } from "../../media/torrent-clie
 import { verifySeedLayout } from "../../media/seed-layout-evidence";
 import { withRegistrationLock } from "../../media/torrent-use";
 import { activateLinkedSeed } from "../../media/transfer-controls";
-import { providers } from "./providers";
+import { ReuseStepFailure } from "../../media/reuse-failure";
+import { providerRead, providers } from "./providers";
 import { requireValue, submitTransfer } from "./effects";
 
 type Store = {
@@ -76,7 +77,8 @@ export async function reuseSession(store:Store,settings:AppSettings,items:ItemSe
   const release=requireValue(receipt.offerKey);
   if (offer && offer.key!==release) throw Error("Changed retained seed offer");
   const identity=receipt.advertisedHash ?? offer?.infoHash ?? undefined;
-  const snapshot=await sources(store,requireValue(io.contentRoot),check);
+  const snapshot=await sources(store,requireValue(io.contentRoot),check)
+    .catch(error=>ReuseStepFailure.fail("inventory",error));
   const {rows,captured,files}=snapshot;
   const placement={client:client.id,root:rootId,target:id,device:reuseDigest(root)};
   const eligible=!!client.capabilities?.optimisticSeeding && !!client.capabilities.readOnlySeeding &&
@@ -110,9 +112,10 @@ export async function reuseSession(store:Store,settings:AppSettings,items:ItemSe
       if (action.kind==="reuse-metadata") {
         if (release!==action.release || commandHash!==action.revision) throw Error("Changed seed command");
         current();
-        const bytes="offer" in command ? await requireValue(items).metainfo(command.offer) :
-          "metainfo" in io ? await io.metainfo(requireValue(offer)) : undefined;
-        check();
+        const bytes=await providerRead(check, async () => "offer" in command
+          ? requireValue(items).metainfo(command.offer)
+          : "metainfo" in io ? io.metainfo(requireValue(offer)) : undefined)
+          .catch(error=>ReuseStepFailure.fail("metainfo",error));
         if (!bytes?.length || bytes.length>8*1024*1024) return {result:conflict};
         let candidate;
         try { candidate=reuseCandidate(bytes); }

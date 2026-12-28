@@ -141,9 +141,7 @@ async function invokeService(scoped: LibraryStore, ops: ReturnType<typeof operat
     const maintenance = maintenanceReceipts(methods(ops, "checkpoint"), claim, base.active);
     next = await call(kind, { ...base, maintenance });
   } else {
-    const handler = handlerTurn(base);
-    try { next = await call(kind, handler.turn); }
-    catch (error) { return handler.suspension(error); }
+    next = await call(kind, handlerTurn(base));
   }
   return next === "done" ? { to: "done" as const } : next;
 }

@@ -168,6 +168,7 @@ export type SearchSource = DiscoveredIndexer;
 export type SearchIdKey = "imdbid" | "tmdbid" | "tvdbid";
 export type SearchCoordinates = { season: number; episode?: number };
 export type SearchOptions = {
+  refresh?: boolean;
   limit?: number;
   ids?: Partial<Record<SearchIdKey, string>>;
   coordinates?: Partial<Record<SearchIdKey, SearchCoordinates>>;
@@ -177,7 +178,7 @@ export type SearchOptions = {
 };
 export type IndexerRequest = { media: IndexerMedia; query?: string; offset?: number; limit?: number;
   mode?: "caps" | "movie" | "tvsearch"; id?: { key: SearchIdKey; value: string };
-  season?: number; episode?: number; onRequest?: SearchOptions["onRequest"] };
+  season?: number; episode?: number; refresh?: boolean; onRequest?: SearchOptions["onRequest"] };
 const MAX_ENTRIES = 128;
 const MAX_CACHE_BYTES = 32 * 1024 * 1024;
 
@@ -240,7 +241,7 @@ export class IndexerGateway {
       throw new IndexerError(failure);
     }
     const cached = this.cache.get(requestKey);
-    if (cached && cached.until > this.now()) return cached.xml;
+    if (cached && !criteria.refresh && cached.until > this.now()) return cached.xml;
     if (cached) this.evictCache(requestKey);
     const pending = this.inflight.get(requestKey);
     if (pending) return pending;
@@ -317,7 +318,7 @@ export class IndexerGateway {
     const batches = await Promise.all(sources.map(async (source): Promise<{ results: SearchResult<T>[]; failures: IndexerFailure[] }> => {
       try {
         const limit = options.limit === undefined ? undefined : Math.min(options.limit, source.maximumSearchResults ?? Infinity);
-        const request = { media, limit, onRequest: options.onRequest };
+        const request = { media, limit, refresh: options.refresh, onRequest: options.onRequest };
         const idRequest = await this.idSearch(source, media, options);
         const run = async (criteria: IndexerRequest) => parseTorznabSearch(await this.xml(source, criteria), source.name, media);
         let results = await run(idRequest ? { ...request, ...idRequest } : { ...request, query });

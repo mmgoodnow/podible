@@ -6,7 +6,8 @@ import { libraryFormats } from "./formats";
 export const inventoryScopeSchema = z.object({
   media: z.enum(libraryFormats), targetId: z.number().int().positive().safe(),
 }).strict();
-export const seedJobPayload = z.strictObject({operationId:z.string().uuid()});
+export const reusePayload = z.strictObject({ operationId: z.uuid() });
+export const reuseId = (operationId: string) => "reuse:" + operationId;
 
 export const dispatch = { kind: "dispatch-selected-copies", stage: "enqueue", concurrency: 1, leaseMs: 30_000, limit: 8, accepts: isCopyCommand };
 export const publicationCopies = z.object({

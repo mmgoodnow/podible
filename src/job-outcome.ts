@@ -54,7 +54,16 @@ export function explainFailure(raw: string | null) {
   return { code, message: messages[code] };
 }
 
+// An adapter can identify the failing step without persisting a provider's
+// message or altering the exception that the caller observes.
+export abstract class OperationFailure extends Error {
+  protected constructor(readonly code: string, cause: unknown) {
+    super(code, { cause });
+  }
+}
+
 export function operationFailure(error: unknown, fallback: string) {
+  if (error instanceof OperationFailure) return error.code;
   const code = classify(error instanceof Error ? error.message : typeof error === "string" ? error : "");
   return code === "operation-failed" ? fallback : code;
 }

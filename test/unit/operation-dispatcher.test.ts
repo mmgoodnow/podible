@@ -1,7 +1,10 @@
+import { OperationDeferred } from "@podible/operations/store";
+import { StoragePressure } from "../../src/media/download-capacity";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { forStateRead } from "../fixtures/inputs";
 import { crossSeedCommandSchema, seedCommandHash } from "../../src/media/cross-seed-state";
-import { enqueueReuse, reuseId } from "../../src/runtime/persistence/engine-reuse";
+import { reuseId } from "@podible/application/reuse-command";
+import { enqueueReuse } from "../../src/runtime/persistence/engine-reuse";
 import { sendPushoverNotification } from "../../src/notify";
 import { bookOutcome, failureMessage, jobOutcome } from "../../src/job-outcome";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -12,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
 import { Database } from "bun:sqlite";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -363,6 +366,45 @@ test("new acquisitions wait under pressure without spending retries, then resume
   expect(events().length).toBeGreaterThan(0);
   expect(repo.operations.get(id)).toMatchObject({ status: "ready", failures: 1 });
   expect(offline).not.toHaveBeenCalled();
+});
+
+test("a cooldown and a storage wait survive restart without changing the retry budget", async () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), "deferred-operation-"));
+  const file = join(dir.path, "app.sqlite");
+  let id: string;
+  {
+    using db = new Database(file);
+    const { repo } = setup(db);
+    const receipt = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 2 });
+    id = repo.jobs.getJobExecution(receipt.id)!.run_id;
+  }
+  const first = new Error("genuine first failure");
+  const last = new Error("genuine last failure");
+  const next = async (outcome: Error, due?: number) => {
+    using db = new Database(file);
+    const { repo, ctx } = setup(db);
+    const tick = operationDispatcher({ ...ctx, onLog() { throw outcome; } });
+    if (due !== undefined) {
+      setSystemTime(due - 1);
+      expect(await tick()).toBe(false);
+      setSystemTime(due);
+    }
+    if (outcome === first || outcome === last) await expect(tick()).rejects.toBe(outcome);
+    else expect(await tick()).toBe(true);
+    const row = repo.operations.get(id)!;
+    expect(row.lease).toBeNull();
+    return row;
+  };
+  try {
+    setSystemTime(Date.now());
+    const failed = await next(first);
+    expect(failed).toMatchObject({ status: "ready", failures: 1 });
+    const held = await next(new OperationDeferred(90_000), failed.due_ms);
+    expect(held).toMatchObject({ status: "ready", failures: 1, failure: failed.failure, due_ms: failed.due_ms + 90_000 });
+    const blocked = await next(new StoragePressure(), held.due_ms);
+    expect(blocked).toMatchObject({ status: "waiting", failures: 1, failure: failed.failure, due_ms: held.due_ms + 60_000 });
+    expect(await next(last, blocked.due_ms)).toMatchObject({ status: "failed", failures: 2 });
+  } finally { setSystemTime(); }
 });
 
 test("recovery messages are available only on terminal failure and honor dry run", async () => {

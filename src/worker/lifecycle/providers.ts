@@ -1,7 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { formatJobs, libraryFormats } from "@podible/application/formats";
-import { IndexerSearchError } from "@podible/application/providers";
+import { IndexerSearchError, providerStep } from "@podible/application/providers";
+import { OperationDeferred } from "@podible/operations/store";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { searchInventory } from "../../media/indexer-discovery";
 import { managedRoots, type RootId } from "../../media/managed-roots";
@@ -10,12 +11,29 @@ import { managedClient } from "../../media/managed-transmission";
 import { fetchReleaseMetainfo, releaseOfferFromResult, type ReleaseOffer } from "../../media/offers";
 import type { TorrentClient } from "../../media/torrent-client";
 
+// Only provider reads opt in to transport and indexer cooldowns. The
+// scheduler owns the deadline and retries the same uncommitted action.
+export type SearchHold = (turn: number) => { until: number; save(until: number): void };
+export function providerRead<T>(check: () => void, read: () => Promise<T>, hold?: ReturnType<SearchHold>) {
+  // A wake may deliver fresh listings while an indexer is cooling down.
+  // Only a still-pending network read has to respect the original deadline.
+  const remaining = (hold?.until ?? 0) - Date.now();
+  if (remaining > 0) throw new OperationDeferred(remaining, { wakeable: true });
+  return providerStep({
+    assertOperationActive: check,
+    deferProvider(delay) {
+      hold?.save(Date.now() + delay);
+      throw new OperationDeferred(delay, { wakeable: !!hold });
+    },
+  }, read);
+}
+
 export interface Providers {
   client: Pick<TorrentClient, "id" | "inspect" | "ensureAdded" | "resume" | "resumeSeedOnly"> & Partial<Pick<TorrentClient,"recheck"|"capabilities"|"quiesce">>;
   rootId: RootId;
   root: string;
   contentRoot?: string;
-  search(query: string): Promise<ReleaseOffer[]>;
+  search(query: string, provider?: string): Promise<ReleaseOffer[]>;
   metainfo(offer: ReleaseOffer): Promise<Uint8Array>;
 }
 
@@ -46,9 +64,10 @@ export function providers(settings: AppSettings, format: string, transmissionDir
   return {
     get client() { return client ??= managedClient(rootId, root, transmissionDirectory); },
     rootId, root, contentRoot,
-    async search(query) {
+    async search(query, provider) {
       if (!query.trim()) throw Error("Empty acquisition search");
-      const { results, failures } = await searchInventory(settings, media, query);
+      const { results, failures } = await searchInventory(settings, media, query,
+        provider === undefined ? undefined : { provider, refresh: true });
       if (!results.length && failures.length) throw new IndexerSearchError(failures);
       return results.map(releaseOfferFromResult);
     },

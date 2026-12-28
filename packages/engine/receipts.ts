@@ -45,6 +45,10 @@ export function observation(event: Exclude<Event, { kind: "receipt" | "reserve-i
 
 export function receiptChanges(s: Facts, action: Action, result: Receipt["result"]): Change[] {
   switch (result.kind) {
+    case "measured":
+      if (action.kind === "measure" && result.resource.device === action.device)
+        return [{ kind: "set-capacity", resource: result.resource }];
+      break;
     case "references": {
       const page = s.pages?.find(p => p.id === result.page);
       if (action.kind === "lookup" && action.page === result.page && page &&

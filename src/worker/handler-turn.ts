@@ -1,22 +1,21 @@
-import type { Transition } from "../db/operations";
+import { OperationDeferred } from "@podible/operations/store";
 import { feedDecisions } from "../media/feed-decisions";
 import type { BaseTurn, HandlerKind, Turn } from "./turn";
 import { z } from "zod";
 
-const cooldown = z.object({
-  v: z.literal(1), retries: z.number().int().nonnegative(), decisions: z.json(),
+const checkpoint = z.object({
+  v: z.literal(1), decisions: z.json(),
+  retries: z.number().int().nonnegative().optional(), // Earlier checkpoints counted provider waits.
   feeds: z.record(z.string(), z.union([z.literal("committed"), z.object({
     status: z.number().int().nullable(), retryAt: z.number().nullable(), previous: z.string().nullable(),
   }).strict()])).default({}),
   research: z.record(z.string(), z.json()).default({}),
 }).strict();
 
-export function handlerTurn(base: BaseTurn) {
-  const state = cooldown.parse(base.state_json ? JSON.parse(base.state_json) : { v: 1, retries: 0, decisions: {} });
+export function handlerTurn(base: BaseTurn): Turn<HandlerKind> {
+  const { retries: _, ...state } = checkpoint.parse(base.state_json ? JSON.parse(base.state_json) : { v: 1, decisions: {} });
   const save = () => base.checkpoint(state);
-  let delay = 0;
-  const wait = new Error("Operation waiting");
-  const turn: Turn<HandlerKind> = {
+  return {
     ...base,
     feedDecisions: feedDecisions(state.decisions, next => {
       state.decisions = next;
@@ -36,16 +35,7 @@ export function handlerTurn(base: BaseTurn) {
     },
     deferProvider(ms) {
       base.active();
-      delay = Math.max(1000, Math.ceil(ms));
-      throw wait;
-    },
-  };
-  return {
-    turn,
-    suspension(error: unknown): Transition {
-      if (error !== wait) throw error;
-      return { to: "waiting", stage: base.stage, deadline: Date.now() + delay,
-        state: { ...state, retries: state.retries + 1 } };
+      throw new OperationDeferred(Math.max(1000, Math.ceil(ms)), { wakeable: true });
     },
   };
 }
