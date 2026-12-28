@@ -1,4 +1,4 @@
-import { setJob, seedJob } from "../fixtures/jobs";
+import { seedJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
@@ -35,7 +35,7 @@ test("typed mutation clients handle TLS proxy origins and decode cross-origin re
     const job = failed();
     await expect(client({ origin: "https://podible.example", "x-forwarded-proto": "https", "sec-fetch-site": "same-origin" })
       .jobs.retry.mutate({ jobId: job.id })).resolves.toMatchObject({ job: { id: job.id } });
-    expect(db.query("SELECT status FROM operations JOIN job_executions ON run_id=operations.id WHERE job_id=?").get(job.id)).toEqual({ status: "ready" });
+    expect(db.query("SELECT status FROM operations WHERE receipt=?").get(job.id)).toEqual({ status: "ready" });
     const rejectedHeaders: Record<string, string>[] = [
       { origin: "https://foreign.example", "x-forwarded-proto": "https" },
       { origin: "null", "x-forwarded-proto": "https" },
@@ -48,18 +48,18 @@ test("typed mutation clients handle TLS proxy origins and decode cross-origin re
     for (const headers of rejectedHeaders) {
       for (const link of [httpBatchLink, httpLink]) {
         const blocked = failed();
-        const before = db.query("SELECT COUNT(*) AS n FROM job_executions WHERE job_id=?").get(blocked.id);
+        const before = db.query("SELECT COUNT(*) AS n FROM operations WHERE receipt=?").get(blocked.id);
         await expect(client(headers, link).jobs.retry.mutate({ jobId: blocked.id })).rejects.toMatchObject({
           message: "Cross-origin mutation rejected", data: { code: "FORBIDDEN", httpStatus: 403 },
         });
         expect(repo.jobs.getJob(blocked.id)?.status).toBe("failed");
-        expect(db.query("SELECT COUNT(*) AS n FROM job_executions WHERE job_id=?").get(blocked.id)).toEqual(before);
+        expect(db.query("SELECT COUNT(*) AS n FROM operations WHERE receipt=?").get(blocked.id)).toEqual(before);
       }
     }
     const direct = failed();
     await expect(client({ origin: "http://podible.example" }).jobs.retry.mutate({ jobId: direct.id }))
       .resolves.toMatchObject({ job: { id: direct.id } });
-    expect(db.query("SELECT status FROM operations JOIN job_executions ON run_id=operations.id WHERE job_id=?").get(direct.id)).toEqual({ status: "ready" });
+    expect(db.query("SELECT status FROM operations WHERE receipt=?").get(direct.id)).toEqual({ status: "ready" });
   } finally { db.close(); }
 });
 
@@ -224,7 +224,7 @@ test("SPA deep links and immutable assets do not hide missing resources", async 
 });
 
 // These assertions are compiled, never sent over the network.
-function typedContract(client: ReturnType<typeof createTRPCClient<AppRouter>>) {
+export function typedContract(client: ReturnType<typeof createTRPCClient<AppRouter>>) {
   // @ts-expect-error No invented procedure names.
   client.library.notARealMethod.query({});
   client.auth.me.query({}).then((result) => {

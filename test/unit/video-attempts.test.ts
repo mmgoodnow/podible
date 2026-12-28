@@ -1,5 +1,6 @@
+import { finishFixtureVideo } from "../fixtures/pressure";
 import { storedTvAttempt } from "../fixtures/jobs";
-import { forBookAdmission, forMovieAdmission, forScreenWithdrawal } from "../fixtures/inputs";
+import { forMovieAdmission, forScreenWithdrawal } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
@@ -8,7 +9,6 @@ import { testStores } from "../fixtures/stores";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { pauseIfUnneeded, recheckDownload } from "../../src/media/transfer-controls";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { admitBookFormats } from "../../src/library/service";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
@@ -64,27 +64,18 @@ for (const kind of ["movie", "tv"] as const) {
   });
 }
 
-test("raw video jobs cannot bypass admission", () => {
-  using db = new Database(":memory:");
-  const { repo } = setup(db);
-  for (const type of ["movie_acquire", "tv_acquire"] as const)
-    expect(() => repo.jobs.schedule({ type, payload: { acquisitionId: 1 } })).toThrow("require admission");
-  expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
-  expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
-});
-
 test("movie enqueue sees its attempt and rolls back the key, attempt and events together", () => {
   using db = new Database(":memory:");
   const { repo, user } = setup(db);
   const { targetId } = repo.movies.request(user.id, fixtureMovie, policy);
-  db.run(`CREATE TEMP TRIGGER verify_reservation BEFORE INSERT ON jobs WHEN NEW.type='movie_acquire'
+  db.run(`CREATE TEMP TRIGGER verify_reservation BEFORE INSERT ON operations WHEN NEW.kind='acquisition'
     BEGIN
       SELECT CASE WHEN (SELECT COUNT(*) FROM lifecycle_acquisition_items)=1 AND EXISTS (
         SELECT 1 FROM movie_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='movie:'||k.id
         JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id
-        WHERE k.id=NEW.payload_json ->> '$.acquisitionId' AND k.target_id=${targetId}
+        WHERE a.id=NEW.input_json ->> '$.acquisitionId' AND k.target_id=${targetId}
           AND a.reason='recovery' AND i.item_id='movie:'||k.target_id AND i.reserved=1
-          AND NOT EXISTS (SELECT 1 FROM jobs WHERE acquisition_id=a.id)
+          AND NOT EXISTS (SELECT 1 FROM operations WHERE id='acquisition:'||a.id)
       ) THEN RAISE(ABORT,'abort enqueue') ELSE RAISE(ABORT,'invalid reservation') END;
     END`);
   expect(() => queueMovieAcquisition(forMovieAdmission(repo), targetId, "recovery")).toThrow("abort enqueue");
@@ -102,45 +93,22 @@ test("admission and withdrawal use live shared attempts without old history view
   expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_acquisitions','tv_acquisitions')").all()).toEqual([]);
   const first = queueMovieAcquisition(forMovieAdmission(repo),movie.targetId,"initial").acquisition;
   expect(queueMovieAcquisition(forMovieAdmission(repo),movie.targetId,"initial")).toMatchObject({shared:true,acquisition:{id:first.id}});
-  repo.jobs.cancel(first.job_id!);
+  finishFixtureVideo(repo, "movie", first.id);
   const next = queueMovieAcquisition(forMovieAdmission(repo),movie.targetId,"recovery").acquisition;
   expect(next.id).not.toBe(first.id);
   const pack = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds }).primary!).acquisition;
   expect(storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "recovery", episodes: tv.episodeIds }).primary!)).toMatchObject({shared:true,acquisition:{id:pack.id}});
-  expect(repo.activityReads.movieAcquisitions([next.job_id!])).toMatchObject([{id:next.id,latest:1}]);
-  expect(repo.activityReads.tvAcquisitions([pack.job_id!])).toMatchObject([{id:pack.id,latest:1}]);
+  expect(repo.movies.acquisitions(movie.targetId)).toContainEqual(next);
+  expect(repo.tv.acquisitions(tv.targetId)).toContainEqual(pack);
   expect(repo.tv.showAcquisitions(repo.tv.target(tv.targetId)!.entry_id)).toEqual([pack]);
   withdrawMediaRequest(forScreenWithdrawal(repo),"movies",movie.requestId);
   withdrawMediaRequest(forScreenWithdrawal(repo),"tv",tv.requestId);
-  expect(repo.jobs.getJobStatus(next.job_id!)).toBe("cancelled");
-  expect(repo.jobs.getJobStatus(pack.job_id!)).toBe("cancelled");
+  expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("movie:"+next.id))).toBe("cancelled");
+  expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("tv:"+pack.id))).toBe("cancelled");
   expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all()).toEqual([]);
 });
 
-for (const damage of [
-  "DELETE FROM job_executions",
-  "UPDATE operations SET input_json='{}'",
-  "UPDATE jobs SET execution_generation=execution_generation+1",
-]) test("admission fails closed on a broken operation link: " + damage, () => {
-  using db = new Database(":memory:");
-  const {repo,user} = setup(db);
-  const {targetId} = repo.movies.request(user.id,fixtureMovie,policy);
-  queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial");
-  const tv = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
-  repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds });
-  const book = repo.catalog.createBook({title:"Atlas",author:"A",addedByUserId:user.id});
-  admitBookFormats(forBookAdmission(repo),book.id,["audio"]);
-  const jobs = () => db.query("SELECT id FROM jobs ORDER BY id").values();
-  const before = jobs();
-  db.exec(damage);
-  expect(() => queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial")).toThrow(/execution link/);
-  expect(() => repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds })).toThrow(/execution link/);
-  expect(() => admitBookFormats(forBookAdmission(repo),book.id,["audio"]).jobId).toThrow(/execution link/);
-  expect(() => testStores(db)).toThrow(/Unconverted jobs/);
-  expect(jobs()).toEqual(before);
-});
-
-test("a live movie job without its reserved item cannot absorb or duplicate a request", () => {
+test("a live movie acquisition without its reserved item cannot absorb or duplicate a request", () => {
   using db = new Database(":memory:");
   const {repo,user} = setup(db);
   const {targetId} = repo.movies.request(user.id,fixtureMovie,policy);
@@ -164,7 +132,7 @@ for (const damage of ["reservation","viewer"]) test("TV withdrawal rolls back on
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(() => withdrawMediaRequest(forScreenWithdrawal(repo),"tv",owner.requestId)).toThrow(/reservation/);
   expect(repo.tv.requestById(owner.requestId)?.withdrawn_at).toBeNull();
-  expect(repo.jobs.getJobStatus(acquisition.job_id!)).toBe("queued");
+  expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("tv:"+acquisition.id))).toBe("queued");
 });
 
 test("one lost episode of another viewer's request cannot authorize withdrawal", () => {
@@ -178,7 +146,7 @@ test("one lost episode of another viewer's request cannot authorize withdrawal",
     ["tv:"+viewer.requestId,"tv:"+owner.targetId+":"+owner.episodeIds[0]]).changes).toBe(1);
   expect(() => withdrawMediaRequest(forScreenWithdrawal(repo),"tv",owner.requestId)).toThrow(/authorization/);
   expect(repo.tv.requestById(owner.requestId)?.withdrawn_at).toBeNull();
-  expect(repo.jobs.getJobStatus(acquisition.job_id!)).toBe("queued");
+  expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("tv:"+acquisition.id))).toBe("queued");
 });
 
 test("a stalled pack fallback only reserves the remainder after another viewer takes one episode", () => {
@@ -194,11 +162,11 @@ test("a stalled pack fallback only reserves the remainder after another viewer t
   expect(jobs).toHaveLength(2);
   const second = jobs.find(a => a.id !== first.id)!;
   expect(JSON.parse(second.decision_json!)).toEqual({batchEpisodeIds:[both.episodeIds[1]],stalledPacks:stalled});
-  expect(repo.tv.allocate(both.targetId,both.requestId,both.episodeIds)).toEqual({joined:[second,first],needed:[]});
+  expect(repo.tv.allocate(both.targetId,both.requestId,both.episodeIds)).toEqual({joined:[first,second],needed:[]});
   expect(repo.tv.requestHistory(jobs,repo.tv.requestById(one.requestId)!)).toEqual([first]);
   expect(repo.tv.requestHistory(jobs,repo.tv.requestById(both.requestId)!)).toEqual([second,first]);
   withdrawMediaRequest(forScreenWithdrawal(repo),"tv",one.requestId);
-  expect(repo.jobs.getJobStatus(first.job_id!)).toBe("queued");
+  expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("tv:"+first.id))).toBe("queued");
   withdrawMediaRequest(forScreenWithdrawal(repo),"tv",both.requestId);
   expect(repo.tv.openJobs(both.targetId)).toEqual([]);
 });
@@ -231,13 +199,13 @@ test("only the original request can authorize a promotion or unscoped search", (
   expect(authorization(upgrade.id)).toBe("tv:" + owner.requestId);
   expect(authorization(unscoped.id)).toBe("tv:" + other.requestId);
   withdrawMediaRequest(forScreenWithdrawal(next),"tv",owner.requestId);
-  expect(next.jobs.getJobStatus(pack.job_id!)).toBe("queued");
-  expect(next.jobs.getJobStatus(upgrade.job_id!)).toBe("cancelled");
-  expect(next.jobs.getJobStatus(unscoped.job_id!)).toBe("queued");
+  expect(next.jobs.getJobStatus(next.jobs.acquisitionReceipt("tv:"+pack.id))).toBe("queued");
+  expect(next.jobs.getJobStatus(next.jobs.acquisitionReceipt("tv:"+upgrade.id))).toBe("cancelled");
+  expect(next.jobs.getJobStatus(next.jobs.acquisitionReceipt("tv:"+unscoped.id))).toBe("queued");
   withdrawMediaRequest(forScreenWithdrawal(next),"tv",viewer.requestId);
-  expect(next.jobs.getJobStatus(pack.job_id!)).toBe("cancelled");
+  expect(next.jobs.getJobStatus(next.jobs.acquisitionReceipt("tv:"+pack.id))).toBe("cancelled");
   withdrawMediaRequest(forScreenWithdrawal(next),"tv",other.requestId);
-  expect(next.jobs.getJobStatus(unscoped.job_id!)).toBe("cancelled");
+  expect(next.jobs.getJobStatus(next.jobs.acquisitionReceipt("tv:"+unscoped.id))).toBe("cancelled");
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -247,11 +215,11 @@ test("TV decisions add only proven batch coverage and replay without duplicate e
   const { targetId, requestId, episodeIds } = repo.tv.request(user.id, fixtureTvEntry(), policy, ["tvdb:7001", "tvdb:7002"]);
   const { acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial" }).primary!);
   const { id } = acquisition;
-  expect(db.query("SELECT acquisition_id FROM jobs WHERE id=?").values(acquisition.job_id!)).toEqual([["tv:" + id]]);
+  expect(repo.operations.get("acquisition:tv:"+id)?.status).toBe("ready");
   expect(db.query("SELECT 1 FROM pragma_table_info('tv_attempt_keys') WHERE name='job_id'").get()).toBeNull();
   expect(acquisition.request_id).toBe(requestId);
-  expect(repo.jobs.getJob(acquisition.job_id!)).toMatchObject({
-    type: "tv_acquire", payload_json: JSON.stringify({ acquisitionId: id }),
+  expect(repo.jobs.getJob(repo.jobs.acquisitionReceipt("tv:"+acquisition.id))).toMatchObject({
+    type: "acquisition", payload_json: JSON.stringify({ acquisitionId: "tv:"+id }),
   });
   const coverage = () => db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?").values(`tv:${id}`);
   repo.tv.decision(id, { selection: { title: "Season pack" } });

@@ -1,3 +1,4 @@
+import { finishFixtureVideo } from "../fixtures/pressure";
 import { historicalSeed, historicalMatches } from "../fixtures/historical-reuse";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import {
@@ -113,8 +114,7 @@ test("ambiguous renamed files are skipped with a reason instead of reading both"
     await fs.mkdir(path.dirname(filename), {recursive:true});
     await fs.writeFile(filename,"12345678");
     f.repo.movies.recordVersion(a.id, fixtureFacts(), [{id, relativePath,sizeBytes:8,probe:{}}]);
-    f.repo.movies.finishAcquisition(a.id);
-    f.repo.jobs.cancel(a.job_id!);
+    finishFixtureVideo(f.repo, "movie", a.id, "cancelled");
     const result = await execute(f);
     expect(result.outcome?.kind).toBe("skipped");
     expect(result.outcome?.reason).toContain("same size");

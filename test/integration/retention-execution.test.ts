@@ -208,9 +208,9 @@ for (const conflict of ["retry", "unlinked", "item"] as const) test(`movie clean
   const targetId = movie.requested.targetId;
   const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
   f.repo.retention.assertEviction(queued.evictionId);
-  const job = movie.acquisition.job_id!;
+  const job = f.repo.jobs.acquisitionReceipt("movie:"+movie.acquisition.id);
   if (conflict === "retry") setJob(f.repo.jobs, job, { status: "queued" });
-  if (conflict === "unlinked") f.db.run("DELETE FROM operations WHERE receipt=?", [job]);
+  if (conflict === "unlinked") expect(f.db.run("DELETE FROM operations WHERE receipt=?", [job]).changes).toBe(1);
   if (conflict === "item") new AttemptStore(f.db).start({ id: "independent", reason: "repair",
     createdAt: new Date().toISOString(), itemIds: ["movie:" + targetId] });
   expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/acquisition/);

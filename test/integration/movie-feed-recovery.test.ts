@@ -1,96 +1,29 @@
-import { forMovieAdmission, forMovieRequestView } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { promises as fs } from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { initializeApplication } from "../../src/db";
-import { testStores } from "../fixtures/stores";
-import {
-  queueMovieAcquisition,
-  movieRequestView,
-} from "../../src/movies/service";
-import { releaseOfferFromResult, type ReleaseOffer } from "../../src/media/offers";
-import { acquireMovie } from "../fixtures/acquisition-plans";
-import {
-  createFixtureMovieServices,
-  fixtureMovie,
-} from "../fixtures/movie-services";
+import { fixture } from "../fixtures/pressure";
+import { fixtureMovie } from "../fixtures/movie-services";
+import { scenario } from "../architecture/lifecycle-library";
+import { presentFeed, type Offering } from "../architecture/lifecycle-client";
+import { worker } from "../architecture/lifecycle-probes";
 
 test("an actual failed RSS download can trigger bounded recovery search, never a periodic search", async () => {
-  const root = await fs.realpath(
-    await fs.mkdtemp(path.join(os.tmpdir(), "rss-recovery-")),
-  );
-  const db = new Database(":memory:");
-  initializeApplication(db);
-  const repo = testStores(db),
-    settings = repo.settings.ensureSettings();
-  Object.assign(settings.movies, {
-    managedRoot: root,
-    plexViewPath: "/fixture/movies",
-  });
-  repo.settings.updateSettings(settings);
-  const user = repo.identity.upsertUser({
-    provider: "local",
-    providerUserId: "fixture",
-    username: "fixture",
-    isAdmin: false,
-  });
-  const request = repo.movies.request(
-    user.id,
-    fixtureMovie,
-    settings.movies.qualityPolicy,
-  );
-  const fixture = createFixtureMovieServices(root);
-  const normalize = (offer: ReleaseOffer) =>
-    releaseOfferFromResult({
-      title: offer.title,
-      provider: offer.provider,
-      mediaType: "movie",
-      sizeBytes: offer.sizeBytes,
-      url: offer.url,
-      guid: offer.key,
-      infoHash: offer.infoHash,
-      seeders: offer.seeders,
-      leechers: null,
-      raw: offer.attributes,
-    });
-  const stalled = normalize(fixture.addOffer("stalled-feed", 1920, true));
-  const working = normalize(fixture.addOffer("working-recovery", 1280));
-  let searches = 0;
-  fixture.services.search = async () => {
-    searches++;
-    return { offers: [stalled, working], warnings: [] };
-  };
-  try {
-    const acquisition = queueMovieAcquisition(
-      forMovieAdmission(repo),
-      request.targetId,
-      "initial",
-      undefined,
-      [stalled],
-    ).acquisition;
-    await acquireMovie(
-      {
-        db: repo.db,
-        getSettings: () => repo.settings.ensureSettings(),
-        movieServices: fixture.services,
-      },
-      repo.jobs.getJob(acquisition.job_id!)!,
-      fixture.services,
-    );
-    expect(searches).toBe(1);
-    expect(fixture.stats.snatches).toBe(2);
-    expect(fixture.stats.quiesces).toBe(1);
-    expect(fixture.stats.removals).toBe(0);
-    expect(movieRequestView(forMovieRequestView(repo), request.requestId).available).toBe(true);
-    expect(
-      repo.movies
-        .events(request.targetId)
-        .some((event) => event.message.includes("failed feed download")),
-    ).toBe(true);
-  } finally {
-    db.close();
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
+  await using f = await fixture();
+  const app = await scenario(f,"movie-feed-stall");
+  const title = "A Fixture Film 2024 1080p WEB";
+  const stalled: Offering = {media:"movie",title,path:title+".mkv",file:"video.mkv",incomplete:true,visible:false};
+  await app.present([stalled]);
+  await app.rpc("movies.request",{tmdbId:fixtureMovie.tmdbId});
+  await app.run();
+  expect(app.count("accepted")).toBe(0);
+  expect(app.count("search")).toBe(1);
+  await presentFeed(f.root,"movie",[stalled]);
+  await app.rpc("indexerFeeds.sync",{});
+  await app.run();
+  expect(app.count("accepted")).toBe(1);
+  expect(app.count("search")).toBe(1);
+  await app.present([stalled,{...stalled,incomplete:false,visible:true,path:"replacement.mkv"}]);
+  await worker(f.root,"finish",Date.now()+86_400_000);
+  await worker(f.root,"finish",Date.now()+86_401_000);
+  expect(app.count("search")).toBe(2);
+  expect(app.count("accepted")).toBe(2);
+  expect(app.active()).toHaveLength(1);
+},20_000);

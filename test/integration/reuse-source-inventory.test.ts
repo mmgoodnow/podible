@@ -69,8 +69,9 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   if (options.journal) {
     using journal = new Database(path.join(root,"execution.sqlite"));
     journal.exec("CREATE TABLE workflow_runs(id TEXT,workflow TEXT,input TEXT); CREATE TABLE workflow_steps(run_id TEXT,name TEXT,status TEXT,output TEXT)");
-    const run = repo.jobs.getJobExecution(acquisition.job_id!)!.run_id;
-    journal.query("INSERT INTO workflow_runs VALUES(?,?,?)").run(run, "media-tv_acquire-v1", JSON.stringify({jobId:acquisition.job_id}));
+    const jobId = repo.jobs.acquisitionReceipt("tv:" + acquisition.id);
+    const run = repo.jobs.getJobExecution(jobId)!.run_id;
+    journal.query("INSERT INTO workflow_runs VALUES(?,?,?)").run(run, "media-tv_acquire-v1", JSON.stringify({jobId}));
     journal.query("INSERT INTO workflow_steps VALUES(?,?,'completed',?)").run(run,"tv:attempt:999:source-evidence",JSON.stringify(source));
   }
   const scope = { media: "tv" as const, targetId: requested.targetId };
@@ -114,7 +115,8 @@ test.each(["release","transfer","hold"])("a damaged TV %s blocks both published 
 test("unpublished TV source proof belongs to one acquisition, transfer and execution generation", async () => {
   const f = await fixture({ published: false });
   try {
-    const { id, job_id: job } = f.acquisition;
+    const { id } = f.acquisition;
+    const job = f.repo.jobs.acquisitionReceipt("tv:" + id);
     const save = (source: typeof f.source) => f.repo.crossSeed.saveTvProof(id, job!, "tv:attempt:0", source);
     expect(() => save({ ...f.source, location: { ...f.source.location, relativePath: "elsewhere" } })).toThrow("bound");
     expect(() => f.repo.crossSeed.saveTvProof(id, job! + 1, "tv:attempt:0", f.source)).toThrow("bound");
@@ -122,7 +124,7 @@ test("unpublished TV source proof belongs to one acquisition, transfer and execu
     save(f.source);
     expect(() => save({ ...f.source, title: "changed" })).toThrow("Conflicting");
     expect(await f.inventory()).toHaveLength(3);
-    f.db.query("UPDATE jobs SET execution_generation=execution_generation+1 WHERE id=?").run(job);
+    f.db.query("UPDATE operations SET generation=generation+1 WHERE receipt=?").run(job);
     expect([...f.repo.crossSeed.sourceProofs(f.scope, f.torrentId)].some(row => row.source_json)).toBe(false);
   } finally { await f.close(); }
 });
@@ -131,8 +133,8 @@ test("a journal left beside a converted database cannot authorize reuse", async 
   const f = await fixture({ published: false, journal: true });
   try {
     expect(await f.inventory()).toHaveLength(0);
-    const { id, job_id } = f.acquisition;
-    f.repo.crossSeed.saveTvProof(id, job_id!, "tv:attempt:999", f.source);
+    const { id } = f.acquisition;
+    f.repo.crossSeed.saveTvProof(id, f.repo.jobs.acquisitionReceipt("tv:" + id), "tv:attempt:999", f.source);
     expect(await f.inventory()).toHaveLength(3);
   } finally { await f.close(); }
 });
@@ -142,7 +144,7 @@ test("completed pre-publication pack can be found past 128 registrations", async
   try {
     expect(f.repo.crossSeed.files(f.scope, [4, 5, 6])).toHaveLength(0);
     expect([...f.repo.crossSeed.sourceDownloadPages(f.scope)].map(page => page.length)).toEqual([128, 1]);
-    f.repo.crossSeed.saveTvProof(f.acquisition.id, f.acquisition.job_id!, "tv:attempt:999", f.source);
+    f.repo.crossSeed.saveTvProof(f.acquisition.id, f.repo.jobs.acquisitionReceipt("tv:" + f.acquisition.id), "tv:attempt:999", f.source);
     expect(await f.inventory()).toHaveLength(3);
   } finally { await f.close(); }
 });

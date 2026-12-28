@@ -141,7 +141,7 @@ function prepare(f: Host, feedOnly: boolean) {
       title: feed, provider: tracker.name, mediaType, guid: feed, url: tracker.baseUrl + "/" + feed,
       infoHash: null, sizeBytes: 4096, seeders: 1, leechers: 0, raw: {},
     }], now);
-    return f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds } }).id;
+    return f.repo.jobs.schedule({ type: mediaType === "movie" ? "movie_feed_match" : mediaType === "tv" ? "tv_feed_match" : "book_feed_match", payload: { releaseIds } }).id;
   }
   async function drain() {
     const tick = worker();
@@ -149,7 +149,7 @@ function prepare(f: Host, feedOnly: boolean) {
       f.repo.operations.signalTransfers();
       // Feed matching can also admit seed-only work for other targets. Keep
       // the receipts, but never ask a real daemon to start those transfers.
-      if (feedOnly) f.db.run("UPDATE operations SET due_ms=? WHERE kind='torrent_reuse'", [Date.now() + 86_400_000]);
+      if (feedOnly) f.db.run("UPDATE operations SET due_ms=? WHERE kind='reuse'", [Date.now() + 86_400_000]);
       if (!await tick()) return;
     }
     throw Error("Integration work did not drain");
@@ -216,7 +216,7 @@ export async function withPendingFeed(run: (app: Library, items: LibraryRequests
     expect(recent.mock.calls).toEqual([[album.family]]);
     expect(f.db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([]);
     expect(f.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
-    const queue = f.db.query<MatchJob, [number]>("SELECT id,type FROM jobs WHERE id>? ORDER BY id").all(jobId);
+    const queue = f.db.query<MatchJob, [number]>("SELECT receipt AS id,kind AS type FROM operations WHERE receipt>? ORDER BY receipt").all(jobId);
     const [book, ordered, film, show] = app.families.descriptors;
     expect(queue.map(j => j.type).sort()).toEqual([book, book, ordered, film, show].map(e => e.jobs.feed).sort());
     for (const job of queue) expect(f.repo.jobs.getJobStatus(job.id)).toBe("queued");

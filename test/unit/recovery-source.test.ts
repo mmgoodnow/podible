@@ -1,19 +1,14 @@
-import { acquisitionTurn } from "../../src/worker/transfer-wait";
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { initializeApplication } from "../../src/db";
-import { testStores } from "../fixtures/stores";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { recoverMissingTorrentSource } from "../../src/media/recovery-source";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 
 test("source recovery rejects symlink/wrong-size ambiguity and waits past stale completion before accepting a recheck", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recovery-source-")));
-  const db = new Database(":memory:"); initializeApplication(db);
-  const repo = testStores(db), fixture = createFixtureMovieServices(root);
+  const fixture = createFixtureMovieServices(root);
   const offer = fixture.addOffer("known", 1280), metainfo = await fixture.services.fetchMetainfo(offer);
   const metadata = inspectMetainfo(metainfo), sourceRoot = path.join(root, "downloads", "recovery");
   await fs.mkdir(sourceRoot, { recursive: true });
@@ -24,26 +19,30 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
     records: { torrent: () => ({ id: 1, ownership_tag: "Podible Movies", location_json: JSON.stringify(location) }),
       canInterruptDownload: () => true } };
   const input = { client: fixture.services.client, claim, metadata, sourceRoot };
-  const ops = repo.operations;
-  ops.enqueue("recovery","fixture","observe",{});
+  const parked = new Error("Waiting for client recheck");
+  let state: number | "confirmed" | undefined;
   async function run(client = input.client) {
-    const lease = ops.claim("fixture",{concurrency:1,leaseMs:10_000})!;
-    const outcome = await acquisitionTurn(ops,lease,({transferWait}) =>
-      recoverMissingTorrentSource({...input,client,watch:transferWait.recovery("recovery",ref,location)}));
-    if (outcome.parked) {
-      ops.advance(lease,()=>outcome.next);
-      ops.wake(lease.id);
+    try {
+      await recoverMissingTorrentSource({ ...input, client, watch: {
+        state,
+        save(next) { state = next; },
+        park(delay) {
+          expect(delay).toBeGreaterThan(0);
+          throw parked;
+        },
+      } });
+      return false;
+    } catch (error) {
+      if (error !== parked) throw error;
+      return true;
     }
-    return outcome.parked;
   }
   try {
     await fs.writeFile(full, "wrong size");
     await expect(run()).rejects.toThrow("changed");
-    db.run("UPDATE operations SET due_ms=0 WHERE id='recovery'");
     expect(fixture.stats.rechecks).toBe(0);
     await fs.unlink(full); await fs.symlink(path.join(root, "absent"), full);
     await expect(run()).rejects.toThrow("changed");
-    db.run("UPDATE operations SET due_ms=0 WHERE id='recovery'");
     expect(fixture.stats.rechecks).toBe(0);
     await fs.unlink(full);
     let observations = 0;
@@ -57,5 +56,5 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
     expect(await run(client)).toBe(false);
     expect(observations).toBe(4); // One ownership check, then three observations after the RPC.
     expect(fixture.stats.rechecks).toBe(1);
-  } finally { db.close(); await fs.rm(root, { recursive: true, force: true }); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

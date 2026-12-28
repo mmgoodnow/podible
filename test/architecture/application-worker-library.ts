@@ -1,4 +1,7 @@
 import { forJobCreation } from "../fixtures/inputs";
+import { processLocalFiles } from "../../src/application/import";
+import { importRouter } from "../../src/rpc/import-router";
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, setSystemTime } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -14,7 +17,27 @@ import { processMetadataHydrationJob } from "../../src/worker/metadata-hydration
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixture, fn, methods, type Sweep } from "./application-worker-probe";
 
+async function observeFiles(sweep: Sweep) {
+  using f = fixture();
+  const {repo} = f;
+  for (const kind of ["movie_reconcile", "tv_reconcile"] as const) {
+    mkdirSync(kind === "movie_reconcile" ? f.settings.movies.managedRoot : f.settings.tv.managedRoot);
+    await sweep.run(f, {kind, id:repo.jobs.schedule({type:kind}).id, operation:"view-scan", grants:{observe:fn}});
+  }
+  const user = repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+  const book = repo.catalog.createBook({title:"Verified book",author:"Reader"});
+  const path = join(f.root, "original.pdf");
+  writeFileSync(path, "%PDF-1.4\nA verified edition.");
+  const {jobId} = await rpcContext(repo,rpcToken(repo,user.id)).execute(importRouter.routes.manual,
+    {bookId:book.id,mediaType:"ebook",path}, "import.manual");
+  await sweep.run(f, {
+    kind:"local_files", id:jobId, operation:processLocalFiles, grants:{importVerified:fn},
+  });
+  expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
+}
+
 export async function libraryJobs(sweep: Sweep) {
+  await observeFiles(sweep);
   using f = fixture();
   const { repo, settings: { libraryRoot }, host } = f;
   mkdirSync(libraryRoot);

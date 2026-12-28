@@ -48,7 +48,7 @@
     "checks": [
       "unit/registered-admission.test.ts#withdrawal keeps shared demand and revokes a stale worker lease with the last claim",
       "integration/shared-demand-books.test.ts#last withdrawal stops discovery without losing the book, even across offline conversion",
-      "integration/shared-demand-books.test.ts#withdrawal wakes only the last reader's transfer writer, not other observers of the torrent",
+      "integration/shared-demand-books.test.ts#last withdrawal closes only the requesting acquisition and leaves the running transfer alone",
       "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
     ],
     "proof": ["acceptance/demand.test.ts#last withdrawal leaves a running download to finish silently across restart"]
@@ -286,8 +286,8 @@
       "unit/lifecycle-coverage.test.ts#a partial or unproven set never receives permission to reuse the library",
       "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "integration/transfer-manager.test.ts#an upgrade requiring local reuse never falls back to a full download",
-      "integration/tv-acquisition.test.ts#rejected local pack files cannot authorize a title search on a feed miss",
-      "integration/movie-acquisition.test.ts#movie completion queues selected tracker copies before Plex, without duplicate dispatch"
+      "integration/tv-acquisition.test.ts#an RSS miss with a partial local pack cannot authorize a title search",
+      "architecture/lifecycle-cross-seeding.test.ts#A saved movie alternative survives a lost registration reply without another search, add or publication"
     ],
     "proof": [
       "acceptance/discovery.test.ts#local fulfillment skips search but an upgrade still downloads and reuses saved matches"
@@ -349,7 +349,7 @@
     "checks": [
       "integration/movie-acquisition.test.ts#a stalled manual movie selection never authorizes an automatic replacement",
       "integration/movie-acquisition.test.ts#a new automatic search excludes prior movie transfers even under another listing",
-      "unit/acquisition-engine.test.ts#reviewed backups can hand off only the unspent budget, never repeat the search",
+      "unit/lifecycle-step.test.ts#reviewed backups can hand off only the unspent budget, never repeat the search",
       "integration/book-audio-editions.test.ts#targeted download failure cannot enqueue generic recovery or leak private provider errors"
     ],
     "proof": [
@@ -409,7 +409,6 @@
       "unit/lifecycle-feed-commit.test.ts#an eligible copy satisfies ordinary demand while recovery and approved replacements can still proceed",
       "architecture/lifecycle-feed-upgrades.test.ts#RSS movie evidence reaches the engine before any upgrade, preserves playback and skips weaker releases",
       "architecture/lifecycle-feed-upgrades.test.ts#RSS tv evidence reaches the engine before any upgrade, preserves playback and skips weaker releases",
-      "integration/movie-acquisition.test.ts#movie acquisition publishes, upgrades without losing old bytes, and retains equal-quality versions",
       "architecture/lifecycle-book-upgrades.test.ts#A complete compatible audiobook replaces MP3 with M4B through RSS and retains the old files",
       "architecture/lifecycle-book-upgrades.test.ts#Incompatible or uncertain editions do not displace a working audiobook",
       "architecture/lifecycle-book-upgrades.test.ts#A compatible EPUB replaces a PDF through RSS while the original file survives",
@@ -455,7 +454,6 @@
     "remaining": "",
     "checks": [
       "architecture/lifecycle-book-imports.test.ts#A wrong-file report requires the caller's live demand and repairs an equal-quality copy",
-      "integration/decision-history.test.ts#wrong-file review follows the asset producer across jobs on the same acquisition",
       "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
       "integration/book-quality.test.ts#defective stored contributions cannot return through retry or fallback",
       "architecture/lifecycle-book-upgrades.test.ts#A newly confirmed defect in an earlier part blocks a replacement"
@@ -677,7 +675,7 @@
       "architecture/lifecycle-view-driver.test.ts#local view repair stops at the shared effect boundary before creating the link and resumes without a download",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
       "unit/lifecycle-consider.test.ts#Local repair requires a missing view, verified source, continued demand and exclusive ownership",
-      "integration/movie-acquisition.test.ts#lost acknowledgement of a reused movie repairs the missing target view without republishing",
+      "integration/movie-acquisition.test.ts#an interrupted movie publication restores a missing view without another Plex call",
       "integration/library-inventory.test.ts#an unavailable content root is unknown storage, not confirmed individual file loss",
       "unit/media-publication.test.ts#repair needs surviving bytes and replacement needs independent evidence of missing demand"
     ],

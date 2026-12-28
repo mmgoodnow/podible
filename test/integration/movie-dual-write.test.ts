@@ -289,8 +289,7 @@ test("SQLite Seerr fanout independently downloads, verifies and publishes with n
       const target = s.repo.movies.targets()[0];
       if (!target?.active_version_id) return false;
       const acquisition = s.repo.movies.acquisitions(target.id)[0];
-      return acquisition?.job_id !== null && acquisition?.job_id !== undefined
-        && s.repo.jobs.getJob(acquisition.job_id)?.status === "succeeded";
+      return !!acquisition && s.repo.operations.get("acquisition:movie:"+acquisition.id)?.status === "done";
     };
     while (
       !acquisitionFinished() ||
@@ -319,7 +318,7 @@ test("SQLite Seerr fanout independently downloads, verifies and publishes with n
     expect(s.count("book_offers")).toBe(0);
     expect(s.count("sessions")).toBe(0);
     const acquisition = s.repo.movies.acquisitions(target.id)[0]!;
-    expect(s.repo.jobs.getJobStatus(acquisition.job_id!)).toBe("succeeded");
+    expect(s.repo.operations.get("acquisition:movie:"+acquisition.id)?.status).toBe("done");
   } finally {
     await runtime?.stop();
     await s.close();

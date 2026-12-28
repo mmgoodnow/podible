@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { rejectionReasons } from "@podible/engine/acquisition";
+import { rejectionReasons } from "@podible/engine/rejections";
 import { decisionMetricsPrometheus } from "../../src/runtime/decision-metrics";
 
 const name = "podible_acquisition_decisions_24h";

@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import type { inferRouterOutputs } from "@trpc/server";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -19,6 +20,7 @@ export async function videoFixture() {
   const f = await fixture();
   const { settings, repo, db } = f;
   Object.assign(settings.tv, { managedRoot: join(f.root, "tv"), plexSectionId: "9", plexViewPath: "/fixture/tv" });
+  mkdirSync(settings.tv.managedRoot,{recursive:true});
   repo.settings.updateSettings(settings);
   function viewer(username: string) {
     const user = repo.identity.upsertUser({ username, provider: "local", providerUserId: username, isAdmin: false });

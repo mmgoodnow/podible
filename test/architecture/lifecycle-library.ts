@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { expect, spyOn } from "bun:test";
 import { join } from "node:path";
 import { mkdir, writeFile, readFile, copyFile } from "node:fs/promises";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -6,9 +6,10 @@ import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { fixture } from "../fixtures/pressure";
 import { rpcToken } from "../fixtures/rpc";
 import { calls, prepare, type Offering } from "./lifecycle-client";
-import { albumRegistration } from "../fixtures/album-family/lifecycle";
-import { createFixtureMovieServices } from "../fixtures/movie-services";
+import { albumRegistration, albumRequest } from "../fixtures/album-family/lifecycle";
+import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { assertAssemblyReplay } from "./lifecycle-assembly-replay";
+import * as openLibrary from "../../src/library/openlibrary";
 import { worker } from "./lifecycle-probes";
 
 export const book={title:"Low Tide",author:"Reed",openLibraryKey:"/works/OL42W"};
@@ -113,4 +114,16 @@ export async function scenario(f:Awaited<ReturnType<typeof fixture>>,name:string
     return replay;
   }
   return {tv,rpc,active,notices,count,present,run,tones,stream,download,save,sql,turns};
+}
+
+export async function requestAcrossFamilies(app:Awaited<ReturnType<typeof scenario>>) {
+  using lookup=spyOn(openLibrary,"resolveOpenLibraryCandidate").mockResolvedValue({...book,identifiers:{openlibrary:book.openLibraryKey},series:[]});
+  using metadata=spyOn(openLibrary,"fetchOpenLibraryMetadata").mockResolvedValue(null);
+  const [{book:volume},{request:film},{request:show}]=await Promise.all([
+    app.rpc("library.create",{openLibraryKey:book.openLibraryKey}),
+    app.rpc("movies.request",{tmdbId:fixtureMovie.tmdbId}),
+    app.rpc("tv.request",{tmdbId:70,seasonNumbers:[1]}),
+    app.rpc("items.request",albumRequest),
+  ]);
+  return {volume,film,show};
 }

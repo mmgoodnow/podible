@@ -25,7 +25,7 @@ test("exact submission shares a writer, not ownership, and retries do not add de
   using db = openDatabase(":memory:");
   const jobs = testStores(db).itemJobs;
   const first = jobs.request(1,"album",work);
-  expect(first.jobId).not.toBeNull();
+  expect(first.acquisitionId).not.toBeNull();
   expect(jobs.request(1,"album",{...work,items:[...work.items].reverse()})).toEqual(first);
   expect(() => jobs.request(1,"other",work)).toThrow("Unsupported or ambiguous media family");
   const conflicting = {...work,items:work.items.map(item=>({...item,format:"track"}))};
@@ -34,12 +34,12 @@ test("exact submission shares a writer, not ownership, and retries do not add de
   expect(() => jobs.change(first.requestId,2,"withdraw")).toThrow("Active request not found");
   const other = jobs.request(2,"album",work);
   expect(other.requestId).not.toBe(first.requestId);
-  expect(other.jobId).toBe(first.jobId);
+  expect(other.acquisitionId).toBe(first.acquisitionId);
   expect(db.query("SELECT count(*) FROM lifecycle_events WHERE event='requested'").values()).toEqual([[4]]);
   jobs.change(first.requestId,1,"withdraw");
   const again = jobs.request(1,"album",work);
   expect(again.requestId).not.toBe(first.requestId);
-  expect(again.jobId).toBe(first.jobId);
+  expect(again.acquisitionId).toBe(first.acquisitionId);
   expect(() => jobs.owned(first.requestId,1)).toThrow("Active request not found");
   expect(jobs.owned(other.requestId,2).itemIds).toEqual(["one","two"]);
 });
@@ -47,7 +47,7 @@ test("exact submission shares a writer, not ownership, and retries do not add de
 function snapshot(db:Database) {
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   return Object.fromEntries(["lifecycle_works","lifecycle_items","lifecycle_requests","lifecycle_request_items",
-    "lifecycle_events","lifecycle_acquisitions","jobs","tv_target_keys","tv_request_keys","lifecycle_tv_items"]
+    "lifecycle_events","lifecycle_acquisitions","operations","tv_target_keys","tv_request_keys","lifecycle_tv_items"]
     .map(table => [table,db.query("SELECT * FROM "+table).all()]));
 }
 
@@ -66,10 +66,10 @@ test("admission requires the authenticated owner and complete persisted membersh
   expect(snapshot(db)).toEqual(before);
 });
 
-test("failed job admission rolls back the new claim, events and reservation", () => {
+test("failed operation admission rolls back the new claim, events and reservation", () => {
   using db = openDatabase(":memory:");
   const jobs = testStores(db).itemJobs;
-  db.exec(`CREATE TRIGGER fail_writer BEFORE INSERT ON jobs WHEN NEW.type='item_lifecycle'
+  db.exec(`CREATE TRIGGER fail_writer BEFORE INSERT ON operations WHEN NEW.kind='acquisition'
     AND EXISTS(SELECT 1 FROM lifecycle_acquisitions) AND EXISTS(SELECT 1 FROM lifecycle_requests)
     BEGIN SELECT RAISE(ABORT,'writer rejected'); END`);
   const before = snapshot(db);

@@ -102,10 +102,19 @@ test("the same saved prospects choose a different release after policy reversal,
   expect(replay(reversed)).toMatchObject({ release: "B" });
   reversed.admissions[1].approval = "denied";
   expect(replay(reversed)).toMatchObject({ release: "A" });
+});
+
+test("reviewed backups can hand off only the unspent budget, never repeat the search", () => {
   const empty = files("declared");
   if (empty.kind !== "files-read") throw Error();
   const fallback = reply(declared(), { ...empty, value: { ...empty.value, bundles: [] } }, "get-file-list");
   expect(fallback.intents.at(-1)?.action).toMatchObject({ release: "B" });
+  expect(fallback.intents.filter(i => i.action.kind === "search")).toHaveLength(1);
+  const limited = initial();
+  limited.policy.maxInspections = 1;
+  const stopped = reply(declared(found(limited)), { ...empty, value: { ...empty.value, bundles: [] } });
+  expect(stopped.intents.filter(i => i.action.kind === "get-file-list")).toHaveLength(1);
+  expect(stopped.intents.filter(i => i.action.kind === "search")).toHaveLength(1);
 });
 
 test("an unknown add survives restart and reconciles once before poll, verification, batch activation and notification", () => {

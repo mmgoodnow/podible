@@ -249,7 +249,7 @@ test("A4.1 reject absent duplicate and mismatched family bindings before effects
   await expect(reader("items.request", {...album, family: "other"})).rejects.toThrow();
   expect(await operationDispatcher({...f.context, ...worker})()).toBe(false);
   expect(db.query("SELECT id FROM lifecycle_requests").values()).toEqual([]);
-  expect(db.query("SELECT id FROM jobs").values()).toEqual([]);
+  expect(db.query("SELECT id FROM operations").values()).toEqual([]);
   for (const probe of [lookup, search, recent]) expect(probe).not.toHaveBeenCalled();
   expect(registrations).toEqual([]);
   expect([...published]).toEqual([]);

@@ -55,7 +55,7 @@ test("S3 registered families share feed discovery", async () => {
     await app.drain();
     expect(repo.jobs.getJobStatus(replay.id)).toBe("succeeded");
     expect(captures()).toEqual(expected);
-    expect(db.query("SELECT id FROM jobs WHERE id > ?").values(replay.id)).toEqual([]);
+    expect(db.query("SELECT id FROM operations WHERE receipt > ?").values(replay.id)).toEqual([]);
     expect(disc.registrations).toEqual(["original"]);
   });
 }, 30_000);

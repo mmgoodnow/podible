@@ -1,6 +1,7 @@
+import { finishFixtureVideo } from "../fixtures/pressure";
 import { forMovieAdmission, forRecoveryService, forStateWrite } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
-import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
+import { storedTvAttempt } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, spyOn, test } from "bun:test";
@@ -37,6 +38,16 @@ const tv = { key: "tvdb:77", tvdbId: 77, tmdbId: null, title: "Owned TV", aliase
     runtimeMinutes: 30, numbering: [{ scheme: "tvdb:aired", season: 1, episode: number, absolute: null }] })),
 };
 
+function acquisitionIds(db: Database, kind: "movies" | "tv") {
+  return db.query<{ id: string }, [string]>(
+    "SELECT id FROM lifecycle_acquisitions WHERE id LIKE ? ORDER BY id"
+  ).all(kind === "movies" ? "movie:%" : "tv:%").map(row => row.id);
+}
+
+function pendingOperations(db: Database) {
+  return db.query("SELECT id FROM operations WHERE status IN ('ready','waiting','running') ORDER BY id").all();
+}
+
 async function fixture(distinctIds = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recovery-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
@@ -65,8 +76,8 @@ async function fixture(distinctIds = false) {
   const addVersion = async (kind: "movies" | "tv", selected = true, parts = 1, movieFacts: VideoFacts = facts) => {
     const request = kind === "movies" ? requestedMovie : requestedTv;
     const acquisition = kind === "movies"
-      ? admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial"), { status: "succeeded" }).acquisition
-      : admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!), { status: "succeeded" }).acquisition;
+      ? queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition
+      : storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!).acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, canonical = path.join(roots(kind).contentRoot, relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "verified fixture bytes");
     const file = { id, relativePath, sizeBytes: 22, probe: {} };
@@ -82,7 +93,7 @@ async function fixture(distinctIds = false) {
       : repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files.map(member => ({ ...member, episodeIds: requestedTv.episodeIds })));
     if (kind === "movies") {
       if (selected) publishFixtureMovie(repo.movies, request.targetId, versionId, repo.movies.target(request.targetId)!.revision);
-      repo.movies.finishAcquisition(acquisition.id);
+      finishFixtureVideo(repo, "movie", acquisition.id);
       if (selected) await reconcileMovieView(repo.movies, roots(kind));
     } else {
       if (selected) {
@@ -90,11 +101,11 @@ async function fixture(distinctIds = false) {
         repo.tv.stagePublication(request.targetId, versionId, revision); repo.tv.promotePublication(request.targetId, versionId, revision, {verified:requestedTv.episodeIds.map(id=>"tv:"+request.targetId+":"+id)});
         repo.tv.clearPublication(request.targetId, versionId);
       }
-      repo.tv.finishAcquisition(acquisition.id);
+      finishFixtureVideo(repo, "tv", acquisition.id);
       if (selected) await reconcileTvView(repo.tv, tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath));
     }
     const entry = selected ? (kind === "movies" ? movieViewEntries(repo.movies, roots(kind)) : tvViewEntries(repo.tv, roots(kind)))[0]! : null;
-    return { canonical, file, versionId, jobId: acquisition.job_id!, view: entry ? path.join(roots(kind).viewRoot, entry.relativePath) : null };
+    return { canonical, file, versionId, acquisitionId: (kind === "movies" ? "movie:" : "tv:") + acquisition.id, view: entry ? path.join(roots(kind).viewRoot, entry.relativePath) : null };
   };
   return { root, db, repo, inputs, service, settings, user, requestedMovie, requestedTv, keys, roots, preview, command, addVersion,
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
@@ -145,7 +156,7 @@ test("an unavailable TV mount with no Plex path keeps its catalog title without 
   expect(codes(resource!)).toContain("mount-unavailable");
   expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
   expect(f.service.recover(f.command(key, "queue-acquisition")).results[0]).toMatchObject({ status: "blocked", jobIds: [] });
-  expect(f.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(0);
+  expect(acquisitionIds(f.db, "tv")).toHaveLength(0);
   await expect(fs.stat(f.settings.tv.managedRoot)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
@@ -168,7 +179,7 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     try {
       expect(new RecoveryService(forRecoveryService(testStores(reopenedDb))).recover(command)).toEqual(result);
     } finally { reopenedDb.close(); }
-    expect(f.repo.jobs.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire").map(job => job.id)).toEqual([version.jobId]);
+    expect(acquisitionIds(f.db, kind)).toEqual([version.acquisitionId]);
     expect(f.preview(key).action).toBe("none");
   });
 
@@ -183,7 +194,7 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     await fs.writeFile(marker, JSON.stringify({ id: randomUUID() }));
     expect(codes(f.preview(key))).toContain("mount-unavailable");
     expect(f.service.recover(f.command(key, "queue-acquisition")).results[0]!.status).toBe("blocked");
-    expect(f.repo.jobs.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire")).toHaveLength(0);
+    expect(acquisitionIds(f.db, kind)).toHaveLength(0);
   });
 
   for (const status of ["staged","active","incomplete"]) test(`${kind}: album publication blocks single-catalog loss recovery (${status})`, async () => {
@@ -229,10 +240,10 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
       expect(() => f.repo.movies.selectVersion(f.requestedMovie.targetId, version.versionId, 2, {verified:["movie:"+f.requestedMovie.targetId]})).toThrow("confirmed missing");
       expect(() => f.repo.movies.stagePublication(f.requestedMovie.targetId, version.versionId)).toThrow("confirmed missing");
     }
-    const replacements = f.repo.jobs.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire")
-      .filter(job => job.id !== version.jobId);
+    const replacements = acquisitionIds(f.db, kind)
+      .filter(id => id !== version.acquisitionId);
     expect(replacements).toHaveLength(1);
-    expect(result.results[0]!.jobIds).toContain(replacements[0]!.id);
+    expect(result.results[0]!.acquisitionIds).toEqual(replacements);
     expect(f.repo.retention.get(key)).toMatchObject({ desiredPresence: "present", actualPresence: "missing" });
     expect(f.db.query("SELECT file_id FROM media_content_losses").all()).toEqual([{ file_id: version.file.id }]);
     expect(kind === "movies" ? f.repo.movies.version(version.versionId) : f.repo.tv.version(version.versionId)).not.toBeNull();
@@ -272,12 +283,12 @@ test("supported unselected movie/TV recovery atomically queues existing acquisit
   expect(result.results.map((row) => row.status)).toEqual(["queued", "queued"]);
   expect(f.repo.movies.acquisitions(f.requestedMovie.targetId)).toHaveLength(1);
   expect(f.repo.tv.acquisitions(f.requestedTv.targetId)[0]).toMatchObject({ request_id: f.requestedTv.requestId, reason: "recovery" });
-  expect(f.repo.jobs.pendingJobs()).toHaveLength(2);
-  expect(f.repo.jobs.pendingJobs()).toHaveLength(2);
+  expect(pendingOperations(f.db)).toHaveLength(2);
+  expect(result.results.flatMap(row => row.acquisitionIds)).toEqual([...acquisitionIds(f.db, "movies"), ...acquisitionIds(f.db, "tv")]);
   expect([f.repo.movies.requestById(f.requestedMovie.requestId), f.repo.tv.requestById(f.requestedTv.requestId)]).toEqual(requests);
   expect(f.keys.map((key) => f.repo.retention.get(key))).toEqual(intents);
   expect(f.service.recover(command)).toEqual(result);
-  expect(f.repo.jobs.pendingJobs()).toHaveLength(2);
+  expect(pendingOperations(f.db)).toHaveLength(2);
   expect(codes(f.preview(f.keys[0]!))).toContain("active-acquisition");
   expect(codes(f.preview(f.keys[1]!))).toContain("active-acquisition");
   const conflict = { ...command, targets: command.targets.slice(0, 1) };
@@ -293,12 +304,12 @@ test("a mixed confirmed-loss batch can be read back and resumed after a partial 
     .toEqual([["missing", "queue-acquisition"], ["missing", "queue-acquisition"]]);
   const command = { operationId: randomUUID(), targets: resources.map(({ key, revision }) =>
     ({ key, expectedRevision: revision, action: "queue-acquisition" as const })) };
-  f.db.exec(`CREATE TRIGGER fail_second_recovery BEFORE INSERT ON job_executions
-    WHEN EXISTS (SELECT 1 FROM jobs WHERE id=NEW.job_id AND type='tv_reconcile')
+  f.db.exec(`CREATE TRIGGER fail_second_recovery BEFORE INSERT ON operations
+    WHEN NEW.kind='tv_reconcile'
     BEGIN SELECT RAISE(ABORT,'second target outbox failure'); END`);
   expect(() => f.service.recover(command)).toThrow("second target outbox failure");
   expect(f.db.query("SELECT file_id FROM media_content_losses").all()).toEqual([{ file_id: lostMovie.file.id }]);
-  expect(f.repo.jobs.pendingJobs()).toHaveLength(2);
+  expect(pendingOperations(f.db)).toHaveLength(2);
   expect(f.repo.tv.activeEpisodes(f.requestedTv.targetId)).toHaveLength(2);
   f.db.exec("DROP TRIGGER fail_second_recovery");
 
@@ -321,12 +332,12 @@ test("a mixed confirmed-loss batch can be read back and resumed after a partial 
     const resumed = service.recover(recorded.command);
     expect(resumed.results.map(result => result.status)).toEqual(["queued", "queued"]);
     expect(resumed.results[0]).toEqual(recorded.receipts[0]);
-    expect(repo.jobs.pendingJobs()).toHaveLength(4);
+    expect(pendingOperations(repo.db)).toHaveLength(4);
     expect(reopened.query("SELECT file_id FROM media_content_losses ORDER BY namespace").all())
       .toEqual([{ file_id: lostMovie.file.id }, { file_id: lostTv.file.id }]);
     expect(service.operation({})).toEqual({ status: "recorded", command, receipts: resumed.results });
     expect(service.recover(recorded.command)).toEqual(resumed);
-    expect(repo.jobs.pendingJobs()).toHaveLength(4);
+    expect(pendingOperations(repo.db)).toHaveLength(4);
   } finally { read.mockRestore(); }
 });
 
@@ -370,7 +381,7 @@ test("digest-only recovery bindings fail closed even for the original exact comm
   expect(() => service.recover(command)).toThrow("Invalid stored recovery targets");
   expect(() => repo.jobs.transaction(() => repo.recoveryCommands.bind(command))).toThrow("Invalid stored recovery targets");
   expect(db.query("SELECT total_changes() AS n").get()).toEqual(before);
-  expect(repo.jobs.pendingJobs()).toHaveLength(0);
+  expect(pendingOperations(repo.db)).toHaveLength(0);
 });
 
 test.each([
@@ -386,21 +397,21 @@ test.each([
   expect(() => f.service.operation({operationId:command.operationId})).toThrow(error);
   expect(() => f.service.recover(command)).toThrow(error);
   expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
-  expect(f.repo.jobs.pendingJobs()).toHaveLength(0);
+  expect(pendingOperations(f.db)).toHaveLength(0);
 });
 
-test("outbox failure rolls back acquisition, job, and success receipt; exact operation retry remains usable", async () => {
+test("outbox failure rolls back acquisition, operation, and success receipt; exact operation retry remains usable", async () => {
   await using f = await fixture();
   const command = f.command(f.keys[0]!, "queue-acquisition");
-  f.db.exec("CREATE TRIGGER reject_recovery_command BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'injected outbox outage'); END");
+  f.db.exec("CREATE TRIGGER reject_recovery_command BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT,'injected outbox outage'); END");
   expect(() => f.service.recover(command)).toThrow("injected outbox outage");
   expect(f.repo.movies.acquisitions(f.requestedMovie.targetId)).toHaveLength(0);
-  expect(f.repo.jobs.listJobsByType("movie_acquire")).toHaveLength(0);
-  expect(f.repo.jobs.pendingJobs()).toHaveLength(0);
+  expect(acquisitionIds(f.db, "movies")).toHaveLength(0);
+  expect(pendingOperations(f.db)).toHaveLength(0);
   expect(f.service.operation({})).toEqual({ status: "recorded", command, receipts: [] });
   f.db.exec("DROP TRIGGER reject_recovery_command");
   expect(f.service.recover(command).results[0]!.status).toBe("queued");
-  expect(f.repo.jobs.pendingJobs()).toHaveLength(1);
+  expect(pendingOperations(f.db)).toHaveLength(1);
 });
 
 for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
@@ -410,15 +421,15 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     await fs.unlink(version.canonical);
     const selection = kind === "movies" ? f.repo.movies.target(f.requestedMovie.targetId) : f.repo.tv.activeEpisodes(f.requestedTv.targetId);
     const intent = f.repo.retention.get(key), command = f.command(key, "queue-acquisition");
-    f.db.exec("CREATE TRIGGER reject_loss_outbox BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'loss outbox unavailable'); END");
+    f.db.exec("CREATE TRIGGER reject_loss_outbox BEFORE INSERT ON operations BEGIN SELECT RAISE(ABORT,'loss outbox unavailable'); END");
     expect(() => f.service.recover(command)).toThrow("loss outbox unavailable");
     expect(kind === "movies" ? f.repo.movies.target(f.requestedMovie.targetId) : f.repo.tv.activeEpisodes(f.requestedTv.targetId)).toEqual(selection);
     expect(f.repo.retention.get(key)).toEqual(intent);
     expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
-    expect(f.repo.jobs.pendingJobs()).toHaveLength(0);
+    expect(pendingOperations(f.db)).toHaveLength(0);
     f.db.exec("DROP TRIGGER reject_loss_outbox");
     expect(f.service.recover(command).results[0]!.status).toBe("queued");
-    expect(f.repo.jobs.pendingJobs()).toHaveLength(2);
+    expect(pendingOperations(f.db)).toHaveLength(2);
   });
 }
 
@@ -515,7 +526,7 @@ test("loss shared by another selected target blocks single-target invalidation",
     expect(f.service.recover(f.command(reused, action)).results[0]!.status).toBe("blocked");
   expect(f.repo.movies.target(other.targetId)!.active_version_id).toBe(version.versionId);
   expect(f.repo.movies.target(owner.id)!.active_version_id).toBe(replacement.versionId);
-  expect(f.repo.jobs.listJobsByType("movie_acquire").map(job => job.id).sort()).toEqual([version.jobId, replacement.jobId].sort());
+  expect(acquisitionIds(f.db, "movies").sort()).toEqual([version.acquisitionId, replacement.acquisitionId].sort());
   expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
 });
 
@@ -545,7 +556,7 @@ test("revision fences reject changed policy, canonical bytes, withdrawal and int
   const another = f.command(f.keys[1]!, "queue-acquisition");
   f.repo.tv.withdrawRequest(f.requestedTv.requestId);
   expect(codes(f.service.recover(another).results[0]!)).toContain("stale-revision");
-  expect(f.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(0);
+  expect(acquisitionIds(f.db, "tv")).toHaveLength(0);
 });
 
 test("foreign view paths and symlinked canonical ancestors are blocked without deleting/replacing anything", async () => {
@@ -681,7 +692,7 @@ test("S5 recovery remains usable beyond 256 commands", async () => {
   expect(await fs.realpath(movie.view!)).toBe(movie.canonical);
   expect(await rpc.operation({})).toEqual({ status: "recorded", command, receipts: result.results });
   expect(await rpc.recover(first)).toEqual(queued);
-  expect(f.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(1);
+  expect(acquisitionIds(f.db, "tv")).toHaveLength(1);
 }, 30000);
 
 test("S5 historical replay cannot repeat a repair", async () => {
@@ -742,7 +753,7 @@ test("mutation file limits block before holding a writer for a large selected mo
   expect(f.preview(key).canonical.files).toHaveLength(21);
   expect(codes(f.preview(key))).toContain("mutation-limit");
   expect(f.service.recover(f.command(key, "repair-view")).results[0]!.status).toBe("blocked");
-  expect(f.repo.jobs.listJobsByType("movie_acquire").map(job => job.id)).toEqual([selected.jobId]);
+  expect(acquisitionIds(f.db, "movies")).toEqual([selected.acquisitionId]);
 });
 
 test("evidence changing during preview cannot be blessed by the final fresh fence", async () => {

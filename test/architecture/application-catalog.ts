@@ -115,7 +115,7 @@ export async function denyUnavailable() {
     const ordinary = createPodibleFetchHandler(db, Date.now());
     const state = () => ({
       requests: db.query("SELECT * FROM lifecycle_demands ORDER BY item_id,id").values(),
-      jobs: db.query("SELECT id,type,payload_json FROM jobs ORDER BY id").values(), upgrade: f.app.operation(jobId),
+      operations: db.query("SELECT id,kind,input_json FROM operations ORDER BY id").values(), upgrade: f.app.operation(jobId),
       publications: db.query("SELECT * FROM lifecycle_publications ORDER BY item_id").values(),
     });
     const before = state();

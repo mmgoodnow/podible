@@ -9,11 +9,11 @@ type Library = Parameters<Parameters<typeof withLibrary>[0]>[0];
 
 function queued({f:{db}}:Library) {
   const rows = db.query<{id:string; work:string; family:string},[]>(`
-    SELECT DISTINCT e.run_id AS id,w.id AS work,w.family
-    FROM job_executions e JOIN jobs j ON j.id=e.job_id
-    JOIN lifecycle_acquisition_items m ON m.acquisition_id=j.acquisition_id
+    SELECT DISTINCT o.id,w.id AS work,w.family
+    FROM operations o
+    JOIN lifecycle_acquisition_items m ON o.id='acquisition:'||m.acquisition_id AND o.kind='acquisition'
     JOIN lifecycle_items i ON i.id=m.item_id JOIN lifecycle_works w ON w.id=i.work_id
-    ORDER BY e.job_id`).all();
+    ORDER BY o.receipt`).all();
   expect(rows).toHaveLength(5);
   return rows;
 }

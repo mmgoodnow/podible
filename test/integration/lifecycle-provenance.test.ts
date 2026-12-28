@@ -4,16 +4,18 @@ import { copyFileSync, readFileSync } from "node:fs";
 import { mkdtempDisposable } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { archivedWorker, bridge } from "../fixtures/application";
+import { archivedWorker } from "../fixtures/application";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
+import { enqueueReuse } from "../../src/runtime/persistence/engine-reuse";
+import { seedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { readTvRetentionInventory } from "../../src/media/tv-retention-query";
 import { testStores } from "../fixtures/stores";
 import { reusableTvSources } from "../../src/tv/source-reuse";
-import { storedTvAttempt, seedJob, admittedJob } from "../fixtures/jobs";
+import { finishFixtureVideo } from "../fixtures/pressure";
+import { storedTvAttempt } from "../fixtures/jobs";
 
 function pack(db: Database) {
   const repo = testStores(db);
@@ -43,7 +45,7 @@ function pack(db: Database) {
 
   function adopt(index: number, offerKey: string, evidence: object = {}) {
     const file = files[index]!;
-    const { acquisition } = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: file.episodeIds }).primary!), { status: "succeeded" });
+    const { acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: file.episodeIds }).primary!);
     const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
     const source = { ref, location, offerKey, manifest, title: "Pack", provider: "fixture", ...evidence };
     const versionId = repo.tv.recordVersion(acquisition.id, {
@@ -54,7 +56,7 @@ function pack(db: Database) {
     repo.tv.stagePublication(targetId, versionId, revision);
     repo.tv.promotePublication(targetId, versionId, revision, {verified:file.episodeIds.map(id=>"tv:"+targetId+":"+id)});
     repo.tv.clearPublication(targetId, versionId);
-    repo.tv.finishAcquisition(acquisition.id);
+    finishFixtureVideo(repo, "tv", acquisition.id);
     return { versionId, torrentId, acquisitionId: acquisition.id };
   }
 
@@ -62,13 +64,11 @@ function pack(db: Database) {
     const scope = { media: "tv" as const, targetId };
     const operationId = crypto.randomUUID();
     const command = crossSeedCommandSchema.parse({ scope, operationId, releaseId: 1 });
-    const job = seedJob(repo.jobs, { type: "torrent_reuse", payload: { operationId }, status: "succeeded" });
-    const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at };
-    repo.crossSeed.saveReceipt(receipt);
+    const receipt = enqueueReuse(db, { command, commandHash: seedCommandHash(command), createdAt: new Date().toISOString() });
     const record = repo.reuse.reserveReuseTorrent({ ...ref, nativeId: "b".repeat(40) },
       { rootId: "tv", relativePath: crypto.randomUUID() }, "mirror", scope, operationId);
     repo.crossSeed.recordOutcome(receipt,
-      { kind: "seeding", reason: "Fixture mirror", torrentId: record.id, at: job.created_at }, [sourceId]);
+      { kind: "seeding", reason: "Fixture mirror", torrentId: record.id, at: receipt.createdAt }, [sourceId]);
     return record.id;
   }
 
@@ -117,16 +117,19 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
   await using temp = await mkdtempDisposable(path.join(os.tmpdir(),"pack-"));
   const file = path.join(temp.path,"pack.sqlite");
   const {f,first,late,mirror} = (() => {
-    const cwd = archivedWorker(38);
-    // Use the frozen worker's own pack builder and client receipt format.
-    const source = readFileSync(path.join(cwd,"test/integration/lifecycle-provenance.test.ts"),"utf8");
+    const cwd = archivedWorker(61);
+    // Build this same pack twice, with different offer aliases, using the
+    // preceding installation's own stores and acquisition dispatcher.
+    const source = readFileSync(import.meta.path,"utf8");
     const builder = source.slice(source.indexOf("function pack("),source.indexOf("\ntest("));
     const script = `
       import { openDatabase } from "./src/db";
-      import { BooksRepo } from "./src/repo";
-      import { seedJob } from "./test/fixtures/jobs";
+      import { testStores } from "./test/fixtures/stores";
+      import { storedTvAttempt } from "./test/fixtures/jobs";
+      import { finishFixtureVideo } from "./test/fixtures/pressure";
+      import { enqueueReuse } from "./src/runtime/persistence/engine-reuse";
       import { defaultVideoQualityPolicy } from "@podible/video/quality";
-      import { crossSeedCommandHash, crossSeedCommandSchema } from "./src/media/cross-seed-state";
+      import { seedCommandHash, crossSeedCommandSchema } from "./src/media/cross-seed-state";
       import { strict as assert } from "node:assert";
       ${builder}
       using db = openDatabase("pack.sqlite");
@@ -142,7 +145,6 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
     copyFileSync(path.join(cwd,"pack.sqlite"),file);
     return facts;
   })();
-  bridge(file);
   using db = openDatabase(file);
   const repo = testStores(db);
   expect(db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values()).toEqual([[late,"torrent:" + mirror]]);

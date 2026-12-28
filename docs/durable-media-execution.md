@@ -112,14 +112,19 @@ execution. Prepared, unpublished hardlinks may remain after a cancelled import.
 
 ## Acceptance
 
-`bun test test/integration/media-execution-crash.test.ts` starts actual child
-processes against file-backed SQLite, real application handlers and imports,
-a fake model, and local indexer/rTorrent services. It kills/restarts after
-search, selection, a partial multipart snatch, rTorrent success before the
-checkpoint, import handoff, and asset commit before the checkpoint. It also
-freezes a worker, allows another process to reclaim the lease, and resumes the
-stale process before publication. Assertions cover search counts, external
-loads, ordered manifestations, unique assets, cancellation and job status.
+Run the current recovery checks from the repository root.
+
+```sh
+bun test test/architecture/journeys.test.ts -t 'recover a lost add|cross-seed exact published files'
+bun test test/acceptance/admission.test.ts
+```
+
+The journey tests kill and restart a worker against file-backed SQLite
+after the client accepts a transfer and before publication commits. They
+check that recovery publishes the requested files once and that a lost
+cross-seed reply leaves playback intact. The admission test uses a second
+SQLite connection to check lease ownership during a timed-out add and
+capacity while Plex verification waits.
 
 The HTTP end-to-end scenario runs against the durable worker, checking
 downloadable EPUBs, audio range/stream URLs, feeds, and reconciliation. No

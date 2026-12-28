@@ -1,5 +1,6 @@
+import { finishFixtureVideo } from "../fixtures/pressure";
 import { forReusableTvSources } from "../fixtures/inputs";
-import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
+import { storedTvAttempt } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { randomUUID, createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -23,7 +24,7 @@ async function fixture() {
     episodes: [1, 2].map((episode) => ({ key: `tvdb:${episode}`, title: `Episode ${episode}`, airDate: "2020-01-01", runtimeMinutes: 24,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode, absolute: episode }] })),
   }, defaultVideoQualityPolicy, ["tvdb:1", "tvdb:2"]);
-  const acquisition = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!), { maxAttempts: 1 }).acquisition;
+  const acquisition = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!).acquisition;
   const metainfo = new Uint8Array(bencode.encode({ announce: "https://tracker.invalid/private-passkey",
     info: { name: "season", files: [1, 2].map((episode) => ({ length: 1, path: [`episode-${episode}.mkv`] })),
       "piece length": 16384, pieces: createHash("sha1").update("ab").digest() } }));
@@ -72,7 +73,7 @@ test.each([true, false])("TV file defects respect exact origins and deny ambiguo
     const failed = f.bind("a".repeat(40), "failed");
     const actual = f.repo.tv.downloads(f.request.targetId).find(row => row.native_id === f.source.ref.nativeId)!;
     const version = f.record(withSource);
-    f.repo.tv.finishAcquisition(f.acquisition.id);
+    finishFixtureVideo(f.repo, "tv", f.acquisition.id);
     const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
     const report = (sourceTorrentId: number) => f.repo.releaseHealth.recordConfirmedNuke(
       { reportId: randomUUID(), sourceTorrentId, reason: "Confirmed bad pack" }, admin.id);
@@ -98,7 +99,7 @@ test("reusable TV source provenance never chooses failed sibling torrent binding
     f.bind("a".repeat(40), "failed-import");
     f.bind("b".repeat(40), "stalled-download");
     f.record(true);
-    f.repo.tv.finishAcquisition(f.acquisition.id);
+    finishFixtureVideo(f.repo, "tv", f.acquisition.id);
     const result = await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [f.request.episodeIds[1]!]);
     const sources = result.sources.map((item) => item.source);
     expect(sources.map((source) => source.ref.nativeId)).toEqual([f.source.ref.nativeId]);
@@ -114,7 +115,7 @@ test("fully accounted sources are skipped, but missing previously mapped episode
   const f = await fixture();
   try {
     f.record(true, [0, 1]);
-    f.repo.tv.finishAcquisition(f.acquisition.id);
+    finishFixtureVideo(f.repo, "tv", f.acquisition.id);
     expect(await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [])).toEqual({ sources: [], consumed: 1 });
     const repair = await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [f.request.episodeIds[1]!]);
     expect(repair.sources).toHaveLength(1);

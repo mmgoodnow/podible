@@ -27,7 +27,7 @@ export async function dispatchUntil(f: Host, services: Partial<WorkerHost>, done
     f.db.run("UPDATE operations SET due_ms=0 WHERE status IN ('ready','waiting')");
     if (!await tick()) break;
   }
-  if (!done()) throw Error(JSON.stringify(f.db.query("SELECT * FROM jobs").all()));
+  if (!done()) throw Error(JSON.stringify(f.db.query("SELECT id, kind, status, stage, failure FROM operations").all()));
 }
 
 export async function prepareUpgrade(f: Host, family: Family, interruptPublication = true) {
@@ -41,9 +41,9 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       const services = { itemServices:disc.services };
       const ctx = () => rpcContext(repo, token, services);
       const request = await ctx().execute(itemsRouter.routes.request, album);
-      await finish(services, request.jobId!);
+      await finish(services, repo.jobs.acquisitionReceipt(request.acquisitionId!));
       const upgrade = await ctx().execute(itemsRouter.routes.upgrade, { requestId:request.requestId });
-      return { services, records:disc.records, requestId:request.requestId, job:upgrade.jobId!, items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
+      return { services, records:disc.records, requestId:request.requestId, job:repo.jobs.acquisitionReceipt(upgrade.acquisitionId!), items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
         replacement:itemIds.map(() => Buffer.alloc(disc.disc("remaster").sizeBytes,"remaster")) };
     }
     case "movie": {
@@ -52,10 +52,10 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       const ctx = () => rpcContext(repo, token, services);
       movie.addOffer("original", 1280);
       const { request } = await ctx().execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
-      await finish(services, request.job!.id);
+      await finish(services, repo.jobs.acquisitionReceipt("movie:"+request.acquisition!.id));
       const nativeId = movie.addOffer("replacement", 1920).infoHash!;
       const upgrade = await ctx().execute(movieRequestsRouter.routes.checkUpgrade, { requestId:request.id });
-      return { services, job:upgrade.request.job!.id, items:["movie:" + request.targetId], nativeId, root:f.contentRoot,
+      return { services, job:repo.jobs.acquisitionReceipt("movie:"+upgrade.request.acquisition!.id), items:["movie:" + request.targetId], nativeId, root:f.contentRoot,
         replacement:[Buffer.from("synthetic movie bytes replacement")] };
     }
     case "TV pack": {
@@ -74,7 +74,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
         tv.clearOffers();
         tv.addPack("single-" + i, [ep.key], { bytes:[bytes[i]!] });
         const work = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: [request.episodeIds[i]!] }).primary!);
-        await finish(services, work.acquisition.job_id!);
+        await finish(services, repo.jobs.acquisitionReceipt("tv:"+work.acquisition.id));
       }
       repo.settings.setJsonState(TV_SEASON_PACK_PROMOTION_PILOT, [request.targetId]);
       tv.services.seasonCatalog = { resolve:async () => structuredClone(entry) };
@@ -98,7 +98,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       const releaseIds = repo.releaseInbox.ingest("season", [offer], now);
       await finish(services, repo.jobs.schedule({ type:"tv_feed_match", payload:{ releaseIds } }).id);
       const upgrade = repo.tv.acquisitions(request.targetId).find(a => a.reason === "upgrade")!;
-      return { services, job:upgrade.job_id!, items:request.episodeIds.map(id => "tv:" + request.targetId + ":" + id),
+      return { services, job:repo.jobs.acquisitionReceipt("tv:"+upgrade.id), items:request.episodeIds.map(id => "tv:" + request.targetId + ":" + id),
         nativeId:pack.infoHash!, root:join(root,"objects"), replacement };
     }
     case "book": {
@@ -128,8 +128,9 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
         improvement:"better", reason:"Same text with illustrations" };
       const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
         modelProvider:model([selection,inspect,selection,better,inspect,...(interruptPublication ? [inspect] : []),better]).provider };
-      const enqueue = (index:number) => repo.jobs.schedule({ type:"acquire", bookId, payload:{ bookId,
-        media:["ebook"], feedCandidateIds:releases[index]!.ids, considerUpgrade:index === 1 } }).id;
+      const enqueue = (index:number) => repo.jobs.schedule({
+        type:"book_feed_match", payload:{releaseIds:releases[index]!.ids},
+      }).id;
       const first = enqueue(0);
       await dispatchUntil(f, services, () => repo.jobs.getJobStatus(first) === "succeeded" && !!repo.assets.editions(bookId).ebook);
       return { services, job:enqueue(1), items:["ebook:" + bookId], nativeId:releases[1]!.infoHash,

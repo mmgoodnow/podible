@@ -95,7 +95,7 @@ test("automatic alternatives stop at three across restart while manual selection
         await expect(tick()).rejects.toThrow("interrupted after ranking");
         using db=openDatabase(join(s.root,"app.sqlite"));
         const repo=testStores(db);
-        db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.jobs.getJobExecution(row.job_id!)!.run_id]);
+        db.run("UPDATE operations SET due_ms=0 WHERE id=?",["acquisition:movie:"+row.id]);
         await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings()})();
       }
       expect(fetched).toEqual(fixed?["alpha"]:["alpha","bravo","bravo","gamma"]);

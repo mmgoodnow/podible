@@ -1,12 +1,15 @@
 import { reportImportIssue } from "../../src/application/library";
-import { forTorrentCache } from "../fixtures/inputs";
+import { fixture as libraryFixture } from "../fixtures/pressure";
+import { scenario } from "../architecture/lifecycle-library";
+import { external } from "../architecture/lifecycle-client";
+import { managedClient } from "../../src/media/managed-transmission";
 import { rpcContext } from "../fixtures/rpc";
-import { setJob, seedJob } from "../fixtures/jobs";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
+import { AttemptStore } from "@podible/lifecycle/store";
+import { readBookSelection } from "../../src/media/book-selection";
 import { model } from "../fixtures/model";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { storedBookTorrent } from "../fixtures/book-transfer";
-import { manualSnatch } from "../fixtures/snatch";
-import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { mkdir, mkdtempDisposable, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -141,24 +144,21 @@ describe("json-rpc handler", () => {
         rejectedUrls: ["https://example.com/bad.torrent"],
       },
     });
-    expect(acquire.result.jobId).toBeGreaterThan(0);
+    expect(acquire.result.acquisitionId).toMatch(/^discovery:/);
     expect(acquire.result.media).toEqual(["audio"]);
     expect(acquire.result.forceAgent).toBe(true);
     expect(acquire.result.priorFailure).toBe(true);
     expect(acquire.result.rejectedUrls).toEqual(["https://example.com/bad.torrent"]);
     expect(acquire.result.rejectedGuids).toEqual([]);
     expect(acquire.result.rejectedInfoHashes).toEqual([]);
-    const acquireJob = repo.jobs.getJob(acquire.result.jobId);
-    expect(acquireJob?.type).toBe("acquire");
-    expect(acquireJob?.book_id).toBe(book.id);
-    expect(JSON.parse(acquireJob?.payload_json ?? "{}").media).toEqual(["audio"]);
-    expect(JSON.parse(acquireJob?.payload_json ?? "{}").forceAgent).toBe(true);
-    expect(JSON.parse(acquireJob?.payload_json ?? "{}").priorFailure).toBe(true);
-    expect(JSON.parse(acquireJob?.payload_json ?? "{}").rejectedUrls).toEqual(["https://example.com/bad.torrent"]);
-    expect(JSON.parse(acquireJob?.payload_json ?? "{}").rejectedGuids).toEqual([]);
-    expect(JSON.parse(acquireJob?.payload_json ?? "{}").rejectedInfoHashes).toEqual([]);
+    expect(repo.operations.get("acquisition:" + acquire.result.acquisitionId)).toMatchObject({
+      kind:"acquisition",status:"ready",stage:"run",
+    });
+    expect(repo.jobs.bookReservations(book.id,["audio"])).toMatchObject([
+      {acquisition:acquire.result.acquisitionId,items:["audio"]},
+    ]);
 
-    const queued = repo.jobs.schedule({ type: "full_library_refresh" });
+    repo.jobs.schedule({ type: "full_library_refresh" });
     const chapter = repo.jobs.schedule({ type: "chapter_analysis", bookId: book.id, payload: { assetId: 1, ebookAssetId: 2 } });
     const jobs = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -349,7 +349,7 @@ describe("json-rpc handler", () => {
     db.close();
   });
 
-  test("library.inProgress includes error books when active recovery jobs exist", async () => {
+  test("library.inProgress includes error books only while a recovery acquisition is active", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
     const repo = testStores(db);
@@ -386,11 +386,8 @@ describe("json-rpc handler", () => {
     });
     expect(result.result.items).toEqual([]);
 
-    const recoveryJob = repo.jobs.schedule({
-      type: "acquire",
-      bookId: book.id,
-      payload: { bookId: book.id, media: ["audio"] },
-    });
+    const {id} = repo.jobs.admit({kind:"book",bookId:book.id,formats:["audio"],reason:"recovery"}).primary!.acquisition;
+
 
     result = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -402,12 +399,11 @@ describe("json-rpc handler", () => {
     expect(result.result.items[0].id).toBe(book.id);
     expect(result.result.items[0].status).toBe("error");
 
-    // This unit test supplies the journal projection; real engine transitions
-    // are covered by job-api-authority.test.ts.
-    setJob(repo.jobs, recoveryJob.id, {
-        status: "succeeded" as const, error: null, attempt_count: 1,
-        next_run_at: null, updated_at: recoveryJob.updated_at,
-      });
+    const claim = repo.operations.claimIndependent(acquisitionWork, "acquisition:" + id)!;
+    repo.operations.advance(claim, () => {
+      new AttemptStore(db).finish(id, new Date().toISOString());
+      return {to:"done"};
+    });
 
     result = await callRpc(repo, {
       jsonrpc: "2.0",
@@ -471,7 +467,7 @@ describe("json-rpc handler", () => {
       ],
     });
     const audioManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
-    const audioAsset = repo.assets.addAsset({
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -509,7 +505,7 @@ describe("json-rpc handler", () => {
       algorithmVersion: "test",
       fingerprint: "tfp",
     });
-    repo.jobs.schedule({ type: "acquire", bookId: book.id });
+    repo.jobs.admit({kind:"book",bookId:book.id,formats:["audio"]});
     repo.settings.setJsonState("probe_cache_v1", [{ file: assetPath, mtimeMs: 123, data: null, error: "boom" }]);
 
     const callers = (["admin", "user", "none"] as const).map((role) => {
@@ -574,7 +570,7 @@ describe("json-rpc handler", () => {
       await until("succeeded");
       expect(lookup).toHaveBeenCalledTimes(2);
 
-      const queued = repo.jobs.schedule({ type: "acquire", status: "queued" });
+      const queued = repo.jobs.schedule({ type: "metadata_hydration" });
       const notRetryable = await callRpc(repo, {
         jsonrpc: "2.0",
         id: 2,
@@ -741,7 +737,7 @@ describe("json-rpc handler", () => {
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const preferred = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Standard", preferredScore: 100 });
     const alternate = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
-    const preferredAsset = repo.assets.addAsset({
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -751,7 +747,7 @@ describe("json-rpc handler", () => {
       sequenceInManifestation: 0,
       files: [{ path: "/tmp/preferred.m4b", size: 100, start: 0, end: 99, durationMs: 1000 }],
     });
-    const alternateAsset = repo.assets.addAsset({
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -1030,7 +1026,7 @@ describe("json-rpc handler", () => {
     db.close();
   });
 
-  test("library.createManifestationFromSearch snatches selected indexes into a new manifestation", async () => {
+  test("library.createManifestationFromSearch reserves the exact selected release without doing I/O during admission", async () => {
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "book-rpc-")));
     const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"));
     const torrentBytes = makeTorrentBytes("dune-audio");
@@ -1083,31 +1079,19 @@ describe("json-rpc handler", () => {
       "user", client
     );
 
-    expect(created.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
-    expect(repo.jobs.getJob(created.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+    expect(created.result).toEqual({ acquisitionId: expect.any(String), idempotent: false, parts: 1 });
+    const owner = created.result.acquisitionId;
+    expect(repo.operations.get("acquisition:"+owner)).toMatchObject({ kind: "acquisition", status: "ready" });
     expect(client.adds).toEqual([]);
     expect(client.resumes).toEqual([]);
-    const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), bookTorrentClient: client,
-      downloadNetworkAvailable: async () => true });
-    for (let turn = 0; turn < 10 && !client.adds.length; turn++) {
-      expect(await tick()).toBe(true);
-    }
-    const manifestations = repo.assets.listManifestationsByBook(book.id);
-    expect(manifestations).toHaveLength(1);
-    const manifestation = manifestations[0]!;
-    expect(manifestation.id).toBeGreaterThan(0);
-    expect(manifestation.book_id).toBe(book.id);
-    expect(manifestation.kind).toBe("audio");
-    expect(manifestation.selection_note).toContain("Manual selection from library release search");
-    const releases = repo.bookReleases.forBook(book.id);
-    expect(releases).toHaveLength(1);
-    expect(client.adds).toEqual([releases[0]!.info_hash]);
-    const writers = repo.jobs.listReleaseDownloadJobs(releases[0]!.id);
-    expect(writers).toHaveLength(1);
-    expect(writers[0]!.id).toBe(created.result.jobId);
-    expect(repo.jobs.acquisitionParts.source(writers[0]!,releases[0]!.id)).toMatchObject({
-      manifestationId: manifestation.id, sequenceInManifestation: 0,
-    });
+    const {id} = db.query<{id:string},[string]>(
+      "SELECT decision_json->>'$.fixedSelection' AS id FROM lifecycle_acquisitions WHERE id=?"
+    ).get(owner)!;
+    const plan = readBookSelection(repo,id,book.id,"audio");
+    expect(plan.selectionNote).toContain("Manual selection from library release search");
+    expect(plan.selection.parts.map(part=>part.title)).toEqual([search.result.results[0].title]);
+    expect(repo.assets.listManifestationsByBook(book.id)).toEqual([]);
+    expect(repo.bookReleases.forBook(book.id)).toEqual([]);
 
     torznab.stop();
     db.close();
@@ -1419,44 +1403,36 @@ describe("json-rpc handler", () => {
     db.close();
   });
 
-  async function audioDownload(repo: TestStores, bookId: number, client: MockBookTorrentClient) {
-    const part = { provider: "test", title: "Audio fixture", url: "https://example.com/audio.torrent" };
-    await getOrFetchCachedTorrentBytes(forTorrentCache(repo), part, {
-      fetchBytes: async () => bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)),
-    });
-    const result = await manualSnatch(repo, repo.settings.ensureSettings(), { ...part, bookId, mediaType: "audio" },
-      { bookTorrentClient: client });
-    Object.assign(client.records.get(result.release.info_hash)!.snapshot,
-      { state: "downloading", bytesDone: 500, downloadBytesPerSecond: 100 });
-    return result;
-  }
+  test("an acquisition with a half-downloaded audiobook reports live progress in the library and download detail", async () => {
+    await using f = await libraryFixture();
+    const app = await scenario(f, "rpc-book-progress");
+    const { id:bookId } = f.repo.catalog.createBook({ title:"Low Tide",author:"Reed",addedByUserId:f.user.id });
+    await app.present([{media:"audio",title:"Low Tide Reed M4B",path:"Low Tide Reed.m4b",file:"audio.m4b",incomplete:true}]);
+    const { acquisitionId } = await app.rpc("library.acquire", {bookId,media:["audio"]});
+    await app.run();
+    expect(app.count("accepted")).toBe(1);
+    using _providers = external(f.root,"finish");
+    const client = managedClient("books",path.join(f.settings.libraryRoot,".podible","downloads"));
+    const rpc = async (method:string,params:object) => {
+      const response = await callRpc(f.repo,{jsonrpc:"2.0",id:1,method,params},"admin",client);
+      expect(response.error).toBeUndefined();
+      return response.result;
+    };
+    const size = Bun.file(path.join(f.root,"audio.m4b")).size;
+    const bytesDone = Math.floor(size / 2);
+    const download = await rpc("downloads.get",{jobId:f.repo.jobs.acquisitionReceipt(acquisitionId)});
+    expect(download).toMatchObject({release_status:"downloading",downloadProgress:{bytesDone,sizeBytes:size}});
+    expect(download.downloadProgress.fraction).toBeCloseTo(0.5,3);
+    expect(download.downloadProgress.percent).toBeCloseTo(50,1);
+    expect(download.fullPseudoProgress).toBeCloseTo(55,1);
+    const {book} = await rpc("library.get",{bookId});
+    const {items} = await rpc("library.inProgress",{bookIds:[bookId]});
+    expect(book.audioStatus).toBe("downloading");
+    expect(book.fullPseudoProgress).toBeCloseTo(27.5,1);
+    expect(items).toMatchObject([{id:bookId,fullPseudoProgress:book.fullPseudoProgress}]);
+  }, 30_000);
 
-  test("downloads.get returns live progress while downloading", async () => {
-    await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
-    using db=new Database(":memory:");
-    initializeApplication(db);
-    const repo=testStores(db);
-    const libraryRoot=await realpath(root.path);
-    const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
-    repo.settings.updateSettings(defaultSettings({libraryRoot}));
-    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const { jobId } = await audioDownload(repo, book.id, client);
-
-    const result = await callRpc(repo, {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "downloads.get",
-      params: { jobId },
-    },"admin",client);
-    expect(result.result.release_status).toBe("downloading");
-    expect(result.result.downloadProgress.bytesDone).toBe(500);
-    expect(result.result.downloadProgress.sizeBytes).toBe(1000);
-    expect(result.result.downloadProgress.fraction).toBe(0.5);
-    expect(result.result.downloadProgress.percent).toBe(50);
-    expect(result.result.fullPseudoProgress).toBe(55);
-  });
-
-  test.each([false, true])("library.get and library.inProgress use live download fraction only with an owner (owned=%s)", async (owned) => {
+  test("library.get and library.inProgress exclude live download fractions without an owner", async () => {
     await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
     using db=new Database(":memory:");
     initializeApplication(db);
@@ -1465,9 +1441,7 @@ describe("json-rpc handler", () => {
     const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
     repo.settings.updateSettings(defaultSettings({libraryRoot}));
     const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
-    if (owned) {
-      await audioDownload(repo, book.id, client);
-    } else {
+    {
       const binding = await storedBookTorrent(repo, repo.settings.ensureSettings().libraryRoot, book.id,
         bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)), client);
       Object.assign(client.records.get(binding.info_hash)!.snapshot,
@@ -1512,7 +1486,7 @@ describe("json-rpc handler", () => {
     expect(baseline?.audioStatus).toBe("downloading");
     expect(baseline?.ebookStatus).toBe("imported");
     expect(baseline?.fullPseudoProgress).toBe(60);
-    const expectedProgress = owned ? 77.5 : 60;
+    const expectedProgress = 60;
 
     const getResult = await callRpc(repo, {
       jsonrpc: "2.0",

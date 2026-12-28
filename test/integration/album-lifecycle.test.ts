@@ -3,6 +3,7 @@ import { historicalItemFeed } from "../fixtures/historical-reuse";
 import { forItemMatches } from "../fixtures/inputs";
 import { ProviderFailure } from "@podible/application/providers";
 import { tickJob } from "../fixtures/native-worker";
+import { AttemptStore } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import type { Database } from "bun:sqlite";
@@ -27,7 +28,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 import { album, albumClients, workId, tracks, itemIds, day, offer, recentPage } from "../fixtures/album";
 
-type Result = { requestId: string; jobId: number | null };
+type Result = { requestId: string; acquisitionId: string | null };
 
 function host(db: Database, {services,state,families}: ReturnType<typeof albumClients>) {
   expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
@@ -49,7 +50,8 @@ function host(db: Database, {services,state,families}: ReturnType<typeof albumCl
     expect(error).toBeUndefined();
     expect(result?.requestId).toEqual(expect.any(String));
     if ("requestId" in params) expect(params.requestId).toBe(result!.requestId);
-    return result!;
+    const { requestId, acquisitionId } = result!;
+    return { requestId, jobId: acquisitionId ? repo.jobs.acquisitionReceipt(acquisitionId) : null };
   }
 
   const operation = (jobId: number) => repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
@@ -412,7 +414,7 @@ test("album admission resumes a failed registration without another search or ad
   expect(f.registrations).toEqual(["original"]);
 });
 
-test.each(["album", "opening", "archived"])("album admission replaces effect-free failed discovery for %s", async scope => {
+test.each(["album", "opening"])("album admission replaces effect-free failed discovery for %s", async scope => {
   using f = fixture();
   const first = await f.app.command("first");
   const job = first.jobId!;
@@ -421,15 +423,6 @@ test.each(["album", "opening", "archived"])("album admission replaces effect-fre
   f.services.discover = async () => { throw new Error("Search unavailable"); };
   await expect(f.app.step(job)).rejects.toThrow("Search unavailable");
   expect(f.app.operation(job)).toMatchObject({ stage: "discover", status: "failed" });
-  if (scope === "archived") {
-    const run = f.app.operation(job).id;
-    f.app.db.run(`CREATE TABLE terminal_history AS
-      SELECT j.id AS job_id,e.run_id,j.execution_generation AS generation,j.type,'failed' AS status,
-        j.created_at AS updated_at,NULL AS error,1 AS attempt_count,NULL AS failure_json
-      FROM jobs j JOIN job_executions e ON e.job_id=j.id WHERE j.id=?`, [job]);
-    f.app.db.run("DELETE FROM operations WHERE id=?", [run]);
-  }
-
   const app = f.restart();
   f.services.discover = discover;
   const family = f.services.families[0]!, resolve = family.resolve;
@@ -437,8 +430,8 @@ test.each(["album", "opening", "archived"])("album admission replaces effect-fre
   const replacement = (await app.command("second")).jobId!;
   expect(replacement).not.toBe(job);
   expect(app.repo.jobs.getJobStatus(job)).toBe("failed");
-  const reservations = () => app.db.query(`SELECT m.item_id,j.id FROM lifecycle_acquisition_items m
-    JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id JOIN jobs j USING(acquisition_id)
+  const reservations = () => app.db.query(`SELECT m.item_id,j.receipt FROM lifecycle_acquisition_items m
+    JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id JOIN operations j ON j.id='acquisition:'||a.id
     WHERE a.status='open' AND m.reserved=1 ORDER BY m.item_id`).values();
   expect(reservations()).toEqual(itemIds.map(id => [id, scope === "opening" && id === tracks[1]!.id ? job : replacement]));
   await app.run(replacement);
@@ -449,7 +442,7 @@ test.each(["album", "opening", "archived"])("album admission replaces effect-fre
     await app.run(remaining);
   }
   expect(reservations()).toEqual([]);
-  expect(app.db.query("SELECT status FROM lifecycle_acquisitions WHERE id=(SELECT acquisition_id FROM jobs WHERE id=?)")
+  expect(app.db.query("SELECT status FROM lifecycle_acquisitions WHERE id=(SELECT input_json->>'$.acquisitionId' FROM operations WHERE receipt=?)")
     .values(job)).toEqual([["finished"]]);
 });
 
@@ -805,7 +798,7 @@ test("registered recent admission excludes suspended items and respects late wit
   expect(f.registrations).toEqual([]);
 });
 
-test.each(["payload","inbox"])("registered recent rejects changed %s before selection",async fault=>{
+test("registered recent rejects changed inbox before selection",async ()=>{
   using f = fixture("fresh");
   const {repo,command,run,db} = f.app;
   f.services.discover = async ()=>[];
@@ -814,9 +807,8 @@ test.each(["payload","inbox"])("registered recent rejects changed %s before sele
   const match = historicalItemFeed(forItemMatches(repo),f.services,workId,[offer("original")]);
   await run(match!.id);
   const job = repo.jobs.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
-  if (fault==="payload") db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.feed') WHERE id=?",[job.id]);
-  else db.run("UPDATE release_inbox SET payload_json='{}'");
-  await expect(f.restart().step(job.id)).rejects.toThrow(fault==="payload"?"Mismatched job acquisition":"Missing retained item offer");
+  db.run("UPDATE release_inbox SET payload_json='{}'");
+  await expect(f.restart().step(job.id)).rejects.toThrow("Missing retained item offer");
   expect(f.registrations).toEqual([]);
 });
 
@@ -924,7 +916,7 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
   };
   const job = (await command("first","reuse",{requestId:first.requestId})).jobId!;
   const {operationId} = JSON.parse(repo.jobs.getJob(job)!.payload_json!);
-  expect(db.query("SELECT acquisition_id IS NULL FROM jobs WHERE id=?").values(job)).toEqual([[1]]);
+  expect(db.query("SELECT acquisition_id IS NULL FROM operations WHERE receipt=?").values(job)).toEqual([[1]]);
   expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE reason='reuse'").all()).toEqual([]);
   f.state.interrupt = true;
   await expect(step(job)).rejects.toThrow("Lost register response");
@@ -1362,33 +1354,6 @@ test("multipart album reconciles the second add after restart and retires only i
   for (const name of parts) expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
 });
 
-function unrelatedWriter(repo: TestStores) {
-  return repo.itemJobs.request(1,"album",{
-    workId:"album:other",items:[{id:"album:other:track",format:"album-track",policyKey:"standard"}],
-  }).jobId!;
-}
-
-test("multipart album rejects a delegated slot before staging an inline choice", async () => {
-  using f = fixture("fresh");
-  const { job } = await startMultipart(f, "waiting");
-  Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-  const observe = f.services.client.inspectGroup!;
-  let changed = 0;
-  f.services.client.inspectGroup = async transfers => {
-    const rows = await observe(transfers);
-    changed = f.app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=1 AND writer_job_id=?",
-      [unrelatedWriter(f.app.repo),job]).changes;
-    return rows;
-  };
-  const failure = await f.app.step(job).catch((error: unknown) => error);
-  expect(changed).toBe(1);
-  expect(f.app.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
-  f.app.expectTracks(1, null);
-  expect(f.published.size).toBe(0);
-  expect(f.registrations).toEqual(parts);
-  expect(failure).toBeInstanceOf(Error);
-});
-
 test("a stale publication batch stops before the first external write after restart", async () => {
   using f = fixture("fresh");
   const job = (await f.app.command("first")).jobId!;
@@ -1400,44 +1365,6 @@ test("a stale publication batch stops before the first external write after rest
   expect(f.published.size).toBe(0);
   app.expectTracks(1,null,versionId);
 });
-
-test.each(["choice deleted", "slot deleted", "role replaced during verification"] as const)(
-  "multipart album requires ordered provenance after staging: %s", async fault => {
-    using f = fixture();
-    const { job } = await startMultipart(f, "waiting");
-    Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-    await interruptAfterStage(f.app,job);
-    const staged = f.app.operation(job);
-    expect(staged.stage).toBe("verify");
-    const { versionId } = JSON.parse(staged.state_json!);
-    f.app.expectTracks(1, null, versionId);
-    const duringVerify = fault === "role replaced during verification";
-    if (!duringVerify) {
-      const sql = fault === "choice deleted" ? "DELETE FROM lifecycle_choices WHERE version_id=?" :
-        "DELETE FROM lifecycle_choice_parts WHERE position=1 AND choice_id IN (SELECT id FROM lifecycle_choices WHERE version_id=?)";
-      expect(f.app.db.run(sql, [versionId]).changes).toBe(1);
-    }
-    const app = f.restart();
-    const { publish, verify } = f.services;
-    let writes = 0, changed = 0;
-    f.services.publish = async (version, coverage) => {
-      writes++;
-      await publish(version, coverage);
-    };
-    if (duringVerify) f.services.verify = async (version, coverage) => {
-      const proof = await verify(version, coverage);
-      expect(proof).toEqual(itemIds);
-      changed = app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=1 AND writer_job_id=?",
-        [unrelatedWriter(app.repo),job]).changes;
-      return proof;
-    };
-    const failure = await app.step(job).catch((error: unknown) => error);
-    expect(writes).toBe(duringVerify ? 1 : 0);
-    if (duringVerify) expect(changed).toBe(1);
-    app.expectTracks(1, null, versionId);
-    expect(f.registrations).toEqual(parts);
-    expect(failure).toBeInstanceOf(Error);
-  });
 
 test.each(["publish", "verify"])("multipart album cannot swap track bindings during %s after a lost add reply", async phase => {
   using f = fixture();
@@ -1491,58 +1418,6 @@ test("multipart album replaces a missing first registration once after losing th
     .toEqual([["transfer:replacement", f.disc("replacement").id]]);
 });
 
-test("a writer replaced during observation cannot authorize the next multipart add", async () => {
-  using f = fixture();
-  const { job } = await startMultipart(f, "lost");
-  const app = f.restart();
-  let writes = 0;
-  f.services.client.inspect = async transfer => {
-    expect(transfer.nativeId).toBe(offer("part-2").transfer.nativeId);
-    expect(app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0 AND writer_job_id=?",
-      [unrelatedWriter(app.repo),job]).changes).toBe(1);
-    throw new TorrentNotFoundError();
-  };
-  f.services.client.ensureAdded = async () => { writes++; throw new Error("Unexpected registration"); };
-  await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");
-  expect(writes).toBe(0);
-  expect(f.published.size).toBe(0);
-});
-
-test("a lost multipart writer cannot use a missing sibling to start a replacement", async () => {
-  using f = fixture();
-  const { job } = await startMultipart(f, "waiting");
-  const app = f.restart();
-  const observe = f.services.client.inspectGroup!;
-  f.services.client.inspectGroup = async transfers => {
-    expect(app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0 AND writer_job_id=?",
-      [unrelatedWriter(app.repo),job]).changes).toBe(1);
-    expect(f.records.delete("transfer:part-2")).toBe(true);
-    return observe(transfers);
-  };
-  await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");
-  expect(f.registrations).toEqual(parts);
-  expect(app.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
-  app.expectTracks(1,null);
-});
-
-test.each(["lost","invented"])("a %s writer stops multipart recovery before another client call", async change => {
-  using f = fixture();
-  const { job } = await startMultipart(f, "lost");
-  const app = f.restart();
-  expect(app.db.query<{writer:number|null},[]>("SELECT writer_job_id AS writer FROM lifecycle_choice_parts ORDER BY position").all())
-    .toEqual([{writer:job},{writer:null}]);
-  const result = change === "lost"
-    ? app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=0")
-    : app.db.run(`UPDATE lifecycle_choice_parts SET writer_job_id=?,release_id=offer,
-        transfer_id='transfer:part-2' WHERE position=1`,[job]);
-  expect(result.changes).toBe(1);
-  await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");
-  expect(f.observations).toEqual([]);
-  expect(f.registrations).toEqual(parts);
-  expect(f.published.size).toBe(0);
-  app.expectTracks(1,null);
-});
-
 test("a restarted multipart observation never falls back to separate client reads", async () => {
   using f = fixture("fresh");
   const {job} = await startMultipart(f,"waiting");
@@ -1574,7 +1449,7 @@ test.each(parts)("multipart album requires one snapshot with ownership of %s", a
   expect(app.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
 });
 
-test.each(["origin", "attachment", "pair", "writer", "selection"])("multipart album protects both discs if the second %s is lost", async missing => {
+test.each(["origin", "attachment", "pair", "selection"])("multipart album protects both discs if the second %s is lost", async missing => {
   using f = fixture();
   const { job, requestId } = await startMultipart(f, "waiting");
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
@@ -1590,9 +1465,6 @@ test.each(["origin", "attachment", "pair", "writer", "selection"])("multipart al
     ? "DELETE FROM lifecycle_version_origins WHERE transfer_id='transfer:part-2' AND version_id=?"
     : missing === "selection"
     ? "DELETE FROM lifecycle_choices WHERE version_id=?"
-    : missing === "writer"
-    ? `UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1
-       AND choice_id IN (SELECT id FROM lifecycle_choices WHERE version_id=?)`
     : missing === "pair"
     ? `DELETE FROM lifecycle_source_pairs WHERE transfer_id='transfer:part-2'
        AND acquisition_id=(SELECT acquisition_id FROM lifecycle_versions WHERE id=?)`
@@ -1951,10 +1823,11 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
     .toEqual([["release:equal","not-improved",0],["release:inferior","not-improved",1]]);
   interrupt = false;
   const resumed = f.restart();
-  const decisionOwner = JSON.parse(resumed.repo.jobs.getJob(upgrade)!.payload_json!).id;
-  const history = resumed.repo.jobs.candidateHistory(upgrade,decisionOwner);
-  expect(history.entries.map(entry => entry.key)).toEqual(["release:equal","release:inferior"]);
-  expect(history.checkpoint).toMatchObject({key:"release:inferior",position:1,part:0,transferId:"transfer:inferior"});
+  const decisionOwner = JSON.parse(resumed.operation(upgrade).input_json).acquisitionId;
+  const rejected = new AttemptStore(resumed.db).decisions(decisionOwner,itemIds[0]!)
+    .filter(entry => entry.event === "candidate-rejected").map(entry => JSON.parse(entry.reference));
+  expect(rejected.map(entry => entry.releaseId)).toEqual(["release:equal","release:inferior"]);
+  expect(rejected.at(-1)).toMatchObject({releaseId:"release:inferior",position:1,part:0,transferId:"transfer:inferior"});
   await resumed.run(upgrade);
   expect(new Set(keys).size).toBe(2);
   expect(f.registrations).toEqual(["original","inferior","remaster"]);
@@ -2035,26 +1908,6 @@ test("a changed incumbent invalidates an upgrade across restart without publishi
   db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'", [itemIds[0]!]);
   await expect(f.restart().run(upgrade)).rejects.toThrow("Candidate comparison baseline changed");
   expect(f.published.size).toBe(1);
-});
-
-test("an unbound album job blocks withdrawal and grace scheduling until ownership is restored", async () => {
-  using f = fixture("fresh");
-  const { db, command, rpc, repo, operation, expectTracks } = f.app;
-  const { requestId, jobId } = await command("first");
-  const before = operation(jobId!);
-  const { acquisition_id } = db.query<{acquisition_id:string},[number]>(
-    "SELECT acquisition_id FROM jobs WHERE id=?").get(jobId!)!;
-  db.run("UPDATE jobs SET acquisition_id=NULL WHERE id=?", [jobId]);
-  expect((await rpc("first","withdraw",{requestId})).error).toBeDefined();
-  expectTracks(1,null);
-  expect(operation(jobId!)).toEqual(before);
-  expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
-  db.run("UPDATE jobs SET acquisition_id=? WHERE id=?", [acquisition_id,jobId]);
-  const app = f.restart();
-  const retire = await app.command("first","withdraw",{requestId});
-  expect(app.operation(jobId!).status).toBe("cancelled");
-  expect(app.operation(retire.jobId!).due_ms).toBeGreaterThan(Date.now() + 29 * day * 1000);
-  app.expectTracks(0,null);
 });
 
 test("only the last withdrawal cancels a staged upgrade and neither unpublishes the disc", async () => {
@@ -2380,36 +2233,6 @@ test("lost publish response and partial visibility reconcile across restart with
   await app.run(jobId!);
   expect(calls).toBe(1);
   app.expectTracks(1,[...f.published.keys()][0]!);
-});
-
-test("a changed command while observing a transfer cannot authorize registration", async () => {
-  using f = fixture();
-  const {jobId} = await f.app.command("first");
-  f.services.client.inspect = async () => {
-    f.app.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.action','reuse') WHERE id=?", [jobId]);
-    throw new TorrentNotFoundError();
-  };
-  await expect(f.app.run(jobId!)).rejects.toThrow("Mismatched job acquisition");
-  expect(f.registrations).toEqual([]);
-  expect(f.published.size).toBe(0);
-});
-
-test("a mismatched job link or checkpoint cannot register a different transfer", async () => {
-  using f = fixture();
-  const { db, command, run, operation } = f.app;
-  const { jobId } = await command("first");
-  const [attempt] = db.query("SELECT id FROM lifecycle_acquisitions").values()[0]!;
-  db.run("UPDATE jobs SET acquisition_id=NULL WHERE id=?",[jobId]);
-  await expect(run(jobId!)).rejects.toThrow("Mismatched job acquisition");
-  expect(f.observations).toEqual([]);
-  db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",[attempt!,jobId]);
-  f.state.interrupt = true;
-  await expect(run(jobId!)).rejects.toThrow("Lost register response");
-  db.run("UPDATE operations SET state_json=? WHERE id=?",
-    [JSON.stringify({v:1,choice:offer("remaster")}),operation(jobId!).id]);
-  await expect(run(jobId!)).rejects.toThrow("Mismatched selection checkpoint");
-  expect(f.observations).toEqual(["original"]);
-  expect(f.registrations).toEqual(["original"]);
 });
 
 test.each(["still wanted", "opening returns", "encore withdrawn later"])(

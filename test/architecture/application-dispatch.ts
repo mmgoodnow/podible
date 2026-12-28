@@ -1,35 +1,32 @@
 import { expect, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
+import { executeOperation } from "../../src/worker/operation-dispatcher";
+import { bindServices, workerInvoker } from "../../src/worker/invoker";
+import type { Admission } from "../../src/worker/operation-admission";
+import { fixtureMovie } from "../fixtures/movie-services";
+import { fixture as library } from "../fixtures/pressure";
+import { scenario } from "./lifecycle-library";
+import { calls } from "./lifecycle-client";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createIssue, issueInbox } from "../../src/application/issues";
-import { getMovieRequest, requestMovie } from "../../src/application/movies";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { screenIssueSchema } from "../../src/issues/contracts";
 import type { Diagnosis } from "../../src/issues/diagnosis";
 import { processScreenIssueDiagnosisJob } from "../../src/issues/diagnosis-job";
-import { addIntent } from "../../src/movies/acquisition-state";
 import { issuesRouter } from "../../src/rpc/issues-router";
-import { moviesRouter } from "../../src/rpc/movies-router";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { LostLease } from "../../src/runtime/lease";
 import { identity, settings } from "../../src/runtime/persistence/accounts";
 import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
-import { registrations } from "../../src/runtime/persistence/lifecycle";
 import { movies, screenIssues } from "../../src/runtime/persistence/video";
 import { createRpcDispatcher } from "../../src/runtime/rpc/dispatch";
 import { rpcInvoker } from "../../src/runtime/rpc/invoker";
-import { readAcquisition } from "../../src/worker/acquisition";
 import { bindings as diagnoses } from "../../src/worker/bindings/diagnosis";
-import { bindJobRunner, workerInvoker } from "../../src/worker/invoker";
 import { createAdmission } from "../fixtures/job-admission";
-import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
-import { movieRequest } from "../../src/worker/video-input";
-import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { method } from "./application-rpc-grants";
 import { inspectValue } from "./application-rpc-probe";
 import { applicationGraph, applicationViolations } from "../../scripts/history/application-boundaries";
@@ -113,8 +110,8 @@ export async function runBoundOperations() {
     inspectValue(grants, { fileAndQueueDiagnosis: method }, name, true);
     inspectValue(input, issue, name + " input", true);
 
-    const id = observer.query<{ id: number }, []>("SELECT id FROM jobs WHERE type='screen_issue_diagnosis'").get()!.id;
-    const run = observer.query<{ run_id: string }, [number]>("SELECT run_id FROM job_executions WHERE job_id=?").get(id)!.run_id;
+    const {run} = observer.query<{run:string}, []>(
+      "SELECT id AS run FROM operations WHERE kind='screen_issue_diagnosis'").get()!;
     const queue = operations(observer);
     expect(queue.get(run)).toMatchObject({ status: "ready", lease: null });
     expect(jobs).not.toHaveBeenCalled();
@@ -149,127 +146,28 @@ export async function runBoundOperations() {
 }
 
 export async function dispatchAndRecover() {
-  using f = fixture();
-  const movie = createFixtureMovieServices(f.root, "transmission:" + crypto.randomUUID());
-  const offer = movie.addOffer("saved", 1920);
-  const { client } = movie.services;
-  const ref = { clientId: client.id, nativeId: offer.infoHash! };
-  const key = { clientId: client.id, infoHash: ref.nativeId };
-  const services = { movieServices: movie.services, downloadNetworkAvailable: async () => true };
-  using rpc = spyOn(rpcInvoker, "invoke");
-  const invoke = workerInvoker.invoke;
-  using tasks = spyOn(workerInvoker, "invoke");
-  const sends: string[] = [];
-  const { ensureAdded, inspect } = client;
-  async function interrupt() {
-    using db = openDatabase(f.file);
-    const fetch = createPodibleFetchHandler(db, Date.now(), null, services);
-    const tick = operationDispatcher({ ...host(db), ...services });
-    const reply = await result(await fetch(request("movies.request", { tmdbId: fixtureMovie.tmdbId })));
-    const { request: claim } = moviesRouter.routes.request.resultSchema.parse(reply);
-    const job = claim.job!.id;
-    expect(claim).toMatchObject({ state: "queued", available: false });
-    const [name, decision, grants] = rpc.mock.calls[0];
-    expect(name).toBe("movies.request");
-    expect(Object.is(decision, requestMovie)).toBe(true);
-    inspectValue(grants, {
-      saved: method, fetchMovie: method, transaction: method, qualityPolicy: method, claim: method,
-    }, name, true);
-    const run = openLibraryStore(db).getJobExecution(job)!.run_id!;
-    const queue = operations(db);
-    expect(queue.get(run)).toMatchObject({ status: "ready", stage: "acquire" });
-
-    // Expire only the lease, after the client commits. The dispatcher can
-    // no longer acknowledge the add or write a retry over the saved command.
-    client.ensureAdded = async input => {
-      expect(db.inTransaction).toBe(false);
-      expect(currentEffects()).toMatchObject({ runId: run, jobId: job });
-      const added = await ensureAdded(input);
-      sends.push(added.nativeId);
-      expect(db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [run]).changes).toBe(1);
-      throw Error("Reply interrupted after add");
-    };
-    await expect(tick()).rejects.toBeInstanceOf(LostLease);
-    expect(tasks).toHaveBeenCalledTimes(1);
-    expect(tasks.mock.calls[0][0]).toBe("movie_acquire");
-    expect(Object.is(tasks.mock.calls[0][1], readAcquisition)).toBe(true);
-    const saved = queue.get(run)!;
-    expect(saved).toMatchObject({ stage: "register", status: "running", failures: 0, lease: expect.any(String) });
-    const pin = addIntent.parse(JSON.parse(saved.state_json!));
-    expect(pin).toMatchObject({ jobId: job, clientId: client.id, cache: { infoHash: ref.nativeId },
-      location: movie.downloads.get(ref.nativeId)!.location, offer: { key: offer.key } });
-    expect(movie.downloads.get(ref.nativeId)!.resumed).toBe(false);
-    expect(registrations(db).state(key).users).toHaveLength(1);
-    expect(movies(db).downloads(pin.targetId, pin.acquisitionId)).toEqual([]);
-    return { requestId: claim.id, saved, pin };
-  }
-
-  const { requestId, saved, pin } = await interrupt();
-  movie.clearOffers();
-  movie.addOffer("replacement", 1920);
-  using db = openDatabase(f.file);
-  const fetch = createPodibleFetchHandler(db, Date.now(), null, services);
-  const queue = operations(db);
-  expect(queue.get(saved.id)).toEqual(saved);
-  const reads: string[] = [];
-  client.ensureAdded = async input => {
-    const added = await ensureAdded(input);
-    sends.push(added.nativeId);
-    return added;
-  };
-  client.inspect = async (observed, files) => {
-    if (!reads.length) {
-      expect(db.inTransaction).toBe(false);
-      expect(observed).toEqual(ref);
-      expect(currentEffects()).toMatchObject({ runId: saved.id, stepName: "register" });
-      const live = queue.get(saved.id)!;
-      expect(live).toMatchObject({ status: "running", state_json: saved.state_json, lease: expect.any(String) });
-      expect(live.lease).not.toBe(saved.lease);
-      expect(registrations(db).state(key).users).toHaveLength(1);
-    }
-    reads.push(observed.nativeId);
-    return inspect(observed, files);
-  };
-  const tick = operationDispatcher({ ...host(db), ...services });
-  expect(await tick()).toBe(true);
-  expect(reads[0]).toBe(ref.nativeId);
-  expect(registrations(db).state(key).users).toEqual([]);
-  expect(movies(db).downloads(pin.targetId, pin.acquisitionId)).toMatchObject([
-    { client_id: client.id, native_id: ref.nativeId, offer_key: offer.key },
-  ]);
-  expect(queue.signalTransfers("torrent:" + ref.nativeId)).toBe(1);
-  expect(await tick()).toBe(true);
-  expect(queue.get(saved.id)).toMatchObject({ status: "done", failures: 0, lease: null });
-  expect(await tick()).toBe(false);
-  expect(tasks).toHaveBeenCalledTimes(3);
-  const attempts = tasks.mock.calls.map(([kind, operation, grant, input]) => {
-    expect(kind).toBe("movie_acquire");
-    expect(Object.is(operation, readAcquisition)).toBe(true);
-    expect(input).toEqual({ id: pin.jobId, acquisitionId: pin.acquisitionId });
-    expect(Reflect.ownKeys(grant).sort()).toEqual(["project", "register", "task"]);
-    expect(Reflect.get(grant, "project")).toBe(movieRequest);
-    expect(Reflect.get(grant, "register")).toBeFunction();
-    const task = Reflect.get(grant, "task");
-    expect(task).not.toHaveProperty("register");
-    expect(() => invoke(kind, operation, grant, input)).toThrow("Missing worker invocation");
-    return task;
-  });
-  expect(new Set(attempts).size).toBe(3);
-  expect(new Set(tasks.mock.calls.map(call => call[2])).size).toBe(3);
-  expect(sends).toEqual([ref.nativeId]);
-  expect(movie.stats).toMatchObject({ searches: 1, snatches: 1, scans: 1, removals: 0 });
-  const page = await result(await fetch(request("requests.get", { requestId })));
-  expect(rpc.mock.calls[1].slice(0, 2)).toEqual(["requests.get", getMovieRequest]);
-  expect(page).toMatchObject({ request: { id: requestId, state: "available", available: true } });
+  await using f = await library();
+  const app = await scenario(f, "worker-recovery");
+  const {request} = await app.rpc("movies.request", {tmdbId:fixtureMovie.tmdbId});
+  const key = "acquisition:movie:" + request.acquisition.id;
+  expect(f.repo.operations.get(key)).toMatchObject({status:"ready",kind:"acquisition",stage:"run"});
+  await app.run("crash");
+  const interrupted = f.repo.operations.get(key)!;
+  expect(interrupted).toMatchObject({status:"running", lease:expect.any(String)});
+  expect(app.count("accepted")).toBe(1);
+  expect(app.active()).toEqual([]);
+  const accepted = calls(f.root).find(row => row.kind === "accepted")!;
+  await app.run();
+  expect(f.repo.operations.get(key)).toMatchObject({status:"done",lease:null,failures:0});
+  expect(app.count("accepted")).toBe(1);
+  expect(app.count("add-request")).toBe(1);
+  expect(calls(f.root).some(row => row.kind === "inspect-client" && row.pid !== accepted.pid)).toBe(true);
+  const after = await app.rpc("requests.get", {requestId:request.id});
+  expect(after.request.available).toBe(true);
+  expect(app.active()).toEqual(["movie:" + request.targetId]);
 }
 
 export async function denyAlternativeDispatch() {
-  const forged = {intent:"offers" as const,requiresCommit:true};
-  await expect(readAcquisition({
-    task:{},
-    // @ts-expect-error An adapter cannot substitute an already assembled plan.
-    project:()=>forged,
-  },{})).rejects.toThrow("Acquisition plan must come from the engine");
   isolatedApplication(root => {
     writeModules(root, {
       "src/runtime/persistence/books.ts": "export function catalog() { return {}; }",
@@ -299,7 +197,7 @@ export async function denyAlternativeDispatch() {
   const reader = dispatch(request(name, issue));
   const route = issuesRouter.routes.create;
   using rpc = spyOn(rpcInvoker, "invoke");
-  const queued = () => db.query("SELECT id FROM jobs WHERE type='screen_issue_diagnosis'").values();
+  const queued = () => db.query("SELECT id FROM operations WHERE kind='screen_issue_diagnosis'").values();
   await expect(reader.execute({ ...route }, issue, name)).rejects.toMatchObject({ code: -32601 });
   await expect(reader.execute(route, issue, "other.create")).rejects.toMatchObject({ code: -32601 });
   await expect(reader.execute(issuesRouter.routes.inbox, {}, "issues.inbox")).rejects.toMatchObject({ code: -32003 });
@@ -316,14 +214,14 @@ export async function denyAlternativeDispatch() {
   } };
   const kind = "screen_issue_diagnosis";
   const jobs = openLibraryStore(db);
-  const run = bindJobRunner(worker, {});
+  const service = bindServices(worker, {});
+  const run = (ticket: Admission) => executeOperation(db,ticket,service);
   const held = createAdmission(db, new Set())()!;
   expect(held.kind).toBe(kind);
   try {
-    const job = jobs.getJob(held.jobId)!;
     const binding = diagnoses(db, worker)[0];
     const before = operations(db).get(held.claim.id);
-    expect(() => Reflect.apply(binding.select, undefined, [held, { job }, jobs])).toThrow("Missing worker selection");
+    expect(() => Reflect.apply(binding.select, undefined, [held, { receipt:held.receipt }, jobs])).toThrow("Missing worker selection");
     using tasks = spyOn(workerInvoker, "invoke");
     await expect(run({ ...held })).rejects.toThrow("Missing worker admission");
     expect(operations(db).get(held.claim.id)).toEqual(before);

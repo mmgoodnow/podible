@@ -11,9 +11,6 @@ import { workerSweep } from "./application-worker-probe";
 import { requestSync } from "./application-worker-sync";
 import { maintenance } from "./application-worker-maintenance";
 import { discoveryJobs } from "./application-worker-discovery";
-import { bookJobs } from "./application-worker-books";
-import { videoJobs } from "./application-worker-video";
-import { orderedJobs } from "./application-worker-ordered";
 import { runBoundOperations } from "./application-dispatch";
 import { checkApplicationImports } from "./application-imports";
 
@@ -72,7 +69,7 @@ test("A2.1 probe the capabilities passed by real RPC dispatch", async () => {
   expect(version.get()).not.toEqual(before);
   expect(wire.repo.settings.readSettings()).toMatchObject(changed);
   expect(await call("rpc", "settings.get")).toMatchObject(changed);
-  expect(persisted.query("SELECT * FROM jobs").all()).toEqual([]);
+  expect(persisted.query("SELECT * FROM operations").all()).toEqual([]);
 });
 
 test("A2.1 deny unrelated writes and hidden context access from a dispatched read", async () => {
@@ -84,17 +81,17 @@ test("A2.1 deny unrelated writes and hidden context access from a dispatched rea
   const other = wire.repo.movies.request(wire.admin.id, fixtureMovie, wire.repo.settings.ensureSettings().movies.qualityPolicy);
   const created = await call("rpc", "movies.request", { tmdbId: fixtureMovie.tmdbId });
   const { request } = z.object({ request: z.object({
-    id: z.number(), state: z.literal("queued"), job: z.object({ id: z.number(), status: z.literal("queued") }),
+    id: z.number(), state: z.literal("queued"), acquisition: z.object({ id: z.number(), status: z.literal("queued") }),
   }) }).parse(created);
   const params = { requestId: request.id };
   using persisted = new Database(wire.file, { readonly: true });
   const active = persisted.query("SELECT user_id FROM lifecycle_requests WHERE id LIKE 'movie:%' AND withdrawn_at IS NULL ORDER BY user_id");
-  const jobs = persisted.query("SELECT id, type FROM jobs ORDER BY id");
+  const jobs = persisted.query("SELECT id, kind FROM operations ORDER BY id");
   const version = persisted.query("PRAGMA data_version");
   const before = version.get();
   expect(active.values()).toEqual([[wire.user.id], [wire.admin.id]]);
-  expect(jobs.values()).toEqual([[request.job.id, "movie_acquire"]]);
-  expect(wire.repo.jobs.getJobStatus(request.job.id)).toBe("queued");
+  expect(jobs.values()).toEqual([["acquisition:movie:"+request.acquisition.id, "acquisition"]]);
+  expect(wire.repo.operations.get("acquisition:movie:"+request.acquisition.id)?.status).toBe("ready");
 
   for (const protocol of ["rpc", "trpc"] as const) {
     const read = await call(protocol, "requests.get", params, grants => {
@@ -112,8 +109,8 @@ test("A2.1 deny unrelated writes and hidden context access from a dispatched rea
     expect(read).toEqual(created);
     expect(version.get()).toEqual(before);
     expect(active.values()).toEqual([[wire.user.id], [wire.admin.id]]);
-    expect(jobs.values()).toEqual([[request.job.id, "movie_acquire"]]);
-    expect(wire.repo.jobs.getJobStatus(request.job.id)).toBe("queued");
+    expect(jobs.values()).toEqual([["acquisition:movie:"+request.acquisition.id, "acquisition"]]);
+    expect(wire.repo.operations.get("acquisition:movie:"+request.acquisition.id)?.status).toBe("ready");
   }
 
   const withdrawn = await call("trpc", "requests.withdraw", params);
@@ -129,9 +126,6 @@ async function dispatchWorkers(hostile: boolean) {
   await maintenance(sweep);
   await requestSync(sweep);
   await discoveryJobs(sweep);
-  await bookJobs(sweep);
-  await videoJobs(sweep);
-  await orderedJobs(sweep);
   return sweep;
 }
 

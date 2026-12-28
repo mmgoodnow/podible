@@ -107,7 +107,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
       expect(repo.jobs.getJobStatus(job.id)).toBe("queued");
     }
 
-    const movie = f.enqueue("initial").job_id!;
+    const movie = repo.jobs.acquisitionReceipt("movie:"+f.enqueue("initial").id);
     const disks: string[] = [];
     expect(await whileWaiting(pause => operationDispatcher(f.context, {
       async observeDisk(root) {
@@ -155,8 +155,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
     for (const transaction of writes) {
       const reads = transaction.join("\n");
       expect(reads).toContain("from operations");
-      expect(reads).toContain("job_executions");
-      expect(reads).toContain("execution_generation");
+      expect(reads).toContain("select * from operations where id = ?");
     }
   } finally {
     await f.close();
@@ -164,7 +163,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
 });
 
 test("A3.2 fence stale write handles after takeover or cancellation during IO", async () => {
-  for (const fault of ["takeover", "cancel", "generation"]) {
+  for (const fault of ["takeover", "cancel", "revocation"]) {
     const f = await movieLibrary();
     try {
       const { db, repo } = f;
@@ -190,7 +189,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
         expect(db.inTransaction).toBe(false);
         const sync = invocation.commands();
         // Identity and item writers do not belong to sync. Scope independent
-        // handles with the very same live lease and generation check.
+        // handles with the same live lease check.
         expect(scope.mock.calls).toHaveLength(1);
         const scoped = scope.mock.results[0]!.value;
         if (!(scoped instanceof LibraryStore)) throw Error("Missing live worker scope");
@@ -216,7 +215,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
           for (const write of handles) write();
           expect(repo.movieSeerr.feed(instance)?.cursor).toBe(through);
           expect(sync.imported(approved.id)).toBe(true);
-          expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
+          expect(db.query("SELECT id FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:movie:%'").all()).toHaveLength(1);
           expect(repo.itemJobs.store.item("stale:item").claims).toBe(1);
           expect(repo.identity.listUsers()).toHaveLength(2);
           throw Error("rollback live handles");
@@ -229,19 +228,18 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
         } else if (fault === "cancel") {
           expect(writer.cancel(job.id).status).toBe("cancelled");
         } else {
-          // The claim is still valid at entry. Invalidate just the generation
+          // The claim is still valid at entry. Revoke just the lease
           // after writing the result: the final UPDATE must roll back both.
-          const bump = "UPDATE jobs SET execution_generation=execution_generation+1 WHERE id=?";
+          const bump = "UPDATE operations SET lease='revoked' WHERE receipt=?";
           expect(() => repo.operations.advance(claim, () => {
             repo.movieSeerr.advance(instance, through);
             db.run(bump, [job.id]);
             return { to: "done" };
           })).toThrow(LostLease);
-          expect(writer.jobExecutionGeneration(job.id)).toBe(0);
+          expect(operations.get(id)).toEqual(claim);
           expect(repo.movieSeerr.feed(instance)?.cursor).toBe(baseline.createdAt);
           peer.run(bump, [job.id]);
-          expect(writer.jobExecutionGeneration(job.id)).toBe(1);
-          expect(operations.get(id)).toEqual(claim);
+          expect(operations.get(id)).toEqual({...claim,lease:"revoked"});
         }
         for (const write of handles) expect(write).toThrow(LostLease);
         repo.jobs.transaction(() => {
@@ -260,17 +258,13 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
       await expect(run).rejects.toBeInstanceOf(LostLease);
       expect(calls.changes).toEqual([baseline.createdAt]);
       expect(repo.identity.listUsers().map(user => user.id)).toEqual([f.user.id]);
-      expect(writer.listJobsByType("movie_acquire")).toHaveLength(0);
+      expect(peer.query("SELECT id FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:movie:%'").all()).toHaveLength(0);
       expect(repo.movieSeerr.origin(instance, 2)).toBeNull();
       expect(peer.query("SELECT id FROM lifecycle_works WHERE id='example:stale'").get()).toBeNull();
       expect(operations.get(id)).toMatchObject({
         status: fault === "cancel" ? "cancelled" : "running", failures: 0,
         state_json: fault === "takeover" ? '{"winner":true}' : null,
       });
-      if (fault === "generation") {
-        peer.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
-        expect(() => operations.claim(job.type, { id, leaseMs: 90_000, concurrency: 1 })).toThrow(LostLease);
-      }
       expect(peer.query("SELECT cursor FROM movie_request_feeds WHERE instance=?").get(instance)).toEqual({ cursor: baseline.createdAt });
     } finally {
       await f.close();

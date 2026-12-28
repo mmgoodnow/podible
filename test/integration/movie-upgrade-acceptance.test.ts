@@ -151,9 +151,9 @@ async function setup(mode: Mode) {
         return undefined;
       });
       if (!current) return undefined;
-      if (current.job?.status === "failed" && status !== "failed")
+      if (current.acquisition?.status === "failed" && status !== "failed")
         throw new Error(JSON.stringify(current));
-      return current.job?.status === status ? current : undefined;
+      return current.acquisition?.status === status ? current : undefined;
     });
   };
   const paused = (name: string) =>
@@ -169,8 +169,7 @@ async function setup(mode: Mode) {
     });
   const state = async (): Promise<UpgradeFixtureState> =>
     JSON.parse(await fs.readFile(path.join(root, "torrent-state.json"), "utf8"));
-  const execution = (jobId: number) => db.query<{ run_id: string }, [number]>(
-    "SELECT run_id FROM job_executions WHERE job_id=?").get(jobId)!.run_id;
+  const execution = (id: number) => testStores(db).operations.get("acquisition:movie:" + id)!.id;
   type ViewLink = { file: string; canonical: string; bytes: Buffer<ArrayBuffer> };
   const links = async (
     directory = path.join(root, "views", "plex", "movies"),
@@ -281,7 +280,7 @@ for (const mode of modes) {
         const upgrade = await s.rpc("requests.checkUpgrade", { requestId: request.id });
         expect((await s.paused(boundary)).pid).toBe(pid);
         await s.oldAvailable(request, old);
-        const run = s.execution(upgrade.job!.id);
+        const run = s.execution(upgrade.acquisition!.id);
         await s.crash();
         const before = await s.state();
         const savedOperation = s.db.query("SELECT * FROM operations WHERE id=?").get(run);
@@ -295,7 +294,7 @@ for (const mode of modes) {
           const repo = testStores(s.db);
           const id = repo.movies.target(request.targetId)!.active_version_id!;
           expect(path.join(s.root, "objects", repo.movies.version(id)!.files[0]!.relativePath)).toBe(old.canonical);
-          expect(s.execution(upgrade.job!.id)).toBe(run);
+          expect(s.execution(upgrade.acquisition!.id)).toBe(run);
           if (rollback && boundary === "plex-check") {
             // Advance verification on the candidate before restoring the original cursor.
             const marker = checkpointFile(s.root, boundary);
@@ -324,7 +323,7 @@ for (const mode of modes) {
         // Inspect the restored worker's output only after a second offline conversion.
         if (rollback) s.convert();
         const repo = testStores(s.db);
-        expect(repo.jobs.getJobExecution(upgrade.job!.id)?.run_id).toBe(run);
+        expect(repo.operations.get("acquisition:movie:"+upgrade.acquisition!.id)?.id).toBe(run);
         expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
         expect(await Bun.file(path.join(s.root, "execution.sqlite")).exists()).toBe(false);
         const better = repo.movies.target(request.targetId)!.active_version_id!;

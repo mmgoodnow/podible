@@ -2,6 +2,7 @@ import { storedTvAttempt } from "../fixtures/jobs";
 import { rpcContext } from "../fixtures/rpc";
 import {expect,test} from "bun:test";
 import {join} from "node:path";
+import {mkdir} from "node:fs/promises";
 import {hashSessionToken} from "../../src/auth";
 import {createPodibleFetchHandler} from "../../src/http";
 import {adminWebRouter} from "../../src/rpc/admin-web-router";
@@ -15,6 +16,7 @@ test("the feed explains a rejected pack without blaming another listing reviewed
   await using f=await fixture();
   const {repo,user,settings}=f;
   const root=settings.tv.managedRoot=join(f.root,"tv");
+  await mkdir(root,{recursive:true});
   settings.tv.plexViewPath="/fixture/tv";
   settings.tv.maximumReleaseBytes=10;
   repo.settings.updateSettings(settings);
@@ -30,7 +32,7 @@ test("the feed explains a rejected pack without blaming another listing reviewed
   const offer={...releaseOfferFromResult(result),inboxId:first};
   pack.key=offer.key;
   const {acquisition}=storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: request.episodeIds }).primary!);
-  const job=acquisition.job_id!;
+  const job=repo.jobs.acquisitionReceipt("tv:"+acquisition.id);
   repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
   for(const id of [first,second]) repo.releaseInbox.consider(id!,"tv",request.targetId,"1",job,"private");
   await operationDispatcher({...f.context,tvServices:tv.services})();
@@ -47,6 +49,7 @@ test("a picked feed pack names the series and records one decision across Activi
   await using f=await fixture();
   const {repo,user,settings}=f;
   const root=settings.tv.managedRoot=join(f.root,"tv");
+  await mkdir(root,{recursive:true});
   settings.tv.plexViewPath="/fixture/tv";
   repo.settings.updateSettings(settings);
   const tv=fixtureServices(root);
@@ -62,7 +65,8 @@ test("a picked feed pack names the series and records one decision across Activi
   pack.key=offer.key;
   const {acquisition}=storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: request.episodeIds }).primary!);
   repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
-  repo.releaseInbox.consider(inboxId!,"tv",request.targetId,"1",acquisition.job_id!,"private-token");
+  const job=repo.jobs.acquisitionReceipt("tv:"+acquisition.id);
+  repo.releaseInbox.consider(inboxId!,"tv",request.targetId,"1",job,"private-token");
   const inspect=tv.services.client.inspect;
   tv.services.client.inspect=async (...args)=>{
     const seen=await inspect(...args);
@@ -78,7 +82,6 @@ test("a picked feed pack names the series and records one decision across Activi
   repo.identity.createSession(user.id,token,null,"app");
   const overview = await rpcContext(repo, "fixture", { providers: { "admin-web": { transmission: null } } })
     .execute(adminWebRouter.routes.ops, { includeJobs: true });
-  const job=acquisition.job_id!;
   const active=[...overview.activeAcquisitions,...overview.downloads].find(row=>row.job.id===job);
   expect(active?.title,String(repo.jobs.getJobStatus(job))).toContain(entry.title);
   expect(active?.job.decisions).toMatchObject([{items:3,outcome:"selected",reason:null}]);

@@ -7,21 +7,6 @@ import { testStores } from "../fixtures/stores";
 const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "Atlas",
   mediaType: "ebook" as const, infoHash: "A".repeat(40), url: "fixture" };
 
-test("reimports link to the original book acquisition", () => {
-  using db = new Database(":memory:");
-  initializeApplication(db);
-  const repo = testStores(db);
-  const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
-  const release = repo.bookReleases.create({...offer, bookId});
-  const imported = repo.jobs.schedule({ type:"import", releaseId:release.id,bookId });
-  expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([
-    [imported.id,"book:" + release.id],
-  ]);
-  expect(release.status).toBe("snatched");
-  expect(repo.jobs.acquisitionScope(imported).action).toBe("initial");
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
-
 test.each([
   ["initial", "initial", "initial", "unknown"],
   ["manual", "initial", "manual", "independent"],
@@ -33,24 +18,12 @@ test.each([
   const repo = testStores(db);
   const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
   const release = repo.bookReleases.create({...offer, bookId, reason, status:"downloaded"});
-  const job = repo.jobs.schedule({type:"import", bookId, releaseId:release.id});
   expect(db.query(`SELECT a.reason, a.authority, s.reason AS source, s.authority AS sourceAuthority
     FROM lifecycle_acquisitions a JOIN lifecycle_release_sources s ON s.acquisition_id=a.id
     WHERE s.release_id=?`).get("book:"+release.id)).toEqual({
     reason:action, authority:"unknown", source, sourceAuthority:authority,
   });
-  expect(repo.jobs.acquisitionScope(job).action).toBe(action);
-});
-
-test.each(["snatch", "manual", "invalid"])("book imports reject stored acquisition reason %s", reason => {
-  using db = new Database(":memory:");
-  initializeApplication(db);
-  const repo = testStores(db);
-  const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
-  const release = repo.bookReleases.create({...offer, bookId, status:"imported"});
-  const job = repo.jobs.schedule({type:"import", bookId, releaseId:release.id});
-  expect(db.run("UPDATE lifecycle_acquisitions SET reason=? WHERE id=?", [reason, "book:"+release.id]).changes).toBe(1);
-  expect(() => repo.jobs.acquisitionScope(job)).toThrow("Invalid acquisition reason");
+  expect(db.query("SELECT id FROM operations").all()).toEqual([]);
 });
 
 test("failed releases project shared progress and preserve the offer key", () => {

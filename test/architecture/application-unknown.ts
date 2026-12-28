@@ -1,6 +1,6 @@
-import { storedTvAttempt } from "../fixtures/jobs";
 import { forScreenWithdrawal } from "../fixtures/inputs";
-import { expect } from "bun:test";
+import { expect, spyOn } from "bun:test";
+import * as io from "../../src/worker/lifecycle/providers";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -72,7 +73,7 @@ function fixture() {
     // Stop the original dispatcher even from persisting a retry. Only advance
     // the lease clock; leave its in-flight operation and journals untouched.
     loseReply(job: number): never {
-      expect(currentEffects()?.jobId).toBe(job);
+      expect(currentEffects()?.runId).toBe(app.operation(job).id);
       expect(app.operation(job).status).toBe("running");
       app.due(job);
       throw Error("Lost provider reply");
@@ -96,10 +97,27 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   const ambiguous = outcome === "unknown";
   const { services, downloads, stats } = media === "movies" ? f.movie : f.tv;
   const keys = ["tvdb:201"];
-  const listing = (key: string) => media === "movies" ? f.movie.addOffer(key, 1920) : f.tv.addRelease(key, keys);
+  using providers = spyOn(io,"providers").mockImplementation((settings, format) => ({
+    ...io.downloadLocation(settings,format),client:services.client,
+    metainfo:offer=>services.fetchMetainfo(offer),
+    async search(query) {
+      return media === "movies" ? (await f.movie.services.search(fixtureMovie,query)).offers :
+        (await f.tv.services.search(f.app.repo.tv.entries()[0]!,query)).offers;
+    },
+  }));
+  const listing = (key: string) => {
+    const title = (media === "movies" ? "A Fixture Film 2024 1080p WEB " : "Anime Work Two S02E01 720p WEB ") + key;
+    const offer = media === "movies" ? f.movie.addOffer(title,1920) : f.tv.addRelease(title,keys);
+    offer.title = title;
+    return offer;
+  };
   const original = listing("large-original");
   const { client } = services;
   const { ensureAdded, inspect } = client;
+  client.inspect = async (ref,files) => {
+    if (!downloads.has(ref.nativeId)) throw new TorrentNotFoundError();
+    return inspect(ref,files);
+  };
   const identity = { clientId: client.id, infoHash: original.infoHash! };
   const settings = f.app.repo.settings.ensureSettings();
   settings[media].maximumReleaseBytes = original.sizeBytes!;
@@ -107,11 +125,11 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   async function request(index: number) {
     if (media === "movies") {
       const user = index ? "second" : "first";
-      const { request } = await f.app.rpc<{ request: { id: string; job: { id: number } } }>(
+      const { request } = await f.app.rpc<{ request: { id: number; acquisition: { id: number } } }>(
         "movies.request", { tmdbId: fixtureMovie.tmdbId }, user);
       const params = { requestId: request.id };
       return {
-        job: request.job.id,
+        job: f.app.repo.jobs.acquisitionReceipt("movie:"+request.acquisition.id),
         async available() {
           const result = await f.app.rpc<{ request: { available: boolean } }>("requests.get", params, user);
           return result.request.available;
@@ -121,8 +139,9 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
     }
     const { repo } = f.app;
     const { requestId } = repo.tv.request(f.users[index]!, catalog(), repo.settings.ensureSettings().movies.qualityPolicy, keys);
+    const { acquisition } = repo.jobs.admit({kind:"tv",requestId,reason:"initial"}).primary!;
     return {
-      job: storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial" }).primary!).acquisition.job_id!,
+      job: repo.jobs.acquisitionReceipt(acquisition.id),
       available: () => f.app.repo.tv.missingEpisodes(requestId).length === 0,
       withdraw: () => withdrawMediaRequest(forScreenWithdrawal(f.app.repo), "tv", requestId),
     };
@@ -136,13 +155,30 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
     return ref;
   };
   const saved = await f.interrupted(job);
-  expect(saved.stage).toBe("register");
-  const pin = JSON.parse(saved.state_json!);
-  expect(pin).toMatchObject({ clientId: client.id, cache: { infoHash: identity.infoHash },
-    offer: { key: original.key }, location: downloads.get(identity.infoHash)!.location });
-  const holds = () => f.app.repo.registrations.state(identity).users;
-  const links = () => media === "movies" ? f.app.repo.movies.downloads(pin.targetId, pin.acquisitionId)
-    : f.app.repo.tv.acquisitionDownloads(pin.acquisitionId);
+  expect(saved.stage).toBe("run");
+  const acquisitionId = saved.id.slice("acquisition:".length);
+  const intent = () => f.app.db.query<{action:string},[string]>(`
+    SELECT decision->'$.effects[0].action' AS action FROM lifecycle_engine_events
+    WHERE acquisition_id=? AND decision->>'$.effects[0].action.kind'='add' ORDER BY turn`).all(acquisitionId);
+  const pinned = intent();
+  expect(pinned).toHaveLength(1);
+  expect(JSON.parse(pinned[0]!.action)).toMatchObject({
+    release:original.key,expected:{revision:identity.infoHash},
+    placement:{client:client.id,target:downloads.get(identity.infoHash)!.location.relativePath},
+  });
+  // A pending add is owned by the durable engine intent until its receipt
+  // binds a transfer. A reconciliation must refer to that same intent.
+  const holds = () => f.app.db.query<{id:string},[string]>(`
+    WITH latest AS (
+      SELECT decision->'$.effects[0]' AS effect FROM lifecycle_engine_events
+      WHERE acquisition_id=? ORDER BY turn DESC LIMIT 1
+    )
+    SELECT CASE effect->>'$.action.kind' WHEN 'add' THEN effect->>'$.id'
+      WHEN 'reconcile' THEN effect->>'$.action.original' END AS id
+    FROM latest WHERE effect->>'$.action.kind' IN ('add','reconcile')`).all(acquisitionId);
+  const links = () => f.app.db.query<{client_id:string; native_id:string; offer_key:string},[string]>(`
+    SELECT t.client_id,t.native_id,t.offer_key FROM lifecycle_transfers t
+    JOIN lifecycle_source_pairs p ON p.transfer_id=t.id WHERE p.acquisition_id=?`).all(acquisitionId);
   const prior = holds();
   expect(prior).toHaveLength(1);
   expect(links()).toEqual([]);
@@ -217,10 +253,11 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
     // Withdrawing both claims changes the job's purpose, not its add identity.
     await withdraw();
     await joined.withdraw();
-    expect(f.reopen().operation(job)).toMatchObject({ id: saved.id, stage: "settle-add", state_json: saved.state_json });
+    expect(f.reopen().operation(job)).toMatchObject({ id:saved.id,stage:"run" });
+    expect(intent()).toEqual(pinned);
     expect(holds()).toEqual(prior);
     client.inspect = async (ref, files) => {
-      expect(currentEffects()?.stepName).toBe("settle-add");
+      expect(currentEffects()?.runId).toBe(saved.id);
       reads.push(ref.nativeId);
       return inspect(ref, files);
     };
@@ -235,13 +272,13 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   expect(stats).toMatchObject({ removals: 0, quiesces: 0, rechecks: 0 });
 }
 
-type ItemResult = { requestId: string; jobId: number | null };
+type ItemResult = { requestId: string; acquisitionId: string | null };
 
 async function interruptedPublication(ambiguous: boolean) {
   using f = fixture();
   const { clients: { publisher, indexer }, published, registrations, policy } = f.disc;
   const first = await f.app.rpc<ItemResult>("items.request", album);
-  const job = first.jobId!;
+  const job = f.app.repo.jobs.acquisitionReceipt(first.acquisitionId!);
   const { publish, submitted, retract, verify } = publisher;
   const calls: string[] = [];
   publisher.publish = async (version, coverage) => {
@@ -306,11 +343,11 @@ async function interruptedRemoval(ambiguous: boolean) {
   const { state, records, published, rpc, removals, registrations } = f.disc;
   const first = await f.app.rpc<ItemResult>("items.request", album);
   expect(await f.app.tick()).toBe(true);
-  expect(f.app.operation(first.jobId!).status).toBe("done");
+  expect(f.app.operation(f.app.repo.jobs.acquisitionReceipt(first.acquisitionId!)).status).toBe("done");
   const [version] = published.keys();
   const { transfer } = offer("original");
   const record = records.get(transfer.id)!;
-  const { jobId } = await f.app.rpc<ItemResult>("items.withdraw", { requestId: first.requestId });
+  const { jobId } = await f.app.rpc<{jobId:number | null}>("items.withdraw", { requestId: first.requestId });
   const job = jobId!;
   state.seedSeconds = 30 * day;
   const expired = new Date(Date.now() - 31 * day * 1000).toISOString();
@@ -351,7 +388,7 @@ async function interruptedRemoval(ambiguous: boolean) {
     expect(f.reopen().operation(job)).toMatchObject({ id: saved.id, status: "done" });
     expect(intent()?.phase).toBe("retired");
     expect(unfinished()).toEqual([]);
-    expect((await f.app.rpc<ItemResult>("items.request", album, "second")).jobId).toBeNull();
+    expect((await f.app.rpc<ItemResult>("items.request", album, "second")).acquisitionId).toBeNull();
   }
   expect(rpc.reads).toEqual([transfer.nativeId]);
   expect(rpc.sends).toEqual([record.id]);

@@ -48,7 +48,7 @@ test("movie requests share compatible targets, retain user ownership and enqueue
       repo.movies.request(users[0]!.id, movie, { ...policy, cut: "extended" })
         .targetId,
     ).not.toBe(first.targetId);
-    db.run("CREATE TEMP TRIGGER reject_enqueue AFTER INSERT ON job_executions BEGIN SELECT RAISE(ABORT, 'failed enqueue'); END");
+    db.run("CREATE TEMP TRIGGER reject_enqueue AFTER INSERT ON operations BEGIN SELECT RAISE(ABORT, 'failed enqueue'); END");
     expect(() =>
       queueMovieAcquisition(forMovieAdmission(repo), first.targetId, "initial"),
     ).toThrow("failed enqueue");
@@ -58,8 +58,10 @@ test("movie requests share compatible targets, retain user ownership and enqueue
     const b = queueMovieAcquisition(forMovieAdmission(repo), first.targetId, "initial");
     expect(a.shared).toBe(false);
     expect(b.shared).toBe(true);
-    expect(db.query("SELECT job_id FROM job_executions").all()).toEqual([{ job_id: a.acquisition.job_id }]);
-    expect(repo.jobs.pendingJobs()).toHaveLength(1);
+    expect(b.acquisition.id).toBe(a.acquisition.id);
+    expect(db.query("SELECT id,status FROM operations").all()).toEqual([
+      { id:"acquisition:movie:" + a.acquisition.id, status:"ready" },
+    ]);
     expect(db.query("SELECT COUNT(*) AS n FROM books").get()).toEqual({ n: 0 });
   } finally {
     db.close();
@@ -77,16 +79,16 @@ test("last withdrawal closes unfinished work atomically; renewal starts a new gr
     request();
     expect(repo.retention.lastRequestAt(targetId)).toBe(old);
     const first = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
-    db.exec("CREATE TRIGGER fail_reconcile BEFORE INSERT ON jobs WHEN NEW.type='movie_reconcile' BEGIN SELECT RAISE(ABORT,'no outbox'); END");
+    db.exec("CREATE TRIGGER fail_reconcile BEFORE INSERT ON operations WHEN NEW.kind='movie_reconcile' BEGIN SELECT RAISE(ABORT,'no outbox'); END");
     expect(withdraw).toThrow("no outbox");
     expect(repo.movies.requestById(requestId)?.withdrawn_at).toBeNull();
     expect(repo.movies.acquisition(first.id)?.finished_at).toBeNull();
-    expect(repo.jobs.getJob(first.job_id!)?.status).toBe("queued");
+    expect(repo.operations.get("acquisition:movie:" + first.id)?.status).toBe("ready");
     db.exec("DROP TRIGGER fail_reconcile");
     withdraw();
     const withdrawn = repo.movies.requestById(requestId)!;
     expect(withdrawn.withdrawn_at).not.toBeNull();
-    expect(repo.jobs.getJob(first.job_id!)?.status).toBe("cancelled");
+    expect(repo.operations.get("acquisition:movie:" + first.id)?.status).toBe("cancelled");
     expect(repo.movies.acquisition(first.id)?.finished_at).not.toBeNull();
     withdraw();
     expect(repo.movies.requestById(requestId)).toEqual(withdrawn);

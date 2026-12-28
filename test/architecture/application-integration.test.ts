@@ -148,9 +148,9 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
       item: string; source: number; feed: string; acquire: string; acquisition: string; version: string; advertised: string; native: string;
     }, []>(`
       WITH matches AS (SELECT DISTINCT release_id, source_job_id, acquisition_id FROM lifecycle_engine_deliveries)
-      SELECT p.item_id item, m.source_job_id source, source.type feed, w.family acquire, m.acquisition_id acquisition, p.version_id version,
+      SELECT p.item_id item, m.source_job_id source, source.kind feed, w.family acquire, m.acquisition_id acquisition, p.version_id version,
         coalesce(i.payload_json ->> '$.infoHash', i.payload_json ->> '$.offer.transfer.nativeId') advertised, t.native_id native
-      FROM matches m JOIN release_inbox i ON i.id=m.release_id JOIN jobs source ON source.id=m.source_job_id
+      FROM matches m JOIN release_inbox i ON i.id=m.release_id JOIN operations source ON source.receipt=m.source_job_id
       JOIN lifecycle_publications p ON p.publisher_id=m.acquisition_id
       JOIN lifecycle_items li ON li.id=p.item_id JOIN lifecycle_works w ON w.id=li.work_id
       JOIN lifecycle_version_origins o USING(version_id) JOIN lifecycle_transfers t ON t.id=o.transfer_id
@@ -175,7 +175,7 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     expect(app.polled).toEqual(["movie", "tv", "audio", "ebook", "movie", "tv", "audio", "ebook"]);
     expect(admission).not.toHaveBeenCalled();
     expect(origins()).toEqual(saved);
-    expect(f.db.query("SELECT id FROM jobs WHERE id>? AND acquisition_id IS NOT NULL").values(jobId)).toEqual([]);
+    expect(f.db.query("SELECT id FROM operations WHERE receipt>? AND kind='acquisition'").values(jobId)).toEqual([]);
     expect([...app.books.addAttempts].sort()).toEqual(app.releases.map(r => r.infoHash).sort());
     expect(app.disc.registrations).toEqual(["original"]);
     for (const provider of [app.movie, app.tv]) expect(provider.stats).toMatchObject({ snatches: 1, scans: 1 });
@@ -202,7 +202,7 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       await expect(rpc(method, params)).rejects.toThrow("Unsupported or ambiguous media family");
       expect(missing.mock.calls.map(([id]) => id)).toContain(key);
       expect(db.query("SELECT item_id FROM lifecycle_demands").values()).toEqual([]);
-      expect(db.query("SELECT id FROM jobs").values()).toEqual([]);
+      expect(db.query("SELECT id FROM operations").values()).toEqual([]);
     }
     await app.request();
     const tick = app.worker();
@@ -238,12 +238,12 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       using admission = spyOn(demand, "reserveItems");
       for (const job of queue) {
         const entry = app.families.descriptors.find(e => e.jobs.feed === job.type)!;
-        db.run("UPDATE operations SET due_ms=CASE WHEN input_json ->> '$.jobId'=? THEN 0 ELSE ? END",
+        db.run("UPDATE operations SET due_ms=CASE WHEN receipt=? THEN 0 ELSE ? END",
           [job.id, Date.now() + 86_400_000]);
         using resolve = disrupt(app.families.descriptors, entry.family, mode);
         await expect(tick()).rejects.toThrow("Unsupported or ambiguous media family");
         expect(resolve.mock.calls.map(([key]) => key)).toContain(entry.family);
-        expect(db.query("SELECT failures FROM operations WHERE input_json ->> '$.jobId'=?").values(job.id)).toEqual([[1]]);
+        expect(db.query("SELECT failures FROM operations WHERE receipt=?").values(job.id)).toEqual([[1]]);
       }
       expect(match).not.toHaveBeenCalled();
       expect(admission).not.toHaveBeenCalled();
@@ -372,8 +372,8 @@ test("A4.3 trace identity recovery reuse and cleanup through each registered fam
     expect(seeds.mock.calls.map(([, , batch]) => "scope" in batch ? [batch.scope.media,batch.scope.targetId] : [batch.grant.family,batch.grant.workId])).toEqual([
       ["movie", filmRequest.targetId], ["tv", show.targetId], ["audio", book.id], ["ebook", book.id], [album.family, workId],
     ]);
-    const receipts = () => f.db.query(`SELECT r.operation_id,r.job_id,r.value_json FROM lifecycle_reuse_operations r
-      JOIN jobs j ON j.id=r.job_id WHERE j.type='torrent_reuse' ORDER BY r.job_id`).values();
+    const receipts = () => f.db.query(`SELECT r.operation_id,o.receipt,r.value_json FROM lifecycle_reuse_operations r
+      JOIN operations o ON o.id='reuse:'||r.operation_id WHERE o.kind='reuse' ORDER BY o.receipt`).values();
     const saved = receipts();
     expect(saved).toHaveLength(5);
     const preview = () => rpc<{ resources: RecoveryResource[] }>("recovery.preview", { targets });

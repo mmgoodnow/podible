@@ -29,7 +29,7 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   for(const cut of ["theatrical","extended"]) for(const resolution of [1080,2160] as const){
     addOffer(cut+resolution,resolution===1080?1920:3840,false,{cut,proper:false});
     const {request}=await ctx().execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId,version:{cut,resolution}});
-    await finish(request.job!.id);
+    await finish(f.repo.jobs.acquisitionReceipt("movie:"+request.acquisition!.id));
     const target=f.repo.movies.target(request.targetId)!;
     const item=itemKey(f.repo.movies.demand(target).item);
     const version=target.active_version_id!;
@@ -41,7 +41,7 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   const selected=originals[2]!;
   addOffer("corrected",1920,false,{cut:selected.cut,proper:true});
   const upgrade=await ctx().execute(movieRequestsRouter.routes.checkUpgrade, {requestId:selected.request.id});
-  await finish(upgrade.request.job!.id);
+  await finish(f.repo.jobs.acquisitionReceipt("movie:"+upgrade.request.acquisition!.id));
   expect(stats.snatches).toBe(5);
   for(const row of originals){
     const current=f.repo.movies.target(row.request.targetId)!.active_version_id!;

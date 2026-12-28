@@ -27,7 +27,7 @@ export async function commitAtomically() {
   f.repo.identity.createSession(f.user.id, hashSessionToken("atomicity"), null, "browser");
   const disc = albumClients(f.root);
   const services = { itemServices: disc.services };
-  const request = () => rpc<{ requestId: string; jobId: number }>(
+  const request = () => rpc<{ requestId: string; acquisitionId: string }>(
     createPodibleFetchHandler(f.repo.db, Date.now(), null, {families: disc.families}), "items.request", album);
   const rows = (query: string): unknown[][] => f.db.query(query).values();
   const empty = (...tables: string[]) => {
@@ -41,24 +41,23 @@ export async function commitAtomically() {
   sqlite.function("admission_fault", () => ++interrupted);
   f.db.exec(`CREATE TEMP TRIGGER interrupt_admission AFTER INSERT ON lifecycle_events
     WHEN NEW.event LIKE 'admission:%' AND EXISTS (SELECT 1 FROM lifecycle_demands WHERE item_id=NEW.item_id)
-      AND EXISTS (SELECT 1 FROM jobs j JOIN job_executions x ON x.job_id=j.id JOIN operations o ON o.id=x.run_id
-        WHERE j.type='item_lifecycle' AND j.acquisition_id IS NOT NULL)
+      AND EXISTS (SELECT 1 FROM operations o JOIN lifecycle_acquisitions a ON o.id='acquisition:'||a.id
+        WHERE o.kind='acquisition')
     BEGIN SELECT admission_fault(); SELECT RAISE(FAIL,'interrupted admission'); END`);
   expect((await request()).error?.code).toBe(-32000);
   expect(interrupted).toBe(1);
   expect(f.db.inTransaction).toBe(false);
   await f.reopen();
   empty("lifecycle_requests", "lifecycle_request_items", "lifecycle_works", "lifecycle_acquisitions",
-    "lifecycle_events", "jobs", "job_executions", "operations");
+    "lifecycle_events", "operations");
   expect(disc.registrations).toEqual([]);
-  const { requestId, jobId } = (await request()).result!;
+  const { requestId, acquisitionId: acquisition } = (await request()).result!;
   await f.reopen();
-  const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
-  const acquisition = f.db.query<{ id: string }, [number]>(
-    "SELECT acquisition_id AS id FROM jobs WHERE id=? AND acquisition_id IS NOT NULL").get(jobId)!.id;
+  const run = "acquisition:"+acquisition;
+  const jobId = f.repo.jobs.acquisitionReceipt(acquisition);
   expect(rows("SELECT id,user_id,item_id FROM lifecycle_demands ORDER BY item_id"))
     .toEqual(itemIds.map(id => [requestId, f.user.id, id]));
-  expect(rows("SELECT job_id,run_id FROM job_executions")).toEqual([[jobId, run]]);
+  expect(rows("SELECT receipt,id FROM operations WHERE kind='acquisition'")).toEqual([[jobId, run]]);
   expect(rows("SELECT event FROM lifecycle_events WHERE event LIKE 'admission:%'")).toHaveLength(1);
   const finish = () => dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(jobId) === "succeeded");
 

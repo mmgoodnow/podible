@@ -4,10 +4,8 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crossSeedBackfillStatus, startCrossSeedBackfill } from "../../src/media/cross-seed-backfill";
-import { RecentWorkMatches } from "../../src/media/feed-identity";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
-import { tickJob } from "../fixtures/native-worker";
 import { LostLease } from "../../src/runtime/lease";
 import { advanceBackfill } from "../../src/worker/backfill-operation";
 import { deliverFeed } from "../../src/worker/bindings/discovery";
@@ -138,23 +136,6 @@ function retainedBook({ repo, root }: Fixture) {
   return { media: "ebook" as const, targetId: id };
 }
 
-async function reuse() {
-  using f = fixture();
-  const { repo, host } = f;
-  const scope = retainedBook(f);
-  const id = ingest(f, "ebook", novel.title);
-  const job = repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds: [id] } });
-  host.recentWorkMatches = new RecentWorkMatches();
-  host.bookFeedMatcher = async () => [{ bookId: scope.targetId, media: scope.media, releaseIndexes: [0], reason: "Owned edition" }];
-  // The old callback is gone. Keep the required user-visible result on
-  // the real dispatcher. The pending reuse route must still fail this check.
-  await tickJob(host, job.id);
-  expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
-  const seed = repo.jobs.latestJobByType("torrent_reuse")!;
-  expect(repo.crossSeed.receipts()).toMatchObject([{ jobId: seed.id, origin: "rss", command: { scope, releaseId: id } }]);
-  expect(repo.jobs.listJobsByType("acquire")).toHaveLength(0);
-}
-
 async function backfill(sweep: Sweep) {
   using f = fixture();
   const { repo, host } = f;
@@ -211,10 +192,12 @@ async function backfill(sweep: Sweep) {
   expect(searched).toEqual([[[tracker], target.query, "ebook", 50]]);
   expect(reviewed).toEqual([]);
   expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(repo), { requestId })).toMatchObject({
-    status: "completed", scanned: 1, queued: 1, skipped: 1, errors: 0,
+    status: "completed", scanned: 1, queued: 0, skipped: 2, errors: 0,
   });
-  expect(repo.crossSeed.receipts()).toMatchObject([{ origin: "backfill-search", command: { scope } }]);
-  expect(repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
+  // A local asset alone is not evidence of a registered source. This
+  // callback must not turn a same-title listing into a new transfer.
+  expect(repo.crossSeed.receipts()).toEqual([]);
+  expect(f.db.query("SELECT id FROM operations WHERE kind='reuse'").values()).toEqual([]);
 }
 
 export async function deliveryJobs(sweep: Sweep) {
@@ -225,6 +208,5 @@ export async function deliveryJobs(sweep: Sweep) {
 
 export async function discoveryJobs(sweep: Sweep) {
   await deliveryJobs(sweep);
-  await reuse();
   await backfill(sweep);
 }

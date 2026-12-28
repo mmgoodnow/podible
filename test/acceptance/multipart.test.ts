@@ -16,7 +16,7 @@ import { hashSessionToken } from "../../src/auth";
 
 function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, completed:number[]) {
   const downloads = f.repo.downloads.listDownloads(owner);
-  expect(f.db.query("SELECT id,type FROM jobs WHERE type IN ('acquire','download')").values()).toEqual([[owner,"acquire"]]);
+  expect(f.db.query("SELECT receipt,kind FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:discovery:%'").values()).toEqual([[owner,"acquisition"]]);
   expect(downloads.map(row=>row.info_hash)).toEqual(f.hashes);
   expect(downloads.map(row=>JSON.parse(f.repo.transfers.byId(row.registration_id!)!.observation_json!).complete))
     .toEqual(f.hashes.map((_,i)=>completed.includes(i)));
@@ -26,7 +26,7 @@ function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, complet
     else expect(output).toBeNull();
   }
   if (completed.length === f.hashes.length) {
-    expect(f.repo.jobs.getJob(owner)).toMatchObject({type:"acquire",status:"succeeded"});
+    expect(f.repo.jobs.getJob(owner)).toMatchObject({type:"acquisition",status:"succeeded"});
   } else {
     const run = f.repo.jobs.getJobExecution(owner)!.run_id;
     expect(f.repo.operations.get(run)).toMatchObject({stage:"observe-transfer",status:"waiting"});
@@ -56,7 +56,7 @@ test("the reader hears each part once in edition order after the middle transfer
   const tick = () => operationDispatcher({db: f.repo.db,getSettings:()=>f.settings,
     bookTorrentClient:f.client,modelProvider:review.provider,downloadNetworkAvailable:async()=>true,onLog(){}})();
   try {
-    const owner = service.admitBookFormats(forBookAdmission(f.repo),f.book.id,["audio"]).jobId;
+    const owner = f.repo.jobs.acquisitionReceipt(service.admitBookFormats(forBookAdmission(f.repo),f.book.id,["audio"]).acquisitionId!);
     expect(await tick()).toBe(true);
     f.reopen();
     const completed:number[] = [];
@@ -130,7 +130,7 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     throw new Error("Unexpected repeated dispatch");
   };
   try {
-    const owner = service.admitBookFormats(forBookAdmission(f.repo),f.book.id,["ebook"]).jobId;
+    const owner = f.repo.jobs.acquisitionReceipt(service.admitBookFormats(forBookAdmission(f.repo),f.book.id,["ebook"]).acquisitionId!);
     const submitted:string[] = [];
     f.client.beforeAdd = hash => {
       submitted.push(hash);

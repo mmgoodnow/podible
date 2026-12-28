@@ -181,7 +181,7 @@ test("inventory endpoint is admin-only on JSON RPC and tRPC, rejects extra param
       const typed = await fetch(new Request("http://fixture.invalid/api/trpc/transferMetrics.library?input=%7B%7D", { headers }));
       expect(typed.status).toBe(expected === -32001 ? 401 : expected === -32003 ? 403 : 200);
     }
-    expect(f.db.query("SELECT COUNT(*) AS n FROM jobs").get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM operations").get()).toEqual({ n: 0 });
     const invalid = await fetch(new Request("http://fixture.invalid/api/trpc/transferMetrics.library?input=%7B%22scan%22%3Atrue%7D", { headers: { Authorization: "Bearer inventory-admin" } }));
     expect(invalid.status).toBe(400);
   } finally { await f.close(); }

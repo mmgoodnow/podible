@@ -1,64 +1,46 @@
-import { storedTvAttempt } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { openDatabase } from "../../src/db";
-import { testStores } from "../fixtures/stores";
-import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { movieLibrary } from "../fixtures/movie-library";
-import { catalog, fixtureServices } from "../fixtures/tv-services";
+import { fixture } from "../fixtures/pressure";
+import { fixtureMovie } from "../fixtures/movie-services";
+import { scenario } from "../architecture/lifecycle-library";
+import { calls } from "../architecture/lifecycle-client";
+import { worker } from "../architecture/lifecycle-probes";
 
 test("a lost movie or season add waits for the original folder across restarts", async () => {
   for (const kind of ["movie","tv"]) {
-    const s = await movieLibrary();
-    try {
-      const root = join(s.root,"tv");
-      const tv = fixtureServices(root);
-      const settings = s.repo.settings.ensureSettings();
-      settings.tv = {...settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
-      s.repo.settings.updateSettings(settings);
-      const keys = ["tvdb:201","tvdb:202"];
-      const offer = kind === "movie" ? s.fixture.addOffer("film",1280) : tv.addPack("season",keys);
-      const job = kind === "movie" ? s.enqueue("initial",4).job_id! :
-        storedTvAttempt(s.repo, s.repo.jobs.admit({
-          kind: "tv", requestId: s.repo.tv.request(s.user.id, catalog(), defaultVideoQualityPolicy, keys).requestId,
-          reason: "initial", seasons: true,
-        }).all[0]!).acquisition.job_id!;
-      const run = s.repo.jobs.getJobExecution(job)!.run_id;
-      const {services,stats} = kind === "movie" ? s.fixture : tv;
-      const {client} = services;
-      const {ensureAdded,inspect} = client;
-      let adds = 0;
-      client.ensureAdded = async input => {
-        adds++;
-        expect((await ensureAdded(input)).nativeId).toBe(offer.infoHash!);
-        throw new Error("Lost add reply");
-      };
-      const tick = async () => {
-        using db = openDatabase(join(s.root,"app.sqlite"));
-        const repo = testStores(db);
-        db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
-        return await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings(),tvServices:tv.services})();
-      };
-      await expect(tick()).rejects.toThrow("Lost add reply");
-      const searches = stats.searches;
-      const observed:string[] = [];
-      client.inspect = async (ref,files) => {
-        observed.push(ref.nativeId);
-        const seen = await inspect(ref,files);
-        return {...seen,location:{...seen.location,relativePath:"unrelated"}};
-      };
-      await expect(tick()).rejects.toThrow("Interrupted registration changed identity or layout");
-      expect(observed).toEqual([offer.infoHash!]);
-      expect(adds).toBe(1);
-      client.inspect = inspect;
-      for (let i=0;i<10 && s.repo.jobs.getJobStatus(job)!=="succeeded";i++) {
-        s.repo.operations.signalTransfers();
-        expect(await tick()).toBe(true);
-      }
-      expect(s.repo.jobs.getJobStatus(job)).toBe("succeeded");
-      expect(stats.searches).toBe(searches);
-      expect(adds).toBe(1);
-    } finally { await s.close(); }
+    await using f = await fixture();
+    const app = await scenario(f, "uncertain-" + kind);
+    if (kind === "movie") await app.rpc("movies.request",{tmdbId:fixtureMovie.tmdbId});
+    else {
+      const entry = app.tv.entry();
+      entry.episodes = entry.episodes.filter(ep => ["tvdb:7001","tvdb:7002"].includes(ep.key));
+      app.tv.setEntry(entry);
+      await app.rpc("tv.request",{tmdbId:70,seasonNumbers:[1]});
+    }
+
+    // Kill the worker after Transmission accepts the bytes but before it can
+    // save the reply. A new process must check the original registration.
+    await app.run("crash");
+    const accepted = calls(f.root).filter(call => call.kind === "accepted");
+    expect(accepted).toHaveLength(1);
+    const hash = accepted[0]!.subject;
+    const searches = app.count("search");
+    const path = join(f.root, hash + ".json");
+    const saved = await readFile(path,"utf8");
+    const registration = JSON.parse(saved);
+    registration.location.relativePath = "unrelated";
+    await writeFile(path,JSON.stringify(registration));
+    await expect(worker(f.root,"finish")).rejects.toThrow("Transfer identity or destination mismatch");
+    expect(calls(f.root).filter(c => c.kind === "inspect-client").map(c => c.subject)).toEqual([hash]);
+    expect(app.count("add-request")).toBe(1);
+    expect(app.active()).toEqual([]);
+    await writeFile(path,saved);
+    f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquisition'");
+    await app.run();
+    expect(app.sql("SELECT status FROM operations WHERE kind='acquisition'")).toEqual([["done"]]);
+    expect(app.active().length).toBeGreaterThan(0);
+    expect(app.count("search")).toBe(searches);
+    expect(app.count("add-request")).toBe(1);
   }
-});
+}, 40_000);

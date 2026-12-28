@@ -1,5 +1,5 @@
 import {
-  forBookDownloadClient, forMovieAdmission, forQueueBookSelection, forReadBookTransfers,
+  forBookDownloadClient, forMovieAdmission, forReadBookTransfers,
   forTransferReads,
 } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
@@ -19,7 +19,6 @@ import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contr
 import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { threeVolumes } from "../fixtures/three-volumes";
-import { queueBookSelection } from "../../src/media/book-selection";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { enrichLibraryBookProgress } from "../../src/application/progress";
 import { adminWebRouter } from "../../src/rpc/admin-web-router";
@@ -28,7 +27,7 @@ import { adminWebRouter } from "../../src/rpc/admin-web-router";
 type Watch = Parameters<typeof canWatchTransfer>[0];
 type Sample = Parameters<typeof readTransfer>[0];
 type NoExtraMethods<T extends never> = T;
-type TransferReadBoundary = NoExtraMethods<
+export type TransferReadBoundary = NoExtraMethods<
   | Exclude<keyof Watch, "catalog" | "movies" | "tv">
   | Exclude<keyof Sample, "activeBookDownloads" | "bookTorrents" | "bookReleases" | "releaseHealth"
     | "progress" | "readSettings" | "movies" | "tv">
@@ -46,8 +45,7 @@ test("one book writer reports distinct registrations and drops a sample if any p
   using f = threeVolumes();
   const {repo,client,parts} = f;
   const bookId = f.book.id;
-  const {jobId:writer} = queueBookSelection(forQueueBookSelection(repo),{bookId,mediaType:"ebook",
-    parts:parts.map(part=>({...part,guid:part.providerGuid,mediaType:"ebook"}))});
+  const {receipt:writer} = f.queue([0,1,2]);
   expect(repo.jobs.readBookActivity(bookId)).toMatchObject({activeDownload:false,activeAcquisition:true});
   expect(await f.tick()).toBe(true);
   expect(f.op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});

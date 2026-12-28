@@ -53,5 +53,5 @@ export async function requestSync(sweep: Sweep) {
   expect(calls.movies).toEqual([fixtureMovie.tmdbId]);
   expect(repo.movieSeerr.origin(instance, 41)).toBeTruthy();
   expect(repo.movieSeerr.origin(instance, 42)).toBeFalsy();
-  expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
+  expect(f.db.query("SELECT id FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:movie:%'").values()).toHaveLength(1);
 }

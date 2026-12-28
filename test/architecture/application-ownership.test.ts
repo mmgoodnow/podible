@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
@@ -46,6 +47,7 @@ type TvReply<M> = M extends "sync" ? { jobId: number } : { request: { requestId:
 
 function tvIngress(f: TvHost) {
   const root = join(f.root, "tv");
+  mkdirSync(root,{recursive:true});
   const { settings } = f;
   settings.movies.tmdbAccessToken = "fixture";
   settings.movies.seerr = { url: "https://seerr.invalid", apiKey: "fixture", pollIntervalMinutes: 1 };
@@ -94,12 +96,16 @@ function tvIngress(f: TvHost) {
 
 // Trace each decision on its writer's connection. The other connection
 // cannot see the worker's changes until its outer guarded transaction ends.
+function tvOperations({db}: TvHost["repo"]) {
+  return db.query("SELECT receipt,status FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:tv:%'").values();
+}
+
 function traceAdmissions(f: TvHost, worker?: TvHost["repo"]) {
   const admit = admission.admitTvDemand;
   const trace: unknown[] = [];
   const probe = spyOn(admission, "admitTvDemand").mockImplementation(input => {
     const writer = input.source === "seerr" && worker ? worker : f.repo;
-    const state = () => [writer.tv.requests().length, writer.jobs.listJobsByType("tv_acquire").length];
+    const state = () => [writer.tv.requests().length, tvOperations(writer).length];
     const before = state();
     const result = admit(input);
     trace.push([input.source, result.map(row => row.requestId), before, state()]);
@@ -122,8 +128,8 @@ function sharedClaims(f: TvHost, ingress: ReturnType<typeof tvIngress>, direct: 
   }
   const attempts = f.repo.tv.acquisitions(targetId);
   expect(attempts).toHaveLength(1);
-  const attempt = attempts[0]!, jobId = attempt.job_id!;
-  expect(f.repo.jobs.listJobsByType("tv_acquire")).toMatchObject([{ id: jobId, status: "queued" }]);
+  const attempt = attempts[0]!, jobId = f.repo.jobs.acquisitionReceipt("tv:"+attempt.id);
+  expect(tvOperations(f.repo)).toEqual([[jobId, "ready"]]);
   const aired = f.repo.tv.requestedEpisodeIds(direct)[0]!;
   expect(f.repo.tv.batchDemand(attempt)).toEqual(new Map([[aired, [direct, imported].sort((a, b) => a - b)]]));
   return { imported, attempt, jobId, aired };
@@ -131,7 +137,7 @@ function sharedClaims(f: TvHost, ingress: ReturnType<typeof tvIngress>, direct: 
 
 async function publishOnce(f: TvHost, ingress: ReturnType<typeof tvIngress>, jobId: number, syncId: number) {
   await dispatchUntil(f, ingress.services, () => [jobId, syncId].every(id => f.repo.jobs.getJobStatus(id) === "succeeded"));
-  expect(f.repo.jobs.listJobsByType("tv_acquire")).toMatchObject([{ id: jobId, status: "succeeded" }]);
+  expect(tvOperations(f.repo)).toEqual([[jobId, "done"]]);
   expect(ingress.media.sourceAdds).toBe(1);
   expect(ingress.media.stats).toMatchObject({ snatches: 1, removals: 0 });
   expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisitions").values()).toEqual([[1]]);
@@ -162,8 +168,11 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
     expect(await operationDispatcher({ ...f.context, db: worker.db, ...ingress.services })()).toBe(true);
     expect(worker.jobs.getJobStatus(syncId)).toBe("succeeded");
     expect(f.repo.tv.requests()).toHaveLength(1);
-    expect(f.repo.jobs.listJobsByType("tv_acquire")).toMatchObject([{ status: "queued" }]);
-  } finally { resume.resolve(); }
+    expect(tvOperations(f.repo)).toEqual([[expect.any(Number), "ready"]]);
+  } finally {
+    resume.resolve();
+    await Promise.allSettled([pending]);
+  }
   const { request } = await pending;
   const { imported, jobId, attempt } = sharedClaims(f, ingress, request.requestId, request.targetId);
   expect(attempt.request_id).toBe(imported);
@@ -172,7 +181,7 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
     ["viewer", [request.requestId], [1, 1], [2, 1]],
   ]);
   expect(request).toMatchObject({ requestedEpisodes: 3, futureEpisodes: 2, availableEpisodes: 0,
-    acquisitions: [{ jobId, status: "queued", decision: null }] });
+    acquisitions: [{ id: attempt.id, jobId: null, status: "queued", decision: null }] });
   expect(ingress.reads).toEqual([cursor]);
   expect(f.repo.settings.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor: through });
   await publishOnce(f, ingress, jobId, syncId);
@@ -203,8 +212,10 @@ async function interruptSync(withdraw: "viewer" | "linked") {
     expect(f.db.inTransaction).toBe(false);
     const lost = await ingress.send("request", "viewer", selection);
     await lost.body!.cancel();
-  } finally { resume.resolve(); }
-  await expect(pending).rejects.toThrow("interrupted TV cursor");
+  } finally {
+    resume.resolve();
+    await expect(pending).rejects.toThrow("interrupted TV cursor");
+  }
   const [original] = f.repo.tv.requests(ingress.viewer.id);
   const run = f.repo.jobs.getJobExecution(syncId)!.run_id;
   expect(f.repo.operations.get(run)?.failures).toBe(1);
@@ -214,7 +225,7 @@ async function interruptSync(withdraw: "viewer" | "linked") {
   expect(request.requestId).toBe(original!.id);
   const { imported, jobId, attempt, aired } = sharedClaims(f, ingress, request.requestId, request.targetId);
   expect(attempt.request_id).toBe(original!.id);
-  expect(request).toMatchObject({ acquisitions: [{ jobId, status: "queued" }] });
+  expect(request).toMatchObject({ acquisitions: [{ id: attempt.id, jobId: null, status: "queued" }] });
   const withdrawn = withdraw === "viewer" ? request.requestId : imported;
   const survivor = withdraw === "viewer" ? imported : request.requestId;
   expect(await ingress.rpc("withdraw", withdraw, { requestId: withdrawn })).toMatchObject({ request: { withdrawn: true } });

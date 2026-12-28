@@ -132,9 +132,11 @@ test("release feed reads are admin-only and expose only safe display fields and 
     },
   ], now);
   const book = repo.catalog.createBook({ title: "Fixture Book", author: "Author" });
+  // A retained inbox entry can still refer to an archived upgrade receipt.
   for (const revision of ["v1", "v2"]) {
-    const job = repo.jobs.schedule({ type: "acquire", payload: { secret: "private-job-payload", considerUpgrade: true } });
-    repo.releaseInbox.consider(routed!, "book:audio", book.id, revision, job.id, "private-matcher-note");
+    const receipt = db.run("INSERT INTO operations(id,kind,stage,status,input_json,created_at,due_ms,updated_ms) VALUES (?,'acquire','archived','done',?,?,0,0)",
+      ["history:upgrade:"+revision, JSON.stringify({secret:"private-job-payload", considerUpgrade:true}), now]);
+    repo.releaseInbox.consider(routed!, "book:audio", book.id, revision, Number(receipt.lastInsertRowid), "private-matcher-note");
   }
 
   const expected = {

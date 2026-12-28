@@ -15,7 +15,7 @@ test("Library bootstrap returns one authenticated actor and the exact first page
       }));
       return { response, body: await response.json() as any };
     };
-    const jobsBefore = f.db.query("SELECT COUNT(*) AS n FROM jobs").get();
+    const operationsBefore = f.db.query("SELECT COUNT(*) AS n FROM operations").get();
     for (const [token, actor, admin] of [["book-spa-admin", f.admin.id, true], ["book-spa-reader", f.reader.id, false]] as const) {
       const params = { q: "Shelf story", limit: 12 };
       const result = await read("library.bootstrap", token, params);
@@ -45,7 +45,7 @@ test("Library bootstrap returns one authenticated actor and the exact first page
     expect(reply.result.user.id).toBe(f.reader.id);
     expect(reply.result.library.items).toHaveLength(1);
     expect(reply.result.library.items[0].id).toBe(f.book.id);
-    expect(f.db.query("SELECT COUNT(*) AS n FROM jobs").get()).toEqual(jobsBefore);
+    expect(f.db.query("SELECT COUNT(*) AS n FROM operations").get()).toEqual(operationsBefore);
   } finally { await f.close(); }
 });
 

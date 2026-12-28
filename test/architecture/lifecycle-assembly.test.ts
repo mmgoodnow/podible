@@ -7,8 +7,7 @@ import { calls, sourceRow, type Offering } from "./lifecycle-client";
 import { albumRequest, albumOffers, albumCatalog } from "../fixtures/album-family/lifecycle";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { PublicationSources } from "@podible/lifecycle/coordination";
-import { fixtureMovie } from "../fixtures/movie-services";
-import { book, part, scenario } from "./lifecycle-library";
+import { book, part, requestAcrossFamilies, scenario } from "./lifecycle-library";
 import { stoppedCopy } from "./lifecycle-probes";
 
 const episode=(label:string):Offering=>{
@@ -239,17 +238,10 @@ test("One complete pack beats five individual releases and plays shuffled files 
 test("A single dispatcher serves the four library formats and an added catalog after the same stop",async()=>{
   await using f=await fixture();
   using offline=spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
-  using lookup=spyOn(openLibrary,"resolveOpenLibraryCandidate").mockResolvedValue({...book,identifiers:{openlibrary:book.openLibraryKey},series:[]});
-  using metadata=spyOn(openLibrary,"fetchOpenLibraryMetadata").mockResolvedValue(null);
   const app=await scenario(f,"mixed",true);
   await app.tones(2);
   await app.present([part(2," of 2"),...recordings,episode("S01E01-E02"),part(1," of 2"),episode("S01E03")]);
-  const [{book:volume},{request:film},{request:show}]=await Promise.all([
-    app.rpc("library.create",{openLibraryKey:book.openLibraryKey}),
-    app.rpc("movies.request",{tmdbId:fixtureMovie.tmdbId}),
-    app.rpc("tv.request",{tmdbId:70,seasonNumbers:[1]}),
-    app.rpc("items.request",albumRequest),
-  ]);
+  const {volume,film,show}=await requestAcrossFamilies(app);
   const acquisitions=app.sql("SELECT id FROM lifecycle_acquisitions");
   expect(acquisitions).toHaveLength(5);
   const stopped=await stoppedCopy(f.db,f.root,"stopped");

@@ -32,25 +32,26 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
   const request = (version?: { resolution?: 1080 | 2160; audioLanguage?: string }) =>
     ctx().execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId, ...(version ? { version } : {}) });
   const host = { db: repo.db, getSettings: () => settings, onLog() {}, movieServices: fixture.services };
-  const work = async (jobId: number) => acquireMovie(host, repo.jobs.getJob(jobId)!, fixture.services);
+  const receipt = (id:number) => repo.jobs.acquisitionReceipt("movie:"+id);
+  const work = (key: number) => acquireMovie(host, key, fixture.services);
   try {
     const hd = (await request({ resolution: 1080 })).request;
     const uhd = (await request({ resolution: 2160 })).request;
     expect(hd.targetId).not.toBe(uhd.targetId);
-    expect(hd.job!.id).not.toBe(uhd.job!.id);
+    expect(hd.acquisition!.id).not.toBe(uhd.acquisition!.id);
     expect((await request({ resolution: 2160 })).request.id).toBe(uhd.id);
     expect(hd.versionLabel).toBe("1080p");
     expect(uhd.versionLabel).toBe("4K");
     // Admit both requests before delivering either transfer's completion.
-    for (const job of [hd.job!, uhd.job!]) {
-      await tickJob(host, job.id);
-      expect(repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)).toMatchObject({
+    for (const job of [hd.acquisition!, uhd.acquisition!]) {
+      await tickJob(host,receipt(job.id));
+      expect(repo.operations.get(repo.jobs.getJobExecution(receipt(job.id))!.run_id)).toMatchObject({
         status: "waiting", stage: "observe-transfer",
       });
     }
-    await work(hd.job!.id);
+    await work(hd.acquisition!.id);
     const originalVersion = repo.movies.target(hd.targetId)!.active_version_id;
-    await work(uhd.job!.id);
+    await work(uhd.acquisition!.id);
     expect(repo.movies.target(hd.targetId)!.active_version_id).toBe(originalVersion);
     expect(repo.movies.target(uhd.targetId)!.active_version_id).not.toBe(originalVersion);
     const roots = movieRoots(root, settings.movies.plexViewPath);
@@ -64,7 +65,7 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
     }
     const before = { ...fixture.stats };
     const english = (await request({ resolution: 1080, audioLanguage: "en" })).request;
-    await work(english.job!.id);
+    await work(english.acquisition!.id);
     expect(repo.movies.target(english.targetId)!.active_version_id).toBe(originalVersion);
     expect(fixture.stats.snatches).toBe(before.snatches);
     expect(fixture.stats.searches).toBe(before.searches);
@@ -79,7 +80,7 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
     await fs.writeFile(corrupt, "truncated");
     const sdr = (await ctx().execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId,
       version: { resolution: 1080, sdrOnly: true } })).request;
-    await expect(work(sdr.job!.id)).rejects.toThrow("no longer matches");
+    await expect(work(sdr.acquisition!.id)).rejects.toThrow("no longer matches");
     expect(repo.movies.target(sdr.targetId)!.active_version_id).toBeNull();
     expect(fixture.stats.snatches).toBe(before.snatches);
   } finally { db.close(); await fs.rm(root, { recursive: true, force: true }); }

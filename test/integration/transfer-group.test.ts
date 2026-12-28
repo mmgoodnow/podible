@@ -5,7 +5,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
   "a first edition waits for publication after the file claim: %s", async scenario => {
     using f = fixture();
     const manual = scenario==="manual" || scenario==="exhausted";
-    const writer = manual ? (await f.one(0,"manual")).jobId : await f.automatic(1);
+    const writer = manual ? (await f.one(0,"manual")).receipt : await f.automatic(1);
     f.complete(0);
     if (!manual) expect(f.signal(0)).toBe(1);
     // Fail only the publication transaction. The file must survive, but
@@ -53,49 +53,6 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     expect(f.client.adds).toEqual([f.hashes[0]!]);
   });
 
-test.each(["redirect","duplicate"])("a job payload cannot %s a recorded destination", async mode => {
-  using f = fixture();
-  const {jobId} = await f.one(0,"manual");
-  const grant = f.repo.jobs.acquisitionParts.destination(f.job(0))!;
-  const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
-  expect(f.db.run(`UPDATE jobs SET payload_json=json_set(payload_json,
-    '$.manifestationId',?,'$.sequenceInManifestation',?) WHERE id=?`,
-    [mode==="redirect" ? other.id : grant.manifestationId,grant.sequenceInManifestation,jobId]).changes).toBe(1);
-  f.reopen();
-  f.complete(0);
-  expect(await f.tick()).toBe(true);
-  expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(grant.manifestationId!);
-  expect(f.repo.assets.listAssetsByManifestation(other.id)).toEqual([]);
-  expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
-});
-
-test.each(["redirect","missing assignment","reassigned during commit"])("a single download cannot publish after %s", async failure => {
-  using f = fixture();
-  await f.one(0,"manual");
-  f.complete(0);
-  const writer = f.job(0).id;
-  const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
-  if (failure === "reassigned during commit") {
-    f.db.exec(`CREATE TEMP TRIGGER move_destination AFTER INSERT ON assets BEGIN
-      UPDATE lifecycle_contributions SET version_id='book:${other.id}' WHERE job_id=${writer};
-    END`);
-  } else if (failure === "redirect") {
-    expect(f.db.run("UPDATE lifecycle_contributions SET version_id=? WHERE job_id=?",
-      ["book:"+other.id,writer]).changes).toBe(1);
-  } else {
-    expect(f.db.run("DELETE FROM lifecycle_contributions WHERE job_id=?",[writer]).changes).toBe(1);
-  }
-  if (failure !== "reassigned during commit") f.reopen();
-  await expect(f.tick()).rejects.toThrow(failure==="reassigned during commit" ? "destination" : "Book source changed");
-  expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
-  if (failure === "reassigned during commit") {
-    expect(f.repo.jobs.acquisitionParts.destination(f.job(0))!.manifestationId).not.toBe(other.id);
-    f.db.exec("DROP TRIGGER move_destination");
-  }
-  expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
-  expect(f.client.adds).toHaveLength(1);
-});
-
 test("one dispatcher turn observes three transfers and routes completed siblings to their original importers", async () => {
   using f = fixture();
   const writer = await f.start();
@@ -131,7 +88,7 @@ test("one dispatcher turn observes three transfers and routes completed siblings
 
 test.each(["first","later"])("a wake racing the %s group read survives restart without parking on stale progress", async when => {
   using f = fixture();
-  const {jobId} = f.queue([0,1,2]);
+  const {receipt:jobId} = f.queue([0,1,2]);
   if (when==="later") {
     expect(await f.tick()).toBe(true);
     expect(f.signal(0)).toBe(1);

@@ -1,26 +1,16 @@
-import { storedTvAttempt, admittedJob } from "../jobs";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { z } from "zod";
-import type { JobRow } from "../../../src/app-types";
 import type { TestStores } from "../stores";
 import { inspectMetainfo } from "../../../src/media/metainfo";
-import { finalizeCanonicalDownloadFile, sealCanonicalDownload } from "../../../src/media/canonical-download";
 import { torrentLocation } from "@podible/lifecycle/registration";
-import { videoProbeSchema, factsFromVideoProbe } from "@podible/video/facts";
-import { defaultVideoQualityPolicy, videoQualityPolicySchema } from "@podible/video/quality";
-import { assertVideoStorage, prepareVideoStorage } from "../../../src/media/video-storage";
-import { tvImportPlanSchema, validateTvImportPlan } from "@podible/tv/import";
-import { publishTvVersion, tvRoots } from "../../../src/tv/publication";
-import { completeTvSource, tvSourceFiles, tvSourceSchema } from "../../../src/tv/source-reuse";
-import { tvContentFileSchema, type TvCatalogEntry } from "../../../src/tv/types";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import type { TvCatalogEntry } from "../../../src/tv/types";
 import type { TvServices } from "../../../src/tv/runtime";
-import { attachDownload } from "../../../src/worker/attach-download";
 import { createFixtureMovieServices } from "../movie-services";
-import type { Lab, Parts } from "./lab";
+import type { Lab } from "./lab";
 
 const entry: TvCatalogEntry = {
   key: "tvdb:48001",
@@ -48,8 +38,8 @@ export function createPackJob(repo: TestStores) {
     defaultVideoQualityPolicy,
     entry.episodes.slice(0, 8).map((e) => e.key),
   );
-  const { acquisition } = admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!), { maxAttempts: 1 });
-  return repo.jobs.getJob(acquisition.job_id!)!;
+  const { acquisition } = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!;
+  return repo.jobs.getJob(repo.jobs.acquisitionReceipt(acquisition.id))!;
 }
 export function packServices(lab: Lab): TvServices {
   const { root, trace } = lab;

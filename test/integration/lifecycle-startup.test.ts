@@ -28,6 +28,8 @@ function schema(db: Database) {
   return db.query<{ name: string; type: string; sql: string }, []>(`
     SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name`)
     .all().map(row => {
+      // SQLite quotes the referenced table when migrating a foreign key via RENAME.
+      row.sql = row.sql.replaceAll('REFERENCES "operations"(receipt)', 'REFERENCES operations(receipt)');
       // ALTER TABLE appends these columns on upgraded databases. Compare their full definitions separately.
       const appended = row.name === "lifecycle_transfers" ? /,\s*(layout_json TEXT CHECK\(layout_json IS NULL OR json_valid\(layout_json\)\))/ :
         row.name === "lifecycle_acquisitions" ? /,\s*(decision_json TEXT)/ : null;

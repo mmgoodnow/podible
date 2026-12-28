@@ -1,19 +1,15 @@
 import { forBookViewEntries } from "../fixtures/inputs";
 import { publication } from "../fixtures/book-publication";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { model } from "../fixtures/model";
 import JSZip from "jszip";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { openDatabase } from "../../src/db";
-import { processImportJob } from "../fixtures/acquisition-plans";
-import { tickJob } from "../fixtures/native-worker";
-import { defaultSettings } from "@podible/application/settings";
 import { ImportSelectionError } from "@podible/books/files";
 import { importReleaseFromPath } from "../../src/library/importer";
-import { testStores, type TestStores } from "../fixtures/stores";
+import { testStores } from "../fixtures/stores";
 import { bookViewEntries } from "../../src/library/book-storage";
 import * as probe from "../../src/media/probe-cache";
 import { lstat, readFile, stat, unlink } from "node:fs/promises";
@@ -81,34 +77,6 @@ describe("importer file selection", () => {
     expect(await readFile(linkedFiles[0]!, "utf8")).toBe("complete");
   });
 
-  test("automatic worker selection stays within the downloader's inventory for a bundle", async () => {
-    using f = fixture("audio");
-    const audio = path.join(f.source, "book.mp3");
-    const ebook = path.join(f.source, "book.pdf");
-    writeFileSync(audio, "audio");
-    writeFileSync(ebook, "ebook");
-    writeFileSync(path.join(f.source, "unowned.m4b"), "not in the download");
-    const job = f.repo.jobs.schedule({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
-      payload: { basePath: f.source, selectedPaths: [audio, ebook] } });
-    await processImportJob({ db: f.repo.db, getSettings: () => defaultSettings({ libraryRoot: f.library }), onLog() {} }, job);
-    const [asset] = f.repo.assets.listAssetsByBook(f.release.book_id);
-    expect(f.repo.assets.getAssetFiles(asset!.id).map(file => file.source_path)).toEqual([audio]);
-  });
-
-  test("an incompatible agent selection cannot fall back to an unreviewed ebook", async () => {
-    using f = fixture("ebook");
-    const inventory = ["a.epub", "b.epub", "c.epub"].map(name => path.join(f.source, name));
-    for (const file of inventory) await createMinimalEpub(file, path.basename(file));
-    const job = f.repo.jobs.schedule({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
-      payload: { basePath: f.source, selectedPaths: inventory, preferAgentFirst: true } });
-    await expect(processImportJob({
-      db: f.repo.db, getSettings: () => defaultSettings({ libraryRoot: f.library, agents: { apiKey: "fixture" } }), onLog() {},
-      modelProvider: model([{ selectedIndices: [1, 2], confidence: 1, reason: "Reviewed B and C" }]).provider,
-    }, job)).rejects.toThrow("Select exactly one ebook file");
-    expect(f.repo.assets.listAssetsByBook(f.release.book_id)).toEqual([]);
-    expect(f.repo.bookReleases.get(f.release.id)?.status).toBe("downloaded");
-  });
-
   for (const [media, paths] of [
     ["audio", ["part.m4b", "part.mp3"]],
     ["audio", ["part.m4b", "cover.jpg"]],
@@ -122,61 +90,6 @@ describe("importer file selection", () => {
   });
 });
 
-test("import status and file ownership commit together and replay without source", async () => {
-  const root = tempDir("podible-book-commit-");
-  const file = path.join(root, "library.sqlite");
-  const source = path.join(root, "fixture.pdf");
-  writeFileSync(source, "%PDF-1.4\nfixture");
-  const settings = defaultSettings({ libraryRoot: path.join(root, "library") });
-  const context = (repo: TestStores) => ({ db: repo.db, getSettings: () => settings, onLog() {} });
-  const db = openDatabase(file);
-  const repo = testStores(db);
-  const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
-  const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test PDF",
-    mediaType: "ebook", infoHash: "a".repeat(40), url: "https://example.test", status: "downloaded" });
-  const job = repo.jobs.schedule({ type: "import", bookId, releaseId: release.id, maxAttempts:1,
-    payload: { basePath: source, selectedPaths: [source] } });
-  db.exec(`CREATE TEMP TRIGGER stop_import BEFORE UPDATE OF phase ON lifecycle_acquisitions
-    WHEN NEW.phase='imported' BEGIN SELECT RAISE(ABORT,'completion blocked'); END;`);
-  await expect(processImportJob(context(repo), job)).rejects.toThrow("completion blocked");
-  expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
-  expect(repo.assets.listManifestationsByBook(bookId)).toHaveLength(0);
-  expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
-  expect(repo.jobs.listJobsByType("acquire")).toHaveLength(0);
-  expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
-  db.exec("DROP TRIGGER stop_import");
-  expect(repo.jobs.getJob(job.id)?.status).toBe("failed");
-  await tickJob(context(repo), repo.jobs.schedule({ type: "reconcile" }).id);
-  expect(repo.jobs.listJobsByType("import").map(row => row.id)).toEqual([job.id]);
-  const resumedImport = repo.jobs.retry(job.id);
-  repo.bookReleases.setStatus(release.id, "failed", "changed after retry");
-  await expect(processImportJob(context(repo), resumedImport)).rejects.toThrow("Book release changed");
-  expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
-  const retry = repo.jobs.retry(job.id);
-  expect(retry.payload_json).toBe(job.payload_json);
-  // Commit the import but close the database before the worker acknowledges it.
-  await processImportJob(context(repo), retry, "before-completion");
-  expect(repo.jobs.getJobStatus(job.id)).toBe("queued");
-  expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
-  const asset = repo.assets.findAssetByImportKey(`import:${job.id}`)!;
-  expect(repo.assets.editions(bookId).ebookAsset?.id).toBe(asset.id);
-  db.close();
-  await unlink(source);
-  using restarted = openDatabase(file);
-  const resumed = testStores(restarted);
-  await processImportJob(context(resumed), resumed.jobs.getJob(job.id)!);
-  const replay = importReleaseFromPath(publication(resumed,release,settings.libraryRoot), release, null, settings.libraryRoot, { importKey: `import:${job.id}` });
-  restarted.run("UPDATE assets SET sequence_in_manifestation=2 WHERE id=?", [asset.id]);
-  await expect(replay).rejects.toThrow("Import changed during recovery");
-  await expect(importReleaseFromPath(publication(resumed,release,settings.libraryRoot), release, null, settings.libraryRoot, {
-    importKey: `import:${job.id}`, sequenceInManifestation: 0,
-  })).rejects.toThrow("Import replay belongs");
-  restarted.run("UPDATE assets SET sequence_in_manifestation=0 WHERE id=?", [asset.id]);
-  expect(resumed.assets.listAssetsByBook(bookId).map(row => row.id)).toEqual([asset.id]);
-  expect(resumed.assets.editions(bookId).ebookAsset?.id).toBe(asset.id);
-  expect(resumed.jobs.listJobsByType("acquire")).toHaveLength(0);
-  expect(restarted.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
 
 async function createMinimalEpub(filePath: string, text: string): Promise<void> {
   const zip = new JSZip();

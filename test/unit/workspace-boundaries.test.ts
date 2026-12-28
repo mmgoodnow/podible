@@ -81,19 +81,31 @@ function violations(file: string, source: string) {
     if ((file.startsWith("src/integrations/") && local && !dest.startsWith("src/integrations/")) ||
         (to && /^src\/media\/(decisions|model-evidence|torrent-cache|torrent|metainfo)\.ts$/.test(file)))
       errors.push(name);
-    if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/")))
-      errors.push(name);
+    // Readers are composed by one host module and share only the public
+    // reader contracts. They have no package entrypoint of their own.
+    const registration = file === "src/worker/lifecycle/readers.ts" &&
+      /^(packages\/engine-readers\/(books|tv|movies)|packages\/engine\/values\/family)$/.test(dest);
+    const readerContract = owner === "engine-readers" && /^packages\/engine\/values\/(reading|family|evidence)$/.test(dest);
+    if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/"))
+        && !registration && !readerContract) errors.push(name);
     const builtin = ((owner === "lifecycle" || owner === "database") && name === "bun:sqlite") ||
       (file === "packages/application/settings.ts" && name === "node:path") ||
-      (file === "packages/application/reuse-digest.ts" && name === "node:crypto") ||
+      (["packages/application/reuse-digest.ts", "packages/application/local-files.ts"].includes(file) && name === "node:crypto") ||
       (file === "packages/books/performance.ts" && name === "node:crypto");
-    if (owner && ["movies","tv","video"].includes(owner) && name.startsWith("@podible/engine") && name !== "@podible/engine/rules")
+    if (owner && ["movies","tv","video"].includes(owner) && name.startsWith("@podible/engine") && !["@podible/engine/rules", "@podible/engine/values/preference",
+        "@podible/engine/values/evidence"].includes(name))
       errors.push(name);
     if (owner === "application" && name.startsWith("@podible/video") &&
         (file !== "packages/application/settings-schema.ts" || name !== "@podible/video/quality"))
       errors.push(name);
-    if (owner === "lifecycle" && name.startsWith("@podible/engine") && name !== "@podible/engine/demand")
-      errors.push(name);
+    if (owner === "lifecycle" && name.startsWith("@podible/engine") && name !== "@podible/engine/demand") {
+      const journal = ["engine-decision", "engine-readings", "engine-journal"].some(module =>
+        file === "packages/lifecycle/" + module + ".ts");
+      const data = journal && (name === "@podible/engine/values/engine" ||
+        (file.endsWith("/engine-readings.ts") && name === "@podible/engine/values/evidence"));
+      const reducer = file === "packages/lifecycle/engine-decision.ts" && name === "@podible/engine/step";
+      if (!data && !reducer) errors.push(name);
+    }
     if (owner && !local && !builtin && !edges[owner]?.some(dep => name === dep || name.startsWith(dep + "/")))
       errors.push(name);
   }
@@ -115,12 +127,20 @@ test("package dependencies are explicit and only point toward shared policy", as
     for (const dependency of violations(file, await Bun.file(path.join(root, file)).text()))
       errors.push({ file, dependency });
   }
-  for (const file of ["src/worker/acquisition.ts", "src/worker/video-attempt.ts", "packages/engine/acquisition.ts", "packages/video/facts.ts", "packages/books/files.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
+  for (const file of ["src/worker/operation-dispatcher.ts", "src/worker/lifecycle/driver.ts", "packages/engine/step.ts", "packages/video/facts.ts", "packages/books/files.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
     expect(scanned.has(file)).toBe(true);
   expect(errors).toEqual([]);
 });
 
 test("guards reject cross-format, deep relative, undeclared and reverse dependencies", () => {
+  expect(violations("packages/lifecycle/store.ts", 'import "@podible/engine/step"')).toHaveLength(1);
+  expect(violations("packages/lifecycle/engine-journal.ts", 'import "@podible/engine/step"')).toHaveLength(1);
+  expect(violations("packages/lifecycle/engine-decision.ts", 'import "@podible/engine/plans"')).toHaveLength(1);
+  expect(violations("packages/lifecycle/engine-decision.ts", 'import "@podible/engine/step"')).toHaveLength(0);
+  expect(violations("packages/application/other.ts", 'import "node:crypto"')).toHaveLength(1);
+  expect(violations("src/worker/other.ts", 'import "../../packages/engine-readers/books"')).toHaveLength(1);
+  expect(violations("packages/engine-readers/books.ts", 'import "../engine/step"')).toHaveLength(1);
+  expect(violations("packages/engine-readers/books.ts", 'import "../engine/values/reading"')).toHaveLength(0);
   for (const pkg of ["movies","tv","video"])
     expect(violations("packages/"+pkg+"/import.ts", 'import type { MediaAdapter } from "@podible/engine/acquisition"')).toHaveLength(1);
   expect(violations("packages/books/x.ts", 'const message = "Unable to import"; // from "unrelated"')).toEqual([]);

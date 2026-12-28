@@ -100,7 +100,7 @@ test("TV cleanup ignores completed history but guards a returning job", async ()
     let last = 0;
     for (let i = 0; i < 105; i++) {
       const { acquisition } = admittedJob(f.repo.jobs, storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.request.requestId, reason: "initial" }).primary!), { status: "succeeded" });
-      last = acquisition.job_id!;
+      last = f.repo.jobs.acquisitionReceipt("tv:"+acquisition.id);
       f.repo.tv.finishAcquisition(acquisition.id);
     }
     return last;
@@ -187,7 +187,7 @@ test("TV cleanup distinguishes terminal failure from a real retry", async () => 
   const { acquisition } = admittedJob(f.repo.jobs, storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.request.requestId, reason: "recovery" }).primary!), { status: "failed" });
   expect(acquisition.finished_at).toBeNull();
   const queued = await f.queue();
-  f.repo.jobs.retry(acquisition.job_id!);
+  expect(f.repo.operations.retryFailed("acquisition","acquisition:tv:"+acquisition.id)).toBe(true);
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
 });
 

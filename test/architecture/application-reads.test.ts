@@ -91,9 +91,7 @@ test("A5.2 agree on mixed episode readiness across viewer and operator reads", a
   f.tv.addRelease("first", ["tvdb:7001"]);
   const published = await retry(ready);
   const live = await f.subscribe("one");
-  const change = live();
-  await f.run("tv", published);
-  await change;
+  await Promise.all([live(), f.run("tv", published)]);
   expect(f.selections()).toEqual([[`tv:${targetId}:${ready}`, "tv:" + f.repo.tv.activeEpisodes(targetId)[0]!.version_id, "active"]]);
 
   const failure = await retry(failed);
@@ -137,9 +135,7 @@ test("A5.2 share verified episodes without widening either request or marking ga
   expect(second.acquisitions.map(row => row.id)).toContain(shared);
   const pack = f.tv.addPack("shared", ["tvdb:7001","tvdb:7002","tvdb:7000"]);
   const one = await f.subscribe("one"), two = await f.subscribe("two");
-  const changed = Promise.all([one(), two()]);
-  await f.run("tv", shared);
-  await changed;
+  await Promise.all([one(), two(), f.run("tv", shared)]);
   f.tv.clearOffers();
   for (const row of second.acquisitions) await f.run("tv", row.id, row.id === shared ? "done" : "waiting");
   const remainder = f.repo.tv.acquisitions(targetId).find(row => row.reason === "recovery")!;

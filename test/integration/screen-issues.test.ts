@@ -1,3 +1,4 @@
+import { finishFixtureVideo } from "../fixtures/pressure";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -35,13 +36,11 @@ async function runUntil(runtime: Awaited<ReturnType<typeof startRuntime>>, condi
 function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequestResult) {
   const { targetId, requestId, episodeIds } = request;
   const { acquisition } = s.repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: episodeIds }).primary!;
-  const claim = s.repo.operations.claim("tv_acquire", { leaseMs: 30_000, concurrency: 1 })!;
   const files = episodeIds.map(episode => ({
     id: "file-" + episode, relativePath: "private/" + episode + ".mkv", sizeBytes: 5, probe: {}, episodeIds: [episode],
   }));
   const version = s.repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, files);
-  s.repo.tv.finishAcquisition(acquisition.key!);
-  s.repo.operations.advance(claim, () => ({ to: "done" }));
+  finishFixtureVideo(s.repo,"tv",acquisition.key!);
   return (episode: number) => s.repo.jobs.transaction(() => {
     const revision = s.repo.tv.target(targetId)!.revision;
     s.repo.tv.stagePublication(targetId,version,revision,[episode]);
@@ -171,8 +170,8 @@ test("report, job and enqueue command commit atomically; a missing agent does no
     await runtime.stop();
     runtime = undefined;
     s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
-    s.db.exec(`CREATE TEMP TRIGGER reject_issue_enqueue BEFORE INSERT ON job_executions
-      WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='screen_issue_diagnosis'
+    s.db.exec(`CREATE TEMP TRIGGER reject_issue_enqueue BEFORE INSERT ON operations
+      WHEN NEW.kind='screen_issue_diagnosis'
       BEGIN SELECT RAISE(ABORT, 'fixture rejected issue enqueue'); END`);
     expect((await s.trpc("create", report(), "one", true)).status).toBe(500);
     expect(s.db.query("SELECT id FROM screen_issues").all()).toEqual([]);
@@ -252,7 +251,11 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     expect(s.repo.screenIssues.diagnosisInput(otherReport.id)?.evidence?.currentFinding).toBe("publication-recorded");
     publish(episode!.id);
 
-    const snapshot = () => [...tvState, "settings", "screen_issues", "jobs"].map(table => s.db.query(`SELECT * FROM ${table}`).all());
+    const snapshot = () => ({
+      library: [...tvState, "settings", "screen_issues"].map(table => s.db.query(`SELECT * FROM ${table}`).all()),
+      work: s.db.query("SELECT * FROM operations WHERE kind<>'screen_issue_diagnosis' ORDER BY receipt").all(),
+      diagnoses: s.db.query("SELECT id,input_json FROM operations WHERE kind='screen_issue_diagnosis' ORDER BY receipt").all(),
+    });
     const before = snapshot();
     const evidence = { scope: "tv-episode", category: "playback", filedFinding: "no-publication-recorded", currentFinding: "publication-recorded" } as const;
     expect(screenIssueInboxPageSchema.parse((await s.rpc("inbox", {}, "admin")).result).reports.map(row => row.assessment)).toEqual([null, null]);
@@ -272,7 +275,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     const diagnosis = (await s.rpc("diagnose", { reportId: saved.id }, "admin")).result;
     expect(diagnosis).toMatchObject({ status: "assessed", assessment: { evidence, focus: "playback-unverified", suggestedCheck: "check-plex-playback" } });
     expect(snapshot()).toEqual(before);
-    expect(s.repo.jobs.listJobsByType("tv_acquire").map(job => job.status)).toEqual(["succeeded"]);
+    expect(s.db.query("SELECT status FROM operations WHERE kind='acquisition'").values()).toEqual([["done"]]);
     expect((await s.rpc("listMine")).result).toEqual({ reports: [otherReport, saved], nextBeforeId: null });
 
     const reader = createPodibleFetchHandler(repo.db, Date.now());

@@ -50,7 +50,7 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
         .map(table=>db.query("SELECT count(*) FROM "+table).values()[0]![0]);
       const tv = tvRouter.routes.request;
       const commands=[
-        async()=>{const r=await ctx().execute(libraryRouter.routes.create, {openLibraryKey});expect(new Set(r.acquisition_ids).size).toBe(2);expect(r.acquisition_ids).toContain(r.acquisition_id);return [r.book!.id,...r.acquisition_ids.sort()];},
+        async()=>{const r=await ctx().execute(libraryRouter.routes.create, {openLibraryKey});expect(new Set(r.acquisition_ids).size).toBe(2);expect(r.acquisition_ids).toContain(r.acquisition_id!);return [r.book!.id,...r.acquisition_ids.sort()];},
         async()=>{const {request:r}=await ctx().execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId});return [r.id,r.acquisition!.id];},
         async()=>{const {request:r}=await ctx().execute(tv, {tmdbId:70,seasonNumbers:[1]});return [r.requestId];},
         async()=>{const r=await ctx().execute(itemsRouter.routes.request, album);return [r.requestId,r.acquisitionId];},

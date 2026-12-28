@@ -1,5 +1,5 @@
+import { finishFixtureVideo } from "../fixtures/pressure";
 import { forMovieAdmission, forStateWrite } from "../fixtures/inputs";
-import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
@@ -23,13 +23,13 @@ async function fixture() {
   const movie = { tmdbId: 1, title: "Owned movie", originalTitle: "Owned movie", year: 2020, overview: "Fixture",
     originalLanguage: "en", posterUrl: null, imdbId: null };
   const request = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
-  const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial"), { status: "succeeded" }).acquisition;
+  const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(contentRoot, relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, Buffer.alloc(5000, 65));
   const facts = { identityVerified: true, source: "web" as const, cut: null, proper: false, width: 1280, height: 720,
     videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"] };
   const versionId = repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 5000, probe: {} }]);
-  publishFixtureMovie(repo.movies, request.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
+  publishFixtureMovie(repo.movies, request.targetId, versionId, 0); finishFixtureVideo(repo, "movie", acquisition.id);
   const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
   db.query("UPDATE lifecycle_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);
   const stat = await fs.stat(canonical, { bigint: true });
@@ -102,7 +102,7 @@ test("supersession retains only verified absence tombstones and never overwrites
   const acquisition = queueMovieAcquisition(forMovieAdmission(f.repo), f.request.targetId, "recovery").acquisition;
   const id = randomUUID();
   const newer = f.repo.movies.recordVersion(acquisition.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
-  publishFixtureMovie(f.repo.movies, f.request.targetId, newer, 2); f.repo.movies.finishAcquisition(acquisition.id);
+  publishFixtureMovie(f.repo.movies, f.request.targetId, newer, 2); finishFixtureVideo(f.repo, "movie", acquisition.id);
   await fs.unlink(f.canonical);
   f.supersede({ present: [], absent: [f.fileId] });
   expect(f.repo.movies.target(f.request.targetId)!.active_version_id).toBe(newer);
@@ -125,7 +125,7 @@ test("seed bindings include every removal-file origin but not other downloads at
   const next = queueMovieAcquisition(forMovieAdmission(f.repo), f.request.targetId, "recovery").acquisition;
   const id = randomUUID();
   const version = f.repo.movies.recordVersion(next.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
-  f.repo.movies.finishAcquisition(next.id);
+  finishFixtureVideo(f.repo, "movie", next.id);
   const bind = (hash: string) => f.repo.movies.bindDownload(next.id, { clientId: "fixture-client", nativeId: hash.repeat(40) },
     { rootId: "movies", relativePath: `new-seed-${hash}` }, `new-release-${hash}`);
   bind("b");

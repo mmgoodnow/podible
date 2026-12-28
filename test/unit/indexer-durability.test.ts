@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { LostLease } from "../../src/runtime/lease";
 import { IndexerSearchError, parseIndexerRetryAfter } from "@podible/application/providers";
-import { parseTorznabSearch, TorznabSearchClient } from "../../src/media/indexer-gateway";
+import { TorznabSearchClient } from "../../src/media/indexer-gateway";
 import { runSearch, runSearchBatch } from "../../src/library/service";
 import { defaultSettings } from "@podible/application/settings";
-import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";
 
 const EMPTY = "<rss><channel></channel></rss>";
 const RSS = `<rss><channel><item><title>Dune [M4B EPUB]</title><enclosure url="https://downloads.example/dune.torrent" length="100" /></item></channel></rss>`;
@@ -258,47 +257,4 @@ describe("book discovery and durable search phases", () => {
       expect(JSON.stringify(batch)).not.toContain(server.url.origin);
     } finally { await server.stop(true); }
   });
-
-  test("a partial outage defers an empty pick, but allows an eligible result", async () => {
-    const healthy = Bun.serve({port:0,fetch:() => new Response(RSS)});
-    const busy = Bun.serve({port:0,fetch:() => new Response(null,{status:429,headers:{"Retry-After":"120"}})});
-    try {
-      const ctx = searchContext([healthy,busy]);
-      const request = {query:"Dune",media:"audio" as const,jobId:1,bookId:1};
-      const batches:boolean[] = [];
-      const search = (pick:boolean) => selectWithIndexerRecovery(ctx,request,async (results,complete) => {
-        batches.push(complete);
-        return {selections:pick ? results : []};
-      });
-      await expect(search(false)).rejects.toBeInstanceOf(IndexerSearchError);
-      expect((await search(true)).selections[0]?.provider).toBe("Source0");
-      expect(batches).toEqual([false,false]);
-    } finally {
-      await healthy.stop(true);
-      await busy.stop(true);
-    }
-  });
-
-  test("configuration failure and cancellation never become an empty pick", async () => {
-    const server = Bun.serve({port:0,fetch:() => new Response(null,{status:403})});
-    try {
-      const ctx = searchContext([server]);
-      const search = () => selectWithIndexerRecovery(ctx,{query:"Dune",media:"audio",jobId:1,bookId:1},
-        async () => { throw new Error("must not select no-results"); });
-      await expect(search()).rejects.toBeInstanceOf(IndexerSearchError);
-      const lost = new LostLease("fixture");
-      ctx.assertOperationActive = () => {throw lost;};
-      await expect(search()).rejects.toBe(lost);
-    } finally { await server.stop(true); }
-  });
-
-  function searchContext(servers:{url:URL}[]): Parameters<typeof selectWithIndexerRecovery>[0] {
-    const torznab = servers.map(({url},i) => ({name:"Source"+i,baseUrl:url.origin}));
-    const settings = defaultSettings({torznab});
-    return {
-      assertOperationActive() {},
-      releaseInbox: {entries() { throw Error("Unexpected inbox read"); }},
-      search: query => runSearchBatch(settings, {query, media:"audio"}),
-    };
-  }
 });

@@ -161,7 +161,7 @@ export function external(root:string, mode:string) {
         url:"https://tracker.invalid/"+infoHash,sizeBytes:size,seeders:1,leechers:0,raw:{}});
     }
   }
-  spyOn(indexerGateway,"search").mockImplementation(async (_sources,query,media)=>{
+  const search=spyOn(indexerGateway,"search").mockImplementation(async (_sources,query,media)=>{
     record(root,"search",media);
     if(mode==="search-gate" || (mode==="movie-search-gate" && media==="movie")) {
       record(root,"search-blocked",media);
@@ -171,13 +171,13 @@ export function external(root:string, mode:string) {
     return {results:sets[media].filter(o=>!extra.length || media!=="audio" ||
       o.title.startsWith(String(query))).map(o=>({...o,mediaType:media})),failures:[]};
   });
-  spyOn(offers,"fetchReleaseMetainfo").mockImplementation(async o=>{
+  const metainfo=spyOn(offers,"fetchReleaseMetainfo").mockImplementation(async o=>{
     record(root,"file-list",o.key);
     // Autobrr supplies a download locator but no torrent hash.
     const infoHash=o.infoHash ?? new URL(o.url).pathname.split("/").at(-1)!;
     return releases.get(infoHash)!.meta;
   });
-  spyOn(managed,"managedClient").mockImplementation((_rootId,downloadRoot)=>{
+  const managedClient=spyOn(managed,"managedClient").mockImplementation((_rootId,downloadRoot)=>{
     if(mode==="no-client") {
       record(root,"client-open","unavailable");
       throw Error("This operation must not require a download client");
@@ -299,4 +299,9 @@ export function external(root:string, mode:string) {
     };
     return client as ReturnType<typeof managed.managedClient>;
   });
+  return {[Symbol.dispose]() {
+    managedClient.mockRestore();
+    metainfo.mockRestore();
+    search.mockRestore();
+  }};
 }

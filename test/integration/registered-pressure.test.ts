@@ -16,7 +16,7 @@ async function published(f: Host) {
   const services = { itemServices: disc.services, retentionAdapters: f.adapters };
   const work = await disc.services.families[0]!.resolve(album.catalogId);
   const request = () => f.repo.itemJobs.request(f.user.id, album.family, work);
-  const { jobId } = request();
+  const jobId = f.repo.jobs.acquisitionReceipt(request().acquisitionId!);
   await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(jobId!) === "succeeded");
   const version = [...disc.published.keys()][0]!;
   for (const { id } of work.items) f.repo.itemJobs.store.accessed(id, version);
@@ -80,7 +80,7 @@ test("registered shared file survives interrupted pressure and renewed demand: "
   expect(fs.existsSync(canonical)).toBe(false);
   await f.reopen();
   f.repo.jobs.retry(job.id);
-  const renewal = request().jobId!;
+  const renewal = f.repo.jobs.acquisitionReceipt(request().acquisitionId!);
   using discovery = spyOn(services.itemServices, "discover");
   delete f.adapters.afterCheckpoint;
   const id = (jobId: number) => f.repo.jobs.getJobExecution(jobId)!.run_id;

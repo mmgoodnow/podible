@@ -1,6 +1,5 @@
 import type { Receipt } from "@podible/lifecycle/store";
 import type { TestStores } from "./stores";
-import type { Database } from "bun:sqlite";
 import type { JobLifecycle } from "../../src/db/job-status";
 import type { LibraryStore } from "../../src/db/library-store";
 
@@ -28,32 +27,14 @@ export function seedJob(repo: LibraryStore, { status, ...input }: Parameters<Lib
   return status ? setJob(repo, job.id, { status }) : job;
 }
 
-/** Adjust only historical execution state or retry budget after normal admission. */
-export function admittedJob<T extends { acquisition: { job_id: number | null }; shared: boolean }>(
+/** Resolve the direct operation, including when a movie and TV attempt have the same numeric key. */
+export function admittedJob<T extends { acquisition: { id: number }; shared: boolean }>(
   repo: LibraryStore, result: T, { maxAttempts, ...state }: Partial<JobLifecycle> & { maxAttempts?: number },
 ): T {
-  const id = result.acquisition.job_id;
-  if (result.shared || !id) throw Error("Expected a newly admitted job");
-  if (maxAttempts !== undefined) repo["db"].run("UPDATE operations SET max_attempts=? WHERE receipt=?", [maxAttempts,id]);
-  if (Object.keys(state).length) setJob(repo,id,state);
+  if (result.shared) throw Error("Expected a newly admitted acquisition");
+  const family = "request_id" in result.acquisition ? "tv" : "movie";
+  const receipt = repo.acquisitionReceipt(family + ":" + result.acquisition.id);
+  if (maxAttempts !== undefined) repo["db"].run("UPDATE operations SET max_attempts=? WHERE receipt=?", [maxAttempts,receipt]);
+  if (Object.keys(state).length) setJob(repo,receipt,state);
   return result;
-}
-
-// Old databases can contain an independently queued duplicate movie job or a
-// publisher created after staging. Neither is a valid new admission.
-export function historicalWriter(db: Database, source:
-  | { type: "movie_acquire"; acquisitionId: number }
-  | { type: "item_lifecycle"; acquisitionId: string; workId: string }) {
-  const payload = source.type === "movie_acquire" ? { acquisitionId: source.acquisitionId }
-    : { v: 1, id: source.acquisitionId, action: "initial", workId: source.workId };
-  const now = Date.now();
-  const row = db.run("INSERT INTO jobs(type,payload_json,created_at,acquisition_id) VALUES(?,?,?,?)",
-    [source.type, JSON.stringify(payload), new Date(now).toISOString(), source.type === "item_lifecycle" ? source.acquisitionId : null]);
-  const jobId = Number(row.lastInsertRowid);
-  const run = `job:${source.type}:${jobId}:0`;
-  db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms) VALUES(?,?,?,?,'ready',?,?)`,
-    [run,source.type,source.type === "movie_acquire" ? "acquire" : "discover",
-      JSON.stringify({v:1,jobId,generation:0}), now, now]);
-  db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [jobId,run]);
-  return jobId;
 }

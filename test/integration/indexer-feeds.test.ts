@@ -703,7 +703,7 @@ for (const outage of ["cooldown", "429", "503", "403"] as const) {
             })
           : new Response(xml([result(`healthy-${url.searchParams.get("cat")}`)], 0, 1));
       });
-      const runtime = await s.start();
+      await s.start();
       const job = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 3 });
       await s.done(job.id);
       expect(mediaCalls).toEqual(["movie", "tv", "audio", "ebook"]);
@@ -771,7 +771,7 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
       if (url.pathname === "/1/api") throw new Error("Blocked page unexpectedly fetched again");
       return new Response(xml([result("healthy-first")], 0, 1));
     });
-    const restarted = await s.start();
+    await s.start();
     s.repo.jobs.retry(job.id);
     await s.done(job.id);
     expect(s.repo.jobs.jobExecutionGeneration(job.id)).toBe(0);
@@ -841,7 +841,7 @@ for (const interruption of ["cancellation", "configuration", "programming"] as c
       const job = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
       await runtime.reconcile();
       await until(() => entered);
-      if (interruption === "cancellation") s.repo.jobs.cancel(job.id, "Fixture cancellation");
+      if (interruption === "cancellation") s.repo.jobs.cancel(job.id);
       if (interruption === "configuration") {
         const settings = s.repo.settings.ensureSettings();
         settings.prowlarr.apiKey = "repaired-key";
@@ -970,7 +970,7 @@ test("retrying an interrupted dispatch after successful promotion uses the sourc
       WHEN NEW.kind='movie_feed_match' AND NEW.status='done'
       BEGIN SELECT RAISE(ABORT,'dispatch interrupted'); END`);
     const runtime = await s.start();
-    await s.done(initial.job_id!);
+    await s.done(s.repo.jobs.acquisitionReceipt("movie:"+initial.id));
     const originalVersion = s.repo.movies.target(
       request.targetId,
     )!.active_version_id!;
@@ -985,7 +985,7 @@ test("retrying an interrupted dispatch after successful promotion uses the sourc
     const upgrade = s.repo.movies.acquisitions(request.targetId)[0]!;
     await until(async () => {
       await runtime.reconcile();
-      return s.repo.jobs.getJobStatus(upgrade.job_id!) === "succeeded";
+      return s.repo.jobs.getJobStatus(s.repo.jobs.acquisitionReceipt("movie:"+upgrade.id)) === "succeeded";
     });
     const promoted = s.repo.movies.target(request.targetId)!;
     expect(promoted.active_version_id).not.toBe(originalVersion);
@@ -997,7 +997,7 @@ test("retrying an interrupted dispatch after successful promotion uses the sourc
         request.targetId,
         match.id,
       ),
-    ).toEqual({ job_id: upgrade.job_id! });
+    ).toEqual({ job_id: s.repo.jobs.acquisitionReceipt("movie:"+upgrade.id) });
     expect(s.repo.operations.get(sourceRunId)?.status).toBe("failed");
     s.db.exec("DROP TRIGGER interrupt_dispatch");
     s.repo.jobs.retry(match.id);
@@ -1041,7 +1041,7 @@ test("RSS routes an upgrade through SQLite without searches, keeps old content u
       release = resolve;
     });
     await s.start();
-    await s.done(first.job_id!);
+    await s.done(s.repo.jobs.acquisitionReceipt("movie:"+first.id));
     const verify = s.fixture.services.library.verify;
     s.fixture.services.library.verify = async (...args) => {
       paused = true;
@@ -1079,7 +1079,7 @@ test("RSS routes an upgrade through SQLite without searches, keeps old content u
     );
     expect(normalized.key).not.toBe(better.key);
     release();
-    await s.done(upgrade.job_id!);
+    await s.done(s.repo.jobs.acquisitionReceipt("movie:"+upgrade.id));
     const selected = s.repo.movies.target(request.targetId)!.active_version_id!;
     expect(selected).not.toBe(oldId);
     expect(movieRequestView(forMovieRequestView(s.repo), request.requestId)).toMatchObject({
@@ -1167,7 +1167,7 @@ test("a busy acquisition durably waits, then consumes its retained RSS candidate
     expect(s.count("release_considerations")).toBe(0);
     expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
     release();
-    await s.wait(() => s.repo.jobs.getJob(acquisition.job_id!)?.status === "succeeded");
+    await s.wait(() => s.repo.jobs.getJob(s.repo.jobs.acquisitionReceipt("movie:"+acquisition.id))?.status === "succeeded");
     s.repo.operations.wake(waiting.run_id);
     await s.wait(
       () =>

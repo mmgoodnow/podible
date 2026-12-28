@@ -28,7 +28,7 @@ for (const loseSeed of [false, true]) test(`SQLite restores a lost selected movi
   };
   try {
     const initial = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial").acquisition;
-    await until(() => repo.jobs.getJob(initial.job_id!)?.status === "succeeded");
+    await until(() => repo.operations.get("acquisition:movie:"+initial.id)?.status === "done");
     const oldId = repo.movies.target(requested.targetId)!.active_version_id!, old = repo.movies.version(oldId)!;
     await fs.unlink(path.join(root, "objects", old.files[0]!.relativePath));
     if (loseSeed) for (const download of repo.movies.downloads(requested.targetId)) {

@@ -1,5 +1,5 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
-import { copyFile, readFile } from "node:fs/promises";
+import { copyFile, readFile, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
 import type { Terms } from "@podible/engine/values/evidence";
 import type { Decision, Event, Facts } from "@podible/engine/values/engine";
@@ -114,6 +114,9 @@ for (const media of ["movie", "tv"] as const) test(
       expect(active).toHaveLength(1);
       const [item, version] = active[0]!.map(String);
       const oldLink = plex()[0]!;
+      const oldObject = await realpath(oldLink);
+      expect(oldObject).toStartWith(join(managedRoot, "objects") + "/");
+      const originalBytes = await readFile(oldObject);
       const playback = async (expected: "720p" | "1080p") => {
         if (media === "movie") {
           const movie = await app.rpc("movies.get", { tmdbId: fixtureMovie.tmdbId });
@@ -219,6 +222,8 @@ for (const media of ["movie", "tv"] as const) test(
       await run();
       await playback("1080p");
       const switched = current();
+      expect(await realpath(plex().at(-1)!)).not.toBe(oldObject);
+      expect((await readFile(oldObject)).equals(originalBytes)).toBe(true);
 
       at(17_000);
       await poll(weaker, "Weaker", true);

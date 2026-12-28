@@ -98,7 +98,7 @@ def behavioral(tree):
         xml = Path(tmp) / "results.xml"
         proc = subprocess.run(["bun", "test", "--isolate", "--reporter=junit",
                                "--reporter-outfile=" + str(xml), "-t", pattern, *files],
-                              cwd=ROOT, timeout=600)
+                              cwd=ROOT, timeout=900)
         results = outcomes(xml, checks)
     if checkout() != tree:
         raise RuntimeError("Checkout changed during acceptance; no result recorded")

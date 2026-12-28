@@ -1,5 +1,5 @@
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { forGetBookTranscriptStatus, forRenewPlexOwnerToken } from "../fixtures/inputs";
-import { setJob, seedJob } from "../fixtures/jobs";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -120,8 +120,8 @@ describe("podible http", () => {
       const cookie = createBrowserSessionCookie(repo, { isAdmin: true });
       const result = await rpc(handler, "snatch.create", params, 1, { cookie });
       expect(result.error).toBeUndefined();
-      expect(result.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
-      expect(repo.jobs.getJob(result.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+      expect(result.result).toEqual({ acquisitionId: expect.any(String), idempotent: false, parts: 1 });
+      expect(repo.operations.get("acquisition:"+result.result.acquisitionId)).toMatchObject({kind:"acquisition",status:"ready"});
       expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
       expect(add).not.toHaveBeenCalled();
       expect(inspect).not.toHaveBeenCalled();
@@ -144,10 +144,8 @@ describe("podible http", () => {
       }
       const release = repo.bookReleases.byInfoHash(hash)!;
       expect(release).toMatchObject({ book_id: book.id, info_hash: hash, provider: params.provider, url: params.url });
-      const jobs = repo.jobs.listReleaseDownloadJobs(release.id);
-      expect(jobs).toHaveLength(1);
-      expect(jobs[0]!.id).toBe(result.result.jobId);
-      expect(repo.jobs.acquisitionParts.source(jobs[0]!,release.id)?.infoHash).toBe(hash);
+      expect(repo.db.query("SELECT acquisition_id FROM lifecycle_release_sources WHERE release_id=?").values("book:"+release.id))
+        .toEqual([[result.result.acquisitionId]]);
       expect(bookTorrentClient.adds).toEqual([hash]);
       expect(bookTorrentClient.resumes).toEqual([hash]);
       expect(repo.bookTorrents.get(hash)).toMatchObject({
@@ -641,8 +639,13 @@ describe("podible http", () => {
       status: "failed",
     });
     repo.bookReleases.setStatus(failedRelease.id, "failed", "boom");
-    const runningJob = seedJob(repo.jobs, { type: "acquire", bookId: book.id, status: "running" });
-    const failedJob = seedJob(repo.jobs, { type: "acquire", bookId: failed.id, payload: { bookId: failed.id, media: ["audio"] }, status: "failed" });
+    const admitted = (bookId:number) => {
+      const id = repo.jobs.admit({kind:"book",bookId, formats:["audio"]}).primary!.acquisition.id;
+      return repo.operations.claimIndependent(acquisitionWork,"acquisition:"+id)!;
+    };
+    const runningJob = admitted(book.id);
+    const failedJob = admitted(failed.id);
+    repo.operations.advance(failedJob,()=>({to:"retry",reason:"offline",at:Date.now(),limit:1}));
 
     const fetchHandler = createPodibleFetchHandler(repo.db, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
@@ -674,11 +677,11 @@ describe("podible http", () => {
     const browser = client(userCookie);
     const working = await browser.book.activity.query({ bookId: book.id });
     expect(working.activeAcquisition).toBe(true);
-    expect(working.jobs).toMatchObject([{ id: runningJob.id, type: "acquire", status: "running", state: "running" }]);
+    expect(working.jobs).toMatchObject([{ id: repo.jobs.acquisitionReceipt(runningJob.id.slice(12)), type: "acquisition", status: "running", state: "running" }]);
     expect(working.jobs).toHaveLength(1);
     const broken = await browser.book.activity.query({ bookId: failed.id });
     expect(broken.activeAcquisition).toBe(false);
-    expect(broken.jobs).toMatchObject([{ id: failedJob.id, type: "acquire", status: "failed", state: "failed" }]);
+    expect(broken.jobs).toMatchObject([{ id: repo.jobs.acquisitionReceipt(failedJob.id.slice(12)), type: "acquisition", status: "failed", state: "failed" }]);
     expect(broken.jobs).toHaveLength(1);
     expect(broken.jobs[0]?.message).toContain("could not finish");
     const ready = await rpc(fetchHandler, "library.get", { bookId: book.id }, 1, { cookie: userCookie });
@@ -2339,7 +2342,7 @@ describe("podible http", () => {
 
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
-    const partOne = repo.assets.addAsset({
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -2358,7 +2361,7 @@ describe("podible http", () => {
         },
       ],
     });
-    const partTwo = repo.assets.addAsset({
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",

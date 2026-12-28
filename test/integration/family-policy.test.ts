@@ -128,9 +128,9 @@ function journey(f: Host, family: Family) {
       const token = rpcToken(f.repo, f.user.id);
       const ctx = () => rpcContext(f.repo, token, services);
       const request = await ctx().execute(itemsRouter.routes.request, album);
-      await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(request.jobId!) === "succeeded");
+      await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(f.repo.jobs.acquisitionReceipt(request.acquisitionId!)) === "succeeded");
       const upgrade = await ctx().execute(itemsRouter.routes.upgrade, { requestId: request.requestId });
-      return { services, items: itemIds, job: upgrade.jobId!, nativeId: offer("remaster").transfer.nativeId };
+      return { services, items: itemIds, job: f.repo.jobs.acquisitionReceipt(upgrade.acquisitionId!), nativeId: offer("remaster").transfer.nativeId };
     },
   };
 }
@@ -161,6 +161,7 @@ for (const [family, request] of [["book", bookJourney], ["movie", movieJourney],
       return result;
     });
     const { items, nativeId } = await request(f);
+    expect(destination).toHaveBeenCalled();
     expect(interrupted).toBe(true);
     const published = active(f);
     expect(published.map(row => row.item_id)).toEqual([...items].sort());

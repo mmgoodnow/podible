@@ -1,8 +1,5 @@
 import { historicalSeed } from "../fixtures/historical-reuse";
-import {
-  forCancelCrossSeedBackfill, forCrossSeedBackfillStatus, forMovieAdmission, forQueueCrossSeed,
-  forQueueSelectedCrossSeeds, forRememberSelectedCopies, forStartCrossSeedBackfill,
-} from "../fixtures/inputs";
+import { forCancelCrossSeedBackfill, forCrossSeedBackfillStatus, forMovieAdmission, forQueueCrossSeed, forStartCrossSeedBackfill } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
@@ -15,17 +12,13 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
-import { startCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill,
-  type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
+import { startCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill, type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
 import type { IndexerGateway, IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
 import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/application/providers";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
-import { discoveryTick, feedTask } from "../fixtures/feed-worker";
-import { releaseOfferFromResult } from "../../src/media/release-offer";
-import { rememberSelectedCopies } from "../../src/media/selected-copies";
+import { discoveryTick } from "../fixtures/feed-worker";
 import { feedIdentity } from "../../src/media/release-inbox";
 
 const source = { name: "Fixture tracker", baseUrl: "https://fixture.invalid/1/api", apiKey: "private-secret" };
@@ -136,54 +129,6 @@ test("every format checks the same intact version files for eligibility, plannin
     }
   } finally { await f.close(); }
 });
-
-for (const first of ["rss", "acquisition-search"] as const) {
-  test(`the same offer from ${first}, another discovery path and a rescan has one owner`, async () => {
-    const f = await fixture();
-    try {
-      f.movie();
-      const scope = { media: "movie" as const, targetId: f.repo.movies.targets()[0]!.id };
-      const now = new Date().toISOString(), feed = feedIdentity(source, scope.media);
-      f.repo.releaseInbox.ensureFeed(feed, source.name, scope.media, now);
-      const releaseIds = f.repo.releaseInbox.ingest(feed, [result(scope.media)], now);
-      const job = f.repo.jobs.schedule({ type: "torrent_reuse_feed", payload: { releaseIds } });
-      const primary = releaseOfferFromResult(result(scope.media, "primary"));
-      const copy = releaseOfferFromResult({ ...result(scope.media), seeders: 12 });
-      rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [copy]);
-      const selected = () => queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(testStores(f.db)), scope, 1, primary.key);
-      const rss = () => feedTask({ ...f.ctx, db: f.db }, job);
-      if (first === "rss") await rss();
-      else selected();
-      const [receipt] = f.repo.crossSeed.receipts();
-      if (!receipt?.jobId) throw Error("Expected historical job");
-      // The opposite discovery path must recognize the same durable command.
-      using reader = openDatabase(path.join(f.root, "app.sqlite"));
-      expect(testStores(reader).crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
-        commandHash: receipt!.commandHash, offerKey: copy.key,
-      });
-      if (first === "rss") expect(selected()[0]?.jobId).toBe(receipt!.jobId);
-      await rss();
-      expect(selected()[0]?.jobId).toBe(receipt!.jobId);
-      const id = randomUUID();
-      await f.run(id, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });
-      expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ queued: 0, skipped: 1 });
-      expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
-      expect(f.repo.crossSeed.receipts().map(r => r.origin)).toEqual([first]);
-      const actions = () => f.repo.releaseInbox.releaseFeedPage({ limit: 1 }).items[0]!.actions;
-      expect(actions()).toMatchObject([{ purpose: "cross-seed", status: "candidate", targetId: scope.targetId }]);
-      // A worker may have read the receipt before the feed linked the offer.
-      f.repo.crossSeed.recordOutcome(receipt!, { kind: "skipped", at: now, reason: "No matching files" }, []);
-      expect(actions()).toMatchObject([{ purpose: "cross-seed", status: "not-seeded", targetId: scope.targetId }]);
-      const another = releaseOfferFromResult(result(scope.media, "another"));
-      const saved = rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [{ ...copy, seeders: 42 }, another]);
-      expect(saved.copies.map(row => row.offer)).toEqual([copy, another]);
-      expect(selected().map(row => row.jobId)).toEqual([receipt!.jobId, expect.any(Number)]);
-      expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(2);
-      expect(() => rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [{ ...copy, provider: "wrong" }]))
-        .toThrow("Copy identity changed");
-    } finally { await f.close(); }
-  });
-}
 
 test("backfill snapshots all formats, separates same-title TV identities, and exposes no credentials", async () => {
   const f = await fixture();
@@ -427,7 +372,7 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
     const requestId = randomUUID(), sources = async () => [source];
     const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId });
     const tick = operationDispatcher(f.ctx, { backfill: {
-      sources, gateway: gateway(async (_, query, media) =>
+      sources, gateway: gateway(async (_, _query, media) =>
         media === "audio" ? { results: [], failures: [indexerFailure("offline",429,Date.now()-1)] }
           : { results: [result(media)], failures: [] }) } });
     expect(await tick()).toBe(true);
@@ -439,7 +384,7 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
     const claim = () => ops.claim("torrent_reuse_backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
     const calls: string[] = [];
     const deadline = Date.now() + 60_000;
-    const work = discoveryTick(f.ctx, jobId, { backfill: { sources, gateway: gateway(async (_, query, media) => {
+    const work = discoveryTick(f.ctx, jobId, { backfill: { sources, gateway: gateway(async (_, _query, media) => {
       calls.push(media);
       if (scenario === "cancel") cancelCrossSeedBackfill(forCancelCrossSeedBackfill(f.repo), requestId);
       if (scenario === "lost lease") ops.cancel(id);

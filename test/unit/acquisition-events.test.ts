@@ -1,4 +1,4 @@
-import { storedTvAttempt } from "../fixtures/jobs";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
@@ -95,19 +95,21 @@ test("native publications share one stream; reconnect wakes all but a timeline u
   for (const episode of entry.episodes) episode.airDate = "2020-01-01";
   const tv = repo.tv.request(user.id, entry, policy, entry.episodes.slice(1).map(ep => ep.key));
   const [stale, episode, ...pack] = tv.episodeIds;
-  const admit = (items: number[]) => storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: items }).primary!).acquisition;
+  const admitTv = (episodes: number[]) => repo.jobs.admit({
+    kind: "tv", requestId: tv.requestId, reason: "initial", episodes,
+  }).primary!.acquisition.id;
   const runs: string[] = [];
-  for (const acquisition of [
-    admit([stale!]), queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition,
-    admit([episode!]), admit(pack),
-  ]) {
-    const job = repo.jobs.getJob(acquisition.job_id!)!;
-    const id = repo.jobs.getJobExecution(job.id)!.run_id!;
+  for (const [acquisition, source] of [
+    [admitTv([stale!]), "plex:16"],
+    ["movie:" + queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition.id, "plex:15"],
+    [admitTv([episode!]), "plex:16"],
+    [admitTv(pack), "plex:16"],
+  ] as const) {
+    const id = "acquisition:" + acquisition;
+    const claim = ops.claimIndependent(acquisitionWork, id)!;
     runs.push(id);
-    const source = job.type === "movie_acquire" ? "plex:15" : "plex:16";
-    const claim = ops.claim(job.type, {id, concurrency:1, leaseMs:30_000})!;
-    ops.advance(claim, () => ({to:"waiting", stage:"verify-publication", deadline:Date.now()+60_000, state:{source}}));
-    if (id === runs[0]) repo.jobs.cancel(job.id);
+    ops.advance(claim, () => ({to:"waiting", stage:"run", deadline:Date.now()+60_000, state:{source}}));
+    if (id === runs[0]) expect(ops.cancel(id)).toBe(true);
   }
   const runtime = createOperationRuntime({db: repo.db, getSettings:() => settings, onLog:() => closed.resolve()}, undefined,
     (async (_url: URL) => {
@@ -115,6 +117,7 @@ test("native publications share one stream; reconnect wakes all but a timeline u
       return new Response(events, { headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch);
   try {
+    expect(ops.hasPendingPublications("plex:")).toBe(true);
     await closed.promise;
     expect(streams).toBe(1);
     expect(runs.map(id => ops.get(id)!.wake_seq)).toEqual([0,1,2,2]);

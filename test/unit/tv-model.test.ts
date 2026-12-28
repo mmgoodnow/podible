@@ -220,7 +220,6 @@ test("request-scoped acquisitions enqueue atomically and continuation creates ne
     ctx.db.run("CREATE TEMP TRIGGER reject_enqueue AFTER INSERT ON operations WHEN NEW.kind='acquisition' BEGIN SELECT RAISE(ABORT, 'enqueue failed'); END");
     expect(() => ctx.stores.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" })).toThrow("enqueue failed");
     ctx.db.run("DROP TRIGGER reject_enqueue");
-    expect(ctx.db.query("SELECT COUNT(*) AS n FROM jobs").get()).toEqual({ n: 0 });
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM operations").get()).toEqual({ n: 0 });
     expect(ctx.repo.acquisitions(request.targetId)).toHaveLength(0);
     const command = { kind: "tv", requestId: request.requestId, reason: "initial" } as const;
@@ -228,7 +227,7 @@ test("request-scoped acquisitions enqueue atomically and continuation creates ne
     expect(shared).toBe(false);
     expect(ctx.stores.jobs.admit(command).primary).toEqual({ acquisition, shared: true });
     expect(ctx.stores.operations.get("acquisition:" + acquisition.id)).toMatchObject({ kind: "acquisition", status: "ready" });
-    expect(ctx.db.query("SELECT * FROM jobs").all()).toEqual([]);
+    expect(ctx.db.query("SELECT id FROM operations").values()).toEqual([["acquisition:" + acquisition.id]]);
     ctx.repo.decision(acquisition.key!, { selectedEpisodeIds: request.episodeIds });
     expect(JSON.parse(ctx.repo.acquisition(acquisition.key!)!.decision_json!)).toEqual({ selectedEpisodeIds: request.episodeIds });
     ctx.repo.finishAcquisition(acquisition.key!);

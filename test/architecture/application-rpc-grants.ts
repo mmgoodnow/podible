@@ -57,13 +57,13 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "adminWeb.migrationPlan": [migration.planLibraryMigration, methods("inventory coverage destination now")],
     "adminWeb.migrationPreview": [migration.previewLibraryMigration, methods("inventory now")],
     "adminWeb.migrationRehearsal": [rehearsal.rehearsalStatus, methods("latest")],
-    "adminWeb.ops": [operationalView, methods("now failedCopies reuseIncident jobs recentStops jobCommands " +
+    "adminWeb.ops": [operationalView, methods("now failedCopies reuseIncident jobs recentStops " +
       "movieAcquisitions tvAcquisitions tvBatchScopes acquisitionTorrents statuses observe storage minimumFreeBytes " +
-      "transfers jobWaits bookJobs comparison newerJobs mappingIssues latestSync feeds decisions")],
+      "transfers jobWaits bookJobs newerJobs mappingIssues latestSync feeds decisions")],
     "adminWeb.plexServers": [admin.plexServers, methods("now ownerChanged owner cached discover")],
     "adminWeb.prepareMigrationRehearsal": [rehearsal.prepareRehearsal, methods("destination currentPhase inventory record")],
     "adminWeb.refresh": [refreshLibrary, methods("transaction history enqueue")],
-    "adminWeb.retryCopyDispatch": [admin.retryCopyDispatch, methods("retryStopped")],
+    "adminWeb.retryCopyDispatch": [admin.retryCopyDispatch, {}],
     "adminWeb.selectPlexServer": [admin.selectServer, methods("selection")],
     "adminWeb.users": [admin.users, methods("accounts")],
     "agent.import.plan": [agent.planImport, methods("book inspect select")],
@@ -125,7 +125,7 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "library.refresh": [library.queueRefresh, methods("transaction history enqueue")],
     "library.rehydrate": [library.rehydrateBooks, methods("targets hydrate")],
     "library.reportImportIssue": [library.reportImportIssue,
-      methods("bookExists manifestation releases assets enqueueReview")],
+      methods("bookExists manifestation releases assets repair")],
     "library.requestTranscription": [library.requestTranscription, methods("bookExists manifestation requestTranscript")],
     "library.searchReleases": [library.searchBookReleases, methods("book search save")],
     "library.series": [library.seriesBooks, methods("playback local search")],

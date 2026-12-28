@@ -35,7 +35,8 @@ test("returning demand resumes an externally paused book after withdrawal and el
       ...offer, guid:offer.providerGuid, title:"Fixture Author English Audiobook MP3", mediaType:"audio",
       seeders:10, leechers:0, sizeBytes:100, infoHash:null, raw:{},
     }], failures:[]});
-    const {jobId} = service.admitBookFormats(forBookAdmission(repo),book.id,["audio"]);
+    const {acquisitionId} = service.admitBookFormats(forBookAdmission(repo),book.id,["audio"]);
+    const jobId = repo.jobs.acquisitionReceipt(acquisitionId!);
     const id = repo.jobs.getJobExecution(jobId)!.run_id;
     expect(await tick()).toBe(true);
     const hash = repo.bookReleases.forBook(book.id)[0]!.info_hash;
@@ -52,7 +53,7 @@ test("returning demand resumes an externally paused book after withdrawal and el
     restarted.catalog.recordRequest(book.id, reader.id);
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
     expect(await tick()).toBe(true);
-    expect(restarted.jobs.listJobsByType("acquire").map(job=>job.id)).toEqual([jobId]);
+    expect(restarted.jobs.listJobsByType("acquisition").map(job=>job.id)).toEqual([jobId]);
     expect(client.resumes).toEqual([hash, hash]);
     expect(snapshot.state).toBe("downloading");
     expect(restarted.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });

@@ -62,7 +62,7 @@ test("a second viewer joins a TV acquisition and sees progress but not private d
   repo.tv.decision(original.id,{ ...JSON.parse(original.decision_json!),private:"private-selection" });
   const { request:second } = await requestSeason("other");
   expect(second.requestId).not.toBe(first.requestId);
-  expect(second.acquisitions).toMatchObject([{id:original.id,jobId:original.job_id,status:"queued",decision:null}]);
+  expect(second.acquisitions).toMatchObject([{id:original.id,jobId:null,status:"queued",decision:null}]);
   await rpc("withdraw",first.requestId);
   const detail = await rpc("myRequest",second.requestId,"other");
   expect(detail).toMatchObject({ result:{ request:{ acquisitions:[{id:original.id,status:"queued",error:null}] } } });
@@ -146,11 +146,11 @@ test("TV request through publication and renewal shares one catalog with movie a
     const film = movieRequestViewSchema.parse(body.result.request);
     const dispatch = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: movie.services });
     const until = Date.now() + 5000;
-    while (Date.now() < until && repo.jobs.getJobStatus(film.job!.id) === "queued") {
+    while (Date.now() < until && repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("movie:"+film.acquisition!.id)) === "queued") {
       repo.operations.signalTransfers();
       if (!await dispatch()) await Bun.sleep(5);
     }
-    expect(repo.jobs.getJobStatus(film.job!.id)).toBe("succeeded");
+    expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("movie:"+film.acquisition!.id))).toBe("succeeded");
     const available = () => db.query(`SELECT DISTINCT p.item_id FROM lifecycle_publications p
       JOIN lifecycle_demands d USING(item_id)
       JOIN lifecycle_file_sources f USING(item_id,version_id)

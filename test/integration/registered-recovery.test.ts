@@ -18,7 +18,8 @@ const command = (key:ReturnType<typeof keyFor>, expectedRevision:string) =>
 
 function reserved(f:Host) {
   return f.db.query(`SELECT m.item_id FROM lifecycle_acquisition_items m
-    JOIN jobs j ON j.acquisition_id=m.acquisition_id WHERE m.reserved=1 ORDER BY m.item_id`).values().flat();
+    JOIN operations o ON o.id='acquisition:'||m.acquisition_id AND o.kind='acquisition'
+    WHERE m.reserved=1 ORDER BY m.item_id`).values().flat();
 }
 
 test("ebook loss admits only the requested format even with an ordered family installed", async () => {

@@ -95,9 +95,17 @@ export function previousBook(file:string, scenario:"withdraw"|"pending"|"specifi
 export function application(file:string, layout:"fresh"|"converted") {
   if (layout==="converted") {
     if (!pristine) {
-      const backup = path.join(archivedWorker(38),"fixture.sqlite");
-      historicalDatabase(backup);
-      bridge(backup);
+      // The supported upgrade source is a clean installation of the
+      // immediately preceding worker. Older bridge rehearsals are separate.
+      const cwd = archivedWorker(61);
+      const backup = path.join(cwd,"fixture.sqlite");
+      execFileSync(process.execPath, ["-e", `
+        import { strict as assert } from "node:assert";
+        import { openDatabase } from "./src/db";
+        using db = openDatabase(process.env.FIXTURE);
+        assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(), [[61]]);
+        assert.deepEqual(db.query("PRAGMA foreign_key_check").values(), []);
+      `], {cwd,env:{...process.env,FIXTURE:backup}});
       pristine = readFileSync(backup);
     }
     writeFileSync(file,pristine,{flag:"wx"});

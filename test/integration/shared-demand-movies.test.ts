@@ -49,7 +49,7 @@ async function setup() {
   const tick = operationDispatcher({
     db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: fixture.services, seerrSource: feed.source,
   });
-  async function run(jobId: number) {
+  async function runReceipt(jobId: number) {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       const job = repo.jobs.getJob(jobId)!;
@@ -59,11 +59,12 @@ async function setup() {
     }
     expect(repo.jobs.getJob(jobId)).toMatchObject({ status: "succeeded" });
   }
+  const runMovie = (acquisition: { id:number }) => runReceipt(repo.jobs.acquisitionReceipt("movie:"+acquisition.id));
   const claims = () => db.query(`SELECT id,item_id,source,user_id,created_at,withdrawn_at
     FROM lifecycle_demands WHERE id LIKE 'movie:%' ORDER BY user_id`).all();
   const request = (token?: string) => rpc("movies.request", { tmdbId: fixtureMovie.tmdbId }, token);
   return {
-    db, repo, fixture, feed, external, owner, other, rpc, run, claims, request,
+    db, repo, fixture, feed, external, owner, other, rpc, runReceipt, runMovie, claims, request,
     async [Symbol.asyncDispose]() {
       db.close();
       await fs.rm(root, { recursive: true, force: true });
@@ -94,7 +95,7 @@ test("movie RPC shares work across claims and publishes an acquisition and upgra
   const { id: requestId, targetId } = first;
   expect(await f.request()).toMatchObject({ id: requestId, createdAt: first.createdAt });
   const other = await f.request("other");
-  expect(other.job!.id).toBe(first.job!.id);
+  expect(other.acquisition!.id).toBe(first.acquisition!.id);
   const claim = {
     id: `movie:${requestId}`, item_id: `movie:${targetId}`, user_id: f.owner.id,
     source: "direct", created_at: first.createdAt, withdrawn_at: null,
@@ -107,14 +108,14 @@ test("movie RPC shares work across claims and publishes an acquisition and upgra
   expect(f.repo.movies.activeRequestCount(targetId)).toBe(1);
 
   const activeVersion = () => f.repo.movies.version(f.repo.movies.target(targetId)!.active_version_id!)!;
-  await f.run(first.job!.id);
+  await f.runMovie(first.acquisition!);
   const original = activeVersion();
   expect(original.facts.width).toBe(1280);
   f.fixture.clearOffers();
   f.fixture.addOffer("better", 1920);
   const upgrade = await f.rpc("requests.checkUpgrade", { requestId });
   expect(upgrade).toMatchObject({ available: true, upgrading: true });
-  await f.run(upgrade.job!.id);
+  await f.runMovie(upgrade.acquisition!);
   expect(activeVersion().id).not.toBe(original.id);
   expect(activeVersion().facts.width).toBe(1920);
   expect(f.fixture.stats.snatches).toBe(2);
@@ -137,25 +138,27 @@ test("movie RPC shares work across claims and publishes an acquisition and upgra
 
 test("withdrawal cannot cancel a writer whose command names a different acquisition", async () => {
   await using f = await setup();
-  const { id, job } = await f.request();
+  const { id, acquisition } = await f.request();
+  const receipt = f.repo.jobs.acquisitionReceipt("movie:"+acquisition!.id);
   const before = f.claims();
-  f.db.run("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId',999) WHERE receipt=?", [job!.id]);
+  f.db.run("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId',999) WHERE receipt=?", [receipt]);
   expect(() => withdrawMediaRequest(forScreenWithdrawal(f.repo),"movies",id)).toThrow("Invalid withdrawal writer");
   expect(f.claims()).toEqual(before);
-  expect(f.repo.jobs.getJobStatus(job!.id)).toBe("queued");
+  expect(f.repo.jobs.getJobStatus(receipt)).toBe("queued");
   expect(f.repo.jobs.listJobsByType("movie_reconcile")).toHaveLength(0);
 });
 
 test("last movie withdrawal commits demand, cancellation and reconciliation together", async () => {
   await using f = await setup();
-  const { id: requestId, targetId, job } = await f.request();
+  const { id: requestId, targetId, acquisition } = await f.request();
+  const receipt = f.repo.jobs.acquisitionReceipt("movie:"+acquisition!.id);
   const before = f.claims();
   expect(() => f.repo.jobs.transaction(() => {
     withdrawMediaRequest(forScreenWithdrawal(f.repo), "movies", requestId);
     throw new Error("abort withdrawal");
   })).toThrow("abort withdrawal");
   expect(f.claims()).toEqual(before);
-  expect(f.repo.jobs.getJobStatus(job!.id)).toBe("queued");
+  expect(f.repo.jobs.getJobStatus(receipt)).toBe("queued");
   expect(f.repo.movies.latestAcquisition(targetId)?.finished_at).toBeNull();
   expect(f.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["open"]]);
   expect(f.repo.jobs.listJobsByType("movie_reconcile")).toHaveLength(0);
@@ -163,7 +166,7 @@ test("last movie withdrawal commits demand, cancellation and reconciliation toge
   await f.rpc("requests.withdraw", { requestId });
   await f.rpc("requests.withdraw", { requestId });
   expect(f.claims()[0]).toMatchObject({ withdrawn_at: expect.any(String) });
-  expect(f.repo.jobs.getJobStatus(job!.id)).toBe("cancelled");
+  expect(f.repo.jobs.getJobStatus(receipt)).toBe("cancelled");
   expect(f.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
   expect(f.db.query("SELECT count(*) FROM lifecycle_events WHERE event='cancelled'").values()).toEqual([[1]]);
   expect(f.repo.movies.latestAcquisition(targetId)?.finished_at).toEqual(expect.any(String));
@@ -173,7 +176,7 @@ test("last movie withdrawal commits demand, cancellation and reconciliation toge
 test("Seerr and direct movie requests withdraw independently and replay never restores withdrawn demand", async () => {
   await using f = await setup();
   const first = await f.request();
-  const sync = () => f.run(f.repo.jobs.schedule({
+  const sync = () => f.runReceipt(f.repo.jobs.schedule({
     type: "movie_dual_write_sync", payload: { backfillRequestIds: [f.external.id] },
   }).id);
   await sync();

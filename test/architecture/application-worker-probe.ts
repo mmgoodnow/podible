@@ -19,18 +19,8 @@ import baseline from "./application-surface.json";
 export const secret = "private-worker-credential";
 const key = "unrelated-worker-state";
 export const fn = Symbol("method");
-export const emptyGetter = Symbol("empty progress getter");
 export function methods(...names: string[]) {
   return Object.fromEntries(names.map(name => [name, fn]));
-}
-
-export const selectionGrant = {
-  ...methods("scope", "history"),
-  rankings: methods("read", "save"),
-};
-
-export function policy(family: string) {
-  return {family, ...methods("catalog", "rank", "assess", "coverage", "publication")};
 }
 
 export function fixture() {
@@ -87,7 +77,7 @@ function attack(value: object, path: string) {
 const asyncPrototype = Object.getPrototypeOf(async () => {});
 export type Inspect = (value: unknown, shape: unknown, path: string) => void;
 
-function inspector(hostile: boolean): Inspect {
+export function inspector(hostile: boolean): Inspect {
   // Some binders share an active check across branches. Validate each path
   // independently, including repeated references, not just the first visit.
   const inspect: Inspect = (value, shape, path) => {
@@ -129,14 +119,8 @@ function inspector(hostile: boolean): Inspect {
       const entry = Object.getOwnPropertyDescriptor(value, name)!;
       const child = path + "." + name;
       const expected = Reflect.get(shape, name);
-      if (expected === emptyGetter) {
-        inspect(entry.get, fn, child + " getter");
-        expect(entry.set, child).toBeUndefined();
-        expect(Reflect.apply(entry.get!, {}, []), child).toBeUndefined();
-      } else {
-        if (!("value" in entry)) throw Error(child + " unexpected accessor");
-        inspect(entry.value, expected, child);
-      }
+      if (!("value" in entry)) throw Error(child + " unexpected accessor");
+      inspect(entry.value, expected, child);
     }
   };
   return inspect;
@@ -164,7 +148,7 @@ function controls(repo: TestStores) {
 type Turn<D> = {
   kind: ServiceKind;
   id: number;
-  operation: (dependencies: D, ...args: never[]) => unknown;
+  operation: ((dependencies: D, ...args: never[]) => unknown) | "view-scan";
   grants: object;
   input?: unknown;
   inspect?: (dependencies: D, check: Inspect, hostile: boolean) => void;
@@ -191,7 +175,7 @@ export function workerSweep(hostile: boolean) {
       using probe = spyOn(collector, "collectTransferMetrics").mockImplementation(samples => {
         const live = repo.operations.get(metricsId)!;
         expect(live).toMatchObject({ ...baseline.metricsClock, status: "running", lease: expect.any(String) });
-        expect(currentEffects()).toBeUndefined();
+        expect(currentEffects()?.runId).toBe(metricsId);
         const before = [version.get(), changes.get()];
         check(collect, fn, "metrics operation");
         check(samples, { now, reader: { clientId, sample: fn },
@@ -209,7 +193,7 @@ export function workerSweep(hostile: boolean) {
       expect(await observeTransfers({ db, transferMetricsAdapters: { now: () => now, connection } })).toBe(true);
       expect(probe).toHaveBeenCalledTimes(1);
       expect(repo.operations.get(metricsId)).toMatchObject({ ...baseline.metricsClock, status: "waiting", lease: null, failures: 0 });
-      expect(db.query("SELECT id FROM jobs").all()).toEqual([]);
+      expect(db.query("SELECT id FROM operations").values()).toEqual([[metricsId]]);
       const at = new Date(now).toISOString();
       expect(db.query("SELECT resolution FROM transfer_metric_samples WHERE observed_at=? ORDER BY 1").values(at))
         .toEqual([["hourly"], ["raw"]]);
@@ -217,7 +201,11 @@ export function workerSweep(hostile: boolean) {
         const [samples] = probe.mock.calls[0]!;
         expect(samples.active).toThrow("expired");
         expect(() => samples.learn(at)).toThrow("expired");
-        expect(() => samples.finish(at, null)).toThrow();
+        // Completion is a deferred commit. Reassigning the local callback
+        // after the lease ends cannot execute a second database write.
+        const committed = [version.get(), changes.get()];
+        samples.finish("untrusted", "late callback");
+        expect([version.get(), changes.get()]).toEqual(committed);
         expect(repo.operations.wake(metricsId)).toBe(true);
         controls(repo);
       }
@@ -239,7 +227,8 @@ export function workerSweep(hostile: boolean) {
       const spy = spyOn(workerInvoker, "invoke").mockImplementation((name, operation, dependencies, input) => {
         expect(++calls, kind).toBe(1);
         expect(name).toBe(kind);
-        expect(Object.is(operation, turn.operation), kind + " wrong application operation").toBe(true);
+        if (turn.operation === "view-scan") expect(kind).toMatch(/^(movie|tv)_reconcile$/);
+        else expect(Object.is(operation, turn.operation), kind + " wrong application operation").toBe(true);
         expect(currentEffects()).toMatchObject({ jobId: id, runId });
         const live = repo.operations.get(runId)!;
         expect(live.status).toBe("running");
@@ -273,7 +262,7 @@ export function workerSweep(hostile: boolean) {
     verify() {
       expect(observed, "Independent metrics clock was not exercised").toBe(true);
       expect([...visited].sort()).toEqual([...serviceKinds].sort());
-      expect([...baseline.jobs].sort()).toEqual([...visited].sort());
+      expect([...baseline.services].sort()).toEqual([...visited].sort());
     },
   };
 }

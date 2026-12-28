@@ -11,7 +11,6 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { retirementFixture, retirementFixtureClient, retirementFixtureHash, retirementFixtureSecret } from "../fixtures/torrent-retirement";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
-import { createOrphanRetirementFence } from "../../src/media/torrent-retirement-admission";
 import { allTrackerRetirementEvidence, qualifiedRetirementEvidence, readRetirementEvidence, recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { daemonRemovalProof, privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { testWorker } from "../fixtures/native-worker";
@@ -302,7 +301,7 @@ test("durable claim blocks producer admission and settings writes; safe pre-disp
     } });
     await expect(service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toThrow("Crash before dispatch");
     expect(service.intent(operationId)?.phase).toBe("planned"); expect(s.removeCount()).toBe(0);
-    expect(() => s.repo.jobs.cancel(s.job.id, "Fixture cancellation")).toThrow("reconcile");
+    expect(() => s.repo.jobs.cancel(s.job.id)).toThrow("reconcile");
     // A prior release could still have persisted a cancelled maintenance run.
     expect(s.repo.operations.cancel(s.repo.jobs.getJobExecution(s.job.id)!.run_id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);
@@ -493,7 +492,7 @@ test("crash/cancellation after dispatch intent never opens admission or resends 
     const crashing = new TorrentRetirement(forTorrentRetirement(s.repo), { ...s.adapters, afterCheckpoint: async stage => { if (stage === "dispatch-committed") throw new Error("Crash before RPC"); } });
     await expect(crashing.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toThrow("Crash before RPC");
     expect(s.removeCount()).toBe(0); expect(crashing.intent(operationId)?.phase).toBe("dispatching");
-    expect(() => s.repo.jobs.cancel(s.job.id, "Cancel uncertain dispatch")).toThrow("reconcile");
+    expect(() => s.repo.jobs.cancel(s.job.id)).toThrow("reconcile");
     // A prior release could still have persisted a cancelled maintenance run.
     expect(s.repo.operations.cancel(s.repo.jobs.getJobExecution(s.job.id)!.run_id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);

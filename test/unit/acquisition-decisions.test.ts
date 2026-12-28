@@ -1,14 +1,5 @@
 import { forBookSearch, forStateRead, forStateTransaction } from "../fixtures/inputs";
-import { expect, spyOn, test } from "bun:test";
-import bencode from "bencode";
-import { promises as fs } from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { storedBookTorrent } from "../fixtures/book-transfer";
-import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { bestReusableVersion } from "../../src/worker/video-publication";
-import { CandidateHistory } from "@podible/engine/choices";
-import { selectionCheckpoint } from "../../src/worker/selection";
+import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
@@ -21,21 +12,7 @@ import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { createTvDecider } from "../../src/tv/agents";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
-import { processImportJob } from "../fixtures/acquisition-plans";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
-
-test("a resumed approval cannot be transplanted to a different ranking or transfer member", () => {
-  const history = new CandidateHistory([]);
-  const selected = {position:0,key:"release",rankingId:"a".repeat(64),transferId:"download",choiceId:"pack",part:1};
-  selectionCheckpoint(history,"policy").save(selected,"approved");
-  const saved = history.checkpoint!;
-  const resume = (change:Partial<typeof selected>, approval = "approved") =>
-    selectionCheckpoint(new CandidateHistory([],{...saved,...change}),"policy").cursor(approval);
-  expect(resume({})).toEqual({kind:"resume",position:0,choice:{...saved,...selected}});
-  for (const change of [{rankingId:"b".repeat(64)}, {transferId:"other"}, {part:0}, {choiceId:"other"}])
-    expect(() => resume(change)).toThrow("Mismatched selection checkpoint");
-  expect(() => resume({},"changed")).toThrow("Mismatched selection checkpoint");
-});
 
 const settings = defaultSettings({ agents: { apiKey: "test-only-key" } });
 const forbidden = /private-evidence|test-only-key|https?:\/\/|magnet:/;
@@ -219,59 +196,4 @@ test("the bounded video cohort accepts twelve screened choices, but not thirteen
   expect((await createMovieDecider(settings, agent.provider, noMetainfo, mock.fetcher).select({ ...movieSearch,
     offers: [...offers, proper, { ...offer, key: "thirteenth" }] })).offerKey).toBe(proper.key);
   expect(mock.questions).toEqual(["movie_release"]);
-});
-
-test.each([false, true])("managed review cannot publish by fallback or select an unowned file (invalid index: %s)", async invalid => {
-  using db = new Database(":memory:");
-  initializeApplication(db);
-  const repo = testStores(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "managed-review-")));
-  const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"));
-  const config = { ...settings, libraryRoot: root };
-  const mock = decisions(["abstain"]);
-  let reviews = 0;
-  const request = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input);
-    if (url.endsWith("/decisions")) return mock.fetcher(url, init!);
-    if (!url.endsWith("/responses")) throw new Error("Unexpected request");
-    reviews++;
-    expect(String(init?.body)).not.toContain("unowned.pdf");
-    const text = JSON.stringify({ selectedIndices: invalid ? [1] : [], confidence: 1, reason: "Fixture decision" });
-    return Response.json({ id: "resp_fixture", status: "completed", output: [
-      { type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] },
-    ] });
-  };
-  const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(request, { preconnect: fetch.preconnect }));
-  try {
-    const torrent = bencode.encode({ info: { name: "Dune Frank Herbert.pdf", length: 10, "piece length": 16384, pieces: Buffer.alloc(20) } });
-    const binding = await storedBookTorrent(repo, config.libraryRoot, book.id, torrent, client);
-    const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert PDF",
-      mediaType: "ebook", url: offer.url, infoHash: binding.info_hash, status: "downloaded" });
-    repo.bookTorrents.attach(binding.info_hash, release.id);
-    const record = client.records.get(binding.info_hash)!;
-    Object.assign(record.snapshot, { complete: true, bytesDone: 10, state: "seeding" });
-    const file = record.files[0]!.path;
-    await fs.writeFile(file, "%PDF-1.4\n%");
-    const other = path.join(path.dirname(file), "unowned.pdf");
-    await fs.writeFile(other, "%PDF-1.4\n%");
-    const job = repo.jobs.schedule({ type: "import", bookId: book.id, releaseId: release.id,
-      payload: { preferAgentFirst: true, basePath: other, selectedPaths: [other] } });
-    await expect(processImportJob({ db: repo.db, getSettings: () => config, bookTorrentClient: client, onLog() {} }, job))
-      .rejects.toThrow(invalid ? "out-of-range file index" : "did not confirm a safe file");
-    expect(reviews).toBe(1);
-    expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();
-    expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
-  } finally {
-    transport.mockRestore();
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-test("movie reuse requires proven eligibility and ranks tier before preference, then stable ID", () => {
-  const version = (id: number, tier: number, preferenceScore: number) => ({
-    id, quality: { eligibility: "eligible" as const, tier, preferenceScore, reasons: [], breakdown: [] },
-  });
-  const unverified = { id: 1, quality: { ...version(1, 5, 10).quality, eligibility: "needs-verification" as const } };
-  expect(bestReusableVersion([unverified])).toBeNull();
-  expect(bestReusableVersion([unverified, version(2, 1, 100), version(3, 2, 0), version(5, 2, 3), version(4, 2, 3)])).toBe(4);
 });

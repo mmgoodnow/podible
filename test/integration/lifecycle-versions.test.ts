@@ -233,16 +233,14 @@ test("shared items continue through the same commands without family tables", ()
   db.exec(`DELETE FROM lifecycle_publications WHERE status='staged';
     DELETE FROM lifecycle_publication_intents;
     UPDATE lifecycle_acquisitions SET status='finished',finished_at=created_at;`);
-  // Keep only shared lifecycle tables and the two job identity columns
-  // needed for writer grants. No family tables or payloads can help.
+  // Keep only shared lifecycle and operation tables. No family-specific rows can help.
   db.exec("PRAGMA foreign_keys=OFF");
-  expect(db.query("SELECT id FROM jobs").all()).toEqual([]);
+  expect(db.query("SELECT id FROM operations").all()).toEqual([]);
   const legacy = db.query<{ name: string }, []>(`SELECT name FROM sqlite_schema WHERE type='table'
-    AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%' AND name NOT IN ('retention_resources','app_state')`).all();
+    AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%' AND name NOT IN ('retention_resources','app_state','operations')`).all();
   db.exec("DELETE FROM app_state");
   for (const { name } of legacy) db.exec('DROP TABLE "' + name.replaceAll('"', '""') + '"');
   db.exec(`DROP VIEW lifecycle_suspensions; DROP TABLE lifecycle_tv_items; CREATE VIEW lifecycle_suspensions AS ${directSuspensions}`);
-  db.exec("CREATE TABLE jobs(id INTEGER PRIMARY KEY, acquisition_id TEXT)");
   db.exec("PRAGMA foreign_keys=ON");
   const store = new LifecycleStore(db);
   for (const [family,workId,format,id,previous] of [

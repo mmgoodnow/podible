@@ -51,13 +51,23 @@ export function threeVolumes(audio?: readonly Buffer[]) {
     return {...source,title,torrentBytes};
   });
   const hashes = parts.map(part => part.infoHash);
-  const job = (i:number) => repo.jobs.listReleaseDownloadJobs(repo.bookReleases.byInfoHash(hashes[i]!)!.id)[0]!;
-  const op = (i:number) => repo.operations.get(repo.jobs.getJobExecution(job(i).id)!.run_id)!;
+  const owners = new Map<number,string>();
+  function owner(index:number) {
+    const acquisitionId = owners.get(index);
+    if (!acquisitionId) throw Error("Part has not been admitted");
+    return acquisitionId;
+  }
+  const op = (index:number) => repo.operations.get("acquisition:" + owner(index))!;
+  const job = (index:number) => repo.jobs.getJob(repo.jobs.acquisitionReceipt(owner(index)))!;
   let review:ReturnType<typeof model>|undefined;
   const tick = () => operationDispatcher({db: repo.db,getSettings:()=>settings,bookTorrentClient:client,modelProvider:review?.provider,
     downloadNetworkAvailable:async () => true,onLog(){}})();
-  const queue = (indices:number[]) => queueBookSelection(forQueueBookSelection(repo),{bookId:book.id,mediaType:"ebook",
+  const queue = (indices:number[]) => {
+    const result = queueBookSelection(forQueueBookSelection(repo),{bookId:book.id,mediaType:"ebook",
     parts:indices.map(i=>({...parts[i]!,guid:parts[i]!.providerGuid,mediaType:"ebook"}))});
+    for (const index of indices) owners.set(index,result.acquisitionId);
+    return {...result,receipt:repo.jobs.acquisitionReceipt(result.acquisitionId)};
+  };
   let single:number|undefined;
   return {queue,root,settings,client,hashes,op,job,tick,book,reader,parts,
     get db() {return db;},
@@ -71,7 +81,8 @@ export function threeVolumes(audio?: readonly Buffer[]) {
     },
     renew() {
       repo.catalog.recordRequest(book.id,reader.id);
-      return service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]).jobId;
+      const {acquisitionId} = service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]);
+      return acquisitionId && repo.jobs.acquisitionReceipt(acquisitionId);
     },
     async automatic(count=3) {
       settings.agents.apiKey="fixture";
@@ -88,14 +99,17 @@ export function threeVolumes(audio?: readonly Buffer[]) {
           sizeBytes:100,seeders:10-i,leechers:0,raw:{}})),failures:[],
       });
       try {
-        const {jobId}=service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]);
+        const {acquisitionId}=service.admitBookFormats(forBookAdmission(repo),book.id,["ebook"]);
+        if (!acquisitionId) throw Error("No admitted book acquisition");
+        selected.forEach((_,i)=>owners.set(i,acquisitionId));
+        const jobId=repo.jobs.acquisitionReceipt(acquisitionId);
         expect(await tick()).toBe(true);
         expect(op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
         return jobId;
       } finally {search.mockRestore();}
     },
     async start() {
-      const {jobId} = queue([0,1,2]);
+      const {receipt:jobId} = queue([0,1,2]);
       expect(await tick()).toBe(true);
       expect(op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
       return jobId;

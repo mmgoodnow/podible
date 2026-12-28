@@ -120,7 +120,8 @@ test("TV requests keep exact episode subsets across season and whole-target evic
     INSERT INTO retention_resources(namespace, resource_id, desired_presence, actual_presence, revision, updated_at) VALUES
       ('tv-target', '10', 'present', 'missing', 1, '${requested}'),
       ('tv-target', '11', 'evicted', 'missing', 1, '${requested}');
-    INSERT INTO jobs(id, type, created_at) VALUES (1, 'tv_eviction', '${requested}');
+    INSERT INTO operations(receipt,id,kind,stage,status,input_json,created_at,due_ms,updated_ms)
+      VALUES (1,'fixture:eviction','tv_eviction','run','ready','{}','${requested}',0,0);
     INSERT INTO lifecycle_evictions(id,namespace,resource_id,plan_json,job_id,created_at)
       VALUES ('season','tv-target','10','{}',1,'${requested}');
     INSERT INTO tv_episode_absences(target_id, episode_id, eviction_id) VALUES (10, 22, 'season');

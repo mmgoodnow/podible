@@ -89,7 +89,7 @@ test("a second acquisition joining during the last stall check keeps the origina
       return seen;
     };
     original.polls += 600;
-    const run = repo.jobs.getJobExecution(acquisition.job_id!)!.run_id;
+    const run = "acquisition:movie:" + acquisition.id;
     s.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(run);
     await tick();
     expect(joined).toBe(true);
@@ -117,7 +117,7 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     expect(second.targetId).not.toBe(s.request.targetId);
     const local = queueMovieAcquisition(forMovieAdmission(repo), second.targetId, "initial").acquisition;
     await tick();
-    expect(repo.jobs.getJobStatus(local.job_id!)).toBe("succeeded");
+    expect(repo.operations.get("acquisition:movie:" + local.id)?.status).toBe("done");
     expect(repo.movies.target(second.targetId)?.active_version_id).toBe(version);
     expect(stats).toMatchObject({searches:1,snatches:1});
     const better = fixture.addOffer("better",1920);
@@ -130,7 +130,7 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     await tick();
     repo.operations.signalTransfers("torrent:"+better.infoHash);
     await tick();
-    expect(repo.jobs.getJobStatus(upgrade.job_id!)).toBe("succeeded");
+    expect(repo.operations.get("acquisition:movie:" + upgrade.id)?.status).toBe("done");
     expect(repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(version!);
     expect(repo.movies.target(second.targetId)?.active_version_id).toBe(version);
     expect(stats).toMatchObject({searches:2,snatches:2});

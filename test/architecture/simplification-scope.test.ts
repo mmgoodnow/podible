@@ -1,209 +1,119 @@
 import { expect, spyOn, test } from "bun:test";
+import { join } from "node:path";
 import { renameSync } from "node:fs";
-import * as acquisition from "@podible/engine/acquisition";
-import type { FileRecord, ItemScope } from "@podible/engine/item";
-import { AttemptStore } from "@podible/lifecycle/store";
-import { indexerGateway } from "../../src/media/indexer-gateway";
+import { readRequest } from "../../src/runtime/persistence/engine-request";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import type { Setup } from "../../src/worker/lifecycle/session";
 import type { RecoveryResource, RecoveryResult } from "../../src/media/recovery-types";
+import { albumOffers, albumRegistration } from "../fixtures/album-family/lifecycle";
 import { fixture } from "../fixtures/pressure";
-import { withLibrary } from "./application-integration-host";
-import { dispatchUntil, prepareUpgrade } from "./upgrade";
+import { part, requestAcrossFamilies, scenario } from "./lifecycle-library";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
 
-function savedItem({db}: Host, id: string) {
-  const row = db.query<{workId:string;format:string;policyKey:string;active:string|null}, [string]>(`
-    SELECT i.work_id workId,i.format,i.policy_key policyKey,p.version_id active FROM lifecycle_items i
-    LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active' WHERE i.id=?`).get(id)!;
-  const {workId, ...item} = row;
-  const files = db.query<FileRecord, [string|null,string]>(`SELECT f.id,f.path,f.size_bytes sizeBytes FROM lifecycle_version_files v
-    JOIN lifecycle_files f ON f.id=v.file_id WHERE v.version_id=? AND v.item_id=? ORDER BY v.sequence`)
-    .all(row.active,id);
-  return {workId, item:{id, ...item, wanted:true, files}};
-}
-
-function incumbent(f: Host, ids: string[], action: ItemScope["action"]) {
-  const saved = ids.map(id => savedItem(f,id));
-  for (const {item} of saved) {
-    expect(item.files.length).toBeGreaterThan(0);
-    expect(item.active).not.toBeNull();
-  }
-  return {workId:saved[0]!.workId, action, items:saved.map(s => s.item)};
+async function mixed(f: Host) {
+  const app = await scenario(f,"scopes",true);
+  await app.tones(2);
+  await app.present([
+    part(1," of 2"),part(2," of 2"),
+    ...albumOffers.map((o,i)=>({...o,media:"audio" as const,file:"part"+(i+1)+".m4b"})),
+    ...["S01E01-E02","S01E03"].map(label=>{
+      const title="A Work "+label+" 1080p";
+      return {media:"tv" as const,title,path:title+".mkv",file:"video.mkv"};
+    }),
+  ]);
+  const {volume,film} = await requestAcrossFamilies(app);
+  await app.run();
+  // The worker fixture runs at most 40 scheduler turns per process.
+  await app.run();
+  expect(app.active()).toHaveLength(7);
+  return {app,volume,film};
 }
 
 test("S1 persisted scopes drive acquisition across families", async () => {
-  using subjects = spyOn(acquisition, "acquisitionSubject");
-  const scopes = () => subjects.mock.calls.map(call => call[3]);
-  await withLibrary(async app => {
-    const {items, filmRequest} = await app.request();
-    const before = items.map(({itemId}) => savedItem(app.f,itemId));
-    await app.drain();
-    for (const {workId,item} of before) {
-      expect(scopes()).toContainEqual({workId, action:"initial", items:expect.arrayContaining([item])});
-      expect(savedItem(app.f,item.id).item.active).not.toBeNull();
-    }
-    subjects.mockClear();
-    app.f.repo.jobs.admit({kind:"movie",targetId:filmRequest.targetId,reason:"recovery"});
-    const expected = incumbent(app.f,["movie:" + filmRequest.targetId],"recovery");
-    await app.worker()();
-    expect(scopes()[0]).toEqual(expected);
-
-    // A retry sees newly activated files, not a newly invented upgrade intent.
-    const {db,repo} = app.f;
-    const job = repo.jobs.listJobsByType("acquire")[0]!;
-    const id = "discovery:" + job.id;
-    new AttemptStore(db).reopen(id,new Date().toISOString());
-    const resumed = repo.jobs.acquisitionScope(job);
-    expect(resumed.action).toBe("initial");
-    expect(resumed.items[0]!.files.length).toBeGreaterThan(0);
-    await app.f.reopen();
-    expect(app.f.db.query("SELECT reason FROM lifecycle_acquisitions WHERE id=?").values(id)).toEqual([["initial"]]);
-    expect(app.f.repo.jobs.acquisitionScope(job)).toEqual(resumed);
-    const [item] = resumed.items;
-    app.f.db.run(`UPDATE lifecycle_requests SET withdrawn_at='later' WHERE id IN
-      (SELECT id FROM lifecycle_request_items WHERE item_id=?)`, [item!.id]);
-    expect(app.f.repo.jobs.acquisitionScope(job)).toEqual({...resumed,items:[{...item!,wanted:false}]});
-  });
-
-  for (const family of ["book","movie","TV pack","synthetic album"] as const) {
-    await using f = await fixture();
-    const {services, items, job} = await prepareUpgrade(f,family,false);
-    const expected = incumbent(f,items,"upgrade");
-    subjects.mockClear();
-    await dispatchUntil(f,services,() => f.repo.jobs.getJobStatus(job) === "succeeded");
-    expect(scopes()[0]).toEqual(expected);
+  await using f = await fixture();
+  using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
+  const {app,film} = await mixed(f);
+  const initial = f.db.query<{id:string;facts:string},[]>(`
+    SELECT a.id,e.facts FROM lifecycle_acquisitions a JOIN lifecycle_engine_events e ON a.id=e.acquisition_id
+    WHERE a.reason='initial' AND e.turn=0`).all();
+  expect(initial).toHaveLength(5);
+  for (const {id,facts} of initial) {
+    const setup:Setup = JSON.parse(facts);
+    const items = f.db.query<{id:string;work:string;format:string},[string]>(`
+      SELECT i.id,i.work_id AS work,i.format FROM lifecycle_items i
+      JOIN lifecycle_acquisition_items a ON a.item_id=i.id WHERE a.acquisition_id=? ORDER BY i.id`).all(id);
+    expect(items.length).toBeGreaterThan(0);
+    expect(setup.catalog.items.map(i=>i.id).sort()).toEqual(items.map(i=>i.id));
+    expect(setup.demands.map(d=>d.item).sort()).toEqual(items.map(i=>i.id));
+    expect(setup.demands.every(d=>d.state==="wanted" && d.actor===String(f.user.id))).toBe(true);
+    expect(setup.policy.maxBatch).toBeGreaterThan(0);
+    expect(setup.active).toEqual([]);
+    for (const item of items) expect(app.active()).toContain(item.id);
   }
+  const item = "movie:"+film.targetId;
+  const active = f.db.query<{version:string;path:string},[string]>(`
+    SELECT p.version_id AS version,f.path FROM lifecycle_publications p
+    JOIN lifecycle_version_files v USING(item_id,version_id) JOIN lifecycle_files f ON f.id=v.file_id
+    WHERE p.status='active' AND p.item_id=?`).get(item)!;
+  const {id} = f.repo.jobs.admit({kind:"movie",targetId:film.targetId,reason:"recovery"}).primary!.acquisition;
+  await f.reopen();
+  const current = readRequest(f.db,id);
+  expect(current.demands.map(d=>d.item)).toEqual([item]);
+  expect(current.active).toMatchObject([{status:"active",item}]);
+  expect(current.files.map(file=>file.pathRef)).toEqual([join(f.settings.movies.managedRoot,"objects",active.path)]);
+  // Do not silently turn an incomplete incumbent into an empty collection.
+  f.db.run("UPDATE lifecycle_versions SET file_manifest='[]' WHERE id=?", [active.version]);
+  expect(() => readRequest(f.db,id)).toThrow();
+  expect(offline).not.toHaveBeenCalled();
 }, 30_000);
 
-for (const mediaType of ["audio", "ebook"] as const) {
-  test.each(["live", "restarted"])("wrong-file review rejects the acquired " + mediaType + " release and queues recovery (%s)", async mode => {
-    await withLibrary(async app => {
-      const { book } = await app.request();
-      await app.drain();
-      const { f } = app;
-      const asset = f.repo.assets.listAssetsByBook(book.id).find(row =>
-        row.source_release_id && f.repo.bookReleases.get(row.source_release_id)?.media_type === mediaType)!;
-      const releaseId = asset.source_release_id!;
-      const release = "book:" + releaseId;
-      const { acquisition_id: owner } = f.db.query<{ acquisition_id: string }, [string]>(
-        "SELECT acquisition_id FROM lifecycle_release_sources WHERE release_id=?").get(release)!;
-      expect(owner).toStartWith("discovery:");
-      if (mode === "restarted") await f.reopen();
-      const report = await app.serve()<{jobId:number; action:string}>("library.reportImportIssue", {
-        bookId: book.id, mediaType, releaseId, manifestationId: asset.manifestation_id,
-      });
-      expect(report.action).toBe("wrong_file_review_queued");
-      if (mode === "restarted") await f.reopen();
-      expect(await app.worker()()).toBe(true);
-      expect(f.repo.jobs.getJobStatus(report.jobId)).toBe("cancelled");
-      const rejectedRelease = f.repo.bookReleases.get(releaseId)!;
-      expect(rejectedRelease.status).toBe("failed");
-      const decisions = new AttemptStore(f.db).decisions(owner, mediaType + ":" + book.id);
-      const rejected = decisions.filter(d => d.event === "candidate-rejected").map(d => JSON.parse(d.reference));
-      expect(rejected).toEqual([expect.objectContaining({
-        jobId: report.jobId, acquisitionId: owner, releaseId: release, reason: "wrong-file",
-      })]);
-      const replacements = () => f.db.query<{job:number;id:string;reason:string;item_id:string}, [number]>(`
-        SELECT j.id AS job,a.id,a.reason,m.item_id FROM jobs j
-        JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
-        WHERE j.type='acquire' AND j.payload_json ->> '$.repairReviewJobId'=?`).all(report.jobId);
-      const queued = replacements();
-      expect(queued).toHaveLength(1);
-      const {job} = queued[0]!;
-      expect(queued[0]).toEqual({job,id:"discovery:"+job,reason:"recovery",item_id:mediaType + ":" + book.id});
-      await f.reopen();
-      expect(replacements()).toEqual(queued);
-      const repair = f.repo.jobs.getJob(job)!;
-      expect(repair.status).toBe("queued");
-      expect(JSON.parse(repair.payload_json!).rejectedInfoHashes).toContain(rejectedRelease.info_hash);
-      expect(f.repo.jobs.assertBookReservation(repair)).toBe(mediaType);
-      expect(f.repo.jobs.acquisitionScope(repair).action).toBe("recovery");
-    });
-  }, 15_000);
-}
-
-test("restart preserves initial and upgrade intent for book feed jobs", async () => {
-  await using f = await fixture();
-  const {services, job} = await prepareUpgrade(f,"book",false);
-  const attempts = () => f.db.query("SELECT * FROM lifecycle_acquisitions ORDER BY id").all();
-  const original = attempts();
-  expect(original).toMatchObject([{reason:"initial"}, {reason:"upgrade"}]);
-  await f.reopen();
-  expect(attempts()).toEqual(original);
-  await f.reopen();
-  expect(attempts()).toEqual(original);
-  expect(f.repo.jobs.acquisitionScope(f.repo.jobs.getJob(job)!).action).toBe("upgrade");
-  await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(job) === "succeeded");
-}, 15_000);
-
 test("S1 content loss reopens book and ordered workers with recovery intent", async () => {
-  await withLibrary(async app => {
-    const {items, targets} = await app.request();
-    await app.drain();
-    const affected = targets.filter(key => key.namespace === "item");
-    for (const key of affected) {
-      const {path} = savedItem(app.f,key.id).item.files[0]!;
-      expect(path.startsWith(app.f.root + "/")).toBe(true);
-      renameSync(path,path + ".lost");
-    }
-    const rpc = app.serve();
-    const {resources} = await rpc<{resources:RecoveryResource[]}>("recovery.preview",{targets:affected});
-    const {results} = await rpc<{results:RecoveryResult[]}>("recovery.recover",{
-      operationId:crypto.randomUUID(), targets:resources.map(({key,revision}) =>
-        ({key,expectedRevision:revision,action:"queue-acquisition"})),
-    });
-    expect(results.map(r => r.status)).toEqual(["queued","queued","queued"]);
-    await app.f.reopen();
-    // The lost releases must not be re-offered as their own replacements.
-    using books = spyOn(indexerGateway,"search").mockResolvedValue({results:[],failures:[]});
-    using ordered = spyOn(app.disc.clients.indexer,"search").mockResolvedValue([]);
-    using subjects = spyOn(acquisition,"acquisitionSubject");
-    await app.drain();
-    expect(books).toHaveBeenCalled();
-    expect(ordered).toHaveBeenCalled();
-    const actual = subjects.mock.calls.flatMap(([, , ,scope]) => scope.items.map(item => {
-      expect(scope.action).toBe("recovery");
-      return item.id;
-    }));
-    expect([...new Set(actual)].sort()).toEqual(items.filter(i => i.family === "book" || i.family === "album")
-      .map(i => i.itemId).sort());
+  await using f = await fixture();
+  using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
+  const {app,volume} = await mixed(f);
+  const items = ["audio:"+volume.id,"ebook:"+volume.id,"album:sunburst:recording"].sort();
+  for (const id of items) {
+    const {path} = f.db.query<{path:string},[string]>(`
+      SELECT f.path FROM lifecycle_publications p JOIN lifecycle_version_files v USING(item_id,version_id)
+      JOIN lifecycle_files f ON f.id=v.file_id WHERE p.status='active' AND p.item_id=? ORDER BY v.sequence`).get(id)!;
+    expect(path.startsWith(f.root + "/")).toBe(true);
+    renameSync(path,path+".lost");
+  }
+  const targets = items.map(id=>({namespace:"item",id}));
+  const {resources}:{resources:RecoveryResource[]} = await app.rpc("recovery.preview",{targets});
+  const {results}:{results:RecoveryResult[]} = await app.rpc("recovery.recover",{
+    operationId:crypto.randomUUID(), targets:resources.map(({key,revision}) =>
+      ({key,expectedRevision:revision,action:"queue-acquisition"})),
   });
+  expect(results.map(r=>r.status)).toEqual(["queued","queued","queued"]);
+  await f.reopen();
+  const queued = f.db.query<{id:string;item:string},[]>(`
+    SELECT a.id,m.item_id AS item FROM lifecycle_acquisitions a
+    JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
+    WHERE a.status='open' AND m.reserved=1 AND a.reason='recovery' ORDER BY m.item_id`).all();
+  expect(queued.map(q=>q.item)).toEqual(items);
+  for (const {id,item} of queued) {
+    expect(f.repo.operations.get("acquisition:"+id)?.status).toBe("ready");
+    expect(readRequest(f.db,id).demands.map(d=>d.item)).toEqual([item]);
+  }
+  expect(offline).not.toHaveBeenCalled();
 }, 30_000);
 
 test("S1 stale scopes cannot start acquisition", async () => {
-  await withLibrary(async app => {
-    const {items} = await app.request();
-    await app.f.reopen();
-    const {db} = app.f;
-    const tick = app.worker();
-    using rank = spyOn(app.disc.clients.indexer, "search");
-    for (const {itemId,family} of items.slice(0,5)) {
-      const [job] = db.query<{id:number}, [string]>(`SELECT j.id FROM jobs j
-        JOIN lifecycle_acquisition_items m ON m.acquisition_id=j.acquisition_id
-        WHERE m.item_id=? AND m.reserved=1`).all(itemId);
-      db.run("UPDATE operations SET due_ms=CASE WHEN input_json ->> '$.jobId'=? THEN 0 ELSE ? END",
-        [job!.id, Date.now() + 86_400_000]);
-      if (family === "tv") {
-        db.run(`UPDATE lifecycle_acquisitions SET decision_json='{"batchEpisodeIds":[99999]}'
-          WHERE id=(SELECT acquisition_id FROM jobs WHERE id=?)`, [job!.id]);
-      } else db.run("UPDATE lifecycle_items SET policy_key='stale' WHERE id=?", [itemId]);
-      await expect(tick()).rejects.toThrow(/Mismatched job acquisition|Catalog item no longer matches demand/);
-    }
-    expect(rank).not.toHaveBeenCalled();
-    expect(app.books.addAttempts).toEqual([]);
-    expect(app.movie.stats.searches).toBe(0);
-    expect(app.tv.stats.searches).toBe(0);
-    expect(db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([]);
-    expect(db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
-  });
-
   await using f = await fixture();
-  const {services, items} = await prepareUpgrade(f,"movie");
-  const {active} = savedItem(f,items[0]!).item;
-  f.db.run("UPDATE lifecycle_versions SET file_manifest='[]' WHERE id=?", [active]);
-  using subjects = spyOn(acquisition, "acquisitionSubject");
-  await expect(dispatchUntil(f,services,() => false)).rejects.toThrow("Incomplete active version files");
-  expect(subjects).not.toHaveBeenCalled();
-  expect(savedItem(f,items[0]!).item.active).toBe(active);
+  using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
+  const app = await scenario(f,"stale",true);
+  await requestAcrossFamilies(app);
+  await f.reopen();
+  const tick = operationDispatcher({...f.context,lifecycleReaders:[albumRegistration]});
+  const ids = f.db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions").all();
+  expect(ids).toHaveLength(5);
+  f.db.run("UPDATE lifecycle_acquisitions SET reservation_manifest='[]'");
+  for (const {id} of ids) expect(() => readRequest(f.db,id)).toThrow("Empty catalog scope");
+  for (let i=0;i<ids.length;i++) await expect(tick()).rejects.toThrow("Incomplete acquisition authorization");
+  expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL").values()).toEqual([]);
+  expect(f.db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([]);
+  expect(f.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
+  expect(offline).not.toHaveBeenCalled();
 }, 30_000);

@@ -1,7 +1,6 @@
-import { historicalSeed } from "../fixtures/historical-reuse";
-import { forBookAdmission, forQueueCrossSeed } from "../fixtures/inputs";
+import { forBookAdmission } from "../fixtures/inputs";
 import { scenario, book } from "./lifecycle-library";
-import { calls } from "./lifecycle-client";
+import { calls, sourceRow, type Offering } from "./lifecycle-client";
 import { albumRequest } from "../fixtures/album-family/lifecycle";
 import { journal } from "@podible/lifecycle/engine-journal";
 import type { Decision } from "@podible/engine/values/engine";
@@ -11,29 +10,19 @@ import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { dispatchUntil, prepareUpgrade } from "./upgrade";
 import * as engine from "@podible/engine/step";
 import { expect, spyOn, test } from "bun:test";
-import bencode from "bencode";
-import { createHash } from "node:crypto";
-import * as monitorOperations from "../../src/media/cross-seed-monitor";
-import { storagePaths } from "../../src/media/managed-storage";
-import { formatJobs } from "@podible/application/formats";
-import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as library from "../../src/library/service";
-import * as reusePlanning from "../../src/media/reuse-plan";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import { LostLease } from "../../src/runtime/lease";
 import type { WorkerHost } from "../fixtures/native-worker";
-import { tickJob } from "../fixtures/native-worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { workerInvoker } from "../../src/worker/invoker";
 import { itemsRouter } from "../../src/rpc/items-router";
-import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import * as candidates from "@podible/engine/choices";
 import * as activation from "@podible/engine/activation";
 import * as observation from "@podible/engine/observation";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { album, offer, tracks, workId } from "../fixtures/album";
+import { album, tracks, workId } from "../fixtures/album";
 import { fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
 import { albumJourney, bookJourney, journeyClient, movieJourney, recoveryOffers, testBookJourney, tvJourney } from "../fixtures/journeys";
@@ -168,7 +157,7 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
 });
 
 function expectBookWriter(f:Host, writer:number, hashes:string[]) {
-  expect(f.db.query("SELECT id FROM jobs WHERE type IN ('download','import')").all()).toEqual([]);
+  expect(f.db.query("SELECT id FROM operations WHERE kind IN ('download','import')").all()).toEqual([]);
   const job = f.repo.jobs.getJob(writer)!;
   expect(job.type).toBe("acquire");
   for (const [part,hash] of hashes.entries()) {
@@ -400,7 +389,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
 
 function inventory(f: Host) {
   return {
-    jobs:f.db.query("SELECT id FROM jobs ORDER BY id").values(),
+    operations:f.db.query("SELECT id FROM operations ORDER BY id").values(),
     attempts:f.db.query("SELECT id FROM lifecycle_acquisitions ORDER BY id").values(),
     transfers:f.db.query("SELECT native_id FROM lifecycle_transfers ORDER BY id").values(),
     files:f.db.query(`SELECT item_id,version_id,file_id FROM lifecycle_publications
@@ -515,198 +504,59 @@ for (const { family } of journeys) test(family + ": recover a lost add and inter
   expect(offline).not.toHaveBeenCalled();
 }, 45_000);
 
-async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number, bytes: Buffer[], files:string[]) {
-  const { downloadRoot } = await storagePaths(f.settings, formatJobs[media].rootId);
-  // Retained episodes can have identical lengths. Supply unambiguous names.
-  const names = files.map(file => basename(file));
-  const data = Buffer.concat(bytes);
-  const metainfo = bencode.encode({ info:{ name:"Mirror", "piece length":2 ** Math.ceil(Math.log2(Math.max(16384,data.length))),
-    pieces:createHash("sha1").update(data).digest(),
-    files:bytes.map((file,i) => ({ length:file.length, path:[names[i]!] })) } });
-  const infoHash = infoHashFromTorrentBytes(metainfo);
-  const now = new Date().toISOString();
-  f.repo.releaseInbox.ensureFeed("mirror","Mirror",media,now);
-  const [releaseId] = f.repo.releaseInbox.ingest("mirror",[{ mediaType:media, provider:"Mirror", guid:"copy",
-    title:"Mirror", url:"https://fixture.invalid/copy", infoHash, sizeBytes:data.length, seeders:1, leechers:0, raw:{} }],now);
-  const operationId = crypto.randomUUID();
-  const { jobId } = historicalSeed(forQueueCrossSeed(f.repo),{ operationId, scope:{ media,targetId }, releaseId });
-  let location: DownloadLocation | undefined, running = false, damaged = false;
-  const paths = () => names.map(name => join(downloadRoot,location!.relativePath,"Mirror",name));
-  const forbidden = async () => { throw Error("Unexpected repair or removal"); };
-  const client: TorrentClient = {
-    id:"transmission:" + crypto.randomUUID(),
-    capabilities:{ pausedAdd:true, recheck:true, derivedLayouts:true, metainfoVersions:[1],
-      readOnlySeeding:true, optimisticSeeding:true },
-    async ensureAdded(input) {
-      expect(input.seedOnly).toBe(true);
-      expect(infoHashFromTorrentBytes(input.metainfo)).toBe(infoHash);
-      location = input.location;
-      paths().forEach((path,i) => expect(readFileSync(path).equals(bytes[i]!)).toBe(true));
-      return { clientId:this.id, nativeId:infoHash };
-    },
-    async inspect(ref,expected) {
-      if (!location) throw new TorrentNotFoundError();
-      expect(ref.nativeId).toBe(infoHash);
-      expect(expected?.map(({path,size}) => ({path,size}))).toEqual(
-        names.map((name,i) => ({path:"Mirror/"+name,size:bytes[i]!.length})));
-      return { ref, location, state:running ? "seeding" : "inactive", seedOnly:true, complete:true,
-        ...(damaged && {integrityError:"piece-mismatch" as const}),
-        bytesDone:data.length, sizeBytes:data.length, downloadedEver:0, downloadBytesPerSecond:0,
-        observedAt:new Date().toISOString(), message:null };
-    },
-    async files() { return paths().map((path,index) => ({ path,index })); },
-    async resumeSeedOnly() { running = true; },
-    async quiesce() { running = false; },
-    resume:forbidden, recheck:forbidden,
-    async removeRecord(ref) {
-      expect(ref.nativeId).toBe(infoHash);
-      expect(damaged).toBe(true);
-      expect(running).toBe(false);
-      location = undefined;
-    },
-  };
-  return { client, jobId, operationId, infoHash, size:data.length, damage() { damaged = true; },
-    services:{ crossSeedAdapters:{ client:() => client, fetchMetainfo:async () => metainfo } } };
-}
-
 for (const { family } of journeys) test(family + ": cross-seed exact published files after a lost seed-only reply", async () => {
   await using f = await pressure.fixture();
-  const upgraded = await prepareUpgrade(f,family,false);
-  const { services, job, items, replacement } = upgraded;
-  const published = () => items.map(item => {
-    const row = f.db.query<{path:string},[string]>(`SELECT path FROM lifecycle_publications
-      JOIN lifecycle_version_files USING(item_id,version_id) JOIN lifecycle_files ON id=file_id
-      WHERE status='active' AND item_id=?`).get(item)!;
-    return resolve(upgraded.root,row.path);
-  });
-  await dispatchUntil(f,services,() => f.repo.jobs.getJobStatus(job) === "succeeded" &&
-    published().every((path,i) => readFileSync(path).equals(replacement[i]!)));
-  const files = published();
+  using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network request"));
+  const {repo,root} = f;
+  const app = await scenario(f,"seed-recovery-"+family,family==="synthetic album");
+  const media = family==="movie" ? "movie" : family==="TV pack" ? "tv" : "audio";
+  const title = family==="book" ? "Low Tide Reed M4B" : family==="movie" ? "A Fixture Film 2024 1080p WEB" :
+    family==="TV pack" ? "A Work S01E01-E02 1080p WEB" : "Sunburst Tracks 1-3 of 3 M4B";
+  const offers: Offering[] = ["North","South"].map(provider => ({
+    title,media,provider,path:title+" "+provider+(media==="audio" ? ".m4b" : ".mkv"),
+    file:media==="audio" ? "audio.m4b" : "video.mkv",
+  }));
+  await app.present(offers);
+  if (family==="book") {
+    const id = repo.catalog.createBook(book).id;
+    repo.catalog.recordRequest(id,f.user.id);
+    library.admitBookFormats(forBookAdmission(repo),id,["audio"]);
+  } else if (family==="movie") await app.rpc("movies.request",{tmdbId:fixtureMovie.tmdbId});
+  else if (family==="synthetic album") await app.rpc("items.request",albumRequest);
+  else {
+    const entry = app.tv.entry();
+    entry.episodes = entry.episodes.filter(e=>["tvdb:7001","tvdb:7002"].includes(e.key));
+    app.tv.setEntry(entry);
+    await app.rpc("tv.request",{tmdbId:70,seasonNumbers:[1]});
+  }
+  await app.run("crash-linked-add");
   const before = inventory(f);
-  expect(before.files.map(row => row[0])).toEqual([...items].sort());
-  const seed = await (async () => {
-    if (family !== "synthetic album") return mirror(f,family === "book" ? "ebook" : family === "movie" ? "movie" : "tv",
-      Number(items[0]!.split(":")[1]),replacement,files);
-    if (!("itemServices" in services) || !services.itemServices) throw new Error("Missing test family services");
-    const request = await rpcContext(f.repo, rpcToken(f.repo, f.user.id), { itemServices: services.itemServices })
-      .execute(itemsRouter.routes.reuse, { requestId: upgraded.requestId! });
-    const {transfer} = offer("mirror-a");
-    return { services, jobId:request.jobId!, client:journeyClient(services), infoHash:transfer.nativeId,
-      damage() { upgraded.records!.get(transfer.id)!.integrityError = "piece-mismatch"; } };
-  })();
-  const client: Pick<TorrentClient,"ensureAdded"> = seed.client;
-  expect(f.repo.jobs.getJob(seed.jobId)!.type).toBe("torrent_reuse");
-  const executing = new AsyncLocalStorage<string>();
-  const invoke = workerInvoker.invoke;
-  const hashes: string[] = [];
-  using program = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
-    const call = () => invoke(kind, operation, dependencies, input);
-    if (kind !== "torrent_reuse") return call();
-    // The saved command must authorize this particular registration.
-    const request: unknown = input;
-    if (!request || typeof request !== "object" || !("commandHash" in request) ||
-        typeof request.commandHash !== "string") throw Error("Missing seed command");
-    expect(currentEffects()?.jobId).toBe(seed.jobId);
-    const saved = f.db.query<{hash:string}, [number]>(
-      "SELECT value_json->>'$.commandHash' AS hash FROM lifecycle_reuse_operations WHERE job_id=?").get(seed.jobId);
-    expect(saved?.hash).toBe(request.commandHash);
-    hashes.push(request.commandHash);
-    return executing.run(String(currentEffects()!.jobId), call);
-  });
-  const plan = reusePlanning.planContentReuse;
-  using planning = spyOn(reusePlanning,"planContentReuse").mockImplementation(input => {
-    expect(executing.getStore()).toBe(String(seed.jobId));
-    return plan(input);
-  });
-  const expectedFiles = [...new Set(before.files.map(row => row[2]))].sort();
-  const seedLinks = () => f.db.query(`SELECT s.file_id,s.seeded_at IS NOT NULL FROM lifecycle_seed_files s
-    JOIN lifecycle_transfers t ON t.id=s.transfer_id WHERE t.native_id=? ORDER BY s.file_id`).values(seed.infoHash);
-  const admit = observation.admitSeed;
-  using admission = spyOn(observation,"admitSeed").mockImplementation(input => {
-    expect(executing.getStore()).toBe(String(seed.jobId));
-    expect(seedLinks()).toEqual(expectedFiles.map(id => [id,0]));
-    return admit(input);
-  });
-  const add = client.ensureAdded.bind(client);
-  const calls: boolean[] = [];
-  client.ensureAdded = async input => {
-    expect(executing.getStore()).toBe(String(seed.jobId));
-    calls.push(input.seedOnly === true);
-    const ref = await add(input);
-    expect(ref.nativeId).toBe(seed.infoHash);
-    throw Error("Lost seed reply");
-  };
-  const run = () => dispatchUntil(f,seed.services,() => f.repo.jobs.getJobStatus(seed.jobId) === "succeeded");
-  // Transmission fast-add requires source mtimes older than the registration second.
-  const latest = Math.max(...files.map(path => statSync(path).mtimeMs));
-  await Bun.sleep(Math.max(0,Math.ceil(latest / 1000) * 1000 + 1000 - Date.now()));
-  await expect(run()).rejects.toThrow("Lost seed reply");
-  const journal = () => f.repo.registrations.state({clientId:seed.client.id,infoHash:seed.infoHash});
-  const held = journal();
-  expect(held.users).toHaveLength(1);
-  const intent = f.db.query(`SELECT p.operation_id,p.value_json->>'$.ref.nativeId',p.value_json->>'$.planId'
-    FROM lifecycle_reuse_pending p JOIN lifecycle_reuse_operations o USING(operation_id)
-    WHERE o.job_id=?`).values(seed.jobId);
-  expect(intent).toEqual([[expect.any(String),seed.infoHash,expect.any(String)]]);
-  await f.reopen();
-  let refetches = 0;
-  const offline = async ():Promise<never> => {
-    refetches++;
-    throw Error("Metadata provider offline after seed registration");
-  };
-  if ("crossSeedAdapters" in seed.services && seed.services.crossSeedAdapters)
-    seed.services.crossSeedAdapters.fetchMetainfo = offline;
-  else if ("itemServices" in seed.services && seed.services.itemServices)
-    seed.services.itemServices.metainfo = offline;
-  else throw Error("Missing fixture metadata provider");
-  await run();
-  expect(refetches).toBe(0);
-  expect(journal()).toMatchObject({users:[],useRevision:held.useRevision + 1});
-  expect(f.db.query(`SELECT p.operation_id,t.native_id,p.value_json->>'$.planId'
-    FROM lifecycle_reuse_plans p JOIN lifecycle_reuse_operations o USING(operation_id)
-    JOIN lifecycle_transfers t ON t.registration_id=o.value_json->>'$.outcome.torrentId'
-    WHERE o.job_id=? AND o.outcome_kind='seeding' AND o.value_json->>'$.outcome.downloadedBytes'=0
-    AND NOT EXISTS(SELECT 1 FROM lifecycle_reuse_pending WHERE operation_id=p.operation_id)`).values(seed.jobId)).toEqual(intent);
-  expect(calls).toEqual([true]);
-  const final = admission.mock.results.at(-1);
-  expect(final?.type === "return" && await final.value).toMatchObject({ kind:"seeding" });
+  expect(before.files).toHaveLength(family==="TV pack" ? 2 : 1);
+  expect(before.attempts).toHaveLength(1);
+  const accepted = () => calls(root).filter(c=>c.kind==="accepted").map(c=>c.subject);
+  const hashes = offers.map(o=>sourceRow(root,o).infoHash!).sort();
+  expect(new Set(hashes).size).toBe(2);
+  expect(accepted().sort()).toEqual(hashes);
+  const seed = accepted()[1]!;
+  expect(app.count("seed-start")).toBe(0);
+  expect(app.count("linked-add")).toBe(1);
+  const pending = () => app.sql(`SELECT t.native_id,s.file_id,s.seeded_at IS NOT NULL
+    FROM lifecycle_seed_files s JOIN lifecycle_transfers t ON t.id=s.transfer_id
+    WHERE s.acquisition_id IS NULL AND s.operation_id IS NOT NULL ORDER BY s.file_id`);
+  const ids = [...new Set(before.files.map(row=>row[2]))].sort();
+  expect(pending()).toEqual(ids.map(id=>[seed,id,0]));
+  await app.run();
+  expect(app.count("linked-add")).toBe(1);
+  expect(app.count("add-request")).toBe(2);
+  expect(app.count("seed-start")).toBe(1);
+  expect(app.count("client-recheck")).toBe(0);
+  expect(app.turns().map(row=>row[2])).toContain("reuse-reconcile");
+  expect(pending()).toEqual(ids.map(id=>[seed,id,1]));
   expect(inventory(f).files).toEqual(before.files);
-  files.forEach((path,i) => expect(readFileSync(path).equals(replacement[i]!)).toBe(true));
-  expect(seedLinks()).toEqual(expectedFiles.map(id => [id,1]));
-  expect(planning).toHaveBeenCalled();
-  const operationId = String(intent[0]![0]);
-  if ("operationId" in seed) expect(operationId).toBe(seed.operationId);
-  expect(hashes.length).toBeGreaterThanOrEqual(2);
-  expect(new Set(hashes)).toEqual(new Set([f.repo.crossSeed.seedReceipt(operationId)!.commandHash]));
-  const size = "size" in seed ? seed.size : [...new Set(files)].reduce((sum,file)=>sum+statSync(file).size,0);
-  expect(f.repo.crossSeed.seedReceipt(operationId)).toMatchObject({
-    jobId:seed.jobId, commandHash:expect.any(String),
-    outcome:{kind:"seeding",infoHash:seed.infoHash,downloadedBytes:0,reusedBytes:size},
-  });
-  // A mismatch can arrive after the job and its lease have gone away.
-  await f.reopen();
-  using checks = spyOn(monitorOperations, "processOptimisticCrossSeeds");
-  const monitor = async () => {
-    const maintenance = f.repo.jobs.schedule({type:"torrent_stewardship_collect",maxAttempts:1});
-    await tickJob({ ...f.context, ...seed.services, stewardshipAdapters: {
-      connection: null, retirement: { daemon: null },
-      optimistic: "operationId" in seed ? { client: () => seed.client } : {},
-    } }, maintenance.id);
-    expect(f.repo.jobs.getJobStatus(maintenance.id)).toBe("succeeded");
-  };
-  const status = () => f.repo.crossSeed.optimisticRegistration(String(intent[0]![0]))?.status;
-  await monitor();
-  expect(checks).toHaveBeenCalledTimes(1);
-  expect(status()).toBe("monitoring");
-  seed.damage();
-  await monitor();
-  expect(checks).toHaveBeenCalledTimes(2);
-  expect(status()).toBe("removed");
-  expect(calls).toEqual([true]);
-  expect(inventory(f).files).toEqual(before.files);
-  files.forEach((path,i) => expect(readFileSync(path).equals(replacement[i]!)).toBe(true));
-  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
+  expect(inventory(f).attempts).toEqual(before.attempts);
+  expect(offline).not.toHaveBeenCalled();
+  expect(app.sql("PRAGMA foreign_key_check")).toEqual([]);
+},45_000);
 
 for (const { family } of journeys) test(family + ": resume a partial upgrade across restarts without replacing the transfer", async () => {
   await using f = await pressure.fixture();

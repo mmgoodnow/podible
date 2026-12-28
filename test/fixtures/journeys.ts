@@ -124,7 +124,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
           { selections:[{parts:[0]}], confidence:1, reason:"New edition" },
         ] : [{ selections:[{ parts:[0] },{ parts:[1] }], confidence:1, reason:"Complete editions" }]),
           { selectedIndices:[0], confidence:1, reason:"Complete PDF" }]).provider };
-      repo.jobs.schedule({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:available(offers).flatMap(o => o.ids) } });
+      repo.jobs.schedule({type:"book_feed_match", payload:{releaseIds:available(offers).flatMap(o => o.ids)}});
       return { services, listings:offers.map(o=>o.offer), failed:offers[0]!.infoHash, alternate:offers[1]!.infoHash, items:["ebook:"+bookId],
         root:settings.libraryRoot, bytes:[offers[1]!.bytes] };
     }
@@ -240,10 +240,10 @@ export async function testBookJourney(f:Host,clientId:string) {
   f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
   const client = new FakeBookTorrentClient(f.settings.libraryRoot,{contents:{[nativeId]:{[name]:bytes}},completeAfterPolls:1});
   Object.assign(client,{id:clientId});
-  const {jobId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,mediaType:"ebook",
+  const {acquisitionId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,mediaType:"ebook",
     parts:[{...source,guid:source.providerGuid,title:"Piranesi",mediaType:"ebook"}]});
   const items = ["ebook:"+bookId];
-  expect(await recover(f,jobId,{bookTorrentClient:client},items,client)).toEqual([nativeId]);
+  expect(await recover(f,f.repo.jobs.acquisitionReceipt(acquisitionId),{bookTorrentClient:client},items,client)).toEqual([nativeId]);
   return {client,nativeId,items};
 }
 
@@ -257,7 +257,7 @@ export async function movieJourney(f: Host, testClientId?:string) {
   const { request } = await caller(f, services).execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
   if (testClientId) f.repo.jobs.transaction(()=>f.repo.testRequests.mark("movie",request.targetId,request.id,f.user.id));
   const items = ["movie:" + request.targetId];
-  expect(await recover(f, request.job!.id, services, items, movie.services.client)).toEqual([nativeId]);
+  expect(await recover(f, f.repo.jobs.acquisitionReceipt("movie:"+request.acquisition!.id), services, items, movie.services.client)).toEqual([nativeId]);
   expect(scans).toHaveBeenCalledTimes(1);
   const result = await caller(f).execute(movieRequestsRouter.routes.get, { requestId:request.id });
   expect(result.request).toMatchObject({ available:true, movie:{ tmdbId:fixtureMovie.tmdbId } });
@@ -302,7 +302,7 @@ export async function albumJourney(f: Host) {
   using published = spyOn(disc.services, "publish");
   const services = { itemServices:disc.services };
   const request = await caller(f, services).execute(itemsRouter.routes.request, album);
-  const sent = await recover(f, request.jobId!, services, itemIds, disc.services.client);
+  const sent = await recover(f, f.repo.jobs.acquisitionReceipt(request.acquisitionId!), services, itemIds, disc.services.client);
   expect(published).toHaveBeenCalledTimes(1);
   const { nativeId } = offer("original").transfer;
   expect(sent).toEqual([nativeId]);
