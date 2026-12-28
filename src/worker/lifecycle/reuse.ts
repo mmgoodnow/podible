@@ -11,9 +11,9 @@ import { planContentReuse, type ReuseSourceFile } from "../../media/reuse-plan";
 import { inspectIfPresent, type TorrentSnapshot } from "../../media/torrent-client";
 import { verifySeedLayout } from "../../media/seed-layout-evidence";
 import { withRegistrationLock } from "../../media/torrent-use";
+import { activateLinkedSeed } from "../../media/transfer-controls";
 import { providers } from "./providers";
 import { requireValue, submitTransfer } from "./effects";
-import { startProtectedSeed } from "./isolated-seed";
 
 type Store = {
   receipt: SeedReceipt;
@@ -80,7 +80,7 @@ export async function reuseSession(store:Store,settings:AppSettings,items:ItemSe
   const {rows,captured,files}=snapshot;
   const placement={client:client.id,root:rootId,target:id,device:reuseDigest(root)};
   const eligible=!!client.capabilities?.optimisticSeeding && !!client.capabilities.readOnlySeeding &&
-    !!client.capabilities.pausedAdd && !!client.resumeSeedOnly;
+    !!client.capabilities.pausedAdd && !!client.resumeSeedOnly && !!client.quiesce;
   const registered=(hash?:string)=>!!hash && !!records.get(client.id,hash);
   const current=()=>{
     check();
@@ -156,27 +156,11 @@ export async function reuseSession(store:Store,settings:AppSettings,items:ItemSe
         }
         const registration=requireValue(repo.optimisticRegistration(id) ?? undefined);
         const row=requireValue(records.get(client.id,ref.nativeId) ?? undefined);
-        const {location}=registration;
-        if (registration.planId!==plan.id || registration.torrentId!==row.id || !repo.ownsOptimisticRegistration(id))
+        if (registration.operationId!==id || registration.planId!==plan.id ||
+            registration.torrentId!==row.id || !repo.ownsOptimisticRegistration(id))
           throw Error("Changed seed registration");
         await verifySeedLayout({assertOperationActive:controls},registration,rootId,root);
-        const seen=await client.inspect(ref,candidate.files);
-        const digest=requireValue(seen.registrationDigest);
-        const guard=(value:TorrentSnapshot)=>{
-          controls();
-          if (value.ref.clientId!==ref.clientId || value.ref.nativeId!==ref.nativeId ||
-              value.location.rootId!==rootId || value.location.relativePath!==location.relativePath ||
-              value.registrationDigest!==digest || !value.seedOnly || value.downloadedEver!==0 || !value.complete ||
-              value.sizeBytes!==plan.summary.totalBytes || value.state==="downloading" || value.integrityError ||
-              (value.errorKind && value.errorKind!=="tracker") || !repo.ownsOptimisticRegistration(id))
-            throw Error("Unverified seed registration");
-        };
-        guard(seen);
-        repo.bindRegistrationDigest(id,digest);
-        if (seen.state==="inactive") await startProtectedSeed(client,ref,guard);
-        const result=await client.inspect(ref,candidate.files);
-        guard(result);
-        if (result.state!=="seeding") throw Error("Waiting for seed-only activation");
+        const result=await activateLinkedSeed(client,registration,repo,check,controls);
         records.observe(row.id,result);
         const value:Transfer={id:row.transfer_id,identity:add.identity,release,placement,authority:"managed",
           protection:"read-only",state:"seeding",bindings:add.bindings,obligation:"open",seededSeconds:0,

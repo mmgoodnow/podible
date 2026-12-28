@@ -230,6 +230,70 @@ export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "
   });
 }
 
+export async function startProtectedSeed(client: Pick<SeedClient, "resumeSeedOnly">, ref: TorrentRef,
+  verify: TorrentGuard) {
+  if (!client.resumeSeedOnly) throw Error("Missing seed-only control");
+  await client.resumeSeedOnly(ref, row => {
+    if (row.ref.clientId !== ref.clientId || row.ref.nativeId !== ref.nativeId || row.state !== "inactive" ||
+        !row.seedOnly || !row.complete || row.downloadedEver !== 0) throw Error("Seed changed before start");
+    verify(row);
+  });
+}
+
+// The caller holds the registration lock through activation and any protective
+// stop. A stop needs proof of ownership even when permission to start is gone.
+export async function activateLinkedSeed(
+  client: Pick<SeedClient, "id" | "inspect" | "resumeSeedOnly"> & Partial<Pick<SeedClient, "quiesce">>,
+  registration: OptimisticRegistration,
+  records: Pick<CrossSeedRepo, "ownsOptimisticRegistration" | "bindRegistrationDigest">,
+  assertActive: () => void,
+  assertAllowed: () => void,
+) {
+  if (!client.quiesce) throw Error("Missing seed-only stop control");
+  const { ref, location, plan, operationId } = registration;
+  let digest = registration.registrationDigest;
+  function owned(seen: TorrentSnapshot) {
+    assertActive();
+    if (!digest || client.id !== ref.clientId || !matchesTorrent(seen, ref, location) ||
+        seen.registrationDigest !== digest || seen.sizeBytes !== plan.summary.totalBytes ||
+        !records.ownsOptimisticRegistration(operationId)) throw Error("Unverified seed registration");
+  }
+  function protectedSeed(seen: TorrentSnapshot) {
+    assertAllowed();
+    owned(seen);
+    if (!seen.seedOnly || seen.downloadedEver !== 0 || !seen.complete || seen.state === "downloading" ||
+        seen.integrityError || (seen.errorKind && seen.errorKind !== "tracker"))
+      throw Error("Unverified seed registration");
+    if (seen.state === "checking") throw Error("Waiting for seed-only activation");
+  }
+
+  // A retry may be recovering a start whose acknowledgement was lost.
+  let mayBeActive = !!digest;
+  try {
+    const seen = await client.inspect(ref, plan.candidate.files);
+    digest ??= seen.registrationDigest;
+    if (!digest) throw Error("Unverified seed registration");
+    owned(seen);
+    mayBeActive = seen.state !== "inactive";
+    records.bindRegistrationDigest(operationId, digest);
+    protectedSeed(seen);
+    if (seen.state === "inactive") {
+      mayBeActive = true;
+      await startProtectedSeed(client, ref, protectedSeed);
+    }
+    const result = await client.inspect(ref, plan.candidate.files);
+    protectedSeed(result);
+    if (result.state !== "seeding") throw Error("Waiting for seed-only activation");
+    return result;
+  } catch (error) {
+    if (mayBeActive) {
+      assertActive();
+      await client.quiesce(ref, owned);
+    }
+    throw error;
+  }
+}
+
 /** Shared files must never take the writable download path, even during recovery. */
 type SeedControlClient = Pick<SeedClient, "id" | "inspect" | "quiesce" | "removeRecord" | "forgetSeedOnlyIntent" | "resumeSeedOnly"> & {
   capabilities: Pick<SeedClient["capabilities"], "optimisticSeeding" | "readOnlySeeding">;

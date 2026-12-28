@@ -4,7 +4,8 @@ import path from "node:path";
 import type { Binding, File } from "@podible/engine/values/engine";
 import { captureReuseFile, captureReuseRoot, matchesReusePieces, prefillReuseFile } from "../../media/reuse-layout";
 import { assertReusePath, type ReuseSourceFile } from "../../media/reuse-plan";
-import type { TorrentManifest, TorrentSnapshot, TorrentGuard, SeedClient, TorrentRef } from "../../media/torrent-client";
+import { startProtectedSeed } from "../../media/transfer-controls";
+import type { TorrentManifest, TorrentSnapshot } from "../../media/torrent-client";
 import type { Providers } from "./providers";
 
 // The reducer specifies every source. Neither a matching filename nor a
@@ -61,16 +62,6 @@ export async function assertPrivateLayout(directory: string, manifest: TorrentMa
     if (!stat.isFile() || stat.nlink !== 1 || stat.size !== member.size || await realpath(file) !== file)
       throw Error("Private prefill layout changed");
   }
-}
-
-export async function startProtectedSeed(client: Pick<SeedClient, "resumeSeedOnly">, ref: TorrentRef,
-  verify: TorrentGuard) {
-  if (!client.resumeSeedOnly) throw Error("Missing seed-only control");
-  await client.resumeSeedOnly(ref, row => {
-    if (row.ref.clientId !== ref.clientId || row.ref.nativeId !== ref.nativeId || row.state !== "inactive" ||
-        !row.seedOnly || !row.complete || row.downloadedEver !== 0) throw Error("Seed changed before start");
-    verify(row);
-  });
 }
 
 export async function verifySeed(client: Providers["client"], seen: TorrentSnapshot, size: number,

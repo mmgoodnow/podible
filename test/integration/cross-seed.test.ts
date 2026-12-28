@@ -262,6 +262,89 @@ test("lost seed-only flags after resume still quiesce the exact owned symlink to
   await app.assertPlayback();
 },30000);
 
+test("a lost seed start reply stops the registered torrent before retry", async () => {
+  await using f=await library();
+  const app=await seedLibrary(f);
+  const command=app.input(mirror);
+  await app.submit(command);
+  using ports=seedPorts(f);
+  const start=ports.client.resumeSeedOnly.bind(ports.client);
+  ports.client.resumeSeedOnly=async (ref,guard)=>{
+    await start(ref,guard);
+    throw Error("Lost seed start reply");
+  };
+  await expect(ports.tick()).rejects.toThrow("Lost seed start reply");
+  expect(app.subjects("seed-start")).toEqual([app.hash(mirror)]);
+  expect(app.subjects("client-paused")).toEqual([app.hash(mirror)]);
+  expect((await app.daemon(mirror)).started).toBe(false);
+  expect(app.receipt(command).outcome).toBeUndefined();
+  await app.assertPlayback();
+},30000);
+
+test("a protective pause refuses a replacement registration with the same hash and location", async () => {
+  await using f=await library();
+  const app=await seedLibrary(f);
+  const command=app.input(mirror);
+  await app.submit(command);
+  using ports=seedPorts(f);
+  const {client}=ports;
+  const inspect=client.inspect.bind(client);
+  client.inspect=async ref=>{
+    const seen=await inspect(ref);
+    return seen.state==="seeding" ? {...seen,seedOnly:false} : seen;
+  };
+  const stop=client.quiesce.bind(client);
+  const replacement="b".repeat(64);
+  client.quiesce=async (ref,guard)=>{
+    const record=await app.daemon(mirror);
+    await fs.writeFile(app.file(mirror),JSON.stringify({...record,registrationDigest:replacement}));
+    await stop(ref,guard);
+  };
+  await expect(ports.tick()).rejects.toThrow("Unverified seed registration");
+  expect(await app.daemon(mirror)).toMatchObject({registrationDigest:replacement,started:true});
+  expect(app.count("client-paused")).toBe(0);
+  expect(app.count("client-removed")).toBe(0);
+  expect(app.receipt(command).outcome).toBeUndefined();
+  await app.assertPlayback();
+},30000);
+
+test("a failed protective stop keeps the original binding for reconciliation", async () => {
+  await using f=await library();
+  const app=await seedLibrary(f);
+  const command=app.input(mirror);
+  await app.submit(command);
+  using ports=seedPorts(f);
+  const {client}=ports;
+  const inspect=client.inspect.bind(client);
+  const stop=client.quiesce.bind(client);
+  client.inspect=async ref=>{
+    const seen=await inspect(ref);
+    return seen.state==="seeding" ? {...seen,seedOnly:false} : seen;
+  };
+  client.quiesce=async ()=>{throw Error("Stop unavailable");};
+  await expect(ports.tick()).rejects.toThrow("Stop unavailable");
+  const {id}=app.owner(command);
+  const {registrationDigest}=await app.daemon(mirror);
+  expect(f.repo.crossSeed.optimisticRegistration(command.operationId)?.registrationDigest).toBe(registrationDigest);
+  expect(app.receipt(command).outcome).toBeUndefined();
+  // The first inspection on recovery fails. Only the persisted identity
+  // and the client's own last read can authorize a stop.
+  client.quiesce=stop;
+  let failed=false;
+  client.inspect=async ref=>{
+    if (!failed) { failed=true; throw Error("Lost reconciliation read"); }
+    return inspect(ref);
+  };
+  f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[id]);
+  await expect(ports.tick()).rejects.toThrow("Lost reconciliation read");
+  expect(app.subjects("client-paused")).toEqual([app.hash(mirror)]);
+  expect(await app.daemon(mirror)).toMatchObject({registrationDigest,started:false});
+  expect(app.receipt(command).outcome).toBeUndefined();
+  expect(app.count("linked-add")).toBe(1);
+  expect(app.count("seed-start")).toBe(1);
+  await app.assertPlayback();
+},30000);
+
 async function changedTail(f: Awaited<ReturnType<typeof library>>) {
   const app=await seedLibrary(f);
   const bytes=await fs.readFile(app.canonical);

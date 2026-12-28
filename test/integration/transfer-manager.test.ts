@@ -271,7 +271,7 @@ test("application workflows cannot bypass transfer controls", async () => {
   // Offline migration and repair require exclusive maintenance access.
   const specialized = new Map([
     ["worker/lifecycle/effects.ts", ["resume"]],
-    ["worker/lifecycle/isolated-seed.ts", ["recheck", "resumeSeedOnly"]],
+    ["worker/lifecycle/isolated-seed.ts", ["recheck"]],
     ["media/canonical-download.ts", ["sealDownload"]],
   ]);
   const bypasses: string[] = [];

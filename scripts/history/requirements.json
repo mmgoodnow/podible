@@ -755,6 +755,11 @@
     "requirement": "Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.",
     "remaining": "",
     "checks": [
+      "integration/transfer-manager.test.ts#application workflows cannot bypass transfer controls",
+      "integration/cross-seed.test.ts#a lost seed start reply stops the registered torrent before retry",
+      "integration/cross-seed.test.ts#a protective pause refuses a replacement registration with the same hash and location",
+      "integration/cross-seed.test.ts#a failed protective stop keeps the original binding for reconciliation",
+      "integration/cross-seed.test.ts#a warning from one tracker does not stop an otherwise active candidate",
       "integration/cross-seed.test.ts#a client-initiated bulk check is paused rather than allowed to scan the shared source",
       "integration/cross-seed.test.ts#retry after cleanup resumes the live record instead of trusting a cached start or completion",
       "unit/engine-reuse.test.ts#partial layouts require isolated writes and a hard cap covering the union of touched pieces",
