@@ -1,4 +1,10 @@
-import { forBuildManifestationChapters, forQueueBookSelection } from "./inputs";
+import { videoClock, videoProviders } from "./video-providers";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { bookProviders, bookTorrent } from "./book-providers";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
+import * as lifecycle from "../../src/worker/lifecycle/providers";
+import { admitBookFormats } from "../../src/library/service";
+import { forBookAdmission, forBuildManifestationChapters, forQueueBookSelection } from "./inputs";
 import { rpcContext, type RpcOptions } from "./rpc";
 import { expect, spyOn } from "bun:test";
 import { ProviderFailure } from "@podible/application/providers";
@@ -7,7 +13,6 @@ import { join, relative } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { streamAudioManifestation } from "../../src/library/media";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import { bookWebRouter } from "../../src/rpc/book-web-router";
 import { queueBookSelection } from "../../src/media/book-selection";
@@ -15,19 +20,33 @@ import { itemsRouter } from "../../src/rpc/items-router";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
 import type { WorkerHost } from "./native-worker";
+import * as journals from "@podible/lifecycle/engine-journal";
+import { currentEffects } from "../../src/runtime/execution-effects";
 import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
-import { startMockTorznab } from "../mocks/torznab";
 import { album, albumClients, itemIds, offer } from "./album";
-import { matching, query, releases } from "./audio-editions";
-import { model } from "./model";
+import { releases } from "./audio-editions";
 import { createFixtureMovieServices, fixtureMovie } from "./movie-services";
 import type { fixture } from "./pressure";
 import { fixtureTvCatalog } from "./tv-catalog";
 import { fixtureServices } from "./tv-services";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
+
+function bookClient(root:string, complete:Record<string,Buffer>, clientId?:string) {
+  mkdirSync(root,{recursive:true});
+  const client = new MockBookTorrentClient(join(root,".podible","downloads"),clientId);
+  const resume = client.resume.bind(client);
+  client.resume = async ref => {
+    await resume(ref);
+    const bytes = complete[ref.nativeId];
+    if (!bytes) return;
+    const record = client.records.get(ref.nativeId)!;
+    writeFileSync(record.files[0]!.path,bytes);
+    Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:bytes.length});
+  };
+  return client;
+}
 
 export function journeyClient(services: Partial<WorkerHost>): Pick<TorrentClient,"id" | "inspect" | "ensureAdded"> {
   const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client ?? services.itemServices?.client;
@@ -72,7 +91,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
       entry.episodes = entry.episodes.filter(ep => ["tvdb:7001","tvdb:7002"].includes(ep.key)).map(ep => ({ ...ep, airDate:"2020-01-01" }));
       catalog.setEntry(entry);
       const keys = entry.episodes.map(ep => ep.key);
-      const tv = fixtureServices(root);
+      const tv = fixtureServices(root, undefined, entry);
       const failed = tv.addRelease("stalled", keys, { stalled:true }).infoHash!;
       const bytes = keys.map(key => Buffer.from("backup episode " + key));
       const alternate = tv.addPack("backup", keys, { bytes }).infoHash;
@@ -99,34 +118,23 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
     }
     case "book": {
       settings.libraryRoot = join(f.root,"books");
-      settings.agents.apiKey = "fixture";
       repo.settings.updateSettings(settings);
       const bookId = repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke", addedByUserId:f.user.id }).id;
-      const contents: Record<string, Record<string, Buffer>> = {};
-      const now = new Date().toISOString();
-      repo.releaseInbox.ensureFeed("books","Fixture","ebook",now);
-      const offers = ["first","backup"].map((guid,i) => {
-        const name = guid + ".pdf";
-        const bytes = Buffer.from("%PDF-1.4\nPiranesi " + guid);
-        const torrentBytes = bookTorrentMetainfo(name, bytes);
-        const infoHash = infoHashFromTorrentBytes(torrentBytes);
-        contents[infoHash] = { [name]:bytes };
-        const source = { provider:"Fixture", providerGuid:guid, url:"https://fixture.invalid/" + guid, infoHash };
-        repo.registrationCache.put({ ...source, key:torrentCacheKeyFor(source), torrentBytes });
-        const offer = { ...source, guid, title:"Piranesi Susanna Clarke English " + guid + " PDF",
-          mediaType:"ebook" as const, sizeBytes:bytes.length, seeders:5-i, leechers:0, raw:{} };
-        return { infoHash, bytes, offer, ids:repo.releaseInbox.ingest("books",[offer],now) };
+      repo.catalog.recordRequest(bookId,f.user.id);
+      const payload = (name:string) => Buffer.from("%PDF-1.4\nPiranesi " + name);
+      const offers = ["first","backup"].map(name => bookTorrent("Piranesi Susanna Clarke English " + name + " PDF",
+        "Piranesi Susanna Clarke " + name + ".pdf",payload(name)));
+      const failed = offers[0]!.infoHash, alternate = offers[1]!.infoHash;
+      const client = bookClient(settings.libraryRoot,{[alternate]:payload("backup")});
+      const io = bookProviders(client,() => offers);
+      const bind = () => spyOn(lifecycle,"providers").mockImplementation((...args) => {
+        const provider = io.provider(...args);
+        return {...provider,search:async query => available(await provider.search(query))};
       });
-      const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
-        modelProvider:model([...(late ? [
-          { selections:[{parts:[0]}], confidence:1, reason:"First edition" },
-          { primaryQuery:"Piranesi Susanna Clarke", alternateQuery:null },
-          { selections:[{parts:[0]}], confidence:1, reason:"New edition" },
-        ] : [{ selections:[{ parts:[0] },{ parts:[1] }], confidence:1, reason:"Complete editions" }]),
-          { selectedIndices:[0], confidence:1, reason:"Complete PDF" }]).provider };
-      repo.jobs.schedule({type:"book_feed_match", payload:{releaseIds:available(offers).flatMap(o => o.ids)}});
-      return { services, listings:offers.map(o=>o.offer), failed:offers[0]!.infoHash, alternate:offers[1]!.infoHash, items:["ebook:"+bookId],
-        root:settings.libraryRoot, bytes:[offers[1]!.bytes] };
+      const { acquisitionId } = admitBookFormats(forBookAdmission(repo),bookId,["ebook"]);
+      if (!acquisitionId) throw Error("No book acquisition admitted");
+      return {services:{bookTorrentClient:client}, bind, io, writer:repo.jobs.acquisitionReceipt(acquisitionId),
+        failed, alternate, items:["ebook:"+bookId], root:settings.libraryRoot, bytes:[payload("backup")] };
     }
   }
 }
@@ -138,10 +146,31 @@ function caller(f: Host, options: RpcOptions = {}) {
   return rpcContext(f.repo, "journey", options);
 }
 
+// Leave the verified receipt in the journal, then expire the lease before
+// the next reducer turn can promote the version.
+export function interruptVerifiedPublication(f:Host, onInterrupt?:()=>void) {
+  const journal = journals.journal;
+  let interrupted = false;
+  return spyOn(journals,"journal").mockImplementation((db,id) => {
+    const store = journal(db,id);
+    return {...store,append(turn,event,facts,metainfo) {
+      store.append(turn,event,facts,metainfo);
+      if (interrupted || event.kind !== "receipt") return;
+      const { result } = event.receipt;
+      if (result.kind !== "publication" || result.value.result.kind !== "ready") return;
+      const run = currentEffects()!.runId;
+      expect(f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'",[run]).changes).toBe(1);
+      interrupted = true;
+      onInterrupt?.();
+    }};
+  });
+}
+
 // Keep the external clients alive, but discard every worker and repository
 // reference after the client accepted the add and the reply was lost.
 async function recover(f: Host, job: number, services: Partial<WorkerHost>, items: string[],
-  client: Pick<TorrentClient, "ensureAdded">) {
+  client: Pick<TorrentClient, "ensureAdded">, verifyPlayback?:()=>Promise<void>) {
+  using clock = videoClock(f.db);
   const sent: string[] = [];
   const add = client.ensureAdded.bind(client);
   client.ensureAdded = async input => {
@@ -156,9 +185,11 @@ async function recover(f: Host, job: number, services: Partial<WorkerHost>, item
   async function run() {
     const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable:async () => true });
     for (let turn = 0; turn < 40; turn++) {
-      f.repo.operations.signalTransfers();
-      f.db.run("UPDATE operations SET due_ms=0 WHERE status IN ('ready','waiting')");
-      if (f.repo.jobs.getJobStatus(job) === "succeeded" && active().length === items.length) return;
+      clock.advance(f.db);
+      if (f.repo.jobs.getJobStatus(job) === "succeeded") {
+        await verifyPlayback?.();
+        if (active().length === items.length) return;
+      }
       expect(await tick()).toBe(true);
     }
     throw new Error("Worker did not publish " + items.join(", "));
@@ -184,39 +215,41 @@ export async function bookJourney(f: Host) {
   const { stdout:bytes, exitCode } = Bun.spawnSync(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
     "-i", "sine=frequency=220:duration=0.3", "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
   expect(exitCode).toBe(0);
-  const { name, title, id } = releases[2]!;
-  const torrent = bookTorrentMetainfo(name, bytes);
-  const nativeId = infoHashFromTorrentBytes(torrent);
-  const indexer = startMockTorznab({ results:[{ title, torrentId:id, size:bytes.length }], torrents:{ [id]:torrent } });
-  try {
-    f.settings.libraryRoot = join(f.root, "books");
-    f.settings.agents.apiKey = "fixture";
-    f.settings.torznab = [{ name:"fixture", baseUrl:indexer.baseUrl, apiKey:"fixture" }];
-    f.repo.settings.updateSettings(f.settings);
-    const client = new FakeBookTorrentClient(f.settings.libraryRoot, {
-      contents:{ [nativeId]:{ [name]:bytes } }, completeAfterPolls:1,
-    });
-    const { provider } = model(request => {
-      const prompt = JSON.stringify(request.input).replaceAll("\\n", "\n");
-      return prompt.includes("Required audiobook performance") ? matching(prompt, "narrated", [title])
-        : { primaryQuery:query, alternateQuery:null };
-    });
-    const bookId = f.repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke" }).id;
-    const routes = bookWebRouter.routes;
-    const request = await caller(f).execute(routes.requestAudioEdition, { bookId, edition:"narrated" });
-    const items = ["audio:" + bookId, `audio:${bookId}:narrated`];
-    const sent = await recover(f, request.jobId!, { bookTorrentClient:client, modelProvider:provider }, items, client);
-    expect(sent).toEqual([nativeId]);
+  const { title } = releases[2]!;
+  const release = bookTorrent(title,title + ".mp3",bytes);
+  const nativeId = release.infoHash;
+  f.settings.libraryRoot = join(f.root, "books");
+  // The targeted-edition RPC requires a configured agent, even with assistance off.
+  f.settings.agents.apiKey = "fixture";
+  f.repo.settings.updateSettings(f.settings);
+  const client = bookClient(f.settings.libraryRoot,{[nativeId]:bytes});
+  using providers = bookProviders(client,()=>[release]).ports();
+  const bookId = f.repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke" }).id;
+  const routes = bookWebRouter.routes;
+  const request = await caller(f).execute(routes.requestAudioEdition, { bookId, edition:"narrated" });
+  const items = ["audio:" + bookId, `audio:${bookId}:narrated`];
+  const demanded = f.db.query(`SELECT item_id FROM lifecycle_demands WHERE user_id=? AND withdrawn_at IS NULL
+    AND item_id LIKE 'audio:%' ORDER BY item_id`).values(f.user.id).flat();
+  expect(demanded).toEqual(items);
+  const reserved = f.db.query<{item_id:string},[number]>(`SELECT i.item_id FROM lifecycle_acquisition_items i
+    JOIN operations o ON o.id='acquisition:' || i.acquisition_id
+    WHERE o.receipt=? AND i.reserved=1 ORDER BY i.item_id`).all(request.jobId!).map(row => row.item_id);
+  expect(reserved).toContain("audio:" + bookId);
+  for (const item of reserved) expect(items).toContain(item);
+  async function verifyPlayback() {
     const result = await caller(f).execute(routes.audioEditionRequests, { bookId });
     const reading = result.requests.find(row => row.edition === "narrated")!;
     expect(reading.status).toBe("ready");
+    expect(reading.manifestationId).toBeNumber();
     const ready = f.repo.assets.getManifestationWithContainers(reading.manifestationId!)!;
     const stream = await streamAudioManifestation(new Request("http://localhost/stream/m/" + reading.manifestationId + ".mp3",
       { headers:{ range:"bytes=0-31" } }), forBuildManifestationChapters(f.repo), ready.manifestation, ready.containers);
     expect(stream.status).toBe(206);
     expect(Buffer.from(await stream.arrayBuffer())).toEqual(Buffer.from(bytes.subarray(0, 32)));
-    return { nativeId, items };
-  } finally { indexer.stop(); }
+  }
+  const sent = await recover(f, request.jobId!, { bookTorrentClient:client }, items, client, verifyPlayback);
+  expect(sent).toEqual([nativeId]);
+  return { nativeId, items };
 }
 
 function plexFile(root: string, section: string, serverPath: string) {
@@ -234,14 +267,12 @@ export async function testBookJourney(f:Host,clientId:string) {
     return id;
   });
   const name = "Piranesi.pdf", bytes = Buffer.from("%PDF-1.4\nPiranesi");
-  const torrentBytes = bookTorrentMetainfo(name,bytes);
-  const nativeId = infoHashFromTorrentBytes(torrentBytes);
-  const source = {provider:"Fixture",providerGuid:"edition",url:"https://fixture.invalid/edition",infoHash:nativeId};
-  f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
-  const client = new FakeBookTorrentClient(f.settings.libraryRoot,{contents:{[nativeId]:{[name]:bytes}},completeAfterPolls:1});
-  Object.assign(client,{id:clientId});
+  const source = bookTorrent("Piranesi Susanna Clarke English PDF",name,bytes);
+  const nativeId = source.infoHash;
+  const client = bookClient(f.settings.libraryRoot,{[nativeId]:bytes},clientId);
+  using providers = bookProviders(client,()=>[source]).ports();
   const {acquisitionId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,mediaType:"ebook",
-    parts:[{...source,guid:source.providerGuid,title:"Piranesi",mediaType:"ebook"}]});
+    parts:[{...source,guid:source.providerGuid,mediaType:"ebook"}]});
   const items = ["ebook:"+bookId];
   expect(await recover(f,f.repo.jobs.acquisitionReceipt(acquisitionId),{bookTorrentClient:client},items,client)).toEqual([nativeId]);
   return {client,nativeId,items};
@@ -250,6 +281,7 @@ export async function testBookJourney(f:Host,clientId:string) {
 export async function movieJourney(f: Host, testClientId?:string) {
   const root = f.settings.movies.managedRoot;
   const movie = createFixtureMovieServices(root,testClientId);
+  using ports = videoProviders({movie: movie.services});
   const nativeId = movie.addOffer("film", 1920).infoHash!;
   const services = { movieServices:movie.services };
   using scans = spyOn(movie.services.library, "scan");
@@ -278,7 +310,8 @@ export async function tvJourney(f: Host, testClientId?:string) {
   entry.episodes = entry.episodes.filter(ep => keys.includes(ep.key)).map(ep => ({ ...ep, airDate:"2020-01-01" }));
   catalog.setEntry(entry);
   const routes = tvRouter.routes;
-  const tv = fixtureServices(root,testClientId);
+  const tv = fixtureServices(root,testClientId,entry);
+  using ports = videoProviders({tv: tv.services, entry: () => f.repo.tv.entries()[0]!});
   const nativeId = tv.addPack("season", keys).infoHash;
   using scans = spyOn(tv.services.library, "scan");
   using verified = spyOn(tv.services.library, "verify");
@@ -286,7 +319,7 @@ export async function tvJourney(f: Host, testClientId?:string) {
   if (testClientId) f.repo.jobs.transaction(()=>f.repo.testRequests.mark("tv",request.targetId,request.requestId,f.user.id));
   const items = f.repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
   expect(items).toHaveLength(2);
-  expect(await recover(f, request.acquisitions[0]!.jobId!, { tvServices:tv.services }, items, tv.services.client)).toEqual([nativeId]);
+  expect(await recover(f, f.repo.jobs.acquisitionReceipt("tv:"+request.acquisitions[0]!.id), { tvServices:tv.services }, items, tv.services.client)).toEqual([nativeId]);
   expect(scans).toHaveBeenCalledTimes(1);
   const result = await caller(f).execute(routes.myRequest, { requestId:request.requestId });
   expect(result.request).toMatchObject({ requestedEpisodes:2, availableEpisodes:2 });

@@ -158,16 +158,13 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
 
 function expectBookWriter(f:Host, writer:number, hashes:string[]) {
   expect(f.db.query("SELECT id FROM operations WHERE kind IN ('download','import')").all()).toEqual([]);
-  const job = f.repo.jobs.getJob(writer)!;
-  expect(job.type).toBe("acquire");
-  for (const [part,hash] of hashes.entries()) {
-    const release = f.repo.bookReleases.byInfoHash(hash)!;
-    const grant = f.repo.jobs.acquisitionParts.source(job,release.id)!;
-    expect(grant).toMatchObject({part,infoHash:hash,sequenceInManifestation:0});
-    expect(f.repo.jobs.acquisitionParts.get("book:"+grant.manifestationId)).toBeNull();
-    const output = f.repo.assets.findAssetByProducer(writer,part);
-    if (part === hashes.length-1)
-      expect(output).toMatchObject({source_release_id:release.id,manifestation_id:grant.manifestationId});
+  expect(f.repo.jobs.getJob(writer)).toMatchObject({type:"acquisition",status:"succeeded"});
+  const downloads = f.repo.downloads.listDownloads(writer);
+  expect(downloads.map(row=>row.info_hash)).toEqual(hashes);
+  for (const [index,row] of downloads.entries()) {
+    const output = f.repo.assets.findAssetByProducer(writer,row.part);
+    if (index === hashes.length-1)
+      expect(output).toMatchObject({source_release_id:row.release_id});
     else expect(output).toBeNull();
   }
 }
@@ -220,16 +217,9 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     expect(probing.getStore()).toBe(true);
     deferred = true;
   };
-  const { services:ports, failed, alternate, items, root, bytes, listings } = await recoveryOffers(f, family, late ? outage : undefined);
-  using search = listings ? spyOn(library,"runSearchBatch").mockImplementation(async () => {
-    if (late && !deferred) {
-      outage();
-      return {results:[],failures:[{kind:"unavailable",provider:"Fixture",retryAt:Date.now()+1000,status:503,message:"Offline"}]};
-    }
-    return {results:listings,failures:[]};
-  }) : undefined;
+  const { services:ports, failed, alternate, items, root, bytes, bind, io, writer } = await recoveryOffers(f, family, late ? outage : undefined);
+  using providers = bind?.();
   const services: Partial<WorkerHost> = ports;
-  const writer = family === "book" ? f.repo.jobs.listJobsByType("acquire")[0]!.id : null;
   const client = journeyClient(services);
   // Observe the durable selection and the corresponding call at the live
   // effect boundary. A restored plan without a committed intent cannot add.
@@ -306,9 +296,10 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   using removal = spyOn((services.bookTorrentClient ?? video ?? services.itemServices!.client),"removeRecord");
   using retirement = services.itemServices && spyOn(services.itemServices.retirement,"removeRecord");
   using pause = video ? spyOn(video,"quiesce") : undefined;
-  const waiting = () => f.db.query(`SELECT state_json FROM operations
-    WHERE status='waiting' AND stage='observe-transfer'
-      AND json_extract(state_json,'$.members[0].nativeId')=?`).values(failed);
+  const waiting = () => f.db.query(`SELECT o.state_json FROM operations o
+    JOIN lifecycle_acquisition_transfers x ON o.id='acquisition:' || x.acquisition_id
+    JOIN lifecycle_transfers t ON t.id=x.transfer_id
+    WHERE o.status='waiting' AND o.kind='acquisition' AND t.native_id=?`).values(failed);
   await dispatchUntil(f,services,() => waiting().length === 1);
   expect(searches.mock.results.some(r => r.type === "return" && r.value.effects.some(e => e.action.kind === "search"))).toBe(true);
   const first = waiting();
@@ -345,7 +336,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   expect(holds()).toEqual(pendingHold);
   await run();
   await reopen();
-  if (search) expect(search).toHaveBeenCalledTimes(late ? 2 : 0);
+  if (io) expect(io.searches).toBe(late ? 3 : 1);
   expect(holds()).toEqual([]);
   expect(revision()).toBe(pendingRevision + 1);
   expect(adds).toEqual([failed,alternate]);
@@ -362,7 +353,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active' ORDER BY p.item_id`).values())
     .toEqual([...items].sort().map(id => [id,alternate]));
   const after = inventory(f);
-  if (writer !== null) expectBookWriter(f,writer,[failed,alternate]);
+  if (writer !== undefined) expectBookWriter(f,writer,[failed,alternate]);
   expect(after.files.map(row => row[0])).toEqual([...items].sort());
   for (const [item,,file] of after.files) {
     const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;

@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { forMovieAdmission, forStateRead } from "../fixtures/inputs";
 import { expect,test } from "bun:test";
 import { readFile } from "node:fs/promises";
@@ -23,7 +24,9 @@ function maintenance(repo:TestStores,adapters:WorkerHost["stewardshipAdapters"])
 test("a finished test drops demand before seed time and a real request adopts its copy",async()=>{
   await using f=await fixture();
   const {services,stats,addOffer}=createFixtureMovieServices(f.settings.movies.managedRoot);
-  const offer=addOffer("temporary",1920);
+  using ports = videoProviders({movie:services});
+  using clock = videoClock(f.db);
+  addOffer("temporary",1920);
   const request=()=>f.repo.movies.request(f.user.id,fixtureMovie,f.settings.movies.qualityPolicy);
   const first=f.repo.jobs.transaction(()=>{
     const item=request();
@@ -34,7 +37,7 @@ test("a finished test drops demand before seed time and a real request adopts it
   const tick=operationDispatcher({...f.context,movieServices:services});
   const active=()=>f.repo.movies.target(first.targetId)?.active_version_id;
   for(let i=0;i<20&&!active();i++){
-    f.repo.operations.signalTransfers("torrent:"+offer.infoHash);
+    clock.advance();
     await tick();
   }
   const version=active();

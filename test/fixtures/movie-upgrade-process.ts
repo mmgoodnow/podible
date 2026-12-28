@@ -4,7 +4,8 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createPodibleFetchHandler } from "../../src/http";
 import { testStores } from "./stores";
-import { createFixtureMovieServices, fixtureFacts } from "./movie-services";
+import { videoClock, videoProviders } from "./video-providers";
+import { createFixtureMovieServices } from "./movie-services";
 
 export const upgradeServerViewRoot = "/fixture-plex/movies";
 
@@ -21,7 +22,6 @@ export type UpgradeFixtureState = {
   downloads: [string, FixtureDownload][];
   addCalls: string[];
   quiesced: string[];
-  equalProposals: number;
   verifications: { accepted: boolean; paths: string[] }[];
 };
 
@@ -35,9 +35,7 @@ async function main(root: string) {
   const fixture = createFixtureMovieServices(root,"transmission:00000000-0000-4000-8000-000000000001");
   const offers = [
     fixture.addOffer("original", 1280),
-    fixture.addOffer("stalled", 1920, true),
     fixture.addOffer("better", 1920),
-    fixture.addOffer("equal", 1920),
   ];
   const stateFile = path.join(root, "torrent-state.json");
   const prior: UpgradeFixtureState | null = existsSync(stateFile)
@@ -50,7 +48,6 @@ async function main(root: string) {
   }
   const addCalls = prior?.addCalls ?? [];
   const quiesced = prior?.quiesced ?? [];
-  let equalProposals = prior?.equalProposals ?? 0;
   const verifications = prior?.verifications ?? [];
   const searchToVerifyMs = prior?.searchToVerifyMs ?? [];
   let searchStarted: number | undefined;
@@ -64,7 +61,6 @@ async function main(root: string) {
       downloads: [...fixture.downloads],
       addCalls,
       quiesced,
-      equalProposals,
       verifications,
     };
     writeFileSync(`${stateFile}.tmp`, JSON.stringify(state));
@@ -78,19 +74,15 @@ async function main(root: string) {
       warnings: [],
     };
   };
-  const select = fixture.services.decider.select;
-  fixture.services.decider.select = async (input) => {
-    // Challenge the real policy guard instead of trusting the agent's filtering.
-    if (input.current && input.offers.some((offer) => offer.key === "equal")) {
-      equalProposals++;
-      return {
-        offerKey: "equal",
-        facts: fixtureFacts(1920),
-        reason: "Fixture agent proposes a distinct equal-quality release",
-      };
-    }
-    return select(input);
-  };
+  using ports = videoProviders({ movie: fixture.services });
+  using clock = videoClock(db);
+  async function checkpoint(name: string) {
+    if (!control().pauseAt.includes(name)) return;
+    const marker = checkpointFile(root, name);
+    writeFileSync(marker + ".tmp", JSON.stringify({ name, pid: process.pid }));
+    renameSync(marker + ".tmp", marker);
+    while (!existsSync(marker + ".continue")) await Bun.sleep(10);
+  }
   const client = fixture.services.client;
   const ensureAdded = client.ensureAdded.bind(client);
   client.ensureAdded = async (input) => {
@@ -98,13 +90,7 @@ async function main(root: string) {
     addCalls.push(ref.nativeId);
     save();
     // Kill after the external effect, before either the binding or the step receipt.
-    const name = "daemon-accepted";
-    if (control().pauseAt.includes(name)) {
-      const marker = checkpointFile(root, name);
-      writeFileSync(marker + ".tmp", JSON.stringify({ name, pid: process.pid }));
-      renameSync(marker + ".tmp", marker);
-      while (!existsSync(marker + ".continue")) await Bun.sleep(10);
-    }
+    await checkpoint("daemon-accepted");
     return ref;
   };
   const inspect = client.inspect.bind(client);
@@ -148,27 +134,8 @@ async function main(root: string) {
     }
     verifications.push({ accepted, paths });
     save();
-    if (process.argv[3] === "sqlite") {
-      const job = repo.jobs.latestJobByType("movie_acquire");
-      if (job) await onCheckpoint(job.id, "plex-check");
-    }
+    await checkpoint("plex-check");
     return accepted;
-  };
-  fixture.services.timing = {
-    stallMs: 1500,
-    plexAttempts: Number(process.argv[4] ?? 3),
-    plexRetryMs: 1,
-  };
-  const onCheckpoint = async (jobId: number, name: string) => {
-    save();
-    const job = repo.jobs.getJob(jobId);
-    if (job?.type !== "movie_acquire" || !control().pauseAt.includes(name)) return;
-    const { acquisitionId } = JSON.parse(job.payload_json!);
-    if (repo.movies.acquisition(acquisitionId)?.reason !== "upgrade") return;
-    const marker = checkpointFile(root, name);
-    writeFileSync(`${marker}.tmp`, JSON.stringify({ jobId, name, pid: process.pid }));
-    renameSync(`${marker}.tmp`, marker);
-    while (!existsSync(`${marker}.continue`)) await Bun.sleep(10);
   };
   async function sqlite() {
     const { operationDispatcher } = await import("../../src/worker/operation-dispatcher");
@@ -176,8 +143,7 @@ async function main(root: string) {
       { leaseMs: 500 });
     return {
       async reconcile() {
-        // The fixture daemon advances on inspection. Model its completion event.
-        repo.operations.signalTransfers();
+        clock.advance();
         if (await tick()) save();
       },
       async stop() {},

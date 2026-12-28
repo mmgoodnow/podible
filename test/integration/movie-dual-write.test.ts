@@ -1,3 +1,4 @@
+import { videoProviders } from "../fixtures/video-providers";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -54,6 +55,7 @@ async function setup() {
   };
   const count = (table: string) =>
     (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+  const ports = videoProviders({ movie: fixture.services });
   return {
     root,
     db,
@@ -65,6 +67,7 @@ async function setup() {
     sync, poll,
     count,
     close: async () => {
+      ports[Symbol.dispose]();
       db.close();
       await fs.rm(root, { recursive: true, force: true });
     },

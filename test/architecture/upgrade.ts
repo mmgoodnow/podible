@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { join } from "node:path";
@@ -20,11 +21,18 @@ type Host = Awaited<ReturnType<typeof pressure.fixture>>;
 export type Family = "book" | "movie" | "TV pack" | "synthetic album";
 
 export async function dispatchUntil(f: Host, services: Partial<WorkerHost>, done: () => boolean) {
+  using ports = services.movieServices || services.tvServices
+    ? videoProviders({ movie: services.movieServices, tv: services.tvServices, entry: () => f.repo.tv.entries()[0]! })
+    : undefined;
+  using clock = (ports || services.bookTorrentClient) && videoClock(f.db);
   const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable:async () => true });
   for (let turn = 0; turn < 40; turn++) {
     if (done()) return;
-    f.repo.operations.signalTransfers();
-    f.db.run("UPDATE operations SET due_ms=0 WHERE status IN ('ready','waiting')");
+    if (clock) clock.advance();
+    else {
+      f.repo.operations.signalTransfers();
+      f.db.run("UPDATE operations SET due_ms=0 WHERE status IN ('ready','waiting')");
+    }
     if (!await tick()) break;
   }
   if (!done()) throw Error(JSON.stringify(f.db.query("SELECT id, kind, status, stage, failure FROM operations").all()));
@@ -66,7 +74,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       entry.episodes = entry.episodes.slice(0, 2).map((ep,i) => ({ ...ep, airDate:"2019-01-01",
         numbering:[{ scheme:"tvdb:aired", season:2, episode:i+1, absolute:i+13, source:"explicit-fixture" }] }));
       const request = repo.tv.requestSeasons(f.user.id, entry, settings.movies.qualityPolicy, [2]);
-      const tv = fixtureServices(root);
+      const tv = fixtureServices(root, undefined, entry);
       const services: Partial<WorkerHost> = { tvServices:tv.services,
         tvFeedMatcher:async () => [{ targetId:request.targetId, releaseIndexes:[0], reason:"Whole season" }] };
       const bytes = [Buffer.alloc(2 * fixturePieceBytes, 49), Buffer.alloc(fixturePieceBytes, 50)];
@@ -97,7 +105,8 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       repo.releaseInbox.ensureFeed("season", pack.provider, "tv", now);
       const releaseIds = repo.releaseInbox.ingest("season", [offer], now);
       await finish(services, repo.jobs.schedule({ type:"tv_feed_match", payload:{ releaseIds } }).id);
-      const upgrade = repo.tv.acquisitions(request.targetId).find(a => a.reason === "upgrade")!;
+      const upgrade = repo.tv.acquisitions(request.targetId).find(a => a.reason === "upgrade");
+      if (!upgrade) throw Error("The season pack did not trigger an upgrade");
       return { services, job:repo.jobs.acquisitionReceipt("tv:"+upgrade.id), items:request.episodeIds.map(id => "tv:" + request.targetId + ":" + id),
         nativeId:pack.infoHash!, root:join(root,"objects"), replacement };
     }

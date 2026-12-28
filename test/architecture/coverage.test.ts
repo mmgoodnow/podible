@@ -45,7 +45,7 @@ function season(f:Host) {
   entry.episodes = entry.episodes.filter(e=>keys.includes(e.key)).map(e=>({...e,airDate:"2020-01-01"}));
   catalog.setEntry(entry);
   const routes = tvRouter.routes;
-  const tv = fixtureServices(root);
+  const tv = fixtureServices(root, undefined, entry);
   const request = async (user: number) => (await caller(f, user, { providers: { tv: catalog } })
     .execute(routes.request, { tmdbId: 70, seasonNumbers: [1] })).request;
   return {keys,tv,request,routes,services:{tvServices:tv.services}};

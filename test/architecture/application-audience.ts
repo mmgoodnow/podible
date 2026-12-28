@@ -1,3 +1,4 @@
+import { videoProviders } from "../fixtures/video-providers";
 import { Database } from "bun:sqlite";
 import { expect, spyOn } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -21,7 +22,7 @@ type Fixture = ReturnType<typeof threeVolumes>;
 function audience(f: Fixture) {
   const { repo, root, settings } = f;
   const events = new AcquisitionEvents();
-  const tv = fixtureServices(root, "transmission:11111111-1111-4111-8111-111111111111");
+  const tv = fixtureServices(root, "transmission:11111111-1111-4111-8111-111111111111", fixtureTvCatalog().entry());
   const movie = createFixtureMovieServices(root);
   const season = tv.addRelease("season-one", ["tvdb:7001"], { stalled: true }).infoHash!;
   const special = tv.addRelease("special", ["tvdb:7000"], { stalled: true }).infoHash!;
@@ -121,6 +122,7 @@ function audience(f: Fixture) {
     const b = next.request.requestId;
     expect(next.request.entryId).toBe(entryId);
     expect(a).not.toBe(b);
+    using ports = videoProviders({ tv: tv.services, entry: () => repo.tv.entries()[0]! });
     const tick = operationDispatcher({ db: f.db, getSettings: () => settings, tvServices: tv.services, onLog() {} });
     for (let i = 0; i < 10 && tv.downloads.size < 2; i++) expect(await tick()).toBe(true);
     expect([...tv.downloads.keys()].sort()).toEqual([season, special].sort());

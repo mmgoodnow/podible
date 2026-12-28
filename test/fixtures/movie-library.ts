@@ -1,4 +1,5 @@
 import { forMovieAdmission } from "./inputs";
+import { videoProviders } from "./video-providers";
 import { admittedJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { promises as fs } from "node:fs";
@@ -45,6 +46,7 @@ export async function movieLibrary(requestedPolicy = policy, store: "converted" 
     db,
     repo,
     fixture,
+    providers: () => videoProviders({movie:fixture.services}),
     user,
     request,
     context,

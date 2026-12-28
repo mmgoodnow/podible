@@ -1,3 +1,4 @@
+import { videoProviders } from "../fixtures/video-providers";
 import { expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -80,7 +81,8 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   }));
   const movie = createFixtureMovieServices(settings.movies.managedRoot);
   const film = movie.addOffer("film", 1280);
-  const tv = fixtureServices(settings.tv.managedRoot);
+  const tv = fixtureServices(settings.tv.managedRoot, undefined, fixtureTvCatalog().entry());
+  using ports = videoProviders({ movie: movie.services, tv: tv.services, entry: () => repo.tv.entries()[0]! });
   const episode = tv.addRelease("S01E01", ["tvdb:7001"]);
   using films = spyOn(movie.services, "search");
   using shows = spyOn(tv.services, "search");
@@ -151,7 +153,8 @@ test("A4.1 drive four registered families from ingress and discovery through hos
     targetId: tvRequest.targetId, episodeIds: [aired], policyKey: policyKey(`tv:${tvRequest.targetId}:${aired}`),
   });
   expect(works).toHaveBeenCalledWith(album.catalogId, expect.objectContaining({workId}));
-  expect(tv.selections[0]).toMatchObject({ids: [aired], keys: ["tvdb:7001"]});
+  expect(repo.tv.requestedEpisodes(tvRequest.requestId).find(ep => ep.id === aired)?.key).toBe("tvdb:7001");
+  expect(repo.tv.activeEpisodes(tvRequest.targetId).map(row => row.episode_id)).toEqual([aired]);
   const active = () => f.db.query("SELECT p.item_id, t.native_id FROM lifecycle_publications p " +
     "JOIN lifecycle_version_origins o USING(version_id) JOIN lifecycle_transfers t ON t.id=o.transfer_id " +
     "WHERE p.status='active' ORDER BY p.item_id").values();

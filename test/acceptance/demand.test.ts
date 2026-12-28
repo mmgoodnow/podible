@@ -16,6 +16,7 @@ import { pendingDeliveries, addressFor } from "../fixtures/notifications";
 test("last withdrawal leaves a running download to finish silently across restart", async () => {
   const s = await movieLibrary();
   try {
+    using ports = s.providers();
     const settings = s.repo.settings.ensureSettings();
     settings.notifications.delivery = "live";
     settings.notifications.email = {...settings.notifications.email,host:"smtp.example.test",

@@ -1,6 +1,6 @@
+import { videoProviders } from "../fixtures/video-providers";
 import { forScreenWithdrawal } from "../fixtures/inputs";
-import { expect, spyOn } from "bun:test";
-import * as io from "../../src/worker/lifecycle/providers";
+import { expect } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,6 @@ import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
-import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -97,27 +96,11 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   const ambiguous = outcome === "unknown";
   const { services, downloads, stats } = media === "movies" ? f.movie : f.tv;
   const keys = ["tvdb:201"];
-  using providers = spyOn(io,"providers").mockImplementation((settings, format) => ({
-    ...io.downloadLocation(settings,format),client:services.client,
-    metainfo:offer=>services.fetchMetainfo(offer),
-    async search(query) {
-      return media === "movies" ? (await f.movie.services.search(fixtureMovie,query)).offers :
-        (await f.tv.services.search(f.app.repo.tv.entries()[0]!,query)).offers;
-    },
-  }));
-  const listing = (key: string) => {
-    const title = (media === "movies" ? "A Fixture Film 2024 1080p WEB " : "Anime Work Two S02E01 720p WEB ") + key;
-    const offer = media === "movies" ? f.movie.addOffer(title,1920) : f.tv.addRelease(title,keys);
-    offer.title = title;
-    return offer;
-  };
+  using providers = videoProviders({ movie: f.movie.services, tv: f.tv.services, entry: () => f.app.repo.tv.entries()[0]! });
+  const listing = (key: string) => media === "movies" ? f.movie.addOffer(key, 1920) : f.tv.addRelease(key, keys);
   const original = listing("large-original");
   const { client } = services;
   const { ensureAdded, inspect } = client;
-  client.inspect = async (ref,files) => {
-    if (!downloads.has(ref.nativeId)) throw new TorrentNotFoundError();
-    return inspect(ref,files);
-  };
   const identity = { clientId: client.id, infoHash: original.infoHash! };
   const settings = f.app.repo.settings.ensureSettings();
   settings[media].maximumReleaseBytes = original.sizeBytes!;

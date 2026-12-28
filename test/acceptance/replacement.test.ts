@@ -1,3 +1,4 @@
+import { videoClock } from "../fixtures/video-providers";
 import { accepts } from "@podible/engine/values/preference";
 import { forJobCreation, forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
@@ -13,13 +14,15 @@ import { randomUUID } from "node:crypto";
 test("diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",async()=>{
   const s=await movieLibrary();
   try {
+    using ports = s.providers();
+    using clock = videoClock(s.db);
     const {repo,fixture,user,request:{targetId}}=s;
     const admin=repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
     const tick=operationDispatcher({...s.context,assessScreenIssue:async()=>({focus:"identity-unverified"})});
-    const first=fixture.addOffer("original",1920);
+    fixture.addOffer("original",1920);
     s.enqueue();
     await tick();
-    repo.operations.signalTransfers("torrent:"+first.infoHash);
+    clock.advance();
     await tick();
     const selected=()=>repo.movies.target(targetId)!.active_version_id;
     const original=selected();
@@ -36,8 +39,8 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     expect(repo.jobs.latestJobByType("screen_issue_diagnosis")?.status).toBe("succeeded");
     expect(selected()).toBe(original);
     expect(repo.releaseHealth.evidence(source.id)).toBeNull();
-    expect(repo.jobs.listJobsByType("movie_acquire")).toHaveLength(1);
-    const second=fixture.addOffer("replacement",1920);
+    expect(repo.movies.acquisitions(targetId)).toHaveLength(1);
+    fixture.addOffer("replacement",1920);
     expect(accepts(videoProfile(defaultVideoQualityPolicy), videoTerms({...fixtureFacts(),width:null,height:null}), videoTerms(fixtureFacts(1920)))).toBe(false);
     s.enqueue("upgrade");
     await tick();
@@ -45,7 +48,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     const command={reportId:randomUUID(),sourceTorrentId:source.id,reason:"Wrong ending confirmed by operator"};
     reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(repo),command,admin.id);
     await tick();
-    repo.operations.signalTransfers("torrent:"+second.infoHash);
+    clock.advance();
     await tick();
     const repaired=selected();
     expect(repaired).toBeGreaterThan(original!);
@@ -62,6 +65,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
 test("a choice changed during metadata retrieval cannot start the previously reviewed download",async()=>{
   const s=await movieLibrary();
   try {
+    using ports = s.providers();
     const {repo,fixture}=s;
     fixture.addOffer("reviewed",1920);
     const next=fixture.addOffer("manual",1280);
@@ -81,12 +85,14 @@ test("a choice changed during metadata retrieval cannot start the previously rev
 test("concurrent upgrades join one publication and a manual choice cannot displace its winner",async()=>{
   const s=await movieLibrary();
   try {
+    using ports = s.providers();
+    using clock = videoClock(s.db);
     const {repo,fixture,request:{targetId}}=s;
     const tick=operationDispatcher(s.context);
-    const first=fixture.addOffer("first",1280);
+    fixture.addOffer("first",1280);
     s.enqueue();
     await tick();
-    repo.operations.signalTransfers("torrent:"+first.infoHash);
+    clock.advance();
     await tick();
     const incumbent=()=>repo.movies.target(targetId)!;
     const previous=incumbent();
@@ -108,7 +114,7 @@ test("concurrent upgrades join one publication and a manual choice cannot displa
       }
       return verify(...args);
     };
-    repo.operations.signalTransfers("torrent:"+better.infoHash);
+    clock.advance();
     await tick();
     expect(raced).toBe(true);
     const winner=incumbent();

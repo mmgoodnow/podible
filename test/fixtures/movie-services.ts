@@ -1,13 +1,12 @@
-import { accepts, describe } from "@podible/engine/values/preference";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
 import bencode from "bencode";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { MovieServices } from "../../src/movies/operations";
 import type { ReleaseOffer } from "../../src/media/offers";
 import type { VideoFacts } from "@podible/video/quality";
-import { videoProfile, videoTerms } from "@podible/video/quality";
 import type { Movie } from "../../src/movies/types";
 import type {
   DownloadLocation,
@@ -65,13 +64,19 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
   >();
   let offers: ReleaseOffer[] = [];
   let verify = true;
-  const editions = new Map<string,Pick<VideoFacts,"cut"|"proper">>();
-  function addOffer(key: string, width: number, stalled = false, edition:Pick<VideoFacts,"cut"|"proper">={cut:"theatrical",proper:false}) {
+  function addOffer(
+    key: string,
+    width: number,
+    stalled = false,
+    edition: Pick<VideoFacts,"cut" | "proper"> = {cut:"theatrical",proper:false},
+    title = [fixtureMovie.title, fixtureMovie.year, fixtureFacts(width).height + "p", "WEB",
+      edition.cut, edition.proper ? "PROPER" : "", key].filter(Boolean).join(" "),
+  ) {
     const bytes = Buffer.from(`synthetic movie bytes ${key}`);
     const metainfo = new Uint8Array(
       bencode.encode({
         info: {
-          name: `${key}.mkv`,
+          name: `${title}.mkv`,
           length: bytes.length,
           "piece length": 16384,
           pieces: createHash("sha1").update(bytes).digest(),
@@ -80,10 +85,9 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
     );
     const hash = inspectMetainfo(metainfo).infoHash;
     payloads.set(hash, { bytes, metainfo, width, stalled });
-    editions.set(`${key}.mkv`,edition);
     const offer: ReleaseOffer = {
       key,
-      title: `A Fixture Film ${key}`,
+      title,
       provider: "Fixture",
       sizeBytes: bytes.length,
       seeders: stalled ? 0 : 1,
@@ -116,39 +120,8 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
       return { offers: [...offers], warnings: [] };
     },
     decider: {
-      select: async ({ policy, offers: choices, current }) => {
-        const suitable = choices
-          .map((offer) => ({
-            offer,
-            facts: {...fixtureFacts(payloads.get(offer.infoHash!)!.width),...editions.get(inspectMetainfo(payloads.get(offer.infoHash!)!.metainfo).name)},
-          }))
-          .filter(
-            ({ facts }) =>
-              describe(videoProfile(policy), videoTerms(facts)).eligibility === "eligible" &&
-              (!current || accepts(videoProfile(policy), videoTerms(current), videoTerms(facts))),
-          );
-        suitable.sort(
-          (a, b) =>
-            describe(videoProfile(policy), videoTerms(b.facts)).tier! -
-            describe(videoProfile(policy), videoTerms(a.facts)).tier!,
-        );
-        return {
-          offerKey: suitable[0]?.offer.key ?? null,
-          facts: suitable[0]?.facts ?? fixtureFacts(),
-          reason: suitable.length
-            ? "Fixture movie/cut is correct and satisfies quality policy"
-            : "No eligible improvement",
-        };
-      },
-      inspect: async ({ files }) => ({
-        fileIndex: files[0]?.index ?? null,
-        facts: {
-          identityVerified: true,
-          source: "web",
-          ...(editions.get(path.basename(files[0]?.name ?? "")) ?? {cut:"theatrical",proper:false}),
-        },
-        reason: "Verified synthetic fixture identity",
-      }),
+      async select() { throw Error("Movie selection belongs to the engine"); },
+      async inspect() { throw Error("Movie inspection belongs to the engine"); },
     },
     client: {
       id: clientId,
@@ -178,7 +151,8 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
         return ref;
       },
       inspect: async (ref): Promise<TorrentSnapshot> => {
-        const item = downloads.get(ref.nativeId)!;
+        const item = downloads.get(ref.nativeId);
+        if (!item) throw new TorrentNotFoundError();
         const payload = payloads.get(ref.nativeId)!;
         item.polls++;
         const complete = item.resumed && !payload.stalled;

@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { expect } from "bun:test";
 import type { inferRouterOutputs } from "@trpc/server";
 import { mkdirSync } from "node:fs";
@@ -30,11 +31,11 @@ export async function videoFixture() {
   const one = viewer("one"), two = viewer("two");
   repo.identity.createSession(f.user.id, hashSessionToken("admin"), null, "browser");
   const movie = createFixtureMovieServices(settings.movies.managedRoot);
-  const tv = fixtureServices(settings.tv.managedRoot);
   const catalog = fixtureTvCatalog();
   const entry = catalog.entry();
   for (const ep of entry.episodes) ep.airDate = new Date().toISOString().slice(0,10);
   catalog.setEntry(entry);
+  const tv = fixtureServices(settings.tv.managedRoot, undefined, entry);
   const events = new AcquisitionEvents();
   const serve = createPodibleFetchHandler(db, Date.now(), null, {
     movieServices: movie.services, acquisitionEvents: events,
@@ -79,21 +80,24 @@ export async function videoFixture() {
     await next(); // Initial invalidation is not evidence of a worker change.
     return next;
   }
+  const clock = videoClock(db);
+  const ports = videoProviders({ movie: movie.services, tv: tv.services, entry: () => repo.tv.entries()[0]! });
   const tick = operationDispatcher({ ...f.context, movieServices: movie.services, tvServices: tv.services,
     downloadNetworkAvailable: async () => true, onAcquisitionChange: () => events.notify() });
   async function run(media: "movie" | "tv", id: number, status: "done" | "waiting" = "done") {
     const runId = "acquisition:" + media + ":" + id;
     for (let turn = 0; turn < 20; turn++) {
-      if (repo.operations.get(runId)?.status === status) return;
-      repo.operations.signalTransfers();
-      if (!await tick()) await Bun.sleep(5);
+      const row = repo.operations.get(runId);
+      if (row?.status === status) return;
+      clock.advance();
+      if (!await tick()) break;
     }
     expect(repo.operations.get(runId)).toMatchObject({ id: runId, kind: "acquisition", status });
   }
   const selections = () => db.query("SELECT item_id,version_id,status FROM lifecycle_publications ORDER BY item_id,status").values();
   const activity = () => rpc("adminWeb.ops", { includeJobs: true }, "admin");
   return { db, repo, movie, tv, one, two, rpc, send, subscribe, tick, run, selections, activity,
-    async [Symbol.asyncDispose]() { abort.abort(); events.close(); await f[Symbol.asyncDispose](); } };
+    async [Symbol.asyncDispose]() { ports[Symbol.dispose](); clock[Symbol.dispose](); abort.abort(); events.close(); await f[Symbol.asyncDispose](); } };
 }
 export type VideoFixture = Awaited<ReturnType<typeof videoFixture>>;
 

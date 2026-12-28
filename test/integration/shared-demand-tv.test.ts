@@ -12,6 +12,8 @@ import { movieRequestViewSchema } from "../../src/movies/contracts";
 import { tvRouter } from "../../src/rpc/tv-router";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
+import { videoClock, videoProviders } from "../fixtures/video-providers";
+import { fixtureServices } from "../fixtures/tv-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 
 function setup(db: Database, root: string) {
@@ -87,30 +89,23 @@ test("TV request through publication and renewal shares one catalog with movie a
     expect(repo.tv.requestById(requestId)!.created_at).toBe(created);
     expect(repo.tv.acquisitions(targetId)).toHaveLength(1);
 
-    const { services, addOffer, stats } = createFixtureMovieServices(root);
-    addOffer("S01E01", 1280);
-    const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), tvServices: {
-      ...services,
-      search: () => services.search(fixtureMovie),
-      library: { scan: () => services.library.scan(),
-        verify: (_, files) => services.library.verify(fixtureMovie, files.map(file => file.serverPath)) },
-      decider: () => ({
-        select: async ({ offers }) => ({ offer: offers[0] ?? null, reason: "Fixture S01E01" }),
-        inspect: async ({ files, episodes }) => {
-          expect(episodes.map(ep => ep.id)).toEqual([ids[0]!]);
-          return { files: [{ fileIndex: files[0]!.index, episodeIds: [ids[0]!],
-            facts: { identityVerified: true, cut: null, source: "web", proper: false }, reason: "Fixture S01E01" }],
-            reason: "One aired episode" };
-        },
-      }),
-    } });
-    const jobId = request.acquisitions[0]!.jobId!;
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && repo.jobs.getJobStatus(jobId) === "queued") {
-      repo.operations.signalTransfers();
-      if (!await tick()) await Bun.sleep(5);
-    }
-    expect(repo.jobs.getJob(jobId)).toMatchObject({ status: "succeeded" });
+    const movie = createFixtureMovieServices(root);
+    const tv = fixtureServices(root, undefined, fixtureTvCatalog().entry());
+    const { stats } = tv;
+    tv.addRelease("aired", ["tvdb:7001"]);
+    using ports = videoProviders({ movie: movie.services, tv: tv.services, entry: () => repo.tv.entries()[0]! });
+    using clock = videoClock(db);
+    const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(),
+      tvServices: tv.services, movieServices: movie.services });
+    const finish = async (acquisition: string) => {
+      const id = "acquisition:" + acquisition;
+      for (let i = 0; i < 20 && repo.operations.get(id)?.status !== "done"; i++) {
+        clock.advance();
+        if (!await tick()) break;
+      }
+      expect(repo.operations.get(id)?.status).toBe("done");
+    };
+    await finish("tv:" + request.acquisitions[0]!.id);
     expect(stats.snatches).toBe(1);
     expect(db.query(`SELECT count(*) FROM lifecycle_acquisition_transfers t
       JOIN lifecycle_transfer_files f ON t.transfer_id=f.transfer_id`).values()).toEqual([[1]]);
@@ -131,7 +126,6 @@ test("TV request through publication and renewal shares one catalog with movie a
       kind: "single", mime: "application/epub+zip", totalSize: 10,
       files: [{ path: "atlas.epub", size: 10, start: 0, end: 10, durationMs: 0 }] });
 
-    const movie = createFixtureMovieServices(root);
     movie.addOffer("film", 1280);
     const settings = repo.settings.ensureSettings();
     settings.movies.managedRoot = root;
@@ -144,12 +138,7 @@ test("TV request through publication and renewal shares one catalog with movie a
     }));
     const body = await response.json() as { result: { request: unknown } };
     const film = movieRequestViewSchema.parse(body.result.request);
-    const dispatch = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: movie.services });
-    const until = Date.now() + 5000;
-    while (Date.now() < until && repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("movie:"+film.acquisition!.id)) === "queued") {
-      repo.operations.signalTransfers();
-      if (!await dispatch()) await Bun.sleep(5);
-    }
+    await finish("movie:" + film.acquisition!.id);
     expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("movie:"+film.acquisition!.id))).toBe("succeeded");
     const available = () => db.query(`SELECT DISTINCT p.item_id FROM lifecycle_publications p
       JOIN lifecycle_demands d USING(item_id)

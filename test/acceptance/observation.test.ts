@@ -1,3 +1,4 @@
+import { videoClock } from "../fixtures/video-providers";
 import { expect, spyOn, test, setSystemTime } from "bun:test";
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,6 +17,8 @@ test("a stalled download survives outages and aliases, then finishes or yields t
   for (const backup of [false,true]) {
     const s = await movieLibrary();
     try {
+      using ports = s.providers();
+      using clock = videoClock(s.db);
       const first = s.fixture.addOffer("original",1920,true);
       const {services,stats} = s.fixture;
       const run = "acquisition:movie:" + s.enqueue().id;
@@ -23,7 +26,7 @@ test("a stalled download survives outages and aliases, then finishes or yields t
       const turn = async () => {
         using db = openDatabase(join(s.root,"app.sqlite"));
         const repo = testStores(db);
-        db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+        clock.advance(db);
         expect(await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings(),
           downloadNetworkAvailable:async()=>online})()).toBe(true);
         expect(repo.operations.get(run)?.failures).toBe(0);
@@ -40,7 +43,7 @@ test("a stalled download survives outages and aliases, then finishes or yields t
       await turn();
       original.polls += 600;
       await turn();
-      expect(s.repo.operations.get(run)).toMatchObject({status:"waiting",stage:"observe-transfer"});
+      expect(s.repo.operations.get(run)).toMatchObject({status:"waiting",stage:"run"});
       expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
       expect(original.resumed).toBe(true);
       expect(stats).toMatchObject({quiesces:0,snatches:1,removals:0});
@@ -129,12 +132,15 @@ test("full storage before and after torrent admission preserves the same selecte
 test("a missed wake during a move survives storage pressure, verification and worker restarts", async () => {
   const s = await movieLibrary();
   try {
+    using ports = s.providers();
+    using clock = videoClock(s.db);
     const offer = s.fixture.addOffer("only",1920);
     const acquisition = s.enqueue();
     const run = "acquisition:movie:" + acquisition.id;
     const {client} = s.fixture.services;
     expect(await operationDispatcher(s.context)()).toBe(true);
     const ref = s.fixture.downloads.get(offer.infoHash!)!.ref;
+    const repoRegistration = () => s.repo.movies.torrent(ref.clientId,ref.nativeId);
     const finished = await client.inspect(ref);
     expect(finished.complete).toBe(true);
     const final = (await client.files(ref))[0]!.path;
@@ -149,7 +155,7 @@ test("a missed wake during a move survives storage pressure, verification and wo
       // No event is sent. Only the timer can resume the worker.
       using db = openDatabase(join(s.root,"app.sqlite"));
       const repo = testStores(db);
-      db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+      clock.advance(db);
       expect(await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings(),
         downloadNetworkAvailable:async()=>true})()).toBe(true);
       return repo.operations.get(run)!;
@@ -158,9 +164,11 @@ test("a missed wake during a move survives storage pressure, verification and wo
       seen = {...finished,state,errorKind:state === "inactive" ? "storage" : null,
         observedAt:new Date(Date.parse(seen.observedAt)+86_400_000).toISOString()};
       const op = await turn();
-      expect(op).toMatchObject({stage:"observe-transfer",status:"waiting",failures:0});
-      expect(JSON.parse(op.state_json!).members[0]).toMatchObject({...ref,location:finished.location,
-        saved:{progress:{lastBytes:finished.bytesDone}}});
+      expect(op).toMatchObject({stage:"run",status:"waiting",failures:0});
+      expect(JSON.parse(op.state_json!)).toMatchObject({wake:"transfer-poll"});
+      const registered = repoRegistration()!;
+      expect(registered).toMatchObject({client_id:ref.clientId,native_id:ref.nativeId});
+      expect(JSON.parse(registered.location_json)).toEqual(finished.location);
       expect(s.repo.movies.importedVersion(acquisition.id)).toBeNull();
     }
     await rename(partial,final);

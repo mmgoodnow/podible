@@ -74,7 +74,7 @@ function tvIngress(f: TvHost) {
     catalog: { async resolveSeerr() { return fixtureTvEntry(); } },
     async enrich() { throw Error("Unexpected anime projection"); },
   };
-  const media = fixtureServices(root);
+  const media = fixtureServices(root, undefined, fixtureTvEntry());
   media.addRelease("S01E01", [season[0]!]);
   const services = { tvSyncServices, tvServices: media.services };
   function send(method: string, token: string, params: object) {
@@ -143,8 +143,9 @@ async function publishOnce(f: TvHost, ingress: ReturnType<typeof tvIngress>, job
   expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisitions").values()).toEqual([[1]]);
   expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisition_transfers").values()).toEqual([[1]]);
   // One new reservation and one join, never a new admission on either replay.
-  expect(f.db.query(`SELECT reference ->> '$.receipt.primary.acquisition.jobId', reference ->> '$.receipt.primary.shared'
-    FROM lifecycle_events WHERE event LIKE 'admission:%' ORDER BY 2`).values()).toEqual([[jobId, 0], [jobId, 1]]);
+  const acquisition = f.repo.jobs.getJobExecution(jobId)!.run_id.slice('acquisition:'.length);
+  expect(f.db.query(`SELECT reference ->> '$.receipt.primary.acquisition.id', reference ->> '$.receipt.primary.shared'
+    FROM lifecycle_events WHERE event LIKE 'admission:%' ORDER BY 2`).values()).toEqual([[acquisition, 0], [acquisition, 1]]);
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }
 

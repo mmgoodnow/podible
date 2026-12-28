@@ -1,3 +1,5 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
+import * as storage from "../../src/library/book-storage";
 import {
   forGetBookTranscriptStatus, forMovieAdmission, forReconcileBookStorage, forStateRead,
   forTranscriptReads,
@@ -56,19 +58,16 @@ test("a busy reader waits for the same file across restart without spending a do
   using f=threeVolumes();
   await f.one(0,"manual");
   f.complete(0);
-  const access=fs.access.bind(fs);
-  const blocked=spyOn(fs,"access").mockImplementation(async (file,mode)=>{
-    if(String(file).startsWith(f.root) && mode===fs.constants.R_OK)
-      throw Object.assign(new Error("Reader storage busy"),{code:"EBUSY"});
-    return access(file,mode);
-  });
+  f.due(0);
+  const blocked=spyOn(storage,"adoptBookContent").mockRejectedValue(
+    Object.assign(new Error("Reader storage busy"),{code:"EBUSY"}));
   try {
     await f.tick();
-    expect(f.op(0)).toMatchObject({status:"waiting",failures:0,stage:"inspect"});
+    expect(f.op(0)).toMatchObject({status:"waiting",failures:0,stage:"run"});
     expect(f.repo.assets.editions(f.book.id).ebook).toBeFalsy();
   } finally {blocked.mockRestore();}
   f.reopen();
-  f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.op(0).id]);
+  f.due(0);
   await f.tick();
   expect(f.repo.assets.editions(f.book.id).ebook).toBeTruthy();
   expect(f.client.adds).toEqual([f.hashes[0]!]);
@@ -78,14 +77,12 @@ test("a denied reader file fails verification instead of publishing or endlessly
   using f=threeVolumes();
   await f.one(0,"manual");
   f.complete(0);
-  const access=fs.access.bind(fs);
-  const denied=spyOn(fs,"access").mockImplementation(async (file,mode)=>{
-    if(String(file).startsWith(f.root) && mode===fs.constants.R_OK)
-      throw Object.assign(new Error("Reader access denied"),{code:"EACCES"});
-    return access(file,mode);
-  });
+  f.due(0);
+  const denied=spyOn(storage,"adoptBookContent").mockRejectedValue(
+    Object.assign(new Error("Reader access denied"),{code:"EACCES"}));
   try {
-    await expect(f.tick()).rejects.toThrow("Book files changed before import");
+    await expect(f.tick()).rejects.toThrow("Reader access denied");
+    expect(denied).toHaveBeenCalledTimes(1);
     expect(f.op(0).failures).toBe(1);
     expect(f.repo.assets.editions(f.book.id).ebook).toBeFalsy();
     expect(f.client.adds).toHaveLength(1);
@@ -101,7 +98,8 @@ test("Plex finding the old path cannot publish a new copy before or after restar
   let visible:string[]=[],expected:string[]=[];
   const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(request){
     const path=new URL(request.url).pathname;
-    if(path==="/library/sections") return Response.json({MediaContainer:{Directory:[{key:"4"}]}});
+    // Plex keeps reporting the first scan as active across the retry deadlines.
+    if(path==="/library/sections") return Response.json({MediaContainer:{Directory:[{key:"4",refreshing:scans>0}]}});
     if(path.endsWith("/refresh")){scans++;return new Response();}
     if(!path.endsWith("/all")) return new Response(null,{status:404});
     reads++;
@@ -117,27 +115,27 @@ test("Plex finding the old path cannot publish a new copy before or after restar
       expected=paths;
       return plex.verify(movie,paths);
     }};
-    const hashes:string[]=[];
+    using ports=videoProviders({movie:services});
+    using clock=videoClock(f.db);
     const nextRead=async()=>{
       const before=reads;
       const tick=operationDispatcher({...f.context,movieServices:services});
       for(let i=0;i<16&&before===reads;i++){
-        f.repo.operations.signalPublications("plex:4");
-        for(const hash of hashes) f.repo.operations.signalTransfers("torrent:"+hash);
-        f.db.run("UPDATE operations SET due_ms=0 WHERE status='ready'");
+        clock.advance(f.db);
         await tick();
       }
-      expect(reads,JSON.stringify(f.repo.jobs.listJobsByType("movie_acquire").map(job=>[job.status,job.error]))).toBe(before+1);
+      expect(reads,JSON.stringify(f.repo.jobs.listJobsByType("acquisition").map(job=>[job.status,job.error]))).toBe(before+1);
     };
-    hashes.push(addOffer("original",1280).infoHash!);
+    addOffer("original",1280);
     queueMovieAcquisition(forMovieAdmission(f.repo),targetId,"initial");
     await nextRead();
     const old=active();
     expect(old).toBeTruthy();
-    hashes.push(addOffer("upgrade",1920).infoHash!);
+    addOffer("upgrade",1920);
     queueMovieAcquisition(forMovieAdmission(f.repo),targetId,"upgrade");
     await nextRead();
-    const staged=f.repo.movies.publications()[0]!.version_id;
+    const staged=f.db.query<{id:number},[number]>("SELECT id FROM movie_version_keys WHERE id<>?").all(old!);
+    expect(staged).toHaveLength(1);
     expect(expected).not.toEqual(visible);
     expect(active()).toBe(old);
     await f.reopen();
@@ -145,7 +143,7 @@ test("Plex finding the old path cannot publish a new copy before or after restar
     expect(active()).toBe(old);
     visible=expected;
     await nextRead();
-    expect(active()).toBe(staged);
+    expect(active()).toBe(staged[0]!.id);
     expect(f.repo.movies.publications()).toEqual([]);
     expect(stats.snatches).toBe(2);
     expect(scans).toBe(1);
@@ -163,7 +161,10 @@ test("movie and episode batch latency include Plex verification and survive rest
   const show=catalog(),keys=show.episodes.slice(0,3).map(e=>e.key);
   const film=f.repo.movies.request(f.user.id,fixtureMovie,defaultVideoQualityPolicy);
   const season=f.repo.tv.request(f.user.id,show,defaultVideoQualityPolicy,keys);
-  const hashes=[movie.addOffer("film",1920),tv.addPack("episodes",keys)].map(o=>o.infoHash!);
+  movie.addOffer("film",1920);
+  tv.addPack("episodes",keys);
+  using ports=videoProviders({movie:movie.services,tv:tv.services,entry:()=>f.repo.tv.entries()[0]!});
+  using clock=videoClock(f.db);
   queueMovieAcquisition(forMovieAdmission(f.repo),film.targetId,"initial");
   f.repo.jobs.admit({ kind: "tv", requestId: season.requestId, reason: "initial", seasons: true });
   const metric=(media:string,stat:string,phase="complete_to_ready")=>{
@@ -188,7 +189,7 @@ test("movie and episode batch latency include Plex verification and survive rest
   }
   const tick=operationDispatcher({...f.context,movieServices:movie.services,tvServices:tv.services});
   for(let n=0;n<32 && (!f.repo.movies.target(film.targetId)?.active_version_id || f.repo.tv.activeEpisodes(season.targetId).length!==3);n++){
-    for(const hash of hashes) f.repo.operations.signalTransfers("torrent:"+hash);
+    clock.advance(f.db);
     await tick();
   }
   await f.reopen();

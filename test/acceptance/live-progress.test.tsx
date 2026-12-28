@@ -5,10 +5,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { canWatchTransfer,transferSamples } from "../../src/runtime/acquisition-transfer";
 import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contracts";
 import { DownloadReading } from "../../web/src/stage-tracker";
-import { threeVolumes } from "../fixtures/three-volumes";
+import { recording } from "../fixtures/three-volumes";
 
 test("live multipart progress shares reads, distinguishes missing values and stops with the viewer",async()=>{
-  using f=threeVolumes();
+  using f=recording();
   await f.start();
   expect(f.repo.jobs.readBookActivity(f.book.id)).toMatchObject({activeAcquisition:true,activeDownload:true});
   const scope = {media:"book" as const,id:f.book.id};

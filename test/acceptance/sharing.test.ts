@@ -1,3 +1,5 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
+import * as storage from "../../src/library/book-storage";
 import { rpcContext, type RpcOptions } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
@@ -14,7 +16,6 @@ import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { fixture as audio, matching, releases } from "../fixtures/audio-editions";
 import { addressFor, drainDeliveries } from "../fixtures/notifications";
 import { threeVolumes } from "../fixtures/three-volumes";
-import { promises as fs } from "node:fs";
 
 function viewers(repo:TestStores) {
   const users=["alice","bob"].map(name=>repo.identity.upsertUser({provider:"local",providerUserId:name,username:name}));
@@ -53,23 +54,19 @@ test("two readers and a simultaneous repeat share one recording and receive one 
 
 test("reader restart before and after publishing keeps one playable file and version",async()=>{
   using f=threeVolumes();
-  await f.one(0,"manual");
+  await f.automatic(1);
   f.complete(0);
   const tick=()=>{
-    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.op(0).id]);
+    f.due(0);
     return f.tick();
   };
-  const access=fs.access.bind(fs);
-  const interrupt=spyOn(fs,"access").mockImplementation(async(file,mode)=>{
-    if(String(file).startsWith(f.root) && mode===fs.constants.R_OK) throw new Error("lost reader verification");
-    return access(file,mode);
-  });
+  const interrupt=spyOn(storage,"adoptBookContent").mockRejectedValue(new Error("lost reader verification"));
   try {await expect(tick()).rejects.toThrow("lost reader verification");}
   finally {interrupt.mockRestore();}
   expect(f.repo.assets.editions(f.book.id).ebook).toBeFalsy();
   f.reopen();
   f.db.run(`CREATE TEMP TRIGGER lost_finish BEFORE UPDATE OF status ON operations
-    WHEN NEW.status='done' AND NEW.kind='acquire' BEGIN SELECT RAISE(ABORT,'lost finish'); END`);
+    WHEN NEW.status='done' AND NEW.kind='acquisition' BEGIN SELECT RAISE(ABORT,'lost finish'); END`);
   await expect(tick()).rejects.toThrow("lost finish");
   const selected=()=>f.repo.assets.editions(f.book.id).ebook;
   const copy=selected();
@@ -89,21 +86,22 @@ for (const media of ["movie","tv"] as const) test(media+" viewers share a downlo
   f.settings.tv.plexViewPath="/fixture/tv";
   f.repo.settings.updateSettings(f.settings);
   const {requests,verify}=viewers(f.repo);
-  const tv=fixtureServices(root),movie=createFixtureMovieServices(f.settings.movies.managedRoot);
   const catalog = fixtureTvCatalog();
-  const hash=media==="movie"?movie.addOffer("film",1920).infoHash:tv.addRelease("pilot",["tvdb:7001"]).infoHash;
+  const tv=fixtureServices(root,undefined,catalog.entry()),movie=createFixtureMovieServices(f.settings.movies.managedRoot);
+  if (media==="movie") movie.addOffer("film",1920);
+  else tv.addRelease("pilot",["tvdb:7001"]);
+  using ports=videoProviders({movie:movie.services,tv:tv.services,entry:()=>f.repo.tv.entries()[0]!});
+  using clock=videoClock(f.db);
   const ids=await Promise.all(requests.map(async ctx=>media==="movie"
     ? (await ctx({ movieServices: movie.services }).execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId})).request.id
     : (await ctx({ providers: { tv: catalog } }).execute(tvRouter.routes.request, {tmdbId:70,seasonNumbers:[1]})).request.requestId));
   expect(new Set(ids).size).toBe(2);
   expect(ids[0]).toBe(ids[2]);
-  const jobs=f.repo.jobs.listJobsByType(media==="movie"?"movie_acquire":"tv_acquire");
-  expect(jobs).toHaveLength(1);
-  const job=jobs[0]!.id;
-  const run=f.repo.jobs.getJobExecution(job)!.run_id;
+  const runs=f.db.query<{id:string},[]>("SELECT id FROM operations WHERE kind='acquisition'").all();
+  expect(runs).toHaveLength(1);
+  const run=runs[0]!.id;
   const tick=async()=>{
-    f.repo.operations.signalTransfers("torrent:"+hash);
-    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+    clock.advance(f.db);
     return operationDispatcher({...f.context,movieServices:movie.services,tvServices:tv.services})();
   };
   const selected=()=>f.db.query("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active'").values();
@@ -117,13 +115,13 @@ for (const media of ["movie","tv"] as const) test(media+" viewers share a downlo
   library.verify=confirm;
   await f.reopen();
   f.db.run(`CREATE TEMP TRIGGER lost_finish BEFORE UPDATE OF status ON operations
-    WHEN NEW.status='done' AND NEW.kind='${jobs[0]!.type}' BEGIN SELECT RAISE(ABORT,'lost finish'); END`);
+    WHEN NEW.status='done' AND NEW.kind='acquisition' BEGIN SELECT RAISE(ABORT,'lost finish'); END`);
   await expect(drive()).rejects.toThrow("lost finish");
   const before=selected();
   expect(before).toHaveLength(1);
   await f.reopen();
   await tick();
-  expect(f.repo.jobs.getJobStatus(job)).toBe("succeeded");
+  expect(f.repo.operations.get(run)?.status).toBe("done");
   expect(selected()).toEqual(before);
   expect(media==="movie"?movie.stats.snatches:tv.sourceAdds).toBe(1);
   await verify(f.repo);

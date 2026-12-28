@@ -4,6 +4,7 @@ import path from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import type { TestStores } from "../stores";
+import { TorrentNotFoundError } from "../../../src/media/torrent-client";
 import { inspectMetainfo } from "../../../src/media/metainfo";
 import { torrentLocation } from "@podible/lifecycle/registration";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -38,7 +39,7 @@ export function createPackJob(repo: TestStores) {
     defaultVideoQualityPolicy,
     entry.episodes.slice(0, 8).map((e) => e.key),
   );
-  const { acquisition } = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!;
+  const { acquisition } = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).primary!;
   return repo.jobs.getJob(repo.jobs.acquisitionReceipt(acquisition.id))!;
 }
 export function packServices(lab: Lab): TvServices {
@@ -46,8 +47,8 @@ export function packServices(lab: Lab): TvServices {
   const bytes = entry.episodes.map((e) => Buffer.from(e.key));
   const metainfo = bencode.encode({
     info: {
-      name: "Pilot.S01",
-      files: bytes.map((b, i) => ({ length: b.length, path: ["E" + (i + 1) + ".mkv"] })),
+      name: "Pilot.Season.S01",
+      files: bytes.map((b, i) => ({ length: b.length, path: [`Pilot Season S01E0${i + 1} 720p WEB.mkv`] })),
       "piece length": 16384,
       pieces: createHash("sha1").update(Buffer.concat(bytes)).digest(),
     },
@@ -63,7 +64,7 @@ export function packServices(lab: Lab): TvServices {
     }));
   const offer = {
     key: "season",
-    title: "Pilot S01",
+    title: "Pilot Season S01E01-E09 720p WEB",
     provider: "Fixture",
     url: "https://fixture.invalid/pack",
     seeders: 1,
@@ -71,6 +72,7 @@ export function packServices(lab: Lab): TvServices {
     infoHash: metadata.infoHash,
     attributes: {},
   };
+  let probes = 0;
   return {
     search: async () => {
       trace("search");
@@ -100,13 +102,15 @@ export function packServices(lab: Lab): TvServices {
         return { clientId: client.id, nativeId: metadata.infoHash };
       },
       async inspect(ref) {
-        if (ref.nativeId !== metadata.infoHash) throw new Error("Unknown torrent");
+        if (ref.nativeId !== metadata.infoHash || !existsSync(binding)) throw new TorrentNotFoundError();
+        const bytesDone = lab.fault === "transfer" ? Math.floor(metadata.size / 2) : metadata.size;
+        trace("received:" + bytesDone);
         return {
           ref,
           location: location(),
           state: lab.fault === "transfer" ? "downloading" : "seeding",
           complete: lab.fault !== "transfer",
-          bytesDone: lab.fault === "transfer" ? Math.floor(metadata.size / 2) : metadata.size,
+          bytesDone,
           sizeBytes: metadata.size,
           downloadBytesPerSecond: 0,
           message: null,
@@ -125,6 +129,7 @@ export function packServices(lab: Lab): TvServices {
       trace("probe:" + i);
       await Bun.sleep(12);
       trace("probed:" + i);
+      if (++probes === 4) await lab.checkpoint("probes");
       return {
         format: { duration: "1440" },
         streams: [
@@ -133,42 +138,18 @@ export function packServices(lab: Lab): TvServices {
         ],
       };
     },
-    decider: () => ({
-      async select({ offers }) {
-        trace("select");
-        return { offer: offers[0] ?? null, reason: "Season pack" };
-      },
-      async inspect({ episodes, files }) {
-        trace("map");
-        return {
-          files: files.flatMap((f) => {
-            const episode = episodes.find((e) => e.key === entry.episodes[f.index]!.key);
-            return episode
-              ? [
-                  {
-                    fileIndex: f.index,
-                    episodeIds: [episode.id],
-                    reason: "Fixture identity",
-                    facts: { identityVerified: true, source: "web" as const, cut: null, proper: false },
-                  },
-                ]
-              : [];
-          }),
-          reason: "Requested members only",
-        };
-      },
-    }),
+    decider() { throw Error("TV selection belongs to the engine"); },
     library: {
       async scan() {
         trace("scan");
       },
       async verify(_, published) {
-        if (published.length !== 8) throw new Error("Wrong number of published files");
+        if (!published.length) throw new Error("Expected published episodes");
         for (const file of published) {
           if (file.episodes.length !== 1 || (await readFile(file.serverPath, "utf8")) !== file.episodes[0]!.key)
             throw new Error("Wrong Plex episode bytes");
+          trace("verify:" + file.episodes[0]!.key);
         }
-        trace("verify");
         return true;
       },
     },

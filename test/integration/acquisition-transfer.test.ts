@@ -18,7 +18,7 @@ import { type canWatchTransfer, readBookTransfers, readTransfer, transferSamples
 import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contracts";
 import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
 import { fixtureMovie } from "../fixtures/movie-services";
-import { threeVolumes } from "../fixtures/three-volumes";
+import { recording } from "../fixtures/three-volumes";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { enrichLibraryBookProgress } from "../../src/application/progress";
 import { adminWebRouter } from "../../src/rpc/admin-web-router";
@@ -42,13 +42,14 @@ export type TransferReadBoundary = NoExtraMethods<
 >;
 
 test("one book writer reports distinct registrations and drops a sample if any part changes", async () => {
-  using f = threeVolumes();
+  using f = recording();
   const {repo,client,parts} = f;
   const bookId = f.book.id;
   const {receipt:writer} = f.queue([0,1,2]);
   expect(repo.jobs.readBookActivity(bookId)).toMatchObject({activeDownload:false,activeAcquisition:true});
   expect(await f.tick()).toBe(true);
-  expect(f.op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+  expect(f.op(0)).toMatchObject({stage:"run",status:"waiting"});
+  f.expectGroup();
   for (const [position,part] of parts.entries()) {
     expect(f.job(position).id).toBe(writer);
     Object.assign(client.records.get(part.infoHash)!.snapshot,{state:"downloading",bytesDone:5,

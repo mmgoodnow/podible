@@ -2,7 +2,7 @@ import { enqueueReuse, reuseId } from "../../src/runtime/persistence/engine-reus
 import { crossSeedCommandSchema, seedCommandHash } from "../../src/media/cross-seed-state";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import * as io from "../../src/worker/lifecycle/providers";
-import { fixtureMovie } from "../fixtures/movie-services";
+import { videoPorts } from "../fixtures/video-providers";
 import { expect, spyOn, test } from "bun:test";
 import { utimes } from "node:fs/promises";
 import { fetchAutobrrTorrentBytes, MetainfoHttpError } from "../../src/media/metainfo-client";
@@ -22,11 +22,7 @@ function localProviders(movie: Awaited<ReturnType<typeof movieLibrary>>, seed: A
       metainfo: offer => seed.adapters.fetchMetainfo!(offer),
       async search() { throw Error("Unexpected reuse search"); },
     };
-    const {services} = movie.fixture;
-    return {
-      ...location,client:services.client,metainfo:offer=>services.fetchMetainfo(offer),
-      async search(query) { return (await services.search(fixtureMovie,query)).offers; },
-    };
+    return videoPorts(settings, format, { movie: movie.fixture.services });
   });
 }
 
@@ -37,7 +33,7 @@ test("S3 provider holds apply to acquisition and reuse", async () => {
     try {
       using providers = localProviders(movie,seed);
       await utimes(seed.canonical, 1, 1);
-      movie.fixture.addOffer("2024 1080p WEB selected", 1920);
+      movie.fixture.addOffer("selected", 1920);
       const acquire = "acquisition:movie:" + movie.enqueue().id;
       const { command } = seed;
       enqueueReuse(seed.db,{command,commandHash:seedCommandHash(command),createdAt:new Date().toISOString(),

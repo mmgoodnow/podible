@@ -1,19 +1,20 @@
 import {
-  forMovieAdmission, forMovieRequestView, forStateWrite, forTorrentCache,
+  forMovieAdmission, forMovieRequestView, forStateWrite, forBookAdmission,
 } from "../fixtures/inputs";
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
-import { manualSnatch } from "../fixtures/snatch";
+import { bookTorrent, bookProviders } from "../fixtures/book-providers";
+import { admitBookFormats } from "../../src/library/service";
+import * as storage from "../../src/library/book-storage";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
-import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
+import { silentMp3 } from "../mocks/book-torrent";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { importRouter } from "../../src/rpc/import-router";
 import type { AdminWebOps } from "../../src/rpc/admin-web-router";
 import { storedTvAttempt, setJob } from "../fixtures/jobs";
 import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, spyOn, setSystemTime } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -90,12 +91,17 @@ async function fixture() {
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function activeAudio(f: Fixture, bookId: number) {
   const client = new MockBookTorrentClient(path.join(f.settings.libraryRoot, ".podible", "downloads"));
-  const part = { provider: "Fixture", title: "Fixture audiobook", url: "https://provider.invalid/audio" };
   const bytes = silentMp3();
-  await getOrFetchCachedTorrentBytes(forTorrentCache(f.repo), part, { fetchBytes: async () => bookTorrentMetainfo("audio.mp3", bytes) });
-  const { jobId, release } = await manualSnatch(f.repo, f.settings, { ...part, bookId, mediaType: "audio" },
-    { bookTorrentClient: client });
-  return { jobId, client, bytes, hash: release.info_hash };
+  const {title,author} = f.repo.catalog.getBook(bookId)!;
+  const part = bookTorrent(title+" "+author+" Audiobook MP3", title+" "+author+".mp3", bytes);
+  const io = bookProviders(client,()=>[part]);
+  using ports = io.ports();
+  f.repo.catalog.recordRequest(bookId,f.user.id);
+  const {acquisitionId} = admitBookFormats(forBookAdmission(f.repo),bookId,["audio"]);
+  const tick = operationDispatcher({db:f.db,getSettings:()=>f.settings});
+  expect(await tick()).toBe(true);
+  expect(client.adds).toEqual([part.infoHash]);
+  return {jobId:f.repo.jobs.acquisitionReceipt(acquisitionId!), client, bytes, hash:part.infoHash, io};
 }
 function movieAcquisition(f: Fixture, n: number, status: JobLifecycle["status"] = "running") {
   const requested = f.repo.movies.request(f.user.id, { tmdbId: n, title: `Movie ${n}`, originalTitle: `Movie ${n}`, year: 2024,
@@ -359,7 +365,7 @@ describe("operational facts from the execution authority", () => {
   test("a completed transfer shows as importing, not a second download", async () => {
     await using f = await fixture();
     const book = f.repo.catalog.createBook({ title: "In progress", author: "Writer" });
-    const { jobId, client, bytes, hash } = await activeAudio(f, book.id);
+    const { jobId, client, bytes, hash, io } = await activeAudio(f, book.id);
     const record = client.records.get(hash)!;
     const filename = record.files[0]!.path;
     await fs.mkdir(path.dirname(filename), { recursive: true });
@@ -367,15 +373,15 @@ describe("operational facts from the execution authority", () => {
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
     const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
     const views: AdminWebOps[] = [];
-    const files = client.files.bind(client);
-    client.files = async ref => {
-      if (f.repo.operations.get(run)?.stage === "inspect")
-        views.push(await f.ctx({ bookTorrentClient: client }).execute(f.router.routes.ops, {}));
-      return files(ref);
-    };
-    const tick = operationDispatcher({ db: f.repo.db, getSettings: () => f.settings, bookTorrentClient: client });
-    expect(f.repo.operations.signalTransfers()).toBe(1);
-    await tick();
+    using ports = io.ports();
+    const adopt = storage.adoptBookContent;
+    using observe = spyOn(storage,"adoptBookContent").mockImplementation(async (...args) => {
+      views.push(await f.ctx({ bookTorrentClient: client }).execute(f.router.routes.ops, {}));
+      return adopt(...args);
+    });
+    const tick = operationDispatcher({ db: f.repo.db, getSettings: () => f.settings });
+    setSystemTime(f.repo.operations.get(run)!.due_ms+1);
+    try { await tick(); } finally { setSystemTime(); }
     expect(views.length).toBeGreaterThan(0);
     for (const result of views) {
       expect(result.downloads.some(row => row.job.id === jobId)).toBe(false);

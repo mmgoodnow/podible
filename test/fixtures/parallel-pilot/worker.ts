@@ -1,8 +1,12 @@
 import { Database } from "bun:sqlite";
 import path from "node:path";
+import * as fs from "node:fs/promises";
 import { initializeApplication } from "../../../src/db";
 import { testStores } from "../stores";
 import { defaultSettings } from "@podible/application/settings";
+import { spyOn } from "bun:test";
+import { videoProviders } from "../video-providers";
+import { registrationFor } from "../../../src/worker/lifecycle/readers";
 import { lab } from "./lab";
 import { packServices, createPackJob } from "./pack";
 import { chapterDeps, createChapterJob } from "./chapters";
@@ -19,6 +23,27 @@ db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
 initializeApplication(db);
 const repo = testStores(db);
 const services = packServices(run);
+using ports = kind === "tv" ? videoProviders({ tv: services, entry: () => repo.tv.entries()[0]! }) : null;
+const { reader } = registrationFor("tv");
+const { readListings, readFiles } = reader;
+using listings = kind === "tv" ? spyOn(reader, "readListings").mockImplementation((...args) => {
+  run.trace("read-listings");
+  return readListings(...args);
+}) : null;
+using files = kind === "tv" ? spyOn(reader, "readFiles").mockImplementation((...args) => {
+  run.trace("read-files:" + args[0].key.stage);
+  return readFiles(...args);
+}) : null;
+// Interrupt real adoption between file links, before the version is staged.
+const { link } = fs;
+let linked = 0;
+using adoption = fault === "adopt" ? spyOn(fs,"link").mockImplementation(async (from, to) => {
+  await link(from, to);
+  if (String(to).startsWith(path.join(root, "objects") + path.sep) && ++linked === 4) {
+    run.trace("adopted:4");
+    await run.checkpoint("adopt");
+  }
+}) : null;
 const settings = defaultSettings();
 settings.agents.apiKey = "fixture-no-network";
 settings.tv.managedRoot = root;
@@ -31,7 +56,7 @@ const previous = repo.settings.getJsonState<number>("pilot-job");
 let tick: () => Promise<unknown>;
 {
   const { operationDispatcher } = await import("../../../src/worker/operation-dispatcher");
-  const next = operationDispatcher(ctx, { leaseMs, afterBatch: run.checkpoint, chapterDeps: chapterDeps(run) });
+  const next = operationDispatcher(ctx, { leaseMs, chapterDeps: chapterDeps(run) });
   if (previous) repo.operations.signalTransfers();
   tick = async () => {
     const advanced = await next();

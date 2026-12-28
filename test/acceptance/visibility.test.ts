@@ -1,3 +1,4 @@
+import { videoProviders } from "../fixtures/video-providers";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { rpcContext } from "../fixtures/rpc";
 import {expect,test} from "bun:test";
@@ -21,6 +22,7 @@ test("the feed explains a rejected pack without blaming another listing reviewed
   settings.tv.maximumReleaseBytes=10;
   repo.settings.updateSettings(settings);
   const tv=fixtureServices(root);
+  using tvPorts = videoProviders({tv:tv.services,entry: () => repo.tv.entries()[0]!});
   const entry=catalog(),keys=entry.episodes.slice(0,3).map(e=>e.key);
   const request=repo.tv.request(user.id,entry,defaultVideoQualityPolicy,keys);
   const pack=tv.addPack("large",keys);
@@ -53,6 +55,7 @@ test("a picked feed pack names the series and records one decision across Activi
   settings.tv.plexViewPath="/fixture/tv";
   repo.settings.updateSettings(settings);
   const tv=fixtureServices(root);
+  using tvPorts = videoProviders({tv:tv.services,entry: () => repo.tv.entries()[0]!});
   const entry=catalog(),keys=entry.episodes.slice(0,3).map(e=>e.key);
   const request=repo.tv.request(user.id,entry,defaultVideoQualityPolicy,keys);
   const pack=tv.addPack("pack",keys);

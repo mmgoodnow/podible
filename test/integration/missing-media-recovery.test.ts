@@ -1,3 +1,4 @@
+import { videoProviders } from "../fixtures/video-providers";
 import { forMovieAdmission, forMovieRequestView, forRecoveryService } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -20,7 +21,8 @@ for (const loseSeed of [false, true]) test(`SQLite restores a lost selected movi
   repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "loss", username: "loss", isAdmin: true });
   const requested = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-  const fixture = createFixtureMovieServices(root); fixture.addOffer("only-release", 1280);
+  const fixture = createFixtureMovieServices(root);
+  using ports = videoProviders({ movie: fixture.services }); fixture.addOffer("only-release", 1280);
   const runtime = await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: fixture.services, onLog() {} });
   const until = async (check: () => boolean) => {
     const deadline = Date.now() + 10000;

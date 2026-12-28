@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
@@ -17,20 +18,22 @@ test("a completed torrent with a short file or substituted path cannot publish i
     };
     const movie = await movieLibrary();
     try {
-      const offer = movie.fixture.addOffer("initial",1920);
+      using ports = movie.providers();
+      using clock = videoClock(movie.db);
+      movie.fixture.addOffer("initial",1920);
       const client = movie.fixture.services.client;
-      const files = client.files.bind(client);
+      const inspect = client.inspect;
       let changed = false;
-      client.files = async ref => {
-        const list = await files(ref);
-        if (!changed) { await damage(list[0]!.path); changed = true; }
-        return list;
+      client.inspect = async (...args) => {
+        const row = await inspect(...args);
+        if (row.complete && !changed) { await damage((await client.files(row.ref))[0]!.path); changed = true; }
+        return row;
       };
       movie.enqueue();
       const tick = operationDispatcher(movie.context);
       await tick();
-      movie.repo.operations.signalTransfers("torrent:"+offer.infoHash);
-      await expect(tick()).rejects.toThrow("declared canonical regular object");
+      clock.advance();
+      await expect(tick()).rejects.toThrow("File does not match approved path and size");
       expect(changed).toBe(true);
       expect(movie.repo.movies.target(movie.request.targetId)?.active_version_id).toBeNull();
     } finally { await movie.close(); }
@@ -40,30 +43,34 @@ test("a completed torrent with a short file or substituted path cannot publish i
     f.complete(0);
     await damage(f.client.records.get(f.hashes[0]!)!.files[0]!.path);
     f.reopen();
-    await expect(f.tick()).rejects.toThrow("declared canonical regular object");
+    f.due(0);
+    await expect(f.tick()).rejects.toThrow("File does not match approved path and size");
     expect(f.db.query("SELECT * FROM lifecycle_version_files").all()).toEqual([]);
     expect(f.db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
 
-    using series = threeVolumes();
-    const root = join(series.root,"tv");
-    const tv = fixtureServices(root);
-    series.settings.tv = {...series.settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
-    series.repo.settings.updateSettings(series.settings);
-    const entry = catalog(), keys = entry.episodes.slice(0,2).map(e=>e.key);
-    tv.addPack("season",keys);
-    const files = tv.services.client.files.bind(tv.services.client);
-    let changed = false;
-    tv.services.client.files = async ref => {
-      const members = await files(ref);
-      if (!changed) { await damage(members[0]!.path); changed = true; }
-      return members;
-    };
-    const request = series.repo.tv.request(series.reader.id,entry,defaultVideoQualityPolicy,keys);
-    series.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true });
-    const tick = operationDispatcher({db: series.repo.db,getSettings:()=>series.settings,tvServices:tv.services});
-    await expect(tick()).rejects.toThrow("declared canonical regular object");
-    expect(changed).toBe(true);
-    expect(series.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
+    {
+      using series = threeVolumes();
+      const root = join(series.root,"tv");
+      const tv = fixtureServices(root);
+      using tvPorts = videoProviders({tv:tv.services,entry: () => series.repo.tv.entries()[0]!});
+      series.settings.tv = {...series.settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
+      series.repo.settings.updateSettings(series.settings);
+      const entry = catalog(), keys = entry.episodes.slice(0,2).map(e=>e.key);
+      tv.addPack("season",keys);
+      const inspect = tv.services.client.inspect;
+      let changed = false;
+      tv.services.client.inspect = async (...args) => {
+        const row = await inspect(...args);
+        if (row.complete && !changed) { await damage((await tv.services.client.files(row.ref))[0]!.path); changed = true; }
+        return row;
+      };
+      const request = series.repo.tv.request(series.reader.id,entry,defaultVideoQualityPolicy,keys);
+      series.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true });
+      const tick = operationDispatcher({db: series.repo.db,getSettings:()=>series.settings,tvServices:tv.services});
+      await expect(tick()).rejects.toThrow("File does not match approved path and size");
+      expect(changed).toBe(true);
+      expect(series.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
+    }
 
     using music = threeVolumes();
     const disc = albumClients(music.root);

@@ -1,3 +1,5 @@
+import { registrations } from "../../src/worker/lifecycle/readers";
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { accepts } from "@podible/engine/values/preference";
 import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -33,15 +35,21 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: false });
   const request = repo.movies.request(user.id, fixtureMovie, policy);
   const fixture = createFixtureMovieServices(root);
+  const clock = videoClock(db);
   const context = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog: () => {}, movieServices: fixture.services };
   const run = async (acquisitionId:number, host:Parameters<typeof operationDispatcher>[0]=context) => {
     const id="acquisition:movie:"+acquisitionId;
+    using ports = videoProviders({ movie: fixture.services });
     const tick=operationDispatcher(host);
     for (let turn=0; turn<50; turn++) {
       const state=repo.operations.get(id);
       if (!state) throw Error("Missing movie acquisition timer");
       if (state.status==="done") return;
-      if (state.status==="waiting") repo.operations.wake(id);
+      if (state.status==="waiting") {
+        const {wake} = JSON.parse(state.state_json!);
+        if (wake !== "transfer-poll") throw Error("Waiting for "+wake);
+        clock.advance();
+      }
       if (!await tick()) throw Error("Movie acquisition stopped at "+state.status);
     }
     throw Error("Movie acquisition never completed");
@@ -67,14 +75,14 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
     return result;
   };
   return { root, db, repo, admin, user, request, fixture, context, initial, report, run, links,
-    close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
+    close: async () => { clock[Symbol.dispose](); db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
 async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
   const request = s.repo.movies.request(s.user.id,
     { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film" }, defaultVideoQualityPolicy);
   s.fixture.clearOffers();
-  const offer = s.fixture.addOffer("unrelated-healthy", 1920);
+  const offer = s.fixture.addOffer("unrelated-healthy", 1920, false, undefined, "Unrelated Healthy Film 2024 1080p WEB");
   const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), request.targetId, "initial").acquisition;
   await s.run(acquisition.id);
   const versionId = s.repo.movies.target(request.targetId)!.active_version_id!;
@@ -91,13 +99,10 @@ function ingestRepairOffer(s: Awaited<ReturnType<typeof setup>>, offer: ReleaseO
   }], now)[0];
 }
 
-async function routeRepairOffer(s: Awaited<ReturnType<typeof setup>>, releaseId: number, seen: number[][], matchTargetId?: number, replay?: JobRow) {
+async function routeRepairOffer(s: Awaited<ReturnType<typeof setup>>, releaseId: number, replay?: JobRow) {
   const job = replay ?? s.repo.jobs.schedule({ type: "movie_feed_match", payload: { releaseIds: [releaseId] } });
-  await feedTask({ ...s.context, movieFeedMatcher: async ({ targets }) => {
-    seen.push(targets.map((target) => target.targetId));
-    return targets.filter(target => matchTargetId === undefined || target.targetId === matchTargetId)
-      .map((target) => ({ targetId: target.targetId, releaseIndexes: [0], reason: "Fixture identity routing" }));
-  } }, job);
+  using ports = videoProviders({ movie: s.fixture.services });
+  await feedTask(s.context, job);
   return job;
 }
 
@@ -117,9 +122,8 @@ test("RSS repairs an unresolved nuke after an empty search without touching unre
     const unrelatedAcquisitions = s.repo.movies.acquisitions(unrelated.request.targetId).length;
     const replacement = s.fixture.addOffer("late-rss-repair", 1920);
     const releaseId = ingestRepairOffer(s, replacement);
-    const seen: number[][] = [];
-    const matchJob = await routeRepairOffer(s, releaseId, seen, s.request.targetId);
-    expect(seen[0]).toContain(unrelated.request.targetId);
+    const matchJob = await routeRepairOffer(s, releaseId);
+    expect(s.repo.movies.target(unrelated.request.targetId)?.active_version_id).toBe(unrelated.versionId);
     const recovery = s.repo.movies.acquisitions(s.request.targetId)[0];
     expect(recovery.reason).toBe("recovery");
     expect(recovery.id).not.toBe(report.replacements[0].acquisitionId);
@@ -141,7 +145,7 @@ test("RSS repairs an unresolved nuke after an empty search without touching unre
     expect(await fs.readFile(old.file, "utf8")).toContain("original");
     expect(await fs.readFile(unrelated.file, "utf8")).toContain("unrelated-healthy");
     const count = s.repo.movies.acquisitions(s.request.targetId).length;
-    await routeRepairOffer(s, releaseId, seen, s.request.targetId, matchJob);
+    await routeRepairOffer(s, releaseId, matchJob);
     expect(s.repo.movies.acquisitions(s.request.targetId)).toHaveLength(count);
     expect(s.fixture.stats.removals).toBe(0);
   } finally { await s.close(); }
@@ -155,8 +159,7 @@ test("nuke repair invalidates only the affected target's prior RSS quality consi
     s.fixture.clearOffers();
     const replacement = s.fixture.addOffer("previously-equal-rss", 1920);
     const releaseId = ingestRepairOffer(s, replacement);
-    const seen: number[][] = [];
-    await routeRepairOffer(s, releaseId, seen);
+    await routeRepairOffer(s, releaseId);
     for (const targetId of [s.request.targetId, unrelated.request.targetId])
       await s.run(s.repo.movies.acquisitions(targetId)[0].id);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
@@ -164,7 +167,7 @@ test("nuke repair invalidates only the affected target's prior RSS quality consi
     s.fixture.clearOffers();
     const report = s.report(old.source.id);
     await s.run(report.replacements[0].acquisitionId);
-    await routeRepairOffer(s, releaseId, seen);
+    await routeRepairOffer(s, releaseId);
     const repair = s.repo.movies.acquisitions(s.request.targetId)[0];
     expect(repair.reason).toBe("recovery");
     expect(repair.id).not.toBe(report.replacements[0].acquisitionId);
@@ -217,15 +220,13 @@ test("same-tier verified replacement excludes the nuked source and leaves origin
       const result = await search(...args);
       return { ...result, offers: [{ ...old.offer, key: "another-provider-alias" }, ...result.offers] };
     };
-    const select = s.fixture.services.decider.select;
-    const seen: string[][] = [];
-    s.fixture.services.decider.select = async (input) => { seen.push(input.offers.map((entry) => entry.key)); return select(input); };
+    using metainfo = spyOn(s.fixture.services, "fetchMetainfo");
     const report = s.report(old.source.id);
     await s.run(report.replacements[0].acquisitionId);
     const next = s.repo.movies.target(s.request.targetId)!.active_version_id!;
     expect(next).not.toBe(old.versionId);
     expect(s.repo.movies.version(next)!.facts.width).toBe(1920);
-    expect(seen.flat()).toEqual([replacement.key]);
+    expect(metainfo.mock.calls.map(([offer]) => offer.key)).toEqual([replacement.key]);
     expect(await fs.readFile(old.file)).toEqual(bytes);
     expect(s.repo.movies.downloads(s.request.targetId).some((entry) => entry.id === old.source.id)).toBe(true);
     expect(s.repo.releaseHealth.evidence(old.source.id)?.status).toBe("confirmed-nuked");
@@ -239,12 +240,13 @@ test("same-tier verified replacement excludes the nuked source and leaves origin
 test("failed replacement import retains old selection, old view and durable nuke evidence", async () => {
   const s = await setup();
   try {
-    const old = await s.initial();
+    const old = await s.initial(1280);
+    s.fixture.clearOffers();
     s.fixture.addOffer("broken", 1920);
-    s.fixture.services.decider.inspect = async () => ({ fileIndex: null,
-      facts: { identityVerified: false, cut: null, source: "web", proper: false }, reason: "Not the requested feature" });
+    using probe = spyOn(s.fixture.services, "probe").mockResolvedValue({ streams: [], format: {} });
     const report = s.report(old.source.id);
     await s.run(report.replacements[0].acquisitionId);
+    expect(probe).toHaveBeenCalledTimes(1);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(await s.links()).toEqual([old.file]);
     expect(await fs.readFile(old.file, "utf8")).toContain("original");
@@ -401,24 +403,27 @@ for (const failure of ["identity", "cut", "language"] as const) {
   test(`nuke replacement still enforces actual ${failure} requirements`, async () => {
     const s = await setup({ ...defaultVideoQualityPolicy, cut: "theatrical", audioLanguages: ["en"] });
     try {
-      const old = await s.initial();
-      s.fixture.addOffer("replacement", 1920);
-      const inspect = s.fixture.services.decider.inspect;
-      s.fixture.services.decider.inspect = async (input) => {
-        const result = await inspect(input);
-        return { ...result, facts: { ...result.facts,
-          ...(failure === "identity" ? { identityVerified: false } : {}),
-          ...(failure === "cut" ? { cut: "extended" } : {}) } };
-      };
+      const old = await s.initial(1280);
+      s.fixture.clearOffers();
+      // Advertise a strict upgrade, then present conflicting evidence at the
+      // file boundary. An equal-tier release can be skipped before inspection.
+      const filename = failure === "identity" ? "Another Film 2024 1080p WEB" :
+        failure === "cut" ? "A Fixture Film 2024 1080p WEB Extended" : "A Fixture Film 2024 1080p WEB";
+      const offer = s.fixture.addOffer("replacement", 1920, false, undefined, filename);
+      offer.title = "A Fixture Film 2024 1080p WEB theatrical replacement";
       const probe = s.fixture.services.probe;
-      s.fixture.services.probe = async (file) => {
+      using inspected = spyOn(s.fixture.services, "probe").mockImplementation(async file => {
         const result = await probe(file);
         if (failure === "language") for (const stream of result.streams)
           if (stream.codec_type === "audio") stream.tags = { language: "spa" };
         return result;
-      };
+      });
+      using read = spyOn(registrations.movie.reader, "readFiles");
       const report = s.report(old.source.id);
       await s.run(report.replacements[0].acquisitionId);
+      expect(read.mock.calls.some(([input]) => input.key.release === offer.key &&
+        input.files.some(file => file.path === filename + ".mkv"))).toBe(true);
+      if (failure === "language") expect(inspected).toHaveBeenCalledTimes(1);
       expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
       expect(await s.links()).toEqual([old.file]);
       expect(s.fixture.stats.removals).toBe(0);
@@ -465,7 +470,7 @@ test("a confirmed hash on another client blocks movie bytes without granting rep
     const file = s.repo.movies.version(old.versionId)!.files[0]!;
     const alias = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
       clientId: "another-client", infoHash: old.source.native_id, rootPath: s.root, rootToken: randomUUID(),
-      layout: [{ path: old.offer.key + ".mkv", size: file.sizeBytes }] });
+      layout: [{ path: old.offer.title + ".mkv", size: file.sizeBytes }] });
     const source = s.repo.reuse.reuseTorrent({ clientId: alias.client_id, nativeId: alias.info_hash })!;
     expect(s.report(source.id).replacements).toEqual([]);
     expect(s.repo.releaseHealth.isContentFileBlocked(file.id)).toBe(true);

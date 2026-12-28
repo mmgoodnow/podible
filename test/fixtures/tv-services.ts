@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { mkdirSync, promises as fs } from "node:fs";
 import path from "node:path";
 import bencode from "bencode";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -53,12 +53,13 @@ function packPieces(files: readonly Buffer[]) {
   return pieces;
 }
 
-export function fixtureServices(root: string, clientId?:string) {
+export function fixtureServices(root: string, clientId?:string, entry = catalog()) {
+  function episodeLabel(key: string) {
+    const episode = entry.episodes.find(ep => ep.key === key);
+    const aired = episode?.numbering.find(n => n.scheme === "tvdb:aired");
+    return aired ? "S"+String(aired.season).padStart(2,"0")+"E"+String(aired.episode).padStart(2,"0") : key;
+  }
   const base = createFixtureMovieServices(root,clientId);
-  const coverage = new Map<string, string[]>();
-  const rejected = new Set<string>();
-  const selections: { ids: number[]; keys: string[]; absolute: (number | null)[] }[] = [];
-  const inspections: { key: string; ids: number[] }[] = [];
   const completed = new Map<string, TorrentSnapshot>();
   const inspectedHashes: string[] = [];
   const packs = new Map<string, { offer: ReturnType<typeof base.addOffer>; metainfo: Uint8Array; bytes: Buffer[];
@@ -207,57 +208,39 @@ export function fixtureServices(root: string, clientId?:string) {
       return base.services.probe(file);
     },
     timing: { stallMs: 1500, plexAttempts: 2, plexRetryMs: 1 },
-    decider: () => ({
-      matchPack: async ({ title, episodes }) => {
-        const pack = [...packs.values()].find(pack => pack.offer.title === title);
-        return episodes.filter(episode => pack?.keys.includes(episode.key)).map(episode => episode.id);
-      },
-      select: async ({ episodes, offers, excludedOfferKeys = [], maximumReleaseBytes = Infinity }) => {
-        selections.push({ ids: episodes.map((ep) => ep.id), keys: episodes.map((ep) => ep.key),
-          absolute: episodes.map((ep) => ep.numbering.find((n) => n.scheme === "tvdb:aired")!.absolute) });
-        return { offer: offers.find((offer) => !excludedOfferKeys.includes(offer.key) && (offer.sizeBytes === null || offer.sizeBytes <= maximumReleaseBytes) &&
-          (coverage.get(offer.key) ?? packs.get(offer.infoHash ?? "")?.keys)?.some((key) => episodes.some((ep) => ep.key === key))) ?? null,
-          reason: "Fixture selection by explicit stable episode-key membership" };
-      },
-      inspect: async ({ offer, episodes, files }) => {
-        inspections.push({ key: offer.key, ids: episodes.map((episode) => episode.id) });
-        const pack = [...packs.values()].find((pack) => pack.offer.key === offer.key);
-        if (pack) return { files: files.flatMap((file) => {
-          const episode = episodes.find((episode) => episode.key === pack.keys[file.index]);
-          return episode ? [{ fileIndex: file.index, episodeIds: [episode.id], facts: { identityVerified: true, cut: null, source: "web", proper: false }, reason: "Exact fixture pack file membership" }] : [];
-        }), reason: "Independently mapped only requested whole episodes" };
-        const episodeIds = episodes.filter((ep) => coverage.get(offer.key)?.includes(ep.key)).map((ep) => ep.id);
-        return { files: !files.length || rejected.has(offer.key) || !episodeIds.length ? [] : [{
-          fileIndex: files[0]!.index, episodeIds,
-          facts: { identityVerified: true, cut: "theatrical", source: "web", proper: false },
-          reason: "Explicit synthetic complete-episode coverage",
-        }], reason: rejected.has(offer.key) ? "Downloaded content is not the requested episodes" : "Fixture episode identity reviewed" };
-      },
-    }),
+    decider() { throw Error("TV selection belongs to the engine"); },
   };
   return {
-    ...base, services, selections, inspections, inspectedHashes, packs, get sourceAdds() { return sourceAdds; }, get resumes() { return resumes; },
+    ...base, services, inspectedHashes, packs, get sourceAdds() { return sourceAdds; }, get resumes() { return resumes; },
     clearOffers: () => { base.clearOffers(); packOffers = []; },
     addPack: (key: string, episodeKeys: string[], options?: { bytes: Buffer[]; reuse?: boolean }) => {
+      mkdirSync(root, {recursive:true});
       const bytes = options?.bytes ?? episodeKeys.map((episode) => Buffer.from(`synthetic whole episode ${episode}`));
       expect(bytes).toHaveLength(episodeKeys.length);
       const combined = Buffer.concat(bytes), pieceLength = fixturePieceBytes;
       const pieces = Buffer.concat(Array.from({ length: Math.ceil(combined.length / pieceLength) }, (_, index) =>
         createHash("sha1").update(combined.subarray(index * pieceLength, (index + 1) * pieceLength)).digest()));
       const metainfo = new Uint8Array(bencode.encode({ announce: "https://tracker.invalid/private-passkey",
-        info: { name: key, files: bytes.map((value, index) => ({ length: value.length, path: [`episode-${index + 1}.mkv`] })), "piece length": pieceLength, pieces } }));
+        info: {
+          name: key,
+          files: bytes.map((value, index) => ({
+            length: value.length, path: [`${entry.title} ${episodeLabel(episodeKeys[index]!)} 720p WEB.mkv`],
+          })),
+          "piece length": pieceLength, pieces,
+        },
+      }));
       const hash = inspectMetainfo(metainfo).infoHash;
-      const offer = { key, title: `Fixture season ${key}`, provider: "Fixture", sizeBytes: combined.length, seeders: 1,
+      const offer = { key, title: `${entry.title} ${episodeKeys.map(episodeLabel).join(" ")} 720p WEB ${key}`, provider: "Fixture", sizeBytes: combined.length, seeders: 1,
         url: `https://fixture.invalid/${key}`, infoHash: hash, attributes: {} };
       const reuse: PackReuseFixture | undefined = options?.reuse ? { checked: false, checkPhase: null, uncheckedAfterCheck: 0, running: false, removed: false,
         verifiedPieces: new Set(), staged: [], rechecks: [], resumes: [], writes: [] } : undefined;
-      packs.set(hash, { offer, metainfo, bytes, keys: episodeKeys, reuse }); packOffers.push(offer); coverage.set(key, episodeKeys);
+      packs.set(hash, { offer, metainfo, bytes, keys: episodeKeys, reuse }); packOffers.push(offer);
       return offer;
     },
-    addRelease: (key: string, episodeKeys: string[], options: { stalled?: boolean; invalid?: boolean } = {}) => {
-      coverage.set(key, episodeKeys);
-      if (options.invalid) rejected.add(key);
-      return base.addOffer(key, 1280, options.stalled);
+    addRelease: (key: string, episodeKeys: string[], options: { stalled?: boolean } = {}) => {
+      mkdirSync(root, {recursive:true});
+      return base.addOffer(key, 1280, options.stalled, undefined,
+        `${entry.title} ${episodeKeys.map(episodeLabel).join(" ")} 720p WEB ${key}`);
     },
   };
 }

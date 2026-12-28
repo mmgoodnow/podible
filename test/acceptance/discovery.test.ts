@@ -1,3 +1,4 @@
+import { videoClock } from "../fixtures/video-providers";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { forCrossSeedOffer, forMovieAdmission } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
@@ -63,6 +64,8 @@ test("One search combines eligible endpoints and separates outages from disabled
 test("a second acquisition joining during the last stall check keeps the original transfer running", async () => {
   const s = await movieLibrary();
   try {
+    using ports = s.providers();
+    using clock = videoClock(s.db);
     const {fixture,repo} = s;
     const first = fixture.addOffer("stalled",1920,true);
     const acquisition = s.enqueue();
@@ -89,8 +92,7 @@ test("a second acquisition joining during the last stall check keeps the origina
       return seen;
     };
     original.polls += 600;
-    const run = "acquisition:movie:" + acquisition.id;
-    s.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(run);
+    clock.advance();
     await tick();
     expect(joined).toBe(true);
     expect(repo.movies.canInterruptDownload(transfer.id,acquisition.id)).toBe(false);
@@ -102,12 +104,14 @@ test("a second acquisition joining during the last stall check keeps the origina
 test("local fulfillment skips search but an upgrade still downloads and reuses saved matches", async () => {
   const s = await movieLibrary();
   try {
+    using ports = s.providers();
+    using clock = videoClock(s.db);
     const {repo,fixture} = s, {stats,services} = fixture;
     const tick = operationDispatcher(s.context);
-    const first = fixture.addOffer("first",1280);
+    fixture.addOffer("first",1280);
     const initial = s.enqueue();
     await tick();
-    repo.operations.signalTransfers("torrent:"+first.infoHash);
+    clock.advance();
     await tick();
     const version = repo.movies.importedVersion(initial.id);
     expect(version).toBeGreaterThan(0);
@@ -122,13 +126,11 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     expect(stats).toMatchObject({searches:1,snatches:1});
     const better = fixture.addOffer("better",1920);
     const copy = {...better,key:"saved",provider:"Other",url:"https://other.invalid/copy"};
-    const select = services.decider.select;
     const search = services.search;
     services.search = async (...args) => ({...await search(...args),offers:[better,copy]});
-    services.decider.select = async input => ({...await select(input),matchingOffers:[copy]});
     const upgrade = s.enqueue("upgrade");
     await tick();
-    repo.operations.signalTransfers("torrent:"+better.infoHash);
+    clock.advance();
     await tick();
     expect(repo.operations.get("acquisition:movie:" + upgrade.id)?.status).toBe("done");
     expect(repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(version!);

@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { forScreenWithdrawal } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -50,12 +51,13 @@ async function setup() {
     db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: fixture.services, seerrSource: feed.source,
   });
   async function runReceipt(jobId: number) {
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
+    using clock = videoClock(db);
+    using ports = videoProviders({ movie: fixture.services });
+    for (let turn = 0; turn < 20; turn++) {
       const job = repo.jobs.getJob(jobId)!;
       if (job.status !== "queued" && job.status !== "running") break;
-      repo.operations.signalTransfers();
-      if (!await tick()) await Bun.sleep(5);
+      clock.advance();
+      if (!await tick()) break;
     }
     expect(repo.jobs.getJob(jobId)).toMatchObject({ status: "succeeded" });
   }

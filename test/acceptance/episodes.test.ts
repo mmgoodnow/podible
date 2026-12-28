@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import {
   forEnsurePresentIntent, forRecoveryService, forRequestTvSelection, forScreenWithdrawal,
 } from "../fixtures/inputs";
@@ -13,7 +14,7 @@ import { ensurePresentIntent } from "../../src/media/retention-service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { fixture } from "../fixtures/pressure";
-import { fixtureTvCatalog } from "../fixtures/tv-catalog";
+import { fixtureTvCatalog, fixtureTvEntry } from "../fixtures/tv-catalog";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
 
 test("the first feed after an air date fills only the requested aired episode after restart",async()=>{
@@ -22,7 +23,8 @@ test("the first feed after an air date fills only the requested aired episode af
   f.settings.tv.managedRoot=root;
   f.settings.tv.plexViewPath="/fixture/tv";
   f.repo.settings.updateSettings(f.settings);
-  const tv=fixtureServices(root);
+  const tv=fixtureServices(root,undefined,fixtureTvEntry());
+  using ports = videoProviders({tv:tv.services,entry:()=>f.repo.tv.entries()[0]!});
   const {catalog}=fixtureTvCatalog();
   try {
     setSystemTime(new Date("2098-12-31T23:00:00Z"));
@@ -40,15 +42,14 @@ test("the first feed after an air date fills only the requested aired episode af
     f.repo.releaseInbox.ensureFeed("feed",pack.provider,"tv",now);
     const releaseIds=f.repo.releaseInbox.ingest("feed",[incoming],now);
     const job=f.repo.jobs.schedule({type:"tv_feed_match",payload:{releaseIds}});
-    const tick=operationDispatcher({...f.context,tvServices:tv.services,
-      tvFeedMatcher:async()=>[{targetId:request.targetId,releaseIndexes:[0],reason:"Premiere"}]});
+    const tick=operationDispatcher({...f.context,tvServices:tv.services});
     for(let i=0;i<24&&!f.repo.tv.activeEpisodes(request.targetId).length;i++){
       f.db.run("UPDATE operations SET due_ms=0 WHERE status='ready'");
       await tick();
     }
     expect(f.repo.jobs.getJobStatus(job.id),f.repo.jobs.getJob(job.id)?.error??"").toBe("succeeded");
     expect(tv.sourceAdds).toBe(1);
-    expect(tv.selections.map(s=>s.keys)).toEqual([["tvdb:7004"]]);
+    expect(tv.stats.searches).toBe(0);
     expect(f.repo.tv.activeEpisodes(request.targetId).map(e=>e.episode_id)).toEqual(request.episodeIds);
     expect(f.repo.tv.requests()).toHaveLength(1);
   } finally {setSystemTime();}
@@ -61,6 +62,8 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   f.settings.tv.plexViewPath="/fixture/tv";
   f.repo.settings.updateSettings(f.settings);
   const tv=fixtureServices(root);
+  using ports = videoProviders({tv:tv.services,entry:()=>f.repo.tv.entries()[0]!});
+  using clock = videoClock(f.db);
   const entry=catalog();
   entry.episodes[3]!.airDate="2019-01-01";
   const keys=entry.episodes.map(ep=>ep.key);
@@ -86,7 +89,7 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   const run=async (count:number)=>{
     const tick=operationDispatcher({...f.context,tvServices:tv.services});
     for(let i=0;i<32&&active().length<count;i++){
-      for(const hash of added) f.repo.operations.signalTransfers("torrent:"+hash);
+      clock.advance(f.db);
       f.db.run("UPDATE operations SET due_ms=0 WHERE status='ready'");
       await tick();
     }

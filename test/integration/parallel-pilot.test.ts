@@ -62,7 +62,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       if (changeMember && at === "resume") {
         expect(await child.exited).not.toBe(0);
         expect(await errors).toContain(changeMember === "owner"
-          ? "Transfer no longer matches its saved binding" : "Previously verified video source file changed");
+          ? "Transfer no longer matches its saved binding" : "Changed or unsafe publication source");
         return;
       }
       if (at !== "resume" || (await child.exited) !== 0)
@@ -83,33 +83,46 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     const before = events();
     const waiting = payload(db, engine, root, runId);
     if (tv) {
-      const target = repo.tv.acquisition(acquisitionId)!.target_id;
+      const target = repo.tv.acquisition(Number(acquisitionId.slice(3)))!.target_id;
       expect(repo.tv.activeEpisodes(target)).toHaveLength(0);
       expect(repo.tv.versionSources(target)).toHaveLength(0);
       expect(repo.tv.downloads(target)).toHaveLength(fault === "adding" ? 0 : 1);
       if (fault === "adding") {
         const op = repo.operations.get(runId)!;
-        expect(op.stage).toBe("register");
-        expect(op.state_json).not.toContain("https:");
+        expect(op).toMatchObject({stage:"run",status:"running"});
+        expect(op.state_json ?? "").not.toContain("https:");
+        const intent = db.query<{action:string}, [string]>(
+          "SELECT decision -> '$.effects[0].action' AS action FROM lifecycle_engine_events WHERE acquisition_id=? ORDER BY id DESC LIMIT 1",
+        ).get(acquisitionId)!;
+        expect(JSON.parse(intent.action)).toMatchObject({kind:"add",release:"season"});
+        expect(intent.action).not.toContain("https:");
         expect(before).toContain("add");
       }
       expect(before.filter((e) => e.startsWith("probed:"))).toHaveLength(
         fault === "transfer" || fault === "adding" ? 0 : fault === "probes" ? 4 : 9);
+      if (fault === "adopt") expect(before).toContain("adopted:4");
       if (fault === "transfer") {
         const op = repo.operations.get(runId)!;
-        expect(op).toMatchObject({ stage: "observe-transfer", status: "waiting", lease: null });
-        expect(JSON.parse(op.state_json!).members[0].saved.progress.lastBytes).toBeGreaterThan(0);
+        expect(op).toMatchObject({ stage: "run", status: "waiting", lease: null });
+        expect(JSON.parse(op.state_json!)).toMatchObject({ wake: "transfer-poll" });
+        const receipt = db.query<{state:string}, [string]>(
+          "SELECT event ->> '$.receipt.result.value.state' AS state FROM lifecycle_engine_events WHERE acquisition_id=? ORDER BY id DESC LIMIT 1",
+        ).get(acquisitionId)!;
+        expect(receipt.state).toBe("receiving");
+        expect(Number(before.find(call => call.startsWith("received:"))?.split(":")[1])).toBeGreaterThan(0);
       }
       if (changeMember) {
-        const member = Array.from(new Bun.Glob("downloads/**/E1.mkv").scanSync({ cwd: root, onlyFiles: false }));
+        const member = Array.from(new Bun.Glob("downloads/**/Pilot Season S01E01 720p WEB.mkv").scanSync({ cwd: root, onlyFiles: false }));
         expect(member).toHaveLength(1);
-        if (changeMember === "owner") db.exec("UPDATE lifecycle_transfers SET ownership_tag='other' WHERE registration_id IS NOT NULL");
-        else await utimes(path.join(root, member[0]!), 1, 1);
+        if (changeMember === "owner") {
+          const changed = db.run("UPDATE lifecycle_transfers SET ownership_tag='other' WHERE registration_id IS NOT NULL");
+          expect(changed.changes).toBe(1);
+        } else await utimes(path.join(root, member[0]!), 1, 1);
         await execute("resume");
         expect(repo.jobs.getJobStatus(jobId)).toBe("failed");
         expect(repo.tv.activeEpisodes(target)).toHaveLength(0);
         expect(repo.tv.versionSources(target)).toHaveLength(0);
-        expect(events()).not.toContain("verify");
+        expect(events().filter(e => e.startsWith("verify:"))).toEqual([]);
         return;
       }
     } else {
@@ -132,7 +145,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     expect(repo.jobs.getJobExecution(jobId)?.run_id).toBe(runId);
     const after = events();
     if (tv) {
-      const target = repo.tv.acquisition(acquisitionId)!.target_id;
+      const target = repo.tv.acquisition(Number(acquisitionId.slice(3)))!.target_id;
       expect(repo.tv.activeEpisodes(target)).toHaveLength(8);
       expect(repo.tv.downloads(target)).toHaveLength(1);
       expect(repo.tv.publications()).toHaveLength(0);
@@ -148,11 +161,14 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         expect(after.filter(e => e === "ensure")).toHaveLength(1);
         expect(after.filter(e => e === "metainfo")).toHaveLength(1);
       }
-      for (const call of ["search", "select", "map", "add", "seal", "verify"])
-        expect(after.filter((e) => e === call)).toHaveLength(1);
-      expect(after.filter((e) => e.startsWith("probe:")).sort()).toEqual(
-        Array.from({ length: 9 }, (_, i) => "probe:" + i),
+      for (const call of ["search", "read-listings", "read-files:declared", "read-files:observed", "add"])
+        expect(after.filter((e) => e === call), call).toHaveLength(1);
+      expect(after.filter(e => e.startsWith("verify:")).sort()).toEqual(
+        Array.from({ length: 8 }, (_, i) => "verify:tvdb:" + (901 + i)),
       );
+      expect(after.filter(e => e === "seal" || e.startsWith("probe:")).sort()).toEqual([
+        ...Array.from({ length: 9 }, (_, i) => "probe:" + i), "seal",
+      ]);
     } else {
       const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), manifestationId);
       expect(transcript?.words.map((word) => word.token)).toEqual(Array.from({ length: 6 }, (_, i) => "word" + i));

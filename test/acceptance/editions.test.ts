@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect,test } from "bun:test";
 import { realpath } from "node:fs/promises";
@@ -14,13 +15,15 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   await using f = await fixture();
   const {managedRoot,plexViewPath}=f.settings.movies;
   const {services,addOffer,stats}=createFixtureMovieServices(managedRoot);
+  using ports = videoProviders({movie:services});
   const roots=movieRoots(managedRoot,plexViewPath);
   const token = rpcToken(f.repo, f.user.id);
   const ctx = () => rpcContext(f.repo, token, { movieServices: services });
   const finish=async(id:number)=>{
+    using clock = videoClock(f.db);
     const tick=operationDispatcher({...f.context,movieServices:services});
     for(let i=0;i<20 && f.repo.jobs.getJobStatus(id)!=="succeeded";i++){
-      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.jobs.getJobExecution(id)!.run_id]);
+      clock.advance();
       await tick();
     }
     expect(f.repo.jobs.getJobStatus(id),f.repo.jobs.getJob(id)?.error??"").toBe("succeeded");
@@ -46,7 +49,9 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   for(const row of originals){
     const current=f.repo.movies.target(row.request.targetId)!.active_version_id!;
     expect(current===row.version).toBe(row!==selected);
-    expect(f.repo.movies.version(current)?.facts).toMatchObject({cut:row.cut,height:row.resolution,proper:row===selected});
+    const facts=f.repo.movies.version(current)!.facts;
+    expect(facts).toMatchObject({cut:row.cut,height:row.resolution});
+    expect(facts.proper).toBe(row===selected ? true : null);
     expect(f.repo.itemJobs.store.item(row.item).active).toBe("movie:"+current);
   }
   const entries=movieViewEntries(f.repo.movies,roots);

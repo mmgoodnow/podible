@@ -2,14 +2,12 @@ import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
 import { familyIdentity, requireFamilyIdentity } from "@podible/application/formats";
 import type { ItemPolicy, PolicyEvidence, Work } from "@podible/engine/item";
-import * as activation from "@podible/engine/activation";
 import { bindFamily, familyById, familyByStorage, linkedFamilies, linkFamilies, orderedRegistration, productionFamilies, type FamilyProviders } from "../../src/media/formats";
 import { bindCatalogs, bindWorkerFamilies, workerRegistrations } from "../../src/runtime/family-host";
-import { currentEffects } from "../../src/runtime/execution-effects";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { dispatchUntil, prepareUpgrade, type Family } from "../architecture/upgrade";
 import { album, albumClients, albumIntegrations, itemIds, offer, tracks, workId } from "../fixtures/album";
-import { bookJourney, journeyClient, movieJourney, tvJourney } from "../fixtures/journeys";
+import { bookJourney, interruptVerifiedPublication, journeyClient, movieJourney, tvJourney } from "../fixtures/journeys";
 import { fixture } from "../fixtures/pressure";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
@@ -148,18 +146,8 @@ for (const [family, request] of [["book", bookJourney], ["movie", movieJourney],
   test(family + ": registered policy participates in request-to-playback recovery", async () => {
     await using f = await fixture();
     using trace = observe(shipped[family]);
-    // The shared journey expects a lease loss after real destination proof,
-    // before promotion. Leave the proof and the production fence intact.
-    const prove = activation.destinationResult;
     let interrupted = false;
-    using destination = spyOn(activation, "destinationResult").mockImplementation((bindings, evidence) => {
-      const result = prove(bindings, evidence);
-      if (!interrupted && result.status === "ready") {
-        interrupted = true;
-        f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [currentEffects()!.runId]);
-      }
-      return result;
-    });
+    using destination = interruptVerifiedPublication(f, () => { interrupted = true; });
     const { items, nativeId } = await request(f);
     expect(destination).toHaveBeenCalled();
     expect(interrupted).toBe(true);

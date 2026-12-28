@@ -1,25 +1,14 @@
 import { forRecoveryService } from "../fixtures/inputs";
-import * as activation from "@podible/engine/activation";
-import { currentEffects } from "../../src/runtime/execution-effects";
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { RecoveryService } from "../../src/media/recovery";
-import { albumJourney, bookJourney } from "../fixtures/journeys";
+import { albumJourney, bookJourney, interruptVerifiedPublication } from "../fixtures/journeys";
 import { fixture } from "../fixtures/pressure";
 
 for (const kind of ["book","registered"] as const) test(kind+": approved shared object loss fences the mount and replays one admission",async()=>{
   await using f = await fixture();
-  const prove = activation.destinationResult;
-  let interrupted = false;
-  using destination = spyOn(activation,"destinationResult").mockImplementation((bindings,evidence)=>{
-    const result = prove(bindings,evidence);
-    if (!interrupted && result.status==="ready") {
-      interrupted = true;
-      f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'",[currentEffects()!.runId]);
-    }
-    return result;
-  });
+  using destination = interruptVerifiedPublication(f);
   const disc = kind==="registered" ? await albumJourney(f) : undefined;
   const journey = disc ?? await bookJourney(f);
   const services = disc?.disc.services;
@@ -54,7 +43,7 @@ for (const kind of ["book","registered"] as const) test(kind+": approved shared 
   }
   const renewed = {operationId:crypto.randomUUID(),targets:[{...command.targets[0]!,expectedRevision:preview().revision}]};
   expect(service().recover(command).results[0]!.reasons[0]!.code).toBe("stale-revision");
-  f.db.exec("CREATE TEMP TRIGGER unavailable BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'outbox unavailable'); END");
+  f.db.exec("CREATE TEMP TRIGGER unavailable BEFORE INSERT ON operations WHEN NEW.kind='acquisition' BEGIN SELECT RAISE(ABORT,'outbox unavailable'); END");
   expect(()=>service().recover(renewed)).toThrow("outbox unavailable");
   expect(active()).toEqual([...journey.items].sort());
   expect(f.db.query("SELECT * FROM lifecycle_events WHERE event='content-lost'").all()).toEqual([]);

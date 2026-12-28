@@ -161,7 +161,7 @@ async function setup(mode: Mode) {
       if (!worker || worker.child.exitCode !== null)
         throw new Error("Movie worker exited before checkpoint");
       return await fs.readFile(checkpointFile(root, name), "utf8")
-        .then((text) => JSON.parse(text) as { jobId: number; pid: number })
+        .then((text) => JSON.parse(text) as { pid: number })
         .catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return undefined;
           throw error;
@@ -210,10 +210,10 @@ async function setup(mode: Mode) {
       expect(JSON.parse(download.observation_json!)).toMatchObject({
         complete: true, state: "seeding",
       });
-      expect(await fs.readFile(
-        path.join(root, "downloads", client.location.relativePath, `${key}.mkv`),
-        "utf8",
-      )).toBe(`synthetic movie bytes ${key}`);
+      const directory = path.join(root, "downloads", client.location.relativePath);
+      const files = await fs.readdir(directory);
+      expect(files).toHaveLength(1);
+      expect(await fs.readFile(path.join(directory, files[0]!), "utf8")).toBe(`synthetic movie bytes ${key}`);
     }
   };
   function convert() {
@@ -301,7 +301,7 @@ for (const mode of modes) {
             await fs.rename(marker, marker + ".before");
             const upgraded = await s.start();
             expect((await s.paused(boundary)).pid).toBe(upgraded);
-            expect(repo.operations.get(run)).toMatchObject({stage:"verify-publication",status:"running"});
+            expect(repo.operations.get(run)).toMatchObject({kind:"acquisition",stage:"run",status:"running"});
             await s.oldAvailable(request, old);
             await s.crash();
             const interrupted = await s.state();

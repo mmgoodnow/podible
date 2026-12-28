@@ -1,24 +1,32 @@
+import { readFileSync } from "node:fs";
 import {expect,test} from "bun:test";
-import {threeVolumes as fixture} from "../fixtures/three-volumes";
+import {threeVolumes,recording as fixture} from "../fixtures/three-volumes";
 
 test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
   "a first edition waits for publication after the file claim: %s", async scenario => {
-    using f = fixture();
+    using f = threeVolumes();
     const manual = scenario==="manual" || scenario==="exhausted";
     const writer = manual ? (await f.one(0,"manual")).receipt : await f.automatic(1);
     f.complete(0);
-    if (!manual) expect(f.signal(0)).toBe(1);
+    f.due(0);
     // Fail only the publication transaction. The file must survive, but
     // neither the library nor a reader should see the candidate yet.
     f.db.exec(`CREATE TEMP TRIGGER interrupt_promotion BEFORE UPDATE OF preferred_score ON manifestation_keys
       WHEN NEW.preferred_score>=0 BEGIN SELECT raise(ABORT,'interrupted promotion'); END`);
     await expect(f.tick()).rejects.toThrow("interrupted promotion");
-    const asset = f.repo.assets.findAssetByProducer(writer)!;
-    const id = asset.manifestation_id!;
+    // The current writer persists its proof before activation. Both the
+    // asset and the public edition are created in the activation transaction.
+    const published = () => f.db.query<{proof:string},[string]>(`
+      SELECT event->>'$.receipt.result.value.result.proof' AS proof FROM lifecycle_engine_events
+      WHERE acquisition_id=? AND event->>'$.receipt.result.kind'='publication'
+        AND event->>'$.receipt.result.value.result.kind'='ready'`).all(f.owner(0));
+    const proofs = published();
+    expect(proofs).toHaveLength(1);
+    const original = JSON.parse(proofs[0]!.proof).output.objects[0].path;
+    expect(readFileSync(original,"utf8")).toStartWith("%PDF-");
     const visible = () => f.repo.assets.editions(f.book.id).ebook?.manifestation.id;
     expect(visible()).toBeUndefined();
-    expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
-    expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"staged",parts:1});
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
     if (scenario === "exhausted") {
       for (let i=0;i<6 && f.op(0).status==="ready";i++) {
         f.expireBackoff(0);
@@ -29,29 +37,59 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     f.reopen();
     expect(visible()).toBeUndefined();
     if (scenario === "lost origin")
-      expect(f.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?",["book:"+id]).changes).toBe(1);
+      expect(f.db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=?",[f.owner(0)]).changes).toBe(1);
 
-    if (scenario==="manual") expect(f.queue([0])).toMatchObject({idempotent:true,jobId:writer});
+    if (scenario==="manual") expect(f.queue([0])).toMatchObject({idempotent:true,receipt:writer});
     if (scenario==="manual" || scenario==="withdrawn") expect(f.withdraw()).toBe(true);
-    if (scenario==="exhausted") {
-      expect(f.repo.jobs.retry(writer)).toMatchObject({id:writer,status:"queued"});
-    } else f.expireBackoff(0);
-    expect(await f.tick()).toBe(true);
+    if (scenario==="withdrawn") {
+      expect(f.op(0).status).toBe("cancelled");
+      expect(await f.tick()).toBe(false);
+    } else {
+      if (scenario==="exhausted") {
+        expect(f.repo.operations.retryFailed("acquisition",f.op(0).id)).toBe(true);
+        expect(f.job(0)).toMatchObject({id:writer,status:"queued"});
+      } else f.expireBackoff(0);
+      if (scenario==="lost origin") await expect(f.tick()).rejects.toThrow("Missing registered transfer");
+      else expect(await f.tick()).toBe(true);
+    }
     f.reopen();
     if (scenario==="withdrawn" || scenario==="lost origin") {
       expect(visible()).toBeUndefined();
-      expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
+      expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
     } else {
       expect(f.repo.jobs.getJobStatus(writer)).toBe("succeeded");
-      expect(visible()).toBe(id);
-      expect(f.repo.assets.reviews.get("book:"+id,"upgrade")).toMatchObject({status:"active"});
+      expect(visible()).toBeDefined();
+      const copies = f.repo.assets.listAssetsByBook(f.book.id);
+      expect(copies).toHaveLength(1);
+      expect(f.repo.assets.getAssetFiles(copies[0]!.id)[0]!.path).toBe(original);
       expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE status='active'").values())
-        .toEqual([["discovery:"+writer]]);
-      if (manual) expect(f.queue([0])).toMatchObject({idempotent:true,jobId:writer});
+        .toEqual([[f.owner(0)]]);
+      if (manual) expect(f.queue([0])).toMatchObject({idempotent:true,receipt:writer});
     }
-    expect(f.repo.assets.listAssetsByBook(f.book.id).map(row=>row.id)).toEqual([asset.id]);
+    expect(published()).toEqual(proofs);
     expect(f.client.adds).toEqual([f.hashes[0]!]);
   });
+
+test("a recording publishes all three original files in part order across restarts", async () => {
+  using f = fixture();
+  await f.automatic();
+  for (let i=0;i<3;i++) {
+    expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+    f.complete(i);
+    f.reopen();
+    f.due(i);
+    expect(await f.tick()).toBe(true);
+  }
+  f.reopen();
+  expect(f.op(0).status).toBe("done");
+  expect(f.client.adds).toEqual(f.hashes);
+  const edition = f.repo.assets.editions(f.book.id).audio!;
+  expect(edition.containers).toHaveLength(3);
+  for (const [i,asset] of edition.containers.entries()) {
+    const source = f.client.records.get(f.hashes[i]!)!.files[0]!.path;
+    expect(readFileSync(f.repo.assets.getAssetFiles(asset.id)[0]!.path)).toEqual(readFileSync(source));
+  }
+});
 
 test("one dispatcher turn observes three transfers and routes completed siblings to their original importers", async () => {
   using f = fixture();
@@ -69,8 +107,8 @@ test("one dispatcher turn observes three transfers and routes completed siblings
   const middle = f.repo.assets.findAssetByProducer(writer,1)!;
   expect(middle.source_release_id).toBe(f.repo.bookReleases.byInfoHash(f.hashes[1]!)!.id);
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
-  expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
-  expect(f.op(1)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+  expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+  expect(f.op(1)).toMatchObject({stage:"run",status:"waiting"});
   f.reopen();
   f.complete(0);
   f.complete(2);
@@ -78,7 +116,7 @@ test("one dispatcher turn observes three transfers and routes completed siblings
   expect(await f.tick()).toBe(true);
   expect(f.client.batches).toEqual([f.hashes,f.hashes,f.hashes]);
   f.reopen();
-  const files = f.repo.assets.editions(f.book.id).ebook!.containers;
+  const files = f.repo.assets.editions(f.book.id).audio!.containers;
   expect(files.map(asset=>asset.id)).toEqual([0,1,2].map(i=>f.repo.assets.findAssetByProducer(writer,i)!.id));
   expect(files[1]!.id).toBe(middle.id);
   expect(f.repo.jobs.getJobStatus(writer)).toBe("succeeded");
@@ -91,6 +129,7 @@ test.each(["first","later"])("a wake racing the %s group read survives restart w
   const {receipt:jobId} = f.queue([0,1,2]);
   if (when==="later") {
     expect(await f.tick()).toBe(true);
+    f.expectGroup();
     expect(f.signal(0)).toBe(1);
   }
   f.client.duringRead = () => {
@@ -100,6 +139,7 @@ test.each(["first","later"])("a wake racing the %s group read survives restart w
     expect(f.repo.operations.claim(kind,{id,concurrency:4,leaseMs:30_000})).toBeNull();
   };
   expect(await f.tick()).toBe(true);
+  f.expectGroup();
   expect(f.op(2).due_ms).toBeLessThanOrEqual(Date.now());
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
   f.client.duringRead = () => {};
@@ -112,6 +152,7 @@ test.each(["first","later"])("a wake racing the %s group read survives restart w
 test("withdrawal during a group read cannot start sibling imports or resume a torrent", async () => {
   using f = fixture();
   await f.automatic();
+  f.expectGroup();
   f.complete(1);
   f.client.records.get(f.hashes[2]!)!.snapshot.state="inactive";
   const resumed = [...f.client.resumes];
@@ -145,7 +186,7 @@ test("a misdirected last member rejects the whole response before any inspection
   expect(f.signal(0)).toBe(1);
   await expect(f.tick()).rejects.toThrow("Torrent observation changed identity or layout");
   f.reopen();
-  expect(f.op(0)).toMatchObject({stage:"observe-transfer",status:"ready",failures:1});
+  expect(f.op(0)).toMatchObject({stage:"run",status:"ready",failures:1});
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
   expect(f.repo.bookReleases.byInfoHash(f.hashes[1]!)?.status).toBe("downloading");
   f.client.misroute=false;
@@ -173,7 +214,7 @@ test("a moved sibling cannot redirect a completed file across restart", async ()
   await f.tick();
   expect(f.repo.assets.findAssetByProducer(writer,0)).not.toBeNull();
   expect(f.repo.assets.findAssetByProducer(writer,2)).toBeNull();
-  expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+  expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
   expect(f.client.adds).toEqual(f.hashes);
 });
 

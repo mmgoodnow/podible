@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -7,8 +8,7 @@ import os from "node:os";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { moviesRouter } from "../../src/rpc/movies-router";
-import { acquireMovie } from "../fixtures/acquisition-plans";
-import { tickJob } from "../fixtures/native-worker";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieRoots } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -25,6 +25,7 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
   repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "versions", username: "requester", isAdmin: false });
   const fixture = createFixtureMovieServices(root);
+  using ports = videoProviders({ movie: fixture.services });
   fixture.addOffer("1080p", 1920);
   fixture.addOffer("4k", 3840);
   const token = rpcToken(repo, user.id);
@@ -32,8 +33,16 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
   const request = (version?: { resolution?: 1080 | 2160; audioLanguage?: string }) =>
     ctx().execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId, ...(version ? { version } : {}) });
   const host = { db: repo.db, getSettings: () => settings, onLog() {}, movieServices: fixture.services };
-  const receipt = (id:number) => repo.jobs.acquisitionReceipt("movie:"+id);
-  const work = (key: number) => acquireMovie(host, key, fixture.services);
+  using clock = videoClock(db);
+  const tick = operationDispatcher(host);
+  const work = async (key: number) => {
+    for (let i = 0; i < 20; i++) {
+      if (repo.operations.get("acquisition:movie:" + key)?.status === "done") return;
+      clock.advance();
+      if (!await tick()) break;
+    }
+    throw Error("Movie acquisition did not finish");
+  };
   try {
     const hd = (await request({ resolution: 1080 })).request;
     const uhd = (await request({ resolution: 2160 })).request;
@@ -43,10 +52,12 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
     expect(hd.versionLabel).toBe("1080p");
     expect(uhd.versionLabel).toBe("4K");
     // Admit both requests before delivering either transfer's completion.
+    for (let turn = 0; turn < 20 && fixture.stats.snatches < 2; turn++)
+      if (!await tick()) break;
+    expect(fixture.stats.snatches).toBe(2);
     for (const job of [hd.acquisition!, uhd.acquisition!]) {
-      await tickJob(host,receipt(job.id));
-      expect(repo.operations.get(repo.jobs.getJobExecution(receipt(job.id))!.run_id)).toMatchObject({
-        status: "waiting", stage: "observe-transfer",
+      expect(repo.operations.get("acquisition:movie:" + job.id)).toMatchObject({
+        status: "waiting", kind: "acquisition", state_json: expect.stringContaining("transfer-poll"),
       });
     }
     await work(hd.acquisition!.id);

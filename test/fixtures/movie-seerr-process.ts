@@ -1,3 +1,4 @@
+import { videoClock, videoProviders } from "./video-providers";
 import { workerInvoker } from "../../src/worker/invoker";
 import { appendFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -13,6 +14,7 @@ initializeApplication(db);
 db.exec("CREATE TABLE IF NOT EXISTS fixture_seerr_calls (kind TEXT)");
 const repo = testStores(db);
 const fixture = createFixtureMovieServices(root);
+using ports = videoProviders({ movie: fixture.services });
 fixture.addOffer("process-canary", 1920);
 const feed = createFixtureSeerrSource([seerrRequest(100), seerrRequest(101)]);
 feed.source.latest = async () => {
@@ -57,8 +59,13 @@ const runtime = await testWorker({
   }, {
     leaseMs: 250,
   });
-while (repo.jobs.listExecutionJobs().some((job) => job.status !== "cancelled")) {
-  if (!paused) await runtime.reconcile();
+using clock = videoClock(db);
+const unfinished = db.query("SELECT 1 FROM operations WHERE kind IN ('movie_dual_write_sync','acquisition') AND status IN ('ready','waiting','running') LIMIT 1");
+while (unfinished.get()) {
+  if (!paused) {
+    clock.advance();
+    await runtime.reconcile();
+  }
   await Bun.sleep(20);
 }
 await runtime.stop();
