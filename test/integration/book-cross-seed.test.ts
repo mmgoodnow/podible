@@ -1,8 +1,9 @@
+import { recording } from "../fixtures/three-volumes";
 import { activeItems } from "../../src/runtime/persistence/engine-seed-scope";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import {
   forCrossSeedOffer, forCrossSeedPlan,
-  forQueueSelectedCrossSeeds, forRememberSelectedCopies, forSelectedCopyOffer,
+  forSelectedCopies, forRememberSelectedCopies, forSelectedCopyOffer,
 } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -16,13 +17,12 @@ import { adoptBookContent, bookContentRoot } from "../../src/library/book-storag
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { crossSeedPlan } from "../../src/media/cross-seed";
-import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
-import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
+import { rememberSelectedCopies, selectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient } from "../../src/media/torrent-client";
 
-async function fixture(media: "audio" | "ebook", withRelease = false) {
+async function fixture(media: "audio" | "ebook") {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-reuse-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = testStores(db), settings = repo.settings.ensureSettings();
@@ -32,9 +32,7 @@ async function fixture(media: "audio" | "ebook", withRelease = false) {
   await fs.writeFile(source, "abcdefgh");
   const canonical = await adoptBookContent(settings.libraryRoot, source);
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: media });
-  const release = withRelease ? repo.bookReleases.create({ bookId: book.id, mediaType: media, provider: "Original",
-    title: book.title, infoHash: "1".repeat(40), url: "https://fixture.invalid/original" }) : undefined;
-  const asset = repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, sourceReleaseId: release?.id,
+  const asset = repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id,
     kind: "single", mime: media === "audio" ? "audio/mpeg" : "application/epub+zip",
     totalSize: 8, files: [{ path: canonical, sourcePath: source, size: 8, start: 0, end: 7, durationMs: 1000 }] });
   const other = repo.assets.addManifestation({ bookId: book.id, kind: media === "audio" ? "ebook" : "audio" });
@@ -54,30 +52,25 @@ async function fixture(media: "audio" | "ebook", withRelease = false) {
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-for (const media of ["audio", "ebook"] as const) test(`${media} cross-seed excludes the defective contribution, not the entire edition`, async () => {
-  const f = await fixture(media, true);
-  try {
-    const release = f.repo.bookReleases.forBook(f.book.id)[0]!;
-    const rootPath = path.join(f.settings.libraryRoot, ".podible", "downloads");
-    await fs.mkdir(rootPath, { recursive: true });
-    f.repo.bookTorrents.reserve({ bookId: f.book.id, infoHash: release.info_hash, clientId: f.clientId, rootPath, rootToken: randomUUID(),
-      layout: [{ path: path.basename(f.source), size: f.asset.total_size }] });
-    f.repo.bookTorrents.attach(release.info_hash, release.id);
-    const torrent = f.repo.reuse.reuseTorrent({ clientId: f.clientId, nativeId: release.info_hash })!;
-    const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
-    const plan = () => crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo);
-    expect((await plan()).sources.map(source => source.path)).toEqual([f.canonical]);
-    const file = path.join(f.root, media === "audio" ? "second.mp3" : "second.epub");
-    await fs.writeFile(file, "other123");
-    const healthy = await adoptBookContent(f.settings.libraryRoot, file);
-    const second = f.repo.bookReleases.create({bookId:f.book.id,mediaType:media,provider:"Second",
-      title:"Healthy contribution",infoHash:"2".repeat(40),url:"https://fixture.invalid/second",status:"imported"});
-    f.repo.assets.addAsset({ bookId: f.book.id, manifestationId: f.manifestation.id, kind: "single",
-      mime: media === "audio" ? "audio/mpeg" : "application/epub+zip", sourceReleaseId:second.id,
-      totalSize: 8, sequenceInManifestation: 1, files: [{ path: healthy, sourcePath:file, size: 8, start: 0, end: 7, durationMs: 1000 }] });
-    f.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: torrent.id, reason: "Bad part" }, admin.id);
-    expect((await plan()).sources.map(source => source.path)).toEqual([healthy]);
-  } finally { await f.close(); }
+test("cross-seeding a published multipart recording excludes only its defective contribution", async () => {
+  using f = recording();
+  await f.automatic();
+  for (const index of [2, 1, 0]) {
+    f.complete(index);
+    expect(f.signal(index)).toBe(1);
+    expect(await f.tick()).toBe(true);
+  }
+  expect(f.op(0).status).toBe("done");
+  const scope = { media: "audio" as const, targetId: f.book.id };
+  const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope, releaseId: 1 });
+  const sources = async () => Promise.all(f.parts.map(async part =>
+    (await crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, command, part.torrentBytes)).sources.map(source => source.path)));
+  const original = await sources();
+  expect(original.map(part => part.length)).toEqual([1, 1, 1]);
+  const torrent = f.repo.reuse.reuseTorrent({ clientId: f.client.id, nativeId: f.hashes[1]! })!;
+  const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+  f.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: torrent.id, reason: "Bad part" }, admin.id);
+  expect(await sources()).toEqual([original[0], [], original[2]]);
 });
 
 for (const media of ["audio", "ebook"] as const) test(`${media} identifies hardlinked book content as a reusable source`, async () => {
@@ -143,9 +136,8 @@ test("book scopes enforce retained media, release association, deletion fencing,
     expect(selectedCopyOffer(forSelectedCopyOffer(f.repo), f.scope, group.copies[0]!.id)).toEqual(copy);
     expect(() => selectedCopyOffer(forSelectedCopyOffer(f.repo), { ...f.scope, media: "audio" }, group.copies[0]!.id)).toThrow("another target");
     expect(() => crossSeedOffer(forCrossSeedOffer(f.repo), { ...f.command, scope: { ...f.scope, media: "audio" } })).toThrow("media type");
-    const queued = queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(f.repo), f.scope, release.id, selected.key);
-    expect(queued).toHaveLength(1);
-    expect(queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(f.repo), f.scope, release.id, selected.key)[0]!.jobId).toBe(queued[0]!.jobId);
+    expect(selectedCopies(forSelectedCopies(f.repo), f.scope, release.id, selected.key)).toEqual(group.copies);
+    expect(rememberSelectedCopies(forRememberSelectedCopies(f.repo), f.scope, release.id, selected, [copy])).toEqual(group);
     const revision = f.repo.crossSeed.contentRevision(f.scope);
     const file = f.repo.assets.getAssetFiles(f.asset.id)[0]!;
     f.repo.assets.relocateAssetFile(file.id, file.path, file.path + ".changed");

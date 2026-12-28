@@ -1,4 +1,5 @@
 import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
+import { transferSubscribers } from "./lifecycle/transfer-signals";
 import { operationSnapshot } from "./operation-schedule";
 import { isServiceStage, isServiceKind, serviceKinds, servicePolicy, type ServiceKind } from "../service-operations";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
@@ -144,29 +145,27 @@ export class OperationStore extends Operations {
   /** Completion is a hint. Running readers keep their lease and observe the
    * changed sequence when they try to park; sleepers become immediately due. */
   signalTransfers(source?: string) {
-    return this.signal("observe-transfer", source);
+    return immediateTransaction(this.db, this.guard, () => {
+      const now = this.clock();
+      let count = 0;
+      for (const [id,state] of transferSubscribers(this.db, source))
+        count += typedRun(this.db, wakeQuery(now).set({state_json: JSON.stringify(state)}).where("id","=",id)).changes;
+      return count;
+    });
   }
 
   signalPublications(source: string, prefix = false) {
-    return this.signal(verificationStage, source, prefix);
+    const query = wakeQuery(this.clock()).where("stage", "=", verificationStage)
+      .where("status", "in", ["waiting", "running"]).where(prefix
+        ? sql<string>`substr(json_extract(state_json,'$.source'),1,${source.length})`
+        : sql<string>`json_extract(state_json, '$.source')`, "=", source);
+    return immediateTransaction(this.db, this.guard, () => typedRun(this.db, query).changes);
   }
 
   hasPendingPublications(prefix: string) {
     return !!typedGet(this.db, dbSql.selectFrom("operations").select("id")
       .where("stage", "=", verificationStage).where("status", "in", live)
       .where(sql<string>`substr(json_extract(state_json,'$.source'),1,${prefix.length})`, "=", prefix).limit(1));
-  }
-
-  private signal(stage: string, source?: string, prefix = false) {
-    const now = this.clock();
-    let query = wakeQuery(now).where("stage", "=", stage).where("status", "in", ["waiting", "running"]);
-    if (stage === "observe-transfer" && source !== undefined) {
-      query = query.where(sql<boolean>`EXISTS (
-        SELECT 1 FROM json_each(state_json,'$.members') m WHERE m.value ->> '$.source'=${source})`);
-    } else if (source !== undefined) query = query.where(prefix
-      ? sql<string>`substr(json_extract(state_json,'$.source'),1,${source.length})`
-      : sql<string>`json_extract(state_json, '$.source')`, "=", source);
-    return immediateTransaction(this.db, this.guard, () => typedRun(this.db, query).changes);
   }
 
   failed(kind: string) {

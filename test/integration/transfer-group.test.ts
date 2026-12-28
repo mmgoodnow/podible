@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
-import {expect,test} from "bun:test";
+import {expect,spyOn,test} from "bun:test";
+import { join } from "node:path";
+import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import {threeVolumes,recording as fixture} from "../fixtures/three-volumes";
 
 test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
@@ -126,27 +128,87 @@ test("one dispatcher turn observes three transfers and routes completed siblings
 
 test.each(["first","later"])("a wake racing the %s group read survives restart without parking on stale progress", async when => {
   using f = fixture();
-  const {receipt:jobId} = f.queue([0,1,2]);
+  f.queue([0,1,2]);
   if (when==="later") {
     expect(await f.tick()).toBe(true);
     f.expectGroup();
-    expect(f.signal(0)).toBe(1);
-  }
-  f.client.duringRead = () => {
-    f.complete(2);
     expect(f.signal(2)).toBe(1);
-    const {kind,id} = f.op(0);
-    expect(f.repo.operations.claim(kind,{id,concurrency:4,leaseMs:30_000})).toBeNull();
-  };
+  }
+  // Capture the last member before completion. The stale response must
+  // never acknowledge the signal arriving while that response is in flight.
+  const inspect = f.client.inspect.bind(f.client);
+  let raced = false;
+  using observation = spyOn(f.client,"inspect").mockImplementation(async ref => {
+    const snapshot = structuredClone(await inspect(ref));
+    if (!raced && ref.nativeId === f.hashes[2]) {
+      raced = true;
+      const {kind,id,lease,due_ms} = f.op(0);
+      f.complete(2);
+      expect(f.signal(2)).toBe(1);
+      expect(f.signal(2)).toBe(0);
+      expect(f.op(0)).toMatchObject({lease,due_ms,status:"running"});
+      expect(f.repo.operations.claim(kind,{id,concurrency:4,leaseMs:30_000})).toBeNull();
+    }
+    return snapshot;
+  });
   expect(await f.tick()).toBe(true);
+  expect(raced).toBe(true);
   f.expectGroup();
   expect(f.op(2).due_ms).toBeLessThanOrEqual(Date.now());
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
-  f.client.duringRead = () => {};
+  f.reopen();
+  observation.mockClear();
+  expect(await f.tick()).toBe(true);
+  expect(observation.mock.calls.map(([ref])=>ref.nativeId)).toEqual([f.hashes[2]!]);
+  expect(f.signal(2)).toBe(0);
+  expect(f.op(2).status).toBe("waiting");
+  expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+  expect(f.client.adds).toEqual(f.hashes);
+});
+
+test("the completion watcher rechecks pending transfers once on startup without trusting a completion", async () => {
+  using f = fixture();
+  await f.automatic();
+  f.expectGroup();
+  const original = f.op(0);
+  // A hint with no matching bytes cannot authorize import.
+  expect(f.signal(1)).toBe(1);
+  expect(f.signal(1)).toBe(0);
+  expect(f.op(0).wake_seq).toBe(original.wake_seq + 1);
+  f.reopen();
+  using reads = spyOn(f.client,"inspect");
+  expect(await f.tick()).toBe(true);
+  expect(reads.mock.calls.map(([ref])=>ref.nativeId)).toEqual([f.hashes[1]!]);
+  expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+  expect(await f.tick()).toBe(false);
+  reads.mockClear();
+  for (const i of [0,1,2]) f.complete(i);
+  f.reopen();
+  const runtime = createOperationRuntime({db:f.db,getSettings:()=>f.settings},join(f.root,"events"));
+  await runtime.stop();
+  expect(f.repo.operations.signalTransfers()).toBe(0);
   f.reopen();
   expect(await f.tick()).toBe(true);
-  expect(f.repo.assets.findAssetByProducer(jobId,2)).not.toBeNull();
-  expect(f.job(0).status).toBe("queued");
+  expect(reads.mock.calls.map(([ref])=>ref.nativeId).sort()).toEqual([...f.hashes].sort());
+  expect(f.repo.assets.editions(f.book.id).audio!.containers).toHaveLength(3);
+  expect(f.client.adds).toEqual(f.hashes);
+  expect(f.signal(1)).toBe(0);
+  expect(f.repo.operations.signalTransfers()).toBe(0);
+});
+
+test("a queued completion cannot outlive its registered source", async () => {
+  using f = fixture();
+  await f.automatic();
+  f.complete(2);
+  expect(f.signal(2)).toBe(1);
+  f.reopen();
+  const owner = f.owner(2);
+  expect(f.db.run(`DELETE FROM lifecycle_source_pairs WHERE acquisition_id=? AND transfer_id IN
+    (SELECT id FROM lifecycle_transfers WHERE native_id=?)`,[owner,f.hashes[2]!]).changes).toBe(1);
+  using reads = spyOn(f.client,"inspect");
+  await expect(f.tick()).rejects.toThrow("Transfer signal lost its registration");
+  expect(reads).not.toHaveBeenCalled();
+  expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
 });
 
 test("withdrawal during a group read cannot start sibling imports or resume a torrent", async () => {

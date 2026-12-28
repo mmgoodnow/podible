@@ -21,7 +21,7 @@ import type { TorrentClient } from "../../src/media/torrent-client";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 
-async function fixture(options: { sealed?: boolean; published?: boolean; journal?: boolean; oldTorrents?: number; oldProofs?: number } = {}) {
+async function fixture(options: { sealed?: boolean; published?: boolean; journal?: boolean; oldTorrents?: number } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "reuse-source-inventory-")));
   const db = application(path.join(root, "app.sqlite"), options.journal ? "converted" : "fresh");
   const repo = testStores(db), settings = repo.settings.ensureSettings();
@@ -57,7 +57,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
       const current = await fs.stat(path.join(contentRoot, file.relativePath!));
       return { path: file.path, size: file.size, identity: { device: current.dev, inode: current.ino, mtimeMs: current.mtimeMs, ctimeMs: current.ctimeMs } };
     })) } };
-  if (options.published !== false) {
+  async function publish() {
     const file = plan.files[0]!;
     const stored = await finalizeCanonicalDownloadFile(contentRoot, sourceRoot, path.join(sourceRoot, file.path), file.size);
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true, source }, [{ ...stored!, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
@@ -66,6 +66,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
       verified: ["tv:" + requested.targetId + ":" + requested.episodeIds[0]]
     });
   }
+  if (options.published !== false) await publish();
   if (options.journal) {
     using journal = new Database(path.join(root,"execution.sqlite"));
     journal.exec("CREATE TABLE workflow_runs(id TEXT,workflow TEXT,input TEXT); CREATE TABLE workflow_steps(run_id TEXT,name TEXT,status TEXT,output TEXT)");
@@ -77,7 +78,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   const scope = { media: "tv" as const, targetId: requested.targetId };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope, releaseId: 1,
     policy: { minimumReuseRatio: 1, maximumExtraBytes: 0 } });
-  return { data, root, db, repo, acquisition, contentRoot, downloadRoot, sourceRoot, source, plan, torrentId, metainfo, command, requested, scope,
+  return { data, root, db, repo, publish, contentRoot, downloadRoot, sourceRoot, source, plan, torrentId, metainfo, command, requested, scope,
     inventory: async () => completedCanonicalReuseSources({ repo, scope, root: await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" }),
       downloadRoot, sizes: payloads.map(bytes => bytes.length) }),
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
@@ -100,7 +101,7 @@ test("complete canonical pack with only one published episode supplies all membe
   } finally { await f.close(); }
 });
 
-test.each(["release","transfer","hold"])("a damaged TV %s blocks both published files and direct pack reuse", async fault => {
+test.each(["release","transfer","acquisition","hold"])("a damaged TV %s blocks both published files and direct pack reuse", async fault => {
   const f = await fixture();
   try {
     expect(await f.inventory()).toHaveLength(3);
@@ -112,39 +113,20 @@ test.each(["release","transfer","hold"])("a damaged TV %s blocks both published 
   } finally { await f.close(); }
 });
 
-test("unpublished TV source proof belongs to one acquisition, transfer and execution generation", async () => {
-  const f = await fixture({ published: false });
-  try {
-    const { id } = f.acquisition;
-    const job = f.repo.jobs.acquisitionReceipt("tv:" + id);
-    const save = (source: typeof f.source) => f.repo.crossSeed.saveTvProof(id, job!, "tv:attempt:0", source);
-    expect(() => save({ ...f.source, location: { ...f.source.location, relativePath: "elsewhere" } })).toThrow("bound");
-    expect(() => f.repo.crossSeed.saveTvProof(id, job! + 1, "tv:attempt:0", f.source)).toThrow("bound");
-    save(f.source);
-    save(f.source);
-    expect(() => save({ ...f.source, title: "changed" })).toThrow("Conflicting");
-    expect(await f.inventory()).toHaveLength(3);
-    f.db.query("UPDATE operations SET generation=generation+1 WHERE receipt=?").run(job);
-    expect([...f.repo.crossSeed.sourceProofs(f.scope, f.torrentId)].some(row => row.source_json)).toBe(false);
-  } finally { await f.close(); }
-});
-
 test("a journal left beside a converted database cannot authorize reuse", async () => {
   const f = await fixture({ published: false, journal: true });
   try {
     expect(await f.inventory()).toHaveLength(0);
-    const { id } = f.acquisition;
-    f.repo.crossSeed.saveTvProof(id, f.repo.jobs.acquisitionReceipt("tv:" + id), "tv:attempt:999", f.source);
+    await f.publish();
     expect(await f.inventory()).toHaveLength(3);
   } finally { await f.close(); }
 });
 
-test("completed pre-publication pack can be found past 128 registrations", async () => {
-  const f = await fixture({ published: false, journal: true, oldTorrents: 128, oldProofs: 40 });
+test("a published pack can supply unfinalized members past 128 registrations", async () => {
+  const f = await fixture({ oldTorrents: 128 });
   try {
-    expect(f.repo.crossSeed.files(f.scope, [4, 5, 6])).toHaveLength(0);
+    expect(f.repo.crossSeed.files(f.scope, [4, 5, 6])).toHaveLength(1);
     expect([...f.repo.crossSeed.sourceDownloadPages(f.scope)].map(page => page.length)).toEqual([128, 1]);
-    f.repo.crossSeed.saveTvProof(f.acquisition.id, f.repo.jobs.acquisitionReceipt("tv:" + f.acquisition.id), "tv:attempt:999", f.source);
     expect(await f.inventory()).toHaveLength(3);
   } finally { await f.close(); }
 });

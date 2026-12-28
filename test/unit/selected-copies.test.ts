@@ -33,7 +33,10 @@ test("selection migration preserves copy references and shared source order with
     intact.run("INSERT INTO app_state VALUES (?,?,'now')", ["cross-seed:selected-copy:"+b.id,JSON.stringify(b)]);
   }
   bridge(file);
-  using db = openDatabase(file);
+  // The archived migration ends at 56. Current workers require a prepared installation.
+  expect(() => openDatabase(file)).toThrow("Unsupported lifecycle installation");
+  using db = new Database(file);
+  db.exec("PRAGMA foreign_keys = ON");
   const store = new SelectionStore(db);
   expect(store.get("tv", 1, "pack")).toEqual({ selected, review, copies: [a, c] });
   expect(store.copy(b.id)).toEqual(b);

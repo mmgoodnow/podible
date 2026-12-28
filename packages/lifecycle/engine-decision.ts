@@ -36,6 +36,12 @@ export function lastDecision(db:Database,target:string) {
   return {turn:row.id,input,state:last ? apply(before,last) : before,last};
 }
 
+// A resumed acquisition can refresh its requesters only between actions.
+// Keep the committed instruction private to this gateway.
+export function awaitingEffect(decision: Decision) {
+  return decision.effects.length > 0;
+}
+
 type Observation = {result:Receipt["result"]};
 type BoundReceipt = Extract<Event,{kind:"receipt"}>;
 type CommitResult<O,R> = (event:BoundReceipt,observation:O)=>R;

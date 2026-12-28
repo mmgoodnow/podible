@@ -2,33 +2,67 @@ import { test, expect } from "bun:test";
 import { copyFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture } from "../fixtures/pressure";
+import { assertAssemblyReplay } from "../architecture/lifecycle-assembly-replay";
 import { scenario } from "../architecture/lifecycle-library";
-import { calls, presentFeed, type Offering } from "../architecture/lifecycle-client";
+import { calls, completeTransfer, presentFeed, sourceRow, type Offering } from "../architecture/lifecycle-client";
 
 const title = "A Work S01E01-E02 1080p";
 const pair: Offering = { media: "tv", title, path: title + ".mkv", file: "video.mkv" };
 const season = { tmdbId: 70, seasonNumbers: [1] };
 
-test("a shared request survives an empty search and withdrawal, then resumes from RSS after restart", async () => {
+for (const [name, missing] of [
+  ["a shared request survives an empty search and withdrawal, then resumes from RSS after restart", false],
+  ["after partial withdrawal a shared RSS release hands off only the missing episode", true],
+] as const) test(name, async () => {
   await using f = await fixture();
   const app = await scenario(f, "shared-retry");
+  if (!missing) {
+    const entry = app.tv.entry();
+    entry.episodes = entry.episodes.filter(e => e.key !== "tvdb:7003");
+    app.tv.setEntry(entry);
+  }
   await app.present([{ ...pair, visible: false }]);
   const { request: first } = await app.rpc("tv.request", season);
   const { request: second } = await app.rpc("tv.request", season, 1);
   await app.run();
   expect(app.active()).toEqual([]);
-  const searches = app.count("search");
-  expect(searches).toBeGreaterThan(0);
+  expect(app.count("search")).toBe(1);
   await app.rpc("tv.withdraw", { requestId: first.requestId });
-  await app.present([{ ...pair, visible: false }]);
   await presentFeed(f.root, "tv", [pair]);
   await app.rpc("indexerFeeds.sync", {});
   await app.run();
-  expect(app.count("search")).toBe(searches);
+  const searches = calls(f.root).filter(c => c.kind === "search" || c.kind === "accepted").map(c => c.kind);
+  expect(searches).toEqual(missing ? ["search","accepted","search"] : ["search","accepted"]);
+  const scopes = app.sql(`SELECT facts->>'$.catalog.items' FROM lifecycle_engine_events
+    WHERE acquisition_id IS NOT NULL AND turn=0 ORDER BY id`).map(([value]) =>
+      (JSON.parse(String(value)) as {subject:string}[]).map(item=>item.subject));
+  expect(scopes).toEqual(missing ? [["tvdb:7001","tvdb:7002","tvdb:7003"],["tvdb:7003"]] : [["tvdb:7001","tvdb:7002"]]);
   expect(app.count("accepted")).toBe(1);
   expect(app.active()).toHaveLength(2);
   expect((await app.rpc("tv.myRequest", { requestId: second.requestId }, 1)).request.availableEpisodes).toBe(2);
-  expect(app.notices()).toBe(1);
+  const audience = app.sql("SELECT user_id FROM lifecycle_requests WHERE withdrawn_at IS NULL");
+  expect(audience).toHaveLength(1);
+  expect(audience[0]![0]).not.toBe(f.user.id);
+  expect(app.sql(`SELECT value_json->>'$.userId' FROM app_state
+    WHERE key LIKE 'notifications:delivery:v1:pending:%'`)).toEqual(audience);
+  const replay = await assertAssemblyReplay(f.db);
+  expect(replay.journals[0]).toMatchObject({ phase:"satisfied", delivered:1, adds:1 });
+}, 30_000);
+
+test("withdrawing the last viewer from a parked search prevents RSS downloads and notices", async () => {
+  await using f = await fixture();
+  const app = await scenario(f, "no-viewers");
+  await app.present([{ ...pair, visible: false }]);
+  const { request } = await app.rpc("tv.request", season);
+  await app.run();
+  await app.rpc("tv.withdraw", { requestId: request.requestId });
+  await presentFeed(f.root, "tv", [pair]);
+  await app.rpc("indexerFeeds.sync", {});
+  await app.run();
+  expect(app.count("search")).toBe(1);
+  expect(app.count("accepted")).toBe(0);
+  expect(app.active()).toEqual([]);
+  expect(app.notices()).toBe(0);
 }, 30_000);
 
 test("a double episode interrupted after destination verification is published once across restart", async () => {
@@ -74,3 +108,35 @@ test("a partially visible pack waits for the missing destination proof without a
   expect(app.count("accepted")).toBe(1);
   expect(app.notices()).toBe(1);
 }, 30_000);
+
+test("completion after partial withdrawal publishes for the remaining viewer without another add", async () => {
+  await using f = await fixture();
+  const app = await scenario(f, "shared-completion");
+  const entry = app.tv.entry();
+  entry.episodes = entry.episodes.filter(e => e.key !== "tvdb:7003");
+  app.tv.setEntry(entry);
+  await app.present([{...pair, incomplete:true}]);
+  const {request:first} = await app.rpc("tv.request",season);
+  const {request:second} = await app.rpc("tv.request",season,1);
+  await app.run();
+  expect(app.count("accepted")).toBe(1);
+  expect(app.active()).toEqual([]);
+  expect(app.notices()).toBe(0);
+  await app.rpc("tv.withdraw",{requestId:first.requestId});
+  await completeTransfer(f.root,pair);
+  const hash = sourceRow(f.root,pair).infoHash!;
+  expect(f.repo.operations.signalTransfers("torrent:"+hash)).toBe(1);
+  await app.run();
+  expect(app.sql("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.signal'='transfer'")).toEqual([[1]]);
+  expect(app.count("accepted")).toBe(1);
+  expect(app.count("search")).toBe(1);
+  expect(app.active()).toHaveLength(2);
+  expect((await app.rpc("tv.myRequest",{requestId:second.requestId},1)).request.availableEpisodes).toBe(2);
+  const audience = app.sql("SELECT user_id FROM lifecycle_requests WHERE withdrawn_at IS NULL");
+  expect(audience).toHaveLength(1);
+  expect(audience[0]![0]).not.toBe(f.user.id);
+  expect(app.sql(`SELECT value_json->>'$.userId' FROM app_state
+    WHERE key LIKE 'notifications:delivery:v1:pending:%'`)).toEqual(audience);
+  const replay = await assertAssemblyReplay(f.db);
+  expect(replay.journals[0]).toMatchObject({phase:"satisfied",delivered:1,adds:1});
+},30_000);

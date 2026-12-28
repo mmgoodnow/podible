@@ -17,6 +17,10 @@ export type Execution = {
   interrupt?(wake:Wake):Promise<boolean>;
   finish():Terminal;
 };
+type TransferPolls = {
+  next(wakes: readonly Wake[]): Wake | undefined;
+  consume(wake: Wake): void;
+};
 type Decide = (state:Facts,input:Input,project:Execution["project"])=>Decision;
 
 // A client or publication write must remain fenced until its receipt has
@@ -38,7 +42,7 @@ function receiptBoundary(action:Action):"read"|"publication"|"atomic" {
 // once per attempt. Recovered adds with an unknown result are reconciled
 // by the reducer before the host can issue any further client mutation.
 export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:Decide,
-  yieldToReady:()=>boolean):Promise<Terminal | {to:"yielded"}> {
+  yieldToReady:()=>boolean, signals?:TransferPolls):Promise<Terminal | {to:"yielded"}> {
   function project({state,input}:Frame) {
     work.check();
     decide(state,input,work.project);
@@ -72,8 +76,19 @@ export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:De
       const wake=state.wakes.reduce<Wake|undefined>((first,w)=>!first || w.at<first.at ? w : first,undefined);
       if (!wake) return work.finish();
       if (await work.interrupt?.(wake)) continue;
+      const signal=signals?.next(state.wakes);
+      if (signal && signals) {
+        turn.transaction(()=>{
+          signals.consume(signal);
+          work.append({kind:"due",wake:signal,signal:"transfer"});
+        });
+        continue;
+      }
       const deadline=Date.parse(wake.at);
-      if (deadline>Date.now()) return {to:"waiting",stage:"run",deadline,state:{turn:index,wake:wake.why}};
+      if (deadline>Date.now()) {
+        const polls=state.wakes.filter(w=>w.why==="transfer-poll").map(w=>w.subject);
+        return {to:"waiting",stage:"run",deadline,state:{turn:index,wake:wake.why,...(polls.length && {polls})}};
+      }
       turn.transaction(()=>work.append({kind:"due",wake}));
       continue;
     }

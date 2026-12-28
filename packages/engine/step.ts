@@ -194,8 +194,14 @@ export function step(state: Facts, input: Input): Decision {
       return finish();
     }
   } else {
-    if (event.kind === "due" && (!s.wakes.some(w => w.id === event.wake.id && w.at === event.wake.at) ||
-        event.wake.at > input.at)) return finish();
+    if (event.kind === "due") {
+      const wake = s.wakes.find(w => w.id === event.wake.id);
+      if (!wake || wake.at !== event.wake.at || wake.why !== event.wake.why || wake.subject !== event.wake.subject)
+        return finish();
+      // The daemon can advance only the matching poll. Its notification is
+      // not evidence of progress, readiness, or an elapsed timeout.
+      if (event.signal ? wake.why !== "transfer-poll" : wake.at > input.at) return finish();
+    }
     record(observation(event));
     if (event.kind === "arrived") return finish({ kind: "lookup", page: event.page.id });
     if (event.kind === "view-observed") {

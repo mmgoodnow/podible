@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SelectionStore } from "@podible/lifecycle/selections";
 import { openDatabase } from "../../src/db";
-import { historicalDatabase, bridge } from "../fixtures/application";
+import { historicalDatabase, bridge, previousInstallation } from "../fixtures/application";
 
 const scope = {media:"movie",targetId:16};
 const selected = {key:"first",provider:"indexer",infoHash:null};
@@ -44,7 +44,9 @@ test("38 selections migrate via 56 with their original identities and source ord
       }
     }
     bridge(file);
-    using upgraded = openDatabase(file);
+    // The archived migration ends at 56. Current workers require a prepared installation.
+    expect(() => openDatabase(file)).toThrow("Unsupported lifecycle installation");
+    using upgraded = new Database(file, { readonly: true });
     const migrated = new SelectionStore(upgraded);
     expect(migrated.get(scope.media,47,selected.key)).toEqual(group);
     expect(migrated.keys("audio",51)).toEqual(keys);
@@ -55,4 +57,29 @@ test("38 selections migrate via 56 with their original identities and source ord
     expect(upgraded.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[56]]);
     expect(upgraded.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
+test("the 61 to 62 worker upgrade preserves saved alternatives and their source order", () => {
+  const root = mkdtempSync(join(tmpdir(), "selection-upgrade-"));
+  const file = join(root, "previous.sqlite");
+  try {
+    previousInstallation(file);
+    const saved = (() => {
+      using prior = new Database(file);
+      expect(prior.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[61]]);
+      prior.exec("PRAGMA foreign_keys = ON");
+      const store = new SelectionStore(prior);
+      const first = store.remember(scope, 47, selected, alternatives, review);
+      const later = store.remember(scope, 48, selected, [{ ...selected, key: "another" }]);
+      return { first, later };
+    })();
+    using upgraded = openDatabase(file);
+    expect(upgraded.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[62]]);
+    const store = new SelectionStore(upgraded);
+    expect(store.get(scope.media, 47, selected.key)).toEqual(saved.first);
+    expect(store.get(scope.media, 48, selected.key)).toEqual(saved.later);
+    expect(store.forSource(scope, 49, selected.key)).toEqual([...saved.first.copies, ...saved.later.copies]);
+    expect(store.forSource(scope, 48, selected.key)).toEqual([...saved.later.copies, ...saved.first.copies]);
+    expect(upgraded.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

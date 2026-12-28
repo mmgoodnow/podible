@@ -2,7 +2,7 @@ import { familyIdentity } from "@podible/application/formats";
 import { underPressure } from "@podible/engine/retention";
 import { workerRegistrations } from "../../runtime/family-host";
 import { lifecycleIdentities } from "../../runtime/lifecycle-catalog";
-import { lifecycleOperations } from "../../runtime/persistence/lifecycle-operations";
+import { lifecycleOperations, transferPolls } from "../../runtime/persistence/lifecycle-operations";
 import type { WorkerOptions, WorkerStartup } from "../invoker";
 import type { LifecycleAdmission } from "../operation-admission";
 import { reuseStore } from "../../runtime/persistence/engine-reuse";
@@ -65,10 +65,12 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
         movie: host.movieServices?.library, tv: host.tvServices?.library,
         probe: work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
       }, work, lifecycleReaders);
+    const polls = work.kind==="acquisition" ? transferPolls(db,admitted.claim) : undefined;
     const next = await driveLifecycle(turn, session, (state, input, project) => decide(db, state, input, project), () => {
       check();
       return admitted.yieldToReady();
-    });
+    }, polls);
+    if (next.to === "waiting" && polls) return () => polls.park(next);
     if (next.to !== "done" && next.to !== "handoff") return next;
     return () => {
       if (work.kind === "acquisition") queue.finish(work.id, next.to === "handoff");

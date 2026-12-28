@@ -1,6 +1,7 @@
 import { apply } from "@podible/engine/step";
 import type { Admission, Decision, Defect, Demand, Event, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
+import { awaitingEffect } from "@podible/lifecycle/engine-decision";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import type { ReleaseOffer } from "../../media/release-offer";
 import type { File, Inspection, SequenceExtent } from "@podible/engine/values/engine";
@@ -19,6 +20,25 @@ export type Discovery = {
   offers:ReleaseOffer[]; listings:Listing[]; admissions:Admission[]; devices:Resource[];
   inboxIds?:number[];
 };
+// Only a parked writer can accept a new audience. Each item must retain a
+// live, unchanged claimant. New claimants cannot change the chosen release.
+export function requestChange(session: Pick<Session,"state"|"last">, demands: Demand[]) {
+  const previous = session.state.demands;
+  if (JSON.stringify(previous) === JSON.stringify(demands)) return;
+  const byId = new Map(previous.map(d => [d.id, d]));
+  const grant = (d: Demand) => JSON.stringify([d.item, d.purpose, d.pin]);
+  const retained = new Set<string>();
+  for (const demand of demands) {
+    const before = byId.get(demand.id);
+    if (before && JSON.stringify(before) !== JSON.stringify(demand)) throw Error("Request changed before effect");
+    if (before && demand.state === "wanted") retained.add(grant(demand));
+  }
+  if (!session.last || awaitingEffect(session.last) || !session.state.wakes.length ||
+      [...previous, ...demands].some(d => d.state !== "wanted" || !retained.has(grant(d))))
+    throw Error("Request changed before effect");
+  return { demands };
+}
+
 type Row = ReturnType<ReturnType<typeof journal>["read"]>[number];
 function initial(id:string, setup:Setup):Slice {
   const {catalog,demands,policy,fields} = setup;
@@ -49,14 +69,20 @@ export function restore(id:string, rows:Row[], prior?:Session): Session {
   let state = prior?.state ?? initial(id,setup);
   let discovery:Discovery = prior?.discovery ?? {offers:[],listings:[],admissions:[],devices:[]};
   const descriptors = prior?.descriptors ?? new Map<string,Uint8Array>();
-  let last:Decision|undefined;
+  let last = prior?.last;
   for (const [index,row] of rows.entries()) {
     const turn=start+index;
     if (row.turn!==turn || (!row.decision && index!==rows.length-1)) throw Error("Incomplete engine journal");
     const event:Event = JSON.parse(row.event);
     const result = event.kind === "receipt" ? event.receipt.result : undefined;
+    const facts = turn > 0 && row.facts ? JSON.parse(row.facts) : undefined;
+    if (facts?.demands) {
+      if (event.kind !== "batch" && event.kind !== "due") throw Error("Invalid request observation");
+      const change = requestChange({ state, last }, facts.demands);
+      if (change) state = { ...state, ...change };
+    }
     if (event.kind==="batch" || result?.kind==="discovery" || (result?.kind==="transfer" && row.facts)) {
-      const incoming:Discovery | undefined = turn === 0 ? setup.feed : JSON.parse(row.facts!);
+      const incoming:Discovery | undefined = turn === 0 ? setup.feed : facts;
       if (!incoming) throw Error("Missing discovery observation");
       // A retry or feed might supply only the missing pieces. Retain the
       // original descriptors and references for every earlier contribution.

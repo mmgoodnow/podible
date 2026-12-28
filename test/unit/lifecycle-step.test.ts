@@ -117,6 +117,22 @@ test("reviewed backups can hand off only the unspent budget, never repeat the se
   expect(stopped.intents.filter(i => i.action.kind === "search")).toHaveLength(1);
 });
 
+test("a completion hint advances only its exact pending transfer poll", () => {
+  const added = reply(declared(), files("declared"), "add");
+  const pending = reply(added, {kind:"transfer",value:receiving});
+  const wake = pending.wakes[0]!;
+  expect(wake.at > at).toBe(true);
+  expect(next(pending,{kind:"due",wake})).toEqual(pending);
+  expect(next(pending,{kind:"due",wake:{...wake,subject:"other"},signal:"transfer"})).toEqual(pending);
+  const retry = {...wake,why:"retry" as const};
+  const deferred = {...pending,wakes:[retry]};
+  expect(next(deferred,{kind:"due",wake:retry,signal:"transfer"})).toEqual(deferred);
+  const observing = next(pending,{kind:"due",wake,signal:"transfer"},"observe-transfer");
+  expect(observing.transfers).toEqual(pending.transfers);
+  expect(observing.wakes).toEqual([]);
+  expect(next(observing,{kind:"due",wake,signal:"transfer"})).toEqual(observing);
+});
+
 test("an unknown add survives restart and reconciles once before poll, verification, batch activation and notification", () => {
   const added = reply(declared(), files("declared"), "add");
   const restarted = JSON.parse(JSON.stringify(added)) as Slice;

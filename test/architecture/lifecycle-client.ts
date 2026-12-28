@@ -56,7 +56,7 @@ export function calls(root:string):{pid:number,kind:string,subject:string,clockM
   return existsSync(file)?readFileSync(file,"utf8").trim().split("\n").map(x=>JSON.parse(x)):[];
 }
 
-function release(root:string, candidate:Offering) {
+export function release(root:string, candidate:Offering) {
   const members=candidate.members?.map(member=>readFileSync(join(root,member.file)));
   const data=members ? Buffer.concat(members) : readFileSync(join(root,candidate.file));
   const pieces=[];
@@ -125,7 +125,7 @@ export function feedSource(root:string):Pick<DiscoveryProviders,"indexerFeedMedi
 
 // Independent, restart-persistent client. A duplicate add is recorded even if
 // it would return the same reference. No application database is accessible.
-export function external(root:string, mode:string) {
+export function external(root:string, mode:string, connect?:(client:ReturnType<typeof managed.managedClient>)=>ReturnType<typeof managed.managedClient>) {
   const partial=new Set<string>();
   const sets:Record<IndexerMedia,SearchResult<IndexerMedia>[]>={audio:[],ebook:[],movie:[],tv:[]};
   const releases=new Map<string,{meta:Buffer;data:Buffer;members?:Buffer[]}>();
@@ -297,7 +297,8 @@ export function external(root:string, mode:string) {
       },
       async resume() {throw Error("Unexpected resume")}
     };
-    return client as ReturnType<typeof managed.managedClient>;
+    const connection = client as ReturnType<typeof managed.managedClient>;
+    return connect ? connect(connection) : connection;
   });
   return {[Symbol.dispose]() {
     managedClient.mockRestore();

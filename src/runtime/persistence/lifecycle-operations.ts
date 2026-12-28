@@ -1,3 +1,7 @@
+import type { Claim, Transition } from "@podible/operations/store";
+import type { Wake } from "@podible/engine/values/engine";
+import { ownsTransfer, transferSignals } from "../../db/lifecycle/transfer-signals";
+import { operations } from "./operations";
 import type { Database } from "bun:sqlite";
 import type { FamilyIdentity } from "@podible/application/formats";
 import type { IndependentWork } from "../../db/operations";
@@ -67,6 +71,33 @@ export function lifecycleOperations(db: Database, familyIdentities: readonly Fam
     finish(id: string, handoff: boolean) {
       attempts.finish(id, new Date().toISOString());
       if (handoff) projectContinuation(db, { familyIdentities }, id);
+    },
+  };
+}
+
+// Only hints present on admission belong to this turn. A completion that
+// races an inspection must survive the stale read and the next park.
+export function transferPolls(db: Database, claim: Claim) {
+  const ops = operations(db);
+  const incoming = new Set(transferSignals(claim.state_json));
+  return {
+    next(wakes: readonly Wake[]) {
+      return wakes.find(w => w.why === "transfer-poll" && incoming.has(w.subject));
+    },
+    consume(wake: Wake) {
+      if (!db.inTransaction || !incoming.delete(wake.subject) || !ownsTransfer(db,claim,wake.subject))
+        throw Error("Transfer signal lost its registration");
+      const raw = ops.get(claim.id)!.state_json;
+      const pending = transferSignals(raw);
+      if (!pending.includes(wake.subject)) throw Error("Changed transfer signal");
+      ops.checkpoint(claim,{...JSON.parse(raw!),transferSignals:pending.filter(id => id!==wake.subject)});
+    },
+    park(step: Extract<Transition,{to:"waiting"}>) {
+      const state = step.state;
+      if (!state || typeof state!=="object" || Array.isArray(state) || !Array.isArray(state.polls)) return step;
+      const polls = new Set(state.polls);
+      const pending = transferSignals(ops.get(claim.id)!.state_json).filter(id=>polls.has(id));
+      return pending.length ? {...step,state:{...state,transferSignals:pending}} : step;
     },
   };
 }

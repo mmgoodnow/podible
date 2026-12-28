@@ -48,6 +48,9 @@
     "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
     "remaining": "",
     "checks": [
+      "integration/shared-release.test.ts#completion after partial withdrawal publishes for the remaining viewer without another add",
+      "integration/shared-release.test.ts#a shared request survives an empty search and withdrawal, then resumes from RSS after restart",
+      "integration/shared-release.test.ts#withdrawing the last viewer from a parked search prevents RSS downloads and notices",
       "unit/registered-admission.test.ts#withdrawal keeps shared demand and revokes a stale worker lease with the last claim",
       "integration/shared-demand-books.test.ts#last withdrawal stops discovery without losing the book, even across offline conversion",
       "integration/shared-demand-books.test.ts#last withdrawal closes only the requesting acquisition and leaves the running transfer alone",
@@ -234,6 +237,7 @@
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
     "remaining": "Exercise concurrent optional enrichment through the running worker, repeat discovery across local files and rescans, and verify latency under sustained load.",
     "checks": [
+      "integration/shared-release.test.ts#after partial withdrawal a shared RSS release hands off only the missing episode",
       "integration/album-lifecycle.test.ts#registered recent offers publish missing demand after an empty search without rediscovery",
       "integration/album-lifecycle.test.ts#registered recent retry follows the surviving shared item after requester withdrawal and restart",
       "architecture/lifecycle-scheduler.test.ts#An RSS episode starts between movie effects and the interrupted movie resumes from its saved search",
@@ -430,6 +434,7 @@
     "requirement": "Before starting a download or replacing a copy, check that the request, manual selection and current best copy haven’t changed since the search or review began. If two upgrades finish together, compare the second with the new winner.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-feed.test.ts#a parked request accepts an additional viewer on a retry but never a changed grant",
       "unit/reservation-admission.test.ts#the reducer distinguishes available, future, unsettled and replaceable items before reserving",
       "unit/lifecycle-consider.test.ts#An empty scope cannot claim a release and irrelevant retained rows cannot suppress a due search",
       "unit/lifecycle-feed-commit.test.ts#a discovery receipt authorizes only the recorded change once within its synchronous transaction",
@@ -451,6 +456,7 @@
     "requirement": "A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.",
     "remaining": "",
     "checks": [
+      "integration/book-cross-seed.test.ts#cross-seeding a published multipart recording excludes only its defective contribution",
       "architecture/lifecycle-book-imports.test.ts#A wrong-file report requires the caller's live demand and repairs an equal-quality copy",
       "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
       "integration/book-quality.test.ts#defective stored contributions cannot return through retry or fallback",
@@ -509,6 +515,12 @@
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
     "remaining": "",
     "checks": [
+      "integration/shared-release.test.ts#completion after partial withdrawal publishes for the remaining viewer without another add",
+      "integration/transfer-group.test.ts#a wake racing the first group read survives restart without parking on stale progress",
+      "integration/transfer-group.test.ts#a wake racing the later group read survives restart without parking on stale progress",
+      "integration/transfer-group.test.ts#the completion watcher rechecks pending transfers once on startup without trusting a completion",
+      "integration/transfer-group.test.ts#a queued completion cannot outlive its registered source",
+      "unit/lifecycle-step.test.ts#a completion hint advances only its exact pending transfer poll",
       "integration/album-lifecycle.test.ts#every part can wake the same writer during its first read, with no second snapshot",
       "integration/album-lifecycle.test.ts#a complete but checking transfer waits; storage failure retains the choice",
       "architecture/lifecycle-book-imports.test.ts#Reconciliation reports ownerless downloads and wakes the right acquisition without inventing one",
@@ -541,6 +553,7 @@
     "requirement": "When the internet is down, disk is full or an indexer asks us to wait, resume when conditions improve. Don’t mark the release bad or use up retries. If one torrent stops progressing while the connection works, try another eligible release if available. Keep the only viable download alive.",
     "remaining": "",
     "checks": [
+      "integration/registered-seeds.test.ts#a persisted reuse request waits for its own storage root without fetching or adding",
       "integration/tv-acquisition.test.ts#a stalled pack stays live when one episode has no other source",
       "integration/tv-acquisition.test.ts#exhausted stalled packs hand off once to smaller missing-only searches",
       "unit/transfer-observation.test.ts#sibling progress cannot renew a stalled member or authorize a partial restart",
@@ -558,6 +571,8 @@
     "requirement": "Before controlling a torrent, check that Podible manages it and what else relies on it. Don’t pause a season pack to fix one episode while another viewer still needs the rest. If the torrent or its file links can’t be identified, leave it running and flag it for review.",
     "remaining": "",
     "checks": [
+      "integration/registered-seeds.test.ts#a replacement client cannot claim a lost seed add before its original client returns",
+      "integration/transfer-group.test.ts#a queued completion cannot outlive its registered source",
       "integration/transfer-manager.test.ts#a stale lease cannot resume a transfer after the client accepts it",
       "integration/transfer-evidence.test.ts#reconciling a lost add refuses storage without resuming or accepting it",
       "integration/transfer-evidence.test.ts#reconciling a lost add refuses completed-storage without resuming or accepting it",
@@ -695,6 +710,7 @@
     "requirement": "Cross-seeding means using files we already have to seed another torrent without changing the edition people see. Find matches from saved search results, RSS or rescans. Add each matching torrent to the client only once.",
     "remaining": "",
     "checks": [
+      "integration/operation-scheduling.test.ts#a saved alternative survives a dispatcher outage and resumes exactly once",
       "architecture/lifecycle-cross-seeding.test.ts#A crash while recording either add preserves the grant and reconciles exactly once",
       "unit/engine-reuse.test.ts#saved alternatives use active item evidence, prefer the closest sizes and bound inspections per source",
       "architecture/lifecycle-cross-seeding.test.ts#the shared driver fences both acquisition and reuse after commit and before dispatch",
@@ -739,6 +755,8 @@
     "requirement": "Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.",
     "remaining": "",
     "checks": [
+      "integration/cross-seed.test.ts#a client-initiated bulk check is paused rather than allowed to scan the shared source",
+      "integration/cross-seed.test.ts#retry after cleanup resumes the live record instead of trusting a cached start or completion",
       "unit/engine-reuse.test.ts#partial layouts require isolated writes and a hard cap covering the union of touched pieces",
       "unit/engine-reuse.test.ts#stale, blocked, duplicate and ambiguous reuse cannot authorize a new transfer or a download fallback",
       "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
@@ -756,6 +774,8 @@
     "requirement": "Keep track of every torrent Transmission accepts, even if Podible crashes before saving the reply. If a source is later confirmed wrong or corrupt, stop relying on that source and account for affected torrents. Don’t kick off a full disk check.",
     "remaining": "",
     "checks": [
+      "integration/registered-seeds.test.ts#a replacement client cannot claim a lost seed add before its original client returns",
+      "integration/book-cross-seed.test.ts#cross-seeding a published multipart recording excludes only its defective contribution",
       "unit/engine-reuse.test.ts#a lost optimistic add response reconciles once and confirms only the original registration and bindings",
       "architecture/lifecycle-cross-seeding.test.ts#A saved movie alternative survives a lost registration reply without another search, add or publication",
       "architecture/lifecycle-cross-seeding.test.ts#the shared driver fences both acquisition and reuse after commit and before dispatch",
@@ -898,6 +918,9 @@
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
     "remaining": "",
     "checks": [
+      "integration/operation-scheduling.test.ts#worker startup rejects an unconverted selected-copy dispatch before executing any work",
+      "integration/selection-upgrade.test.ts#the 61 to 62 worker upgrade preserves saved alternatives and their source order",
+      "integration/operation-scheduling.test.ts#a saved alternative survives a dispatcher outage and resumes exactly once",
       "integration/lifecycle-startup.test.ts#an unbound legacy add is rejected without changing its checkpoint",
       "architecture/direct-operations.test.ts#a scheduled service carries its own input and runs under that same operation's lease",
       "unit/admission-command.test.ts#a failed receipt rolls back reservations, scheduler records and request membership",
@@ -922,6 +945,9 @@
     "requirement": "Limit how many jobs run at once, how long they can go without progress and how often they retry. A job waiting for Plex shouldn’t hold up unrelated requests. A timeout doesn’t mean the old job stopped. Before another job takes over, prevent the old one from making further changes and check what it already did.",
     "remaining": "",
     "checks": [
+      "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: cooldown",
+      "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: hold then cooldown",
+      "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: 401 after cooldown",
       "architecture/direct-operations.test.ts#an exclusive service blocks the separate sampling clock even with a different in-memory lock set",
       "architecture/direct-operations.test.ts#service retries consume the operation's own attempt limit",
       "architecture/direct-operations.test.ts#a cancelled service cannot commit a late result or retry under the revoked lease",
@@ -957,6 +983,8 @@
     "requirement": "Activity, the release feed and diagnostics should tell the same story: which item a release was for and why Podible used it, skipped it or decided to wait. Count one season pack once in the metrics, not once per episode. Show how long jobs have waited and which are stuck. Keep credentials and other people’s private data out of these views.",
     "remaining": "",
     "checks": [
+      "integration/cross-seed.test.ts#detached Activity explains a failed reuse step and clears it on retry: http",
+      "integration/cross-seed.test.ts#detached Activity explains a failed reuse step and clears it on retry: network",
       "unit/admin-web.test.ts#Activity follows the same selected transfer as the movie page, never an earlier attempt",
       "unit/admin-web.test.ts#a mismatched operation cannot claim a movie or its live download in Activity",
       "integration/decision-history.test.ts#historical pack rows coalesce and malformed evidence never becomes a label",

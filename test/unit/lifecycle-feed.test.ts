@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { apply, step } from "@podible/engine/step";
 import type { Decision, Event, Intent, Receipt, Slice } from "@podible/engine/values/engine";
 import { execute, feedObservation } from "../../src/worker/lifecycle/effects";
-import { restore, type Discovery } from "../../src/worker/lifecycle/session";
+import { requestChange, restore, type Discovery } from "../../src/worker/lifecycle/session";
 import { at, later, model, setup, offer, boundary, journal } from "../fixtures/lifecycle-feed";
 
 test("a feed batch reaches a verified add at the receipt timestamp while search and optional assistance remain open",async()=>{
@@ -164,4 +164,30 @@ test("unknown announced size permits a file list while actual capacity still gat
   expect(decision.wakes[0]!.why).toBe("retry");
   expect(j.session().state.fileLists[0]!.members[0].bytes).toBe(3);
   expect(j.session().state.intents.some(i=>i.action.kind==="add")).toBe(false);
+});
+
+test("a parked request accepts an additional viewer on a retry but never a changed grant", () => {
+  const j = journal();
+  const first = setup.demands[0]!;
+  const second = {...first, id:"second", actor:"second"};
+  j.append({kind:"requested", demand:first}, setup);
+  const search = j.decide().effects[0]!;
+  if (search.action.kind !== "search") throw Error("Expected initial search");
+  expect(() => requestChange(j.session(), [first, second])).toThrow("Request changed before effect");
+  const {endpoint, query, items} = search.action;
+  j.append({kind:"receipt", receipt:{intent:search.id, at, result:{
+    kind:"discovery", search:{endpoint,query,items,status:"empty"}, batches:[],
+  }}}, {offers:[],listings:[],admissions:[],devices:[]});
+  const wake = j.decide().wakes[0]!;
+  const parked = j.session();
+  for (const changed of [
+    [], [second], [{...first, generation:2}], [{...first, actor:"substitute"}],
+    [first, {...second,item:"other"}], [first, {...second,pin:{kind:"release",id:"pinned"} as const}],
+  ]) expect(() => requestChange(parked,changed)).toThrow("Request changed before effect");
+  const update = requestChange(parked, [first, second]);
+  j.append({kind:"due", wake}, update, undefined, wake.at);
+  expect(j.decide().effects[0]!.action.kind).toBe("search");
+  const resumed = restore("1:0", j.entries.slice(-1), parked);
+  expect(resumed.state.demands).toEqual([first, second]);
+  expect(resumed.state).toEqual(j.session().state);
 });

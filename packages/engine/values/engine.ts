@@ -266,7 +266,7 @@ export type Event =
   | { kind: "transfer-changed", transfer: Transfer }
   | { kind: "defect", defect: Defect }
   | { kind: "receipt", receipt: Receipt }
-  | { kind: "due", wake: Wake }
+  | { kind: "due", wake: Wake, signal?: "transfer" }
 export type Reason =
   | "satisfied" | "joined" | "reserved"
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"

@@ -5,12 +5,12 @@ import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
 import { execute, feedObservation, requireValue } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
-import type { Defect, Demand, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import type { Defect, Demand, Event, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { SequenceExtent } from "@podible/engine/values/engine";
 
-import { restore, some, type FeedOffer, type Session, type Setup } from "./session";
+import { requestChange, restore, some, type FeedOffer, type Session, type Setup } from "./session";
 
 export type Media = {
   format: string;
@@ -86,7 +86,8 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     defects.some(d => d.source?.release === key || d.source?.identity === identity);
   const saved=store.read();
   const minimumFree=settings.retention.minimumFreeBytes;
-  let prior=saved.length ? restore(id,saved) : undefined;
+  const prior=saved.length ? restore(id,saved) : undefined;
+  const audience=prior && requestChange(prior,media.demands);
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
@@ -130,8 +131,18 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
           JSON.stringify(latest.files ?? [])!==JSON.stringify(setup.files ?? []) ||
           JSON.stringify(latest.extents ?? [])!==JSON.stringify(setup.extents ?? []))) ||
         JSON.stringify(latest.defects ?? [])!==JSON.stringify(defects) ||
-        JSON.stringify(latest.demands)!==JSON.stringify(setup.demands))
+        JSON.stringify(latest.demands)!==JSON.stringify(media.demands))
       throw Error("Request changed before effect");
+  }
+  // Record the changed audience with the observation that wakes the
+  // acquisition. Replaying that turn needs neither a live query nor a search.
+  function append(event: Event, facts?: object, metainfo?: Uint8Array) {
+    if (audience && session.turn===prior?.turn) {
+      if (event.kind!=="batch" && event.kind!=="due") throw Error("Request changed before effect");
+      check();
+      facts={...facts,...audience};
+    }
+    store.append(session.turn+1,event,facts,metainfo);
   }
   return {
     check,
@@ -165,7 +176,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         check();
         media.notify(event.receipt.result.notice);
       }
-      store.append(session.turn+1,event,observation?.facts,observation?.metainfo);
+      append(event,observation?.facts,observation?.metainfo);
     },
     async observe(action) {
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
@@ -182,7 +193,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       turn.transaction(()=>{
         check();
         const reading=cached(batch.event.input.key);
-        store.append(session.turn+1,{...batch.event,...(reading && {reading})},batch.facts);
+        append({...batch.event,...(reading && {reading})},batch.facts);
       });
       return true;
     },

@@ -1,17 +1,16 @@
 import { historicalSeed } from "../fixtures/historical-reuse";
-import { forCancelCrossSeedBackfill, forCrossSeedBackfillStatus, forMovieAdmission, forQueueCrossSeed, forStartCrossSeedBackfill } from "../fixtures/inputs";
+import { forBookAdmission, forCancelCrossSeedBackfill, forCrossSeedBackfillStatus, forMovieAdmission, forQueueCrossSeed, forStartCrossSeedBackfill } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import { fixture as libraryFixture } from "../fixtures/pressure";
+import { scenario } from "../architecture/lifecycle-library";
+import { presentFeed, sourceRow, type Offering } from "../architecture/lifecycle-client";
+import { admitBookFormats } from "../../src/library/service";
 import { key, targetKey } from "../../src/media/backfill-progress";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { openDatabase } from "../../src/db";
-import { testStores } from "../fixtures/stores";
-import { testWorker, type WorkerHost } from "../fixtures/native-worker";
+import { testWorker } from "../fixtures/native-worker";
 import { startCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill, type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
 import type { IndexerGateway, IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
 import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/application/providers";
@@ -19,20 +18,38 @@ import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { discoveryTick } from "../fixtures/feed-worker";
-import { feedIdentity } from "../../src/media/release-inbox";
+import { film, seedLibrary } from "../fixtures/seed-library";
 
 const source = { name: "Fixture tracker", baseUrl: "https://fixture.invalid/1/api", apiKey: "private-secret" };
-function result(media: IndexerMedia, guid = "candidate"): SearchResult<IndexerMedia> {
-  return { mediaType: media, title: "Retained work", provider: source.name, guid, url: `https://fixture.invalid/download/${guid}?secret=hidden`,
-    infoHash: null, sizeBytes: 8, seeders: 1, leechers: 0, raw: {} };
-}
+const originals: Record<IndexerMedia, Offering> = {
+  audio: { media:"audio", title:"Low Tide Reed M4B", path:"Low Tide Reed.m4b", file:"audio.m4b" },
+  ebook: { media:"ebook", title:"Low Tide Reed EPUB", path:"Low Tide Reed.epub", file:"book.epub" },
+  movie: { media:"movie", title:"A Fixture Film 2024 1080p WEB", path:"A Fixture Film 2024 1080p WEB.mkv", file:"video.mkv" },
+  tv: { media:"tv", title:"A Work S01E01 1080p WEB", path:"A Work S01E01 1080p WEB.mkv", file:"video.mkv" },
+};
 function gateway(handler: (sources: { name: string }[], query: string, media: IndexerMedia, limit: number) => Promise<{ results: SearchResult<IndexerMedia>[]; failures: IndexerFailure[] }>): Pick<IndexerGateway, "search"> {
   return { search: ((sources, query, media, options) => handler(sources, query, media, options?.limit ?? 0)) as IndexerGateway["search"] };
 }
 async function fixture() {
-  const root = await mkdtemp(path.join(os.tmpdir(), "podible-backfill-")), db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = testStores(db); repo.settings.ensureSettings();
-  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+  const library = await libraryFixture();
+  const { root, repo, user, context:ctx } = library;
+  function result(media: IndexerMedia, guid = "candidate", provider = source.name) {
+    const offer = originals[media];
+    const row = sourceRow(root, {...offer, path:guid+"-"+offer.path}, provider);
+    return {...row, guid, url:"https://fixture.invalid/download/"+guid+"?secret=hidden"};
+  }
+  // The reader needs the active version, verified files and original release
+  // from a real acquisition before it can propose a second registration.
+  async function publish(...formats: ("audio"|"ebook")[]) {
+    const app = await scenario(library,"backfill");
+    const volume = repo.catalog.createBook({ title:"Low Tide", author:"Reed" });
+    admitBookFormats(forBookAdmission(repo),volume.id,formats);
+    await app.present(formats.map(media => originals[media]));
+    await app.run();
+    expect(app.active()).toEqual(formats.map(format => format+":"+volume.id).sort());
+    return {app,volume};
+  }
+  const reuse = () => library.db.query("SELECT id FROM operations WHERE kind='reuse' ORDER BY id").values().flat();
   const book = (media: "audio" | "ebook", title = "Retained work") => {
     const book = repo.catalog.createBook({ title, author: "Fixture Author" });
     const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: media });
@@ -61,10 +78,6 @@ async function fixture() {
     repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.key!);
     return request.targetId;
   };
-  const ctx: WorkerHost = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {},
-    bookFeedMatcher: async ({ targets, releases }) => targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: releases.map((_, i) => i), reason: "Same work" })),
-    movieFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })),
-    tvFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })) };
   async function run(requestId: string, adapters: CrossSeedBackfillAdapters) {
     const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
     for (;;) {
@@ -74,8 +87,8 @@ async function fixture() {
       if (op.status !== "ready") return repo.jobs.getJobStatus(jobId);
     }
   }
-  return { root, db, repo, user, ctx, book, movie, tv, run,
-    async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
+  return { library, root, get db() { return library.db; }, get repo() { return library.repo; }, user, ctx, book, movie, tv, run, publish, result, reuse,
+    close: () => library[Symbol.asyncDispose]() };
 }
 
 test("matching files are paged from one ordered inventory snapshot", async () => {
@@ -133,30 +146,52 @@ test("every format checks the same intact version files for eligibility, plannin
 test("backfill snapshots all formats, separates same-title TV identities, and exposes no credentials", async () => {
   const f = await fixture();
   try {
-    f.book("audio"); f.book("ebook"); f.movie(); const first = f.tv(123), second = f.tv(124);
+    const {app} = await f.publish("audio","ebook");
+    await app.present([originals.movie]);
+    await app.rpc("movies.request",{tmdbId:fixtureMovie.tmdbId});
+    await app.run();
+    for (const tmdbId of [70,71]) {
+      const entry = app.tv.entry();
+      const tvdbId = tmdbId * 10;
+      app.tv.setEntry({...entry,tmdbId,tvdbId,key:"tvdb:"+tvdbId,
+        episodes:[{...entry.episodes[0]!,key:"tvdb:"+tvdbId+"1"}]});
+      await app.present([{...originals.tv, path:tmdbId+"-"+originals.tv.path}]);
+      await app.rpc("tv.request",{tmdbId,seasonNumbers:[1]});
+      await app.run();
+    }
+    const targets = f.repo.tv.targets().map(row => row.id);
+    expect(new Set(targets).size).toBe(2);
+    expect(app.active()).toHaveLength(5);
     const requests: string[] = [], id = randomUUID();
     await f.run(id, { sources: async () => [source], gateway: gateway(async (_, query, media, limit) => {
-      requests.push(`${media}:${query}`); expect(limit).toBe(50); return { results: [result(media)], failures: [] };
+      requests.push(`${media}:${query}`); expect(limit).toBe(50); return { results: [f.result(media)], failures: [] };
     }) });
     const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
     expect(status).toMatchObject({ status: "completed", total: 5, scanned: 5, queued: 5, errors: 0 });
-    expect(requests.filter(request => request === "tv:Same Series S01E01")).toHaveLength(2);
-    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(5);
+    expect(requests.filter(request => request === "tv:A Work S01E01")).toHaveLength(2);
+    expect(f.reuse()).toHaveLength(5);
     expect(f.repo.crossSeed.receipts().map(r => r.origin)).toEqual(Array(5).fill("backfill-search"));
-    expect(new Set(f.repo.crossSeed.receipts().filter(r => r.command.scope.media === "tv").map(r => r.command.scope.targetId))).toEqual(new Set([first, second]));
-    expect(JSON.stringify(status)).not.toContain("private-secret"); expect(JSON.stringify(status)).not.toContain("fixture.invalid");
+    expect(new Set(f.repo.crossSeed.receipts().filter(r => r.command.scope.media === "tv").map(r => r.command.scope.targetId))).toEqual(new Set(targets));
+    expect(JSON.stringify(status)).not.toContain(source.apiKey);
+    expect(JSON.stringify(status)).not.toContain("fixture.invalid");
+    expect(JSON.stringify(status)).not.toContain("secret=hidden");
   } finally { await f.close(); }
-});
+}, 30_000);
 
 test("a backfill cannot queue an unsubstantiated book match rejected by RSS", async () => {
   const f = await fixture();
   try {
-    const book = f.book("audio");
-    const now = new Date().toISOString();
-    f.repo.releaseInbox.ensureFeed("fixture", source.name, "audio", now);
-    f.repo.releaseInbox.ingest("fixture", [result("audio")], now);
-    f.ctx.bookFeedMatcher = async () => [{ bookId: book.id, media: "audio", releaseIndexes: [0], reason: " " }];
-    await expect(f.run(randomUUID(), { sources: async () => [] })).rejects.toThrow("missing evidence");
+    const {app} = await f.publish("audio");
+    await presentFeed(f.root, "audio", [{ ...originals.audio, path: "Unknown.m4b", title: "Unrelated Book M4B" }], source.name);
+    await app.rpc("indexerFeeds.sync", {});
+    await app.run();
+    expect(f.reuse()).toEqual([]);
+    expect(f.repo.crossSeed.receipts()).toEqual([]);
+    const requestId = randomUUID();
+    await f.run(requestId, { sources: async () => [source], gateway: gateway(async () => ({results:[],failures:[]})) });
+    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo),{requestId}))
+      .toMatchObject({status:"completed",scanned:1,queued:0,skipped:1});
+    expect(f.reuse()).toEqual([]);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
   } finally { await f.close(); }
 });
@@ -164,30 +199,36 @@ test("a backfill cannot queue an unsubstantiated book match rejected by RSS", as
 test("explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds", async () => {
   const f = await fixture();
   try {
-    const books = [0, 1, 2, 3].map(index => f.book("audio", `Work ${index}`));
-    const now = new Date().toISOString(), feedId = feedIdentity(source, "audio");
-    f.repo.releaseInbox.ensureFeed(feedId, source.name, "audio", now);
-    const [releaseId] = f.repo.releaseInbox.ingest(feedId, [result("audio")], now);
-    for (const [index, book] of books.entries()) {
-      const receipt = historicalSeed(forQueueCrossSeed(f.repo), { operationId: randomUUID(), scope: { media: "audio", targetId: book.id }, releaseId: releaseId! });
-      if (index === 1) continue;
-      f.db.query("UPDATE operations SET status='done' WHERE receipt=?").run(receipt.jobId);
-      receipt.outcome = { kind: index === 0 ? "skipped" : "seeding", reason: "Historical result", at: now };
-      if (index === 2) {
-        const clientId = `transmission:${randomUUID()}`, hash = "c".repeat(40);
-        const torrent = f.repo.reuse.reserveReuseTorrent({ clientId, nativeId: hash }, { rootId: "books", relativePath: hash },
-          "fixture", receipt.command.scope, receipt.command.operationId);
-        receipt.outcome.torrentId = torrent.id;
-      }
+    const active = film("Active"), pending = film("Pending");
+    const skipped = film("Skipped"), retired = film("Retired");
+    const app = await seedLibrary(f.library,[active,pending,skipped,retired]);
+    const seeded = app.input(active);
+    await app.submit(seeded);
+    await app.run();
+    expect(app.receipt(seeded).outcome?.kind).toBe("seeding");
+    const waiting = app.input(pending);
+    await app.submit(waiting);
+    expect(app.owner(waiting).status).toBe("ready");
+    // These completed receipts predate the current worker. The second once
+    // seeded, but no longer owns a registration on this installation.
+    const previous = [app.input(skipped),app.input(retired)];
+    for (const [index,command] of previous.entries()) {
+      const receipt = historicalSeed(forQueueCrossSeed(f.repo),command);
+      receipt.outcome = { kind:index===0 ? "skipped":"seeding", reason:"Historical result", at:new Date().toISOString() };
       f.repo.crossSeed.saveReceipt(receipt);
     }
     const requestId = randomUUID();
     await f.run(requestId, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });
-    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId })).toMatchObject({ total: 4, queued: 2, skipped: 2 });
-    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(6);
-    expect(f.repo.crossSeed.receipts().filter(r => r.origin === "backfill-history")).toHaveLength(2);
+    expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId })).toMatchObject({ total:1, queued:2, skipped:2 });
+    const receipts = f.repo.crossSeed.receipts();
+    expect(receipts).toHaveLength(6);
+    const retried = receipts.filter(r => r.origin === "backfill-history");
+    expect(retried.map(r=>r.command.releaseId).sort()).toEqual(previous.map(c=>c.releaseId).sort());
+    expect(f.reuse()).toEqual([seeded,waiting,...retried.map(r=>r.command)].map(c=>"reuse:"+c.operationId).sort());
+    await app.run();
+    expect(app.subjects("linked-add").sort()).toEqual([active,pending,skipped,retired].map(app.hash).sort());
   } finally { await f.close(); }
-});
+}, 30_000);
 
 test("entire library beyond 100 targets is included with paginated progress", async () => {
   const f = await fixture();
@@ -200,20 +241,25 @@ test("entire library beyond 100 targets is included with paginated progress", as
     expect(first.total).toBe(103); expect(first.scanned).toBe(103); expect(first.targets).toHaveLength(100); expect(first.nextOffset).toBe(100);
     expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id, offset: 100 }).targets).toHaveLength(3);
   } finally { await f.close(); }
-});
+}, 30_000);
 
 test("retained pages survive holes and cursor state stays unchanged; missing sources are visible errors", async () => {
   const f = await fixture();
   try {
-    f.book("audio"); const now = new Date().toISOString();
+    await f.publish("audio"); const now = new Date().toISOString();
     const feed = f.repo.releaseInbox.ensureFeed("retained", source.name, "audio", now);
-    const ids = f.repo.releaseInbox.ingest(feed.id, Array.from({ length: 31 }, (_, i) => result("audio", `retained-${i}`)), now);
+    // Put one eligible release at each end of the paginated inbox. The
+    // other rows count toward traversal but are not alternate copies.
+    const ids = f.repo.releaseInbox.ingest(feed.id, Array.from({ length: 31 }, (_,i) => ({
+      ...f.result("audio", `retained-${i}`), ...(i>0 && i<30 ? {title:"Another work M4B"} : {}),
+    })), now);
     f.repo.releaseInbox.succeed(feed.id, "unchanged-head", null, now);
     f.db.query("DELETE FROM release_inbox WHERE id=?").run(ids[5]!);
     const before = f.repo.releaseInbox.feed(feed.id), id = randomUUID();
     await expect(f.run(id, { sources: async () => [], gateway: gateway(async () => { throw new Error("No source may be searched"); }) })).resolves.toBe("failed");
     const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
-    expect(status).toMatchObject({ total: 1, scanned: 1, queued: 30, errors: 1 });
+    expect(status).toMatchObject({ total: 1, scanned: 1, queued: 2, skipped: 28, errors: 1 });
+    expect(f.repo.crossSeed.receipts().map(r=>r.command.releaseId).sort()).toEqual([ids[0],ids[30]].sort());
     expect(status.targets[0]!.providers[0]).toMatchObject({ status: "error", provider: "No configured audio indexers" });
     expect(f.repo.releaseInbox.feed(feed.id)).toEqual(before);
   } finally { await f.close(); }
@@ -222,8 +268,8 @@ test("retained pages survive holes and cursor state stays unchanged; missing sou
 test("lost app progress checkpoint does not double-count or queue duplicate children", async () => {
   const f = await fixture();
   try {
-    f.book("audio"); const id = randomUUID(); let calls = 0;
-    const adapters = { sources: async () => [source], gateway: gateway(async () => { calls++; return { results: [result("audio")], failures: [] }; }) };
+    await f.publish("audio"); const id = randomUUID(); let calls = 0;
+    const adapters = { sources: async () => [source], gateway: gateway(async () => { calls++; return { results: [f.result("audio")], failures: [] }; }) };
     f.db.exec(`CREATE TEMP TRIGGER lose_checkpoint BEFORE UPDATE ON operations
       WHEN NEW.stage = 'providers' AND json_extract(NEW.state_json, '$.round') = 2
       BEGIN SELECT RAISE(ABORT, 'Lost progress checkpoint'); END`);
@@ -232,23 +278,23 @@ test("lost app progress checkpoint does not double-count or queue duplicate chil
     f.db.run("UPDATE operations SET due_ms=0 WHERE kind='torrent_reuse_backfill' AND status='ready'");
     await f.run(id, adapters);
     expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, skipped: 0, errors: 0 });
-    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1); expect(calls).toBe(1);
+    expect(f.reuse()).toHaveLength(1); expect(calls).toBe(1);
   } finally { await f.close(); }
 });
 
 test("discovery outage in one format never blocks retained routing or healthy-format searches", async () => {
   const f = await fixture();
   try {
-    f.book("audio"); f.book("ebook"); const now = new Date().toISOString();
+    await f.publish("audio","ebook"); const now = new Date().toISOString();
     for (const media of ["audio", "ebook"] as const) {
       const feed = f.repo.releaseInbox.ensureFeed(`retained-${media}`, source.name, media, now);
-      f.repo.releaseInbox.ingest(feed.id, [result(media, `retained-${media}`)], now);
+      f.repo.releaseInbox.ingest(feed.id, [f.result(media, `retained-${media}`)], now);
     }
     const searched: string[] = [], id = randomUUID();
     await f.run(id, { sources: async media => {
       if (media === "audio") throw new IndexerError(indexerFailure("Audio discovery", 429, Date.now() + 60_000));
       return [source];
-    }, gateway: gateway(async (_, _query, media) => { searched.push(media); return { results: [result(media, "new-ebook")], failures: [] }; }) });
+    }, gateway: gateway(async (_, _query, media) => { searched.push(media); return { results: [f.result(media, "new-ebook")], failures: [] }; }) });
     const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
     expect(status).toMatchObject({ status: "waiting", total: 2, scanned: 1, queued: 3, errors: 0 });
     expect(status.targets.every(target => target.retainedDone)).toBe(true);
@@ -267,17 +313,18 @@ test("start coalesces active clicks and scoped cancellation survives reload", as
     expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("cancelled");
     f.repo.jobs.retry(first.jobId);
     expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("queued");
-    expect(f.repo.jobs.listJobsByType("torrent_reuse_backfill")).toHaveLength(1);
+    expect(f.db.query("SELECT receipt FROM operations WHERE kind='torrent_reuse_backfill'").values()).toEqual([[first.jobId]]);
   } finally { await f.close(); }
 });
 
 test("retry keeps the original scope snapshot and refreshes failed searches in the next provider round", async () => {
   const f = await fixture();
   try {
-    const original = f.book("audio"), id = randomUUID(); let fixed = false, calls = 0;
+    const {volume:original} = await f.publish("audio");
+    const id = randomUUID(); let fixed = false, calls = 0;
     const adapters: CrossSeedBackfillAdapters = { sources: async () => [source], gateway: gateway(async () => {
       calls++;
-      return fixed ? { results: [result("audio")], failures: [] } : { results: [], failures: [indexerFailure(source.name, 401, null)] };
+      return fixed ? { results: [f.result("audio")], failures: [] } : { results: [], failures: [indexerFailure(source.name, 401, null)] };
     }) };
     await expect(f.run(id, adapters)).resolves.toBe("failed");
     f.book("audio", "Added after snapshot");
@@ -317,14 +364,14 @@ test("backfill RPCs require admin and never accept client-authored download URLs
 test("SQLite restart preserves provider cooldown progress, isolates failures and retries only failed searches", async () => {
   const f = await fixture(); let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
-    f.book("audio"); const id = randomUUID(), request = startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId: id });
+    await f.publish("audio"); const id = randomUUID(), request = startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId: id });
     let cooled = false, fixed = false, healthyCalls = 0, brokenCalls = 0;
     const broken = { ...source, name: "Broken tracker", baseUrl: "https://fixture.invalid/2/api" };
     const adapters: CrossSeedBackfillAdapters = { sources: async () => [source, broken], gateway: gateway(async sources => {
       if (sources[0]!.name === source.name) {
         healthyCalls++;
         if (!cooled) { cooled = true; return { results: [], failures: [indexerFailure(source.name, 429, Date.now() + 300)] }; }
-        return { results: [result("audio")], failures: [] };
+        return { results: [f.result("audio")], failures: [] };
       }
       brokenCalls++;
       return fixed ? { results: [], failures: [] } : { results: [], failures: [indexerFailure(broken.name, 401, null)] };
@@ -352,7 +399,7 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
     });
     const link = f.repo.jobs.getJobExecution(request.jobId)!;
     expect(brokenCalls).toBe(1);
-    await runtime.stop(); runtime = await start(); await runtime.reconcile();
+    await runtime.stop(); await f.library.reopen(); runtime = await start(); await runtime.reconcile();
     await until(() => f.repo.jobs.getJobStatus(request.jobId) === "failed");
     expect(f.repo.jobs.getJobExecution(request.jobId)?.run_id).toBe(link.run_id);
     expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ queued: 1, errors: 1, status: "failed" });
@@ -361,20 +408,20 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
     expect(latestCrossSeedBackfill(forCrossSeedBackfillStatus(f.repo)).backfill?.status).toBe("queued");
     await runtime.reconcile(); await until(() => f.repo.jobs.getJobStatus(request.jobId) === "succeeded");
     expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, errors: 0, status: "completed" });
-    expect(healthyCalls).toBe(healthyBeforeRetry); expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
+    expect(healthyCalls).toBe(healthyBeforeRetry); expect(f.reuse()).toHaveLength(1);
   } finally { await runtime?.stop(); await f.close(); }
 }, 15_000);
 
 test.each(["success", "cancel", "cooldown", "lost lease"])("native provider handoff: %s", async scenario => {
   const f = await fixture();
   try {
-    f.book("audio"); f.book("ebook");
+    await f.publish("audio","ebook");
     const requestId = randomUUID(), sources = async () => [source];
     const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(f.repo), { requestId });
     const tick = operationDispatcher(f.ctx, { backfill: {
       sources, gateway: gateway(async (_, _query, media) =>
         media === "audio" ? { results: [], failures: [indexerFailure("offline",429,Date.now()-1)] }
-          : { results: [result(media)], failures: [] }) } });
+          : { results: [f.result(media)], failures: [] }) } });
     expect(await tick()).toBe(true);
     expect(await tick()).toBe(true);
     expect(f.repo.settings.getJsonState(key(requestId))).toMatchObject({ requestId, jobId, status: "waiting", scanned: 1, total: 2 });
@@ -389,12 +436,12 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
       if (scenario === "cancel") cancelCrossSeedBackfill(forCancelCrossSeedBackfill(f.repo), requestId);
       if (scenario === "lost lease") ops.cancel(id);
       if (scenario === "cooldown") return { results: [], failures: [indexerFailure("offline", 429, deadline)] };
-      return { results: [result(media, "new")], failures: [] };
+      return { results: [f.result(media, "new")], failures: [] };
     }) } });
     if (scenario === "cancel" || scenario === "lost lease") await expect(work).rejects.toThrow("ownership");
     else await work;
     expect(calls).toEqual(["audio"]);
-    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(scenario === "success" ? 2 : 1);
+    expect(f.reuse()).toHaveLength(scenario === "success" ? 2 : 1);
     if (scenario === "success") {
       expect(ops.get(id)?.status).toBe("done");
       expect(f.repo.settings.getJsonState(key(requestId))).toMatchObject({ status: "completed", scanned: 2, queued: 2 });

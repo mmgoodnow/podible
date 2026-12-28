@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { Claim, Transition } from "@podible/operations/store";
 import { DestinationPending, PublicationDemandChanged } from "@podible/engine/activation";
+import { changedSignals } from "../db/lifecycle/transfer-signals";
 import { immediateTransaction } from "../db-transaction";
 import { operationFailure } from "../job-outcome";
 import { storagePressure } from "../media/download-capacity";
@@ -30,7 +31,7 @@ function holdOperation(ops: ReturnType<typeof operations>, claim: Claim, valid: 
     return current;
   }
   const initial = assertOwned();
-  if (initial.state_json !== claim.state_json)
+  if (initial.state_json !== claim.state_json && !changedSignals(claim, initial))
     throw new LostLease("Operation changed before execution");
   const leaseMs = claim.due_ms - claim.updated_ms;
   const renewMs = Math.max(1, Math.floor(leaseMs / 3));
