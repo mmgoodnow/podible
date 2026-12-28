@@ -7,6 +7,7 @@ import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { testWorker } from "../fixtures/native-worker";
 import {
   createFixtureMovieServices,
@@ -29,6 +30,8 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
   repo.settings.updateSettings(settings);
   const fixture = createFixtureMovieServices(root);
   fixture.addOffer("rpc-fixture", 1280);
+  using ports = videoProviders({ movie: fixture.services });
+  using clock = videoClock(db);
   const users = ["one", "two"].map((username) => {
     const user = repo.identity.upsertUser({
       provider: "local",
@@ -79,7 +82,9 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
       "two",
     );
     expect(first.result.request.id).toBe(again.result.request.id);
-    expect(first.result.request.job.id).toBe(second.result.request.job.id);
+    const acquisitionId = first.result.request.acquisition.id;
+    expect(again.result.request.acquisition.id).toBe(acquisitionId);
+    expect(second.result.request.acquisition.id).toBe(acquisitionId);
     expect(first.result.request.available).toBe(false);
     expect(
       (await rpc("requests.get", { requestId: first.result.request.id }, "two"))
@@ -106,9 +111,9 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
       ).error.code,
     ).toBe(-32602);
     await rpc("requests.withdraw", { requestId: first.result.request.id });
-    expect(repo.jobs.getJob(first.result.request.job.id)?.status).toBe("queued");
+    expect(repo.operations.get("acquisition:movie:" + acquisitionId)?.status).toBe("ready");
     await runtime.reconcile();
-    const deadline = Date.now() + 5000;
+    const deadline = performance.now() + 5000;
     let view: any;
     do {
       view = (
@@ -118,13 +123,13 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
           "two",
         )
       ).result.request;
-      if (view.available && view.stage === "available") break;
-      if (Date.now() > deadline)
+      if (view.available && view.acquisition?.status === "succeeded") break;
+      if (performance.now() > deadline)
         throw new Error("Movie RPC did not become ready");
+      clock.advance();
       await Bun.sleep(15);
     } while (true);
-    expect(view.stage).toBe("available");
-    expect(view.decisionNote).toContain("fixture");
+    expect(view.state).toBe("available");
     expect(JSON.stringify(view)).not.toContain(root);
     expect(JSON.stringify(view)).not.toContain("fixture.invalid");
     expect(fixture.stats.snatches).toBe(1);
@@ -154,6 +159,8 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
     );
     expect(crossOrigin.status).toBe(403);
     expect(users).toHaveLength(2);
+    expect(view.stage).toBe("available");
+    expect(view.decisionNote).toContain("fixture");
   } finally {
     await runtime.stop();
     db.close();

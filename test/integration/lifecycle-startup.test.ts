@@ -5,16 +5,16 @@ import { AttemptStore, InventoryStore } from "@podible/lifecycle/store";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { revision } from "../../src/db/lifecycle/installation";
 import { testStores } from "../fixtures/stores";
 import { admitBookFormats } from "../../src/library/service";
 import { acquisitionWork, scheduleAcquisition } from "../../src/db/lifecycle/acquisition-schedule";
 import { acquisitionFamily, persistedScope } from "../../src/db/lifecycle/admission-scope";
-import { application, bridge, previousBook } from "../fixtures/application";
-import { fingerprint } from "@podible/lifecycle/rankings";
-import { releaseOfferFromResult } from "../../src/media/release-offer";
+import { application, bridge, legacyPendingBook, previousInstallation, previousReader } from "../fixtures/application";
+import { calls, prepare } from "../architecture/lifecycle-client";
+import { worker } from "../architecture/lifecycle-probes";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "podible-first-boot-"));
@@ -69,21 +69,13 @@ test("first boot and offline conversion install identical application objects an
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
-test.each(["fresh","51"])("opaque transfer registrations survive restart: %s", prior => {
+test.each(["fresh","61"])("opaque transfer registrations survive restart: %s", prior => {
   using f = fixture();
   const id = "part:opaque", client = "fixture", native = "a".repeat(40);
   {
-    using db = application(f.file, prior === "51" ? "converted" : "fresh");
-    if (prior === "51") {
-      db.exec(`DROP INDEX lifecycle_registration;
-        ALTER TABLE lifecycle_transfers DROP COLUMN registration_id;
-        ALTER TABLE lifecycle_transfers ADD COLUMN registration_id INTEGER CHECK(
-          (registration_id IS NULL AND location_json IS NULL AND offer_key IS NULL AND observation_json IS NULL)
-          OR (registration_id IS NOT NULL AND registration_id>0 AND id='torrent:'||registration_id
-            AND location_json IS NOT NULL AND offer_key IS NOT NULL));
-        CREATE UNIQUE INDEX lifecycle_registration ON lifecycle_transfers(registration_id);
-        UPDATE lifecycle_installation SET revision=51;`);
-    }
+    if (prior==="61") previousInstallation(f.file);
+    using db = prior==="61" ? new Database(f.file) : openDatabase(f.file);
+    db.exec("PRAGMA foreign_keys=ON");
     db.transaction(() => {
       const store = new InventoryStore(db);
       store.register({id,clientId:client,nativeId:native});
@@ -93,7 +85,6 @@ test.each(["fresh","51"])("opaque transfer registrations survive restart: %s", p
       db.run("UPDATE lifecycle_transfer_sequence SET issued=8");
     })();
   }
-  if (prior==="51") bridge(f.file);
   {
     using db = openDatabase(f.file);
     expect(db.query("SELECT id,location_json,offer_key,observation_json FROM lifecycle_transfers WHERE registration_id=1")
@@ -201,7 +192,7 @@ test("restart does not repair unreadable book jobs or redirect their checkpoints
   db.run("UPDATE operations SET input_json=? WHERE id=?", [JSON.stringify({acquisitionId:audio}),"acquisition:"+ebook]);
   const before = db.query("SELECT * FROM operations ORDER BY id").all();
   using worker = openDatabase(f.file);
-  expect(()=>testStores(worker)).toThrow("prevent SQLite worker startup");
+  expect(()=>testStores(worker)).toThrow("Unconverted operation acquisition/run prevents SQLite worker startup");
   for (const attempt of [audio,ebook])
     expect(() => repo.operations.claimIndependent(acquisitionWork,"acquisition:"+attempt)).toThrow("Invalid independent operation");
   expect(()=>admitBookFormats(forBookAdmission(repo),id)).toThrow("Incomplete acquisition authorization");
@@ -289,49 +280,35 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-function pinnedBook(job:number, mediaType:"audio"|"ebook") {
-  const infoHash = "a".repeat(40), baseline = "b".repeat(64);
-  const part = {mediaType,title:"Atlas",provider:"fixture",url:"https://example.invalid/book",
-    guid:null,infoHash,sizeBytes:null,seeders:null,leechers:null,raw:{}};
-  const plan = {
-    acquisitionId:"discovery:"+job,baseline,first:0,position:0,
-    attempts:[{ids:null,selection:{manifestation:{label:null,editionNote:null,language:null},parts:[part]}}],
-    context:{backup:false,review:{mode:"deterministic" as const,trigger:"none" as const,confidence:1,reason:"fixture",error:null}},
-  };
-  const adding = {part:0,key:releaseOfferFromResult(part).key,cache:{row:1,keyDigest:baseline,infoHash},
-    clientId:"fixture",rootToken:"token",rootPath:"/fixture",baseline};
-  return {plan,adding};
-}
-
-test("offline conversion resumes a lost book add without duplicating either search", () => {
+test("an unbound legacy add is rejected without changing its checkpoint", () => {
   using f = fixture();
-  const {id,search,run,audio} = previousBook(f.file,"pending");
-  // A key alone cannot distinguish a lost reply from an unrelated add.
+  const {run} = legacyPendingBook(f.file);
   expect(() => openDatabase(f.file)).toThrow("Unsupported lifecycle installation");
   expect(() => bridge(f.file)).toThrow(/Unsafe book checkpoint/);
-  const {plan,adding} = pinnedBook(search,"ebook");
-  const saved = {v:1,...plan}, rankingId = fingerprint(saved);
-  const selection = {rankingId,adding,approved:{position:0,assessment:null}};
-  {
-    using old = new Database(f.file);
-    expect(old.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
-    expect(old.query("SELECT state_json ->> '$.ebook.adding.key' FROM operations WHERE id=?").values(run)).toEqual([["pending"]]);
-    old.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)",
-      ["acquisition:ranking:"+rankingId,JSON.stringify(saved),new Date().toISOString()]);
-    old.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({v:1,book:id,ebook:selection}),run]);
-  }
-  bridge(f.file);
-  using worker = openDatabase(f.file);
-  const next = testStores(worker);
-  const operation = next.operations.get(run)!;
-  expect(operation.stage).toBe("register");
-  expect(JSON.parse(operation.state_json!)).toEqual({v:1,book:id,selection});
-  expect(next.jobs.bookReservations(id,["ebook"])).toEqual([{acquisition:"discovery:"+search,items:["ebook"],specific:false}]);
-  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe("discovery:"+search);
-  expect(next.operations.get("acquisition:discovery:"+search)?.input_json).toBe(JSON.stringify({acquisitionId:"discovery:"+search}));
-  expect(admitBookFormats(forBookAdmission(next),id,["audio"]).acquisitionId).toBe("discovery:"+audio);
-  expect(next.jobs.listJobsByType("acquire")).toEqual([]);
+  using old = new Database(f.file);
+  expect(old.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
+  expect(old.query("SELECT state_json ->> '$.ebook.adding.key' FROM operations WHERE id=?").values(run)).toEqual([["pending"]]);
 });
+
+test("offline conversion resumes a lost book add without duplicating either search", async () => {
+  using f = fixture();
+  const root = dirname(f.file);
+  await prepare(root);
+  const {id,ebook,audio} = previousReader(f.file,"lost-add");
+  expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(1);
+  using current = openDatabase(f.file);
+  const next = testStores(current);
+  for (const [format,owner] of [["ebook",ebook],["audio",audio]] as const) {
+    expect(owner).toBeString();
+    expect(next.jobs.bookReservations(id,[format])).toEqual([{acquisition:owner,items:[format],specific:false}]);
+    expect(next.operations.get("acquisition:"+owner)?.input_json).toBe(JSON.stringify({acquisitionId:owner}));
+  }
+  expect(await worker(root,"finish",Date.now()+60_000)).toBeNull();
+  expect(calls(root).filter(c=>c.kind==="search").map(c=>c.subject).sort()).toEqual(["audio","ebook"]);
+  expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(2);
+  expect(current.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values())
+    .toEqual([["audio:"+id],["ebook:"+id]]);
+},30000);
 
 test("a checkpointed format is not reserved by its waiting sibling across restart and retry", () => {
   using f = fixture();
@@ -417,17 +394,18 @@ test("neither a limited feed batch nor operator exclusions replace a full search
 
 test("offline conversion preserves search identity and keeps specific performances separate", () => {
   using f = fixture();
-  const {id,cancelled,specific,ebook} = previousBook(f.file,"specific");
-  bridge(f.file);
-  using worker = openDatabase(f.file);
-  const db = worker;
-  const next = testStores(worker);
-  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe("discovery:"+ebook);
-  expect(next.jobs.bookReservations(id,["audio"])).toEqual([{acquisition:"discovery:"+specific.id,items:["audio"],specific:true}]);
+  const {id,cancelled,audio:specific,ebook} = previousReader(f.file,"specific");
+  expect(cancelled).toBeString();
+  expect(specific).toBeString();
+  using db = openDatabase(f.file);
+  const next = testStores(db);
+  expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe(ebook);
+  expect(next.jobs.bookReservations(id,["audio"])).toEqual([{acquisition:specific,items:["audio"],specific:true}]);
   const audio = admitBookFormats(forBookAdmission(next),id,["audio"]).acquisitionId;
-  expect(audio).not.toBe("discovery:"+specific.id);
-  expect(audio).not.toBe("discovery:"+cancelled);
-  expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id=?").values("discovery:" + cancelled)).toEqual([["cancelled"]]);
+  expect(audio).toBeString();
+  expect(audio).not.toBe(specific);
+  expect(audio).not.toBe(cancelled);
+  expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id=?").values(cancelled!)).toEqual([["cancelled"]]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

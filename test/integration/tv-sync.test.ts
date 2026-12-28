@@ -158,7 +158,6 @@ test("TV sync activation never backfills history and future-only approved season
     expect(origins).toHaveLength(1);
     expect(s.repo.tv.entry(origins[0]!.entryId)!.key).toBe("anidb:1002");
     expect(s.repo.tv.requestedEpisodes(origins[0]!.requestId).map((ep) => ep.key)).toEqual(["tvdb:201", "tvdb:202"]);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
     expect(s.nativeOutbox()).toEqual([]);
     expect(s.calls.latest).toBe(1);
     expect(s.calls.requests).toEqual([]);
@@ -229,7 +228,7 @@ test("Tom and Jerry year/ordinal mismatch is retained per-show while healthy req
       approvedSeasons: [1, 2, 3], catalogSeasons: [0, 1940, 1950, 1960] });
     expect(issue.reason).toContain("Explicit provider episode mapping is required");
     expect(s.repo.settings.getJsonState<{ cursor: string }>(s.feedKey)!.cursor).toBe(s.records.get(735)!.updatedAt);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.nativeOutbox()).toEqual([]);
     expect(JSON.stringify(issue)).not.toContain("private");
     s.reopen(); s.calls.requests.length = 0;
     s.services.source.changes = async since => ({ requests: [], through: new Date(Date.parse(since) + 60_000).toISOString() });
@@ -246,7 +245,7 @@ test("Tom and Jerry year/ordinal mismatch is retained per-show while healthy req
     await s.sync();
     expect(s.calls.requests).toEqual([734, 734]);
     expect(s.repo.tv.origins(s.instance, 734)).toEqual(origins);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.nativeOutbox()).toEqual([]);
   } finally { await s.close(); }
 });
 
@@ -284,13 +283,13 @@ test("Tom and Jerry episode crosswalk preserves all 161 approved identities acro
     expect(stored.episodes.find(ep => ep.key === "tvdb:7286003")!.numbering).toMatchObject([
       { scheme: "tmdb:aired", season: 1, episode: 4 }, { scheme: "tvdb:aired", season: 1940, episode: 4 },
     ]);
-    const queued = s.repo.jobs.listJobsByType("tv_acquire").length;
+    const queued = s.nativeOutbox().length;
     expect(queued).toBeGreaterThan(0);
     s.reopen();
     await s.sync();
     expect(researched).toBe(3);
     expect(s.repo.tv.origins(s.instance, 734)).toHaveLength(1);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(queued);
+    expect(s.nativeOutbox()).toHaveLength(queued);
     expect(s.repo.tv.requestedEpisodes(origin.requestId).some(ep => ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season === 0))).toBe(false);
   } finally { await s.close(); }
 });
@@ -533,7 +532,6 @@ test("selected TVDB seasons fan out to separate anime origins with stable IDs an
     expect(origins[0]!.source).toMatchObject({ request: { id: 101, media: { tvdbId: 307375 } } });
     expect(origins[0]!.source).not.toHaveProperty("episodeLimit");
     expect(s.repo.tv.entry(origins[0]!.entryId)!.relations[0]!.source).toBe("anilist:exact-ID:fixture");
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(2);
     expect(s.nativeOutbox()).toHaveLength(2);
     for (const origin of origins)
       for (const acquisition of s.repo.tv.acquisitions(s.repo.tv.requestById(origin.requestId)!.target_id))
@@ -542,7 +540,6 @@ test("selected TVDB seasons fan out to separate anime origins with stable IDs an
     await s.sync();
     expect(s.repo.tv.origins(s.instance, 101)).toEqual(origins);
     expect(origins.map((origin) => s.repo.tv.requestedEpisodeIds(origin.requestId))).toEqual(episodeIds);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(2);
     expect(s.nativeOutbox()).toHaveLength(2);
     expect(s.count("books")).toBe(0);
     expect(s.count("sessions")).toBe(0);
@@ -583,7 +580,6 @@ test("a second anime fanout outbox failure rolls back both origins, memberships,
     await expect(s.sync()).rejects.toThrow("second TV outbox failure");
     for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "tv_request_origins", "lifecycle_requests", "tv_target_keys", "lifecycle_acquisitions", "retention_resources", "users"])
       expect(s.count(table)).toBe(0);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
     expect(s.nativeOutbox()).toEqual([]);
     expect(s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)).toEqual(before);
     s.db.exec("DROP TRIGGER fail_tv_outbox");
@@ -660,7 +656,7 @@ test("SQLite retries a failed durable TV cursor after crosswalk/fanout without r
     expect(researchCalls).toBe(1);
     expect(s.repo.tv.requestedEpisodes(origins[0]!.requestId)[0]!.correspondences).toHaveLength(1);
     expect(s.repo.tv.requests()).toHaveLength(2);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.nativeOutbox()).toEqual([]);
     expect(s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)!.cursor > before.cursor).toBe(true);
     expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally { await runtime?.stop(); await s.close(); }
@@ -701,7 +697,6 @@ test("a changed historical approval expands existing and newly approved seasons 
     expect(s.repo.tv.origins(s.instance, 100)).toEqual(expanded);
     expect(expanded.map((item) => s.repo.tv.requestedEpisodeIds(item.requestId))).toEqual(expandedIds);
     expect(s.calls.requests).toEqual([100]);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(3);
     expect(s.nativeOutbox()).toHaveLength(3);
     expect(s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey))
       .toEqual({ baselineId: before.baselineId, cursor: s.records.get(100)!.updatedAt });
@@ -775,7 +770,6 @@ test("empty sync skips historical origins; targeted backfill expands only change
       .toEqual({ baselineId: 726, cursor: new Date(Date.parse(before.cursor) + 60_000).toISOString() });
     await s.sync();
     expect(s.calls.requests).toEqual([713, 721, 726]);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(5);
     expect(s.nativeOutbox()).toHaveLength(5);
     expect(s.calls.latest).toBe(1);
   } finally { await s.close(); }
@@ -796,7 +790,6 @@ test("a malformed targeted backfill leaves cursor, approved intent and acquisiti
       expect(s.repo.tv.origins(s.instance, 100)).toEqual([origin]);
       expect(s.repo.tv.requestedEpisodeIds(origin.requestId)).toEqual(selectedIds);
       expect(s.nativeOutbox()).toEqual([]);
-      expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
     }
   } finally { await s.close(); }
 });
@@ -824,7 +817,6 @@ test("future-only membership loss retains intent and cursor; recovery restores t
       expect(s.repo.tv.origins(s.instance, 100)).toEqual([origin]);
       expect(s.repo.tv.entries()).toHaveLength(1);
       expect(s.calls.enrich).toBe(1);
-      expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
       expect(s.nativeOutbox()).toEqual([]);
       s.setCatalog(catalog(true));
       s.records.set(100, sourceRequest(100));
@@ -832,7 +824,7 @@ test("future-only membership loss retains intent and cursor; recovery restores t
       expect(s.repo.tv.requestedEpisodeIds(origin.requestId)).toHaveLength(2);
       expect(s.repo.tv.requestedEpisodeIds(origin.requestId)).toContain(selectedIds[0]!);
       expect(s.repo.tv.missingEpisodes(origin.requestId)).toHaveLength(2);
-      expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
+      expect(s.nativeOutbox()).toEqual([]);
       expect(s.repo.tv.origins(s.instance, 100)[0]!.source).not.toHaveProperty("episodeLimit");
     } finally { await s.close(); }
   }
@@ -871,7 +863,7 @@ test("generic TV requests include whole approved seasons beyond 50 episodes and 
     expect(withFuture).toHaveLength(65);
     expect(withFuture.some((ep) => ep.key === "tvdb:10063")).toBe(true);
     expect(withFuture.some((ep) => ["tvdb:301", "tvdb:302"].includes(ep.key))).toBe(false);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(2);
+    expect(s.nativeOutbox()).toHaveLength(2);
     entry.episodes.find((ep) => ep.key === "tvdb:10063")!.airDate = "2016-01-01";
     entry.episodes.find((ep) => ep.key === "tvdb:10060")!.airDate = "2016-01-01";
     s.setCatalog(entry);
@@ -881,7 +873,6 @@ test("generic TV requests include whole approved seasons beyond 50 episodes and 
     for (const episode of s.repo.tv.requestedEpisodes(origin.requestId)) {
       if (initialIds.has(episode.key)) expect(episode.id).toBe(initialIds.get(episode.key)!);
     }
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(4);
     expect(s.nativeOutbox()).toHaveLength(4);
     expect(s.calls.enrich).toBe(0);
     expect(s.repo.tv.origins(s.instance, 100)[0]!.source).not.toHaveProperty("episodeLimit");
@@ -906,7 +897,6 @@ test("intentionally evicted origins accept new approved membership without resto
     expect(s.repo.tv.requestedEpisodes(origin.requestId).map((ep) => ep.key)).toEqual(["tvdb:101", "tvdb:102"]);
     expect(s.repo.retention.get(key)!.desiredPresence).toBe("evicted");
     expect(s.repo.tv.origins(s.instance, 101)[0]!.source).not.toHaveProperty("episodeLimit");
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(1);
     expect(s.nativeOutbox()).toHaveLength(1);
   } finally { await s.close(); }
 });
@@ -931,12 +921,12 @@ test("TV JSON-RPC and tRPC are admin-only, reject episode-level scope and omit u
       ["status", {}], ["list", {}], ["get", { requestId }], ["sync", {}],
       ["backfill", { backfillRequestIds: [100] }], ["retry", { requestId }],
     ] as const;
-    const jobsBeforeDenials = s.count("jobs");
+    const operationsBeforeDenials = s.count("operations");
     for (const [method, params] of methods) {
       expect((await rpc(method, params, "viewer")).error?.code).toBe(-32003);
       expect((await rpc(method, params, "invalid")).error?.code).toBe(-32001);
     }
-    expect(s.count("jobs")).toBe(jobsBeforeDenials);
+    expect(s.count("operations")).toBe(operationsBeforeDenials);
     for (const params of [{ backfillRequestIds: [] }, { backfillRequestIds: [1, 2, 3, 4, 5, 6] },
       ...[null, 0, 1, 50, 51].map((episodeLimit) => ({ backfillRequestIds: [100], episodeLimit })),
       { backfillRequestIds: [100], episodeIds: [1] }, { backfillRequestIds: [100], episodeKeys: ["tvdb:101"] },
@@ -945,7 +935,7 @@ test("TV JSON-RPC and tRPC are admin-only, reject episode-level scope and omit u
       expect(tvSyncPayloadSchema.safeParse(params).success).toBe(false);
     }
     expect((await rpc("sync", { episodeLimit: 1 })).error?.code).toBe(-32602);
-    expect(s.count("jobs")).toBe(jobsBeforeDenials);
+    expect(s.count("operations")).toBe(operationsBeforeDenials);
     const status = await rpc("status"), list = await rpc("list"), detail = await rpc("get", { requestId });
     expect(status.result?.configured).toBe(true);
     expect(status.result?.baselineId).toBe(100);
@@ -962,11 +952,11 @@ test("TV JSON-RPC and tRPC are admin-only, reject episode-level scope and omit u
     expect((await trpc("viewer")).status).toBe(403);
     expect((await trpc("admin")).status).toBe(200);
     for (const params of [{ backfillRequestIds: [100], episodeLimit: 1 }, { backfillRequestIds: [100], episodeIds: [1] }]) {
-      const beforeInvalid = s.count("jobs");
+      const beforeInvalid = s.count("operations");
       const rejected = await handler(new Request("http://localhost/api/trpc/tv.backfill", { method: "POST",
         headers: { cookie: "podible_session=admin", "Content-Type": "application/json" }, body: JSON.stringify(params) }));
       expect(rejected.status).toBe(400);
-      expect(s.count("jobs")).toBe(beforeInvalid);
+      expect(s.count("operations")).toBe(beforeInvalid);
     }
     const crossOrigin = await handler(new Request("http://localhost/api/trpc/tv.sync", { method: "POST",
       headers: { origin: "https://untrusted.invalid", cookie: "podible_session=admin", "Content-Type": "application/json" }, body: "{}" }));

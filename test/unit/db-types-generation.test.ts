@@ -13,8 +13,6 @@ describe("migration-owned DB types", () => {
     expect(generateDatabaseTypes()).toBe(generated);
     expect(readFileSync(new URL("../../packages/database/schema.ts", import.meta.url), "utf8")).toBe(generated);
     using db = openDatabase(":memory:");
-    expect((db.query("SELECT name FROM pragma_table_info('jobs')").all() as { name: string }[]).map((c) => c.name))
-      .not.toContain("status");
     const current = renderDatabaseTypes(db);
     expect(generated).toBe(current);
     const tables = db.query<{ name: string }, []>(
@@ -23,15 +21,15 @@ describe("migration-owned DB types", () => {
     const emittedTables = [...current.matchAll(/^  (".*"): \{$/gm)].map((match) => JSON.parse(match[1]));
     expect(emittedTables).toEqual(tables.map((table) => table.name));
     expect(emittedTables).toContain("movie_request_origins");
-    expect(emittedTables).toContain("job_commands");
+    expect(emittedTables).toContain("operations");
     expect(emittedTables).toContain("lifecycle_acquisitions");
     expect(emittedTables).toContain("asset_file_keys");
-    for (const obsolete of ["movie_versions","tv_versions","movie_acquisitions","asset_files","releases"])
+    for (const obsolete of ["jobs","job_commands","job_executions","movie_versions","tv_versions","movie_acquisitions","asset_files","releases"])
       expect(emittedTables).not.toContain(obsolete);
     expect(current).toContain('"inventory_id": GeneratedAlways<string | null>');
-    const jobType = generated.split('  "jobs": {')[1].split("  };")[0];
-    for (const dropped of ["status", "error", "attempt_count", "next_run_at", "updated_at"]) {
-      expect(jobType).not.toContain(`"${dropped}"`);
+    const operation = generated.split('  "operations": {')[1].split("  };")[0];
+    for (const column of ["receipt", "status", "failure", "failures", "due_ms", "updated_ms"]) {
+      expect(operation).toContain(`"${column}"`);
     }
   });
 

@@ -44,7 +44,7 @@ async function setup() {
   function count(table: string) { return (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n; }
   const outbox = () => db.query("SELECT * FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:tv:%'").all();
   const refreshJobs = new Set<number>();
-  const otherExecutions = () => db.query<{ job_id: number }, []>("SELECT id AS job_id FROM operation_receipts")
+  const otherExecutions = () => db.query<{ job_id: number }, []>("SELECT receipt AS job_id FROM operations")
     .all().filter(row => !refreshJobs.has(row.job_id));
   async function refresh(owner = repo) {
     const job = owner.jobs.schedule({ type: "tv_sync", maxAttempts: 1 });
@@ -629,7 +629,7 @@ test("normal tv_sync refreshes native season intent without Seerr and checkpoint
     const resolved = s.fixture.calls.resolve;
     await sync(bridge);
     expect(s.fixture.calls.resolve).toBeGreaterThan(resolved); expect(s.repo.tv.requests()).toHaveLength(1);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.outbox()).toEqual([]);
     expect(s.repo.tv.origins()).toEqual([]);
     expect(s.db.query("SELECT * FROM app_state WHERE key LIKE 'tv-seerr-feed:%'").all()).toEqual([]);
     const settings = s.repo.settings.ensureSettings();
@@ -660,7 +660,7 @@ test("native metadata intake logs unavailable mapping and fences configuration c
       return s.fixture.catalog.resolve(tmdbId);
     })).rejects.toThrow("configuration changed");
     expect(s.repo.tv.requestedEpisodes(first.requestId)).toHaveLength(1);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.outbox()).toEqual([]);
   } finally { await s.close(); }
 });
 
@@ -705,7 +705,7 @@ test("normal scheduler refreshes active native seasons without Sonarr or Seerr, 
     await Bun.sleep(220);
     expect(s.repo.jobs.listJobsByType("tv_sync")).toHaveLength(1);
     expect(s.repo.jobs.listJobsByType("movie_dual_write_sync")).toEqual([]);
-    expect(s.repo.jobs.listJobsByType("tv_acquire")).toEqual([]);
+    expect(s.outbox()).toEqual([]);
     expect(s.repo.tv.requestedEpisodes(first.requestId).map((ep) => ep.key)).toEqual(["tvdb:7004", "tvdb:7005"]);
     expect(s.fixture.calls.search).toBe(0); expect(s.fixture.calls.resolve).toBe(2);
   } finally { stop = true; await worker; await s.close(); }

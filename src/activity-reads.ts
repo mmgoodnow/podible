@@ -22,6 +22,14 @@ type TvActivity = AcquisitionRow & {
   missing_dates: string; publishing_acquisition: number | null;
 };
 
+// Activity links a video attempt to its operation only when the stored
+// command and operation ID agree on the same acquisition.
+function videoOperation(media: "movie" | "tv") {
+  const acquisition = sql`${media + ":"} || a.id`;
+  return sql`JOIN operations o ON o.kind='acquisition' AND o.id='acquisition:' || ${acquisition}
+    AND o.input_json->>'$.acquisitionId'=${acquisition}`;
+}
+
 export class ActivityReads {
   constructor(private readonly db: Database) {}
 
@@ -57,7 +65,7 @@ export class ActivityReads {
   movieAcquisitions(jobIds: number[]) {
     const history = requestReads;
     const {attempts,keys} = videoHistory(this.db,"movie");
-    return typedAll(this.db, sql<MovieActivity>`SELECT a.id,a.job_id,a.target_id,a.finished_at,
+    return typedAll(this.db, sql<MovieActivity>`SELECT a.id,o.receipt AS job_id,a.target_id,a.finished_at,
       CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
       EXISTS(SELECT 1 FROM ${sql.raw(history.movie)} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
@@ -67,10 +75,11 @@ export class ActivityReads {
         SELECT id FROM ${sql.raw(keys)} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${sql.raw(attempts)} a ON a.target_id=t.id
+      ${videoOperation("movie")}
       JOIN movies m ON m.id=t.movie_id
       LEFT JOIN retention_resources rr ON rr.namespace='movie-target' AND rr.resource_id=CAST(t.id AS TEXT)
-      WHERE a.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobIds)}))
-        OR (a.id=latest.id AND a.job_id IS NOT NULL AND a.finished_at IS NOT NULL AND t.active_version_id IS NULL)
+      WHERE o.receipt IN (SELECT value FROM json_each(${JSON.stringify(jobIds)}))
+        OR (a.id=latest.id AND a.finished_at IS NOT NULL AND t.active_version_id IS NULL)
       ORDER BY t.id,a.id DESC`);
   }
 
@@ -82,7 +91,7 @@ export class ActivityReads {
       SELECT target_id,attempt_id,request_id,air_date FROM ${tvClaimItems(this.db)}
       WHERE withdrawn_at IS NULL AND version_id IS NULL
     )
-    SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,a.id=latest.id AS latest,
+    SELECT a.id,o.receipt AS job_id,a.target_id,a.finished_at,a.decision_json,a.id=latest.id AS latest,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
       EXISTS(SELECT 1 FROM ${episodes} active WHERE active.entry_id=t.entry_id) AS available,
       COALESCE(rr.desired_presence='evicted',0) AS evicted, h.acquisition_id AS publishing_acquisition,
@@ -96,14 +105,15 @@ export class ActivityReads {
         SELECT id FROM ${sql.raw(keys)} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${sql.raw(attempts)} a ON a.target_id=t.id
+      ${videoOperation("tv")}
       JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${sql.raw(history.tv)} r ON r.id=a.request_id AND r.target_id=t.id
       LEFT JOIN ${sql.raw(pendingPublications(this.db,"tv"))} p ON p.target_id=t.id
       LEFT JOIN ${sql.raw(versionHistory("tv"))} h ON h.version_id=p.version_id
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
       WHERE EXISTS (SELECT 1 FROM ${sql.raw(history.tv)} WHERE target_id=t.id)
-        AND (a.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobIds)}))
-          OR (a.job_id IS NOT NULL AND a.finished_at IS NOT NULL AND
+        AND (o.receipt IN (SELECT value FROM json_each(${JSON.stringify(jobIds)}))
+          OR (a.finished_at IS NOT NULL AND
             (a.id=latest.id OR a.id IN (SELECT attempt_id FROM pending))))
       ORDER BY t.id,a.id DESC`);
   }
@@ -111,10 +121,11 @@ export class ActivityReads {
   acquisitionTorrents(media: "movie" | "tv", jobIds: number[]) {
     if (!jobIds.length) return [];
     const attempts = sharedVideoHistory(media);
-    return typedAll(this.db, sql<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }>`SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,a.job_id
-      FROM ${sql.raw(attempts)} a JOIN ${sql.raw(sharedVideoTransfers(media))} d ON d.acquisition_id=a.id
+    return typedAll(this.db, sql<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }>`SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,o.receipt AS job_id
+      FROM ${sql.raw(attempts)} a ${videoOperation(media)}
+      JOIN ${sql.raw(sharedVideoTransfers(media))} d ON d.acquisition_id=a.id
       JOIN lifecycle_transfers t ON t.registration_id=d.torrent_id
-      WHERE a.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobIds)})) ORDER BY a.id,t.registration_id DESC`);
+      WHERE o.receipt IN (SELECT value FROM json_each(${JSON.stringify(jobIds)})) ORDER BY a.id,t.registration_id DESC`);
   }
 
   tvTitle(entryId: number) {

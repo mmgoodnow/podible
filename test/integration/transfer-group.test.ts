@@ -231,3 +231,24 @@ test("a restarted acquisition authenticates every subscribed registration before
   expect(f.client.resumes).toEqual(f.hashes);
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
 });
+
+test("each part can wake the same writer after restart", async () => {
+  using f = fixture();
+  await f.automatic();
+  f.expectGroup();
+  const owner = f.op(0).id;
+  for (const index of [1, 2, 0]) {
+    f.reopen();
+    expect(f.op(index).id).toBe(owner);
+    expect(f.op(index).due_ms).toBeGreaterThan(Date.now());
+    expect(f.repo.operations.signalTransfers("torrent:unrelated")).toBe(0);
+    f.complete(index);
+    expect(f.signal(index)).toBe(1);
+    expect(await f.tick()).toBe(true);
+    expect(f.client.adds).toEqual(f.hashes);
+    if (index !== 0) expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+  }
+  f.reopen();
+  expect(f.op(0).status).toBe("done");
+  expect(f.repo.assets.editions(f.book.id).audio!.containers).toHaveLength(3);
+});

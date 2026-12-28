@@ -12,7 +12,7 @@ import type { ScheduleInput } from "../../src/db/operations";
 import { itemJobs, operations, openLibraryStore } from "../../src/runtime/persistence/operations";
 import { album, tracks, workId } from "../fixtures/album-family";
 import { fixtureMovie } from "../fixtures/movie-services";
-import { orderedInstallation } from "../fixtures/ordered-album";
+import { albumClients } from "../fixtures/album";
 import { storesForJobs, testStores } from "../fixtures/stores";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
@@ -43,7 +43,7 @@ test("TV and book acquisitions resolve only from their persisted grants",()=>{
 test("removing an installed family fences ordinary requests and scheduler admissions without effects", () => {
   using root = mkdtempDisposableSync(join(tmpdir(),"scoped-jobs-"));
   using db = openDatabase(":memory:");
-  const registrations = orderedInstallation(root.path).descriptors.map(familyIdentity);
+  const registrations = albumClients(root.path).families.descriptors.map(familyIdentity);
   const base = openLibraryStore(db,undefined,registrations);
   const user = storesForJobs(db,base).identity.upsertUser({provider:"local",providerUserId:"1",username:"viewer"});
   for (const removed of registrations) {
@@ -122,7 +122,7 @@ test("ordered admission requires a proven scoped identity and the exact owner's 
   using root = mkdtempDisposableSync(join(tmpdir(),"admission-"));
   using db = openDatabase(":memory:");
   const base = openLibraryStore(db);
-  const registrations = orderedInstallation(root.path).descriptors.map(familyIdentity);
+  const registrations = albumClients(root.path).families.descriptors.map(familyIdentity);
   const jobs = base.forFamilies(registrations);
   const registration = registrations.find(entry=>entry.family===album.family)!;
   const work = {workId,items:tracks};
@@ -163,7 +163,7 @@ test("ordered admission requires a proven scoped identity and the exact owner's 
 test("ordered feed replay verifies the current owner but shares one receipt across claimants", () => {
   using root = mkdtempDisposableSync(join(tmpdir(),"admission-feed-"));
   using db = openDatabase(":memory:");
-  const registrations = orderedInstallation(root.path).descriptors.map(familyIdentity);
+  const registrations = albumClients(root.path).families.descriptors.map(familyIdentity);
   const jobs = openLibraryStore(db,undefined,registrations);
   const items = itemJobs(db,jobs);
   const work = {workId,items:tracks};
@@ -199,7 +199,7 @@ test("ordered feed replay verifies the current owner but shares one receipt acro
 test("withdrawal keeps shared demand and revokes a stale worker lease with the last claim", () => {
   using root=mkdtempDisposableSync(join(tmpdir(),"withdraw-"));
   using db=openDatabase(":memory:");
-  const registrations=orderedInstallation(root.path).descriptors.map(familyIdentity);
+  const registrations=albumClients(root.path).families.descriptors.map(familyIdentity);
   const jobs=openLibraryStore(db,undefined,registrations);
   const items=itemJobs(db,jobs);
   const work={workId,items:tracks};

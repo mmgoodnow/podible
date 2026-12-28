@@ -15,8 +15,9 @@ import * as openlibrary from "../../src/library/openlibrary";
 import * as hydration from "../../src/library/hydration";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { createFixtureMovieServices,fixtureMovie } from "../fixtures/movie-services";
-import { orderedAlbum } from "../fixtures/ordered-album";
-import { album } from "../fixtures/album";
+import { bindCatalogs } from "../../src/runtime/family-host";
+import { linkedFamilies } from "../../src/media/formats";
+import { albumRegistration, albumRequest } from "../fixtures/album-family/lifecycle";
 
 test("fresh and converted libraries roll back unscheduled requests and replay committed requests once",async()=>{
   const openLibraryKey="/works/OL123W";
@@ -39,21 +40,25 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
       repo.identity.createSession(user.id,key);
       const catalog = fixtureTvCatalog();
       const ctx = () => rpcContext(repo, "reader", {
-        movieServices: createFixtureMovieServices(root).services, itemServices: orderedAlbum(root), providers: { tv: catalog },
+        movieServices: createFixtureMovieServices(root).services, itemServices: bindCatalogs(linkedFamilies,[albumRegistration]), providers: { tv: catalog },
       });
       const restart=()=>{
         db.close();
         db=openDatabase(path);
         repo=testStores(db);
       };
-      const snapshot=()=>["lifecycle_requests","lifecycle_request_items","lifecycle_acquisitions","operations"]
-        .map(table=>db.query("SELECT count(*) FROM "+table).values()[0]![0]);
+      const snapshot=()=>({
+        requests: db.query("SELECT id FROM lifecycle_requests ORDER BY id").values(),
+        items: db.query("SELECT id,item_id FROM lifecycle_request_items ORDER BY id,item_id").values(),
+        acquisitions: db.query("SELECT id FROM lifecycle_acquisitions ORDER BY id").values().flat(),
+        operations: db.query("SELECT id,receipt FROM operations ORDER BY id").values(),
+      });
       const tv = tvRouter.routes.request;
       const commands=[
         async()=>{const r=await ctx().execute(libraryRouter.routes.create, {openLibraryKey});expect(new Set(r.acquisition_ids).size).toBe(2);expect(r.acquisition_ids).toContain(r.acquisition_id!);return [r.book!.id,...r.acquisition_ids.sort()];},
         async()=>{const {request:r}=await ctx().execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId});return [r.id,r.acquisition!.id];},
         async()=>{const {request:r}=await ctx().execute(tv, {tmdbId:70,seasonNumbers:[1]});return [r.requestId];},
-        async()=>{const r=await ctx().execute(itemsRouter.routes.request, album);return [r.requestId,r.acquisitionId];},
+        async()=>{const r=await ctx().execute(itemsRouter.routes.request, albumRequest);return [r.requestId,r.acquisitionId];},
       ];
       for(const command of commands){
         const before=snapshot();
@@ -65,9 +70,13 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
         const ids=await command();
         const committed=snapshot();
         const expected=command===commands[0]?2:1;
-        expect(committed[2]).toBe(Number(before[2])+expected);
-        expect(committed.slice(3,5)).toEqual(before.slice(3,5));
-        expect(committed[5]).toBe(Number(before[5])+expected);
+        const added = committed.acquisitions.filter(id=>!before.acquisitions.includes(id));
+        expect(added).toHaveLength(expected);
+        expect(committed.operations).toHaveLength(before.operations.length + expected);
+        for (const id of added) {
+          expect(db.query(`SELECT id FROM operations WHERE kind='acquisition'
+            AND input_json->>'$.acquisitionId'=?`).values(id)).toEqual([["acquisition:"+id]]);
+        }
         restart();
         expect(await command()).toEqual(ids);
         expect(snapshot()).toEqual(committed);

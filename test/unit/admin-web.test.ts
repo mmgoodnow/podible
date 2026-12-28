@@ -389,6 +389,20 @@ describe("operational facts from the execution authority", () => {
     }
   });
 
+  test("a mismatched operation cannot claim a movie or its live download in Activity", async () => {
+    await using f = await fixture();
+    const { acquisition } = downloadingMovie(f, 209);
+    const receipt = f.repo.jobs.acquisitionReceipt("movie:" + acquisition.id);
+    await managedSource(f, acquisition.id, "movie", "9".repeat(40), "movie-209");
+    const reads = f.repo.activityReads;
+    expect(reads.movieAcquisitions([receipt])).toMatchObject([{ job_id: receipt, id: acquisition.id }]);
+    expect(reads.acquisitionTorrents("movie", [receipt])).toMatchObject([{ job_id: receipt }]);
+    expect(f.db.run("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId',?) WHERE receipt=?",
+      ["tv:" + acquisition.id, receipt]).changes).toBe(1);
+    expect(reads.movieAcquisitions([receipt])).toEqual([]);
+    expect(reads.acquisitionTorrents("movie", [receipt])).toEqual([]);
+  });
+
   test("a second request does not reset the shared movie download", async () => {
     await using f = await fixture();
     const first = movieAcquisition(f, 208, "running");

@@ -41,6 +41,7 @@ async function startupMaintenance(db: Database, stopping: () => boolean) {
 /** Local fixture hooks are functions loaded inside the worker, not serialized executors. */
 export async function bootBackgroundWorker(options: {
   families?: typeof linkedFamilies;
+  lifecycleReaders?: Parameters<typeof createOperationRuntime>[0]["lifecycleReaders"];
   startupMaintenance?: boolean;
   execution?: Parameters<typeof createOperationRuntime>[3];
 } = {}): Promise<void> {
@@ -69,6 +70,7 @@ export async function bootBackgroundWorker(options: {
     const context = {
       db,
       ...host,
+      lifecycleReaders: options.lifecycleReaders,
       recentWorkMatches: new RecentWorkMatches(),
       getSettings() {
         const settings = config.readSettings();

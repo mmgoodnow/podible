@@ -56,7 +56,7 @@ export function albumClients(parent:string) {
   return {...disc,families,services:bindWorkerFamilies(families).itemServices!};
 }
 
-export function albumIntegrations(parent:string,complete=()=>true) {
+export function albumIntegrations(parent:string) {
   const {contentRoot:root,downloadRoot} = itemStorage(parent);
   const destinations = new Map<string,string>();
   const ids = new Map<string,string>();
@@ -294,7 +294,6 @@ export function albumIntegrations(parent:string,complete=()=>true) {
         else published.delete(version);
       },
       async verify(version, coverage) {
-        if (!complete()) return "pending";
         const visible = published.get(version);
         if (!visible) return [];
         return coverage.filter(entry => visible.some(old => old.itemId === entry.itemId))

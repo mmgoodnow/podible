@@ -8,6 +8,8 @@ import * as service from "../../src/library/service";
 import { bookTorrent, bookProviders } from "../fixtures/book-providers";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
+import { journal } from "@podible/lifecycle/engine-journal";
+import { restore } from "../../src/worker/lifecycle/session";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { silentMp3 } from "../mocks/book-torrent";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -28,7 +30,6 @@ test("returning demand resumes an externally paused book after withdrawal and el
     const io = bookProviders(client,()=>[part]);
     using ports = io.ports();
     const {acquisitionId} = service.admitBookFormats(forBookAdmission(repo),book.id,["audio"]);
-    const jobId = repo.jobs.acquisitionReceipt(acquisitionId!);
     const id = "acquisition:"+acquisitionId;
     expect(await tick()).toBe(true);
     const hash = repo.bookReleases.forBook(book.id)[0]!.info_hash;
@@ -44,25 +45,27 @@ test("returning demand resumes an externally paused book after withdrawal and el
     const restarted = testStores(db);
     setSystemTime(new Date(snapshot.observedAt));
     restarted.catalog.recordRequest(book.id, reader.id);
-    service.admitBookFormats(forBookAdmission(restarted), book.id, ["audio"]);
+    const { acquisitionId: resumed } = service.admitBookFormats(forBookAdmission(restarted), book.id, ["audio"]);
+    if (!resumed) throw Error("Returning demand was not admitted");
     expect(await tick()).toBe(true);
-    expect(restarted.jobs.listJobsByType("acquisition").map(job=>job.id)).toEqual([jobId]);
+    expect(restarted.jobs.bookReservations(book.id, ["audio"]).map(row => row.acquisition)).toEqual([resumed]);
+    expect(client.adds).toEqual([hash]);
     expect(client.resumes).toEqual([hash, hash]);
     expect(snapshot.state).toBe("downloading");
-    expect(restarted.operations.get(id)).toMatchObject({ stage: "run", status: "waiting" });
-    const saved = () => JSON.parse(restarted.operations.get(id)!.state_json!).members[0].saved.progress;
-    const start = Date.parse(snapshot.observedAt);
-    expect(saved()).toMatchObject({ lastBytes: 0, progressedAt: start, awaitingStart: true });
+    expect(restarted.operations.get("acquisition:" + resumed)).toMatchObject({ stage: "run", status: "waiting" });
+    const progress = () => restore(resumed, journal(db, resumed).read()).state.transfers[0]!.members[0]!.lastProgress;
+    const start = snapshot.observedAt;
+    expect(progress()).toBe(start);
 
     // Another inactive read must not buy another window after the SQLite round trip.
     snapshot.state = "inactive";
-    snapshot.observedAt = new Date(start + 60_000).toISOString();
+    snapshot.observedAt = new Date(Date.parse(start) + 60_000).toISOString();
     setSystemTime(new Date(snapshot.observedAt));
     expect(await tick()).toBe(true);
-    expect(saved()).toMatchObject({ lastBytes: 0, progressedAt: start, awaitingStart: true });
+    expect(progress()).toBe(start);
     expect(client.adds).toEqual([hash]);
     expect(io.searches).toBe(1);
-    expect(restarted.jobs.listJobsByType("download")).toHaveLength(0);
+    expect(db.query("SELECT native_id FROM lifecycle_transfers").values()).toEqual([[hash]]);
   } finally {
     setSystemTime();
     db.close();

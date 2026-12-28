@@ -30,6 +30,8 @@ const targets = z.array(target).min(1).max(batchLimit);
 const outcome = z.strictObject({
   status: z.enum(["queued", "repaired", "unchanged"]),
   jobIds: z.array(z.number().int().positive().safe()),
+  // Receipts written before acquisitions had their own IDs omit this field.
+  acquisitionIds: z.array(z.string().min(1)).optional(),
   reasons: z.array(z.strictObject({ code: z.string(), message: z.string() })),
 });
 const receipt = outcome.extend({ key, revision: digest });

@@ -113,7 +113,7 @@ export async function scenario(f:Awaited<ReturnType<typeof fixture>>,name:string
     expect(count("model")).toBe(0);
     return replay;
   }
-  return {tv,rpc,active,notices,count,present,run,tones,stream,download,save,sql,turns};
+  return {tv,serve,rpc,active,notices,count,present,run,tones,stream,download,save,sql,turns};
 }
 
 export async function requestAcrossFamilies(app:Awaited<ReturnType<typeof scenario>>) {

@@ -5,8 +5,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { movieLibrary } from "../fixtures/movie-library";
 import { catalog } from "../fixtures/tv-services";
-import { orderedInstallation } from "../fixtures/ordered-album";
-import { album } from "../fixtures/album";
+import { albumRegistration, albumRequest } from "../fixtures/album-family/lifecycle";
 
 test("private requests reject unrelated viewers, stale ids and cross-site writes on the live HTTP router",async()=>{
   const s=await movieLibrary();
@@ -16,7 +15,7 @@ test("private requests reject unrelated viewers, stale ids and cross-site writes
     const admin=repo.identity.upsertUser({provider:"local",providerUserId:"operator",username:"operator",isAdmin:true});
     for(const [key,person] of [["owner",user],["other",second],["admin",admin],["app",second]] as const)
       repo.identity.createSession(person.id,hashSessionToken(key),null,key==="app"?"app":"browser");
-    const handle=createPodibleFetchHandler(repo.db,Date.now(),null,{families:orderedInstallation(s.root)});
+    const handle=createPodibleFetchHandler(repo.db,Date.now(),null,{lifecycleReaders:[albumRegistration]});
     const call=async(key:string,method:string,params:object={},origin="https://library.invalid")=>{
       const headers=new Headers({"Content-Type":"application/json",origin});
       if(key==="app") headers.set("Authorization","Bearer app");
@@ -38,7 +37,7 @@ test("private requests reject unrelated viewers, stale ids and cross-site writes
     const entry=catalog();
     const tv=repo.tv.request(user.id,entry,defaultVideoQualityPolicy,[entry.episodes[0]!.key]);
     const book=repo.catalog.createBook({title:"Private",author:"An author",addedByUserId:user.id});
-    const record=(await call("owner","items.request",album)).result;
+    const record=(await call("owner","items.request",albumRequest)).result;
     expect(record.requestId).toBeString();
     for(const [method,id] of [
       ["requests.get",request.requestId],["requests.retry",request.requestId],
@@ -55,7 +54,7 @@ test("private requests reject unrelated viewers, stale ids and cross-site writes
       const stale=await call("owner",method,{...params,requestId:method.startsWith("items.")?randomUUID():999999});
       expect(stale.error?.code,method).toBeOneOf([-32000,-32003]);
     }
-    expect((await call("owner","items.request",{...album,family:"unknown"})).error).toBeDefined();
+    expect((await call("owner","items.request",{...albumRequest,family:"unknown"})).error).toBeDefined();
     expect((await call("app","library.withdraw",{bookId:book.id})).result.withdrawn).toBe(false);
     expect(repo.catalog.claims({id:book.id,addedAt:book.added_at})).toHaveLength(1);
     for(const [method,params] of [["library.withdraw",{bookId:book.id}],["requests.withdraw",{requestId:request.requestId}],

@@ -9,10 +9,10 @@ import { randomUUID } from "node:crypto";
 import { promises as fs, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { stagePublication } from "../../src/db/lifecycle/publications";
 import { VersionStore } from "@podible/lifecycle/store";
-import { bridge, historicalFixture } from "../fixtures/application";
+import { bridge, historicalFixture, previousInstallation } from "../fixtures/application";
 import { Database } from "bun:sqlite";
 import { RecoveryService } from "../../src/media/recovery";
 import { readMigrationCoverage } from "../../src/media/library-migration";
@@ -368,9 +368,18 @@ test("digest-only recovery bindings fail closed even for the original exact comm
     expect(intact.run("UPDATE app_state SET value_json=? WHERE key=?", [JSON.stringify(previousReceipt),previousKey]).changes).toBe(1);
   }
   bridge(file);
-  using db = openDatabase(file);
+  // The archived worker converts the digest-only binding. Its recovery tables
+  // are unchanged in revision 61, the supported source for the current upgrade.
+  const source = path.join(f.root,"previous.sqlite");
+  previousInstallation(source);
+  using db = new Database(source);
+  db.run("ATTACH DATABASE ? AS legacy", [file]);
+  expect(db.query("SELECT key FROM legacy.app_state WHERE key GLOB 'recovery-operation*'").all()).toEqual([]);
+  db.exec(`INSERT INTO lifecycle_recovery_operations SELECT * FROM legacy.lifecycle_recovery_operations;
+    INSERT INTO lifecycle_recovery_targets SELECT * FROM legacy.lifecycle_recovery_targets;
+    DETACH DATABASE legacy;`);
+  initializeApplication(db);
   const repo = testStores(db), service = new RecoveryService(forRecoveryService(repo));
-  expect(db.query("SELECT key FROM app_state WHERE key GLOB 'recovery-operation*'").all()).toEqual([]);
   expect(service.operation({operationId:previous.operationId})).toEqual({status:"recorded",command:previous,receipts:[previousReceipt]});
   expect(service.recover(previous).results).toEqual([previousReceipt]);
   const wrong = { ...command, targets: [{ ...command.targets[0]!, expectedRevision: "f".repeat(64) }] };
@@ -398,6 +407,18 @@ test.each([
   expect(() => f.service.recover(command)).toThrow(error);
   expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
   expect(pendingOperations(f.db)).toHaveLength(0);
+});
+
+test("malformed acquisition IDs prevent recovery receipt replay", async () => {
+  await using f = await fixture();
+  const command = f.command(f.keys[0]!, "queue-acquisition");
+  expect(f.service.recover(command).results[0]!.status).toBe("queued");
+  expect(f.db.run(`UPDATE lifecycle_recovery_targets
+    SET receipt_json=json_set(receipt_json,'$.acquisitionIds',json_array('')) WHERE operation_id=?`, [command.operationId]).changes).toBe(1);
+  const before = f.db.query("SELECT total_changes() AS n").get();
+  expect(() => f.service.operation({ operationId: command.operationId })).toThrow("acquisitionIds");
+  expect(() => f.service.recover(command)).toThrow("acquisitionIds");
+  expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
 });
 
 test("outbox failure rolls back acquisition, operation, and success receipt; exact operation retry remains usable", async () => {
