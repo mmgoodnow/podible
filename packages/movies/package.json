@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./family": "./family.ts",
     "./import": "./import.ts",
     "./identity": "./identity.ts",
     "./plex": "./plex.ts",

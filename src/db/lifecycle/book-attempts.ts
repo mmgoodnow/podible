@@ -52,7 +52,10 @@ export function bookReleaseRows(db: Database) {
     .innerJoin("lifecycle_release_sources as a", join => join.on("a.release_id", "=", sql<string>`'book:' || o.id`))
     .innerJoin("lifecycle_releases as source","source.id","a.release_id")
     .selectAll("o").select(["source.provider", "source.external_id as provider_guid", "a.created_at as snatched_at",
-      sql<string>`CASE WHEN a.phase IN ('snatched','downloading') THEN coalesce((
+      sql<string>`CASE WHEN a.phase IN ('snatched','downloading') AND EXISTS (
+        SELECT 1 FROM operations op WHERE op.id='acquisition:'||a.acquisition_id AND op.kind='acquisition'
+          AND op.status='failed') THEN 'failed'
+        WHEN a.phase IN ('snatched','downloading') THEN coalesce((
         SELECT CASE WHEN j.status='cancelled' OR NOT (${bound}) THEN NULL
           WHEN j.stage='inspect' AND json_extract(j.state_json,'$.release')=o.id THEN 'downloaded'
           WHEN j.stage='observe-transfer' AND EXISTS (
@@ -76,18 +79,36 @@ export function importReopened(db: Database, releaseId: number, jobId: number) {
     .where("a.status", "=", "open").where("s.phase", "=", "failed"));
 }
 
+// The storage key is (format, native identity), independent of the URL
+// used to discover it. Re-observing our own transfer is always allowed.
+export function conflictingBookSource(db: Database, acquisition: string, format: string, offer: string, hash: string) {
+  return !!typedGet(db, sql`SELECT 1 FROM book_offers b
+    WHERE b.media_type=${format} AND b.info_hash=${hash} AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id
+      WHERE p.acquisition_id=${acquisition} AND p.release_id='book:'||b.id
+        AND t.native_id=b.info_hash AND t.offer_key=${offer})`);
+}
+
 class BookAttempts {
   private readonly store: AttemptStore;
   constructor(private readonly db: Database) { this.store = new AttemptStore(db); }
 
   create({ provider, provider_guid, ...offer }: Omit<BookOffer, "id">, phase: ReleaseStatus, createdAt: string,
-    reason: Parameters<AttemptStore["recordSource"]>[2] = "initial", writer?:number|string) {
+    reason: Parameters<AttemptStore["recordSource"]>[2] = "initial", writer?:number|string, granted?:string) {
     const row = typedGet(this.db, dbSql.insertInto("book_offers").values(offer).returning("id"));
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;
     const item = offer.media_type + ":" + offer.book_id;
     if (typeof writer === "number" && !typedGet(this.db, dbSql.selectFrom(operationReceipts.as("j")).select("id").where("id", "=", writer).where("type", "=", "acquire").where("book_id", "=", offer.book_id))) throw Error("Missing release writer");
-    this.store.recordSource({id,provider,externalId:provider_guid},item,reason,phase,createdAt,writer);
+    if (granted && granted !== item) {
+      if (typeof writer !== "string" || !typedGet(this.db, sql`SELECT 1 FROM lifecycle_items
+        WHERE id=${granted} AND format=${offer.media_type} AND work_id=${"book:" + offer.book_id}
+          AND id=${item} || ':' || policy_key`)) throw Error("Invalid book release grant");
+      // Physical asset provenance uses the work's storage item. This is
+      // evidence only and never authorizes publishing to the general slot.
+      this.store.cover(writer,[item],"evidence");
+    }
+    this.store.recordSource({id,provider,externalId:provider_guid},granted ?? item,reason,phase,createdAt,writer);
     return row.id;
   }
 

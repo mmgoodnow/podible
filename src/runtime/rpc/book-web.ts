@@ -71,10 +71,8 @@ export function bindings(db: Database, jobs: LibraryStore) {
   const chapters = analyses(db);
   const releases = bookReleases(db);
   const watch = bindWatchReads(db, jobs);
-  const parts = jobs.acquisitionParts;
   const status = {
-    ...methods(jobs, "discoveryDecision", "latestDiscovery", "getJobStatus", "getJobs"),
-    acquisitionParts: methods(parts, "requestedParts"),
+    ...methods(jobs, "discoveryDecision", "latestDiscovery", "discoveryProgress"),
     assets: methods(assets, "editions"),
   };
   const requests = {

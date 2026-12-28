@@ -13,7 +13,7 @@ import { fixture } from "../fixtures/pressure";
 import { fixtureMovie,createFixtureMovieServices } from "../fixtures/movie-services";
 import { fixtureServices } from "../fixtures/tv-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
-import { fixture as audio, matching, releases } from "../fixtures/audio-editions";
+import { fixture as audio } from "../fixtures/audio-editions";
 import { addressFor, drainDeliveries } from "../fixtures/notifications";
 import { threeVolumes } from "../fixtures/three-volumes";
 
@@ -36,7 +36,7 @@ function viewers(repo:TestStores) {
 }
 
 test("two readers and a simultaneous repeat share one recording and receive one notice each",async()=>{
-  const f=await audio(prompt=>matching(prompt,"narrated",[releases[2]!.title]));
+  const f=await audio();
   try {
     const {requests,verify}=viewers(f.repo);
     const result=await Promise.all(requests.map(ctx=>ctx().execute(bookWebRouter.routes.requestAudioEdition,
@@ -44,8 +44,7 @@ test("two readers and a simultaneous repeat share one recording and receive one 
     expect(new Set(result.map(r=>r.jobId)).size).toBe(1);
     await f.observing(result[0]!.jobId!);
     await f.complete("reading");
-    await f.until(async()=> (await f.status("narrated")).status==="ready");
-    await f.until(()=>f.repo.jobs.getJobStatus(result[0]!.jobId!)==="succeeded");
+    await f.published("narrated",result[0]!.jobId!);
     expect(f.torrentClient.adds).toHaveLength(1);
     expect(f.repo.catalog.claims(f.repo.catalog.getBook(f.book.id)!)).toHaveLength(2);
     await verify(f.repo);

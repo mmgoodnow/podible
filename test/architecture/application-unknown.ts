@@ -281,7 +281,7 @@ async function interruptedPublication(ambiguous: boolean) {
 
   // Only the opening is still wanted. The two tracks share one physical file.
   const opening = tracks[0]!, encore = tracks[1]!;
-  policy.resolve = async () => ({ workId, items: [opening] });
+  policy.sources.lookup = async () => ({ workId, items: [opening] });
   await f.app.rpc<ItemResult>("items.request", album, "second");
   await f.app.rpc("items.withdraw", { requestId: first.requestId });
   indexer.search = async () => { calls.push("search"); return [offer("replacement")]; };

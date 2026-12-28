@@ -1,5 +1,6 @@
+import { resolveReleaseIndexes } from "@podible/engine/rules";
 import { expect, test } from "bun:test";
-import { CandidateHistory, candidatePolicy, discover, inventory, rankReviewed, searchSources, replacementAvailable } from "@podible/engine/choices";
+import { CandidateHistory, candidatePolicy, discover, inventory, searchSources, replacementAvailable } from "@podible/engine/choices";
 import { nextProviderDelay } from "@podible/application/providers";
 import { RejectedRelease } from "@podible/engine/rejections";
 
@@ -94,12 +95,9 @@ test("item indexes refer to the screened batch and cannot restore an excluded pa
   const history = new CandidateHistory([]);
   history.exclude([], ["abc"]);
   const selected = rows.filter(r => !history.excludes(r.release.id, r.transfer.nativeId));
-  const rank = (index:number) => rankReviewed(selected, selected.map(row => [row.release]), offers => {
-    expect(offers.map(row => row.id)).toEqual(["backup"]);
-    return [[index]];
-  });
-  expect(rank(0)).toEqual([rows[1]]);
-  expect(()=>rank(1)).toThrow("unreviewed release group");
+  expect(selected.map(row => row.release.id)).toEqual(["backup"]);
+  expect(resolveReleaseIndexes(selected,[0])).toEqual([rows[1]]);
+  expect(()=>resolveReleaseIndexes(selected,[1])).toThrow("unknown index");
 });
 
 test("stalled packs split distinct groups of only still missing requested episodes", () => {

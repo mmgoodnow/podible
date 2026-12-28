@@ -4,7 +4,6 @@ import {
 } from "@podible/books/performance";
 import { z } from "zod";
 import type { LibraryStore } from "../db/library-store";
-import type { AcquisitionParts } from "../db/lifecycle/parts";
 import type { BookAssets } from "./book-assets";
 import type { BookCatalog } from "./book-catalog";
 
@@ -12,8 +11,7 @@ export { audioEditionLabels, audioEditionSchema, type AudioEdition };
 export { matchesPerformance, performanceFields } from "@podible/books/performance";
 
 type Decision = Pick<LibraryStore,"discoveryDecision">;
-type Assignment = { acquisitionParts: Pick<AcquisitionParts,"requestedParts"> };
-type EditionStatusReads = Decision & Assignment & Pick<LibraryStore,"latestDiscovery" | "getJobStatus" | "getJobs"> & {
+type EditionStatusReads = Decision & Pick<LibraryStore,"latestDiscovery" | "discoveryProgress"> & {
   assets: Pick<BookAssets,"editions">;
 };
 
@@ -25,6 +23,12 @@ const decision = z.strictObject({
 });
 type EditionRequest = z.infer<typeof decision>;
 
+export function parseEditionRequest(data: unknown) {
+  const request = decision.parse(data);
+  if (request.policy !== policy(request.edition,request.spec ?? {})) throw Error("Audiobook policy changed");
+  return request;
+}
+
 export const audioEditionStatusSchema = z.object({
   edition: audioEditionSchema,
   status: z.enum(["idle", "queued", "searching", "importing", "ready", "no_match", "failed"]),
@@ -34,9 +38,7 @@ export const audioEditionStatusSchema = z.object({
 type Status = z.infer<typeof audioEditionStatusSchema>;
 
 function getRequest(repo: Decision, jobId: number): EditionRequest {
-  const request = decision.parse(repo.discoveryDecision(jobId));
-  if (request.policy !== policy(request.edition,request.spec ?? {})) throw Error("Audiobook policy changed");
-  return request;
+  return parseEditionRequest(repo.discoveryDecision(jobId));
 }
 
 export function recoveryPerformance(repo:Decision & Pick<LibraryStore,"latestDiscovery">,bookId:number,key:string) {
@@ -59,13 +61,13 @@ export function readAudioEditionStatus(repo: EditionStatusReads, bookId: number,
     return option?.manifestation.kind === "audio" &&
       option.containers.length === candidate.count ? status("ready", candidate.id) : status("failed");
   }
-  const parent = repo.getJobStatus(jobId);
-  if (parent === "queued") return status(candidate ? "importing" : "queued");
-  if (parent === "running") return status(candidate ? "importing" : "searching");
-  const downstream = Object.values(candidate ? repo.acquisitionParts.requestedParts(jobId,candidate.id) : {}).map(part=>part.writer);
-  if ([...repo.getJobs(downstream).values()].some((job) => job.status === "queued" || job.status === "running"))
-    return status("importing");
-  return status(!downstream.length && request.noMatch && parent === "succeeded" ? "no_match" : "failed");
+  const progress = repo.discoveryProgress(jobId);
+  if (progress.status === "queued" || progress.status === "running") {
+    if (progress.transferring || candidate) return status("importing");
+    if (progress.waitingForRetry) return status("no_match");
+    return status(progress.status === "queued" ? "queued" : "searching");
+  }
+  return status(request.noMatch && progress.status === "succeeded" ? "no_match" : "failed");
 }
 
 export function queueAudioEditionRequest(repo: EditionStatusReads & Pick<LibraryStore,"transaction" | "admit"> & {catalog:Pick<BookCatalog,"recordRequest">}, bookId: number, edition: AudioEdition, userId?:number, spec:Constraints={}): Status {

@@ -1,3 +1,8 @@
+import { fixture as libraryFixture } from "../fixtures/pressure";
+import { albumUpgrade } from "../fixtures/album-upgrade";
+import { albumRequest } from "../fixtures/album-family/lifecycle";
+import { scenario } from "../architecture/lifecycle-library";
+import { sourceRow } from "../architecture/lifecycle-client";
 import { operationDispatcher as runWorker } from "../../src/worker/operation-dispatcher";
 import { historicalItemFeed } from "../fixtures/historical-reuse";
 import { forItemMatches } from "../fixtures/inputs";
@@ -99,7 +104,7 @@ function fixture(storage: "fresh" | "converted" = "converted") {
     app.repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
   }
   return {
-    ...clients, app, policy:registration.policy,
+    ...clients, app,
     restart() {
       db.close();
       db = openDatabase(path);
@@ -1601,21 +1606,9 @@ test.each(["intact", "rewound"])("multipart album withdrawal settles only the pe
   expect(f.removals).toEqual([]);
 });
 
-test("a ranking cannot supply a transfer outside discovery", async () => {
-  using f = fixture("fresh");
-  f.policy.rank = (_,offers) => {
-    expect(offers.every(row => !("transfer" in row) && Object.isFrozen(row))).toBe(true);
-    return [[0,offers.length]];
-  };
-  const {jobId} = await f.app.command("first");
-  await expect(f.app.step(jobId!)).rejects.toThrow("unknown index");
-  expect(f.registrations).toEqual([]);
-});
-
 test.each(["waiting","absent","conflict"] as const)("a blocked album resumes only from its original checkpoint (%s)", async scenario => {
   using f = fixture("fresh");
   f.services.discover = async () => ["original","remaster"].map(offer);
-  f.policy.rank = (_,offers) => offers.map((_,i) => [i]);
   const job = (await f.app.command("first")).jobId!;
   if (scenario === "absent") {
     f.state.interrupt = true;
@@ -1794,16 +1787,11 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
     if (name === "alias") entry.transfer = offer("inferior").transfer;
     return entry;
   });
-  f.policy.rank = (_,offers) => offers.map((_,i) => [i]);
   let interrupt = true;
-  f.policy.assess = (item, choice, evidence) => {
-    expect(item.active).toBe(original!);
-    const name = choice[0]!.externalId;
-    if (name === "equal") return {eligibility:"eligible",improvement:"equal"};
-    if (name === "remaster" && interrupt) throw new Error("Interrupted before second add");
-    if (evidence.phase === "release") return {eligibility:"needs-verification",improvement:"unknown"};
-    expect(evidence.files).toEqual([f.disc(name)]);
-    return {eligibility:"eligible",improvement:name === "inferior" && item.id.endsWith(":opening") ? "worse" : "better"};
+  const fetch = f.services.metainfo;
+  f.services.metainfo = async selection => {
+    if (selection.release.externalId === "remaster" && interrupt) throw new Error("Interrupted before second add");
+    return fetch(selection);
   };
   const upgrade = (await f.app.command("first","upgrade",{requestId})).jobId!;
   f.state.interrupt = true;
@@ -1876,26 +1864,37 @@ test.each(["recording","publisher"])("external %s evidence prevents a listed upg
 });
 
 test("an unverified upgrade finishes without publishing, leaving room for a future attempt", async () => {
-  using f = fixture();
-  const {command, run, expectTracks, db} = f.app;
-  const first = await command("first");
-  await run(first.jobId!);
-  const [original] = f.published.keys();
-  const assess = f.policy.assess;
-  f.policy.assess = () => ({eligibility:"needs-verification",improvement:"better"});
-  const params = { requestId:first.requestId };
-  const upgrade = (await command("first","upgrade",params)).jobId!;
-  await run(upgrade);
-  expectTracks(1,original!);
-  expect(f.published.size).toBe(1);
-  expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE reason='upgrade'").values()).toEqual([["finished"]]);
-  f.policy.assess = assess;
-  const next = (await command("first","upgrade",params)).jobId!;
-  expect(next).not.toBe(upgrade);
-  await run(next);
-  expect(f.published.size).toBe(2);
-  expect(f.registrations).toEqual(["original","remaster"]);
-});
+  await using f = await libraryFixture();
+  const app = await scenario(f, "unverified-upgrade", true);
+  const { original, upgrade } = await albumUpgrade(f.root, app);
+  await app.present([original]);
+  const request = await app.rpc("items.request", albumRequest);
+  await app.run();
+  const active = () => app.sql("SELECT item_id, version_id, publisher_id FROM lifecycle_publications WHERE status='active'");
+  const before = active();
+  expect(before).toHaveLength(1);
+  expect(before[0]![2]).toEqual(request.acquisitionId);
+  const attempt = async (path: string) => {
+    await app.present([{ ...original, visible: false }, { ...upgrade, path }]);
+    const { acquisitionId } = await app.rpc("items.upgrade", { requestId: request.requestId });
+    await app.run();
+    return acquisitionId;
+  };
+  // The listing promises the right recording. Its files do not identify any tracks.
+  const failed = await attempt("Unknown recording.m4b");
+  expect(active()).toEqual(before);
+  expect(app.sql("SELECT status FROM lifecycle_acquisitions WHERE reason='upgrade'")).toEqual([["finished"]]);
+  expect(app.sql("SELECT COUNT(*) FROM lifecycle_publications")).toEqual([[1]]);
+  expect(app.count("accepted")).toBe(1);
+  const next = await attempt(upgrade.path);
+  expect(next).not.toBe(failed);
+  expect(active()).toHaveLength(1);
+  expect(active()[0]![2]).toBe(next);
+  expect(active()[0]![1]).not.toBe(before[0]![1]);
+  expect(app.count("accepted")).toBe(2);
+  expect(app.sql("SELECT native_id FROM lifecycle_transfers ORDER BY native_id").flat())
+    .toEqual([original, upgrade].map(row => sourceRow(f.root, row).infoHash!).sort());
+}, 30_000);
 
 test("a changed incumbent invalidates an upgrade across restart without publishing it", async () => {
   using f = fixture();
@@ -2241,8 +2240,7 @@ test.each(["still wanted", "opening returns", "encore withdrawn later"])(
     const { command, run, operation, db, repo } = f.app;
     const family = f.services.families[0]!;
     family.resolve = async catalogId => ({ workId, items: tracks.filter(track => track.id === workId + ":track:" + catalogId) });
-    f.policy.rank = (scope, offers) => offers.flatMap((candidate,i) =>
-      candidate.externalId === (scope.items[0]!.id === tracks[0]!.id ? "original" : "remaster") ? [[i]] : []);
+    f.services.discover = async scope => [offer(scope.items[0]!.id === tracks[0]!.id ? "original" : "remaster")];
     const opening = { ...album, catalogId: "opening" };
     const first = await command("first", "request", opening);
     await run(first.jobId!);
@@ -2541,27 +2539,23 @@ test("demand returning during grace prevents the queued retirement even after th
   expect(f.app.db.query("SELECT * FROM lifecycle_events WHERE event IN ('retiring','retired')").all()).toEqual([]);
 });
 
-test("restart halfway through upgrade assessment keeps both tracks live and reuses the registered disc", async () => {
+test("restart before upgrade publication keeps both tracks live and reuses the registered disc", async () => {
   using f = fixture();
   const first = await f.app.command("first");
   await f.app.run(first.jobId!);
   const [original] = f.published.keys();
   const upgrade = await f.app.command("first", "upgrade", { requestId: first.requestId });
-  const assess = f.policy.assess;
-  const inspected = new Set<string>();
-  f.policy.assess = (item, choice, evidence, facts) => {
-    if (evidence.phase === "imported") {
-      inspected.add(item.id);
-      if (inspected.size === 2) throw new Error("Interrupted inspection");
-    }
-    return assess(item, choice, evidence, facts);
+  const publish = f.services.publish;
+  f.services.publish = async (_version, rows) => {
+    expect(rows.map(row => row.itemId).sort()).toEqual(itemIds);
+    throw new Error("Interrupted publication");
   };
-  await expect(f.app.run(upgrade.jobId!)).rejects.toThrow("Interrupted inspection");
+  await expect(f.app.run(upgrade.jobId!)).rejects.toThrow("Interrupted publication");
   f.app.expectTracks(1, original!);
   expect(f.published.size).toBe(1);
   expect(f.registrations).toEqual(["original", "remaster"]);
 
-  f.policy.assess = assess;
+  f.services.publish = publish;
   f.services.discover = async () => { throw new Error("Unexpected second search"); };
   const app = f.restart();
   await app.run(upgrade.jobId!);

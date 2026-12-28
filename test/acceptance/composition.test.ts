@@ -11,7 +11,6 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { album,tracks,offer } from "../fixtures/album";
 import { finalizedCanonicalObject } from "../../src/media/canonical-download";
 import { orderedInstallation } from "../fixtures/ordered-album";
-import { familyById } from "../../src/media/formats";
 
 test("HTTP and the background worker hold an incomplete disc then publish both tracks in catalog order",async()=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),"composition-")));
@@ -25,7 +24,7 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
   repo.identity.createSession(user.id,hashSessionToken("listener"),null,"browser");
   const worker=new BackgroundWorker({databasePath,entrypoint:new URL("../fixtures/ordered-worker.ts",import.meta.url)});
   const families=orderedInstallation(root);
-  using catalog=spyOn(familyById(album.family,families.descriptors).policy,"catalog");
+  using catalog=spyOn(families.evidence.get(album.family)!.sources,"lookup");
   const server=Bun.serve({hostname:"127.0.0.1",port:0,
     fetch:createPodibleFetchHandler(repo.db,Date.now(),null,{families})});
   const published=join(root,"published.json");
@@ -43,7 +42,8 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
       body:JSON.stringify({jsonrpc:"2.0",id:1,method:"items.request",params:album}),
     });
     const {result:{jobId:id}}=z.object({result:z.object({jobId:z.number().int().positive()})}).parse(await response.json());
-    expect(catalog).toHaveBeenCalledWith(album.catalogId,expect.objectContaining({items:tracks}));
+    expect(catalog).toHaveBeenCalledWith(album.catalogId);
+    expect(await catalog.mock.results[0]!.value).toMatchObject({items: tracks});
     await until(()=>repo.jobs.getJob(id)!.attempt_count>0 && repo.jobs.getJobStatus(id)==="queued");
     expect(await Bun.file(join(root,"daemon.json")).exists()).toBe(true);
     expect(await Bun.file(published).exists()).toBe(false);

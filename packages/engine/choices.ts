@@ -1,4 +1,3 @@
-import type { Listing as ReleaseListing } from "./item";
 import type { RecoveryAction, RejectedRelease } from "./rejections";
 
 export const searchPositions = [0,1,2] as const;
@@ -32,28 +31,6 @@ export function searchWindow<A>(plan: Discovery<A>, substitution: "fixed" | "all
   const start = pinned ?? first;
   const positions = Array.from({length:first+count-start},(_,offset) => ranked(start+offset));
   return pinned !== undefined || substitution === "fixed" ? positions : [...retained.map(attempt => ({position:null,attempt})),...positions];
-}
-
-// A reviewer can approve an ordered edition, not arbitrary combinations of
-// its parts. Resolve policy output back to whole server-owned proposals.
-export function rankReviewed<T>(rows:readonly T[], groups:readonly (readonly ReleaseListing[])[],
-  rank:(offers:readonly ReleaseListing[])=>readonly (readonly number[])[]) {
-  if (rows.length !== groups.length) throw Error("Missing release evidence");
-  if (!rows.length) return [];
-  const offers:ReleaseListing[] = [];
-  const approved = new Map<number,number>();
-  for (const [i,parts] of groups.entries()) {
-    if (!parts.length) throw Error("Empty release selection");
-    approved.set(offers.length,i);
-    for (const {id,provider,externalId} of parts) offers.push(Object.freeze({id,provider,externalId}));
-  }
-  return rank(Object.freeze(offers)).map(indexes=>{
-    const first = indexes[0]!, i = approved.get(first);
-    if (i === undefined || indexes.length !== groups[i]!.length || indexes.some((index,j)=>index !== first+j))
-      throw Error("Ranking references an unreviewed release group");
-    approved.delete(first);
-    return rows[i]!;
-  });
 }
 
 // The same transfer cannot be both a member and its own replacement.

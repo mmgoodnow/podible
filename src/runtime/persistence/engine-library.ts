@@ -1,3 +1,4 @@
+import { audioEditionLabels } from "@podible/books/performance";
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll } from "@podible/database";
@@ -5,7 +6,7 @@ import { assertEligible, InventoryStore, ReleaseStore } from "@podible/lifecycle
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { Catalog, Listing, Some } from "@podible/engine/values/evidence";
 import type { Binding, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
-import { writeBookRelease } from "../../db/lifecycle/book-attempts";
+import { conflictingBookSource, writeBookRelease } from "../../db/lifecycle/book-attempts";
 import { NotificationOutbox } from "../../notifications/outbox";
 import { fileIdentity, readRequest, reservations, type Origin, type Retained } from "./engine-request";
 import { activateBook, checkBook } from "./engine-book-output";
@@ -13,7 +14,7 @@ import { activateVideo, publishVideo, videoInspection, type VideoClients } from 
 
 export type LibraryTarget = {
   acquisition: string; catalog: Catalog; title: string; rootId: "books" | "movies" | "tv";
-  book?: { id: number; kind: "audio" | "ebook" };
+  book?: { id: number; kind: "audio" | "ebook"; policy?: string };
   retained?: readonly Retained[];
 };
 export type { Origin } from "./engine-request";
@@ -53,7 +54,7 @@ export function registerTransfer(db: Database, request: LibraryTarget,
       book_id: book.id, media_type: book.kind,
       info_hash: nativeId, title: listing.title, url: "", size_bytes: listing.bytes ?? null,
       provider, provider_guid: listing.id,
-    }, "downloading", now, "initial", request.acquisition));
+    }, "downloading", now, "initial", request.acquisition, request.catalog.items[0]!.id));
     release = "book:" + bookOffer;
   }
   inventory.assign(request.acquisition, ref, release ?? offer, now, offer);
@@ -102,7 +103,8 @@ export function queueNotice(db: Database, request: LibraryTarget, notice: Notice
   const claimant = reservations(db, request.acquisition).find(row => row.item === notice.item && row.publisher === request.acquisition &&
       row.created && Date.parse(row.created) === notice.generation && (row.user === null ? row.request : String(row.user)) === notice.actor);
   if (!claimant?.request) throw Error("Notice outside the acquisition audience");
-  const id = fingerprint([claimant.request, claimant.work, claimant.format, notice.actor, notice.generation]);
+  const id = fingerprint([claimant.request, claimant.work, claimant.format, notice.actor, notice.generation,
+    ...(request.book?.policy ? [request.book.policy] : [])]);
   const title = request.title;
   new NotificationOutbox(db, guard).enqueue(id, { title, message: title + " is available" },
     Number.isSafeInteger(userId) ? [{ id, userId, title, episode: null }] : [],
@@ -114,9 +116,10 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   const { catalog, demands, active, format, files, inspections, extents, defects } = request;
   const inspection = request.book ? undefined : videoInspection(clients, check);
   const projection: LibraryTarget = {
-    acquisition: request.acquisition, catalog, title: request.title, retained: request.retained,
+    acquisition: request.acquisition, catalog, retained: request.retained,
+    title: request.performance ? request.title + " (" + audioEditionLabels[request.performance.edition] + ")" : request.title,
     rootId: request.book ? "books" : request.movie ? "movies" : "tv",
-    book: request.book ? { id: request.workId, kind: request.stored === "audio" ? "audio" : "ebook" } : undefined,
+    book: request.book ? { id: request.workId, policy: request.performance?.policy, kind: request.stored === "audio" ? "audio" : "ebook" } : undefined,
   };
   const current = () => {
     check();
@@ -132,6 +135,9 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   return {
     catalog, demands, active, format, files, inspections, extents, defects,
     profile: request.profile, readProperties: inspection?.readProperties,
+    conflictingRegistration(key: string, hash: string) {
+      return !!projection.book && conflictingBookSource(db, acquisitionId, projection.book.kind, key, hash);
+    },
     register(transfer: Transfer, listing: Listing, nativeId: string) {
       registerTransfer(db, projection, transfer, listing, nativeId, guard);
     },
@@ -174,9 +180,14 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
         return { version, files: selected, origins, proof: proof.output };
       });
       if (!request.book) return activateVideo(db, request, verified);
-      if (verified.length !== 1) throw Error("Expected a single book output");
       const book = verified[0]!;
-      activateBook(db, request, book.version, book.files, book.origins, book.proof, guard);
+      // A single publication may satisfy the named and general slots, but
+      // only if the engine activated both with exactly the same evidence.
+      const items = verified.map(v => v.version.item);
+      if (!book || new Set(items).size !== items.length || verified.some(v =>
+          fingerprint([v.files,v.origins,v.proof]) !== fingerprint([book.files,book.origins,book.proof])))
+        throw Error("Inconsistent book publication");
+      activateBook(db, request, book.version, items, book.files, book.origins, book.proof, guard);
     },
     notify(notice: Notice) {
       queueNotice(db, projection, notice, guard, request.book ? "Podible" : "Plex");

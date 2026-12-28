@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { audioEditionLabels } from "@podible/books/performance";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { dbSql, typedRun } from "@podible/database";
 import { AttemptStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
@@ -64,13 +65,16 @@ export async function checkBook(root: string, request: LibraryRequest, files: Fi
   return { mime, objects };
 }
 
-export function activateBook(db: Database, request: LibraryRequest, version: Version, files: File[],
+export function activateBook(db: Database, request: LibraryRequest, version: Version, items: string[], files: File[],
   origins: Origin[], proof: unknown, guard: () => void) {
   const { objects, mime } = bookProof.parse(proof);
   if (objects.length !== files.length) throw Error("Book proof does not cover every file");
   const now = new Date().toISOString();
   const bookId = request.workId, kind = request.stored === "audio" ? "audio" : "ebook";
   const assets = new BookAssets(db, guard, () => true);
+  const storageItem = kind + ":" + bookId;
+  const general = items.includes(storageItem);
+  const performance = request.performance;
   const key = "engine:" + version.id;
   // The playback URL belongs to the manifestation. An append preserves
   // its identity and every prior asset, offset and source. The transaction
@@ -86,7 +90,9 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
       origins.slice(prefix).some(origin => origin.acquisition !== request.acquisition)))
     throw Error("Recording extension changed previously published files");
   const manifestationId = append ? request.manifestation! :
-    assets.ensureManifestation(key, { bookId, kind, preferredScore: PENDING_EDITION_SCORE }).id;
+    assets.ensureManifestation(key, { bookId, kind, preferredScore: PENDING_EDITION_SCORE,
+      ...(performance && { label: audioEditionLabels[performance.edition], language: performance.spec?.language }),
+    }).id;
   const destination = "book:" + manifestationId;
   const sources = origins.filter((o,i) => i === 0 || origins[i-1]!.transfer !== o.transfer);
   if (new Set(sources.map(o => o.transfer)).size !== sources.length) throw Error("Non-contiguous recording contribution");
@@ -99,7 +105,7 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
     typedRun(db, dbSql.updateTable("manifestation_keys")
       .set({ preferred_score: PENDING_EDITION_SCORE }).where("id", "=", manifestationId));
   } else {
-    parts.sealSources(destination,request.acquisition,sources,version.item);
+    parts.sealSources(destination,request.acquisition,sources,version.item,storageItem);
   }
   let duration = 0;
   const groups = sources.map(source => ({ source, size:0, duration:0, files:[] as {
@@ -125,10 +131,21 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
     new AttemptStore(db).sourceProgress(group.source.release, "imported", null, now);
   }
   if (assets.isManifestationBlocked(manifestationId)) throw Error("Blocked recording source");
-  typedRun(db, dbSql.updateTable("manifestation_keys").set({ preferred_score: 0, updated_at: now }).where("id", "=", manifestationId));
-  if (duration) typedRun(db, dbSql.updateTable("books").set({ duration_ms: duration }).where("id", "=", bookId));
-  new VersionStore(db).publish(version.item, destination, request.acquisition);
-  const playable = new LifecycleStore(db, undefined, guard).reuseFiles([version.item]).get(version.item)!;
-  if (playable.length !== files.length || playable.some((f,i) => f.path !== objects[i]!.path))
-    throw Error("Missing ordered recording origins");
+  typedRun(db, dbSql.updateTable("manifestation_keys").set({ preferred_score: general ? 0 : -1, updated_at: now })
+    .where("id", "=", manifestationId));
+  if (general && duration) typedRun(db, dbSql.updateTable("books").set({ duration_ms: duration }).where("id", "=", bookId));
+  const versions = new VersionStore(db);
+  for (const item of items) {
+    if (item !== storageItem) versions.share(destination,storageItem,item);
+    versions.publish(item, destination, request.acquisition);
+  }
+  const byItem = new LifecycleStore(db, undefined, guard).reuseFiles(items);
+  for (const item of items) {
+    const playable = byItem.get(item);
+    if (!playable || playable.length !== files.length || playable.some((f,i) => f.path !== objects[i]!.path))
+      throw Error("Missing ordered recording origins");
+  }
+  if (performance && items.includes(storageItem + ":" + performance.policy))
+    new AttemptStore(db).saveDecision(request.acquisition,JSON.stringify({...performance,
+    candidate:{ id:manifestationId, count:groups.length, ready:true }}));
 }

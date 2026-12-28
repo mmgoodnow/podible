@@ -3,7 +3,6 @@ import { exactCoverage } from "./activation";
 import { desiredAvailability, type ItemDemand } from "./demand";
 
 export { itemKey };
-export type { Assignments, FileRecord, Inspection, ItemPolicy, ItemScope, Listing } from "./item";
 
 type Fulfillment = {
   available: boolean;

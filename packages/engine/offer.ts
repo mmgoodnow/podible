@@ -53,8 +53,8 @@ function replacementIdentity(s: Evaluation, previous: Version, claim: Bundle | P
   });
 }
 
-export function grade(s: Evaluation, claim: Bundle | Prospect, final = false): number | undefined {
-  const assessment = evaluate(s, claim, final ? "final" : "partial");
+function grade(s: Evaluation, claim: Bundle | Prospect, evidence: Parameters<typeof evaluate>[2]): number | undefined {
+  const assessment = evaluate(s, claim, evidence);
   if (!assessment) return;
   const { item, profile, rank } = assessment;
   const previous = s.versions.find(v => v.item === item.id && v.status === "active");
@@ -104,7 +104,7 @@ export function compareId(a: Id, b: Id) { return a < b ? -1 : a > b ? 1 : 0; }
 export function bestClaim<T extends Prospect | Bundle>(s: Evaluation, claims: readonly T[], item: Id, final = false) {
   return claims.flatMap(claim => {
     if (claim.item !== item || claim.coverage.kind === "unknown") return [];
-    const rank = grade(s, claim, final);
+    const rank = grade(s, claim, final ? "final" : "partial");
     return rank === undefined ? [] : [{ claim, rank }];
   }).sort((a, b) => b.rank - a.rank || compareId(a.claim.id, b.claim.id))[0];
 }
@@ -189,7 +189,7 @@ export function validDeclared(s: Slice, { release, item, candidate }: Attempt) {
       expected.coverage.kind === "whole" ? b.id === expected.id :
       b.coverage.kind === "parts" && expected.coverage.kind === "parts" && b.coverage.group === expected.coverage.group &&
         sameEdition(s, expected, b);
-    return covered && permitsChoice(s, release, b) && grade(s, b) !== undefined && members.some(m => m.role === "primary") &&
+    return covered && permitsChoice(s, release, b) && grade(s, b, "declared") !== undefined && members.some(m => m.role === "primary") &&
       members.every(m => declared.files.members.some(f => f.index === m.index && f.bytes > 0));
   });
 }
@@ -211,7 +211,7 @@ function verifiedItem(s: Slice, attempt: Attempt, reuse?: Bundle): Checked[] {
   const accepted = reuse ? [reuse] : validDeclared(s, attempt);
   const result: Checked[] = [];
   for (const choice of compatibleBundles(reading, item)) {
-    const rank = reuse ? evaluate(s, choice, "final")?.rank : grade(s, choice, true);
+    const rank = reuse ? evaluate(s, choice, "final")?.rank : grade(s, choice, "final");
     if (rank === undefined || !permitsChoice(s, release, choice)) continue;
     const coverage = choice.coverage;
     const expected = accepted.some(bundle => {
@@ -409,6 +409,24 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     }
   }
 
+  // Rebuild reservations from accepted declarations on every turn. A
+  // registration can cover several positions, but none of them is playable
+  // until inspection has supplied the exact files and their revisions.
+  const pending = new Map<Id, Bundle[] | null>();
+  const receiving = new Set<Id>();
+  for (const attempt of attempts) {
+    if (attempt.phase !== "receiving") continue;
+    receiving.add(attempt.release);
+    const bundles = validDeclared(s, attempt);
+    const previous = pending.get(attempt.item);
+    pending.set(attempt.item, !bundles.length || previous === null ? null : [...(previous ?? []), ...bundles]);
+    for (const bundle of bundles) {
+      const c = bundle.coverage;
+      if (c.kind !== "parts") continue;
+      const seq = sequence(bundle, c.group, c.end, c.parts.map(p => p.position), bundle.id);
+      for (const p of c.parts) seq.available.add(p.position);
+    }
+  }
   const settled = attempts.filter(a => a.phase === "checked");
   const checked = [...new Set(settled.map(a => a.release))]
     .flatMap(release => verified(s, settled.filter(a => a.release === release), eligible))
@@ -482,7 +500,7 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     if (!s.versions.some(v => v.id === id && v.status === "active"))
       versions.push({ id, item, edition, quality, status: "private", content });
   }
-  return { offers, sequences, versions, extents, gaps };
+  return { offers, sequences, versions, extents, gaps, pending, receiving };
 }
 
 type Offer = { release: Id, revision: Id, reading: ListingReading, bytes: number, prospects: Prospect[], plan?: Replacement };
@@ -491,7 +509,33 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targ
   const current = playing(s);
   const costs = new Map<Id, number>();
   const limit = Math.max(1, s.policy.maxPlans);
-  const options = collected.offers.flatMap(offer => {
+  // A release must be disjoint as a whole. Its second item cannot override
+  // a collision with a transfer that already owns the first one.
+  function complements(claim: Prospect | Bundle) {
+    const pending = collected.pending.get(claim.item);
+    if (pending === undefined) return true;
+    const c = claim.coverage;
+    if (c.kind !== "parts" || !pending) return false;
+    const key = sequenceKey(s, claim, c.group);
+    const seq = collected.sequences.get(key);
+    if (!seq || seq.conflict || (seq.selected && !sameEdition(s, seq.selected, claim)) ||
+        (c.end.kind === "stated" && (c.end.total < seq.through ||
+          (seq.end.kind === "stated" && c.end.total !== seq.end.total))) ||
+        (seq.end.kind === "stated" && c.parts.some(p => p.position > seq.through))) return false;
+    return pending.every(other => {
+      const before = other.coverage;
+      return before.kind === "parts" && sequenceKey(s, other, before.group) === key &&
+        sameEdition(s, claim, other) && !before.parts.some(a => c.parts.some(b => b.position === a.position));
+    });
+  }
+  const eligible = collected.offers.filter(offer => {
+    if (!collected.pending.size) return true;
+    if (collected.receiving.has(offer.release) || !offer.prospects.every(complements)) return false;
+    // A title may not mention every member. Recheck before committing an add.
+    const declared = fileReading(s, offer.release, "declared")?.reading;
+    return !declared || declared.bundles.every(complements);
+  });
+  const options = eligible.flatMap(offer => {
     const proposed: Placement[] = [];
     let positions = 0, first = Infinity;
     const prospects = offer.prospects.filter(p => {
@@ -508,12 +552,16 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targ
         const needed = new Set(c.parts.map(part => part.position).filter(pos => !seq.held.has(pos)));
         if (!needed.size || seq.conflict) return false;
         for (const position of needed) first = Math.min(first, position);
-        const alternatives = collected.offers.flatMap(o => o.prospects.flatMap(other => {
+        const alternatives = eligible.flatMap(o => o.prospects.flatMap(other => {
           const parts = other.coverage;
           if (parts.kind !== "parts" || sequenceKey(s, other, parts.group) !== key || !sameEdition(s,p,other)) return [];
           return [{release:o.release, positions:parts.parts.map(x => x.position), bytes:o.bytes}];
         }));
-        const releases = enough(s, seq, seq.available) && cover(seq.held, seq.through,
+        const claimed = new Set(seq.held.keys());
+        for (const bundle of collected.pending.get(p.item) ?? []) {
+          if (bundle.coverage.kind === "parts") for (const part of bundle.coverage.parts) claimed.add(part.position);
+        }
+        const releases = enough(s, seq, seq.available) && cover(claimed, seq.through,
           { release:offer.release, bytes:offer.bytes, positions:[...needed] }, alternatives, limit);
         if (releases) {
           const retained = seq.base ? current.find(v => v.item === p.item)?.transfers ?? [] : [];
@@ -532,11 +580,12 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targ
     const reusable = offer.plan && declared?.reading && !failedPreflight(s, declared.files.key) &&
       bindPlan(s, offer.plan, declared.files, declared.reading)?.reuse;
     costs.set(offer.release, reusable ? 0 : offer.bytes);
-    return [{ ...offer, prospects, proposed, indivisible:!!offer.plan, positions, first }];
+    const identified = prospects.every(p => evaluate(s, p, "identified"));
+    return [{ ...offer, prospects, proposed, identified, indivisible:!!offer.plan, positions, first }];
   });
   const ranked = projectedPlans(options, current, costs, limit);
   return ranked.sort((a, b) => comparePlans(a.outcome, b.outcome) ||
-    b.positions - a.positions || a.first - b.first || a.bytes - b.bytes ||
+    Number(b.identified) - Number(a.identified) || b.positions - a.positions || a.first - b.first || a.bytes - b.bytes ||
     compareId(a.release, b.release) || compareId(inputKey(a.reading.key.input), inputKey(b.reading.key.input)));
 }
 

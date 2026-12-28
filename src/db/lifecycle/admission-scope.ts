@@ -1,3 +1,4 @@
+import { bookPerformance } from "./book-performance";
 import type { Database } from "bun:sqlite";
 import { sql, typedAll, typedGet } from "@podible/database";
 import { familyByStorage, type FamilyAdapter, type FamilyIdentity } from "@podible/application/formats";
@@ -12,8 +13,15 @@ type Member = {
 // Prove the reservation against its own catalog and adapter keys. The
 // execution timer carries only the acquisition ID and cannot change scope.
 const ownership: Record<FamilyAdapter,(db:Database,scope:Member[])=>boolean> = {
-  book(_,scope) {
-    return scope.every(m=>m.work.startsWith("book:") && m.item===m.format+":"+m.work.slice(5) && m.policy==="default");
+  book(db,scope) {
+    const first = scope[0]!;
+    const audio = scope.filter(m => m.format === "audio");
+    const named = audio.length ? bookPerformance(db, first.attempt, first.work, "audio", audio.map(m => m.item)) : undefined;
+    if (named && audio.length !== scope.length) return false;
+    return scope.every(m=>m.work.startsWith("book:") &&
+      ((m.item===m.format+":"+m.work.slice(5) && m.policy==="default") ||
+       (named && m.format==="audio" && m.policy===named.request.policy &&
+        m.item==="audio:"+named.request.bookId+":"+m.policy)));
   },
   movie(db,scope) {
     const target = typedGet(db,sql<{id:number;movie_id:number;policy_key:string}>`

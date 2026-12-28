@@ -361,7 +361,6 @@ export function step(state: Facts, input: Input): Decision {
     return finish();
   }
   const receiving = existing.filter(a => a.phase === "receiving");
-  const pending = new Set<Id>();
   for (const { release, transfer } of new Map(receiving.map(a => [a.release, a])).values()) {
     const t = s.transfers.find(row => row.id === transfer && row.release === release);
     const expected = fileReading(s, release, "declared");
@@ -379,7 +378,6 @@ export function step(state: Facts, input: Input): Decision {
       if (event.kind === "due" && event.wake.id === identity("transfer-poll", t.id))
         return finish({ kind: "observe-transfer", transfer: t.id });
       schedulePoll(t.id, "transfer-poll");
-      for (const attempt of receiving) if (attempt.release === release) pending.add(attempt.item);
       continue;
     }
     for (const wake of s.wakes) if (wake.subject === t.id && wake.why === "transfer-poll")
@@ -446,7 +444,7 @@ export function step(state: Facts, input: Input): Decision {
     if (version.content.kind === "parts") why(version.item,
       version.content.availability === "complete" ? "complete-cover" : "best-effort", [version.id]);
   }
-  const unresolved = items.filter(item => !pending.has(item) && !versions.some(v => v.item === item) &&
+  const unresolved = items.filter(item => !versions.some(v => v.item === item) &&
     (owner.reason !== "obtain" || !s.versions.some(v => v.item === item && v.status === "active") ||
       coverage.offers.some(o => o.plan && o.prospects.some(p => p.item === item))));
   const offer = unresolved.length ? rankOffers(s, coverage, unresolved)[0] : undefined;
@@ -462,10 +460,9 @@ export function step(state: Facts, input: Input): Decision {
   // when a fresh release would exceed this acquisition's budget.
   const inspecting = offer && attempts().some(a => a.release === offer.release && a.phase === "inspecting");
   const atLimit = !!offer && !inspecting && (!owner.remaining.alternatives || (!declared && !owner.remaining.inspections));
-  // Unfinished transfers keep their own polls and grants. A disjoint release
-  // can start immediately, but publication and handoff wait for the full
-  // in-flight set. Never launch parallel attempts for one ordered work.
-  if (pending.size && (!offer || atLimit || coverage.sequences.size)) return finish();
+  // Compatible, disjoint contributions can start while others are receiving.
+  // A reservation never authorizes publication, handoff or exhaustion.
+  if (coverage.pending.size && (!offer || atLimit)) return finish();
   // Ordered positions never become new demands or leave their acquisition.
   const handoff = unresolved.length > 0 && (atLimit || (!offer && !search)) && owner.reason === "obtain" &&
     !coverage.sequences.size && versions.every(v => v.content.kind === "whole");

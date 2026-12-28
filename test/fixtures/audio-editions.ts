@@ -1,112 +1,104 @@
-import { rpcContext } from "./rpc";
-import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
+import { setSystemTime } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { journal } from "@podible/lifecycle/engine-journal";
 import { hashSessionToken } from "../../src/auth";
 import type { AudioEdition } from "../../src/library/audio-editions";
-import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { DOWNLOAD_STALL_MS } from "../../src/media/download-lifecycle";
 import { openDatabase } from "../../src/db";
-import { testStores } from "./stores";
 import { appRouter } from "../../src/trpc";
-import { testWorker } from "../fixtures/native-worker";
-import { bookTorrentMetainfo } from "../mocks/book-torrent";
+import { restore } from "../../src/worker/lifecycle/session";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { startMockTorznab } from "../mocks/torznab";
+import { bookProviders, bookTorrent } from "./book-providers";
+import { rpcContext } from "./rpc";
+import { testStores } from "./stores";
 
 export const query = "Piranesi Susanna Clarke";
 export const releases = [
-  { id: "drama1", name: "part1.mp3", title: `${query} GraphicAudio Part 1 of 2 MP3` },
-  { id: "drama2", name: "part2.mp3", title: `${query} GraphicAudio Part 2 of 2 MP3` },
-  { id: "reading", name: "reading.mp3", title: `${query} Read by Jane Reader MP3` },
+  { id: "drama1", title: `${query} GraphicAudio Part 1 of 2 MP3` },
+  { id: "drama2", title: `${query} GraphicAudio Part 2 of 2 MP3` },
+  { id: "reading", title: `${query} Read by Jane Reader MP3` },
 ];
-
-export function matching(prompt: string, edition: AudioEdition, titles: string[], copies?: string[][]) {
-  const index = (title: string) => Number(prompt.split("\n").find((line) => line.includes(`| ${title} |`))?.split("|")[1]);
-  return { selections: [{ audioEdition: edition, parts: titles.map(index), matchingIndexes: copies?.map(group => group.map(index)) }],
-    confidence: 0.99, reason: "Fixture performance evidence" };
+const samples: Buffer[] = [];
+function sample(index: number) {
+  if (!samples[index]) {
+    const audio = Bun.spawnSync(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+      "sine=frequency="+(220+55*index)+":duration="+(index===1 ? 1.5 : 0.3), "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
+    if (audio.exitCode !== 0) throw new Error(`Fixture audio encoding failed: ${audio.stderr}`);
+    samples[index]=audio.stdout;
+  }
+  return samples[index]!;
 }
 
-export async function fixture(reply: (prompt: string) => unknown, options: { stalled?: string; badImport?: string; copies?: string[] } = {}) {
-  const audio = Bun.spawnSync(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=0.3",
-    "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
-  if (audio.exitCode !== 0) throw new Error(`Fixture audio encoding failed: ${audio.stderr}`);
-  const audioBytes = audio.stdout;
+export async function fixture(options: { badImport?: string; copies?: string[]; filenames?:Record<string,string>; onlyCopies?:boolean; mirrors?:Record<string,string> } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "book-audio-editions-")));
   const db = openDatabase(path.join(root, "domain.sqlite"));
   const repo = testStores(db);
   const settings = repo.settings.ensureSettings();
   settings.libraryRoot = path.join(root, "library");
+  await mkdir(settings.libraryRoot);
   settings.polling.rtorrentMs = 500;
   settings.agents.apiKey = "never-expose-fixture-key";
   settings.agents.editionPreference = "global preference must not appear";
-  const offers = [...releases, ...(options.copies ?? []).map((title, i) => ({ id: `copy${i}`, name: `copy${i}.mp3`, title }))];
-  const torrents = Object.fromEntries(offers.map(({ id, name }) => [id,
-    bookTorrentMetainfo(id === options.badImport ? "readme.txt" : name, audioBytes)]));
-  const torznab = startMockTorznab({ results: offers.map(({ id, title }) => ({ title, torrentId: id, size: audioBytes.length })), torrents });
-  settings.torznab = [{ name: "fixture", baseUrl: torznab.baseUrl, apiKey: "never-expose-indexer-key" }];
   repo.settings.updateSettings(settings);
-  const prompts: string[] = [];
-  const modelProvider: ModelProvider = { getModel: () => ({
-    async getResponse(request: ModelRequest) {
-      const prompt = JSON.stringify(request.input).replaceAll("\\n", "\n");
-      const selection = !prompt.includes("Required audiobook performance")
-        ? { primaryQuery: query, alternateQuery: null }
-        : (prompts.push(prompt), reply(prompt));
-      return { usage: new Usage(), output: [{ type: "message", role: "assistant", status: "completed",
-        content: [{ type: "output_text", text: JSON.stringify(selection) }] }] };
-    }, async *getStreamedResponse() { throw new Error("Unexpected streaming"); },
-  }) };
+  const offers = [...(options.onlyCopies ? [] : releases), ...(options.copies ?? []).map((title, i) => ({ id: `copy${i}`, title }))];
+  const parts = Object.fromEntries(offers.map(({ id, title }, i) => {
+    const mirror = options.mirrors?.[id];
+    const bytes = sample(mirror ? offers.findIndex(o=>o.id===mirror) : i);
+    const release = bookTorrent(title, (options.filenames?.[id] ?? title)+".mp3", bytes);
+    if (mirror) release.provider="Other tracker";
+    return [id, {bytes, release}];
+  }));
+  function discover(id:string,title:string) {
+    const bytes=sample(Object.keys(parts).length);
+    parts[id]={bytes,release:bookTorrent(title,title+".mp3",bytes)};
+  }
   const torrentClient = new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads"));
+  const io = bookProviders(torrentClient, () => Object.values(parts).map(p => p.release));
   const book = repo.catalog.createBook({ title: "Piranesi", author: "Susanna Clarke" });
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "edition-reader", username: "edition-reader", isAdmin: false });
   repo.identity.createSession(reader.id, hashSessionToken("edition-reader"), null, "browser");
-  const context = { db, bookTorrentClient: torrentClient };
   const caller = appRouter.createCaller(rpcContext(repo, "edition-reader", { bookTorrentClient: torrentClient }));
   const anonymous = appRouter.createCaller(rpcContext(repo, undefined, { bookTorrentClient: torrentClient }));
-  const logs: string[] = [];
-  const runtime = await testWorker({ ...context, getSettings: () => repo.settings.ensureSettings(), modelProvider, onLog: (line) => logs.push(line),
-    crossSeedAdapters: { client: () => torrentClient, fetchMetainfo: async offer => torrents[offers.find(o => o.title === offer.title)!.id]! } });
+  const hash = (id:string) => parts[id]!.release.infoHash;
+  const file = (id:string) => torrentClient.records.get(hash(id))!.files[0]!.path;
+  const op = (jobId:number) => repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
+  const source = (jobId:number) => op(jobId).id.slice("acquisition:".length);
+  const state = (jobId:number) => restore(source(jobId),journal(db,source(jobId)).read()).state;
+  const inspected = (jobId:number,id:string) => state(jobId).inspections.some(i=>i.transfer==="torrent:"+torrentClient.id+":"+hash(id));
 
   async function complete(id: string) {
-    const record = torrentClient.records.get(infoHashFromTorrentBytes(torrents[id]!))!;
-    const file = record.files[0]!.path;
-    if (options.stalled === id) {
-      // A tracker warning alone isn't a stall. Simulate a full interval without progress.
-      record.snapshot.message = "private tracker error";
-      const inspect = torrentClient.inspect.bind(torrentClient);
-      let elapsed = 0;
-      torrentClient.inspect = async ref => {
-        const snapshot = await inspect(ref);
-        if (snapshot !== record.snapshot) return snapshot;
-        const observedAt = new Date(Date.parse(snapshot.observedAt) + elapsed).toISOString();
-        elapsed += DOWNLOAD_STALL_MS;
-        return { ...snapshot, observedAt };
-      };
-      return;
-    }
-    await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, audioBytes);
-    Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: audioBytes.length });
+    const record = torrentClient.records.get(hash(id))!;
+    const bytes = parts[id]!.bytes;
+    await mkdir(path.dirname(file(id)), { recursive: true });
+    await writeFile(file(id), options.badImport===id ? Buffer.alloc(bytes.length) : bytes);
+    Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
   }
-  async function until(check: () => boolean | Promise<boolean>) {
-    const deadline = Date.now() + 6000;
-    while (!(await check())) {
-      if (Date.now() >= deadline) throw new Error(`Timed out waiting for audiobook acquisition:\n${logs.slice(-30).join("\n")}`);
-      await runtime.reconcile();
-      await Bun.sleep(30);
+  async function tick() {
+    using ports=io.ports();
+    return await operationDispatcher({db,getSettings:()=>repo.settings.ensureSettings()})();
+  }
+  async function until(check: () => boolean | Promise<boolean>, expectedFailure?: RegExp) {
+    for (let n = 0; n < 60; n++) {
+      if (await check()) return;
+      try {
+        if (await tick()) continue;
+      } catch (error) {
+        if (!expectedFailure?.test(String(error))) throw error;
+      }
+      const [next] = db.query("SELECT min(due_ms) FROM operations WHERE kind='acquisition' AND status IN ('ready','waiting')").values().flat();
+      if (!next) break;
+      setSystemTime(Math.max(Date.now(),Number(next)+1));
     }
+    if (await check()) return;
+    throw new Error("Audiobook did not reach expected state: "+JSON.stringify(db.query("SELECT id,status,stage,state_json FROM operations WHERE kind='acquisition'").all()));
   }
   async function observing(jobId:number) {
-    const run = repo.jobs.getJobExecution(jobId)!.run_id;
-    await until(() => {
-      const operation = repo.operations.get(run);
-      return operation?.status === "waiting" && operation.stage === "observe-transfer";
-    });
+    await until(() => op(jobId).status==="waiting" && state(jobId).wakes.some(w=>w.why==="transfer-poll"));
   }
   async function published(edition:AudioEdition, jobId:number) {
-    await until(async () => repo.jobs.getJobStatus(jobId) === "succeeded" && (await status(edition)).status === "ready");
+    await until(async () => op(jobId).status==="done" && (await status(edition)).status === "ready");
   }
   const params = { bookId: book.id };
   const status = async (edition: AudioEdition) => (await caller.book.audioEditionRequests(params)).requests.find((entry) => entry.edition === edition)!;
@@ -116,6 +108,7 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
     if (!("book" in detail)) throw Error("Expected book detail");
     return detail.book.playback;
   };
-  return { db, repo, reader, book, caller, anonymous, params, status, queue, playback, complete, until, observing, published, prompts, torrentClient, torrents,
-    async close() { await runtime.stop(); torznab.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
+  return { db, repo, reader, book, caller, anonymous, params, status, queue, playback, complete, until, tick, observing, published,
+    hash, file, state, op, source, inspected, parts, io, torrentClient, discover,
+    async close() { setSystemTime(); db.close(); await rm(root, { recursive: true, force: true }); } };
 }

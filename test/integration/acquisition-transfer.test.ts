@@ -65,12 +65,17 @@ test("one book writer reports distinct registrations and drops a sample if any p
     bookTorrentClient: client, providers: { "admin-web": { transmission: null } },
   }).execute(adminWebRouter.routes.ops, {});
   expect(ops.downloads.map(d => [d.job.id,d.telemetry,d.sizeBytes])).toEqual([[writer,"live",10],[writer,"live",20],[writer,"live",30]]);
+  const first = client.records.get(parts[0]!.infoHash)!.snapshot;
+  const location = first.location;
+  first.location = {...location,relativePath:"release-"+"0".repeat(64)};
+  expect(await sample()).toBeNull();
+  first.location = location;
   const inspect = client.inspect.bind(client);
   let changed = 0;
   client.inspect = async ref => {
     const result = await inspect(ref);
     if (ref.nativeId === parts[2]!.infoHash)
-      changed += f.db.run("UPDATE lifecycle_choice_parts SET offer='changed' WHERE position=0").changes;
+      changed += f.db.run("UPDATE lifecycle_transfers SET offer_key='changed' WHERE native_id=?",[parts[0]!.infoHash]).changes;
     return result;
   };
   expect(await sample()).toBeNull();

@@ -73,8 +73,20 @@ const completeChoice = `
       ELSE c.owner_acquisition_id=v.coordinator_id AND p.offer=t.offer_key AND r.part=o.part
         AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources f
           WHERE f.version_id=v.id AND f.acquisition_id=o.acquisition_id AND f.part=o.part
-            AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items m
-              WHERE m.acquisition_id=a.id AND m.item_id=f.item_id AND m.reserved=1))
+            AND NOT EXISTS (
+              -- Only exact policy aliases of a reserved file can share its
+              -- provenance. Evidence membership alone grants no authority.
+              SELECT 1 FROM lifecycle_acquisition_items m
+              JOIN lifecycle_items stored ON stored.id=m.item_id
+              JOIN lifecycle_items granted ON granted.work_id=stored.work_id AND granted.format=stored.format
+              JOIN lifecycle_acquisition_items g ON g.acquisition_id=m.acquisition_id
+                AND g.item_id=granted.id AND g.reserved=1
+              JOIN lifecycle_file_sources copy ON copy.version_id=f.version_id AND copy.item_id=g.item_id
+                AND copy.file_id=f.file_id AND copy.acquisition_id=f.acquisition_id AND copy.part=f.part
+              JOIN lifecycle_version_files src ON src.version_id=f.version_id AND src.item_id=f.item_id AND src.file_id=f.file_id
+              JOIN lifecycle_version_files dst ON dst.version_id=src.version_id AND dst.item_id=g.item_id
+                AND dst.file_id=src.file_id AND dst.sequence=src.sequence
+              WHERE m.acquisition_id=a.id AND m.item_id=f.item_id))
       END
   ) ELSE (
     SELECT count(DISTINCT p.position) FROM (${choiceSlots}) p

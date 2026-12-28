@@ -285,13 +285,10 @@ export function forPreferredAudioManifestationsForBooks({ catalog, assets }: Tes
 }
 
 export function forQueueAudioEditionRequest({ jobs, assets, catalog }: TestStores) {
-  const parts = jobs.acquisitionParts;
   return {
     discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    acquisitionParts: { requestedParts: parts.requestedParts.bind(parts) },
+    discoveryProgress: jobs.discoveryProgress.bind(jobs),
     latestDiscovery: jobs.latestDiscovery.bind(jobs),
-    getJobs: jobs.getJobs.bind(jobs),
-    getJobStatus: jobs.getJobStatus.bind(jobs),
     assets: { editions: assets.editions.bind(assets) },
     transaction: jobs.transaction.bind(jobs),
     admit: jobs.admit.bind(jobs),
@@ -364,13 +361,10 @@ export function forQueueStaleMetadataHydration({ catalog, jobs }: TestStores) {
 }
 
 export function forReadAudioEditionStatus({ jobs, assets }: TestStores) {
-  const parts = jobs.acquisitionParts;
   return {
     discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    acquisitionParts: { requestedParts: parts.requestedParts.bind(parts) },
+    discoveryProgress: jobs.discoveryProgress.bind(jobs),
     latestDiscovery: jobs.latestDiscovery.bind(jobs),
-    getJobs: jobs.getJobs.bind(jobs),
-    getJobStatus: jobs.getJobStatus.bind(jobs),
     assets: { editions: assets.editions.bind(assets) },
   };
 }

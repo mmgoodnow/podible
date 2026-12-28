@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./family": "./family.ts",
     "./facts": "./facts.ts",
     "./import": "./import.ts",
     "./containers": "./containers.ts",

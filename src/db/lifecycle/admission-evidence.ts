@@ -85,13 +85,20 @@ function book(db:Database,command:Book):Coverage {
     const id = format+":"+bookId;
     return {id,format,policyKey:"default",group:id};
   });
+  if (performance) {
+    if (members.length !== 1 || members[0]!.format !== "audio") throw Error("Invalid performance scope");
+    const group = members[0]!.group;
+    members.push({id:group+":"+performance.policy,format:"audio",policyKey:performance.policy,group});
+  }
   return {
     workId:"book:"+bookId,members,qualification:shared,
     reason:command.reason ?? scope.action,
-    intent:directed || performance ? "attempt" : command.intent ?? "attempt",
+    // An edition may fill a vacant general slot with the same release. Existing
+    // slots and other live writers are accounted for by the normal allocator.
+    intent:performance ? "ensure" : directed ? "attempt" : command.intent ?? "attempt",
     facts() {
       return {existing:selectionOwner(db,command),
-        lookup:{directed,pinned:performance ? performance.existing ?? -1 : 0},
+        lookup:performance ? {} : {directed,pinned:0},
         missingOwner:performance?.required ? "Missing audiobook request reservation" : undefined};
     },
     encode(items) {

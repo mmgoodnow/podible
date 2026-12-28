@@ -13,7 +13,6 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { album, albumIntegrations, offer, tracks, recentPage } from "../fixtures/album";
-import { orderedAlbumPolicy } from "../fixtures/album-family";
 import { model } from "../fixtures/model";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixture } from "../fixtures/pressure";
@@ -73,7 +72,7 @@ function prepare(f: Host, feedOnly: boolean) {
     movie.clearOffers();
     tv.clearOffers();
   }
-  const disc = albumIntegrations(root, () => true, orderedAlbumPolicy);
+  const disc = albumIntegrations(root);
   const [book, ...video] = productionFamilies;
   const families = linkFamilies([book, orderedRegistration(disc.policy), ...video], disc.clients);
   const token = rpcToken(repo, f.user.id);

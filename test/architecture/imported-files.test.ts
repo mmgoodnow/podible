@@ -1,52 +1,36 @@
 import { expect, test } from "bun:test";
-import { importedFiles } from "@podible/engine/item";
-import { candidateRejection, type CandidateEvidence } from "@podible/engine/rules";
+import { fileClaims } from "@podible/engine/rules";
+import { drive, initial, isPublish, type Offer } from "../fixtures/lifecycle-driver";
 
-const items = ["a", "b", "c"].map(id => ({ id }));
+const items = ["a", "b", "c"];
 const shared = { id: "7", path: "combined", sizeBytes: 20 };
 const separate = { id: "3", path: "separate", sizeBytes: 10 };
-const coverage = items.map(({ id }) => ({ itemId: id, files: [id === "c" ? separate : shared] }));
-const valid = { eligibility: "eligible", improvement: "better" } as const;
+const claim = () => fileClaims(items, [shared, separate], file => file.id, { multipart: true });
 
-test.each(["a", "b"])("denying %s excludes the entire shared file, not independent files", denied => {
-  const input = {
-    items, coverage,
-    assess({ id }: { id: string }): CandidateEvidence {
-      return id === denied ? { ...valid, eligibility: "ineligible" } : valid;
-    },
-  };
-  expect(importedFiles({ ...input, mode: "independent" })).toEqual({ files: new Set(["3"]) });
-  expect(importedFiles({ ...input, mode: "complete" })).toEqual({ rejection: "invalid-files" });
+test.each(["a", "b"])("a bad claim on %s rejects the whole shared assignment without claiming unrelated files", denied => {
+  const assign = claim();
+  const invalid = ["a", "b"].map(item => item === denied ? "outside" : item);
+  expect(() => assign(shared.id, invalid)).toThrow("unknown or duplicate item");
+  expect(assign.candidate(shared.id)).toEqual(shared);
+  expect(assign(separate.id, ["c"])).toEqual(separate);
 });
 
-test("a complete group needs its exact roster; an independent import can cover a subset", () => {
-  const input = { items, coverage: coverage.slice(0, 2), assess: () => valid };
-  expect(importedFiles({ ...input, mode: "complete" })).toEqual({ rejection: "coverage" });
-  expect(importedFiles({ ...input, mode: "independent" })).toEqual({ files: new Set(["7"]) });
-  expect(() => importedFiles({ ...input, mode: "complete", coverage: [...input.coverage, coverage[0]!] }))
-    .toThrow("Ambiguous");
+test("complete imports require the exact roster and preserve each item's file order", () => {
+  const rows = [
+    { itemId: "b", fileIds: ["3", "7"] },
+    { itemId: "a", fileIds: ["7", "3"] },
+  ];
+  expect(() => claim().complete(rows)).toThrow("ambiguous");
+  expect(() => claim().complete([...rows, rows[0]!])).toThrow("ambiguous");
+  const complete = [...rows, { itemId: "c", fileIds: ["3"] }];
+  expect(claim().complete(complete).map(row => row.files)).toEqual([[separate, shared], [shared, separate], [separate]]);
+  expect(claim()(shared.id, ["a", "b"])).toEqual(shared);
 });
 
-test("an unverified import cannot pass even as the only candidate", () => {
-  for (const mode of ["complete", "independent"] as const) {
-    expect(importedFiles({
-      mode, items: items.slice(2), coverage: coverage.slice(2),
-      assess: () => ({ ...valid, eligibility: "needs-verification" }),
-    })).toEqual({ rejection: "invalid-files" });
-  }
-});
-
-test("complete imports assess each item's own ordered files and keep upgrade vetoes", () => {
-  const seen: string[][] = [];
-  const result = importedFiles({
-    mode: "complete", items: items.slice(0, 2),
-    coverage: [{ itemId: "b", files: [separate, shared] }, { itemId: "a", files: [shared, separate] }],
-    assess({ id }, inspection) {
-      seen.push([id, inspection.phase, ...inspection.files.map(file => file.id)]);
-      return id === "a" ? valid : { ...valid, improvement: "equal" };
-    },
-    reject: facts => candidateRejection("imported", true, facts),
-  });
-  expect(seen).toEqual([["a", "imported", "7", "3"], ["b", "imported", "3", "7"]]);
-  expect(result).toEqual({ rejection: "not-improved" });
+test("an unverified shared file cannot publish either item or prevent an independent import", () => {
+  const bad: Offer = { id: "shared", contributions: [{ item: "a" }, { item: "b" }], observed: [{ item: "unrelated" }] };
+  const result = drive(initial(["a", "b", "c"]), [bad, { id: "separate", contributions: [{ item: "c" }] }]);
+  expect(result.adds.sort()).toEqual(["separate", "shared"]);
+  expect(result.ready.map(row => row.item)).toEqual(["c"]);
+  expect(result.actions.filter(isPublish).map(a => a.bindings[0].file)).toEqual(["separate"]);
 });

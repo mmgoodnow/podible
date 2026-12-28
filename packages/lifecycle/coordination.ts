@@ -36,10 +36,10 @@ export class PublicationSources extends Coordination {
       throw Error("Unbound publication source");
   }
 
-  sealSources(version:string, writer:string, sources:readonly Source[], item?:string) {
+  sealSources(version:string, writer:string, sources:readonly Source[], item?:string, storageItem = item) {
     this.writing();
     if (!sources.length || sources.some(s=>s.acquisition!==writer)) throw Error("Unexpected publication writer");
-    if (item) new VersionStore(this.db).coordinateRecording(version,item,writer);
+    if (item) new VersionStore(this.db).coordinateRecording(version,item,writer,storageItem);
     if (sources.length===1) return;
     typedRun(this.db, dbSql.insertInto("lifecycle_choices").values({
       id:version,owner_acquisition_id:writer,version_id:version,parts:sources.length,

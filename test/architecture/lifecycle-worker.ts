@@ -128,6 +128,18 @@ const network=spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected exte
 external(root,mode);
 const lifecycleReaders=existsSync(join(root,"catalog-enabled"))
   ? [(await import("../fixtures/album-family/lifecycle")).albumRegistration] : [];
+if (mode === "fail-observed") {
+  for (const {reader} of [...Object.values(registrations), ...lifecycleReaders]) {
+    const read = reader.readFiles.bind(reader);
+    spyOn(reader, "readFiles").mockImplementation((input, hints) => {
+      if (input.key.stage === "observed") {
+        record(root, "failed-reading", input.key.format);
+        throw Error("Observed file reading interrupted");
+      }
+      return read(input, hints);
+    });
+  }
+}
 const tick=operationDispatcher({db,getSettings,movieServices:movies,tvServices:tv,
   lifecycleReaders,...feedSource(root),
   modelProvider:{getModel(){record(root,"model","unexpected");throw Error("Forbidden model call")}}},

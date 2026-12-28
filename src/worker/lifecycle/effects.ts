@@ -152,6 +152,8 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       try {
         const metainfo=await io.metainfo(o);
         const meta=inspectMetainfo(metainfo,o.infoHash);
+        check();
+        if (boundary.blocked(o.key,meta.infoHash)) return {result:{kind:"invalid",reason:"conflict"}};
         const key={...basis,kind:"files" as const,stage:"declared" as const,release:o.key,revision:meta.infoHash};
         return {metainfo,result:{kind:"file-list",input:{key,members:some(meta.files.map((f,index)=>({index,bytes:f.size})))}}};
       } catch (error) {
@@ -182,6 +184,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       if (action.kind==="add") {
         if (action.expected.revision!==meta.infoHash)
           throw Error("Unverified transfer");
+        if (blocked()) throw Error("Release no longer eligible");
         // A pre-existing registration cannot establish our authority.
         try {
           await io.client.inspect(ref,meta.files);

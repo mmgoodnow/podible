@@ -1,5 +1,4 @@
-import { series } from "../media/tv-registration";
-import { tvdbAiredNumber } from "@podible/tv/plex";
+import { tvdbAiredNumber, tvLink } from "@podible/tv/plex";
 import path from "node:path";
 import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationGuard, type PublicationRequest, type ViewRoots } from "../media/publication";
 import type { LibraryViewEntry, PublishedViewEntry } from "../media/library-view";
@@ -34,10 +33,9 @@ function versionEntries(entry: TvEntry, roots: TvRoots, targetId: number, versio
 export function renderTvFileEntry(entry: Pick<TvEntry, "title" | "year" | "tvdbId">, roots: TvRoots, targetId: number,
   versionId: number, filePath: string, coordinates: ReturnType<typeof tvdbAiredNumber>[], episodeIds:readonly number[]): LibraryViewEntry {
   const {extension,contentPath} = contentFile(roots.contentRoot,filePath);
-  const paths = episodeIds.map(id =>
-    series.policy.publication("tv:"+targetId+":"+id,String(versionId),{entry,targetId,coordinates,extension}));
-  if (!paths[0] || new Set(paths).size!==1) throw Error("Combined episodes require one projection");
-  return {relativePath:paths[0],contentPath};
+  if (!episodeIds.length || coordinates.length !== episodeIds.length)
+    throw Error("Combined episodes require one projection");
+  return {relativePath:tvLink(entry, targetId, versionId, coordinates, extension),contentPath};
 }
 
 /** The provider's Plex projection is replaceable; it never establishes episode identity. */

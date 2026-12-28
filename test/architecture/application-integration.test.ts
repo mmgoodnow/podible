@@ -29,7 +29,7 @@ function disrupt(entries: readonly registry.FamilyRegistration[], family: string
   if (mode === "mismatched") {
     const ordered = lookup(album.family, entries);
     if (ordered.adapter !== "ordered") throw Error("Expected ordered fixture");
-    incomplete.push({ ...ordered, family, policy: { ...ordered.policy, family: "unrelated" } });
+    incomplete.push({ ...ordered, family, identity: { ...ordered.identity, family: "unrelated" } });
   }
   return spyOn(registry, "familyById").mockImplementation((key, registrations) =>
     lookup(key, key === family && registrations === entries ? incomplete : registrations));
@@ -73,11 +73,7 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     const { f, disc, movie, tv, books } = app;
     using admission = spyOn(demand, "reserveItems");
     using polls = spyOn(feeds, "pollFeed");
-    const [book, albumEntry, film, show] = app.families.descriptors;
-    using editions = spyOn(book.policy, "coverage");
-    using tracks = spyOn(albumEntry.policy, "coverage");
-    using cuts = spyOn(film.policy, "coverage");
-    using episodes = spyOn(show.policy, "coverage");
+    using decisions = spyOn(engine, "step");
     using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
     using search = spyOn(disc.clients.indexer, "search").mockResolvedValueOnce([]);
     const { items } = await app.request();
@@ -100,12 +96,13 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
       SELECT DISTINCT w.family, m.item_id AS item FROM lifecycle_acquisition_items m
       JOIN lifecycle_items i ON i.id=m.item_id JOIN lifecycle_works w ON w.id=i.work_id
       JOIN lifecycle_engine_events e ON e.acquisition_id=m.acquisition_id WHERE e.decision IS NOT NULL`).all();
-    for (const [entry, observed] of [[book, editions], [albumEntry, tracks], [film, cuts], [show, episodes]] as const) {
-      const { family } = entry;
+    const activated = decisions.mock.results.flatMap(r => r.type === "return" ?
+      r.value.changes.flatMap(change => change.kind === "activate" ? [change.item] : []) : []);
+    expect(activated.sort()).toEqual(ids);
+    for (const {family} of app.families.descriptors) {
       const expected = items.filter(i => i.family === family).map(i => i.itemId).sort();
       const actual = scopes.filter(s => s.family === family).map(s => s.item);
       expect([...new Set(actual)].sort()).toEqual(expected);
-      expect(observed.mock.calls.flatMap(([scope]) => scope.items.map(item => item.id)).sort()).toEqual(expected);
     }
     const published = f.db.query<{ item_id: string; native_id: string; id: string; status: string }, []>(`
       SELECT p.item_id,t.native_id,p.publisher_id AS id,op.status FROM lifecycle_publications p

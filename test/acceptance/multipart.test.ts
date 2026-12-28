@@ -2,6 +2,8 @@ import { forBookAdmission, forPreferredAudioManifestationsForBooks } from "../fi
 import { expect, test, setSystemTime } from "bun:test";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { journal } from "@podible/lifecycle/engine-journal";
+import { restore } from "../../src/worker/lifecycle/session";
 import { provenFiles } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import * as service from "../../src/library/service";
@@ -14,22 +16,45 @@ import { preferredAudioManifestationsForBooks } from "../../src/library/media";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
 
+function stateOf(f:ReturnType<typeof threeVolumes>, source:string) {
+  return restore(source,journal(f.db,source).read()).state;
+}
+
 function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, completed:number[]) {
-  const downloads = f.repo.downloads.listDownloads(owner);
+  const source = f.owner(0);
+  const state = stateOf(f,source);
+  const registrations = f.db.query<{id:string;hash:string;offer:string},[string]>(`
+    SELECT t.id,t.native_id AS hash,t.offer_key AS offer FROM lifecycle_source_pairs p
+    JOIN lifecycle_transfers t ON t.id=p.transfer_id WHERE p.acquisition_id=?
+    ORDER BY t.registration_id`).all(source);
   expect(f.db.query("SELECT receipt,kind FROM operations WHERE kind='acquisition' AND id LIKE 'acquisition:discovery:%'").values()).toEqual([[owner,"acquisition"]]);
-  expect(downloads.map(row=>row.info_hash)).toEqual(f.hashes);
-  expect(downloads.map(row=>JSON.parse(f.repo.transfers.byId(row.registration_id!)!.observation_json!).complete))
-    .toEqual(f.hashes.map((_,i)=>completed.includes(i)));
-  for (const row of downloads) {
-    const output = f.repo.assets.findAssetByProducer(owner,row.part);
-    if (completed.includes(row.part)) expect(output?.source_release_id).toBe(row.release_id);
-    else expect(output).toBeNull();
+  expect(registrations.map(r => r.hash)).toEqual(f.hashes);
+  expect(state.transfers).toHaveLength(f.hashes.length);
+  for (const [i, row] of registrations.entries()) {
+    const done = completed.includes(i);
+    expect(state.transfers.find(t => t.id === row.id)).toMatchObject({
+      release:row.offer, state:done ? "seeding" : "receiving", members:[{index:0,complete:done}],
+    });
+    const inspections = state.inspections.filter(o => o.transfer === row.id);
+    expect(inspections).toHaveLength(done ? 1 : 0);
+    if (done) {
+      const proof = inspections[0]!;
+      expect(proof.input.release).toBe(row.offer);
+      const binding = proof.bindings[0]!;
+      const file = state.files.find(file => file.id === binding.file && file.revision === binding.revision);
+      expect(file?.pathRef).toBe(f.client.records.get(row.hash)!.files[0]!.path);
+    }
   }
   if (completed.length === f.hashes.length) {
-    expect(f.repo.jobs.getJob(owner)).toMatchObject({type:"acquisition",status:"succeeded"});
+    expect(f.op(0).status).toBe("done");
+    const version = state.versions.find(v => v.status === "active")!;
+    expect(f.db.query(`SELECT native_id FROM (${provenFiles}) WHERE version_acquisition_id=?
+      ORDER BY position`).values(source).flat()).toEqual(f.hashes);
+    expect(version.content.kind).toBe("parts");
   } else {
-    const run = f.repo.jobs.getJobExecution(owner)!.run_id;
-    expect(f.repo.operations.get(run)).toMatchObject({stage:"run",status:"waiting"});
+    expect(f.op(0)).toMatchObject({stage:"run",status:"waiting"});
+    expect(state.publications).toEqual([]);
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
   }
 }
 
@@ -45,10 +70,12 @@ test("the reader hears each part once in edition order after the middle transfer
   f.expectGroup();
   f.reopen();
   const completed:number[] = [];
+  expectProgress(f,owner,completed);
   for (const i of [2,0,1]) {
     expect(preferredAudioManifestationsForBooks(forPreferredAudioManifestationsForBooks(f.repo))).toHaveLength(0);
     f.complete(i);
-    f.due(i);
+    const wake = stateOf(f,f.owner(i)).wakes.find(w => w.subject === "torrent:"+f.client.id+":"+f.hashes[i]);
+    setSystemTime(Date.parse(wake!.at)+1);
     expect(await f.tick()).toBe(true);
     f.reopen();
     completed.push(i);
@@ -109,22 +136,15 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     if (hash === f.hashes[1]) f.client.failAddReplyOnce = true;
   };
   const advance = () => setSystemTime(f.repo.operations.get("acquisition:"+source)!.due_ms+1);
-  const completed = new Set<number>();
   const finish = (index:number) => {
     expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
     f.complete(index);
-    completed.add(index);
-    advance();
+    const wake = stateOf(f,source).wakes.find(w => w.subject === "torrent:"+f.client.id+":"+f.hashes[index]);
+    setSystemTime(Date.parse(wake!.at)+1);
   };
-  // Either registration order must recover the same second transfer. A
-  // serial downloader needs the first file before it can submit the next.
-  const submitSecond = async () => {
-    await tick();
-    expect(submitted).toEqual([f.hashes[0]!]);
-    finish(0);
-    await tick();
-  };
-  await expect(submitSecond()).rejects.toThrow("Lost add acknowledgment");
+  // Part two must be submitted before part one finishes. Losing its reply
+  // must not allow part three to start until reconciliation succeeds.
+  await expect(tick()).rejects.toThrow("Lost add acknowledgment");
   expect(submitted).toEqual(f.hashes.slice(0,2));
   f.reopen();
   const snapshot = f.client.records.get(f.hashes[1]!)!.snapshot;
@@ -140,11 +160,10 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
   const batches = f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", seasons: true }).all;
   expect(batches).toHaveLength(1);
   await drain();
-  expect(submitted).toEqual(f.hashes.slice(0,submitted.length));
+  expect(submitted).toEqual(f.hashes);
   expect(f.client.resumes.filter(hash=>hash===f.hashes[1])).toHaveLength(1);
   f.reopen();
-  for (const i of [0,1,2]) {
-    if (completed.has(i)) continue;
+  for (const i of [2,0,1]) {
     finish(i);
     await drain();
     f.reopen();

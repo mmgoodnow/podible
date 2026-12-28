@@ -12,7 +12,6 @@ import { unknownTvRetentionWatch } from "../../src/media/tv-retention-plex";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { albumIntegrations, tracks, workId } from "../fixtures/album";
-import { orderedAlbumPolicy } from "../fixtures/album-family";
 import { model } from "../fixtures/model";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { clientId, fixture } from "../fixtures/pressure";
@@ -47,7 +46,7 @@ function providers(f: Awaited<ReturnType<typeof fixture>>) {
   const tv = fixtureServices(settings.tv.managedRoot, clientId);
   const episode = tv.addRelease("premiere", ["tvdb:7001"]);
   const catalog = fixtureTvCatalog();
-  const disc = albumIntegrations(root, () => true, orderedAlbumPolicy);
+  const disc = albumIntegrations(root);
   const { lookup } = disc.policy.sources;
   disc.policy.sources.lookup = async id => id === "single" ? { workId, items: [tracks[0]!] } : lookup(id);
   f.watches.set(fixtureMovie.tmdbId, { state: "unwatched", coverage: "global-all-users",

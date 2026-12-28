@@ -39,6 +39,15 @@ test("A registered family replaces its ordered files only after verifying the co
   expect(files()).toEqual(before);
   expect(owners()).toEqual([request.acquisitionId]);
   await app.run();
+  // The catalog id and the format are opaque to the host. The next
+  // acquisition must see the last verified extent from the earlier run.
+  const extent = f.db.query(`SELECT c.value -> '$.extent' FROM lifecycle_engine_events e
+    JOIN json_each(e.decision,'$.changes') c WHERE e.acquisition_id=? AND c.value ->> '$.kind'='set-extent'
+    ORDER BY e.turn DESC LIMIT 1`).values(request.acquisitionId)[0]?.[0];
+  expect(typeof extent).toBe("string");
+  const restored = f.db.query(`SELECT facts -> '$.extents' FROM lifecycle_engine_events
+    WHERE acquisition_id=? AND turn=0`).values(upgrade.acquisitionId)[0]?.[0];
+  expect(JSON.parse(String(restored))).toContainEqual(JSON.parse(String(extent)));
   expect(owners()).toEqual([upgrade.acquisitionId]);
   const after = files();
   expect(after).toHaveLength(2);

@@ -30,6 +30,85 @@ test("an independent episode starts during an unfinished transfer without moving
   expect(tight.s.wakes).toEqual(first.s.wakes);
 });
 
+test("declared positions start independently and become playable together after out-of-order receipts", () => {
+  const rows = [part("last", [3], 3), part("first", [1], 3), part("middle", [2], 3)];
+  const started = drive(initial(), rows, "start", "hold");
+  expect(started.adds).toEqual(["first", "middle", "last"]);
+  expect(started.s.wakes.map(w => w.subject)).toEqual(["t:first", "t:middle", "t:last"]);
+  expect(started.s.versions).toEqual([]);
+  expect(started.s.inspections).toEqual([]);
+  let s = started.s;
+  for (const release of ["last", "first", "middle"]) {
+    // Simulate the named transfer becoming due first. The driver replays
+    // the saved JSON after every decision, including before each inspection.
+    const wake = s.wakes.find(w => w.subject === "t:" + release)!;
+    const poll = drive({ ...s, wakes: [wake, ...s.wakes.filter(w => w !== wake)] }, rows, "poll-" + release);
+    expect(poll.adds).toEqual([]);
+    expect(poll.s.inspections.at(-1)?.transfer).toBe(wake.subject);
+    s = poll.s;
+    if (release !== "middle") {
+      expect(poll.ready).toEqual([]);
+      expect(s.versions).toEqual([]);
+      expect(poll.actions.some(isPublish)).toBe(false);
+    } else {
+      expect(poll.ready).toHaveLength(1);
+      expect(poll.actions.filter(isPublish).map(a => a.bindings.map(b => b.file))).toEqual([["first","middle","last"]]);
+      expect(s.wakes).toEqual([]);
+    }
+  }
+});
+
+test("a late listing can fill another position but cannot compete with an in-flight declaration", () => {
+  const opening = part("opening", [1], 4);
+  opening.declared = [{ ...opening.contributions[0], positions: [1,2], language: "en" }];
+  const held = drive(initial(), [opening], "start", "hold");
+  const wrongLanguage = part("translation", [3], 4);
+  wrongLanguage.contributions[0].language = "es";
+  const wrongEncoding = part("encoding", [3], 4);
+  wrongEncoding.contributions[0].encoding = "different";
+  const offers = [
+    part("overlap", [2,3], 4), part("wrong", [3], 4, "other"), wrongLanguage, wrongEncoding,
+    { id:"all", contributions: [{item:"item"}] } satisfies Offer,
+    { ...part("hidden", [3], 4), declared: part("extra", [2,3], 4).contributions },
+    part("tail", [4], 4),
+  ];
+  const arrival = drive(held.s, offers, "more", "arrival", [opening]);
+  expect(arrival.adds).toEqual(["tail"]);
+  expect(arrival.actions.flatMap(a => a.kind === "get-file-list" ? [a.release] : []).sort()).toEqual(["hidden","tail"]);
+  expect(arrival.s.wakes[0]).toEqual(held.s.wakes[0]);
+  expect(arrival.ready).toEqual([]);
+  const match = drive(arrival.s, [part("middle", [3], 4)], "fill", "arrival", [opening, ...offers]);
+  expect(match.adds).toEqual(["middle"]);
+  expect(match.s.wakes).toHaveLength(3);
+  expect(match.s.acquisitions).toHaveLength(1);
+});
+
+test("a second item cannot authorize overlapping parts and open transfers still reserve space and attempts", () => {
+  const first = part("first", [1], 2);
+  const second = part("second", [2], 2);
+  const s = initial(["item","other"]);
+  const held = drive(s, [first], "start", "hold");
+  const pack: Offer = { id:"pack", contributions:[first.contributions[0], {item:"other"}] };
+  const extra: Offer = { id:"extra", contributions:[{item:"other"}] };
+  const live = drive(held.s, [pack, extra, second], "more", "arrival");
+  expect(live.adds.sort()).toEqual(["extra","second"]);
+  expect(live.s.attempts.some(a => a.release === pack.id)).toBe(false);
+  const tight = drive({...held.s,devices:[{...s.devices[0]!,availableBytes:1}]},[second],"limit","arrival");
+  expect(tight.adds).toEqual([]);
+  expect(tight.s.wakes).toEqual(held.s.wakes);
+  for (const key of ["maxAttempts", "maxInspections"] as const) {
+    const limited = initial();
+    limited.policy[key] = 1;
+    const waiting = drive(limited, [first, second], "cap", "hold");
+    expect(waiting.adds).toEqual(["first"]);
+    expect(waiting.s.wakes.map(w => w.subject)).toEqual(["t:first"]);
+    expect(waiting.s.acquisitions[0].phase).toBe("open");
+    const checked = drive(waiting.s, [first, second], "checked");
+    expect(checked.s.acquisitions[0].phase).toBe("exhausted");
+    expect(checked.ready).toEqual([]);
+  }
+});
+
 test("an open three-release sequence extends once even when 5 arrives before 4", () => {
   const first = drive(initial(), [part("third", [3]), part("first", [1]), part("second", [2])]);
   expect(first.adds).toEqual(["first", "second", "third"]);

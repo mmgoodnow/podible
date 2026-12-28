@@ -62,6 +62,7 @@ export async function readBookTransfers(repo: BookTransferReads, scope: number |
   const current = () => repo.activeBookDownloads(scope).map(row => {
     try {
       if (row.info_hash && row.registration_id !== null) {
+        if (row.placement) return {row,binding:{registrationId:row.registration_id,info_hash:row.info_hash}};
         const { binding } = bookTransfer(repo,{id:row.release_id,info_hash:row.info_hash});
         if (binding.registrationId === row.registration_id) return {row,binding};
       }
@@ -72,7 +73,7 @@ export async function readBookTransfers(repo: BookTransferReads, scope: number |
   const reads = new Map<number, ReturnType<BookDownloadClient["inspect"]>>();
   for (const {row,binding} of before) {
     if (binding && reads.size < limit && !reads.has(binding.registrationId))
-      reads.set(binding.registrationId,clientFor(row.release_id).inspect(binding.info_hash));
+      reads.set(binding.registrationId,clientFor(row.release_id).inspect(binding.info_hash,row.placement ?? undefined));
   }
   const results = await Promise.all(before.map(async ({row,binding}) => {
     const snapshot = binding ? await reads.get(binding.registrationId)?.catch(() => null) : null;

@@ -5,6 +5,8 @@ import type { WithdrawalPlan } from "@podible/engine/demand";
 import { assertPositiveInt } from "./positive-id";
 import { reservedAcquisitions } from "./lifecycle/reservations";
 import { AcquisitionParts } from "./lifecycle/parts";
+import { consumerManifest } from "@podible/lifecycle/store";
+import { bookRegistrationSql } from "./lifecycle/transfer-links";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdraw-operations";
 import { bookFormats, requireFamilyIdentity, type BookFormat, type FamilyIdentity } from "@podible/application/formats";
 import { reuseFailure } from "@podible/application/reuse-failure";
@@ -185,7 +187,22 @@ export class LibraryStore {
   activeBookDownloads(scope: number | number[]) {
     return typedAll(this.db, sql<{
       job_id:number; release_id:number; book_id:number; media_type:BookFormat; info_hash:string; registration_id:number;
-    }>`SELECT o.receipt AS job_id,b.id AS release_id,b.book_id,b.media_type,b.info_hash,t.registration_id
+      placement:string|null;
+    }>`SELECT o.receipt AS job_id,b.id AS release_id,b.book_id,b.media_type,b.info_hash,t.registration_id,
+      CASE WHEN t.backend IS NULL AND t.root_path IS NULL AND t.root_token IS NULL
+        AND t.native_id=b.info_hash AND t.id='torrent:'||t.client_id||':'||t.native_id
+        AND t.consumer_manifest=${sql.raw(consumerManifest)} AND t.location_json->>'$.rootId'='books'
+        AND EXISTS (SELECT 1 FROM ${sql.raw(bookRegistrationSql())} c
+          WHERE c.torrent_id=t.registration_id AND c.book_id=b.book_id AND c.consumers_complete
+            AND b.id IN (SELECT value FROM json_each(c.release_ids)))
+      THEN (SELECT e.event->>'$.receipt.result.value.placement' FROM lifecycle_engine_events e
+        WHERE e.acquisition_id=a.id AND e.event->>'$.receipt.result.kind'='transfer'
+          AND e.event->>'$.receipt.result.value.id'=t.id AND e.event->>'$.receipt.result.value.release'=t.offer_key
+          AND e.event->>'$.receipt.result.value.authority'='managed'
+          AND e.event->>'$.receipt.result.value.protection'='isolated-writes'
+          AND e.event->>'$.receipt.result.value.placement.client'=t.client_id
+          AND e.event->>'$.receipt.result.value.placement.target'=t.location_json->>'$.relativePath'
+        ORDER BY e.turn DESC LIMIT 1) END AS placement
       FROM lifecycle_acquisitions a
       JOIN operations o ON o.id='acquisition:'||a.id AND o.kind='acquisition'
         AND o.input_json->>'$.acquisitionId'=a.id
@@ -224,6 +241,15 @@ export class LibraryStore {
       .where("a.id","like","discovery:%")
       .where(sql<boolean>`EXISTS (SELECT 1 FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
         WHERE m.acquisition_id=a.id AND i.work_id='book:'||(a.decision_json->>'$.bookId') AND i.format='audio')`);
+  }
+  discoveryProgress(receipt:number) {
+    const row = typedGet(this.db, this.discoveries().where("o.receipt","=",receipt)
+      .select(["o.status", sql<number>`EXISTS (SELECT 1 FROM lifecycle_source_pairs p
+        WHERE p.acquisition_id=a.id)`.as("transferring"),
+        sql<string|null>`o.state_json->>'$.wake'`.as("wake")]));
+    if (!row) throw Error("Missing discovery operation");
+    return { status:publicStatus(row.status), transferring:!!row.transferring,
+      waitingForRetry:row.status === "waiting" && row.wake === "retry" };
   }
   discoveryDecision(job:number) {
     const row = typedGet(this.db, this.discoveries()

@@ -1,6 +1,3 @@
-import type { bookFamily } from "@podible/books/family";
-import { rankReviewed } from "@podible/engine/choices";
-import { releaseOfferFromResult } from "../media/release-offer";
 import { preferredBookFiles } from "@podible/books/files";
 import { agreesWithAdvertisedPart, bestBookOffer, bookManifestation, clamp01, editionCandidates, plainBookName,
   rankSearchResults, singleBookFile, supportsFormat } from "@podible/books/selection";
@@ -99,7 +96,6 @@ type SearchAgentOutput = {
 type InspectionCache = Parameters<typeof getOrFetchCachedTorrentBytes>[0];
 
 type SearchSelectionRuntime = {
-  subject?:{rank(offers:Parameters<typeof bookFamily.rank>[1], evidence:Parameters<typeof bookFamily.rank>[2]):ReturnType<typeof bookFamily.rank>};
   repo?: InspectionCache & {assets:Pick<BookAssets,"listManifestationsByBook">; bookReleases:Pick<BookReleases,"forBook">};
   /** Override the model provider (e.g. a fake for tests). */
   modelProvider?: ModelProvider;
@@ -475,20 +471,10 @@ export async function selectSearchCandidates(
 ): Promise<SearchSelectionResult> {
   const releases = runtime.repo && input.book ? runtime.repo.bookReleases.forBook(input.book.id) : [];
   const { hasHistory, rejected } = bookOfferHistory(releases, input.media, input);
-  const {subject} = runtime;
-  function order<T>(rows:T[],parts:(row:T)=>TorznabResult[]) {
-    if (!subject) return rows;
-    const editions = rows.map(row=>parts(row).map(part=>{
-      const {key:id,provider,infoHash,seeders} = releaseOfferFromResult(part);
-      return {id,provider,externalId:part.guid ?? id,infoHash,seeders,mediaType:part.mediaType};
-    }));
-    return rankReviewed(rows,editions,offers=>subject.rank(offers,{editions}));
-  }
   const noEditionMatch: SearchSelectionResult = {
     selections: [], confidence: 0, mode: "agent", trigger: "forced", reason: "No verified performance match", error: null,
   };
-  const scored = rankSearchResults(input.query,input.media,input.results.filter(result=>!rejected(result)));
-  const eligible = order(scored,row=>[row.result]);
+  const eligible = rankSearchResults(input.query,input.media,input.results.filter(result=>!rejected(result)));
   const deterministic: SearchSelectionResult = input.audioEdition ? noEditionMatch : {
     ...bestBookOffer(input.query, input.media, eligible), mode: "deterministic", trigger: "none", error: null,
   };
@@ -542,8 +528,7 @@ export async function selectSearchCandidates(
     } else if (!selections.length && output.selections?.length) {
       return { selections: [], mode: "agent", trigger, confidence: 0, reason: "No valid release group", error: "Invalid release selection" };
     }
-    const ordered = order(selections,row=>row.parts);
-    return { selections:ordered, ...decision(ordered.length ? "Agent selected candidates" : "Agent chose no candidate") };
+    return { selections, ...decision(selections.length ? "Agent selected candidates" : "Agent chose no candidate") };
   } catch (error) {
     const message = (error as Error).message || "unknown agent error";
     throw new Error(`Agent search selection failed (trigger=${trigger}): ${message}`);

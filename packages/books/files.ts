@@ -1,3 +1,14 @@
+export function segment(value: string, fallback: string, limit = 100): string {
+  const safe = value.normalize("NFC").replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
+  let shortened = "";
+  for (const character of safe) {
+    if (Buffer.byteLength(shortened + character) > limit) break;
+    shortened += character;
+  }
+  shortened = shortened.trim().replace(/[. ]+$/, "") || fallback;
+  return shortened.toLowerCase().startsWith(".podible") ? `_${shortened}` : shortened;
+}
+
 const mpeg4 = (ext:string) => ext === ".m4b" || ext === ".m4a" || ext === ".mp4";
 
 export function supportsAudio(ext: string): boolean {

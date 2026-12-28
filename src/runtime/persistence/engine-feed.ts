@@ -136,7 +136,7 @@ function evidenceFor(db:Database, registration:Registration,
     // the managed path again before any use of the file.
     files:evidence.files.map(({id,revision,device,bytes})=>({id,revision,device,bytes,pathRef:id})),
     inspections:evidence.inspections, defects:reportedDefects(db,itemIds),
-    extents:media==="audio"?previousExtents(db,null,itemIds):[],
+    extents:previousExtents(db,null,itemIds),
     versions:current.flatMap(v=>v && v!=="unverified"?[v]:[]),
     claims:claims.map(({item},i)=>({
       item,...(current[i]==="unverified" && {active:"unverified" as const}),

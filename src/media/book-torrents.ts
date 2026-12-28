@@ -194,7 +194,7 @@ export class BookTorrentsRepo {
 }
 
 export interface BookDownloadClient {
-  inspect(infoHash: string): Promise<TorrentSnapshot>;
+  inspect(infoHash: string, placement?: string): Promise<TorrentSnapshot>;
   getImportSource(infoHash: string, assertActive?: () => void, sealed?:SealedSource): Promise<{basePath:string;selectedPaths:string[]}>;
 }
 
@@ -439,7 +439,25 @@ export function bookDownloadClient(
 ): BookDownloadClient {
   const bindingFor = (hash:string) => downloadBinding(repo,hash,releaseId);
   return {
-    async inspect(hash) {
+    async inspect(hash, placement) {
+      // A lifecycle registration owns the exact placement in the successful
+      // add receipt. It grants observation only, never legacy import or control.
+      if (placement !== undefined) {
+        const {client:clientId,root,target} = z.object({
+          client:z.string().min(1),root:z.string(),target:z.string().regex(/^release-[a-f0-9]{64}$/),
+        }).parse(JSON.parse(placement));
+        const directory=path.join(root,target);
+        if (!/^[a-f0-9]{40}$/.test(hash) || !path.isAbsolute(root) || await fs.realpath(directory)!==directory)
+          throw Error("Moved managed book transfer");
+        const client=override ?? managedBookTransmission(root);
+        if (client.id!==clientId) throw Error("Book transfer client changed");
+        const ref={clientId,nativeId:hash};
+        const snapshot=await client.inspect(ref);
+        assertDownloadIdentity(snapshot,ref,{rootId:"books",relativePath:target});
+        if (snapshot.integrityError || await fs.realpath(directory)!==directory)
+          throw Error("Unverified managed book transfer");
+        return snapshot;
+      }
       const binding = bindingFor(hash);
       const snapshot = await clientFor(binding, override).inspect(
         refFor(binding),

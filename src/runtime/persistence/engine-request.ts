@@ -12,6 +12,7 @@ import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
 import { fingerprint, RankingStore } from "@podible/lifecycle/rankings";
+import { bookPerformance } from "../../db/lifecycle/book-performance";
 import { bookManualSelectionKey } from "../../library/quality-intent";
 import { readBookSelection } from "../../media/book-selection";
 import { releaseOfferFromResult } from "../../media/release-offer";
@@ -213,8 +214,9 @@ export function previousExtents(db: Database, acquisitionId: string | null, item
 // Project the same manual choice for discovery, on restart and just before
 // publication. Never copy credentials from the saved search into a decision.
 export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
-  const [format, id] = item.split(":");
-  if (format !== "audio" && format !== "ebook") return {};
+  const [format, id, policy] = item.split(":");
+  // A manual choice for the general slot never pins a separately requested edition.
+  if (policy !== undefined || (format !== "audio" && format !== "ebook")) return {};
   const key = bookManualSelectionKey(Number(id), format);
   const choice = typedGet(db, sql<{id: string; selection: string | null; held: number}>`
     SELECT p.version_id AS id, s.value_json IS NOT NULL AND s.value_json <> 'null' AS held,
@@ -255,6 +257,7 @@ export function readRequest(db: Database, acquisitionId: string) {
   }] : []);
   const ids = [...new Set(claims.map(row => row.item))];
   if (ids.some(id => !demands.some(d => d.item === id))) throw Error("Missing live demand for a reserved item");
+  const performance = bookPerformance(db, acquisitionId, work, stored, ids);
   const retained: Retained[] = [];
   const media: ActiveMedia = { files: [], inspections: [] };
   const active = ids.flatMap(item => {
@@ -262,11 +265,12 @@ export function readRequest(db: Database, acquisitionId: string) {
     return row.active && row.publisher !== acquisition ? [activeVersion(db, row, retained, undefined, media)] : [];
   });
   const files = media.files;
-  const extents = stored === "audio" ? previousExtents(db, acquisitionId, ids) : [];
+  const extents = previousExtents(db, acquisitionId, ids);
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
   return { acquisition, demands, active, files, inspections: media.inspections, extents, retained, manifestation,
     defects: reportedDefects(db, ids),
-    publisher: claims[0]!.publisher, ...projectCatalog(db, work, stored, ids) };
+    publisher: claims[0]!.publisher, performance: performance?.request,
+    ...projectCatalog(db, work, stored, ids, performance?.identity) };
 }
 
 // A matching alias is still a possible reference. Tell the reader which
@@ -289,7 +293,8 @@ function ambiguousMovieNames(db:Database, movie:{id:number;year:number|null}, na
 
 // Feed discovery and acquisitions interpret the same names, item numbers and
 // eligibility dates. Only readRequest above can confer authority to act.
-export function projectCatalog(db: Database, work: string, stored: string, ids: string[]) {
+export function projectCatalog(db: Database, work: string, stored: string, ids: string[],
+  requiredIdentity?: Term[]) {
   const format = stored === "audio" ? "audiobook" : stored;
   const workId = Number(work.split(":")[1]);
   const target = Number(ids[0]!.split(":")[1]);
@@ -313,8 +318,9 @@ export function projectCatalog(db: Database, work: string, stored: string, ids: 
     if (tv && !episode) throw Error("Episode missing from catalog");
     // A separately requested performance needs evidence for its own
     // identity. Its title alone cannot authorize the default book grant.
-    const unknown = (book && id !== stored + ":" + workId) || (episode && !episode.airDate);
-    return { id, format, identity: [] as Term[], subject: episode?.key ?? work,
+    const unknown = (book && id !== stored + ":" + workId && !requiredIdentity) || (episode && !episode.airDate);
+    const identity: Term[] = requiredIdentity ?? [];
+    return { id, format, identity, subject: episode?.key ?? work,
       ...(unknown && { unknownEligibility: true as const }),
       ...(episode?.airDate && { eligibleAt: new Date(episode.airDate).toISOString() }) };
   });

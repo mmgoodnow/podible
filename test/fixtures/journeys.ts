@@ -320,10 +320,14 @@ export async function tvJourney(f: Host, testClientId?:string) {
   const items = f.repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
   expect(items).toHaveLength(2);
   expect(await recover(f, f.repo.jobs.acquisitionReceipt("tv:"+request.acquisitions[0]!.id), { tvServices:tv.services }, items, tv.services.client)).toEqual([nativeId]);
-  expect(scans).toHaveBeenCalledTimes(1);
+  expect(scans).toHaveBeenCalledTimes(items.length);
   const result = await caller(f).execute(routes.myRequest, { requestId:request.requestId });
   expect(result.request).toMatchObject({ requestedEpisodes:2, availableEpisodes:2 });
-  const [, files] = verified.mock.calls.at(-1)!;
+  // Each item's destination gets its own proof. A retry can verify the same
+  // path again without covering any additional episode.
+  const paths = verified.mock.calls.flatMap(([, files]) => files);
+  const files = [...new Map(paths.map(file => [file.serverPath, file])).values()];
+  expect(files).toHaveLength(items.length);
   expect(files.flatMap(file => file.episodes.map(ep => ep.key)).sort()).toEqual(keys);
   for (const file of files)
     expect(await plexFile(root, "tv", file.serverPath)).toBe("synthetic whole episode " + file.episodes[0]!.key);

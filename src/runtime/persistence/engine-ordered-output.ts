@@ -10,7 +10,7 @@ import { adoptBookContent } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
 import { sealTransfers } from "./engine-sources";
 import { queueNotice, registerTransfer, resolveMembers, type LibraryTarget } from "./engine-library";
-import { reservations, retainedMedia } from "./engine-request";
+import { previousExtents, reservations, retainedMedia } from "./engine-request";
 import { playbackRecord } from "../../db/lifecycle/playback-record";
 
 // The existing items transport grants a catalog work, never a destination
@@ -85,7 +85,8 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
       })),media);
       active.push({...version,status:"active"});
     }
-    return { catalog, demands, active, ...media, format: first.format, acquisition: first.acquisition };
+    return { catalog, demands, active, ...media, format: first.format, acquisition: first.acquisition,
+      extents: previousExtents(db, acquisitionId, [first.item]) };
   }
   const initial = current();
   const target: LibraryTarget = { acquisition: initial.acquisition, catalog: initial.catalog,

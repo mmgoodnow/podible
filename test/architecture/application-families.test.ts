@@ -13,7 +13,6 @@ import { rpcInvoker } from "../../src/runtime/rpc/invoker";
 import { workerInvoker } from "../../src/worker/invoker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { album, albumIntegrations, itemIds, offer, workId, recentPage } from "../fixtures/album";
-import { orderedAlbumPolicy } from "../fixtures/album-family";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixture } from "../fixtures/pressure";
 import { rpcToken } from "../fixtures/rpc";
@@ -86,15 +85,12 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   const episode = tv.addRelease("S01E01", ["tvdb:7001"]);
   using films = spyOn(movie.services, "search");
   using shows = spyOn(tv.services, "search");
-  const disc = albumIntegrations(root, () => true, orderedAlbumPolicy);
+  const disc = albumIntegrations(root);
   using search = spyOn(disc.clients.indexer, "search").mockResolvedValueOnce([]);
   using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue(recentPage([offer("original")]));
   const families = linkFamilies([...productionFamilies, orderedRegistration(disc.policy)], disc.clients);
-  const [books, movies, series, catalog] = families.descriptors;
-  using editions = spyOn(books.policy, "catalog");
-  using targets = spyOn(movies.policy, "catalog");
-  using episodes = spyOn(series.policy, "catalog");
-  using works = spyOn(catalog!.policy, "catalog");
+  const catalog = families.descriptors[3];
+  using works = spyOn(disc.policy.sources, "lookup");
   const handler = createPodibleFetchHandler(db, Date.now(), null, {
     families, movieServices: movie.services, rpcProviders: {tv: fixtureTvCatalog()},
   });
@@ -142,17 +138,15 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   expect(shows.mock.calls.map(([entry]) => entry.tmdbId)).toEqual([70]);
   expect(repo.jobs.getJob(movieRequest.job.id)).toMatchObject({type: "movie_acquire", status: "succeeded"});
   const aired = repo.tv.requestedEpisodeIds(tvRequest.requestId)[0]!;
-  expect(editions).toHaveBeenCalledWith(book.book.id, ["ebook"]);
-  expect(editions).toHaveBeenCalledWith(book.book.id, ["audio"]);
-  const policyKey = (id: string) => f.db.query<{policy_key: string}, [string]>(
-    "SELECT policy_key FROM lifecycle_items WHERE id=?").get(id)!.policy_key;
-  expect(targets).toHaveBeenCalledWith(expect.any(Number), {
-    targetId: movieRequest.targetId, policyKey: policyKey("movie:" + movieRequest.targetId),
-  });
-  expect(episodes).toHaveBeenCalledWith(expect.any(Number), {
-    targetId: tvRequest.targetId, episodeIds: [aired], policyKey: policyKey(`tv:${tvRequest.targetId}:${aired}`),
-  });
-  expect(works).toHaveBeenCalledWith(album.catalogId, expect.objectContaining({workId}));
+  const reserved = (id: string) => db.query(
+    "SELECT i.policy_key FROM lifecycle_items i JOIN lifecycle_acquisition_items a ON a.item_id=i.id WHERE i.id=?"
+  ).values(id).flat();
+  for (const format of ["ebook", "audio"]) expect(reserved(format + ":" + book.book.id)).toContain("default");
+  const moviePolicy = db.query("SELECT policy_key FROM movie_target_keys WHERE id=?").values(movieRequest.targetId)[0]![0];
+  const tvPolicy = db.query("SELECT policy_key FROM tv_target_keys WHERE id=?").values(tvRequest.targetId)[0]![0];
+  expect(reserved("movie:" + movieRequest.targetId)).toContain(moviePolicy);
+  expect(reserved("tv:" + tvRequest.targetId + ":" + aired)).toContain(tvPolicy);
+  expect(works).toHaveBeenCalledWith(album.catalogId);
   expect(repo.tv.requestedEpisodes(tvRequest.requestId).find(ep => ep.id === aired)?.key).toBe("tvdb:7001");
   expect(repo.tv.activeEpisodes(tvRequest.targetId).map(row => row.episode_id)).toEqual([aired]);
   const active = () => f.db.query("SELECT p.item_id, t.native_id FROM lifecycle_publications p " +
@@ -243,7 +237,8 @@ test("A4.1 reject absent duplicate and mismatched family bindings before effects
   expect(existsSync(join(root, "item-content"))).toBe(false);
   expect(identity).not.toHaveBeenCalled();
   const worker = bindWorkerFamilies(valid);
-  const forged = {...worker.itemServices!, families: [policy, policy]};
+  const provider = worker.itemServices!.families[0]!;
+  const forged = {...worker.itemServices!, families: [provider, provider]};
   expect(() => operationDispatcher({...f.context, itemServices: forged})).toThrow("Unregistered");
   expect(() => createPodibleFetchHandler(db, Date.now(), null, {families: valid, ...worker})).toThrow("static family");
   const handler = createPodibleFetchHandler(db, Date.now(), null, {families: valid});

@@ -172,7 +172,7 @@ const stable = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 // Expand the next missing position, keeping a bounded number of distinct
 // covers at each depth. The first complete depth uses the fewest transfers
 // among the retained alternatives. Later evidence can change the plan.
-export function cover(held: ReadonlyMap<number, unknown>, through: number, first: CoverageOption,
+export function cover(held: ReadonlySet<number>, through: number, first: CoverageOption,
   alternatives: readonly CoverageOption[], limit: number) {
   type Path = { positions: Set<number>; releases: Id[]; bytes: number };
   const extend = (path: Path, next: CoverageOption): Path => ({

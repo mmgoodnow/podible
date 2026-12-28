@@ -93,6 +93,7 @@ function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
     retained:setup=>retainedFeed(db,setup.catalog,setup.source ?? output.media.format,setup.policy.maxBatch),
     pending, watch:()=>watchFeed(db,acquisitionId,()=>pending().length>0),
     ...output, readers,
-    blocked:(key,infoHash)=>health.isOfferBlocked({key,infoHash}),
+    blocked:(key,infoHash)=>health.isOfferBlocked({key,infoHash}) ||
+      (!!infoHash && "conflictingRegistration" in output.media && output.media.conflictingRegistration(key,infoHash)),
   });
 }
