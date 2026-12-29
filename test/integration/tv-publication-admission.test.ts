@@ -19,7 +19,7 @@ async function until(check: () => boolean | Promise<boolean>) {
   while (!await check()) { if (Date.now() > end) throw new Error("Publication admission timed out"); await Bun.sleep(10); }
 }
 
-test.each([false, true])(`reconciliation clears an abandoned publication; selected=%s`, async selected => {
+for (const selected of [false, true]) test(`reconciliation clears an abandoned publication; selected=${selected}`, async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-abandoned-publication-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = testStores(db), settings = repo.settings.ensureSettings();

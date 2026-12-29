@@ -1,7 +1,9 @@
+import { bookPort } from "./upgrade";
+import { videoProviders } from "../fixtures/video-providers";
 import { expect, spyOn } from "bun:test";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createPodibleFetchHandler } from "../../src/http";
 import * as openLibrary from "../../src/library/openlibrary";
@@ -30,6 +32,7 @@ const url = "https://tracker.invalid/tide.torrent";
 function providers(f: Awaited<ReturnType<typeof fixture>>) {
   const { settings, root, repo } = f;
   settings.libraryRoot = join(root, "books");
+  mkdirSync(settings.libraryRoot, { recursive:true });
   settings.torznab = [{ name: "Tracker", baseUrl: "https://tracker.invalid/api" }];
   settings.movies.tmdbAccessToken = "fixture";
   settings.agents.apiKey = "fixture";
@@ -123,6 +126,8 @@ export type Mixed = ReturnType<typeof connect>;
 export async function withMixed(run: (mixed: Mixed) => Promise<void>) {
   await using f = await fixture();
   const external = providers(f);
+  using ports = videoProviders({movie:external.movie.services,tv:external.tv.services,
+    entry:()=>f.repo.tv.entries()[0]!},bookPort(f,external.books));
   using lookup = spyOn(openLibrary, "resolveOpenLibraryCandidate").mockResolvedValue({
     ...novel, identifiers: { openlibrary: novel.openLibraryKey }, series: [],
   });

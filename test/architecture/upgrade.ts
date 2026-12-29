@@ -1,3 +1,5 @@
+import { mkdir } from "node:fs/promises";
+import * as lifecycle from "../../src/worker/lifecycle/providers";
 import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
@@ -10,7 +12,8 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { TV_SEASON_PACK_PROMOTION_PILOT } from "../../src/tv/season-promotion-pilot";
 import { fixtureServices, fixturePieceBytes, catalog } from "../fixtures/tv-services";
-import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
+import { bookClient } from "../fixtures/journeys";
+import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { model } from "../fixtures/model";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
 import { album, albumClients, itemIds, offer } from "../fixtures/album";
@@ -20,10 +23,26 @@ import * as pressure from "../fixtures/pressure";
 type Host = Awaited<ReturnType<typeof pressure.fixture>>;
 export type Family = "book" | "movie" | "TV pack" | "synthetic album";
 
+// Keep the real search, managed roots and worker. Only replace the
+// external book client and serve the fixture's preloaded torrent bytes.
+export function bookPort(f: Host, client: NonNullable<WorkerHost["bookTorrentClient"]>): typeof lifecycle.providers {
+  const providers = lifecycle.providers;
+  return (settings, format, directory) => {
+    const { rootId, root, contentRoot, search, metainfo } = providers(settings,format,directory);
+    if (rootId !== "books") throw Error("Unexpected book storage root");
+    return {rootId,root,contentRoot,client,search,
+      async metainfo(offer) {
+        return f.repo.registrationCache.get(torrentCacheKeyFor(offer))?.torrent_bytes ?? metainfo(offer);
+      },
+    };
+  };
+}
+
 export async function dispatchUntil(f: Host, services: Partial<WorkerHost>, done: () => boolean) {
   using ports = services.movieServices || services.tvServices
     ? videoProviders({ movie: services.movieServices, tv: services.tvServices, entry: () => f.repo.tv.entries()[0]! })
-    : undefined;
+    : services.bookTorrentClient && !("mock" in lifecycle.providers)
+      ? videoProviders({}, bookPort(f,services.bookTorrentClient)) : undefined;
   using clock = (ports || services.bookTorrentClient) && videoClock(f.db);
   const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable:async () => true });
   for (let turn = 0; turn < 40; turn++) {
@@ -112,10 +131,11 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
     }
     case "book": {
       settings.libraryRoot = join(f.root,"books");
+      await mkdir(settings.libraryRoot, { recursive:true });
       settings.agents.apiKey = "fixture";
       repo.settings.updateSettings(settings);
       const bookId = repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke", addedByUserId:f.user.id }).id;
-      const contents: Record<string, Record<string, Buffer>> = {};
+      const contents: Record<string, Buffer> = {};
       const now = new Date().toISOString();
       repo.releaseInbox.ensureFeed("books","Fixture","ebook",now);
       const releases = ["original","illustrated"].map(guid => {
@@ -123,7 +143,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
         const bytes = Buffer.from("%PDF-1.4\nPiranesi " + guid);
         const torrentBytes = bookTorrentMetainfo(name, bytes);
         const infoHash = infoHashFromTorrentBytes(torrentBytes);
-        contents[infoHash] = { [name]:bytes };
+        contents[infoHash] = bytes;
         const source = { provider:"Fixture", providerGuid:guid, url:"https://fixture.invalid/" + guid, infoHash };
         repo.registrationCache.put({ ...source, key:torrentCacheKeyFor(source), torrentBytes });
         const offer = { ...source, guid, title:"Piranesi Susanna Clarke English " + guid + " PDF",
@@ -135,7 +155,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
       const better = { requirements:{ work:"compatible", language:"compatible", translation:"compatible",
         narration:"compatible", abridgement:"compatible", edition:"compatible" },
         improvement:"better", reason:"Same text with illustrations" };
-      const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
+      const services = { bookTorrentClient:bookClient(settings.libraryRoot,contents),
         modelProvider:model([selection,inspect,selection,better,inspect,...(interruptPublication ? [inspect] : []),better]).provider };
       const enqueue = (index:number) => repo.jobs.schedule({
         type:"book_feed_match", payload:{releaseIds:releases[index]!.ids},

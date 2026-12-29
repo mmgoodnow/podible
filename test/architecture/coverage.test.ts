@@ -2,7 +2,7 @@ import { forBookAdmission, forQueueBookSelection } from "../fixtures/inputs";
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { join, resolve } from "node:path";
-import { copyFileSync, lstatSync, readFileSync, renameSync, statSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { admitBookFormats } from "../../src/library/service";
 import { moviesRouter, movieRequestsRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
@@ -20,7 +20,7 @@ import { album, albumClients, itemIds, tracks, offer } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { fixtureServices } from "../fixtures/tv-services";
-import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
+import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { startMockTorznab } from "../mocks/torznab";
 import { model } from "../fixtures/model";
 import { dispatchUntil as until, prepareUpgrade, type Family } from "./upgrade";
@@ -54,6 +54,7 @@ function season(f:Host) {
 
 function books(f:Host) {
   const root = f.settings.libraryRoot = join(f.root,"books");
+  mkdirSync(root, { recursive:true });
   const name = "Piranesi.pdf", bytes = Buffer.from("%PDF-1.4\nPiranesi");
   const torrent = bookTorrentMetainfo(name,bytes);
   const hash = infoHashFromTorrentBytes(torrent);
@@ -62,7 +63,7 @@ function books(f:Host) {
   f.settings.agents.apiKey = "fixture";
   f.repo.settings.updateSettings(f.settings);
   const bookId = f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id;
-  const client = new FakeBookTorrentClient(root,{contents:{[hash]:{[name]:bytes}},completeAfterPolls:1});
+  const client = bookClient(root,{[hash]:bytes});
   const provider = model([{primaryQuery:"Piranesi Susanna Clarke",alternateQuery:null},
     {selections:[{parts:[0]}],confidence:1,reason:"English PDF"},
     {selectedIndices:[0],confidence:1,reason:"One PDF"}]).provider;
@@ -276,23 +277,24 @@ for (const family of families) test(family+": recover an upgrade interrupted at 
 
 function multipartBook(f:Host) {
   const root = f.settings.libraryRoot = join(f.root,"books");
+  mkdirSync(root, { recursive:true });
   f.repo.settings.updateSettings(f.settings);
   const bookId = f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id;
-  const contents:Record<string,Record<string,Buffer>> = {};
+  const contents:Record<string,Buffer> = {};
   const parts = ["first","last"].map(guid=>{
     const name = guid+".pdf";
     const bytes = Buffer.from("%PDF-1.4\n"+guid);
     const torrentBytes = bookTorrentMetainfo(name,bytes);
     const infoHash = infoHashFromTorrentBytes(torrentBytes);
-    contents[infoHash] = {[name]:bytes};
+    contents[infoHash] = bytes;
     const source = {provider:"external",providerGuid:guid,url:"https://fixture.invalid/"+guid,infoHash};
     f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
     return {...source,guid,title:"Piranesi "+guid,mediaType:"ebook"};
   });
-  const client = new FakeBookTorrentClient(root,{contents,completeAfterPolls:1});
+  const client = bookClient(root,contents);
   const {acquisitionId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,parts,mediaType:"ebook"});
   return {acquisitionId,services:{bookTorrentClient:client},items:["ebook:"+bookId],root,
-    hashes:parts.map(p=>p.infoHash),bytes:parts.map(p=>Object.values(contents[p.infoHash]!)[0]!)};
+    hashes:parts.map(p=>p.infoHash),bytes:parts.map(p=>contents[p.infoHash]!)};
 }
 
 async function multipartAlbum(f:Host) {

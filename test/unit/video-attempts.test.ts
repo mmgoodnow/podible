@@ -118,21 +118,47 @@ test("a live movie acquisition without its reserved item cannot absorb or duplic
   expect(repo.movies.acquisitions(targetId)).toEqual([acquisition]);
 });
 
-for (const damage of ["reservation","viewer"]) test("TV withdrawal rolls back on missing " + damage, () => {
+test("TV withdrawal rolls back when a missing reservation would strand a live acquisition", () => {
   using db = new Database(":memory:");
   const {repo,user} = setup(db);
   const owner = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
   const {acquisition} = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: owner.requestId, reason: "initial", episodes: owner.episodeIds }).primary!);
-  if (damage === "reservation") db.run("UPDATE lifecycle_acquisition_items SET reserved=0");
-  else {
-    const other = repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other"});
-    const viewer = repo.tv.request(other.id,fixtureTvEntry(),policy,["tvdb:7001"]);
-    db.run("DELETE FROM tv_request_keys WHERE id=?",[viewer.requestId]);
-  }
+  const writer = "tv:" + acquisition.id;
+  expect(db.run("UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=?",[writer]).changes).toBe(1);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(() => withdrawMediaRequest(forScreenWithdrawal(repo),"tv",owner.requestId)).toThrow(/reservation/);
-  expect(repo.tv.requestById(owner.requestId)?.withdrawn_at).toBeNull();
-  expect(repo.jobs.getJobStatus(repo.jobs.acquisitionReceipt("tv:"+acquisition.id))).toBe("queued");
+  const snapshot = () => ({
+    request:repo.tv.requestById(owner.requestId)?.withdrawn_at,
+    demand:db.query("SELECT user_id,item_id,withdrawn_at FROM lifecycle_demands").values(),
+    acquisition:db.query("SELECT id,status FROM lifecycle_acquisitions").values(),
+    operations:db.query("SELECT id,status FROM operations ORDER BY id").values(),
+  });
+  const before = snapshot();
+  expect(before.request).toBeNull();
+  expect(before.acquisition).toEqual([[writer,"open"]]);
+  let rejection:unknown;
+  try { withdrawMediaRequest(forScreenWithdrawal(repo),"tv",owner.requestId); }
+  catch (error) { rejection = error; }
+  expect(snapshot()).toEqual(before);
+  expect(rejection).toBeInstanceOf(Error);
+});
+
+test("a missing TV lookup key cannot erase the remaining viewer's demand or cancel shared work", () => {
+  using db = new Database(":memory:");
+  const {repo,user} = setup(db);
+  const owner = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
+  const {acquisition} = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: owner.requestId, reason: "initial", episodes: owner.episodeIds }).primary!);
+  const other = repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other"});
+  const viewer = repo.tv.request(other.id,fixtureTvEntry(),policy,["tvdb:7001"]);
+  const item = "tv:"+owner.targetId+":"+owner.episodeIds[0];
+  expect(db.run("DELETE FROM tv_request_keys WHERE id=?",[viewer.requestId]).changes).toBe(1);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  withdrawMediaRequest(forScreenWithdrawal(repo),"tv",owner.requestId);
+  expect(repo.tv.requestById(owner.requestId)?.withdrawn_at).toBeTruthy();
+  expect(db.query("SELECT id FROM lifecycle_requests WHERE withdrawn_at IS NULL").values()).toEqual([["tv:"+viewer.requestId]]);
+  expect(db.query("SELECT user_id,item_id FROM lifecycle_demands WHERE withdrawn_at IS NULL").values()).toEqual([[other.id,item]]);
+  const writer = "tv:"+acquisition.id;
+  expect(db.query("SELECT acquisition_id,item_id FROM lifecycle_acquisition_items WHERE reserved=1").values()).toEqual([[writer,item]]);
+  expect(db.query("SELECT id,status FROM operations").values()).toEqual([["acquisition:"+writer,"ready"]]);
 });
 
 test("one lost episode of another viewer's request cannot authorize withdrawal", () => {

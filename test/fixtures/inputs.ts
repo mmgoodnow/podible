@@ -233,20 +233,6 @@ export function forIdleTorrentUseRevision({ registrations }: TestStores) {
   return { registrations: { review: registrations.review.bind(registrations) } };
 }
 
-export function forItemMatches({ db, jobs, itemJobs, crossSeed, releaseInbox }: TestStores) {
-  return {
-    db,
-    transaction: jobs.transaction.bind(jobs),
-    itemJobs: {
-      family: itemJobs.family.bind(itemJobs),
-      feedRequests: itemJobs.feedRequests.bind(itemJobs),
-    },
-    crossSeed: { reuseOwner: crossSeed.reuseOwner.bind(crossSeed) },
-    releaseInbox: { retainItemOffer: releaseInbox.retainItemOffer.bind(releaseInbox) },
-    schedule: jobs.schedule.bind(jobs),
-  };
-}
-
 export function forInspectRetentionCandidate(s: TestStores) {
   const base = forRetentionService(s);
   return {

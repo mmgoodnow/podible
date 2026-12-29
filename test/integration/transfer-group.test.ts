@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import {expect,spyOn,test} from "bun:test";
 import { join } from "node:path";
+import { provenFiles } from "@podible/lifecycle/store";
+import { LostLease } from "../../src/runtime/lease";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import {threeVolumes,recording as fixture} from "../fixtures/three-volumes";
 
@@ -93,39 +95,6 @@ test("a recording publishes all three original files in part order across restar
   }
 });
 
-test("one dispatcher turn observes three transfers and routes completed siblings to their original importers", async () => {
-  using f = fixture();
-  const writer = await f.start();
-  expect(f.client.batches).toEqual([f.hashes]);
-  expect(f.op(0).due_ms).toBeGreaterThan(Date.now());
-  const members = JSON.parse(f.op(0).state_json!).members;
-  expect(members).toMatchObject(f.hashes.map(hash=>({nativeId:hash,source:"torrent:"+hash,
-    clientId:f.client.id,id:"torrent:"+f.repo.bookTorrents.get(hash)!.registrationId})));
-  expect(await f.tick()).toBe(false);
-  f.reopen();
-  f.complete(1);
-  expect(f.signal(0)).toBe(1);
-  expect(await f.tick()).toBe(true);
-  const middle = f.repo.assets.findAssetByProducer(writer,1)!;
-  expect(middle.source_release_id).toBe(f.repo.bookReleases.byInfoHash(f.hashes[1]!)!.id);
-  expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
-  expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
-  expect(f.op(1)).toMatchObject({stage:"run",status:"waiting"});
-  f.reopen();
-  f.complete(0);
-  f.complete(2);
-  expect(f.signal(2)).toBe(1);
-  expect(await f.tick()).toBe(true);
-  expect(f.client.batches).toEqual([f.hashes,f.hashes,f.hashes]);
-  f.reopen();
-  const files = f.repo.assets.editions(f.book.id).audio!.containers;
-  expect(files.map(asset=>asset.id)).toEqual([0,1,2].map(i=>f.repo.assets.findAssetByProducer(writer,i)!.id));
-  expect(files[1]!.id).toBe(middle.id);
-  expect(f.repo.jobs.getJobStatus(writer)).toBe("succeeded");
-  expect(f.client.adds).toEqual(f.hashes);
-  expect(f.client.resumes).toEqual(f.hashes);
-});
-
 test.each(["registration","first","later"])("a wake racing the %s group read survives restart without parking on stale progress", async when => {
   using f = fixture();
   f.queue([0,1,2]);
@@ -177,6 +146,37 @@ test.each(["registration","first","later"])("a wake racing the %s group read sur
   expect(f.client.adds).toEqual(f.hashes);
 });
 
+test("each part can signal completion on its first read without a redundant poll", async () => {
+  using f = fixture();
+  f.queue([0,1,2]);
+  const inspect = f.client.inspect.bind(f.client);
+  const signalled = new Set<string>();
+  const verified = new Set<string>();
+  f.client.inspect = async ref => {
+    const row = structuredClone(await inspect(ref));
+    if (!signalled.has(ref.nativeId)) {
+      const i = f.hashes.indexOf(ref.nativeId);
+      f.complete(i);
+      expect(f.signal(i)).toBe(1);
+      expect(f.signal(i)).toBe(0);
+      signalled.add(ref.nativeId);
+    } else {
+      expect(row.complete).toBe(true);
+      expect(verified.has(ref.nativeId)).toBe(false);
+      verified.add(ref.nativeId);
+    }
+    return row;
+  };
+  expect(await f.tick()).toBe(true);
+  f.reopen();
+  expect(await f.tick()).toBe(false);
+  expect(signalled).toEqual(new Set(f.hashes));
+  expect(verified).toEqual(signalled);
+  expect(f.client.adds).toEqual(f.hashes);
+  expect(f.client.resumes).toEqual([]);
+  expect(f.repo.assets.editions(f.book.id).audio!.containers).toHaveLength(3);
+});
+
 test("the completion watcher rechecks pending transfers once on startup without trusting a completion", async () => {
   using f = fixture();
   await f.automatic();
@@ -222,87 +222,105 @@ test("a queued completion cannot outlive its registered source", async () => {
   expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
 });
 
-test("withdrawal during a group read cannot start sibling imports or resume a torrent", async () => {
+test("withdrawal during a transfer read prevents publication and further starts", async () => {
   using f = fixture();
   await f.automatic();
-  f.expectGroup();
   f.complete(1);
   f.client.records.get(f.hashes[2]!)!.snapshot.state="inactive";
   const resumed = [...f.client.resumes];
-  expect(f.signal(0)).toBe(1);
-  f.client.duringRead = () => {expect(f.withdraw()).toBe(true);};
-  await f.tick();
+  expect(f.signal(1)).toBe(1);
+  expect(f.signal(2)).toBe(1);
+  const inspect = f.client.inspect.bind(f.client);
+  using reads = spyOn(f.client,"inspect").mockImplementationOnce(async ref => {
+    const snapshot = await inspect(ref);
+    expect(f.withdraw()).toBe(true);
+    return snapshot;
+  });
+  await expect(f.tick()).rejects.toBeInstanceOf(LostLease);
   f.reopen();
   expect(f.op(1).status).toBe("cancelled");
+  expect(f.signal(1)).toBe(0);
+  expect(await f.tick()).toBe(false);
+  expect(reads).toHaveBeenCalledTimes(1);
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
   expect(f.client.resumes).toEqual(resumed);
-});
-
-test("paused parts restart together under one lease without repeating the group read", async () => {
-  using f = fixture();
-  await f.start();
-  expect(f.client.resumes).toEqual(f.hashes);
-  expect(f.client.batches).toEqual([f.hashes]);
-  f.reopen();
-  expect(await f.tick()).toBe(false);
-  expect(f.signal(1)).toBe(1);
-  await f.tick();
-  expect(f.client.batches).toEqual([f.hashes,f.hashes]);
-  expect(f.client.resumes).toEqual(f.hashes);
-});
-
-test("a misdirected last member rejects the whole response before any inspection handoff", async () => {
-  using f = fixture();
-  const writer = await f.start();
-  f.complete(1);
-  f.client.misroute = true;
-  expect(f.signal(0)).toBe(1);
-  await expect(f.tick()).rejects.toThrow("Torrent observation changed identity or layout");
-  f.reopen();
-  expect(f.op(0)).toMatchObject({stage:"run",status:"ready",failures:1});
-  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
-  expect(f.repo.bookReleases.byInfoHash(f.hashes[1]!)?.status).toBe("downloading");
-  f.client.misroute=false;
-  f.expireBackoff(0);
-  expect(await f.tick()).toBe(true);
-  expect(f.repo.assets.findAssetByProducer(writer,1)).not.toBeNull();
-});
-
-test("a moved sibling cannot redirect a completed file across restart", async () => {
-  using f = fixture();
-  const writer = await f.start();
-  f.complete(0);
-  const moved = f.client.records.get(f.hashes[2]!)!.snapshot;
-  const expected = moved.location;
-  moved.location = {...expected,relativePath:"moved"};
-  expect(f.signal(0)).toBe(1);
-  await expect(f.tick()).rejects.toThrow("Torrent observation changed identity or layout");
-  f.reopen();
-  f.expireBackoff(0);
-  await expect(f.tick()).rejects.toThrow("Torrent observation changed identity or layout");
-  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
-  moved.location=expected;
-  f.reopen();
-  f.expireBackoff(0);
-  await f.tick();
-  expect(f.repo.assets.findAssetByProducer(writer,0)).not.toBeNull();
-  expect(f.repo.assets.findAssetByProducer(writer,2)).toBeNull();
-  expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
   expect(f.client.adds).toEqual(f.hashes);
 });
 
-test("a restarted acquisition authenticates every subscribed registration before reading the client", async () => {
+test.each(["a sibling torrent","a moved torrent"])("%s cannot supply the wrong part after restart", async source => {
+  using f = fixture();
+  await f.start();
+  for (const i of [0,1,2]) f.complete(i);
+  const inspect = f.client.inspect.bind(f.client);
+  using reads = spyOn(f.client,"inspect").mockImplementation(async ref => {
+    if (ref.nativeId !== f.hashes[2]) return inspect(ref);
+    if (source==="a sibling torrent") return inspect({...ref,nativeId:f.hashes[1]!});
+    const snapshot = await inspect(ref);
+    return {...snapshot,location:{...snapshot.location,relativePath:"moved"}};
+  });
+  expect(f.signal(2)).toBe(1);
+  for (const failures of [1,2]) {
+    f.reopen();
+    await expect(f.tick()).rejects.toThrow("Transfer identity or destination mismatch");
+    expect(f.op(2)).toMatchObject({status:"ready",failures});
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+    expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+    f.expireBackoff(2);
+  }
+  expect(reads.mock.calls.map(([ref])=>ref.nativeId)).toEqual([f.hashes[2]!,f.hashes[2]!]);
+  reads.mockRestore();
+  f.reopen();
+  expect(await f.tick()).toBe(true);
+  for (const i of [0,1]) expect(f.signal(i)).toBe(1);
+  expect(await f.tick()).toBe(true);
+  expect(f.repo.assets.editions(f.book.id).audio!.containers).toHaveLength(3);
+  expect(f.db.query(`SELECT native_id FROM (${provenFiles}) WHERE version_acquisition_id=?
+    ORDER BY position`).values(f.owner(0)).flat()).toEqual(f.hashes);
+  expect(f.client.adds).toEqual(f.hashes);
+  expect(f.client.resumes).toEqual(f.hashes);
+});
+
+test("a changed client identity invalidates a queued completion before any transfer read", async () => {
   using f = fixture();
   await f.start();
   f.complete(0);
   expect(f.signal(0)).toBe(1);
-  expect(f.db.run(`UPDATE operations SET state_json=json_set(state_json,
-    '$.members[2].id',json_extract(state_json,'$.members[1].id')) WHERE id=?`,[f.op(0).id]).changes).toBe(1);
+  expect(f.db.run("UPDATE lifecycle_transfers SET client_id='changed' WHERE native_id=?",[f.hashes[0]!]).changes).toBe(1);
   f.reopen();
-  await expect(f.tick()).rejects.toThrow("Transfer subscription changed identity");
-  expect(f.client.batches).toEqual([f.hashes]);
+  using reads = spyOn(f.client,"inspect");
+  await expect(f.tick()).rejects.toThrow("Transfer signal lost its registration");
+  expect(reads).not.toHaveBeenCalled();
   expect(f.client.resumes).toEqual(f.hashes);
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+});
+
+test("a complete part waits for verification and retains its selection through storage outages", async () => {
+  using f = fixture();
+  await f.start();
+  for (const i of [0,1,2]) f.complete(i);
+  const middle = f.client.records.get(f.hashes[1]!)!.snapshot;
+  middle.state = "checking";
+  for (const i of [0,1,2]) expect(f.signal(i)).toBe(1);
+  expect(await f.tick()).toBe(true);
+  expect(f.op(1).status).toBe("waiting");
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+  middle.state = "seeding";
+  middle.errorKind = "storage";
+  for (let day=0;day<5;day++) {
+    middle.observedAt = new Date(Date.parse(middle.observedAt)+86_400_000).toISOString();
+    f.reopen();
+    f.due(1);
+    expect(await f.tick()).toBe(true);
+    expect(f.op(1)).toMatchObject({status:"waiting",failures:0});
+    expect(f.client.adds).toEqual(f.hashes);
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+  }
+  middle.errorKind = null;
+  f.reopen();
+  expect(f.signal(1)).toBe(1);
+  expect(await f.tick()).toBe(true);
+  expect(f.repo.assets.editions(f.book.id).audio!.containers).toHaveLength(3);
+  expect(f.client.adds).toEqual(f.hashes);
 });
 
 test("each part can wake the same writer after restart", async () => {
@@ -310,6 +328,7 @@ test("each part can wake the same writer after restart", async () => {
   await f.automatic();
   f.expectGroup();
   const owner = f.op(0).id;
+  using reads = spyOn(f.client,"inspect");
   for (const index of [1, 2, 0]) {
     f.reopen();
     expect(f.op(index).id).toBe(owner);
@@ -317,11 +336,21 @@ test("each part can wake the same writer after restart", async () => {
     expect(f.repo.operations.signalTransfers("torrent:unrelated")).toBe(0);
     f.complete(index);
     expect(f.signal(index)).toBe(1);
+    expect(f.signal(index)).toBe(0);
+    reads.mockClear();
     expect(await f.tick()).toBe(true);
     expect(f.client.adds).toEqual(f.hashes);
-    if (index !== 0) expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+    expect(reads.mock.calls.map(([ref])=>ref.nativeId)).toEqual([f.hashes[index]!]);
+    if (index !== 0) {
+      expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+      expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+      expect(await f.tick()).toBe(false);
+    }
   }
   f.reopen();
   expect(f.op(0).status).toBe("done");
   expect(f.repo.assets.editions(f.book.id).audio!.containers).toHaveLength(3);
+  expect(f.db.query(`SELECT native_id FROM (${provenFiles}) WHERE version_acquisition_id=?
+    ORDER BY position`).values(f.owner(0)).flat()).toEqual(f.hashes);
+  expect(f.client.resumes).toEqual(f.hashes);
 });

@@ -44,7 +44,11 @@ test("revision 38 book rankings retain the approved member and digest through mi
       ["acquisition:ranking:"+id,JSON.stringify(plan),new Date().toISOString()]);
   }
   bridge(file);
-  using db = openDatabase(file);
+  // The archived bridge stops at 56. Exercise its persisted checkpoint in
+  // isolation, while preserving the live worker's startup boundary.
+  expect(() => openDatabase(file)).toThrow("Unsupported lifecycle installation");
+  using db = new Database(file);
+  db.exec("PRAGMA foreign_keys = ON");
   expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[56]]);
   const store = new RankingStore(db);
   const page = bookRankings.read(store,id,plan.acquisitionId,{offset:0});

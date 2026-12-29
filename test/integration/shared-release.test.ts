@@ -10,9 +10,10 @@ const title = "A Work S01E01-E02 1080p";
 const pair: Offering = { media: "tv", title, path: title + ".mkv", file: "video.mkv" };
 const season = { tmdbId: 70, seasonNumbers: [1] };
 
-for (const [name, missing] of [
+for (const [name, missing, received] of [
   ["a shared request survives an empty search and withdrawal, then resumes from RSS after restart", false],
   ["after partial withdrawal a shared RSS release hands off only the missing episode", true],
+  ["an RSS page received before withdrawal fulfills the remaining request after restart without another poll", false, true],
 ] as const) test(name, async () => {
   await using f = await fixture();
   const app = await scenario(f, "shared-retry");
@@ -27,10 +28,18 @@ for (const [name, missing] of [
   await app.run();
   expect(app.active()).toEqual([]);
   expect(app.count("search")).toBe(1);
-  await app.rpc("tv.withdraw", { requestId: first.requestId });
+  const withdraw = () => app.rpc("tv.withdraw", { requestId: first.requestId });
+  if (!received) await withdraw();
   await presentFeed(f.root, "tv", [pair]);
   await app.rpc("indexerFeeds.sync", {});
+  if (received) {
+    await app.run("one-turn");
+    expect(app.count("rss-page")).toBe(1);
+    expect(app.count("accepted")).toBe(0);
+    await withdraw();
+  }
   await app.run();
+  expect(app.count("rss-page")).toBe(1);
   const searches = calls(f.root).filter(c => c.kind === "search" || c.kind === "accepted").map(c => c.kind);
   expect(searches).toEqual(missing ? ["search","accepted","search"] : ["search","accepted"]);
   const scopes = app.sql(`SELECT facts->>'$.catalog.items' FROM lifecycle_engine_events

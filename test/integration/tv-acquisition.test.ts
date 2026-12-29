@@ -53,21 +53,54 @@ test("overlapping TV requests share only covered items; the last interested view
   } finally { await s.close(); }
 });
 
-test("a late viewer does not join a narrowed search for other episodes", async () => {
-  const s = await setup(["tvdb:201","tvdb:202","tvdb:203"]);
-  try {
-    const [pack] = s.repo.jobs.admit({ kind: "tv", requestId: s.request.requestId, reason: "initial", seasons: true }).all.map(row => storedTvAttempt(s.repo, row));
-    const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
-    s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
-    withdrawTvRequest(forScreenWithdrawal(s.repo),s.request.requestId);
-    const third = s.repo.identity.upsertUser({ provider:"local",providerUserId:"third",username:"third",isAdmin:false });
-    const late = s.repo.tv.request(third.id,catalog(),defaultVideoQualityPolicy,["tvdb:201"]);
-    const joined = s.repo.jobs.admit({ kind: "tv", requestId: late.requestId, reason: "initial", seasons: true }).all;
-    expect(joined[0]!.acquisition.key).not.toBe(pack!.acquisition.id);
-    expect(joined).toMatchObject([{shared:false}]);
-    expect(s.repo.tv.acquisitions(s.request.targetId).filter(a => !a.finished_at)).toHaveLength(2);
-  } finally { await s.close(); }
-});
+test.each(["before","after"] as const)("a late viewer joins %s the next search without displacing surviving episode demand", async timing => {
+  await using f = await fixture();
+  const app = await scenario(f,"late-viewer");
+  const {repo} = f;
+  const entry = app.tv.entry();
+  const keys = ["tvdb:7001","tvdb:7002","tvdb:7003"];
+  const admit = (requestId:number) => repo.jobs.admit({kind:"tv",requestId,reason:"initial",seasons:true});
+  const viewer = (name:string) => repo.identity.upsertUser({provider:"local",providerUserId:name,username:name,isAdmin:false});
+  const first = repo.tv.request(f.user.id,entry,defaultVideoQualityPolicy,keys);
+  admit(first.requestId);
+  const other = viewer("other");
+  const surviving = repo.tv.request(other.id,entry,defaultVideoQualityPolicy,keys.slice(1));
+  admit(surviving.requestId);
+  withdrawTvRequest(forScreenWithdrawal(repo),first.requestId);
+
+  const items = (ids:readonly number[]) => ids.map(id => "tv:"+first.targetId+":"+id);
+  const demand = () => app.sql("SELECT item_id,user_id FROM lifecycle_demands WHERE withdrawn_at IS NULL ORDER BY item_id");
+  const reserved = () => app.sql("SELECT item_id FROM lifecycle_acquisition_items WHERE reserved=1 ORDER BY item_id").flat();
+  const remaining = items(surviving.episodeIds).map(item => [item,other.id]);
+  expect(demand()).toEqual(remaining);
+  if (timing === "after") {
+    await app.present([episode("S01E01")]);
+    await app.run();
+    expect(app.count("add-request")).toBe(0);
+    expect(app.active()).toEqual([]);
+    expect(demand()).toEqual(remaining);
+  }
+  const third = viewer("third");
+  const late = repo.tv.request(third.id,entry,defaultVideoQualityPolicy,keys.slice(0,1));
+  admit(late.requestId);
+  const wanted = [...items(late.episodeIds).map(item => [item,third.id]),...remaining];
+  expect(demand()).toEqual(wanted);
+  expect(reserved()).toEqual(items(first.episodeIds));
+
+  const pack = episode("S01E01-E03");
+  await app.present([pack]);
+  if (timing === "after") {
+    await presentFeed(f.root,"tv",[pack]);
+    await app.rpc("indexerFeeds.sync",{});
+  }
+  await app.run();
+  expect(app.active()).toEqual(items(first.episodeIds));
+  expect(repo.tv.missingEpisodes(surviving.requestId)).toEqual([]);
+  expect(repo.tv.missingEpisodes(late.requestId)).toEqual([]);
+  expect(demand()).toEqual(wanted);
+  expect(calls(f.root).filter(c => c.kind==="accepted").map(c => c.subject)).toEqual([sourceRow(f.root,pack).infoHash!]);
+  expect(app.count("add-request")).toBe(1);
+},20_000);
 
 const episode = (range:string, incomplete=false): Offering => {
   const title = "A Work "+range+" 1080p WEB";

@@ -1,6 +1,8 @@
-import { forMovieAdmission, forMovieRequestView } from "../fixtures/inputs";
-import { pollIndexers, feedTask, type FeedHost } from "../fixtures/feed-worker";
-import { expect, test } from "bun:test";
+import { forMovieRequestView } from "../fixtures/inputs";
+import { pollIndexers, feedTask, discoveryTick, type FeedHost } from "../fixtures/feed-worker";
+import { expect, spyOn, test } from "bun:test";
+import { pendingFeed } from "../../src/runtime/persistence/engine-feed";
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -13,10 +15,7 @@ import {
 } from "../../src/media/indexer-gateway";
 import { boundedFeedBoundary, feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
 import { releaseOfferFromResult, type ReleaseOffer } from "../../src/media/offers";
-import {
-  movieRequestView,
-  queueMovieAcquisition,
-} from "../../src/movies/service";
+import { movieRequestView } from "../../src/movies/service";
 import { testStores } from "../fixtures/stores";
 import { runWorker } from "../../src/worker";
 import { testWorker } from "../fixtures/native-worker";
@@ -106,12 +105,6 @@ async function setup() {
     movieServices: fixture.services,
     indexerFeedSources: async () => [source],
     onLog() {},
-    movieFeedMatcher: async ({ targets, offers }) =>
-      targets.map((target) => ({
-        targetId: target.targetId,
-        releaseIndexes: offers.map((_, index) => index),
-        reason: "Fixture matches movie identity",
-      })),
   };
   let rows: SearchResult<"movie">[] = [];
   const requests: URL[] = [];
@@ -174,10 +167,8 @@ async function setup() {
   const count = (
     table:
       | "release_inbox"
-      | "release_considerations"
       | "operation_receipts"
-      | "operations"
-      | "movie_version_keys",
+      | "operations",
   ) =>
     (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   return {
@@ -191,7 +182,6 @@ async function setup() {
     setRows,
     start,
     stop,
-    wait,
     done,
     sync,
     request,
@@ -890,306 +880,170 @@ test("bounded history records an observable gap without falling back to a movie 
   }
 });
 
-test("matching dispatch rolls back acquisition/outbox with its consideration and retries saved matching safely", async () => {
+// Let the scheduler commit the page, assignment and transfer in distinct
+// turns. Replaying a feed receipt must not make it a second acquisition.
+function movieFeed(s: Awaited<ReturnType<typeof setup>>) {
+  const {targetId,requestId} = s.request();
+  const clock = videoClock(s.db);
+  const ports = videoProviders({movie:s.fixture.services});
+  const adds = spyOn(s.fixture.services.client,"ensureAdded");
+  const deliveries = () => s.db.query<{owner:string; release:number; source:number},[]>(
+    "SELECT acquisition_id AS owner,release_id AS release,source_job_id AS source FROM lifecycle_engine_deliveries ORDER BY release_id").all();
+  return {
+    target: () => s.repo.movies.target(targetId)!,
+    view: () => movieRequestView(forMovieRequestView(s.repo), requestId),
+    acquisitions: () => s.repo.movies.acquisitions(targetId),
+    deliveries, adds,
+    async page(key: string, width: number) {
+      const offer = fromOffer(s.fixture.addOffer(key,width));
+      s.setRows([offer]);
+      await pollIndexers(s.context);
+      const row = s.db.query<{release:number; source:number; event:string},[]>(`
+        SELECT r.id AS release,e.source_job_id AS source,e.event_id AS event FROM release_inbox r
+        JOIN lifecycle_engine_events e ON e.event->>'$.kind'='arrived'
+        JOIN operations o ON o.receipt=e.source_job_id
+        WHERE r.id IN (SELECT value FROM json_each(o.input_json,'$.releaseIds'))
+        ORDER BY r.id DESC LIMIT 1`).get()!;
+      return { ...row, receipt:s.repo.jobs.getJob(row.source)!, offer };
+    },
+    async finish(owner: string) {
+      const id = "acquisition:"+owner;
+      for (let i=0;i<10 && s.repo.operations.get(id)?.status!=="done";i++) {
+        clock.advance();
+        expect(await discoveryTick(s.context,s.repo.jobs.acquisitionReceipt(owner))).toBe(true);
+      }
+      expect(s.repo.operations.get(id)?.status).toBe("done");
+    },
+    [Symbol.dispose]() {
+      adds.mockRestore();
+      ports.mockRestore();
+      clock[Symbol.dispose]();
+    },
+  };
+}
+
+test("RSS delivery rolls back the acquisition and decision together and retries the saved page once", async () => {
   const s = await setup();
   try {
-    const request = s.request();
-    let matches = 0;
-    s.context.movieFeedMatcher = async ({ targets }) => {
-      matches++;
-      return targets.map((target) => ({
-        targetId: target.targetId,
-        releaseIndexes: [0],
-        reason: "Saved fixture match",
-      }));
-    };
-    const runtime = await s.start();
-    s.db
-      .exec(`CREATE TRIGGER reject_consideration BEFORE INSERT ON release_considerations
-      BEGIN SELECT RAISE(ABORT,'injected consideration failure'); END`);
-    s.setRows([fromOffer(s.fixture.addOffer("atomic-recovery", 1280))]);
-    const sync = s.repo.jobs.schedule({
-      type: "indexer_feed_sync",
-      maxAttempts: 1,
-    });
-    await s.done(sync.id);
-    await until(async () => {
-      await runtime.reconcile();
-      return s.repo.jobs.listJobsByType("movie_feed_match")[0]?.status === "failed";
-    });
-    const match = s.repo.jobs.listJobsByType("movie_feed_match")[0]!;
-    const runId = s.repo.jobs.getJobExecution(match.id)!.run_id;
-    expect(match.error).toBe("movie_feed_match-failed");
-    expect(matches).toBe(1);
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(0);
-    expect(s.repo.jobs.listJobsByType("movie_acquire")).toHaveLength(0);
-    expect(s.count("release_considerations")).toBe(0);
+    using movie = movieFeed(s);
+    const page = await movie.page("rollback",1280);
+    s.db.exec(`CREATE TEMP TRIGGER reject_delivery BEFORE INSERT ON lifecycle_engine_deliveries
+      BEGIN SELECT RAISE(ABORT,'injected delivery failure'); END`);
+    await expect(feedTask(s.context,page.receipt)).rejects.toThrow("injected delivery failure");
+    expect(movie.acquisitions()).toEqual([]);
+    expect(movie.deliveries()).toEqual([]);
+    expect(s.db.query("SELECT id FROM operations WHERE kind='acquisition'").values()).toEqual([]);
+    expect(s.db.query("SELECT event_id,decision IS NULL FROM lifecycle_engine_events WHERE source_job_id=?")
+      .values(page.source)).toEqual([[page.event,1]]);
     expect(s.fixture.stats.snatches).toBe(0);
-    expect(s.repo.jobs.pendingJobs()).toHaveLength(0);
-    s.db.exec("DROP TRIGGER reject_consideration");
-    s.repo.jobs.retry(match.id);
-    await s.done(match.id);
-    await s.wait(() =>
-      s.repo.jobs.listExecutionJobs().every((job) => job.status === "succeeded"),
-    );
-    expect(s.repo.jobs.getJobExecution(match.id)!.run_id).toBe(runId);
-    expect(matches).toBe(1);
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
-    expect(s.count("release_considerations")).toBe(1);
-    expect(s.count("release_inbox")).toBe(1);
+    s.db.exec("DROP TRIGGER reject_delivery");
+    expect(await feedTask(s.context,page.receipt)).toBe("done");
+    const saved = movie.deliveries();
+    expect(saved).toHaveLength(1);
+    const {owner} = saved[0]!;
+    expect(saved[0]).toMatchObject({release:page.release,source:page.source});
+    const expected = releaseOfferFromResult({...page.offer,provider:source.name});
+    expect(pendingFeed(s.db,owner)).toMatchObject([{key:expected.key,via:"rss"}]);
+    expect(await feedTask(s.context,page.receipt)).toBe("done");
+    expect(movie.deliveries()).toEqual(saved);
+    expect(movie.acquisitions()).toHaveLength(1);
+    expect(s.requests).toHaveLength(1);
+    await movie.finish(owner);
+    expect(pendingFeed(s.db,owner)).toEqual([]);
+    expect(movie.view().available).toBe(true);
+    expect(movie.adds).toHaveBeenCalledTimes(1);
     expect(s.fixture.stats.snatches).toBe(1);
-    expect(movieRequestView(forMovieRequestView(s.repo), request.requestId).available).toBe(true);
     expect(s.searches()).toBe(0);
-  } finally {
-    await s.close();
-  }
-}, 15_000);
-
-test("retrying an interrupted dispatch after successful promotion uses the source receipt instead of queueing another upgrade", async () => {
-  const s = await setup();
-  try {
-    const request = s.request();
-    const original = s.fixture.addOffer("replay-original", 1280);
-    const initial = queueMovieAcquisition(
-      forMovieAdmission(s.repo),
-      request.targetId,
-      "initial",
-      undefined,
-      [original],
-    ).acquisition;
-    let matches = 0;
-    s.context.movieFeedMatcher = async ({ targets }) => {
-      matches++;
-      return targets.map((target) => ({
-        targetId: target.targetId,
-        releaseIndexes: [0],
-        reason: "Causally stable fixture match",
-      }));
-    };
-    s.db.exec(`CREATE TRIGGER interrupt_dispatch BEFORE UPDATE OF status ON operations
-      WHEN NEW.kind='movie_feed_match' AND NEW.status='done'
-      BEGIN SELECT RAISE(ABORT,'dispatch interrupted'); END`);
-    const runtime = await s.start();
-    await s.done(s.repo.jobs.acquisitionReceipt("movie:"+initial.id));
-    const originalVersion = s.repo.movies.target(
-      request.targetId,
-    )!.active_version_id!;
-    s.setRows([fromOffer(s.fixture.addOffer("replay-upgrade", 1920))]);
-    s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
-    await until(async () => {
-      await runtime.reconcile();
-      return s.repo.jobs.listJobsByType("movie_feed_match")[0]?.status === "failed";
-    });
-    const match = s.repo.jobs.listJobsByType("movie_feed_match")[0]!;
-    const sourceRunId = s.repo.jobs.getJobExecution(match.id)!.run_id;
-    const upgrade = s.repo.movies.acquisitions(request.targetId)[0]!;
-    await until(async () => {
-      await runtime.reconcile();
-      return s.repo.jobs.getJobStatus(s.repo.jobs.acquisitionReceipt("movie:"+upgrade.id)) === "succeeded";
-    });
-    const promoted = s.repo.movies.target(request.targetId)!;
-    expect(promoted.active_version_id).not.toBe(originalVersion);
-    const [releaseId] = JSON.parse(match.payload_json!).releaseIds as number[];
-    expect(
-      s.repo.releaseInbox.consideredForDispatch(
-        releaseId!,
-        "movie",
-        request.targetId,
-        match.id,
-      ),
-    ).toEqual({ job_id: s.repo.jobs.acquisitionReceipt("movie:"+upgrade.id) });
-    expect(s.repo.operations.get(sourceRunId)?.status).toBe("failed");
-    s.db.exec("DROP TRIGGER interrupt_dispatch");
-    s.repo.jobs.retry(match.id);
-    await s.done(match.id);
-    await s.wait(() =>
-      s.repo.jobs.listExecutionJobs().every((job) => job.status === "succeeded"),
-    );
-    expect(s.repo.jobs.getJobExecution(match.id)!.run_id).toBe(sourceRunId);
-    expect(matches).toBe(1); // Both consumers use the same identity, even after replay.
-    expect(s.repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
-    expect(s.repo.crossSeed.receipts().some(r => r.command.releaseId === releaseId && r.origin === "rss")).toBe(true);
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(2);
-    expect(s.count("release_considerations")).toBe(1);
-    expect(s.count("movie_version_keys")).toBe(2);
-    expect(s.fixture.stats.snatches).toBe(2);
-    expect(s.repo.movies.target(request.targetId)).toMatchObject({
-      active_version_id: promoted.active_version_id,
-      revision: promoted.revision,
-    });
-    expect(s.searches()).toBe(0);
-  } finally {
-    await s.close();
-  }
-}, 15_000);
-
-test("RSS routes an upgrade through SQLite without searches, keeps old content until publication, and deduplicates intake", async () => {
-  const s = await setup();
-  let release = () => {};
-  try {
-    const request = s.request();
-    const original = s.fixture.addOffer("original", 1280);
-    const first = queueMovieAcquisition(
-      forMovieAdmission(s.repo),
-      request.targetId,
-      "initial",
-      undefined,
-      [original],
-    ).acquisition;
-    let paused = false;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await s.start();
-    await s.done(s.repo.jobs.acquisitionReceipt("movie:"+first.id));
-    const verify = s.fixture.services.library.verify;
-    s.fixture.services.library.verify = async (...args) => {
-      paused = true;
-      await gate;
-      return verify(...args);
-    };
-    const oldId = s.repo.movies.target(request.targetId)!.active_version_id!;
-    const oldFile = path.join(
-      s.root,
-      "objects",
-      s.repo.movies.version(oldId)!.files[0]!.relativePath,
-    );
-    const bytes = await fs.readFile(oldFile);
-    const better = s.fixture.addOffer("better", 1920);
-    s.setRows([fromOffer(better)]);
-    s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
-    await s.wait(() => paused);
-    expect(movieRequestView(forMovieRequestView(s.repo), request.requestId)).toMatchObject({
-      available: true,
-      upgrading: true,
-    });
-    expect(s.repo.movies.target(request.targetId)!.active_version_id).toBe(
-      oldId,
-    );
-    expect(await fs.readFile(oldFile)).toEqual(bytes);
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(2);
-    const upgrade = s.repo.movies.acquisitions(request.targetId)[0]!;
-    expect(upgrade.reason).toBe("upgrade");
-    const normalized = releaseOfferFromResult({
-      ...fromOffer(better),
-      provider: source.name,
-    });
-    expect(JSON.parse(upgrade.decision_json!).feedOffers[0].key).toBe(
-      normalized.key,
-    );
-    expect(normalized.key).not.toBe(better.key);
-    release();
-    await s.done(s.repo.jobs.acquisitionReceipt("movie:"+upgrade.id));
-    const selected = s.repo.movies.target(request.targetId)!.active_version_id!;
-    expect(selected).not.toBe(oldId);
-    expect(movieRequestView(forMovieRequestView(s.repo), request.requestId)).toMatchObject({
-      available: true,
-      upgrading: false,
-    });
-    expect(s.fixture.stats.snatches).toBe(2);
-    expect(s.count("release_considerations")).toBe(1);
-    await s.sync();
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(2);
-    expect(s.fixture.stats.snatches).toBe(2);
-    expect(s.fixture.stats.removals).toBe(0);
-    expect(s.fixture.downloads.size).toBe(2);
-    expect(await fs.readFile(oldFile)).toEqual(bytes);
-    const maintenance = s.repo.jobs.schedule({
-      type: "movie_reconcile",
-      maxAttempts: 1,
-    });
-    await s.done(maintenance.id);
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(2);
-    expect(s.searches()).toBe(0);
-  } finally {
-    release();
-    await s.close();
-  }
-}, 15_000);
-
-test("redelivery of a handled release does not wait for its own movie acquisition", async () => {
-  const s = await setup();
-  try {
-    const request = s.request();
-    s.setRows([fromOffer(s.fixture.addOffer("redelivery", 1280))]);
-    await pollIndexers(s.context);
-    const [job] = s.repo.jobs.listJobsByType("movie_feed_match");
-    await feedTask(s.context, job!);
-    expect(s.repo.movies.currentAcquisition(request.targetId)).toBeTruthy();
-    s.context.movieFeedMatcher = async () => { throw new Error("Already considered movie reached matcher"); };
-    await feedTask(s.context, job!);
-    const later = s.repo.jobs.schedule({ type: "movie_feed_match", payload: JSON.parse(job!.payload_json!) });
-    await feedTask(s.context, later);
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
-    expect(s.count("release_considerations")).toBe(1);
   } finally { await s.close(); }
 });
 
-test("a busy acquisition durably waits, then consumes its retained RSS candidate instead of losing it", async () => {
+test("replaying a promoted RSS upgrade preserves playback and never downloads or promotes it twice", async () => {
   const s = await setup();
-  let release = () => {};
   try {
-    const request = s.request();
-    const original = s.fixture.addOffer("busy-original", 1280);
-    const better = s.fixture.addOffer("busy-better", 1920);
-    const acquisition = queueMovieAcquisition(
-      forMovieAdmission(s.repo),
-      request.targetId,
-      "initial",
-      undefined,
-      [original],
-    ).acquisition;
-    let paused = false;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
+    using movie = movieFeed(s);
+    const initial = await movie.page("original",1280);
+    expect(await feedTask(s.context,initial.receipt)).toBe("done");
+    await movie.finish(movie.deliveries()[0]!.owner);
+    const original = movie.target().active_version_id!;
+    const file = path.join(s.root,"objects",s.repo.movies.version(original)!.files[0]!.relativePath);
+    const bytes = await fs.readFile(file);
+    const page = await movie.page("upgrade",1920);
+    // Lose the acknowledgement after the assignment commits. The acquisition
+    // can finish before the feed operation gets its next chance to run.
+    s.db.exec(`CREATE TEMP TRIGGER lose_dispatch BEFORE UPDATE OF status ON operations
+      WHEN NEW.receipt=${page.source} AND NEW.status='done'
+      BEGIN SELECT RAISE(ABORT,'dispatch interrupted'); END`);
+    await expect(feedTask(s.context,page.receipt)).rejects.toThrow("dispatch interrupted");
+    s.db.exec("DROP TRIGGER lose_dispatch");
+    const saved = movie.deliveries();
+    expect(saved).toHaveLength(2);
+    expect(movie.acquisitions()[0]!.reason).toBe("upgrade");
+    const library = s.fixture.services.library;
+    const verify = library.verify.bind(library);
+    using proof = spyOn(library,"verify").mockImplementation(async (...args)=>{
+      expect(movie.view()).toMatchObject({available:true,upgrading:true});
+      expect(movie.target().active_version_id).toBe(original);
+      expect(await fs.readFile(file)).toEqual(bytes);
+      return verify(...args);
     });
-    const inspect = s.fixture.services.client.inspect;
-    s.fixture.services.client.inspect = async ref => {
-      const seen = await inspect(ref);
-      if (!paused && seen.complete) {
-        paused = true;
-        await gate;
-      }
-      return seen;
-    };
-    await s.start();
-    await s.wait(() => paused);
-    s.setRows([fromOffer(better)]);
-    s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
-    await s.wait(async () => {
-      const match = s.repo.jobs.listJobsByType("movie_feed_match")[0];
-      const link = match && s.repo.jobs.getJobExecution(match.id);
-      return Boolean(link && s.repo.operations.get(link.run_id)?.status === "waiting");
-    });
-    const waiting = s.repo.jobs.getJobExecution(s.repo.jobs.listJobsByType("movie_feed_match")[0]!.id)!;
-    const op = s.repo.operations.get(waiting.run_id)!;
-    expect(op.due_ms - op.updated_ms).toBeCloseTo(60_000, -2);
-    expect(s.count("release_considerations")).toBe(0);
-    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
-    release();
-    await s.wait(() => s.repo.jobs.getJob(s.repo.jobs.acquisitionReceipt("movie:"+acquisition.id))?.status === "succeeded");
-    s.repo.operations.wake(waiting.run_id);
-    await s.wait(
-      () =>
-        s.repo.movies.acquisitions(request.targetId).length === 2 &&
-        s.repo.jobs.listExecutionJobs().every((job) => job.status === "succeeded"),
-    );
-    expect(s.count("release_considerations")).toBe(1);
-    expect(s.repo.movies.acquisitions(request.targetId)[0]!.reason).toBe(
-      "upgrade",
-    );
-    expect(
-      s.repo.movies.version(
-        s.repo.movies.target(request.targetId)!.active_version_id!,
-      )!.facts.width,
-    ).toBe(1920);
-    expect(s.fixture.stats.snatches).toBe(2);
+    await movie.finish(saved[1]!.owner);
+    expect(proof).toHaveBeenCalledTimes(1);
+    const promoted = movie.target();
+    expect(promoted.active_version_id).not.toBe(original);
+    expect(movie.view()).toMatchObject({available:true,upgrading:false});
+    expect(await feedTask(s.context,page.receipt)).toBe("done");
+    await pollIndexers(s.context);
+    expect(movie.target()).toMatchObject({active_version_id:promoted.active_version_id,revision:promoted.revision});
+    expect(movie.deliveries()).toEqual(saved);
+    expect(movie.acquisitions()).toHaveLength(2);
+    expect(s.count("release_inbox")).toBe(2);
+    expect(movie.adds).toHaveBeenCalledTimes(2);
+    expect(s.fixture.stats).toMatchObject({snatches:2,removals:0});
+    expect(s.fixture.downloads.size).toBe(2);
+    expect(await fs.readFile(file)).toEqual(bytes);
     expect(s.searches()).toBe(0);
-  } finally {
-    release();
-    await s.close();
-  }
-}, 15_000);
+  } finally { await s.close(); }
+});
+
+test("an RSS upgrade received during publication waits for its owner then promotes without another poll", async () => {
+  const s = await setup();
+  try {
+    using movie = movieFeed(s);
+    const initial = await movie.page("busy",1280);
+    expect(await feedTask(s.context,initial.receipt)).toBe("done");
+    const library = s.fixture.services.library;
+    const verify = library.verify.bind(library);
+    let pending: Awaited<ReturnType<typeof movie.page>> | undefined;
+    using hold = spyOn(library,"verify").mockImplementation(async (...args)=>{
+      if (!pending) {
+        pending = await movie.page("better",1920);
+        expect(await feedTask(s.context,pending.receipt)).toBe("waiting");
+        expect(movie.acquisitions()).toHaveLength(1);
+        expect(movie.deliveries()).toHaveLength(1);
+      }
+      return verify(...args);
+    });
+    await movie.finish(movie.deliveries()[0]!.owner);
+    const original = movie.target().active_version_id!;
+    expect(original).toBeNumber();
+    expect(pending).toBeDefined();
+    const operation = s.repo.jobs.getJobExecution(pending!.source)!.run_id;
+    s.repo.operations.wake(operation);
+    expect(await feedTask(s.context,pending!.receipt)).toBe("done");
+    const deliveries = movie.deliveries();
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries[1]).toMatchObject({source:pending!.source,release:pending!.release});
+    await movie.finish(deliveries[1]!.owner);
+    const selected = movie.target().active_version_id!;
+    expect(selected).not.toBe(original);
+    expect(s.repo.movies.version(selected)!.facts.width).toBe(1920);
+    expect(movie.acquisitions().map(a=>a.reason).sort()).toEqual(["initial","upgrade"]);
+    expect(movie.adds).toHaveBeenCalledTimes(2);
+    expect(s.fixture.stats.snatches).toBe(2);
+    expect(s.requests).toHaveLength(2);
+    expect(s.searches()).toBe(0);
+  } finally { await s.close(); }
+});
 
 test("the periodic worker schedules one shared feed sync, never a search job per requested movie", async () => {
   const s = await setup();

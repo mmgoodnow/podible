@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { initializeApplication } from "../../src/db";
+import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
+import { writeBookRelease } from "../../src/db/lifecycle/book-attempts";
 import { LostLease } from "../../src/runtime/lease";
 import { libraryTask, loseLibraryReply } from "../fixtures/library-worker";
 import { testStores } from "../fixtures/stores";
@@ -101,30 +103,40 @@ test("metadata retry skips books already hydrated in SQLite", async () => {
   }
 });
 
-test("reconciliation retry after handoff does not duplicate its import handoff", async () => {
-  const db = new Database(":memory:");
+test("reconciliation wakes the owning acquisition after lost acknowledgements without a duplicate claim", async () => {
+  using db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
-  const book = repo.catalog.createBook({ title: "Book", author: "Author" });
-  const release = repo.bookReleases.create({
-    bookId: book.id, mediaType: "ebook", provider: "fixture", title: "Book",
-    url: "https://unused.invalid", infoHash: "c".repeat(40), status: "downloaded",
-  });
+  repo.settings.ensureSettings();
+  const user = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
+  const book = repo.catalog.createBook({ title: "Book", author: "Author", addedByUserId:user.id });
+  const owner = repo.jobs.admit({kind:"book",bookId:book.id,formats:["ebook"]}).primary!.acquisition.id;
+  writeBookRelease(db, () => {}, attempts => attempts.create({
+    book_id:book.id, title:"Book", provider:"fixture", provider_guid:null,
+    media_type:"ebook", info_hash:"c".repeat(40), url:"", size_bytes:100,
+  }, "downloaded", new Date().toISOString(), "initial", owner));
+  const run = "acquisition:" + owner;
   const job = repo.jobs.schedule({ type: "reconcile" });
-  try {
-    await loseLibraryReply(db, repo, job);
-    expect(repo.jobs.listJobsByType("import")).toHaveLength(1);
-    await loseLibraryReply(db, repo, job);
-    const imports = repo.jobs.listJobsByType("import");
-    expect(imports).toHaveLength(1);
-    expect(imports[0]?.release_id).toBe(release.id);
-    repo.jobs.cancel(imports[0]!.id);
-    repo.bookReleases.setStatus(release.id, "imported");
-    await libraryTask(db, repo, job);
-    expect(repo.jobs.listJobsByType("import")).toHaveLength(1);
-  } finally {
-    db.close();
+  const claims = () => db.query(`SELECT s.release_id,a.id,i.item_id FROM lifecycle_release_sources s
+    JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id
+    JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id
+    WHERE i.reserved=1 AND a.status='open'`).values();
+  const original = claims();
+  expect(original).toEqual([[expect.any(String),owner,"ebook:"+book.id]]);
+  for (const lose of [true,true,false]) {
+    // Park the same owner again so every retry must deliver a real wake.
+    const claim = repo.operations.claimIndependent(acquisitionWork,run)!;
+    const later = Date.now() + 3_600_000;
+    repo.operations.advance(claim, () => ({to:"waiting",stage:"run",deadline:later}));
+    if (lose) await loseLibraryReply(db, repo, job);
+    else await libraryTask(db, repo, job);
+    expect(repo.operations.get(run)!.due_ms).toBeLessThan(later);
+    expect(claims()).toEqual(original);
+    expect(db.query("SELECT id FROM lifecycle_acquisitions").values()).toEqual([[owner]]);
+    expect(db.query("SELECT id FROM operations WHERE kind!='reconcile'").values()).toEqual([[run]]);
+    expect(db.query("SELECT version_id FROM lifecycle_publications").values()).toEqual([]);
   }
+  expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
 });
 
 test("one missing metadata result does not prevent later books from hydrating", async () => {

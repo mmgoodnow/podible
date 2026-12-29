@@ -5,6 +5,7 @@
     "requirement": "If two people request the same item, both can see their request, but Podible only needs to get one copy. Asking twice doesn’t start another download or send another notice.",
     "remaining": "",
     "checks": [
+      "integration/album-lifecycle.test.ts#a partial request cannot join an acquisition whose other reservation was lost",
       "architecture/coverage.test.ts#book: join during add and withdraw the first requester before reconciliation",
       "architecture/coverage.test.ts#movie: join during add and withdraw the first requester before reconciliation",
       "architecture/coverage.test.ts#TV pack: join during add and withdraw the first requester before reconciliation",
@@ -41,7 +42,8 @@
       "unit/reservation-admission.test.ts#one request can join an existing batch, retry a publisher and need a new item",
       "unit/lifecycle-feed-commit.test.ts#a feed batch wakes the exact shared TV owner and opens only the unreserved episode",
       "integration/tv-acquisition.test.ts#overlapping TV requests share only covered items; the last interested viewer cancels each batch",
-      "integration/tv-acquisition.test.ts#a late viewer does not join a narrowed search for other episodes"
+      "integration/tv-acquisition.test.ts#a late viewer joins before the next search without displacing surviving episode demand",
+      "integration/tv-acquisition.test.ts#a late viewer joins after the next search without displacing surviving episode demand"
     ],
     "proof": ["acceptance/episodes.test.ts#overlap during the first add fills gaps once and keeps the shared double episode"]
   },
@@ -51,6 +53,8 @@
     "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
     "remaining": "",
     "checks": [
+      "unit/video-attempts.test.ts#TV withdrawal rolls back when a missing reservation would strand a live acquisition",
+      "unit/video-attempts.test.ts#a missing TV lookup key cannot erase the remaining viewer's demand or cancel shared work",
       "architecture/coverage.test.ts#book: settle a lost add after final withdrawal without publishing",
       "architecture/coverage.test.ts#movie: settle a lost add after final withdrawal without publishing",
       "architecture/coverage.test.ts#TV pack: settle a lost add after final withdrawal without publishing",
@@ -249,9 +253,11 @@
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
     "remaining": "Exercise concurrent optional enrichment through the running worker, repeat discovery across local files and rescans, and verify latency under sustained load.",
     "checks": [
+      "integration/indexer-feeds.test.ts#RSS delivery rolls back the acquisition and decision together and retries the saved page once",
+      "integration/indexer-feeds.test.ts#replaying a promoted RSS upgrade preserves playback and never downloads or promotes it twice",
+      "integration/indexer-feeds.test.ts#an RSS upgrade received during publication waits for its owner then promotes without another poll",
       "integration/shared-release.test.ts#after partial withdrawal a shared RSS release hands off only the missing episode",
-      "integration/album-lifecycle.test.ts#registered recent offers publish missing demand after an empty search without rediscovery",
-      "integration/album-lifecycle.test.ts#registered recent retry follows the surviving shared item after requester withdrawal and restart",
+      "integration/shared-release.test.ts#an RSS page received before withdrawal fulfills the remaining request after restart without another poll",
       "architecture/lifecycle-scheduler.test.ts#An RSS episode starts between movie effects and the interrupted movie resumes from its saved search",
       "architecture/lifecycle-tv-consolidation.test.ts#An episode added to the catalog after consolidation starts from its own RSS release without replacing the pack",
       "architecture/lifecycle-library-events.test.ts#one RSS page records every arrival and acts promptly before a job exists",
@@ -468,6 +474,10 @@
     "requirement": "A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.",
     "remaining": "",
     "checks": [
+      "integration/release-health.test.ts#cached selection of a newly nuked hash alias is skipped on replay instead of consuming the recovery",
+      "integration/release-health.test.ts#a trusted report invalidates a cached no-upgrade decision in a shared in-flight acquisition",
+      "integration/blocked-registration.test.ts#movie cannot publish a source blocked between registration and activation",
+      "integration/blocked-registration.test.ts#tv cannot publish a source blocked between registration and activation",
       "integration/book-cross-seed.test.ts#cross-seeding a published multipart recording excludes only its defective contribution",
       "architecture/lifecycle-book-imports.test.ts#A wrong-file report requires the caller's live demand and repairs an equal-quality copy",
       "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
@@ -520,8 +530,10 @@
       "unit/lifecycle-coverage.test.ts#a partial upgrade keeps the old version until a later batch supplies the missing position",
       "integration/book-quality.test.ts#multipart book recovery has one owner after a lost add reply: interrupted-handoff",
       "acceptance/multipart.test.ts#the reader hears each part once in edition order after the middle transfer returns",
-      "integration/transfer-group.test.ts#one dispatcher turn observes three transfers and routes completed siblings to their original importers",
-      "integration/transfer-group.test.ts#a misdirected last member rejects the whole response before any inspection handoff"
+      "integration/transfer-group.test.ts#a recording publishes all three original files in part order across restarts",
+      "integration/transfer-group.test.ts#each part can wake the same writer after restart",
+      "integration/transfer-group.test.ts#a sibling torrent cannot supply the wrong part after restart",
+      "integration/transfer-group.test.ts#a moved torrent cannot supply the wrong part after restart"
     ],
     "proof": [
       "acceptance/multipart.test.ts#three torrents supply one edition while one pack supplies ten episodes across restart"
@@ -533,6 +545,7 @@
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
     "remaining": "",
     "checks": [
+      "unit/maintenance-execution.test.ts#reconciliation wakes the owning acquisition after lost acknowledgements without a duplicate claim",
       "unit/stewardship-attention.test.ts#book ownership and status keys agree across legacy and native registration layouts",
       "integration/shared-release.test.ts#completion after partial withdrawal publishes for the remaining viewer without another add",
       "integration/transfer-group.test.ts#a wake racing the registration group read survives restart without parking on stale progress",
@@ -541,8 +554,8 @@
       "integration/transfer-group.test.ts#the completion watcher rechecks pending transfers once on startup without trusting a completion",
       "integration/transfer-group.test.ts#a queued completion cannot outlive its registered source",
       "unit/lifecycle-step.test.ts#a completion hint advances only its exact pending transfer poll",
-      "integration/album-lifecycle.test.ts#every part can wake the same writer during its first read, with no second snapshot",
-      "integration/album-lifecycle.test.ts#a complete but checking transfer waits; storage failure retains the choice",
+      "integration/transfer-group.test.ts#each part can signal completion on its first read without a redundant poll",
+      "integration/transfer-group.test.ts#a complete part waits for verification and retains its selection through storage outages",
       "architecture/lifecycle-book-imports.test.ts#Reconciliation reports ownerless downloads and wakes the right acquisition without inventing one",
       "integration/transfer-group.test.ts#each part can wake the same writer after restart",
       "unit/transfer-observation.test.ts#sibling progress cannot renew a stalled member or authorize a partial restart",
@@ -593,6 +606,7 @@
     "requirement": "Before controlling a torrent, check that Podible manages it and what else relies on it. Don’t pause a season pack to fix one episode while another viewer still needs the rest. If the torrent or its file links can’t be identified, leave it running and flag it for review.",
     "remaining": "",
     "checks": [
+      "integration/parallel-pilot.test.ts#sqlite refuses a pack transferred to another owner after inspection",
       "integration/registered-seeds.test.ts#a replacement client cannot claim a lost seed add before its original client returns",
       "integration/transfer-group.test.ts#a queued completion cannot outlive its registered source",
       "integration/transfer-manager.test.ts#a stale lease cannot resume a transfer after the client accepts it",
@@ -601,7 +615,8 @@
       "integration/transfer-evidence.test.ts#reconciling a lost add refuses piece-mismatch without resuming or accepting it",
       "integration/transfer-manager.test.ts#a late join, resumed progress or loss of ownership revokes a stale pause",
       "integration/transfer-manager.test.ts#a replayed resume reads current state and cannot start a seed-only or damaged download",
-      "integration/transfer-group.test.ts#withdrawal during a group read cannot start sibling imports or resume a torrent"
+      "integration/transfer-group.test.ts#withdrawal during a transfer read prevents publication and further starts",
+      "integration/transfer-group.test.ts#a changed client identity invalidates a queued completion before any transfer read"
     ],
     "proof": [
       "acceptance/discovery.test.ts#a second acquisition joining during the last stall check keeps the original transfer running"
@@ -613,6 +628,7 @@
     "requirement": "Inspect actual files against approved contents, size, location and completeness. Reject wrong, missing, substituted or unsafe paths. Use client completion and file identity rather than routinely hashing payloads in Podible.",
     "remaining": "",
     "checks": [
+      "integration/parallel-pilot.test.ts#sqlite refuses changed TV content after restart",
       "architecture/lifecycle-book-imports.test.ts#A changed local file cannot be adopted after verification",
       "unit/media-publication.test.ts#physical proof accepts a hardlink even if realpath returns its peer, not a symlinked parent",
       "unit/media-publication.test.ts#an equal-sized replacement or symlink during review cannot inherit the original proof",
@@ -714,6 +730,8 @@
     "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
     "remaining": "",
     "checks": [
+      "integration/item-content-loss.test.ts#book: approved shared object loss fences the mount and replays one admission",
+      "integration/item-content-loss.test.ts#registered: approved shared object loss fences the mount and replays one admission",
       "integration/movie-acquisition.test.ts#a conflicting file at an interrupted publication path is preserved and blocks activation",
       "integration/recovery.test.ts#a mixed confirmed-loss batch can be read back and resumed after a partial commit and reconnect",
       "integration/recovery.test.ts#malformed acquisition IDs prevent recovery receipt replay",
@@ -954,6 +972,10 @@
     "requirement": "If a tracker repeatedly confirms it no longer lists a torrent, Podible may remove that torrent from Transmission when policy allows. Leave its files alone. A timeout or a missing label isn’t enough. If the removal reply gets lost, check the client before trying again.",
     "remaining": "",
     "checks": [
+      "unit/torrent-retirement.test.ts#lost removal acknowledgement reconciles exact absence after reopening the service without another remove",
+      "unit/torrent-retirement.test.ts#final Transmission read guards the durable dispatch: instance changed",
+      "unit/torrent-retirement.test.ts#final Transmission read guards the durable dispatch: directory changed",
+      "unit/torrent-retirement.test.ts#final Transmission read guards the durable dispatch: session challenge",
       "unit/torrent-retirement.test.ts#an item removal and a producer cannot both own a client registration across restart",
       "unit/lifecycle-file-proofs.test.ts#late binding uses the exact held claim, never a mutable movie receipt",
       "unit/torrent-retirement.test.ts#default orphan fence retires only the daemon record, with durable intent before I/O and a non-expiring re-add tombstone",

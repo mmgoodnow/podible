@@ -7,6 +7,7 @@ import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import { archivedWorker, bridge, historicalFixture } from "../fixtures/application";
 import { openDatabase } from "../../src/db";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { journalDigest } from "@podible/lifecycle/registration";
 import { storesForJobs, testStores, type TestStores } from "../fixtures/stores";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
@@ -59,10 +60,13 @@ test("historical layouts restore both download modes and roll back on a changed 
     old.run("UPDATE app_state SET value_json=? WHERE key=?",[JSON.stringify({rootToken}),key]);
   }
   bridge(file);
-  using db = openDatabase(file);
-  const {bookTorrents} = testStores(db);
-  expect(bookTorrents.members(bookTorrents.get(hash)!)).toEqual(files);
-  expect(bookTorrents.layout(bookTorrents.get(managed)!)).toBe("canonical");
+  // Inspect only the two converted layouts. A revision 56 backup still
+  // requires preparation before it can be opened as a live installation.
+  expect(() => openDatabase(file)).toThrow("Unsupported lifecycle installation");
+  using db = new Database(file,{readonly:true});
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[56]]);
+  expect(InventoryStore.layout(db,clientId,hash)).toEqual(files);
+  expect(InventoryStore.layout(db,clientId,managed)).toBe("canonical");
   expect(db.query(count).values(key,members)).toEqual([[0]]);
 });
 

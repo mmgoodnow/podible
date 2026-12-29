@@ -80,7 +80,7 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
 
 async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
   const request = s.repo.movies.request(s.user.id,
-    { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film" }, defaultVideoQualityPolicy);
+    { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film", originalTitle: "Unrelated Healthy Film" }, defaultVideoQualityPolicy);
   s.fixture.clearOffers();
   const offer = s.fixture.addOffer("unrelated-healthy", 1920, false, undefined, "Unrelated Healthy Film 2024 1080p WEB");
   const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), request.targetId, "initial").acquisition;
@@ -327,17 +327,23 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
 async function interruptAfterSelection(s: Awaited<ReturnType<typeof setup>>, acquisitionId: number) {
   const runId = "acquisition:movie:"+acquisitionId;
   const get = OperationStore.prototype.get;
-  // Expire the lease on the first ownership check after the selection commits.
+  // Stop after the reducer committed its choice, before requesting the
+  // torrent metadata or acknowledging that the current copy wins.
+  const selection = () => s.db.query<{offerKey:string|null},[string]>(`
+    SELECT decision->>'$.effects[0].action.release' AS offerKey
+    FROM lifecycle_engine_events WHERE acquisition_id=? AND (
+      decision->>'$.effects[0].action.kind'='get-file-list' OR
+      (json_array_length(decision,'$.effects')=0 AND EXISTS (
+        SELECT 1 FROM json_each(decision,'$.reasons') WHERE value->>'$.reason'='not-better')))
+    ORDER BY turn DESC LIMIT 1`).get("movie:"+acquisitionId);
   using check = spyOn(OperationStore.prototype, "get").mockImplementation(function (this: OperationStore, id) {
-    if (id === runId && !s.db.inTransaction) {
-      const decision = s.repo.movies.acquisition(acquisitionId)?.decision_json;
-      if (decision && JSON.parse(decision).selection)
-        s.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [id]);
-    }
+    if (id === runId && !s.db.inTransaction && selection())
+      s.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [id]);
     return get.call(this, id);
   });
   await expect(s.run(acquisitionId)).rejects.toThrow(LostLease);
   expect(s.repo.movies.acquisition(acquisitionId)?.finished_at).toBeNull();
+  return selection();
 }
 
 test("cached selection of a newly nuked hash alias is skipped on replay instead of consuming the recovery", async () => {
@@ -348,10 +354,13 @@ test("cached selection of a newly nuked hash alias is skipped on replay instead 
     const bad = s.repo.movies.downloads(other.request.targetId).find(row => row.offer_key === other.offer.key)!;
     s.fixture.clearOffers();
     const healthy = s.fixture.addOffer("healthy-upgrade", 1920);
-    s.fixture.services.search = async () => ({ offers: [{ ...other.offer, key: "new-provider-alias" }, healthy], warnings: [] });
+    // The listing mislabels another movie's torrent as a better release
+    // of this one. The stored hash is the connection to the later report.
+    const alias = {...other.offer, key:"alias-before-healthy", provider:"Mirror",
+      title:fixtureMovie.title+" "+fixtureMovie.year+" 1080p BluRay theatrical"};
+    s.fixture.services.search = async () => ({ offers: [alias, healthy], warnings: [] });
     const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
-    await interruptAfterSelection(s, acquisition.id);
-    expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBe("new-provider-alias");
+    expect(await interruptAfterSelection(s, acquisition.id)).toEqual({offerKey:alias.key});
     const repair = s.report(bad.id, "Stalled candidate now confirmed defective");
     for (const sibling of repair.replacements) {
       expect(sibling.acquisitionId).not.toBe(acquisition.id);
@@ -372,8 +381,7 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
     const old = await s.initial();
     s.fixture.addOffer("equal-repair", 1920);
     const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
-    await interruptAfterSelection(s, acquisition.id);
-    expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBeNull();
+    expect(await interruptAfterSelection(s, acquisition.id)).toEqual({offerKey:null});
     const report = s.report(old.source.id);
     expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
     await s.run(acquisition.id);

@@ -374,6 +374,14 @@ test("lost removal acknowledgement reconciles exact absence after reopening the 
     using db = openDatabase(s.db.filename);
     const repo = testStores(db);
     const reopened = new TorrentRetirement(forTorrentRetirement(repo), s.adapters);
+    // An empty replacement daemon cannot acknowledge the original removal.
+    const identity = s.identities.identityDigest;
+    s.identities.identityDigest = retirementDigest("different private daemon");
+    await expect(reopened.execute(s.rebind(repo), s.job, { ...s.locator, operationId }))
+      .rejects.toThrow("Private daemon identity/session/record changed");
+    expect(() => assertTorrentDatabaseWritable(db, s.ref)).toThrow("retiring");
+    expect(s.removeCount()).toBe(1);
+    s.identities.identityDigest = identity;
     expect(await reopened.execute(s.rebind(repo), s.job, { ...s.locator, operationId })).toMatchObject({ status: "retired" });
     expect(s.removeCount()).toBe(1); expect(await fs.readFile(s.retainedFile, "utf8")).toBe("seed data must survive");
   } finally { await s.close(); }
@@ -425,11 +433,11 @@ test("a retry cannot lose seed time earned since the last collection even for an
   } finally { await s.close(); }
 });
 
-test.each(["counter","announcements","tracker changed","mode changed"])("final Transmission read guards the durable dispatch: %s", async fault => {
+test.each(["counter","announcements","tracker changed","mode changed","instance changed","directory changed","session challenge"])("final Transmission read guards the durable dispatch: %s", async fault => {
   const s = await retirementFixture({frozenSeedSeconds:60});
   try {
     const identity = { id:retirementFixtureClient.slice("transmission:".length), username:"fixture", password:"p".repeat(32) };
-    const session = "s".repeat(32);
+    let session = "s".repeat(32);
     const row = s.record()!;
     const reports = row.trackerStats as {announce:string;lastAnnounceTime:number}[];
     const collected = reports[0]!.lastAnnounceTime;
@@ -447,11 +455,17 @@ test.each(["counter","announcements","tracker changed","mode changed"])("final T
           for (const tracker of reports) tracker.lastAnnounceTime = collected+180;
           if (fault === "tracker changed") reports[0]!.announce += "/different";
           if (fault === "mode changed") row.labels.push("Podible Seed Only");
+          if (fault === "instance changed") row.id++;
+          if (fault === "directory changed") row.downloadDir += "/moved";
         }
         return Response.json({result:"success",arguments:{torrents:[row]}});
       }
       if (method !== "torrent-remove") throw new Error("Unexpected method");
       removes++;
+      if (fault === "session challenge") {
+        session = "r".repeat(32);
+        return new Response(null,{status:409,headers:{"X-Transmission-Session-Id":session}});
+      }
       return new Response(null,{status:503});
     },{preconnect:fetch.preconnect});
     const daemon = privateRetirementDaemon({readIdentity:()=>identity,fetcher,now:s.now});
@@ -471,6 +485,19 @@ test.each(["counter","announcements","tracker changed","mode changed"])("final T
     expect(service.intent(input.operationId)?.removalProof).toMatchObject({
       seedSeconds:120, announcedAt:[collected+180,collected+180],
     });
+    if (fault === "session challenge") {
+      using db = openDatabase(s.db.filename);
+      const repo = testStores(db);
+      const reopened = new TorrentRetirement(forTorrentRetirement(repo),{
+        daemon:privateRetirementDaemon({readIdentity:()=>identity,fetcher,now:s.now}),
+        now:s.now,readIdentityDigest:()=>retirementDigest(identity),
+      });
+      await expect(reopened.execute(s.rebind(repo),s.job,input)).rejects.toThrow("Private daemon identity/session/record changed");
+      expect(removes).toBe(1);
+      expect(() => assertTorrentDatabaseWritable(db,s.ref)).toThrow("retiring");
+      expect(await fs.readFile(s.retainedFile,"utf8")).toBe("seed data must survive");
+      return;
+    }
     if (fault === "counter") row.secondsSeeding = 110;
     else reports[1]!.lastAnnounceTime -= 60;
     expect(await restart().execute(s.ctx,s.job,input)).toMatchObject({status:"pending"});

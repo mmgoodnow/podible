@@ -40,7 +40,9 @@ test("edition facts and keys survive preference changes across playable editions
   expect(assets.getManifestation(1)?.created_at).toBe("changed");
   expect(active(db)).toEqual([["audio:7", "book:1"], ["ebook:7", "book:5"]]);
   assets.setManifestationPreference(6, 1);
-  expect(active(db)).toEqual([["audio:7", "book:1"], ["ebook:7", "book:6"]]);
+  // Score changes are metadata. Only an explicit publication may switch editions.
+  expect(assets.getManifestation(6)?.preferred_score).toBe(1);
+  expect(active(db)).toEqual([["audio:7", "book:1"], ["ebook:7", "book:5"]]);
   assets.setManifestationPreference(6, -1);
   assets.setManifestationPreference(5, -1);
   expect(active(db)).toEqual([["audio:7", "book:1"]]);
@@ -62,7 +64,7 @@ test("publication excludes empty editions and non-downloadable singleton ebooks"
   expect(active(db)).toEqual([["audio:7", "book:2"]]);
 });
 
-test("container changes reorder files, preserve per-file sources and reselect or prune the version", () => {
+test("container changes reorder files and preserve per-file sources without replacing the active edition", () => {
   using db = bookInventory();
   let busy = false;
   const assets = start(db, () => busy);
@@ -102,14 +104,14 @@ test("container changes reorder files, preserve per-file sources and reselect or
     { path: "second", sequence: 1, acquisition_id: null },
     { path: "third", sequence: 2, acquisition_id: "book:" + release.id },
   ]);
-  expect(active(db)).toEqual([["audio:7", version]]);
+  expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
   expect(assets.deleteAsset(pair.id)).toBe(true);
   db.exec("DROP TRIGGER preserve_member");
   expect(files()).toEqual([{ path: "third", sequence: 0, acquisition_id: "book:" + release.id }]);
   expect(source()).toBe("book:" + release.id);
   expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
   assets.setManifestationPreference(parts.id, 1);
-  expect(active(db)).toEqual([["audio:7", version]]);
+  expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
   busy = true;
   expect(assets.deleteAsset(third.id)).toBe(true);
   expect(source()).toBeNull();
@@ -132,9 +134,9 @@ test("publication failure rolls back claims, preference changes and cascading as
   const audio = { bookId: 7, kind: "audio" } as const;
   const first = assets.addManifestation(audio);
   const second = assets.addManifestation({ ...audio, preferredScore: 1 });
-  const third = assets.addManifestation({ ...audio, preferredScore: 2 });
-  assets.addAsset(input(first.id, "first"));
-  const secondAsset = assets.addAsset(input(second.id, "second"));
+  const firstAsset = assets.addAsset(input(first.id, "first"));
+  assets.addAsset(input(second.id, "second"));
+  expect(active(db)).toEqual([["audio:7", "book:" + first.id]]);
   const snapshot = () => ({
     editions: assets.listManifestationsByBook(7), assets: assets.listAssetsByBook(7), active: active(db),
     files: db.query("SELECT * FROM lifecycle_files ORDER BY id").values(),
@@ -144,12 +146,16 @@ test("publication failure rolls back claims, preference changes and cascading as
   db.exec(`
     CREATE TEMP TRIGGER block_publish BEFORE INSERT ON lifecycle_publications
       BEGIN SELECT RAISE(ABORT,'publication blocked'); END;
+    CREATE TEMP TRIGGER block_update BEFORE UPDATE ON lifecycle_publications
+      BEGIN SELECT RAISE(ABORT,'publication blocked'); END;
+    CREATE TEMP TRIGGER block_delete BEFORE DELETE ON lifecycle_publications
+      BEGIN SELECT RAISE(ABORT,'publication blocked'); END;
   `);
-  expect(() => assets.addAsset(input(third.id, "third"))).toThrow("publication blocked");
+  expect(() => assets.addAsset({...input(first.id, "third"), sequenceInManifestation:1})).toThrow("publication blocked");
   expect(snapshot()).toEqual(before);
-  expect(() => assets.setManifestationPreference(first.id, 2)).toThrow("publication blocked");
+  expect(() => assets.setManifestationPreference(first.id, -1)).toThrow("publication blocked");
   expect(snapshot()).toEqual(before);
-  expect(() => assets.deleteAsset(secondAsset.id)).toThrow("publication blocked");
+  expect(() => assets.deleteAsset(firstAsset.id)).toThrow("publication blocked");
   expect(snapshot()).toEqual(before);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });

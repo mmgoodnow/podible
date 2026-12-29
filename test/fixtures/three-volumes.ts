@@ -7,25 +7,11 @@ import {mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {openDatabase} from "../../src/db";
-import type {TorrentRef} from "../../src/media/torrent-client";
 import { testStores } from "./stores";
 import {defaultSettings} from "@podible/application/settings";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import {silentMp3} from "../mocks/book-torrent";
 import {MockBookTorrentClient} from "../mocks/book-torrents";
-
-class BatchClient extends MockBookTorrentClient {
-  batches:string[][] = [];
-  misroute = false;
-  duringRead = () => {};
-  async inspectGroup(refs:readonly TorrentRef[]) {
-    this.batches.push(refs.map(ref => ref.nativeId));
-    const snapshot = refs.map(ref => structuredClone(this.records.get(ref.nativeId)!.snapshot));
-    if (this.misroute) snapshot[2] = snapshot[1]!;
-    this.duringRead();
-    return snapshot;
-  }
-}
 
 export function recording() {
   return threeVolumes([1,2,3].map(n => Buffer.concat(Array(n).fill(silentMp3()))));
@@ -39,7 +25,7 @@ export function threeVolumes(audio?: readonly Buffer[]) {
   const settings = defaultSettings({libraryRoot:root});
   repo.settings.ensureSettings();
   repo.settings.updateSettings(settings);
-  const client = new BatchClient(join(root,".podible","downloads"));
+  const client = new MockBookTorrentClient(join(root,".podible","downloads"));
   const reader = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
   const book = repo.catalog.createBook({title:"Three volumes",author:"An Author"});
   repo.catalog.recordRequest(book.id,reader.id);

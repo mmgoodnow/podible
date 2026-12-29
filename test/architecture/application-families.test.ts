@@ -1,6 +1,7 @@
+import { bookPort } from "./upgrade";
 import { videoProviders } from "../fixtures/video-providers";
 import { expect, spyOn, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createPodibleFetchHandler } from "../../src/http";
 import * as openLibrary from "../../src/library/openlibrary";
@@ -18,7 +19,8 @@ import { fixture } from "../fixtures/pressure";
 import { rpcToken } from "../fixtures/rpc";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { fixtureServices } from "../fixtures/tv-services";
-import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
+import { bookClient } from "../fixtures/journeys";
+import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { readFamilies, denyUnavailable } from "./application-catalog";
 import { rankFamilies, protectItems } from "./application-pressure";
 
@@ -57,6 +59,7 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   const tracker = {name: "Fixture", baseUrl: "https://tracker.invalid/api"};
   settings.torznab = [tracker];
   settings.libraryRoot = join(root, "books");
+  mkdirSync(settings.libraryRoot, { recursive:true });
   Object.assign(settings.tv, {managedRoot: join(root, "tv"), plexSectionId: "9", plexViewPath: "/fixture/tv"});
   settings.movies.tmdbAccessToken = "fixture";
   repo.settings.updateSettings(settings);
@@ -71,9 +74,7 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   const infoHash = infoHashFromTorrentBytes(torrentBytes);
   const source = {provider: tracker.name, providerGuid: "book", url: tracker.baseUrl + "/book", infoHash};
   repo.registrationCache.put({...source, torrentBytes, key: torrentCacheKeyFor(source)});
-  const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot, {
-    contents: {[infoHash]: {"Tide.pdf": pdf}}, completeAfterPolls: 1,
-  });
+  const bookTorrentClient = bookClient(settings.libraryRoot,{[infoHash]:pdf});
   using searches = spyOn(indexerGateway, "search").mockImplementation(async (_sources, _query, mediaType) => ({
     results: mediaType === "ebook" ? [{...source, mediaType, guid: source.providerGuid, title: "Tide Aster English PDF",
       sizeBytes: pdf.length, seeders: 4, leechers: 0, raw: {}}] : [], failures: [],
@@ -81,7 +82,7 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   const movie = createFixtureMovieServices(settings.movies.managedRoot);
   const film = movie.addOffer("film", 1280);
   const tv = fixtureServices(settings.tv.managedRoot, undefined, fixtureTvCatalog().entry());
-  using ports = videoProviders({ movie: movie.services, tv: tv.services, entry: () => repo.tv.entries()[0]! });
+  using ports = videoProviders({ movie: movie.services, tv: tv.services, entry: () => repo.tv.entries()[0]! }, bookPort(f,bookTorrentClient));
   const episode = tv.addRelease("S01E01", ["tvdb:7001"]);
   using films = spyOn(movie.services, "search");
   using shows = spyOn(tv.services, "search");
@@ -252,10 +253,11 @@ test("A4.1 reject absent duplicate and mismatched family bindings before effects
   expect(registrations).toEqual([]);
   expect([...published]).toEqual([]);
 
-  const {jobId} = await reader<{jobId: number}>("items.request", album);
-  const run = repo.jobs.getJobExecution(jobId)!.run_id;
+  const {acquisitionId} = await reader<{acquisitionId:string}>("items.request", album);
+  const run = "acquisition:" + acquisitionId;
+  const jobId = repo.jobs.acquisitionReceipt(acquisitionId);
   const pending = repo.operations.get(run);
-  expect(pending).toMatchObject({status: "ready", stage: "discover"});
+  expect(pending).toMatchObject({status: "ready", kind: "acquisition", stage: "run"});
   const committed = changes();
   expect(() => operationDispatcher({...f.context, ...bindWorkerFamilies(linkedFamilies)})).toThrow("Unsupported");
   expect(changes()).toEqual(committed);

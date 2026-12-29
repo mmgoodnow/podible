@@ -24,7 +24,7 @@ Object.assign(globalThis, {
     db.exec("CREATE TEMP TABLE architecture_writes(effect TEXT, identity TEXT, evidence TEXT)");
     const effects = [
       ["reserve","lifecycle_acquisition_items","NEW.reserved=1","NEW.acquisition_id,NEW.item_id"],
-      ["link","jobs","NEW.acquisition_id IS NOT NULL","NEW.acquisition_id,NEW.id"],
+      ["link","operations","NEW.kind='acquisition'","NEW.input_json->>'$.acquisitionId',NEW.id,NEW.receipt"],
       ["receipt","lifecycle_events","NEW.event GLOB 'admission:*'","NEW.sequence,NEW.item_id"],
       ["register","lifecycle_transfers","NEW.registration_id IS NOT NULL","NEW.id,NEW.registration_id"],
       ["assign","lifecycle_acquisition_transfers","1","NEW.acquisition_id,NEW.transfer_id"],

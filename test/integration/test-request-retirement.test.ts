@@ -264,7 +264,9 @@ for (const kind of ["movie", "tv"] as const) {
       await step();
       expect(repo[media].requestById(requestId)?.withdrawn_at).toBeTruthy();
       expect(repo.testRequests.get(kind,targetId)?.phase).toBe("withdrawn");
-      await reconcileWithdrawal(repo, media, f.daemon.clientId);
+      // Withdrawal has no missing selected link to restore. The retirement
+      // sweep must settle both records without another Plex scan.
+      await reconcileWithdrawal(repo, media, f.daemon.clientId, false);
       await step();
       await step();
       await step();

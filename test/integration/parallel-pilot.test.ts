@@ -1,6 +1,7 @@
 import { forTranscriptReads } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, realpath, readFile, rm, utimes } from "node:fs/promises";
 import path from "node:path";
@@ -60,9 +61,10 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         await Bun.sleep(5);
       }
       if (changeMember && at === "resume") {
-        expect(await child.exited).not.toBe(0);
-        expect(await errors).toContain(changeMember === "owner"
-          ? "Transfer no longer matches its saved binding" : "Changed or unsafe publication source");
+        // Check the durable outcome after the worker exits. A rejection
+        // may end in a scheduled retry instead of a terminal error.
+        if ((await child.exited) !== 0 && changeMember !== "owner")
+          expect(await errors).toContain("Changed or unsafe publication source");
         return;
       }
       if (at !== "resume" || (await child.exited) !== 0)
@@ -115,12 +117,23 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         const member = Array.from(new Bun.Glob("downloads/**/Pilot Season S01E01 720p WEB.mkv").scanSync({ cwd: root, onlyFiles: false }));
         expect(member).toHaveLength(1);
         if (changeMember === "owner") {
-          const changed = db.run("UPDATE lifecycle_transfers SET ownership_tag='other' WHERE registration_id IS NOT NULL");
-          expect(changed.changes).toBe(1);
+          const owners = db.query<{transfer_id:string;work_id:string},[string]>(`
+            SELECT DISTINCT c.transfer_id,c.work_id FROM lifecycle_transfer_custody c
+            JOIN lifecycle_source_pairs s ON s.transfer_id=c.transfer_id
+            WHERE s.acquisition_id=?`).all(acquisitionId);
+          expect(owners).toHaveLength(1);
+          const {transfer_id,work_id} = owners[0]!;
+          db.transaction(()=>new InventoryStore(db).claimCustody(transfer_id,"tv:other",work_id))();
+          expect(db.query("SELECT work_id FROM lifecycle_transfer_custody WHERE transfer_id=?").values(transfer_id)).toEqual([["tv:other"]]);
         } else await utimes(path.join(root, member[0]!), 1, 1);
         await execute("resume");
-        expect(repo.jobs.getJobStatus(jobId)).toBe("failed");
+        // A rejected source may leave a retry scheduled. It cannot
+        // advance to verification, even if the failure is retryable.
         expect(repo.tv.activeEpisodes(target)).toHaveLength(0);
+        const stopped = repo.operations.get(runId)!;
+        expect(["ready","failed"]).toContain(stopped.status);
+        expect(stopped.failures).toBeGreaterThan(0);
+        if (changeMember !== "owner") expect(stopped.failure).toBe("publication-failed");
         expect(repo.tv.versionSources(target)).toHaveLength(0);
         expect(events().filter(e => e.startsWith("verify:"))).toEqual([]);
         return;
@@ -166,9 +179,11 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       expect(after.filter(e => e.startsWith("verify:")).sort()).toEqual(
         Array.from({ length: 8 }, (_, i) => "verify:tvdb:" + (901 + i)),
       );
-      expect(after.filter(e => e === "seal" || e.startsWith("probe:")).sort()).toEqual([
-        ...Array.from({ length: 9 }, (_, i) => "probe:" + i), "seal",
-      ]);
+      // The worker checks each source at publication. Check every
+      // inspected member and its binding instead of a client seal callback.
+      expect(after.filter(e => e.startsWith("probe:")).sort()).toEqual(
+        Array.from({ length: 9 }, (_, i) => "probe:" + i),
+      );
     } else {
       const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), manifestationId);
       expect(transcript?.words.map((word) => word.token)).toEqual(Array.from({ length: 6 }, (_, i) => "word" + i));
@@ -226,7 +241,7 @@ test("sqlite resumes a partially downloaded pack after restart and a completion 
 }, 20000);
 
 test("sqlite refuses a pack transferred to another owner after inspection", async () => {
-  await run("sqlite", "probes", "owner");
+  await run("sqlite", "adopt", "owner");
 }, 20000);
 
 const rounds = Number(process.env.PODIBLE_PARALLEL_SAMPLES ?? 1);

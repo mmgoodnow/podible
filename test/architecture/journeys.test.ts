@@ -289,6 +289,15 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     JOIN lifecycle_transfers t ON t.id=x.transfer_id
     WHERE o.status='waiting' AND o.kind='acquisition' AND t.native_id=?`).values(failed);
   await dispatchUntil(f,services,() => waiting().length === 1);
+  if (observer) {
+    // Verify the admission trace before the first restart, even when no
+    // alternate can be selected. A lease update must not create a new link.
+    const links = f.db.query(`SELECT a.id,o.id,o.receipt FROM lifecycle_acquisitions a
+      JOIN operations o ON o.id='acquisition:'||a.id AND o.kind='acquisition'
+      WHERE o.input_json->>'$.acquisitionId'=a.id`).values();
+    expect(links).toHaveLength(1);
+    expect(observer.collect().filter(row=>row.effect==="link").map(row=>JSON.parse(row.identity))).toEqual(links);
+  }
   expect(searches.mock.results.some(r => r.type === "return" && r.value.effects.some(e => e.action.kind === "search"))).toBe(true);
   const first = waiting();
   expect(adds).toEqual([failed]);
