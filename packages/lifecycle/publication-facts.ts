@@ -99,6 +99,19 @@ export function playbackRecord(db:Database,key:Key) {
   return {version,publication,proof,inspections};
 }
 
+// Keep the original selection and publisher when the very same stream
+// gains a verified suffix. Never promote a new item using this operation.
+export function refreshPlayback(db:Database,key:Key,prior:Version,version:Version,publication:Publication) {
+  if (!db.inTransaction || prior.content.kind!=="parts" || version.content.kind!=="parts" ||
+      prior.content.group!==version.content.group || version.content.parts.length<=prior.content.parts.length ||
+      fingerprint(prior.content.parts)!==fingerprint(version.content.parts.slice(0,prior.content.parts.length)) ||
+      !typedGet(db,sql`SELECT 1 FROM lifecycle_publications p JOIN lifecycle_playback_records r
+        USING(version_id,item_id,publisher_id) WHERE p.version_id=${key.active} AND p.item_id=${key.item}
+        AND p.publisher_id=${key.publisher} AND p.status='active' AND r.version->>'$.id'=${prior.id}`))
+    throw Error("Changed shared playback");
+  save(db,key,version,publication);
+}
+
 function save(db:Database,key:Key,version:Version,publication:Publication) {
   const {seal}=receipt(db,key,version,publication);
   typedRun(db,sql`INSERT INTO lifecycle_playback_records(version_id,item_id,publisher_id,version,publication,seal)
@@ -118,7 +131,7 @@ export function projectObservations(db:Database, owner:string, sequence:number, 
     if (c.kind==="set-acquisition" && c.acquisition.phase==="satisfied" && c.acquisition.remainingItems &&
         changes.some(change=>change.kind==="activate"))
       typedRun(db,sql`UPDATE lifecycle_publish_grants SET continuation=${JSON.stringify(c.acquisition.remainingItems)}
-        WHERE acquisition_id=${owner} AND handoff IS NOT NULL AND continuation IS NULL`);
+        WHERE acquisition_id=${owner} AND continuation IS NULL`);
     if (c.kind!=="record-transfer" && c.kind!=="record-inspection" && c.kind!=="set-extent") continue;
     const [kind,ref,value] = c.kind==="record-transfer" ? ["transfer",c.transfer.id,JSON.stringify(c.transfer)] as const :
       c.kind==="record-inspection" ? ["inspection",c.inspection.id,JSON.stringify({inspection:c.inspection,files:c.files})] as const :

@@ -278,14 +278,26 @@ export class VersionStore {
     }
   }
 
-  // Keep untouched files and their provenance in place. A shared version
-  // cannot be edited underneath another publication.
+  // Shared projections can advance together only for an exact append to
+  // every sealed prefix. Ordinary edits still require exclusive membership.
   spliceFiles(version: string, item: string, at: number, removed: readonly string[],
-    added: readonly Omit<FileRef, "sequence">[]) {
-    const coverage = typedGet(this.db, sql<{size:number}>`
-      SELECT count(f.file_id) AS size FROM lifecycle_version_items i
+    added: readonly Omit<FileRef, "sequence">[], aliases: readonly string[] = []) {
+    const members = typedAll(this.db, sql<{item:string;size:number}>`
+      SELECT i.item_id AS item,count(f.file_id) AS size FROM lifecycle_version_items i
       LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
-      WHERE i.version_id=${version} GROUP BY i.version_id HAVING MIN(i.item_id=${item})`);
+      WHERE i.version_id=${version} GROUP BY i.item_id`);
+    const coverage = members.find(m => m.item===item);
+    if (aliases.length) {
+      equalCoverage([item,...aliases], members.map(m=>m.item));
+      if (removed.length || !added.length || members.some(m=>m.size!==at) ||
+          !added.every(f=>f.sourceId) || typedGet(this.db,sql`
+            SELECT 1 FROM lifecycle_version_files f JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+            WHERE f.version_id=${version} AND f.item_id<>${item} AND NOT EXISTS(
+              SELECT 1 FROM lifecycle_version_files base JOIN lifecycle_file_sources o USING(version_id,item_id,file_id)
+              WHERE base.version_id=f.version_id AND base.item_id=${item} AND base.file_id=f.file_id
+                AND base.sequence=f.sequence AND o.acquisition_id=s.acquisition_id AND o.part=s.part) LIMIT 1`))
+        throw Error("Invalid shared append");
+    } else if (members.length!==1) throw Error("Unexpected version coverage");
     if (!coverage || !Number.isSafeInteger(at) || at < 0 || at + removed.length > coverage.size)
       throw new Error("Unexpected version coverage");
     // Cleanup may discard every survivor of a broken seal, never certify a subset.
@@ -299,13 +311,13 @@ export class VersionStore {
     if (delta) typedRun(this.db, dbSql.updateTable("lifecycle_version_files")
       .set(eb => ({ sequence: eb("sequence", "+", delta) }))
       .where("version_id", "=", version).where("sequence", ">=", at + removed.length));
-    this.link(version,item,added.map((file,i) => ({...file,sequence:at+i})),null);
+    for (const member of members) this.link(version,member.item,added.map((file,i) => ({...file,sequence:at+i})),null);
     typedRun(this.db, sql`UPDATE lifecycle_versions SET acquisition_id=(
       SELECT CASE WHEN count(*)=count(s.acquisition_id) AND min(s.acquisition_id)=max(s.acquisition_id)
         THEN min(s.acquisition_id) END FROM lifecycle_version_files f
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE f.version_id=${version}
     ) WHERE id=${version}`);
-    typedRun(this.db, dbSql.updateTable("lifecycle_publications").set({ publisher_id: null })
+    if (!aliases.length) typedRun(this.db, dbSql.updateTable("lifecycle_publications").set({ publisher_id: null })
       .where("version_id", "=", version).where("publisher_id", "is not", null));
     this.seal(version);
   }

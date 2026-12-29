@@ -118,7 +118,15 @@ if (import.meta.main) {
       replayed.push({ ...row, decision: JSON.stringify(actual) });
     }
     const { state, last, input } = restore(id, replayed);
-    assert(listingsRead > 0 || state.receipts.some(({ result }) =>
+    const reused = !adds && activated.length>0 && activated.every(item=>{
+      const version=state.versions.find(v=>v.item===item && v.status==="active");
+      const source=version?.reusedFrom;
+      return source && state.local?.some(l=>!l.blocked && l.publication===source.publication &&
+        l.revision===source.revision && l.version.item===source.item &&
+        JSON.stringify(l.version.content)===JSON.stringify(version.content)) &&
+        state.publications.some(p=>p.version===version.id && p.result.kind==="ready");
+    });
+    assert(reused || listingsRead > 0 || state.receipts.some(({ result }) =>
       result.kind === "discovery" && result.search.status === "empty"), "Missing discovery evidence");
     assert.equal(last?.effects.length, 0, "Unobserved final effect");
     const acquisition = state.acquisitions.at(-1);

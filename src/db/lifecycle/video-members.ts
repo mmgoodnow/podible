@@ -5,6 +5,36 @@ import { assertVersionMembership } from "@podible/lifecycle/store";
 
 type Kind = "movie" | "tv";
 
+// The version key names the original policy. A second policy can publish
+// that episode only through the exact same physical membership and origin.
+export function tvEpisodeMember(version: "v" | "p", item: "i" | "t" | "e") {
+  return `(${item}.entry_id=${version}.entry_id AND (${item}.target_id=${version}.target_id OR EXISTS (
+    SELECT 1 FROM lifecycle_tv_items origin
+    JOIN lifecycle_version_files original ON original.version_id=${version}.version_id AND original.item_id=origin.item_id
+    JOIN lifecycle_version_files shared ON shared.version_id=original.version_id AND shared.item_id=${item}.item_id
+      AND shared.file_id=original.file_id AND shared.sequence=original.sequence
+    JOIN lifecycle_file_sources a ON a.version_id=original.version_id AND a.item_id=original.item_id AND a.file_id=original.file_id
+    JOIN lifecycle_file_sources b ON b.version_id=shared.version_id AND b.item_id=shared.item_id AND b.file_id=shared.file_id
+      AND b.acquisition_id=a.acquisition_id AND b.part=a.part
+    WHERE origin.item_id='tv:' || ${version}.target_id || ':' || ${item}.episode_id
+      AND origin.target_id=${version}.target_id AND origin.episode_id=${item}.episode_id AND origin.entry_id=${item}.entry_id
+  )))`;
+}
+
+// One physical Plex entry can span several episodes. Project the original
+// file's whole coverage into the selected policy, even if a receipt is gone.
+export function tvFileGroup(db: Database, item: string) {
+  return typedAll(db,sql<{id:string}>`
+    SELECT 'tv:' || t.target_id || ':' || origin.episode_id AS id
+    FROM lifecycle_publications p JOIN lifecycle_tv_items t USING(item_id)
+    JOIN tv_version_keys k USING(version_id)
+    JOIN lifecycle_version_files own ON own.item_id=p.item_id AND own.version_id=p.version_id
+    JOIN lifecycle_version_files sibling ON sibling.version_id=own.version_id AND sibling.file_id=own.file_id
+    JOIN lifecycle_tv_items origin ON origin.item_id=sibling.item_id
+      AND origin.target_id=k.target_id AND origin.entry_id=t.entry_id
+    WHERE p.item_id=${item} AND p.status='active' ORDER BY origin.episode_id`).map(r=>r.id);
+}
+
 // One row per item using a file. Keep the catalog IDs at this boundary;
 // the engine owns membership and order, including multi-item files.
 export function videoMembership(db: Database) {

@@ -152,8 +152,11 @@
     "id": "F02",
     "title": "Assemble one edition",
     "requirement": "Present one ordered audiobook from a single compatible recording, even across transfers. When the end is unknown, allow playback from part 1 through the highest known part if every part is verified. Never publish a known gap or omit a known ending. While the item is wanted, automatically acquire newly discovered missing parts. Keep the current copy playable until its gap-free extension is verified, preserving progress and avoiding duplicate downloads and notices. One failed part must not start competing replacements.",
-    "remaining": "Check player resume, a late part during destination verification and competing repairs after a part fails.",
+    "remaining": "",
     "checks": [
+      "architecture/lifecycle-feed-books.test.ts#A new part discovered while the preceding extension is being verified survives activation and restart",
+      "architecture/lifecycle-feed-books.test.ts#a recording shared across two requests extends once and stays playable for both",
+      "integration/book-publication-reads.test.ts#the reader shares a bookmark only with the same credited performance",
       "integration/retire-book-source.test.ts#a verified recording can grow from managed files after its original transfers retire",
       "unit/lifecycle-coverage.test.ts#an ordered replacement starts at one and publishes only the complete new files",
       "unit/lifecycle-coverage.test.ts#a compatible higher tier whole release can replace an ordered version without retaining its prefix",
@@ -179,6 +182,8 @@
       "integration/book-quality.test.ts#multipart book recovery has one owner after a lost add reply: interrupted-handoff"
     ],
     "proof": [
+      "acceptance/performances.test.ts#a stalled middle part admits only one of two replacements across restart",
+      "acceptance/multipart.test.ts#the reader resumes the same performance after a verified multipart replacement and restart",
       "acceptance/multipart.test.ts#the reader hears each part once in edition order after the middle transfer returns"
     ]
   },
@@ -312,6 +317,15 @@
     "requirement": "If the actual media files already meet the request, use them instead of downloading them again. A better release may still qualify as an upgrade. An RSS miss doesn’t trigger a full search. After download, use saved alternatives for cross-seeding without searching again.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-step.test.ts#each member needs its own local proof until the entire group activates",
+      "unit/lifecycle-step.test.ts#sharing an ordered recording requires a verified gap-free sequence under both requests",
+      "integration/tv-local-reuse.test.ts#a second TV policy publishes its own verified season from a measured pack without another transfer",
+      "integration/tv-local-reuse.test.ts#a TV request combines already verified episodes and a remote remainder under one publisher",
+      "integration/tv-local-reuse.test.ts#a missing TV receipt cannot borrow another episode's evidence and a wrong quality cannot authorize sharing",
+      "integration/tv-local-reuse.test.ts#a TV handoff revalidates earlier episodes when the last destination verifies",
+      "integration/tv-local-reuse.test.ts#a shared episode and two fresh transfers retain independently provable origins",
+      "integration/tv-local-reuse.test.ts#one requested episode cannot authorize a combined file that also exposes a sibling",
+      "integration/tv-local-reuse.test.ts#a combined episode file keeps one stable Plex link per sharing policy",
       "architecture/lifecycle-book-imports.test.ts#A local selection survives restart, publishes the chosen bytes and creates no transfer",
       "integration/transfer-manager.test.ts#a read-only mismatch is reported before creating a destination and never starts a download",
       "architecture/lifecycle-tv-consolidation.test.ts#A same-size pack that fails local piece verification never starts or displaces playback",
@@ -325,6 +339,9 @@
       "integration/movie-acquisition.test.ts#two requested movie policies share compatible bytes and keep independent publications"
     ],
     "proof": [
+      "acceptance/discovery.test.ts#a verified upgrade under another policy replaces the incumbent without another search or transfer",
+      "acceptance/performances.test.ts#a verified narrated recording satisfies another request without a new transfer",
+      "acceptance/performances.test.ts#a verified dramatized recording satisfies another request without a new transfer",
       "acceptance/discovery.test.ts#local fulfillment skips search but an upgrade still downloads and reuses saved matches",
       "acceptance/discovery.test.ts#a local source withdrawn during destination verification cannot authorize another publication"
     ]
@@ -422,6 +439,7 @@
     "requirement": "Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.",
     "remaining": "",
     "checks": [
+      "integration/book-quality.test.ts#repairing a completed manual choice keeps the replacement held against later upgrades",
       "integration/release-health.test.ts#confirmed nuke recovery does not download a lower-tier candidate",
       "integration/release-health.test.ts#failed replacement import retains old selection, old view and durable nuke evidence",
       "integration/release-health.test.ts#nuke replacement still enforces actual identity requirements",
@@ -518,6 +536,11 @@
     "requirement": "A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.",
     "remaining": "",
     "checks": [
+      "unit/lifecycle-step.test.ts#a defect must cite the inspection bound to the active version, even if another check saw the same bytes",
+      "unit/lifecycle-step.test.ts#a completed promotion can record a new defect but cannot open a competing repair",
+      "integration/release-health.test.ts#a nuke after promotion queues a follow-up instead of attaching repair to the finishing job",
+      "integration/release-health.test.ts#nuke repair invalidates only the affected target's prior RSS quality consideration",
+      "integration/release-health.test.ts#RSS repairs an unresolved nuke after an empty search without touching unrelated movies",
       "integration/release-health.test.ts#cached selection of a newly nuked hash alias is skipped on replay instead of consuming the recovery",
       "integration/release-health.test.ts#a trusted report invalidates a cached no-upgrade decision in a shared in-flight acquisition",
       "integration/blocked-registration.test.ts#movie cannot publish a source blocked between registration and activation",

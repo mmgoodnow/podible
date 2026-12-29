@@ -167,28 +167,33 @@ test("nuke repair invalidates only the affected target's prior RSS quality consi
     s.fixture.clearOffers();
     const replacement = s.fixture.addOffer("previously-equal-rss", 1920);
     const releaseId = ingestRepairOffer(s, replacement);
-    await routeRepairOffer(s, releaseId);
+    const first = await routeRepairOffer(s, releaseId);
     for (const targetId of [s.request.targetId, unrelated.request.targetId])
       await s.run(s.repo.movies.acquisitions(targetId)[0].id);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
+    expect(s.db.query(`SELECT r.value->>'$.subject' FROM lifecycle_engine_events e, json_each(e.decision,'$.reasons') r
+      WHERE e.source_job_id=? AND r.value->>'$.reason'='not-better'`).values(first.id)).toEqual([["movie:"+s.request.targetId]]);
     const unrelatedCount = s.repo.movies.acquisitions(unrelated.request.targetId).length;
+    const { searches, snatches } = s.fixture.stats;
     s.fixture.clearOffers();
     const report = s.report(old.source.id);
     await s.run(report.replacements[0].acquisitionId);
-    await routeRepairOffer(s, releaseId);
+    // The retained reading is enough to repair before another RSS delivery.
     const repair = s.repo.movies.acquisitions(s.request.targetId)[0];
-    expect(repair.reason).toBe("recovery");
-    expect(repair.id).not.toBe(report.replacements[0].acquisitionId);
+    expect(repair).toMatchObject({reason:"recovery", id:report.replacements[0].acquisitionId});
+    expect(s.db.query(`SELECT facts->>'$.feed.listings[0].foundBy[0].entry', facts->>'$.defects[0].source.identity'
+      FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0`).values("movie:"+repair.id))
+      .toEqual([[String(releaseId),old.source.native_id]]);
+    const next = s.repo.movies.target(s.request.targetId)!.active_version_id!;
+    expect(next).not.toBe(old.versionId);
+    expect(s.repo.movies.downloads(s.request.targetId).some(row => row.native_id === replacement.infoHash)).toBe(true);
+    await routeRepairOffer(s, releaseId, first);
+    expect(s.repo.movies.acquisitions(s.request.targetId)[0].id).toBe(repair.id);
+    expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(next);
     expect(s.repo.movies.acquisitions(unrelated.request.targetId)).toHaveLength(unrelatedCount);
-    const considered = (targetId: number) => s.db.query(`SELECT target_revision FROM release_considerations
-      WHERE release_id=? AND target_id=? ORDER BY source_job_id`).all(releaseId, targetId) as { target_revision: string }[];
-    expect(considered(s.request.targetId)).toHaveLength(2);
-    expect(considered(s.request.targetId)[1].target_revision).toContain(`:nuke:${old.source.id}`);
-    expect(considered(unrelated.request.targetId)).toHaveLength(1);
-    expect(considered(unrelated.request.targetId)[0].target_revision).not.toContain(":nuke:");
-    await s.run(repair.id);
-    expect(s.repo.movies.target(s.request.targetId)?.active_version_id).not.toBe(old.versionId);
     expect(s.repo.movies.target(unrelated.request.targetId)?.active_version_id).toBe(unrelated.versionId);
+    expect(s.fixture.stats).toMatchObject({searches,snatches:snatches+1,removals:0});
+    expect(await fs.readFile(old.file, "utf8")).toContain("original");
   } finally { await s.close(); }
 });
 
@@ -351,13 +356,23 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
     s.fixture.addOffer("replacement", 1920);
     const firstReport = s.report(old.source.id);
     let followup: ReturnType<typeof s.report> | null = null;
-    const context = { ...s.context, onPlexChange: () => () => {
-      if (s.repo.movies.target(s.request.targetId)?.active_version_id === old.versionId) return;
-      expect(s.repo.movies.acquisition(firstReport.replacements[0].acquisitionId)?.finished_at).toBeTruthy();
-      const source = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "replacement")!;
-      followup = s.report(source.id, "Defect confirmed just after promotion");
-    } };
-    await s.run(firstReport.replacements[0].acquisitionId,context);
+    const first = firstReport.replacements[0].acquisitionId;
+    const get = OperationStore.prototype.get;
+    // Observe the first lease check after activation commits, before the
+    // worker closes the acquisition. A new report must get its own owner.
+    using interrupted = spyOn(OperationStore.prototype,"get").mockImplementation(function(this:OperationStore,key) {
+      const op = get.call(this,key);
+      if (!followup && key==="acquisition:movie:"+first && !s.db.inTransaction &&
+          s.repo.movies.target(s.request.targetId)?.active_version_id!==old.versionId) {
+        expect(op?.status).toBe("running");
+        expect(s.repo.movies.acquisition(first)?.finished_at).toBeNull();
+        const source = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "replacement")!;
+        followup = s.report(source.id, "Defect confirmed just after promotion");
+      }
+      return op;
+    });
+    await s.run(first);
+    expect(s.repo.movies.acquisition(first)?.finished_at).toBeTruthy();
     expect(followup).not.toBeNull();
     const repair = (followup! as ReturnType<typeof s.report>).replacements[0];
     expect(repair.acquisitionId).not.toBe(firstReport.replacements[0].acquisitionId);
@@ -365,6 +380,13 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
     expect(s.repo.movies.acquisition(repair.acquisitionId)?.finished_at).toBeNull();
     s.fixture.addOffer("healthy-followup", 1920);
     await s.run(repair.acquisitionId);
+    await s.run(first);
+    expect(s.report(old.source.id).replacements).toEqual([]);
+    expect(s.fixture.stats.snatches).toBe(3);
+    for (const owner of [first, repair.acquisitionId]) {
+      expect(s.db.query(`SELECT c.value->>'$.version' FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+        WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate'`).all("movie:"+owner)).toHaveLength(1);
+    }
     const selected = s.repo.movies.version(s.repo.movies.target(s.request.targetId)!.active_version_id!)!;
     expect(await fs.readFile(path.join(s.root, "objects", selected.files[0].relativePath), "utf8")).toContain("healthy-followup");
     expect(await fs.readFile(old.file, "utf8")).toContain("original");
@@ -430,9 +452,16 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
     s.fixture.addOffer("equal-repair", 1920);
     const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
     expect(await interruptAfterSelection(s, acquisition.id)).toEqual({offerKey:null});
+    const searches = s.fixture.stats.searches;
     const report = s.report(old.source.id);
     expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
+    expect(s.report(old.source.id, "Another report of the same defect").replacements).toEqual(report.replacements);
     await s.run(acquisition.id);
+    expect(s.db.query(`SELECT event->>'$.defect.source.identity' FROM lifecycle_engine_events
+      WHERE acquisition_id=? AND event->>'$.kind'='defect'`).values("movie:"+acquisition.id))
+      .toEqual([[old.source.native_id]]);
+    expect(s.report(old.source.id).replacements).toEqual([]);
+    expect(s.fixture.stats).toMatchObject({ searches, snatches:2 });
     const next = s.repo.movies.target(s.request.targetId)!.active_version_id!;
     expect(next).not.toBe(old.versionId);
     expect(s.repo.movies.downloads(s.request.targetId).some(row => row.offer_key === "equal-repair")).toBe(true);

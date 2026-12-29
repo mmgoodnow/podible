@@ -1,4 +1,4 @@
-import { dbSql, typedAll, sql, type RawBuilder } from "@podible/database";
+import { dbSql, typedAll, typedGet, sql, type RawBuilder } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { builtinIdentities, type FamilyIdentity } from "@podible/application/formats";
 import { verifiedSelection } from "./availability";
@@ -77,6 +77,13 @@ function availableEditions(selections?: RawBuilder<unknown>) {
 
 export function eligibleBooks(selections: RawBuilder<unknown>) {
   return sql`(SELECT item_id,version_id,id,book_id,kind FROM (${availableEditions(selections)}) WHERE published)`;
+}
+
+// A named selection can grow in place. Its live membership, not the
+// number of containers at the first publication, determines availability.
+export function selectedRecording(db: Database, bookId:number, policy:string, manifestation:number) {
+  return !!typedGet(db, sql`SELECT 1 FROM ${verifiedSelection(db,builtinIdentities[0])}
+    WHERE item_id=${"audio:"+bookId+":"+policy} AND id=${manifestation}`);
 }
 
 export function publishedBooks(db: Database) {

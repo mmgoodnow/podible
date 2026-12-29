@@ -46,13 +46,33 @@ export const publicationHandoff = `(
   ) WHERE json_type(grant_json,'$.items')='array' AND json_array_length(grant_json,'$.items')>0
     AND json_type(grant_json,'$.remainingItems')='array'
     AND (json_type(grant_json,'$.releasedItems') IS NULL OR json_type(grant_json,'$.releasedItems')='array')
-    AND (json_array_length(grant_json,'$.remainingItems')>0 OR json_array_length(grant_json,'$.releasedItems')>0)
+    AND (json_type(grant_json,'$.sharedItems') IS NULL OR json_type(grant_json,'$.sharedItems')='array')
+    AND (json_array_length(grant_json,'$.remainingItems')>0 OR json_array_length(grant_json,'$.releasedItems')>0
+      OR json_array_length(grant_json,'$.sharedItems')>0)
     AND a.reservation_manifest=(SELECT json_group_array(value ORDER BY value) FROM (
       SELECT value FROM json_each(grant_json,'$.items')
+      UNION ALL SELECT value FROM json_each(grant_json,'$.sharedItems')
       UNION ALL SELECT value FROM json_each(grant_json,'$.remainingItems')
       UNION ALL SELECT value FROM json_each(grant_json,'$.releasedItems')
     ))
 )`;
+
+// A shared version is owned by its original acquisition. Its new writer
+// is the open reservation that staged this exact handoff. A policy scope
+// can contain several such versions before their atomic activation.
+export function stagedShares(acquisition?:string, retired=false) {
+  return sql`SELECT a.id AS publisher,c.value->>'$.version.item' AS item,
+      c.value->>'$.version.reusedFrom.publication' AS storage
+    FROM lifecycle_acquisitions a JOIN lifecycle_engine_events e ON e.acquisition_id=a.id
+    JOIN json_each(e.decision,'$.changes') c
+    WHERE a.status=${retired ? 'finished' : 'open'} ${acquisition ? sql`AND a.id=${acquisition}` : sql``}
+      AND c.value->>'$.kind'='stage-version' AND c.value->>'$.version.reusedFrom.publication' IS NOT NULL
+      AND EXISTS (SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.reserved=1
+        AND m.item_id=c.value->>'$.version.item')
+      AND ${retired ? sql`` : sql`NOT`} EXISTS (SELECT 1 FROM lifecycle_engine_events r JOIN json_each(r.decision,'$.changes') d
+        WHERE r.acquisition_id=a.id AND r.turn>=e.turn AND d.value->>'$.kind'='retire'
+          AND d.value->>'$.version'=c.value->>'$.version.id')`;
+}
 
 export type Origin = { sourceJobId?: number; target?: string; metainfo?: Uint8Array; state?: Facts };
 type Turn = { acquisitionId:string; turn:number; facts?:object; metainfo?:Uint8Array };
@@ -90,14 +110,22 @@ export function consumeAssignments(db: Database, commit: Commit) {
 export function commitEvent(db: Database, input: Input, facts: Facts, decision: Decision, next: Facts, grant: PublishGrant, project: (commit:Commit)=>void) {
   if (!db.inTransaction) throw Error("Unfenced engine decision");
   const bytes = JSON.stringify(decision);
-  // A pending publication receipt can outlive the last viewer. Capture the
-  // audience with its decision so replay never consults today's recipients.
-  const audience = facts.importGrant && input.event.kind==="receipt" && input.event.receipt.result.kind==="publication"
-    ? sql`, facts=json_set(coalesce(facts,'{}'),'$.audience',json(${JSON.stringify(facts.demands)}))` : sql``;
+  // A saved receipt can outlive a viewer or a source. Capture the changes
+  // observed at activation so replay never consults the live library.
+  const observation:{audience?:Facts["demands"]; lostLocal?:string[]}={};
+  if (input.event.kind==="receipt" && input.event.receipt.result.kind==="publication") {
+    if (facts.importGrant) observation.audience=facts.demands;
+    const present=new Set(facts.local?.map(l=>l.revision));
+    const lost=facts.versions.flatMap(v=>v.status==="private" && v.reusedFrom &&
+      !present.has(v.reusedFrom.revision) ? [v.reusedFrom.revision] : []);
+    if (lost.length) observation.lostLocal=lost;
+  }
+  const observed=Object.keys(observation).length
+    ? sql`, facts=json_patch(coalesce(facts,'{}'),${JSON.stringify(observation)})` : sql``;
   // Only standalone inputs need a replay projection. A stream of related
   // observations already carries its initial facts and ordered deltas.
   const row = typedGet(db, sql<{id:number;owner:string|null;sourceJobId:number|null;target:string|null}>`
-    UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN acquisition_id IS NULL THEN ${JSON.stringify(facts)} END${audience}
+    UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN acquisition_id IS NULL THEN ${JSON.stringify(facts)} END${observed}
     WHERE event_id=${input.id} AND at=${input.at} AND event=${JSON.stringify(input.event)} AND decision IS NULL
     RETURNING id,acquisition_id AS owner,source_job_id AS sourceJobId,target`);
   if (!row) throw Error("Stale engine decision");

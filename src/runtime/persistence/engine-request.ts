@@ -3,6 +3,10 @@ import type { Database } from "bun:sqlite";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
+import { builtinIdentities } from "@podible/application/formats";
+import { tvFileGroup } from "../../db/lifecycle/video-members";
+import { verifiedSelection } from "../../db/lifecycle/availability";
+import { isBookEditionBlocked } from "../../db/lifecycle/book-editions";
 import { previousExtents } from "@podible/lifecycle/publication-facts";
 import { playbackRecord, type InspectionRecord } from "../../db/lifecycle/playback-record";
 import { attemptDemand, blockedOffer, hasDefects, incompleteClaims, reservationManifest } from "@podible/lifecycle/store";
@@ -100,7 +104,7 @@ function inspectActive(db: Database, item: string, expected?: MissingView, media
     WHERE i.id=${item}`);
   if (!row) return;
   try {
-    return activeVersion(db, row, [], expected, media);
+    return activeVersion(db, row, media?.retained ?? [], expected, media);
   } catch (error) {
     // SQL failures must abort the transaction, not turn a failed read into
     // an ignored release. Unavailable files and invalid proof are inconclusive.
@@ -213,33 +217,51 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   return { ...active, ...publishedVideoTerms(active) };
 }
 
-// A movie's catalog subject is the work itself. Only this destination
-// currently supports linking an existing storage version across policies.
-// Expose every proved sibling, including one that fails the new profile.
+// A sibling publication must match the same catalog subject. For a series,
+// that means the exact episode, even when a single version holds a season.
 export function localVersions(db: Database, request: LibraryRequest, source?: string) {
-  if (!request.movie || request.active.length || request.selected || request.restored) return [];
+  if (request.selected || request.restored) return [];
   const {work,items}=request.catalog;
-  const rows=typedAll(db,sql<Pick<Row,"active"|"publisher"|"item"|"format">>`
-    SELECT p.version_id AS active,p.publisher_id AS publisher,i.id AS item,i.format
-    FROM lifecycle_publications p JOIN lifecycle_items i ON i.id=p.item_id
-    JOIN movie_target_keys k ON k.scope=i.id AND k.policy_key=i.policy_key
-    JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=k.movie_id
-    WHERE i.work_id=${work} AND i.work_id='movie:'||k.movie_id AND i.format=${request.stored}
-      AND p.status='active' AND p.publisher_id IS NOT NULL AND i.id<>${items[0]!.id}
-      AND (${source ?? null} IS NULL OR i.id=${source ?? null})
+  const group=source && (request.tv ? tvFileGroup(db,source) : [source]);
+  const binding=request.movie ? builtinIdentities[1] : request.tv ? builtinIdentities[2] : builtinIdentities[0];
+  const rows=typedAll(db,sql<Pick<Row,"active"|"publisher"|"item"|"format"> & {subject:string}>`
+    SELECT p.version_id AS active,p.publisher_id AS publisher,i.id AS item,i.format,
+      ${request.tv ? sql`ep.episode_key` : sql`i.work_id`} AS subject
+    FROM lifecycle_items i JOIN lifecycle_publications p ON i.id=p.item_id
+    JOIN ${verifiedSelection(db,binding)} v ON v.item_id=i.id AND v.version_id=p.version_id
+    ${request.tv ? sql`JOIN tv_episodes ep ON ep.id=v.episode_id` : sql``}
+    WHERE i.work_id=${work} AND i.format=${request.stored}
+      AND p.status='active' AND p.publisher_id IS NOT NULL
+      ${group ? sql`AND i.id IN (SELECT value FROM json_each(${JSON.stringify(group)}))` : sql``}
       AND EXISTS(SELECT 1 FROM lifecycle_demands d WHERE d.item_id=i.id AND d.withdrawn_at IS NULL)
       AND NOT EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id)
     ORDER BY i.id`);
-  return rows.flatMap(row=>{
+  const subjects=new Map(items.map(i=>[i.subject,i.id]));
+  const verified=rows.flatMap(row=>{
+    if (!subjects.has(row.subject) || subjects.get(row.subject)===row.item) return [];
     const retained:Retained[]=[];
     const media:ActiveMedia={files:[],inspections:[],retained};
     const version=readActive(db,row.item,media);
     if (!version || version==="unverified") return [];
     const blocked=reportedDefects(db,[row.item]).some(d=>d.version===version.id) ||
+      (!!request.book && isBookEditionBlocked(db,Number(row.active!.split(":")[1]))) ||
       media.inspections.some(i=>blockedOffer(db,{key:i.input.release,infoHash:i.expected?.revision ?? null}));
-    const revision=fingerprint([row,version,retained,blocked]);
-    const facts:LocalVersion={subject:work,publication:row.active!,version,revision,blocked,files:media.files,inspections:media.inspections};
+    const extents=version.content.kind==="parts" ? previousExtents(db,request.acquisition,[row.item]) : undefined;
+    const revision=fingerprint([row,version,retained,blocked,extents]);
+    const facts:LocalVersion={subject:row.subject,publication:row.active!,version,revision,blocked,
+      files:media.files,inspections:media.inspections,...(extents && {extents})};
     return [{facts,retained,storage:row.active!}];
+  });
+  const byItem=new Map(verified.map(v=>[v.facts.version.item,v]));
+  return verified.filter(({facts,storage})=>{
+    const item=facts.version.item;
+    if (source && source!==item) return false;
+    if (!request.tv) return true;
+    const required=group || tvFileGroup(db,item);
+    return required.includes(item) && required.every(id=>{
+      const member=byItem.get(id);
+      return member?.storage===storage && (id===item || !member.facts.blocked);
+    });
   });
 }
 
@@ -280,19 +302,16 @@ function selection(db: Database, item: string): Pick<Demand, "pin"> & {owner?:st
   // A saved book edition hold continues after its original acquisition closes.
   if (policy !== undefined || (format !== "audio" && format !== "ebook")) return {};
   const key = bookManualSelectionKey(Number(id), format);
-  const choice = typedGet(db, sql<{id: string; selection: string | null; held: number}>`
-    SELECT p.version_id AS id, s.value_json IS NOT NULL AND s.value_json <> 'null' AS held,
-      a.decision_json->>'$.fixedSelection' AS selection
+  const choice = typedGet(db, sql<{id:string; selection:string|null; hold:string|null; held:number|null}>`
+    SELECT coalesce(r.version->>'$.id',p.version_id) AS id,s.value_json AS hold,
+      r.version->>'$.held' AS held,a.decision_json->>'$.fixedSelection' AS selection
     FROM lifecycle_publications p LEFT JOIN app_state s ON s.key=${key}
     LEFT JOIN lifecycle_acquisitions a ON a.id=p.publisher_id
+    LEFT JOIN lifecycle_playback_records r USING(item_id,version_id,publisher_id)
     WHERE p.item_id=${item} AND p.status='active'`);
-  if (!choice?.selection && !choice?.held) return {};
-  if (choice.selection) {
-    const plan = readBookSelection({rankings:new RankingStore(db)}, choice.selection, Number(id), format);
-    if (plan.selection.parts.length === 1)
-      return {pin:{kind:"release", id:releaseOfferFromResult(plan.selection.parts[0]!).key}};
-  }
-  return {pin: {kind: "edition", id: choice.id}};
+  if (!choice || (!choice.selection && !choice.held && (!choice.hold || choice.hold==="null"))) return {};
+  if (choice.selection) readBookSelection({rankings:new RankingStore(db)}, choice.selection, Number(id), format);
+  return {pin:{kind:"hold",id:choice.id,revision:fingerprint([choice.selection,choice.hold])}};
 }
 
 export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {

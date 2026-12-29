@@ -30,7 +30,9 @@ function extentOf(s: Evaluation, previous: Version) {
 // A join field which also identifies the item must be established on both
 // sides of a substitution. Joining additional positions can tolerate a missing
 // label, but replacing the existing files cannot use absence as agreement.
-function replacementIdentity(s: Evaluation, previous: Version, claim: Bundle | Prospect) {
+type ReplacementFacts = Pick<Bundle | Prospect, "edition" | "quality" | "coverage" | "observed">;
+
+function replacementIdentity(s: Evaluation, previous: Version, claim: ReplacementFacts) {
   const prior = previous.content, next = claim.coverage;
   if (prior.kind === "parts") {
     const known = extentOf(s, previous)!;
@@ -56,13 +58,18 @@ function replacementIdentity(s: Evaluation, previous: Version, claim: Bundle | P
 function grade(s: Evaluation, claim: Bundle | Prospect, evidence: Parameters<typeof evaluate>[2]): number | undefined {
   const assessment = evaluate(s, claim, evidence);
   if (!assessment) return;
+  return replacementRank(s, claim, assessment, true);
+}
+
+function replacementRank(s: Evaluation, claim: ReplacementFacts,
+  assessment: NonNullable<ReturnType<typeof evaluate>>, contribution: boolean) {
   const { item, profile, rank } = assessment;
   const previous = s.versions.find(v => v.item === item.id && v.status === "active");
   // A withdrawn release is still playable. It can be replaced at the same
   // quality, but it cannot waive the identity check or lower the floor.
   const defects = previous && s.defects.filter(d => d.item === previous.item && d.version === previous.id);
   if (defects?.some(d => d.problem !== "withdrawn-release")) return rank;
-  if (previous?.content.kind === "parts" && claim.coverage.kind === "parts" &&
+  if (contribution && previous?.content.kind === "parts" && claim.coverage.kind === "parts" &&
       previous.content.group === claim.coverage.group && sameTerms(previous.quality, claim.quality) &&
       sameEdition(s, previous, claim)) return rank;
   if (previous) {
@@ -76,9 +83,9 @@ function grade(s: Evaluation, claim: Bundle | Prospect, evidence: Parameters<typ
 }
 
 export function admissionFor(s: Slice, release: Id, bytes?: number): { admission: Admission; fits: boolean } | undefined {
-  if (s.defects.some(d => d.source?.release === release)) return;
   const admission = s.admissions.find(a => a.release === release);
-  if (admission?.approval !== "granted") return;
+  if (admission?.approval !== "granted" || s.defects.some(d => d.source &&
+      (d.source.release === release || d.source.identity === admission.identity))) return;
   const device = s.devices.find(d => d.device === admission.placement.device);
   const need = Math.max(bytes ?? 0, admission.reserveBytes ?? 0);
   // Distinct open transfers may share a device. Reserve the incomplete
@@ -117,6 +124,10 @@ function permitsChoice(s: Slice, release: Id, claim: Description) {
   if (s.importGrant?.item === claim.item && !s.importGrant.releases.includes(release)) return false;
   return s.demands.every(({state, item, pin}) => {
     if (state !== "wanted" || item !== claim.item || !pin) return true;
+    // A completed selection protects exactly the copy now playing.
+    // Its replacement needs a verified report about that same copy.
+    if (pin.kind === "hold") return s.versions.some(v=>v.item===item && v.id===pin.id && v.status==="active") &&
+      s.defects.some(d=>d.item===item && d.version===pin.id && d.problem==="wrong-content" && d.evidence.kind==="report");
     if (pin.kind === "release") return pin.id === release;
     if (pin.kind === "ordered") return pin.releases.includes(release);
     const editions = claim.edition.filter(([key]) => key === "edition");
@@ -617,16 +628,29 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targ
 export function reusableVersion(s: Slice, item: Id): Version | undefined {
   const target=s.catalog.items.find(i=>i.id===item);
   const profile=s.policy.profiles.find(p=>p.item===item)?.profile;
-  if (!target?.subject || !profile || s.importGrant || s.demands.some(d=>d.item===item && d.state==="wanted" && d.pin) ||
-      s.versions.some(v=>v.item===item && v.status==="active")) return;
-  const options=(s.local ?? []).flatMap(({subject,publication,revision,version,files,inspections,blocked})=>{
+  if (!target?.subject || !profile || s.importGrant || s.demands.some(d=>d.item===item && d.state==="wanted" && d.pin)) return;
+  const previous=s.versions.find(v=>v.item===item && v.status==="active");
+  const options=(s.local ?? []).flatMap(({subject,publication,revision,version,files,inspections,blocked,extents})=>{
     if (blocked || !revision || !publication ||
         s.versions.some(v=>v.status==="retired" && v.item===item && v.reusedFrom?.revision===revision) ||
         version.status!=="active" || version.item===item || target.subject!==subject ||
-        version.content.kind!=="whole" || s.defects.some(d=>d.version===version.id)) return [];
+        s.defects.some(d=>d.version===version.id)) return [];
     const terms=[...version.edition,...version.quality];
-    if (eligibility(profile,terms)!=="eligible" || !target.identity.every(t=>has(terms,t))) return [];
-    for (const m of version.content.content) {
+    if (eligibility(profile,terms)!=="eligible" || !target.identity.every(t=>has(terms,t) &&
+        !version.edition.some(([key,value])=>key===t[0] && value!==t[1]))) return [];
+    const content=version.content;
+    if (content.kind==="parts") {
+      // A gap can be discovered under either policy after publication.
+      // Check both extents without combining files from different readings.
+      const source=extentOf({...s,extents:extents ?? []},version)!;
+      const destination=extentOf(s,{...version,item})!;
+      if (source.conflict || destination.conflict || source.through!==content.parts.length ||
+          destination.through!==content.parts.length || content.parts.some((p,i)=>p.position!==i+1 || !p.content.length) ||
+          (content.end.kind==="open" && !canOpen(s,item))) return [];
+    }
+    const members=versionMembers(version);
+    if (!members.length || (previous && sameBindings(versionBindings(previous),versionBindings(version)))) return [];
+    for (const m of members) {
       const inspection=inspections.find(i=>i.id===m.inspection);
       if (!inspection?.expected || inspection.input.work!==s.catalog.work || inspection.input.format!==target.format ||
           inputKey(inspection.input)!==inputKey(m.reading.input) ||
@@ -635,18 +659,26 @@ export function reusableVersion(s: Slice, item: Id): Version | undefined {
           s.defects.some(d=>d.source && (d.source.release===inspection.input.release ||
             d.source.identity===inspection.expected!.revision))) return [];
     }
-    return [{publication,revision,version,rank:rate(profile,terms).rank}];
+    // A complete local recording competes as a replacement, never as an
+    // extension. A published label alone cannot prove an observed join.
+    const rank=replacementRank(s,{...version,coverage:content,observed:[]},
+      {item:target,profile,...rate(profile,terms)},false);
+    return rank===undefined ? [] : [{publication,revision,version,rank}];
   });
-  const choice=options.sort((a,b)=>b.rank-a.rank || compareId(a.version.id,b.version.id))[0];
+  const choice=options.sort((a,b)=>b.rank-a.rank || compareId(a.version.id,b.version.id) || compareId(a.version.item,b.version.item))[0];
   if (!choice) return;
   const {version,publication,revision}=choice;
-  return {...version,item,status:"private",id:"local:"+JSON.stringify([item,version.id]),
+  return {item,content:version.content,edition:version.edition,quality:version.quality,
+    status:"private",id:"local:"+JSON.stringify([item,publication,revision]),
     reusedFrom:{item:version.item,publication,revision}};
 }
 
+export function versionMembers(version: Version) {
+  return version.content.kind === "whole" ? version.content.content : version.content.parts.flatMap(p => p.content);
+}
+
 export function versionBindings(version: Version) {
-  const members = version.content.kind === "whole" ? version.content.content :
-    version.content.parts.flatMap(p => p.content);
+  const members = versionMembers(version);
   const files = new Map<string, {index:number, file:Id, revision:Id}>();
   for (const { index, file, revision } of members) {
     const key = JSON.stringify([file, revision]);

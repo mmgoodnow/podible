@@ -46,7 +46,7 @@ export class BookVersions {
       throw new Error("Asset release does not match book or format");
   }
 
-  editContainer(edition: ManifestationRow, asset: AssetRow, change: { add: string[] } | { remove: string[] }) {
+  editContainer(edition: ManifestationRow, asset: AssetRow, change: { add: string[] } | { remove: string[] }, aliases?: readonly string[]) {
     const version = "book:" + edition.id, item = itemId(edition);
     const { position } = typedGet(this.db, sql<{position:number}>`
       SELECT count(*) AS position FROM lifecycle_version_files vf
@@ -57,7 +57,7 @@ export class BookVersions {
       ? sourceOrigin(this.db,"book:" + asset.source_release_id) : null;
     this.store.spliceFiles(version,item,position,"remove" in change ? change.remove : [],
       "add" in change ? change.add.map(id => source
-        ? {id,sourceId:source.acquisition_id,part:source.part} : {id,sourceId:null}) : []);
+        ? {id,sourceId:source.acquisition_id,part:source.part} : {id,sourceId:null}) : [], aliases);
     bindBookSources(this.db, { version, added: "add" in change ? change.add : [] });
   }
 

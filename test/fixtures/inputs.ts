@@ -273,7 +273,7 @@ export function forQueueAudioEditionRequest({ jobs, assets, catalog }: TestStore
     discoveryDecision: jobs.discoveryDecision.bind(jobs),
     discoveryProgress: jobs.discoveryProgress.bind(jobs),
     latestDiscovery: jobs.latestDiscovery.bind(jobs),
-    assets: { editions: assets.editions.bind(assets) },
+    assets: { editions: assets.editions.bind(assets), selectedRecording: assets.selectedRecording.bind(assets) },
     transaction: jobs.transaction.bind(jobs),
     admit: jobs.admit.bind(jobs),
     catalog: { recordRequest: catalog.recordRequest.bind(catalog) },
@@ -349,7 +349,7 @@ export function forReadAudioEditionStatus({ jobs, assets }: TestStores) {
     discoveryDecision: jobs.discoveryDecision.bind(jobs),
     discoveryProgress: jobs.discoveryProgress.bind(jobs),
     latestDiscovery: jobs.latestDiscovery.bind(jobs),
-    assets: { editions: assets.editions.bind(assets) },
+    assets: { editions: assets.editions.bind(assets), selectedRecording: assets.selectedRecording.bind(assets) },
   };
 }
 

@@ -104,20 +104,26 @@ test("the same saved prospects choose a different release after policy reversal,
   expect(replay(reversed)).toMatchObject({ release: "A" });
 });
 
-test("verified local playback satisfies another policy only for the same subject with every requirement proved",()=>{
+function localState() {
   const granted=reply(declared(),files("declared"),"add");
   const checked=reply(granted,{kind:"transfer",value:transfer},"inspect");
   const staged=reply(inspected(checked),files("observed"),"publish");
   const state=initial();
+  state.catalog.items=state.catalog.items.map(i=>({...i,subject:i.id}));
+  const local=staged.versions.map(v=>({subject:v.item,publication:"proof",revision:"lease:"+v.item,
+    blocked:false,files:staged.files,inspections:staged.inspections.map(i=>({...i,expected:key("declared")})),
+    version:{...v,item:"source:"+v.item,status:"active" as const}}));
+  return {...state,local};
+}
+
+test("verified local playback satisfies another policy only for the same subject with every requirement proved",()=>{
+  const state=localState();
   state.demands=[state.demands[0]!];
-  state.catalog.items=[{...state.catalog.items[0]!,subject:"same"}];
-  state.local=[{subject:"same",publication:"proof",revision:"lease",blocked:false,files:staged.files,
-    inspections:staged.inspections.map(i=>({...i,expected:key("declared")})),
-    version:{...staged.versions[0]!,item:"another-policy",status:"active"}}];
+  state.local=[state.local[0]!];
   const event={kind:"requested",demand:state.demands[0]!} as const;
   const selected=next(state,event,"publish");
   expect(selected.versions[0]).toMatchObject({item:"one",status:"private",
-    reusedFrom:{item:"another-policy",revision:"lease"}});
+    reusedFrom:{item:"source:one",revision:"lease:one"}});
   for (const change of [{subject:"other"},{blocked:true},{files:[]},{inspections:[]}]) {
     next({...state,local:[{...state.local[0]!,...change}]},event,"search");
   }
@@ -291,4 +297,72 @@ test.each(["declared","observed"] as const)("a pinned edition cannot change in t
   expect(result.versions).toEqual(setup.versions);
   expect(result.attempts.every(a=>a.phase==="rejected")).toBe(true);
   expect(result.intents.some(i=>i.action.kind==="publish")).toBe(false);
+});
+
+test("each member needs its own local proof until the entire group activates",()=>{
+  const state=localState();
+  const event={kind:"requested",demand:state.demands[0]!} as const;
+  const first=next(state,event,"publish");
+  const second=reply(first,proof(first),"publish");
+  expect(second.versions.map(v=>v.status)).toEqual(["private","private"]);
+  const complete=reply(second,proof(second),"notify");
+  expect(complete.versions.filter(v=>v.status==="active").map(v=>v.item)).toEqual([...items]);
+  const stale=reply({...second,local:state.local.slice(1)},proof(second),"search");
+  expect(stale.intents.at(-1)!.action).toMatchObject({items:["one"]});
+  expect(stale.versions.map(v=>v.status)).toEqual(["retired","private"]);
+  const partial=next({...state,local:state.local.slice(0,1)},event,"search");
+  expect(partial.intents.at(-1)!.action).toMatchObject({items:["two"]});
+});
+
+test("sharing an ordered recording requires a verified gap-free sequence under both requests",()=>{
+  const state=localState();
+  state.demands=[state.demands[0]!];
+  const source=state.local[0]!;
+  const [a,b]=state.local.map(l=>l.version.content);
+  state.local=[source];
+  if (a?.kind!=="whole" || b?.kind!=="whole") throw Error("Missing test inputs");
+  const version=source.version;
+  version.content={kind:"parts",group:"set",availability:"best-effort",end:{kind:"open"},
+    parts:[{position:1,content:a.content},{position:2,content:b.content}]};
+  const event={kind:"requested",demand:state.demands[0]!} as const;
+  next(state,event,"search");
+  state.policy.sequenceRules=[{format:"arbitrary",playback:"gap-free"}];
+  const valid=next(state,event,"publish");
+  expect(valid.intents.at(-1)?.action).toMatchObject({bindings});
+  const gap={id:"gap",revision:"r",item:"one",group:"set",knownThrough:3,end:{kind:"open"},evidence:["third"]} as const;
+  next({...state,extents:[gap]},event,"search");
+  next({...state,local:[{...source,extents:[{...gap,item:version.item}]}]},event,"search");
+  next({...state,local:[{...source,files:source.files.slice(0,1)}]},event,"search");
+  version.content.parts[1]!.position=3;
+  next(state,event,"search");
+});
+
+test("a defect must cite the inspection bound to the active version, even if another check saw the same bytes", () => {
+  const state = withIncumbents();
+  const input = { ...key("observed"), stage: "observed" as const, release: "previous" };
+  const expected = { ...key("declared"), release: "previous" };
+  state.inspections = ["previous","unrelated"].map(id => ({id, input, expected, checkedAt:at,
+    bindings:[{file:"old0", index:0, revision:"r"}]}));
+  const defect = {
+    id:"problem", item:"one", version:"oldone", file:"old0", problem:"withdrawn-release" as const,
+    source:{release:"previous",identity:expected.revision}, evidence:{kind:"check" as const,inspection:"previous"},
+  };
+  for (const stale of [
+    {...defect,version:"oldtwo"}, {...defect,file:"old1"}, {...defect,source:{...defect.source,identity:"other"}},
+    {...defect,evidence:{...defect.evidence,inspection:"unrelated"}},
+  ]) expect(next(state,{kind:"defect",defect:stale})).toEqual(state);
+  expect(next(state,{kind:"defect",defect},"search").defects).toEqual([defect]);
+});
+
+test("a completed promotion can record a new defect but cannot open a competing repair", () => {
+  const added = reply(declared(found(withIncumbents())), files("declared"), "add");
+  const checking = reply(added, { kind: "transfer", value: transfer }, "inspect");
+  const staged = reply(inspected(checking), files("observed"), "publish");
+  const first = reply(staged, proof(staged), "publish");
+  const done = reply(first, proof(first));
+  const active = done.versions.find(v => v.status==="active" && v.item==="one")!;
+  const defect = { id:"problem",item:active.item,version:active.id,file:"file0",problem:"wrong-content" as const,
+    evidence:{kind:"report" as const,actor:"u",demand:"done",generation:1} };
+  const reported = next(done,{kind:"defect",defect});
+  expect(reported).toEqual({...done,defects:[defect]});
 });

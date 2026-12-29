@@ -21,13 +21,22 @@ export function playbackEditions(db: Database, binding: FamilyIdentity<"book">, 
   const books = verifiedBookEditions(db, binding, ids);
   const audio = [...books.values()].flatMap(({ options }) => options
     .filter(option => option.manifestation.kind === "audio").map(option => option.manifestation.id));
-  const transcripts = new Map(typedAll(db, sql<{ id: number; transcript_path: string | null }>`
-    SELECT manifestation_id AS id,transcript_path FROM manifestation_transcripts
-    WHERE status='succeeded' AND manifestation_id IN (SELECT value FROM json_each(${JSON.stringify(audio)}))`)
-    .map(row => [row.id, { status: "succeeded", transcript_path: row.transcript_path }]));
+  const evidence = new Map(typedAll(db, sql<{ id: number; path: string | null; edition: string | null }>`
+    SELECT m.id,t.transcript_path AS path,r.version->'$.edition' AS edition
+    FROM manifestation_keys m
+    LEFT JOIN manifestation_transcripts t ON t.manifestation_id=m.id AND t.status='succeeded'
+    LEFT JOIN lifecycle_playback_records r ON r.version_id=m.version_id AND r.item_id='audio:'||m.book_id
+    WHERE m.id IN (SELECT value FROM json_each(${JSON.stringify(audio)}))`).map(row => [row.id, row]));
   return {
     assets: { editions: (bookId: number) => books.get(bookId)! },
-    chapters: { transcript: (id: number) => transcripts.get(id) ?? null },
+    chapters: { transcript(id: number) {
+      const path = evidence.get(id)?.path;
+      return path ? { status: "succeeded", transcript_path: path } : null;
+    } },
+    recording(id: number): unknown {
+      const edition = evidence.get(id)?.edition;
+      return edition ? JSON.parse(edition) : [];
+    },
   };
 }
 

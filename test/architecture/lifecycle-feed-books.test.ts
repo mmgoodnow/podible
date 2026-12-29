@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { INDEXER_FEED_INTERVAL_MS } from "@podible/application/providers";
 import { LifecycleStore } from "@podible/lifecycle/store";
@@ -10,6 +10,9 @@ import { bindSchedule } from "../../src/worker";
 import { fixture } from "../fixtures/pressure";
 import { calls, presentFeed, type Offering } from "./lifecycle-client";
 import { book, part, scenario } from "./lifecycle-library";
+import { worker } from "./lifecycle-probes";
+import { rpcContext, rpcToken } from "../fixtures/rpc";
+import { appRouter } from "../../src/trpc";
 
 test("A library-owned ebook starts from RSS without a personal request", async () => {
   await using f = await fixture();
@@ -49,9 +52,11 @@ test("A library-owned ebook starts from RSS without a personal request", async (
 async function recording(name: string, exercise: (control: {
   app: Awaited<ReturnType<typeof scenario>>;
   id: number;
+  root: string;
   poll(rows: Offering[], provider?: string, mode?: string): Promise<void>;
   listen(): Promise<number[]>;
   sources(): number;
+  share(): Promise<{status:string;manifestationId?:number|null}>;
 }) => Promise<object>) {
   await using f = await fixture();
   using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
@@ -86,21 +91,24 @@ async function recording(name: string, exercise: (control: {
     next.delete("indexer_feed_sync");
     let now = Date.now();
     const offered = [...first];
+    let pages = app.count("rss-page");
     const poll = async (rows:Offering[],provider="Fixture",mode="finish") => {
       offered.push(...rows);
       await app.present(offered.map(row=>({...row,visible:false})));
       await presentFeed(f.root,"audio",rows,provider);
-      const pages = app.count("rss-page");
+      pages++;
       scheduleTick(schedule,next,now);
       now += INDEXER_FEED_INTERVAL_MS;
       expect(next.get("indexer_feed_sync")).toBe(now);
       await app.run(mode);
-      expect(app.count("rss-page")).toBe(pages+1);
+      expect(app.count("rss-page")).toBe(pages);
       expect(app.count("search")).toBe(searches);
     };
     const item = "audio:"+id;
     const sources = () => new LifecycleStore(f.db).reuseFiles([item]).get(item)!.length;
-    const evidence = await exercise({app,id,poll,listen,sources});
+    const share = () => appRouter.createCaller(rpcContext(f.repo,rpcToken(f.repo,f.user.id)))
+      .book.requestAudioEdition({bookId:id,edition:"dramatized"});
+    const evidence = await exercise({app,id,root:f.root,poll,listen,sources,share});
     expect(app.count("search")).toBe(searches);
     expect(app.count("model")).toBe(0);
     expect(offline).not.toHaveBeenCalled();
@@ -154,6 +162,38 @@ test("A later RSS page wakes the same recording gap before the scheduled title s
     return {during,after,owners:pending.length};
   }),60000);
 
+test("A new part discovered while the preceding extension is being verified survives activation and restart",()=>
+  recording("rss-during-verification",async({app,root,poll,listen,sources})=>{
+    const extending = poll([part(4)],"Fixture","crash-after-verification");
+    try {
+      const deadline = Date.now()+10_000;
+      while (!app.count("verifying-audio") && Date.now()<deadline) await Bun.sleep(10);
+      expect(calls(root).filter(c=>c.kind==="verifying-audio").map(c=>c.subject)).toEqual(["4"]);
+      await poll([part(5)]);
+      expect(await listen()).toEqual([1,2,3,0,0]);
+      expect(sources()).toBe(3);
+      expect(app.count("accepted")).toBe(5);
+      expect(app.notices()).toBe(2);
+    } finally {
+      await writeFile(join(root,"finish-verification"),"ok");
+      await extending;
+    }
+    expect(app.sql(`SELECT count(*) FROM lifecycle_engine_events WHERE decision IS NULL
+      AND event->>'$.receipt.result.kind'='publication'`)).toEqual([[1]]);
+    expect(sources()).toBe(3);
+    await app.run();
+    // The retried feed may run before the crashed publisher recovers its
+    // lease. Honor its next scheduled delivery without polling the tracker.
+    const [pending] = app.sql("SELECT due_ms FROM operations WHERE kind='book_feed_match' AND status='waiting'");
+    if (pending) await worker(root,"finish",Number(pending[0])+1);
+    const after = await listen();
+    expect(after).toEqual([1,2,3,4,5]);
+    expect(sources()).toBe(5);
+    expect(app.count("accepted")).toBe(6);
+    expect(app.notices()).toBe(2);
+    return {after};
+  }),60000);
+
 test("A new matching RSS part cannot revive a withdrawn recording",()=>
   recording("rss-withdrawn",async({app,id,poll,sources})=>{
     expect((await app.rpc("library.withdraw",{bookId:id})).withdrawn).toBe(true);
@@ -171,4 +211,31 @@ test("A new matching RSS part cannot revive a withdrawn recording",()=>
     expect(app.sql(`SELECT e.id FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
       WHERE e.acquisition_id IS NULL AND c.value->>'$.kind'='assign'`)).toEqual([]);
     return {newJobs:0,retained:3};
+  }),60000);
+
+test("a recording shared across two requests extends once and stays playable for both",()=>
+  recording("rss-shared-extension",async({app,poll,listen,sources,share})=>{
+    await share();
+    await app.run();
+    const before=await share();
+    expect(before.status).toBe("ready");
+    expect(app.count("accepted")).toBe(4);
+    const notices=app.notices();
+    await poll([part(4)]);
+    const after=await listen();
+    expect(after).toEqual([1,2,3,4,0]);
+    expect(sources()).toBe(4);
+    expect(app.count("accepted")).toBe(5);
+    expect(app.notices()).toBe(notices);
+    expect(await share()).toMatchObject({status:"ready",manifestationId:before.manifestationId});
+    // A second worker has to authenticate the refreshed playback record,
+    // including the previous suffix, before it can append again.
+    await poll([part(5)]);
+    const final=await listen();
+    expect(final).toEqual([1,2,3,4,5]);
+    expect(sources()).toBe(5);
+    expect(app.count("accepted")).toBe(6);
+    expect(app.notices()).toBe(notices);
+    expect(await share()).toMatchObject({status:"ready",manifestationId:before.manifestationId});
+    return {after,final};
   }),60000);

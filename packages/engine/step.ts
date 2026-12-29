@@ -4,7 +4,7 @@ import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Gu
 import type { Id, ListingReading, Some } from "./values/evidence";
 import { recoveryDue } from "./observation";
 import { change, inputKey, sameBindings } from "./apply";
-import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, admissionFor, rankOffers, reusableVersion, validDeclared, verified, versionBindings } from "./offer";
+import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, admissionFor, rankOffers, reusableVersion, validDeclared, verified, versionBindings, versionMembers } from "./offer";
 import { bindPlan, failedPreflight } from "./plans";
 import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
@@ -77,17 +77,21 @@ export function step(state: Facts, input: Input): Decision {
     return finish(result.action);
   }
 
-  if (event.kind === "defect" && event.defect.evidence.kind === "report") {
+  if (event.kind === "defect") {
     const { defect } = event;
-    const evidence = event.defect.evidence;
-    const demand = s.demands.some(d => d.id === evidence.demand && d.item === defect.item &&
-      d.actor === evidence.actor && d.generation === evidence.generation && d.state === "wanted");
+    const evidence = defect.evidence;
+    const demand = s.demands.some(d => d.item === defect.item && d.state === "wanted" &&
+      (evidence.kind === "check" || (d.id === evidence.demand && d.actor === evidence.actor &&
+        d.generation === evidence.generation)));
     const version = s.versions.find(v => v.item === defect.item && v.id === defect.version && v.status === "active");
-    const binding = version && versionBindings(version).find(b => b.file === defect.file);
     const source = defect.source;
-    if (!demand || !version || (defect.file && !binding) || (source && (!binding ||
-        !s.inspections.some(i => i.input.release === source.release && i.expected?.revision === source.identity &&
-          i.bindings.some(b => b.file === binding.file && b.revision === binding.revision))))) {
+    const bound = version && versionMembers(version).some(m => m.file === defect.file &&
+      (!source || (m.reading.input.release === source.release &&
+        (evidence.kind !== "check" || m.inspection === evidence.inspection) &&
+        s.inspections.some(i => i.id === m.inspection && i.input.release === source.release &&
+          i.expected?.revision === source.identity && i.bindings.some(b =>
+            b.file === m.file && b.revision === m.revision && b.index === m.index)))));
+    if (!demand || !version || ((defect.file || source) && !bound) || (evidence.kind === "check" && !source)) {
       why(defect.item, "unverified");
       return finish();
     }
@@ -190,12 +194,16 @@ export function step(state: Facts, input: Input): Decision {
     record({ kind: "record-receipt", receipt });
     for (const c of observations) record(c);
     if (result.kind==="publication") {
-      const staged=s.versions.find(v=>v.id===result.value.version && v.status==="private");
-      const from=staged?.reusedFrom;
-      if (staged && from && (result.value.result.kind==="failed" ||
-          !s.local?.some(l=>l.revision===from.revision && l.publication===from.publication && !l.blocked))) {
-        record({kind:"retire",version:staged.id});
-        why(staged.item,"stale",[from.item,from.revision]);
+      // An earlier member can lose its source while the last one is being verified.
+      for (const staged of s.versions) {
+        const from=staged.reusedFrom;
+        if (!from || staged.status!=="private") continue;
+        if ((staged.id===result.value.version && result.value.result.kind==="failed") ||
+            !s.local?.some(l=>l.revision===from.revision && l.publication===from.publication &&
+              l.version.item===from.item && !l.blocked)) {
+          record({kind:"retire",version:staged.id});
+          why(staged.item,"stale",[from.item,from.revision]);
+        }
       }
     }
     // An acknowledged registration belongs to us even when it is no
@@ -348,7 +356,7 @@ export function step(state: Facts, input: Input): Decision {
   // An explicit release list is a closed search space. A missing or
   // rejected choice cannot authorize an automatic search, including a
   // retry after restart. Other items in the same query can still search.
-  const fixed = new Set(wanted.filter(d => d.pin && d.pin.kind !== "edition").map(d => d.item));
+  const fixed = new Set(wanted.filter(d => d.pin?.kind === "release" || d.pin?.kind === "ordered").map(d => d.item));
   if (s.importGrant) fixed.add(s.importGrant.item);
   if (fixed.size) for (const search of s.searches) {
     if (search.status === "disallowed" || !search.items.some(id => fixed.has(id))) continue;
@@ -410,11 +418,13 @@ export function step(state: Facts, input: Input): Decision {
       // Reserve all participating items together, including a missing
       // member which could otherwise open a separate acquisition.
       const replacing = !!incumbent || entries.some(r => replacements.has(r));
+      const recovering = incumbent && s.defects.some(d=>d.item===item && d.version===incumbent.id);
       const reason = !entries.length ? (incumbent ? "not-better" : "unresolved") :
         owners.length > 1 || owners[0]?.busy ? "busy" :
-        owners[0]?.pendingAfterDelivery > policy.maxBatch ? "capacity" : replacing ? "upgrade" : "initial";
+        owners[0]?.pendingAfterDelivery > policy.maxBatch ? "capacity" :
+        recovering ? "recovery" : replacing ? "upgrade" : "initial";
       why(item, reason, entries.map(row => row.listing));
-      if (reason === "initial" || reason === "upgrade")
+      if (reason === "initial" || reason === "upgrade" || reason === "recovery")
         record({ kind: "assign", item, reason, key, ...(owners.length && { owner: owners[0].owner }) });
     }
   }
@@ -426,6 +436,16 @@ export function step(state: Facts, input: Input): Decision {
   // A request covering a pack receives one notice per actor and generation.
   // Only the initial acquisition can open this notification window.
   const done = s.acquisitions.find(a => a.phase === "satisfied" && items.every(item => a.items.includes(item)));
+  // A report can arrive after a no-improvement decision but before the
+  // reservation closes. Reconsider its readings under the same authority
+  // and budget. A receipt for an actual promotion must never be replayed.
+  if (done && event.kind === "defect") {
+    if (done.reason !== "upgrade" || done.remainingItems || s.publications.length || !items.includes(event.defect.item))
+      return finish();
+    const { remainingItems, ...owner } = done;
+    setAcquisition({ ...owner, phase: "open", revision: input.id });
+    why(event.defect.item, "defect", [event.defect.id]);
+  }
   if (done && (event.kind==="receipt" || (event.kind==="due" && event.wake.why==="transfer-poll" &&
       s.intents.some(i=>i.action.kind==="restore-transfer" && i.action.transfer===event.wake.subject)))) {
     if (event.kind==="receipt" && (event.receipt.result.kind==="delivered" || event.receipt.result.kind==="notice-cancelled"))
@@ -645,15 +665,21 @@ export function step(state: Facts, input: Input): Decision {
     }
   }
   const { versions } = coverage;
-  if (owner.reason==="obtain" && items.length===1 && !s.attempts.length) {
-    const local=reusableVersion(s,items[0]!);
+  if (owner.reason!=="extend" && s.local?.length) for (const item of items) {
+    if (s.attempts.some(a=>a.acquisition===owner.id && a.item===item)) continue;
+    // Preserve an arriving upgrade or pack selection. A sibling publication
+    // can replace the incumbent before starting a new search.
+    if (s.versions.some(v=>v.item===item && v.status==="active") &&
+        coverage.offers.some(o=>o.prospects.some(p=>p.item===item))) continue;
+    const local=reusableVersion(s,item);
     if (local) {
       versions.push(local);
       why(local.item,"reuse",[local.reusedFrom!.item]);
     }
   }
   for (const version of versions) if (!s.versions.some(v => v.id === version.id)) {
-    record({ kind: "stage-version", version: { ...version, status: "private" } });
+    const held=wanted.some(d=>d.item===version.item && d.pin?.kind==="hold");
+    record({ kind: "stage-version", version: { ...version, status: "private", ...(held && {held:true}) } });
     if (version.content.kind === "parts") why(version.item,
       version.content.availability === "complete" ? "complete-cover" : "best-effort", [version.id]);
   }
@@ -728,8 +754,13 @@ export function step(state: Facts, input: Input): Decision {
     // file is exposed. Reuse this same partition when closing the acquisition.
     const released = owner.items.filter(item => !items.includes(item) &&
       s.demands.some(d => d.item === item && d.state === "withdrawn"));
-    const partition = handoff || released.length ? {
-      items: nonempty(versions.map(v => v.item).sort(compareId)), remainingItems: handoff ? unresolved : [],
+    // Only newly acquired items belong to this writer's transfer proof.
+    const shared = versions.filter(v => v.reusedFrom).map(v => v.item).sort(compareId);
+    const mixed = shared.length > 0 && shared.length < versions.length;
+    const partition = mixed || handoff || released.length ? {
+      items: nonempty(versions.filter(v => !mixed || !v.reusedFrom).map(v => v.item).sort(compareId)),
+      ...(mixed && { sharedItems: nonempty(shared) }),
+      remainingItems: handoff ? unresolved : [],
       ...(released.length && { releasedItems: nonempty(released) }),
     } : undefined;
     const activations: Change[] = [];
@@ -759,7 +790,8 @@ export function step(state: Facts, input: Input): Decision {
   if (!offer) {
     if (search) {
       record({ kind: "set-search", search: { ...search, status: "waiting" } });
-      return finish({ kind: "search", endpoint: search.endpoint, query: search.query, items: search.items });
+      const targets=search.items.filter(item=>unresolved.includes(item));
+      return finish({ kind: "search", endpoint: search.endpoint, query: search.query, items: nonempty(targets) });
     }
     if (owner.reason === "upgrade" && !partial.size && !attempts().some(a => a.phase === "checked")) {
       setAcquisition({ ...owner, phase: "satisfied", revision: input.id });

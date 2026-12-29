@@ -2,7 +2,6 @@ import { methods } from "@podible/application/capabilities";
 import type { LibraryStore } from "../../db/library-store";
 import { bindWatchReads } from "./streams";
 import type { Database } from "bun:sqlite";
-import { settings } from "../persistence/accounts";
 import { assets as files, bookReleases, catalog, chapters as analyses } from "../persistence/books";
 import type { ChapterAnalysisRow } from "../../app-types";
 import {
@@ -67,13 +66,12 @@ function analysisSummary(analysis: ChapterAnalysisRow | null) {
 export function bindings(db: Database, jobs: LibraryStore) {
   const assets = files(db, jobs);
   const books = catalog(db, jobs);
-  const config = settings(db);
   const chapters = analyses(db);
   const releases = bookReleases(db);
   const watch = bindWatchReads(db, jobs);
   const status = {
     ...methods(jobs, "discoveryDecision", "latestDiscovery", "discoveryProgress"),
-    assets: methods(assets, "editions"),
+    assets: methods(assets, "editions", "selectedRecording"),
   };
   const requests = {
     ...status, ...methods(jobs, "transaction", "admit"),
@@ -85,16 +83,13 @@ export function bindings(db: Database, jobs: LibraryStore) {
   };
   const { routes } = bookWebRouter;
   const exists = (id: number) => () => Boolean(books.getBookRow(id));
-  const configured = () => Boolean(config.readSettings()?.agents.apiKey.trim());
   return [
     bind(routes.audioEditionRequests, audioEditionRequests, (_, { bookId }) => ({
       bookExists: exists(bookId),
-      configured,
       status: (edition, spec) => readAudioEditionStatus(status, bookId, edition, spec),
     })),
     bind(routes.requestAudioEdition, requestAudioEdition, ({ userId }, { bookId }) => ({
       bookExists: exists(bookId),
-      configured,
       requestPerformance: (edition, spec) => queueAudioEditionRequest(requests, bookId, edition, userId, spec),
     })),
     bind(routes.diagnostics, bookDiagnostics, (_, { bookId }) => ({

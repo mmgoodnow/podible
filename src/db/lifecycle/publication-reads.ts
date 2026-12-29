@@ -1,6 +1,7 @@
 import { typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { builtinIdentities, type FamilyIdentity } from "@podible/application/formats";
+import { tvEpisodeMember } from "./video-members";
 import { verifiedSelection } from "./availability";
 import { requestReads } from "./request-reads";
 
@@ -92,7 +93,7 @@ export function publicationSql() {
       FROM tv_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope)`,
     episodes: `(SELECT i.target_id,i.entry_id,i.episode_id,v.id AS version_id
       FROM lifecycle_tv_items i JOIN lifecycle_publications p ON p.item_id=i.item_id AND p.status='active'
-      JOIN tv_version_keys v ON v.version_id=p.version_id AND v.target_id=i.target_id AND v.entry_id=i.entry_id
+      JOIN tv_version_keys v ON v.version_id=p.version_id AND ${tvEpisodeMember("v","i")}
       WHERE i.item_id='tv:' || i.target_id || ':' || i.episode_id)`,
   };
 }
@@ -111,7 +112,6 @@ export function publishedItems(db: Database, family: "movie" | "tv", attempt: {i
     SELECT s.item_id AS itemId,s.version_id AS versionId,s.episode_id AS episodeId
     FROM (${selected}) s JOIN ${sql.table(family + "_attempt_keys")} a ON a.id=${attempt.id} AND a.target_id=${attempt.target_id}
     ${ownership} ORDER BY s.episode_id`);
-  if (rows.some(row => row.versionId !== rows[0]!.versionId)) throw new Error("Ambiguous publication version");
   return rows;
 }
 
@@ -128,7 +128,7 @@ export function checkSharedLinks(db: Database, family: "movie" | "tv", targetId?
   const scope = family + ":" + (targetId ?? "*");
   const key = tv ? "entry_id" : "movie_id";
   const policy = tv
-    ? `JOIN lifecycle_tv_items e ON e.item_id=p.item_id AND e.target_id=v.target_id AND e.entry_id=v.entry_id
+    ? `JOIN lifecycle_tv_items e ON e.item_id=p.item_id AND ${tvEpisodeMember("v","e")}
        JOIN tv_target_keys k ON k.id=e.target_id AND k.entry_id=e.entry_id AND e.item_id=k.scope || ':' || e.episode_id`
     : `JOIN movie_target_keys k ON k.movie_id=v.movie_id AND k.scope=p.item_id`;
   if (typedGet(db, sql`

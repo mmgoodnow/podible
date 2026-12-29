@@ -6,16 +6,17 @@ import path from "node:path";
 import { z } from "zod";
 import { audioEditionLabels } from "@podible/books/performance";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
-import { dbSql, typedRun } from "@podible/database";
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
+import { playbackRecord, refreshPlayback } from "../../db/lifecycle/playback-record";
 import { AttemptStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 import { fingerprint } from "@podible/lifecycle/rankings";
-import type { File, Version } from "@podible/engine/values/engine";
+import type { File, Version, Publication } from "@podible/engine/values/engine";
 import { BookAssets } from "../../library/book-assets";
 import { PublicationSources } from "@podible/lifecycle/coordination";
 import { remuxAudio } from "../../library/media";
 import { adoptBookContent, assertBookObjects } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
-import { fileIdentity, type LibraryRequest, type Origin } from "./engine-request";
+import { fileIdentity, readActive, type LibraryRequest, type Origin } from "./engine-request";
 
 const media: Record<string, string> = {
   ".mp3": "audio/mpeg", ".m4b": "audio/mp4", ".epub": "application/epub+zip", ".pdf": "application/pdf",
@@ -50,9 +51,24 @@ export function bookDestination(root:string, items:readonly {files:readonly File
   };
 }
 
-// Retain an owned copy independent of the download. Playback reads this
-// same canonical object through the asset created by the activation change.
-export async function checkBook(root: string, request: LibraryRequest, files: File[], check: () => void) {
+// A second request can use the same sealed recording. Validate the exact
+// objects again without adopting, probing or remuxing the files a second time.
+export async function checkBook(db: Database, root: string, request: LibraryRequest, version: Version,
+  files: File[], check: () => void) {
+  const from = version.reusedFrom;
+  if (from) {
+    check();
+    const key = typedGet(db,sql<{active:string;item:string;publisher:string}>`
+      SELECT version_id active,item_id item,publisher_id publisher FROM lifecycle_publications
+      WHERE item_id=${from.item} AND version_id=${from.publication} AND status='active' AND publisher_id IS NOT NULL`);
+    if (!key) throw Error("Recording is no longer published");
+    const output = bookProof.parse(playbackRecord(db,key).proof.output);
+    const destination = bookDestination(root,[{files,output}]);
+    await destination.storage();
+    check();
+    destination.validate();
+    return output;
+  }
   const mime = media[path.extname(files[0]!.pathRef).toLowerCase()];
   const audio = request.stored === "audio";
   if (!mime || audio !== mime.startsWith("audio/") || (!audio && files.length !== 1) ||
@@ -88,7 +104,7 @@ export async function checkBook(root: string, request: LibraryRequest, files: Fi
 }
 
 export function activateBook(db: Database, request: LibraryRequest, version: Version, items: string[], files: File[],
-  origins: Origin[], proof: unknown, guard: () => void) {
+  origins: Origin[], publication: Publication, proof: unknown, guard: () => void) {
   const { objects, mime } = bookProof.parse(proof);
   if (objects.length !== files.length) throw Error("Book proof does not cover every file");
   const now = new Date().toISOString();
@@ -101,9 +117,9 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
   // The playback URL belongs to the manifestation. An append preserves
   // its identity and every prior asset, offset and source. The transaction
   // remains invisible until all new objects have been attributed.
-  // Reusing any earlier source is an append. A complete replacement has
-  // its own sources and gets its own playback URL, leaving the old copy intact.
-  const append = origins.some(origin => origin.acquisition !== request.acquisition);
+  // Sharing an intact recording adds a selection, never a second asset.
+  const shared = version.reusedFrom;
+  const append = !shared && origins.some(origin => origin.acquisition !== request.acquisition);
   const prefix = append ? request.retained.length : 0;
   if (append && (!prefix || !request.manifestation || kind !== "audio" || version.content.kind !== "parts" || files.length <= prefix ||
       request.retained.some((r, i) => r.file.id !== files[i]?.id || r.file.revision !== files[i]?.revision ||
@@ -111,7 +127,7 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
         r.origin.transfer !== origins[i]?.transfer || r.origin.acquisition !== origins[i]?.acquisition) ||
       origins.slice(prefix).some(origin => origin.acquisition !== request.acquisition)))
     throw Error("Recording extension changed previously published files");
-  const manifestationId = append ? request.manifestation! :
+  const manifestationId = shared ? Number(shared.publication.split(":")[1]) : append ? request.manifestation! :
     assets.ensureManifestation(key, { bookId, kind, preferredScore: PENDING_EDITION_SCORE,
       ...(performance && { label: audioEditionLabels[performance.edition], language: performance.spec?.language }),
     }).id;
@@ -119,8 +135,22 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
   const sources = origins.filter((o,i) => i === 0 || origins[i-1]!.transfer !== o.transfer);
   if (new Set(sources.map(o => o.transfer)).size !== sources.length) throw Error("Non-contiguous recording contribution");
   const earlier = sources.filter(o => o.acquisition !== request.acquisition);
+  // These aliases already select this exact stream. Recheck every old
+  // receipt before changing its length and keep the original publishers.
+  const aliases = append ? typedAll(db,sql<{item:string;publisher:string|null;active:number}>`
+    SELECT i.item_id AS item,p.publisher_id AS publisher,p.item_id IS NOT NULL AS active FROM lifecycle_version_items i
+    LEFT JOIN lifecycle_publications p ON p.item_id=i.item_id AND p.version_id=i.version_id AND p.status='active'
+    WHERE i.version_id=${destination} AND i.item_id<>${storageItem}`).map(({item,publisher,active})=>{
+      if (!active) return {item};
+      const prior=readActive(db,item);
+      if (!publisher || !prior || prior==="unverified") throw Error("Unverified shared recording");
+      return {item,publisher,prior};
+    }) : [];
   const parts = new PublicationSources(db, guard);
-  if (prefix) {
+  if (shared) {
+    if (destination !== shared.publication || !Number.isSafeInteger(manifestationId) || earlier.length !== sources.length ||
+        assets.getManifestation(manifestationId)?.book_id !== bookId) throw Error("Changed shared recording");
+  } else if (prefix) {
     if (!request.publisher) throw Error("Unknown recording publisher");
     parts.appendRecording({version:destination,item:version.item,publisher:request.publisher,writer:request.acquisition,
       prefix:earlier,additions:sources.slice(earlier.length)});
@@ -149,17 +179,32 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
     assets.addAsset({ bookId, kind: group.files.length === 1 ? "single" : "multi", mime,
       totalSize:group.size,durationMs:kind === "audio" ? group.duration : null,
       sourceReleaseId:Number(group.source.release.slice(5)),manifestationId,sequenceInManifestation:position,
-      importKey:JSON.stringify(["engine",request.acquisition,version.id,position]),files:group.files });
+      importKey:JSON.stringify(["engine",request.acquisition,version.id,position]),files:group.files },aliases.map(a=>a.item));
     new AttemptStore(db).sourceProgress(group.source.release, "imported", null, now);
   }
   if (assets.isManifestationBlocked(manifestationId)) throw Error("Blocked recording source");
-  typedRun(db, dbSql.updateTable("manifestation_keys").set({ preferred_score: general ? 0 : -1, updated_at: now })
-    .where("id", "=", manifestationId));
+  if (!shared || general) typedRun(db, dbSql.updateTable("manifestation_keys")
+    .set({ preferred_score: general ? 0 : -1, updated_at: now }).where("id", "=", manifestationId));
   if (general && duration) typedRun(db, dbSql.updateTable("books").set({ duration_ms: duration }).where("id", "=", bookId));
   const versions = new VersionStore(db);
   for (const item of items) {
-    if (item !== storageItem) versions.share(destination,storageItem,item);
+    if (shared) {
+      versions.share(destination,shared.item,item);
+      versions.coverPolicy(destination,shared.item,item,request.acquisition);
+    } else if (item !== storageItem) versions.share(destination,storageItem,item);
     versions.publish(item, destination, request.acquisition);
+  }
+  for (const {item,publisher,prior} of aliases) {
+    if (!publisher || !prior || items.includes(item)) continue;
+    versions.coverPolicy(destination,storageItem,item,publisher);
+    const next = {...prior, content:version.content, id:fingerprint([item,version.id])};
+    const {bindings,result} = publication;
+    const id=fingerprint([publication.destination,next.id,bindings]);
+    const identities=files.map((f,i)=>fileIdentity(f,objects[i]!.path));
+    const evidence=fingerprint([next.id,item,bindings,identities]);
+    if (result.kind!=="ready") throw Error("Missing recording proof");
+    refreshPlayback(db,{active:destination,item,publisher},prior,next,
+      {...publication,id,version:next.id,result:{...result,proof:JSON.stringify({id,evidence,output:proof})}});
   }
   const byItem = new LifecycleStore(db, undefined, guard).reuseFiles(items);
   for (const item of items) {

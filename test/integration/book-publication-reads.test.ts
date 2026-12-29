@@ -55,6 +55,25 @@ test("higher-scored M4B and EPUB additions preserve the selected MP3 and PDF unt
   expect(playback().ebook?.assetId).toBe(epubAsset);
 });
 
+test("the reader shares a bookmark only with the same credited performance", () => {
+  using db = openDatabase(":memory:");
+  const { repo, bookId, edition, add } = fixture(db);
+  add(edition(0));
+  const key = (credits: unknown) => buildLibraryPlayback({
+    assets: repo.assets,
+    chapters: repo.chapters,
+    recording: () => credits,
+  }, "https://example.test", bookId).audio!.recordingKey;
+  const first = key([["language", "en"], ["narrator", "Alice"]]);
+  expect(first).toBeString();
+  expect(key([["narrator", "Alice"], ["language", "en"]])).toBe(first);
+  expect(key([["language", "en"], ["narrator", "Bob"]])).not.toBe(first);
+  expect(key([["language", "es"], ["narrator", "Alice"]])).not.toBe(first);
+  expect(key([["language", "en"], ["performance", "dramatized"]])).not.toBe(first);
+  expect(key([["language", "en"]])).toBeUndefined();
+  expect(key({ narrator: "Alice" })).toBeUndefined();
+});
+
 test("playback follows sealed membership order rather than container positions", () => {
   using db = openDatabase(":memory:");
   const { repo, edition, add, playback } = fixture(db);

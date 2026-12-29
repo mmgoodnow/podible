@@ -123,6 +123,7 @@ function App() {
         ) : (
           <ActorLibrary
             key={session.data.user.id}
+            userId={session.data.user.id}
             isAdmin={session.data.user.isAdmin}
             initialLibrary={libraryRoute ? bootstrap.data : undefined}
           />
@@ -135,7 +136,8 @@ function App() {
   );
 }
 
-function ActorLibrary({ isAdmin, initialLibrary }: {
+function ActorLibrary({ userId, isAdmin, initialLibrary }: {
+  userId: number;
   isAdmin: boolean;
   initialLibrary?: inferRouterOutputs<AppRouter>["library"]["bootstrap"];
 }) {
@@ -187,6 +189,7 @@ function ActorLibrary({ isAdmin, initialLibrary }: {
           <Requests />
         ) : /^\/book\/\d+$/.test(route) ? (
           <BookDetail
+            userId={userId}
             key={route}
             bookId={Number(route.split("/").at(-1))}
             isAdmin={isAdmin}

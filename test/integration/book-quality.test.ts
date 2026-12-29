@@ -1,5 +1,5 @@
 import {
-  forQueueAudioEditionRequest, forReadAudioEditionStatus,
+  forQueueAudioEditionRequest, forQueueBookSelection, forReadAudioEditionStatus,
 } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -19,6 +19,8 @@ import { bookPartWriters } from "../../src/library/book-parts";
 import { physicalFileProof } from "../../src/media/file-inventory";
 import { selectionPin } from "../../src/runtime/persistence/engine-request";
 import { credit, exercise, interrupted, offer, replacement } from "../architecture/lifecycle-book-upgrade";
+import { queueBookSelection } from "../../src/media/book-selection";
+import { sourceRow } from "../architecture/lifecycle-client";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { queueAudioEditionRequest, readAudioEditionStatus } from "../../src/library/audio-editions";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
@@ -511,9 +513,9 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     const asset = f.repo.assets.editions(id).audio!.containers[0]!;
     const oldFile = f.repo.assets.getAssetFiles(asset.id)[0]!.path;
     const bytes = await fs.readFile(oldFile);
-    const report = await app.rpc("library.reportImportIssue", {
-      bookId:id, mediaType:"audio", releaseId:asset.source_release_id, manifestationId:asset.manifestation_id,
-    });
+    const issue = {bookId:id, mediaType:"audio", releaseId:asset.source_release_id, manifestationId:asset.manifestation_id};
+    const report = await app.rpc("library.reportImportIssue", issue);
+    expect(await app.rpc("library.reportImportIssue",issue)).toMatchObject({jobId:report.jobId});
     await unchanged();
     await app.present([offer(credit,"m4b","part1.m4b"),offer(credit,"m4b","part2.m4b")]);
     await app.run();
@@ -524,6 +526,43 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     expect(await app.download(playback.streamUrl)).toEqual(await fs.readFile(path.join(f.root,"part2.m4b")));
     expect(await fs.readFile(oldFile)).toEqual(bytes);
     expect(f.repo.settings.getJsonState<typeof hold>(key)).toEqual(hold);
+    await expect(app.rpc("library.reportImportIssue",issue)).rejects.toThrow();
+    expect(app.sql("SELECT id FROM lifecycle_acquisitions WHERE reason='recovery'")).toHaveLength(1);
     await app.run();
     expect(app.count("accepted")).toBe(baseline.accepted+1);
   }, {original:[offer(credit,"m4b","part1.m4b")]}), 45_000);
+
+test("repairing a completed manual choice keeps the replacement held against later upgrades", () =>
+  exercise("book-repaired-choice", async ({app, id, item, active, poll, upgrades}, f) => {
+    const selected = offer(credit,"m4b","part1.m4b");
+    await app.present([selected]);
+    const choice = queueBookSelection(forQueueBookSelection(f.repo), {
+      bookId:id,mediaType:"audio",parts:[sourceRow(f.root,selected)],
+    });
+    await app.run();
+    const manual = active()[0]!;
+    expect(manual.owner).toBe(choice.acquisitionId);
+    const asset = f.repo.assets.editions(id).audio!.containers[0]!;
+    const bytes = await fs.readFile(f.repo.assets.getAssetFiles(asset.id)[0]!.path);
+    expect(bytes).toEqual(await fs.readFile(path.join(f.root,selected.file)));
+    const issue = {bookId:id, mediaType:"audio", releaseId:asset.source_release_id, manifestationId:asset.manifestation_id};
+    await app.rpc("library.reportImportIssue",issue);
+    const alternate = offer(credit,"mp3","alternate.mp3");
+    const converted = Bun.spawnSync(["ffmpeg","-v","error","-nostdin","-i",path.join(f.root,"part2.m4b"),
+      "-c:a","libmp3lame",path.join(f.root,alternate.file)]);
+    if (converted.exitCode !== 0) throw Error(converted.stderr.toString());
+    await app.present([selected,alternate]);
+    await app.run();
+    const repaired = active()[0]!;
+    expect(repaired.version).not.toBe(manual.version);
+    const playback = (await app.rpc("library.get",{bookId:id})).book.playback.audio;
+    expect(await app.download(playback.streamUrl)).toEqual(await fs.readFile(path.join(f.root,alternate.file)));
+    expect(selectionPin(f.db,item).pin?.kind).toBe("hold");
+    await expect(app.rpc("library.reportImportIssue",issue)).rejects.toThrow();
+    const downloads = app.count("accepted"), metadata = app.count("file-list");
+    await poll([offer(credit,"m4b","part2.m4b")]);
+    expect(active()).toEqual([repaired]);
+    expect(upgrades()).toEqual([]);
+    expect(app.count("file-list")).toBe(metadata);
+    expect(app.count("accepted")).toBe(downloads);
+  }), 45_000);

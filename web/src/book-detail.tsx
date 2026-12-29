@@ -5,6 +5,7 @@ import { Link, navigate, useLocation } from "./router";
 import { bookViewer } from "../../src/application/viewer";
 import { bytes, Failure, seriesHref, useAddBook } from "./books";
 import { BookAdmin } from "./book-admin";
+import { listeningKey, savePosition, resumeAt } from "./listening";
 import { DownloadStage } from "./stage-tracker";
 
 function clock(seconds: number) {
@@ -90,6 +91,46 @@ function Artwork({ bookId }: { bookId: number }) {
       {apply.isSuccess && <p role="status">Cover updated.</p>}
     </section>
   );
+}
+
+function BookPlayer({ positionKey, player, audio }: {
+  positionKey: string;
+  player: React.RefObject<HTMLAudioElement | null>;
+  audio: NonNullable<import("./books").Book["playback"]["audio"]>;
+}) {
+  // A verified append can change the length under the same URL. Remount
+  // the media element to discard its old byte ranges, keeping the position
+  // and play state only while this listener and recording stay the same.
+  const playing = useRef(false);
+  const lastSecond = useRef(-1);
+  const save = (node: HTMLAudioElement, force = false) => {
+    if (player.current !== node || !node.readyState || node.seeking) return;
+    const second = Math.floor(node.currentTime);
+    if (!force && (second === lastSecond.current || node.currentTime === 0)) return;
+    lastSecond.current = second;
+    savePosition(positionKey, node.currentTime);
+  };
+  return <audio
+    key={audio.streamUrl + ":" + audio.sizeBytes}
+    ref={player}
+    controls
+    preload={resumeAt(positionKey) || playing.current ? "metadata" : "none"}
+    src={audio.streamUrl}
+    aria-label="Book audio player"
+    onLoadedMetadata={({currentTarget: node}) => {
+      const position = resumeAt(positionKey, node.duration);
+      if (position && !node.currentTime) node.currentTime = position;
+      if (playing.current) void node.play().catch(() => {});
+    }}
+    onPlaying={() => { playing.current = true; }}
+    onTimeUpdate={({currentTarget}) => save(currentTarget)}
+    onSeeked={({currentTarget}) => save(currentTarget,true)}
+    onPause={({currentTarget}) => {
+      if (currentTarget !== player.current) return;
+      playing.current = false;
+      save(currentTarget,true);
+    }}
+  />;
 }
 
 function AudioContents({
@@ -280,7 +321,6 @@ function AudioEditionRequests({ bookId, refresh }: { bookId: number; refresh: ()
       <p className="muted">Find a specific performance. It won&apos;t replace the audio you already have.</p>
       {requests.isPending && <p role="status">Checking edition requests...</p>}
       {requests.isError && <Failure error={requests.error} retry={() => void requests.refetch()} />}
-      {requests.data && !requests.data.enabled && <p className="muted">Targeted search is not configured.</p>}
       {requests.data?.requests.map(({ edition, status, manifestationId }) => (
         <div key={edition}>
           <p><strong>{requestLabels[edition]}</strong><span role="status">{requestStatus[status] && `: ${requestStatus[status]}`}</span></p>
@@ -288,7 +328,7 @@ function AudioEditionRequests({ bookId, refresh }: { bookId: number; refresh: ()
             <Link className="button secondary" href={`/book/${bookId}?edition=${manifestationId}`}>
               Open {requestLabels[edition]}
             </Link>
-          ) : requests.data.enabled && (
+          ) : (
             <button
               className="secondary"
               disabled={request.isPending || status === "queued" || status === "searching" || status === "importing"}
@@ -305,9 +345,11 @@ function AudioEditionRequests({ bookId, refresh }: { bookId: number; refresh: ()
 }
 
 export function BookDetail({
+  userId,
   bookId,
   isAdmin,
 }: {
+  userId: number;
   bookId: number;
   isAdmin: boolean;
 }) {
@@ -485,14 +527,8 @@ export function BookDetail({
                     : ""}
                   {bytes(audio.sizeBytes)}
                 </p>
-                <audio
-                  key={audio.streamUrl}
-                  ref={player}
-                  controls
-                  preload="none"
-                  src={audio.streamUrl}
-                  aria-label="Book audio player"
-                />
+                <BookPlayer key={listeningKey(userId, bookId, audio)}
+                  positionKey={listeningKey(userId, bookId, audio)} player={player} audio={audio} />
                 <div className="actions resource-links">
                   <a href={audio.streamUrl}>Open audio</a>
                   <a href={audio.streamUrl} download>

@@ -193,3 +193,38 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     expect(stats).toMatchObject({searches:2,snatches:2});
   } finally { await s.close(); }
 });
+
+test("a verified upgrade under another policy replaces the incumbent without another search or transfer",async()=>{
+  const s=await movieLibrary();
+  try {
+    using ports=s.providers();
+    using clock=videoClock(s.db);
+    const tick=operationDispatcher(s.context);
+    const {repo,fixture}=s;
+    fixture.addOffer("first",1280);
+    s.enqueue();
+    await tick();
+    clock.advance();
+    await tick();
+    const current=()=>repo.movies.target(s.request.targetId)?.active_version_id;
+    const original=current();
+    expect(original).toBeGreaterThan(0);
+    fixture.addOffer("better",1920);
+    const second=repo.movies.request(s.user.id,fixtureMovie,{
+      ...policy,tiers:policy.tiers.filter(t=>t.resolution===1080),
+    });
+    queueMovieAcquisition(forMovieAdmission(repo),second.targetId,"initial");
+    await tick();
+    clock.advance();
+    await tick();
+    const better=repo.movies.target(second.targetId)?.active_version_id;
+    expect(better).toBeGreaterThan(original!);
+    expect(current()).toBe(original);
+    expect(fixture.stats).toMatchObject({searches:2,snatches:2});
+    const upgrade=s.enqueue("upgrade");
+    await tick();
+    expect(current()).toBe(better);
+    expect(repo.operations.get("acquisition:movie:"+upgrade.id)?.status).toBe("done");
+    expect(fixture.stats).toMatchObject({searches:2,snatches:2});
+  } finally {await s.close();}
+});

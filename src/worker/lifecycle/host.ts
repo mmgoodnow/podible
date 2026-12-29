@@ -1,7 +1,7 @@
 import { sameGrant, sameImport } from "@podible/engine/demand";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
-import { awaitingRegistration } from "@podible/lifecycle/engine-decision";
+import { awaitingEffect, awaitingRegistration } from "@podible/lifecycle/engine-decision";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import type { ReleaseOffer } from "../../media/release-offer";
 import { defaultPolicy } from "../../media/lifecycle-policy";
@@ -31,7 +31,6 @@ export type Media = {
   active: Version[];
   local?():Setup["local"];
   currentLocal?(version:Version):boolean;
-  retireLocal?(version:Version):void;
   restored?: readonly Restoration[];
   withdrawn?: Demand[];
   released?: Demand[];
@@ -153,6 +152,15 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       }
       else store.append(0,{kind:"requested",demand:some(initial.demands)[0],restored:media.restored},initial);
     });
+  } else if (prior?.last && !awaitingEffect(prior.last) && !withdrawn && !audience) {
+    // New evidence has its own durable turn even if the last decision
+    // would otherwise close the reservation immediately on restart.
+    const defect=defects.find(d=>!prior.state.defects.some(old=>old.id===d.id) &&
+      prior.state.versions.some(v=>v.item===d.item && v.id===d.version && v.status==="active"));
+    if (defect) turn.transaction(()=>{
+      turn.check();
+      store.append(prior.turn+1,{kind:"defect",defect});
+    });
   }
   let session=restore(id,store.read(prior?.turn),prior);
   // A repair can join a live acquisition after its initial observation.
@@ -248,11 +256,11 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       // A saved verified receipt proves the destination, not that the
       // source is still available to authorize this particular handoff.
       if (!session.last && event.kind==="receipt" && event.receipt.result.kind==="publication") {
-        const {version}=event.receipt.result.value;
-        const staged=session.state.versions.find(v=>v.id===version && v.status==="private");
-        if (staged?.reusedFrom && !media.currentLocal?.(staged)) {
-          const local=(session.state.local ?? []).filter(l=>l.revision!==staged.reusedFrom!.revision);
-          session={...session,state:{...session.state,local}};
+        const {versions,local}=session.state;
+        if (local?.length) {
+          const stale=new Set(versions.flatMap(v=>v.status==="private" && v.reusedFrom &&
+            !media.currentLocal?.(v) ? [v.reusedFrom.revision] : []));
+          if (stale.size) session={...session,state:{...session.state,local:local.filter(l=>!stale.has(l.revision))}};
         }
       }
       return session;
@@ -266,10 +274,6 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
           const listing=requireValue(session.discovery.listings.find(l=>l.id===key));
           const {infoHash}=inspectMetainfo(requireValue(session.descriptors.get(key)));
           media.register(change.transfer,listing,infoHash);
-        }
-        if (change.kind==="retire") {
-          const retired=next.versions.find(v=>v.id===change.version);
-          if (retired?.reusedFrom) media.retireLocal?.(retired);
         }
         if (change.kind==="activate") {
           const version=requireValue(next.versions.find(v=>v.id===change.version));

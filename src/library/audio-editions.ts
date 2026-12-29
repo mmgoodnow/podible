@@ -12,7 +12,7 @@ export { matchesPerformance, performanceFields } from "@podible/books/performanc
 
 type Decision = Pick<LibraryStore,"discoveryDecision">;
 type EditionStatusReads = Decision & Pick<LibraryStore,"latestDiscovery" | "discoveryProgress"> & {
-  assets: Pick<BookAssets,"editions">;
+  assets: Pick<BookAssets,"editions"|"selectedRecording">;
 };
 
 const id = z.int().positive();
@@ -59,7 +59,7 @@ export function readAudioEditionStatus(repo: EditionStatusReads, bookId: number,
   if (candidate?.ready) {
     const option = repo.assets.editions(bookId).options.find(entry => entry.manifestation.id === candidate.id);
     return option?.manifestation.kind === "audio" &&
-      option.containers.length === candidate.count ? status("ready", candidate.id) : status("failed");
+      repo.assets.selectedRecording(bookId,request.policy,candidate.id) ? status("ready", candidate.id) : status("failed");
   }
   const progress = repo.discoveryProgress(jobId);
   if (progress.status === "queued" || progress.status === "running") {

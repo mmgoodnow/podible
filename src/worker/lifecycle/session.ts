@@ -74,6 +74,13 @@ export function restore(id:string, rows:Row[], prior?:Session): Session {
     const event:Event = JSON.parse(row.event);
     const result = event.kind === "receipt" ? event.receipt.result : undefined;
     const facts = turn > 0 && row.facts ? JSON.parse(row.facts) : undefined;
+    if (facts?.lostLocal!==undefined) {
+      if (result?.kind!=="publication" || !Array.isArray(facts.lostLocal) || !facts.lostLocal.length ||
+          !facts.lostLocal.every((revision:unknown)=>state.local?.some(l=>l.revision===revision) &&
+            state.versions.some(v=>v.status==="private" && v.reusedFrom?.revision===revision)))
+        throw Error("Invalid local publication observation");
+      state={...state,local:state.local?.filter(l=>!facts.lostLocal.includes(l.revision))};
+    }
     if (facts?.audience) {
       if (!state.importGrant || result?.kind!=="publication" ||
           !Array.isArray(facts.audience) || facts.audience.some((d:Demand)=>d.state!=="wanted" || d.item!==state.importGrant!.item))

@@ -167,9 +167,8 @@ test("only the fixed authenticated edition request is accepted; uncertain or mis
     await expect(f.caller.book.requestAudioEdition(extra)).rejects.toMatchObject({ code: "BAD_REQUEST" });
     const settings = f.repo.settings.ensureSettings();
     f.repo.settings.updateSettings({ ...settings, agents: { ...settings.agents, apiKey: "" } });
-    expect((await f.caller.book.audioEditionRequests(f.params)).enabled).toBe(false);
-    await expect(f.queue("dramatized")).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    f.repo.settings.updateSettings(settings);
+    // Targeted discovery and matching local recordings both work without model credentials.
+    expect((await f.caller.book.audioEditionRequests(f.params)).enabled).toBe(true);
 
     const first = await f.queue("dramatized");
     await f.until(()=>f.op(first.jobId!).status==="waiting" && f.state(first.jobId!).wakes.some(w=>w.why==="retry"));

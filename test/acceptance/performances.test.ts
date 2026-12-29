@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
+import { openDatabase } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { testStores } from "../fixtures/stores";
 import { fixture, query } from "../fixtures/audio-editions";
 import { addressFor, drainDeliveries } from "../fixtures/notifications";
 
@@ -44,3 +47,78 @@ test("two languages and performances stay independently playable without substit
       WHERE p.status='active' AND i.policy_key<>'default' AND d.withdrawn_at IS NULL`).values()).toEqual([[2,2]]);
   } finally { await f.close(); }
 }, 20000);
+
+test.each(["narrated","dramatized"] as const)("a verified %s recording satisfies another request without a new transfer", async edition => {
+  const labels=edition==="narrated" ? ["English Read by Jane Reader"] :
+    ["English GraphicAudio Part 1 of 2","English GraphicAudio Part 2 of 2"];
+  const f=await fixture({onlyCopies:true,copies:labels.map(label=>query+" "+label+" MP3")});
+  try {
+    await f.caller.library.acquire({...f.params,media:["audio"]});
+    await f.until(()=>f.torrentClient.adds.length===labels.length);
+    for (const index of labels.keys()) await f.complete("copy"+index);
+    await f.until(()=>!!f.repo.assets.editions(f.book.id).audio);
+    const original=(await f.playback()).audio!;
+    const counts=()=>({searches:f.io.searches,adds:f.torrentClient.adds.length,
+      assets:f.db.query("SELECT count(*) FROM assets").values()[0]![0]});
+    const before=counts();
+    const params={...f.params,edition,language:"en",...(edition==="narrated" && {narrator:"Jane Reader"})};
+    const {jobId}=await f.caller.book.requestAudioEdition(params);
+    await f.until(()=>f.op(jobId!).status==="done");
+    expect(await f.caller.book.requestAudioEdition(params)).toMatchObject({
+      jobId,status:"ready",manifestationId:original.manifestationId,
+    });
+    expect((await f.playback()).audio).toEqual(original);
+    expect(counts()).toEqual(before);
+    expect(f.db.query(`SELECT count(DISTINCT item_id), count(DISTINCT version_id), count(DISTINCT publisher_id)
+      FROM lifecycle_publications WHERE status='active'`).values()).toEqual([[2,1,2]]);
+    const shared=f.state(jobId!).versions.find(v=>v.status==="active");
+    expect(shared?.reusedFrom).toMatchObject({item:"audio:"+f.book.id,publication:"book:"+original.manifestationId});
+    if (edition==="dramatized")
+      expect(shared?.content).toMatchObject({kind:"parts",parts:[{position:1},{position:2}]});
+    const mismatch=await f.caller.book.requestAudioEdition({...params,language:"es"});
+    await f.until(()=>f.op(mismatch.jobId!).status==="waiting");
+    expect(f.io.searches).toBeGreaterThan(before.searches);
+    expect(f.torrentClient.adds).toHaveLength(labels.length);
+    expect((await f.playback()).audio).toEqual(original);
+  } finally { await f.close(); }
+},20000);
+
+test("a stalled middle part admits only one of two replacements across restart", async () => {
+  const title=(n:number)=>query+" English GraphicAudio Part "+n+" of 3 MP3";
+  const f=await fixture({onlyCopies:true,copies:[1,2,3].map(title)});
+  try {
+    const {jobId}=await f.queue("dramatized");
+    await f.observing(jobId!);
+    expect(f.torrentClient.adds.slice().sort()).toEqual([0,1,2].map(i=>f.hash("copy"+i)).sort());
+    for (const i of [0,2]) await f.complete("copy"+i);
+    await f.until(()=>f.state(jobId!).inspections.length===2);
+    expect((await f.playback()).audio).toBeNull();
+    f.discover("a",title(2));
+    f.discover("b",title(2));
+    const middle=f.torrentClient.records.get(f.hash("copy1"))!.snapshot;
+    middle.observedAt=new Date(Date.parse(middle.observedAt)+601_000).toISOString();
+    const turn=async()=>{
+      using db=openDatabase(f.db.filename);
+      const repo=testStores(db);
+      using ports=f.io.ports();
+      setSystemTime(Math.max(Date.now(),f.op(jobId!).due_ms+1));
+      return await operationDispatcher({db,getSettings:()=>repo.settings.ensureSettings(),downloadNetworkAvailable:async()=>true})();
+    };
+    for (let i=0;i<4 && f.torrentClient.adds.length===3;i++) await turn();
+    expect(f.torrentClient.adds).toHaveLength(4);
+    const replacement=["a","b"].find(id=>f.hash(id)===f.torrentClient.adds[3])!;
+    expect(replacement).toBeDefined();
+    expect((await f.queue("dramatized")).jobId).toBe(jobId);
+    await turn();
+    expect(f.torrentClient.adds).toHaveLength(4);
+    expect((await f.playback()).audio).toBeNull();
+    await f.complete(replacement);
+    await f.published("dramatized",jobId!);
+    const edition=f.repo.assets.editions(f.book.id).audio!;
+    expect(edition.containers).toHaveLength(3);
+    const played=edition.containers.map(asset=>f.repo.assets.getAssetFiles(asset.id)[0]!.path);
+    for (const [i,id] of ["copy0",replacement,"copy2"].entries())
+      expect(Buffer.from(await Bun.file(played[i]!).arrayBuffer()).equals(f.parts[id]!.bytes)).toBe(true);
+    expect(f.torrentClient.adds).toHaveLength(4);
+  } finally { await f.close(); }
+},20000);

@@ -16,26 +16,23 @@ type Status = z.output<typeof audioEditionStatusSchema>;
 
 type Performance = { bookId: number } & PerformanceConstraints;
 type EditionReads = BookLookup & {
-  configured(): boolean;
   status(edition: AudioEdition, spec: PerformanceConstraints): Status;
 };
 
 export function audioEditionRequests(d: EditionReads, { bookId, ...spec }: Performance) {
   requireBook(d);
   return {
-    enabled: d.configured(),
+    enabled: true,
     requests: audioEditionSchema.options.map(edition => d.status(edition, spec)),
   };
 }
 
 type EditionRequest = BookLookup & {
-  configured(): boolean;
   requestPerformance(edition: AudioEdition, spec: PerformanceConstraints): Status;
 };
 
 export function requestAudioEdition(d: EditionRequest, { bookId, edition, ...spec }: Performance & { edition: AudioEdition }) {
   requireBook(d);
-  if (!d.configured()) throw new ApplicationError(-32602, "Targeted audiobook search is not configured");
   return d.requestPerformance(edition, spec);
 }
 

@@ -3,7 +3,7 @@ import { sameGrant, sameImport } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll, typedGet } from "@podible/database";
-import { assertEligible, InventoryStore, ReleaseStore, VersionStore, provenFiles } from "@podible/lifecycle/store";
+import { assertEligible, InventoryStore, ReleaseStore, provenFiles } from "@podible/lifecycle/store";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { Catalog, Listing, Some } from "@podible/engine/values/evidence";
 import type { Binding, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
@@ -179,7 +179,8 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
     const from=version.reusedFrom;
     if (!from) return;
     const [match]=localVersions(db,request,from.item);
-    if (match && !match.facts.blocked && match.storage===from.publication && match.facts.revision===from.revision &&
+    if (match && !match.facts.blocked && match.facts.subject===catalog.items.find(i=>i.id===version.item)?.subject &&
+        match.storage===from.publication && match.facts.revision===from.revision &&
         fingerprint(match.facts.version.content)===fingerprint(version.content)) return match;
   }
   function shared(version:Version) {
@@ -191,7 +192,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   function members(version:Version,files:readonly File[]) {
     const local=shared(version);
     return {...resolveMembers(db,local ? {...projection,retained:local.retained} : projection,version,files),
-      shared:local?.storage};
+      shared:local && {version,storage:local.storage}};
   }
   function verify(version:Version,publication:Publication,files:readonly File[]) {
     const { origins, selected, bindings, evidence } = members(version, files);
@@ -207,7 +208,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
         fingerprint(publication.bindings) !== fingerprint(bindings)) throw Error("Publication binding changed");
     const proof = JSON.parse(publication.result.proof);
     if (proof.id !== publication.id || proof.evidence !== evidence) throw Error("Stale destination proof");
-    return { version, files: selected, origins, proof: proof.output };
+    return { version, publication, files: selected, origins, proof: proof.output };
   }
   const guard = () => {
     if (!db.inTransaction) throw Error("Library projection requires a fenced transaction");
@@ -216,17 +217,6 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
     catalog, demands, active, format, files, inspections, extents, defects,
     local:()=>localVersions(db,request).map(l=>l.facts),
     currentLocal:(version:Version)=>!!localSource(version),
-    retireLocal(version:Version) {
-      guard();
-      const from=version.reusedFrom;
-      if (!from || version.status!=="retired") throw Error("Missing retired handoff");
-      const batch=VersionStore.batch(db,version.item,from.publication);
-      if (!batch) return;
-      const fence=typedGet(db,sql<{revision:number}>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${version.item}`);
-      if (batch.publisher!==request.acquisition || batch.items.length!==1 || batch.items[0]!==version.item ||
-          batch.revision!==fence?.revision) throw Error("Reused publication changed before cancellation");
-      new VersionStore(db).clear(version.item,from.publication);
-    },
     selected: request.selected, importGrant: request.importGrant, withdrawn: request.withdrawn, released: request.released, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
     lostSources:(transfer:Transfer)=>lostSources(db,acquisitionId,transfer),
     maximumBytes() {
@@ -280,11 +270,12 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       };
       const { selected, bindings, evidence } = resolve(version);
       const id = fingerprint([destination, version.id, bindings]);
-      // A TV pack has a single storage version, even when the engine stages
-      // and verifies each of its items separately.
-      const output = request.book ? await checkBook(settings.libraryRoot, request, selected, checkPublication)
+      // A newly downloaded pack is recorded together. A reused physical
+      // file must also have a stable name before its first member is scanned.
+      const output = request.book ? await checkBook(db, settings.libraryRoot, request, version, selected, checkPublication)
         : await publishVideo(db, request, settings, clients, inspection!, version,
-            versions.filter(v => v.status === "private").map(v => {
+            versions.filter(v => v.status === "private" && v.reusedFrom?.publication===version.reusedFrom?.publication &&
+              (!v.reusedFrom || (v.content.kind==="whole" && v.content.content[0].file===selected[0]!.id))).map(v => {
               const member = resolve(v);
               if (member.selected.length !== 1) throw Error("Inconsistent video pack");
               return { item: v.item, file: member.selected[0]!, origin: member.origins[0]!,shared:member.shared };
@@ -324,7 +315,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       if (!book || new Set(items).size !== items.length || verified.some(v =>
           fingerprint([v.files,v.origins,v.proof]) !== fingerprint([book.files,book.origins,book.proof])))
         throw Error("Inconsistent book publication");
-      activateBook(db, request, book.version, items, book.files, book.origins, book.proof, guard);
+      activateBook(db, request, book.version, items, book.files, book.origins, book.publication, book.proof, guard);
     },
     notify(notice: Notice) {
       queueNotice(db, projection, notice, guard, request.book ? "Podible" : "Plex");

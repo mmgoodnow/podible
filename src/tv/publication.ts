@@ -54,7 +54,7 @@ export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: 
         throw new Error("A verified TVDB aired mapping is required for this Plex view");
       coordinates.push({ season: row.season, episode: row.episode });
       episodeIds.push(row.episodeId);
-    } while (rows[i]?.versionId === first.versionId && rows[i]?.fileId === first.fileId);
+    } while (rows[i]?.targetId === first.targetId && rows[i]?.versionId === first.versionId && rows[i]?.fileId === first.fileId);
     coordinates.sort((a, b) => a.season - b.season || a.episode - b.episode);
     entries.push({ ...renderTvFileEntry(first, roots, first.targetId, first.versionId, first.relativePath, coordinates,episodeIds),
       sizeBytes: first.sizeBytes, versionId:first.versionId, itemIds:episodeIds.map(id=>"tv:"+first.targetId+":"+id) });

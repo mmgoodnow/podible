@@ -9,6 +9,7 @@ import { createFixtureMovieServices } from "../fixtures/movie-services";
 import { fixtureServices } from "../fixtures/tv-services";
 import { probeVideo } from "../../src/media/probe-video";
 import { configuredTvCatalog } from "../../src/tv/catalog";
+import * as audio from "../../src/library/media";
 import * as engine from "@podible/engine/step";
 import * as gateway from "@podible/lifecycle/engine-decision";
 import { registrations } from "../../src/worker/lifecycle/readers";
@@ -106,7 +107,7 @@ function traced(...[state,input]:Parameters<typeof original>) {
     record(root,"interrupted-activation",JSON.stringify(decision.changes.filter(c=>c.kind==="activate")));
     process.kill(process.pid,"SIGKILL");
   }
-  if (mode==="crash-before-extension" && decision.changes.some(c=>c.kind==="activate" && c.previous!==null))
+  if ((mode==="crash-before-extension" || mode==="crash-after-verification") && decision.changes.some(c=>c.kind==="activate" && c.previous!==null))
     process.kill(process.pid,"SIGKILL");
   if (process.env.STAGE1_CAPTURE)
     appendFileSync(join(root,"decisions.jsonl"),JSON.stringify({pid:process.pid,state,input,decision})+"\n");
@@ -123,6 +124,15 @@ if (existsSync(join(root,"trace-readings"))) {
       return read(input,hints);
     });
   }
+}
+if (mode==="crash-after-verification") {
+  const remux = audio.remuxAudio;
+  spyOn(audio,"remuxAudio").mockImplementation(async (dir,files)=>{
+    const result=await remux(dir,files);
+    record(root,"verifying-audio",String(files.length));
+    while (!existsSync(join(root,"finish-verification"))) await Bun.sleep(10);
+    return result;
+  });
 }
 const network=spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected external request"));
 external(root,mode);

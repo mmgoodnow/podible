@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { sql, type RawBuilder } from "@podible/database";
 import { requireFamilyIdentity, type FamilyIdentity } from "@podible/application/formats";
 import { fileManifest, lostVersionFiles } from "@podible/lifecycle/store";
+import { tvEpisodeMember } from "./video-members";
 import { attributedVideoVersions } from "./video-versions";
 
 // Presentation only. Writers must still see a damaged incumbent and its fence.
@@ -40,7 +41,7 @@ const evidence: Record<FamilyIdentity["adapter"], (db: Database, items: RawBuild
       AND p.movie_id=k.movie_id AND p.work_id='movie:' || k.movie_id AND p.policy_key=k.policy_key)`,
   tv: (db, items) => sql`(SELECT p.item_id,p.version_id,p.version,t.target_id,t.entry_id,t.episode_id
     FROM ${video(db, "tv", items)} p JOIN lifecycle_tv_items t ON t.item_id=p.item_id
-      AND t.target_id=p.target_id AND t.entry_id=p.entry_id
+      AND ${sql.raw(tvEpisodeMember("p","t"))}
     JOIN tv_target_keys k ON k.id=t.target_id AND k.entry_id=t.entry_id AND p.work_id='tv:' || k.entry_id
       AND p.policy_key=k.policy_key AND p.item_id=k.scope || ':' || t.episode_id)`,
   ordered: (_, items) => items,

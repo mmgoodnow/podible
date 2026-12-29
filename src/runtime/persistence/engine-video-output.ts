@@ -6,6 +6,7 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll, typedGet } from "@podible/database";
 import type { File, Version } from "@podible/engine/values/engine";
 import { fingerprint } from "@podible/lifecycle/rankings";
+import { stagedShares } from "@podible/lifecycle/engine-journal";
 import { InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { movieLink } from "@podible/movies/plex";
 import { tvdbAiredNumber, tvLink } from "@podible/tv/plex";
@@ -84,27 +85,29 @@ function privateVersion(db: Database, request: LibraryRequest, item: string) {
     JOIN ${sql.table(request.movie ? "movie_version_keys" : "tv_version_keys")} k ON k.version_id=v.id
     JOIN lifecycle_version_files f ON f.version_id=v.id
     WHERE f.item_id=${item} AND (v.acquisition_id=${request.acquisition} OR EXISTS(
-      SELECT 1 FROM lifecycle_publications p JOIN lifecycle_publication_intents b USING(scope,version_id)
-      WHERE b.publisher_id=${request.acquisition} AND p.version_id=v.id AND p.item_id=f.item_id AND p.status='staged'))`);
+      SELECT 1 FROM (${stagedShares(request.acquisition)}) s WHERE s.storage=v.id AND s.item=f.item_id))`);
   if (rows.length > 1) throw Error("Ambiguous staged video");
   return rows[0];
 }
 
-type Member = { item: string; file: File; origin: Origin; shared?: string };
+type Member = { item: string; file: File; origin: Origin; shared?: {version:Version;storage:string} };
 
 // Reuse creates a new, fenced publication with its own destination proof.
 // It does not assign the old transfer to another writer or claim a new probe.
 function stageShared(db:Database,request:LibraryRequest,version:Version,storage:string) {
   const from=version.reusedFrom;
   const id=Number(storage.split(":")[1]);
-  if (!request.movie || !from || storage!=="movie:"+id || version.item!=="movie:"+request.target)
+  const target=request.stored+":"+request.target;
+  if (!from || storage!==request.stored+":"+id || storage!==from.publication ||
+      (request.movie ? version.item!==target : !typedGet(db,sql`
+        SELECT 1 FROM lifecycle_tv_items a JOIN lifecycle_tv_items b USING(entry_id,episode_id)
+        WHERE a.item_id=${from.item} AND b.item_id=${version.item} AND b.target_id=${request.target}
+          AND b.entry_id=${request.workId} AND b.item_id=${target} || ':' || b.episode_id`)))
     throw Error("Invalid shared publication");
-  const fence=typedGet(db,sql<{revision:number}>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${version.item}`);
-  if (!fence) throw Error("Unknown publication scope");
   const store=new VersionStore(db);
   store.share(storage,from.item,version.item);
   store.coverPolicy(storage,from.item,version.item,request.acquisition);
-  stagePublication(db,"movie",request.target,id,fence.revision,[version.item],Number(request.acquisition.split(":")[1]));
+  if (privateVersion(db,request,version.item)?.id!==id) throw Error("Missing shared handoff");
   return id;
 }
 function stage(db: Database, request: LibraryRequest, version: Version, files: (Member & { probe: VideoProbe })[], check: () => void) {
@@ -157,16 +160,19 @@ function stage(db: Database, request: LibraryRequest, version: Version, files: (
 // Reconcile the entire managed view. Include private versions from open
 // engine publications so verifying episode two cannot unlink episode one.
 export function videoView(db: Database, family: "movie" | "tv", contentRoot: string,
-  retired?:{item:string;publication:string}) {
+  retired?:{items:string[];publication:string}) {
   const rows = typedAll(db, sql<{ item: string; work: string; id: number; file: string; sizeBytes: number; sequence: number; visible: number }>`
+    WITH handoffs AS MATERIALIZED (${stagedShares()})
     SELECT f.item_id AS item, i.work_id AS work, k.id, c.path AS file, c.size_bytes AS sizeBytes, f.sequence,
       EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.id AND p.item_id=f.item_id AND p.status='active') AS visible
     FROM lifecycle_version_files f JOIN lifecycle_versions v ON v.id=f.version_id
     JOIN ${sql.table(family + "_version_keys")} k ON k.version_id=v.id
     JOIN lifecycle_items i ON i.id=f.item_id JOIN lifecycle_files c ON c.id=f.file_id
-    WHERE ${retired ? sql`f.item_id=${retired.item} AND v.id=${retired.publication}
+    WHERE ${retired ? sql`v.id=${retired.publication} AND f.item_id IN (SELECT value FROM json_each(${JSON.stringify(retired.items)}))
+      AND NOT EXISTS(SELECT 1 FROM handoffs WHERE storage=v.id AND item=f.item_id)
       AND NOT EXISTS(SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.id AND p.item_id=f.item_id)`
       : sql`visible OR EXISTS(SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.id AND p.item_id=f.item_id AND p.status='staged')
+      OR EXISTS (SELECT 1 FROM handoffs WHERE storage=v.id AND item=f.item_id)
       OR EXISTS (SELECT 1 FROM lifecycle_acquisitions a
         JOIN lifecycle_engine_events e ON e.acquisition_id=a.id WHERE a.id=v.acquisition_id AND a.status='open')`}
     ORDER BY f.item_id,k.id,f.sequence`);
@@ -207,7 +213,7 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
   const viewRoot = path.join(profile.managedRoot, "views", "plex", request.movie ? "movies" : "tv");
   const object = path.join(contentRoot, objectFor(file).relativePath);
   const prepared: (Member & { probe: VideoProbe })[] = [];
-  const shared=files.length===1 ? files[0]!.shared : undefined;
+  const shared=files[0]!.shared;
   if (!shared && !privateVersion(db, request, version.item)) for (const member of files) {
     const probe = prepared.find(p => p.file.id === member.file.id)?.probe ?? await inspection.probe(member.file);
     if (!probe.streams.some(s => s.codec_type === "video" && !s.disposition?.attached_pic)) throw Error("Missing video stream");
@@ -230,7 +236,14 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
       guard.current();
       const events = request.movie ? new MovieRepo(db, guard.check) : new TvRepo(db, guard.check);
       events.event(request.target, Number(request.acquisition.split(":")[1]), request.acquisition + ":publishing", "publishing", "Verifying in Plex");
-      if (shared) return stageShared(db,request,version,shared);
+      if (shared) {
+        const ids=files.map(member=>{
+          if (member.shared?.storage!==shared.storage || member.file.id!==file.id || member.file.revision!==file.revision)
+            throw Error("Shared file membership changed");
+          return stageShared(db,request,member.shared.version,shared.storage);
+        });
+        return ids[0];
+      }
       return prepared.length ? stage(db, request, version, prepared, guard.check) : privateVersion(db, request, version.item)?.id;
     }).immediate();
     // A staged pack may contain items whose publish intents have not been
@@ -327,26 +340,33 @@ export function activateVideo(db: Database, request: LibraryRequest,
   const family = request.movie ? "movie" : "tv";
   const id = batch[0]?.proof.id;
   if (!id) throw Error("Missing playback proof");
-  const items = batch.map(({ version, files, proof }) => {
+  const groups = new Map<number,string[]>();
+  for (const {version,files,proof} of batch) {
     const staged = privateVersion(db, request, version.item);
-    if (!staged || staged.id !== id || proof.id !== id || staged.file !== "managed:" + objectFor(files[0]!).id ||
+    if (!staged || staged.id !== proof.id || staged.file !== "managed:" + objectFor(files[0]!).id ||
         realpathSync(proof.link) !== proof.object) throw Error("Plex projection changed");
     checkObject(files[0]!, proof.object,!!version.reusedFrom);
-    return version.item;
-  });
+    const items = groups.get(proof.id) ?? [];
+    items.push(version.item);
+    groups.set(proof.id,items);
+  }
+  // Verify the entire plan before moving any pointer. A season may combine
+  // an existing pack, separate singles and newly acquired episodes.
   const scope = family + ":" + request.target;
-  const fence = typedGet(db, sql<{ revision: number }>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${scope}`);
-  if (!fence) throw Error("Unknown publication scope");
-  stagePublication(db, family, request.target, id, fence.revision, items, Number(request.acquisition.split(":")[1]));
-  promoteVideo(db, family, request.target, id, fence.revision, items, items, true);
-  clearPublication(db, family, request.target, id);
+  for (const [storage,items] of groups) {
+    const fence = typedGet(db, sql<{ revision: number }>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${scope}`);
+    if (!fence) throw Error("Unknown publication scope");
+    stagePublication(db, family, request.target, storage, fence.revision, items, Number(request.acquisition.split(":")[1]));
+    promoteVideo(db, family, request.target, storage, fence.revision, items, items, true);
+    clearPublication(db, family, request.target, storage);
+  }
   // The activation and the one observation per acquisition commit together.
   // All contributors must have finished. Unknown timestamps stay unknown.
   const acquisitionId = Number(request.acquisition.split(":")[1]);
   const events = request.movie ? new MovieRepo(db, guard) : new TvRepo(db, guard);
   const publicationEvent = (request.movie ? "" : "tv-") + "published:" + request.target + ":" + id;
   events.event(request.target, acquisitionId, publicationEvent, "available", "Verified in Plex");
-  const contributors = new Set(batch.flatMap(member => member.origins.map(o => o.transfer)));
+  const contributors = new Set(batch.flatMap(member => member.origins.filter(o => o.acquisition===request.acquisition).map(o => o.transfer)));
   const times = [...contributors].map(key => observedTransfer(db, request.acquisition, key)?.completedAt);
   const completed = times.map(t=>Date.parse(t ?? ""));
   recordPublicationLatency(publicationLatency(db,guard), {
@@ -387,18 +407,23 @@ export async function reconcilePublicationChanges(db:Database,request:LibraryReq
       // A single file can still serve another active or staged episode.
       if (!typedGet(db,sql`SELECT 1 FROM lifecycle_publications p
         JOIN lifecycle_version_files f USING(version_id,item_id)
-        WHERE p.version_id=${prior[0]!.active} AND p.scope=${family+":"+request.target}
+        WHERE p.version_id=${prior[0]!.active} AND p.item_id GLOB ${family+":"+request.target+(request.tv ? ":*" : "")}
           AND f.file_id IN (SELECT file_id FROM lifecycle_version_files
             WHERE version_id=p.version_id AND item_id=${item}) LIMIT 1`))
         retireOnly.set(path.relative(viewRoot,link),object);
     }
+    // Reconstruct the exact link even when several retired episodes shared
+    // one private file. Another policy's links have a different destination.
+    const discarded=new Map<string,string[]>();
     for (const version of retired) {
-      const from=version.reusedFrom!;
-      // A discarded handoff can have a private link but no playback receipt.
-      // Reconstruct only its own destination from the committed sharing grant.
-      for (const entry of videoView(db,family,contentRoot,{item:version.item,publication:from.publication}))
-        retireOnly.set(entry.relativePath,entry.contentPath);
+      const id=version.reusedFrom!.publication;
+      const items=discarded.get(id) ?? [];
+      items.push(version.item);
+      discarded.set(id,items);
     }
+    for (const [publication,items] of discarded)
+      for (const entry of videoView(db,family,contentRoot,{items,publication}))
+        retireOnly.set(entry.relativePath,entry.contentPath);
     if (!retireOnly.size) return;
     const assertActive=()=>{
       check();

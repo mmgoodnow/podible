@@ -5,7 +5,7 @@ import { PublicationReviews } from "@podible/lifecycle/publication-reviews";
 import { InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
 import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
-import { availableVersion, bookPublicationGuard, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
+import { availableVersion, bookPublicationGuard, isBookEditionBlocked, readBookEditions, selectedRecording } from "../db/lifecycle/book-editions";
 import { NotificationOutbox } from "../notifications/outbox";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
@@ -74,7 +74,7 @@ export class BookAssets {
     return isBookEditionBlocked(this.db, manifestationId);
   }
 
-  addAsset(input: AddAssetInput): AssetRow {
+  addAsset(input: AddAssetInput, aliases?: readonly string[]): AssetRow {
     assertPositiveInt(input.bookId);
     if (input.files.length === 0) {
       throw new Error("Asset requires at least one file");
@@ -127,7 +127,7 @@ export class BookAssets {
       const asset = assetRow(row);
 
       const add = claimAssetFiles(this.db, asset.id, input.files, now);
-      versions.editContainer(manifestation, asset, { add });
+      versions.editContainer(manifestation, asset, { add }, aliases);
 
       this.updateEdition(manifestation, versions, true);
       typedRun(this.db, dbSql.updateTable("books").set({
@@ -299,6 +299,10 @@ export class BookAssets {
       typedRun(this.db, dbSql.updateTable(table).set({ acquisition_key: key }).where("id", "=", manifestation.id));
       return manifestation;
     });
+  }
+
+  selectedRecording(bookId:number, policy:string, manifestation:number) {
+    return selectedRecording(this.db,bookId,policy,manifestation);
   }
 
   editions(bookId: number) {

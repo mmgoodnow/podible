@@ -33,7 +33,7 @@ export type SequenceExtent = {
 export type Demand = {
   id: Id, actor: Id, source: Id, generation: number, item: Id
   purpose: "library" | "test", state: "wanted" | "withdrawn" | "evicted"
-  pin?: { kind: "release" | "edition", id: Id, revision?: Revision }
+  pin?: { kind: "release" | "edition" | "hold", id: Id, revision?: Revision }
     | { kind: "ordered", id: Id, releases: Some<Id> }
 }
 // An explicit import authorizes one immutable selection, independently
@@ -69,7 +69,7 @@ export type Claim = {
   owners: readonly { owner: Id, delivered: boolean, busy: boolean, pendingAfterDelivery: number }[]
 }
 export type Assignment = {
-  item: Id, owner?: Id, reason: "initial" | "upgrade", key: BatchKey
+  item: Id, owner?: Id, reason: "initial" | "upgrade" | "recovery", key: BatchKey
 }
 export type PublicationCoverage = {
   missing: readonly Id[]
@@ -141,6 +141,7 @@ export type VerifiedMember = Binding & Member & {
 export type Version = {
   id: Id, item: Id, edition: Terms, quality: Terms
   content: Playable
+  held?: true
   reusedFrom?: { item: Id, publication: Id, revision: Revision }
   status: "private" | "active" | "superseded" | "lost" | "retired"
 }
@@ -148,6 +149,7 @@ export type Version = {
 // binds that request's publication, source identities and current audience.
 export type LocalVersion = {
   subject: Id, publication: Id, revision: Revision, version: Version, blocked: boolean,
+  extents?: readonly SequenceExtent[]
   files: readonly File[], inspections: readonly Inspection[]
 }
 export type Publication = {
@@ -259,7 +261,7 @@ export type Action =
   | { kind: "observe-transfer" | "stop-transfer" | "remove-registration", transfer: Id }
   | { kind: "inspect", release: Id, expected?: FileKey, transfer?: Id }
   | { kind: "publish" | "check-publication", version: Id, destination: Id, bindings: Some<Binding>,
-      handoff?: { items: Some<Id>, remainingItems: readonly Id[], releasedItems?: Some<Id> } }
+      handoff?: { items: Some<Id>, sharedItems?: Some<Id>, remainingItems: readonly Id[], releasedItems?: Some<Id> } }
   | { kind: "hide", version: Id, destination: Id, bindings: Some<Binding> }
   | { kind: "notify", notice: Notice }
   | { kind: "measure", device: Id }
@@ -349,7 +351,7 @@ export type Event =
 export type Reason =
   | "satisfied" | "joined" | "reserved"
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"
-  | "repair" | "repaired"
+  | "repair" | "repaired" | "recovery"
   | "awaiting-evidence" | "ambiguous" | "conflict" | "excluded" | "gap" | "open-end"
   | "best-effort" | "new-parts" | "complete-cover" | "reuse-mismatch" | "oversize" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
   | "stale" | "unavailable" | "uncertain-effect" | "deadline" | "no-progress"

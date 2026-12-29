@@ -20,6 +20,16 @@ export function performancePolicy(edition:AudioEdition, {language,narrator}:Perf
   const digest = createHash("sha256").update(JSON.stringify([language,narrator?.normalize().toLowerCase()])).digest("hex");
   return edition+":"+digest;
 }
+// A replacement can inherit a bookmark only when its recording is identifiable.
+// Uncredited imports keep a bookmark local to their own manifestation.
+const credits = z.array(z.tuple([z.string(), z.string()]));
+export function recordingKey(edition: unknown): string | undefined {
+  const parsed = credits.safeParse(edition);
+  if (!parsed.success || !parsed.data.some(([field, value]) =>
+    (field === "narrator" && value.trim()) || (field === "performance" && value === "dramatized"))) return;
+  return createHash("sha256").update(JSON.stringify(parsed.data.sort())).digest("hex");
+}
+
 export function matchesPerformance(title:string, requested:PerformanceConstraints) {
   if (requested.language && inferLanguageFromReleaseTitles([title]) !== requested.language) return false;
   if (!requested.narrator) return true;

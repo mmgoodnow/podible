@@ -110,6 +110,7 @@ export const downloadViewSchema = z.object({
 });
 
 const libraryPlaybackAudioSchema = z.object({
+  recordingKey: z.string().optional(),
   manifestationId: positiveIntSchema,
   label: z.string().nullable(),
   editionNote: z.string().nullable(),

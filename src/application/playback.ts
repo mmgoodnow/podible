@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import { recordingKey } from "@podible/books/performance";
 import type { AssetRow, ManifestationRow } from "../app-types";
 import { streamExtension } from "../library/stream-extension";
 
 type Edition = { manifestation: ManifestationRow; containers: AssetRow[] };
 export type PlaybackReads = {
+  recording?(id: number): unknown;
   assets: { editions(id: number): { audio: Edition | null; options: Edition[]; ebookAsset: AssetRow | null } };
   chapters: { transcript(id: number): { status: string; transcript_path: string | null } | null };
 };
@@ -25,8 +27,10 @@ export function buildLibraryPlayback(reads: PlaybackReads, origin: string, bookI
     if (candidate.manifestation.kind !== "audio" || candidate.containers.length === 0) return null;
     const primaryAudio = candidate.containers[0];
     const transcript = reads.chapters.transcript(candidate.manifestation.id);
+    const key = recordingKey(reads.recording?.(candidate.manifestation.id));
     return {
       manifestationId: candidate.manifestation.id,
+      ...(key && { recordingKey: key }),
       label: candidate.manifestation.label,
       editionNote: candidate.manifestation.edition_note,
       streamUrl: `${origin}/stream/m/${candidate.manifestation.id}.${streamExtension(primaryAudio)}`,

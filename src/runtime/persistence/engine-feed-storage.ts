@@ -3,7 +3,7 @@ import { sql, typedAll } from "@podible/database";
 import { libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { reservationManifest } from "@podible/lifecycle/store";
 import { scopes } from "./engine-feed-targets";
-import { consumeAssignments, publicationHandoff, type Commit } from "@podible/lifecycle/engine-journal";
+import { consumeAssignments, publicationHandoff, stagedShares, type Commit } from "@podible/lifecycle/engine-journal";
 import { admit } from "../../db/lifecycle/admission";
 
 export type Registry = Parameters<typeof admit>[2];
@@ -59,7 +59,7 @@ export function openOwners(db: Database, items: readonly string[], sourceJobId: 
 // Translate the engine's exact changes into existing storage keys. Never
 // broaden a reservation by merging new work with an existing grant.
 type Match = { item: string; request: number|null };
-type Command = { request: number; reason: "initial" | "upgrade"; owner?: string; items: string[] };
+type Command = { request: number; reason: "initial" | "upgrade" | "recovery"; owner?: string; items: string[] };
 export function projectAssignments(db: Database, registry: Registry, media: LibraryFormat, target: number,
   matches: readonly Match[], commit: Commit) {
   const changes = consumeAssignments(db, commit);
@@ -87,20 +87,32 @@ export function projectContinuation(db: Database, registry: Registry, acquisitio
   if (!db.inTransaction) throw Error("Unfenced continuation");
   const rows = typedAll(db, sql<{item: string; format: string; work: string; target: number}>`
     WITH authorized AS MATERIALIZED (
-      SELECT a.id,${sql.raw(publicationHandoff)} AS handoff FROM lifecycle_acquisitions a
+      SELECT a.id,a.reservation_manifest,g.continuation,
+        CASE WHEN g.handoff IS NULL THEN json_object('items',json(a.reservation_manifest),'remainingItems',json_array())
+          ELSE ${sql.raw(publicationHandoff)} END AS handoff
+      FROM lifecycle_acquisitions a JOIN lifecycle_publish_grants g ON g.acquisition_id=a.id
       WHERE a.id=${acquisitionId} AND a.status='finished' AND a.authority='request'
         AND a.required_request_id IS NULL AND a.reservation_manifest=${sql.raw(reservationManifest)}
     )
     SELECT i.id AS item, i.format, i.work_id AS work, CAST(substr(i.id,instr(i.id,':')+1) AS INTEGER) AS target
-    FROM authorized a JOIN lifecycle_publish_grants g ON g.acquisition_id=a.id
-    JOIN json_each(g.continuation) part
+    FROM authorized a JOIN json_each(a.continuation) part
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.item_id=part.value AND m.reserved=1
     JOIN lifecycle_items i ON i.id=m.item_id
-    WHERE (a.handoff -> '$.remainingItems')=g.continuation
-      AND (a.handoff -> '$.items')=(
-        SELECT json_group_array(p.item_id ORDER BY p.item_id)
+    -- An earlier handoff stays immutable. A local item can lose its source
+    -- while another verifies. Only a committed retirement can narrow it.
+    WHERE a.handoff IS NOT NULL AND json_type(a.continuation)='array'
+      AND NOT EXISTS (SELECT value FROM json_each(a.handoff,'$.remainingItems')
+        EXCEPT SELECT value FROM json_each(a.continuation))
+      AND NOT EXISTS (SELECT value FROM json_each(a.continuation)
+        EXCEPT SELECT value FROM json_each(a.handoff,'$.remainingItems')
+        EXCEPT SELECT item FROM (${stagedShares(acquisitionId,true)}))
+      AND a.reservation_manifest=(SELECT json_group_array(value ORDER BY value) FROM (
+        SELECT p.item_id AS value
         FROM lifecycle_publications p JOIN lifecycle_playback_records r USING(version_id,item_id,publisher_id)
-        WHERE p.publisher_id=a.id AND p.status='active')
+        WHERE p.publisher_id=a.id AND p.status='active'
+        UNION ALL SELECT value FROM json_each(a.continuation)
+        UNION ALL SELECT value FROM json_each(a.handoff,'$.releasedItems')
+      ))
     ORDER BY i.id`);
   const media = libraryFormats.find(format => format === rows[0]?.format);
   const target = rows[0]?.target;
@@ -121,7 +133,7 @@ export function projectContinuation(db: Database, registry: Registry, acquisitio
 }
 
 function reserveItems(db: Database, registry: Registry, media: LibraryFormat, target: number,
-  commands: readonly (Omit<Command,"reason">&{reason: Command["reason"]|"recovery"})[]) {
+  commands: readonly Command[]) {
   if (!db.inTransaction) throw Error("Unfenced item reservation");
   return commands.flatMap(({request, reason, owner, items}) => {
     const signal = owner === undefined ? undefined : true;

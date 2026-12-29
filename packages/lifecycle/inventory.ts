@@ -30,10 +30,26 @@ export const choiceSlots = `
         SELECT 1 FROM lifecycle_release_sources input WHERE input.release_id=p.release_id OR input.acquisition_id=j.acquisition_id) THEN p.release_id
       WHEN s.release_id IS NOT NULL THEN ${contributionOffer} END`;
 
-// A contributor proves exactly the items supplied by its own files. The
-// coordinating writer accounts for the entire version, including shared files.
-const suppliedItems = `(SELECT json_group_array(DISTINCT s.item_id ORDER BY s.item_id)
-  FROM lifecycle_file_sources s WHERE s.version_id=v.id AND (a.id=v.acquisition_id OR s.acquisition_id=a.id))`;
+// A policy alias can share provenance only with a reserved file from
+// the same work and format, in the same position and from the same origin.
+const reservedFile = `
+  SELECT 1 FROM lifecycle_acquisition_items m
+  JOIN lifecycle_items stored ON stored.id=m.item_id
+  JOIN lifecycle_items granted ON granted.work_id=stored.work_id AND granted.format=stored.format
+  JOIN lifecycle_acquisition_items g ON g.acquisition_id=m.acquisition_id
+    AND g.item_id=granted.id AND g.reserved=1
+  JOIN lifecycle_file_sources copy ON copy.version_id=f.version_id AND copy.item_id=g.item_id
+    AND copy.file_id=f.file_id AND copy.acquisition_id=f.acquisition_id AND copy.part=f.part
+  JOIN lifecycle_version_files src ON src.version_id=f.version_id AND src.item_id=f.item_id AND src.file_id=f.file_id
+  JOIN lifecycle_version_files dst ON dst.version_id=src.version_id AND dst.item_id=g.item_id
+    AND dst.file_id=src.file_id AND dst.sequence=src.sequence
+  WHERE m.acquisition_id=a.id AND m.item_id=f.item_id`;
+
+// An evidence-only policy alias never enlarges the writer's reservation.
+// Count every other file, including a damaged or unrecognized alias.
+const suppliedItems = `(SELECT json_group_array(DISTINCT f.item_id ORDER BY f.item_id)
+  FROM lifecycle_file_sources f WHERE f.version_id=v.id AND (a.id=v.acquisition_id OR f.acquisition_id=a.id)
+    AND NOT EXISTS (${reservedFile} AND m.reserved=0 AND stored.policy_key<>granted.policy_key))`;
 
 export const reservedOrigins = `
   SELECT o.version_id,o.acquisition_id FROM lifecycle_version_origins o
@@ -74,19 +90,7 @@ const completeChoice = `
         AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources f
           WHERE f.version_id=v.id AND f.acquisition_id=o.acquisition_id AND f.part=o.part
             AND NOT EXISTS (
-              -- Only exact policy aliases of a reserved file can share its
-              -- provenance. Evidence membership alone grants no authority.
-              SELECT 1 FROM lifecycle_acquisition_items m
-              JOIN lifecycle_items stored ON stored.id=m.item_id
-              JOIN lifecycle_items granted ON granted.work_id=stored.work_id AND granted.format=stored.format
-              JOIN lifecycle_acquisition_items g ON g.acquisition_id=m.acquisition_id
-                AND g.item_id=granted.id AND g.reserved=1
-              JOIN lifecycle_file_sources copy ON copy.version_id=f.version_id AND copy.item_id=g.item_id
-                AND copy.file_id=f.file_id AND copy.acquisition_id=f.acquisition_id AND copy.part=f.part
-              JOIN lifecycle_version_files src ON src.version_id=f.version_id AND src.item_id=f.item_id AND src.file_id=f.file_id
-              JOIN lifecycle_version_files dst ON dst.version_id=src.version_id AND dst.item_id=g.item_id
-                AND dst.file_id=src.file_id AND dst.sequence=src.sequence
-              WHERE m.acquisition_id=a.id AND m.item_id=f.item_id))
+              ${reservedFile}))
       END
   ) ELSE (
     SELECT count(DISTINCT p.position) FROM (${choiceSlots}) p

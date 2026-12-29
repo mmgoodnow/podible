@@ -15,6 +15,8 @@ import { videoProviders } from "../fixtures/video-providers";
 import { preferredAudioManifestationsForBooks } from "../../src/library/media";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
+import { exercise, originalParts, replacement } from "../architecture/lifecycle-book-upgrade";
+import { listeningKey, resumeAt, savePosition } from "../../web/src/listening";
 
 function stateOf(f:ReturnType<typeof threeVolumes>, source:string) {
   return restore(source,journal(f.db,source).read()).state;
@@ -213,3 +215,40 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     [version,origins()[1]![1]!]).changes).toBe(1);
   expect(origins()).toEqual([]);
 });
+
+
+test("the reader resumes the same performance after a verified multipart replacement and restart", () =>
+  exercise("multipart-resume", async ({app, id, poll, unchanged, baseline}, f) => {
+    const positions = new Map<string,string>();
+    const storage = {
+      getItem: (key:string) => positions.get(key) ?? null,
+      setItem: (key:string, value:string) => { positions.set(key,value); },
+    };
+    const audio = async () => (await app.rpc("library.get",{bookId:id})).book.playback.audio;
+    const old = await audio();
+    expect(old.recordingKey).toBeString();
+    const key = listeningKey(f.user.id,id,old);
+    savePosition(key,42.5,storage);
+    expect(await app.stream(old.streamUrl,"before-resume",[42.5],"mp3")).toEqual([4]);
+    await poll(replacement,"crash-before-extension");
+    await unchanged();
+    expect(listeningKey(f.user.id,id,await audio())).toBe(key);
+    await app.run();
+    const current = await audio();
+    expect(current.streamUrl).not.toBe(old.streamUrl);
+    expect(current.manifestationId).not.toBe(old.manifestationId);
+    const restored = listeningKey(f.user.id,id,current);
+    expect(restored).toBe(key);
+    const position = resumeAt(restored,current.durationMs / 1000,storage);
+    expect(position).toBe(42.5);
+    expect(await app.stream(current.streamUrl,"after-resume",[position])).toEqual([2]);
+    expect(app.count("accepted")).toBe(baseline.accepted+2);
+    expect(app.notices()).toBe(baseline.notices);
+    expect(resumeAt(listeningKey(f.user.id+1,id,current),60,storage)).toBe(0);
+    expect(resumeAt(listeningKey(f.user.id,id,{manifestationId:current.manifestationId+1}),60,storage)).toBe(0);
+    // At the old end a completed book starts over. If another part appears,
+    // the same saved position resumes at the beginning of that new part.
+    savePosition(key,60,storage);
+    expect(resumeAt(key,60,storage)).toBe(0);
+    expect(resumeAt(key,90,storage)).toBe(60);
+  }, {original:originalParts}),45_000);
