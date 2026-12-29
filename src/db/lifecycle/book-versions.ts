@@ -58,7 +58,7 @@ export class BookVersions {
     this.store.spliceFiles(version,item,position,"remove" in change ? change.remove : [],
       "add" in change ? change.add.map(id => source
         ? {id,sourceId:source.acquisition_id,part:source.part} : {id,sourceId:null}) : []);
-    bindBookSources(this.db, { version });
+    bindBookSources(this.db, { version, added: "add" in change ? change.add : [] });
   }
 
   remove(edition: ManifestationRow) {

@@ -210,13 +210,33 @@ test("verified upgrades preserve the incumbent through both proofs and send no n
   expect(ready.notices).toBeEmpty();
 });
 
+test("a fixed release cannot trigger fallback search while an unpinned neighbor still can", () => {
+  const setup = initial();
+  setup.demands = setup.demands.map(d => ({...d, pin:{kind:"release",id:"absent"}}));
+  const unavailable = next(setup,{kind:"requested",demand:setup.demands[0]});
+  expect(unavailable.wakes).toEqual([]);
+  const late = next(unavailable,{kind:"batch",input:{key:batch,listings:[listings[0],listings[1]]}}, "read-listings");
+  const rejected = reply(late,{kind:"listings-read",value:reading});
+  expect(rejected.attempts).toEqual([]);
+  expect(rejected.wakes).toEqual([]);
+
+  const mixed = initial();
+  mixed.demands = [setup.demands[0],mixed.demands[1]];
+  const searched = next(mixed,{kind:"requested",demand:mixed.demands[0]},"search");
+  expect(searched.intents.at(-1)?.action).toMatchObject({items:["two"]});
+  const retry = reply(searched,{kind:"discovery",search:{...search,items:["two"],status:"empty"},batches:[]});
+  const wake = retry.wakes[0]!;
+  expect(next(retry,{kind:"due",wake},"search",wake.at).intents.at(-1)?.action).toMatchObject({items:["two"]});
+});
+
 test("all simultaneous pins constrain selection, including a late pin before activation", () => {
   const setup = withIncumbents();
   setup.demands = setup.demands.flatMap(d => [
     {...d, pin:{kind:"release" as const,id:"A"}},
     {...d, id:d.id+"other",actor:"other",pin:{kind:"release" as const,id:"B"}},
   ]);
-  const stopped = reply(found(setup),{kind:"listings-read",value:reading});
+  const requested = next(setup, {kind:"batch",input:{key:batch,listings:[listings[0],listings[1]]}}, "read-listings");
+  const stopped = reply(requested,{kind:"listings-read",value:reading});
   expect(stopped.attempts).toEqual([]);
   expect(stopped.versions).toEqual(setup.versions);
 

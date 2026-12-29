@@ -187,10 +187,16 @@ export class AttemptStore {
     return typedAll(this.db, sql<{id:string}>`
       SELECT id FROM lifecycle_acquisitions WHERE required_request_id=${request} AND status='open'
       UNION
-      SELECT a.id FROM lifecycle_request_items r
-      JOIN lifecycle_acquisition_items m ON m.item_id=r.item_id AND m.reserved=1
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
-      WHERE r.id=${request}
+      SELECT a.id FROM lifecycle_acquisitions a
+      WHERE a.status='open' AND a.required_request_id IS NULL
+        -- Check both sides of the seal. A lost or substituted member must
+        -- still reach reservation() so the withdrawal rolls back.
+        AND EXISTS (
+          SELECT 1 FROM lifecycle_request_items r WHERE r.id=${request}
+            AND (r.item_id IN (SELECT value FROM json_each(a.reservation_manifest))
+              OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items m
+                WHERE m.acquisition_id=a.id AND m.reserved=1 AND m.item_id=r.item_id))
+        )
         AND NOT EXISTS (
           SELECT 1 FROM lifecycle_contributions c JOIN operation_receipts writer ON writer.id=c.job_id
           WHERE c.acquisition_id=a.id AND c.release_id=a.id AND c.purpose<>'history' AND writer.acquisition_id<>a.id

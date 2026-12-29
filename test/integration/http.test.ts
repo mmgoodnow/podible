@@ -165,6 +165,10 @@ describe("podible http", () => {
         if (!await tick()) break;
       }
       expect(torznab.searches).toEqual([]);
+      const history = repo.db.query("SELECT event,decision,facts FROM lifecycle_engine_events WHERE acquisition_id=?")
+        .values(result.result.acquisitionId);
+      expect(history.length).toBeGreaterThan(0);
+      expect(JSON.stringify(history)).not.toContain(torznab.baseUrl);
       expect(bookTorrentClient.adds).toEqual([hash]);
       const release = repo.bookReleases.byInfoHash(hash)!;
       expect(release).toMatchObject({ book_id: book.id, info_hash: hash, provider: params.provider, url: "" });

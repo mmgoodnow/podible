@@ -115,6 +115,7 @@ function permitsChoice(s: Slice, release: Id, claim: Description) {
   return s.demands.every(({state, item, pin}) => {
     if (state !== "wanted" || item !== claim.item || !pin) return true;
     if (pin.kind === "release") return pin.id === release;
+    if (pin.kind === "ordered") return pin.releases.includes(release);
     const editions = claim.edition.filter(([key]) => key === "edition");
     return editions.length === 1 && editions[0]![1] === pin.id;
   });
@@ -495,6 +496,15 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       const base = { kind: "parts" as const, group: c.group, parts: [parts[0], ...parts.slice(1)] as const };
       content = seq.end.kind === "stated" ? { ...base, end: seq.end, availability: "complete" } :
         { ...base, end: seq.end, availability: "best-effort" };
+    }
+    // An explicit list authorizes exactly those contributors in playback
+    // order. A gap-free prefix or an unselected incumbent is insufficient.
+    const ordered = s.demands.filter(d => d.item === item && d.state === "wanted" && d.pin?.kind === "ordered");
+    if (ordered.length) {
+      const members = content.kind === "whole" ? content.content : content.parts.flatMap(p => p.content);
+      const sources = members.map(m => m.reading.input.release).filter((id,i,all) => !i || id !== all[i-1]);
+      if (ordered.some(({pin}) => pin?.kind !== "ordered" || pin.releases.length !== sources.length ||
+          pin.releases.some((id,i) => id !== sources[i]))) continue;
     }
     const id = content.kind === "whole" ?
       ["version", item, content.content[0].inspection, entry.id].map(encodeURIComponent).join(":") :

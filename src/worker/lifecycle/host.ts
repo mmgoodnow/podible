@@ -3,9 +3,10 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
 import { awaitingRegistration } from "@podible/lifecycle/engine-decision";
 import type { journal } from "@podible/lifecycle/engine-journal";
+import type { ReleaseOffer } from "../../media/release-offer";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
-import { execute, feedObservation, requireValue } from "./effects";
+import { execute, feedObservation, requireValue, selectedObservation } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
 import type { Action, Defect, Demand, Event, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers, type SearchHold } from "./providers";
@@ -15,6 +16,7 @@ import type { Restoration, SequenceExtent } from "@podible/engine/values/engine"
 import { requestChange, restore, some, type FeedOffer, type Session, type Setup } from "./session";
 
 export type Media = {
+  selected?: readonly ReleaseOffer[];
   format: string;
   catalog: Catalog;
   profile?: Profile;
@@ -25,6 +27,7 @@ export type Media = {
   active: Version[];
   restored?: readonly Restoration[];
   withdrawn?: Demand[];
+  released?: Demand[];
   files?: File[];
   inspections?: Inspection[];
   extents?: SequenceExtent[];
@@ -86,7 +89,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     readers?: readonly Registration[];
     store:ReturnType<typeof journal>;
     media:Media;
-    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn">;
+    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn"|"released">;
     blocked(key:string, infoHash:string|null):boolean;
   }):Promise<Execution> {
   const defects=media.defects ?? [];
@@ -105,26 +108,28 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   // external write. Notification delivery is separately fenced by its recipient.
   const settling=prior?.last && awaitingRegistration(prior.last);
   const completed=prior?.state.acquisitions.some(a=>a.phase==="satisfied");
-  const audience=!withdrawn && !settling && !completed && prior && requestChange(prior,media.demands);
+  const observed = [...media.demands,...(media.released ?? [])];
+  const audience=!withdrawn && !settling && !completed && prior && requestChange(prior,observed);
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
     const {registrationFor}=await import("./readers");
     const registration=registrationFor(media.format,readers);
     const { readerVersion, schema, fields, source }=registration;
-    const {catalog,demands,active,files,inspections,extents}=media;
-    initial={catalog,demands,active,files,inspections,extents,defects,source,fields,reader:readerVersion,schema,
+    const {catalog,active,files,inspections,extents}=media;
+    initial={catalog,demands:observed,active,files,inspections,extents,defects,source,fields,reader:readerVersion,schema,
       policy:defaultPolicy(catalog,registration,media.profile)};
   }
   const io=providers(settings,initial.source ?? media.format);
   if (!saved.length) {
     // An unsolicited listing already supplies the evidence an acquisition would
     // otherwise search for. Save it with the original grant, before reading it.
-    const delivery=pending();
-    const incoming=media.restored ? [] : (delivery.length ? delivery : retained(initial)).slice(0,initial.policy.maxBatch);
-    const batch=incoming.length ? await feedObservation(incoming,initial,undefined,{
-      io,blocked,minimumFree,check:turn.check,
-    }) : undefined;
+    const boundary={io,blocked,minimumFree,check:turn.check};
+    const delivery=media.restored || media.selected ? [] : pending();
+    const incoming=media.restored || media.selected ? [] :
+      (delivery.length ? delivery : retained(initial)).slice(0,initial.policy.maxBatch);
+    const batch=media.selected ? await selectedObservation(media.selected,initial,boundary) :
+      incoming.length ? await feedObservation(incoming,initial,undefined,boundary) : undefined;
     turn.transaction(()=>{
       turn.check();
       if (batch) {
@@ -149,11 +154,15 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     if (pending?.kind==="notify" || (!session.last && event.kind==="receipt" &&
         event.receipt.result.kind==="delivered")) return;
     const latest=current();
-    const expected=audience && session.turn===prior?.turn ? audience.demands : state.demands.filter(d=>d.state==="wanted");
+    const expected=(audience && session.turn===prior?.turn ? audience : state).demands.filter(d=>d.state==="wanted");
+    if (!withdrawn && !sameGrant(expected,latest.demands)) {
+      const changed=latest.demands.some(d=>expected.some(old=>old.id===d.id &&
+        JSON.stringify(old.pin)!==JSON.stringify(d.pin)));
+      throw Error(changed ? "Request changed before effect: selection changed" : "Request changed before effect");
+    }
     if (latest.catalog.revision!==setup.catalog.revision ||
         JSON.stringify(latest.withdrawn)!==JSON.stringify(withdrawn) ||
         (event.kind==="requested" && JSON.stringify(latest.restored)!==JSON.stringify(event.restored)) ||
-        (!withdrawn && !sameGrant(expected,latest.demands)) ||
         JSON.stringify(latest.defects ?? [])!==JSON.stringify(defects))
       throw Error("Request changed before effect");
     // Reading a listing or inspecting an existing registration does not
@@ -234,7 +243,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         if (latest.withdrawn) event={...event,withdrawn:latest.withdrawn};
         else if (event.receipt.result.kind==="transfer") {
           const maximumBytes=media.maximumBytes?.();
-          event={...event,registration:{demands:latest.demands,catalog:latest.catalog.revision,
+          event={...event,registration:{demands:[...latest.demands,...(latest.released ?? [])],catalog:latest.catalog.revision,
             ...(maximumBytes!=null && {maximumBytes})}};
         }
       }
@@ -243,7 +252,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     async observe(action) {
       if (withdrawn && action.kind!=="reconcile") throw Error("Only registration reconciliation is allowed");
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
-      const boundary={io,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
+      const boundary={io,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
         publish:media.publish,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },

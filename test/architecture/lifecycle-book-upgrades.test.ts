@@ -93,6 +93,15 @@ test("A newly confirmed defect in an earlier part blocks a replacement", () =>
     expect(f.repo.releaseHealth.evidence(sources[1]!)).toBeNull();
   }, /Source is a confirmed defective release/), 45_000);
 
+test("Missing custody of one verified part blocks the entire audiobook replacement", () =>
+  interrupted("missing-custody", async (f, _id, _files, writer) => {
+    const hash = sourceRow(f.root,replacement[1]!).infoHash!;
+    const removed = f.db.run(`DELETE FROM lifecycle_transfer_custody WHERE transfer_id IN (
+      SELECT p.transfer_id FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id
+      WHERE p.acquisition_id=? AND t.native_id=?)`,[writer,hash]);
+    expect(removed.changes).toBe(1);
+  }, /Transfer custody changed/), 45_000);
+
 test("A truncated file cannot activate an audiobook replacement", () =>
   interrupted("truncated", async (_f, _id, files) => {
     await truncate(files[0]!, 1);

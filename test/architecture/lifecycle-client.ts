@@ -212,13 +212,14 @@ export function external(root:string, mode:string, connect?:(client:ReturnType<t
         const optimistic=seedOnly && layout.length>0 && layout.every(file=>lstatSync(file).isSymbolicLink());
         const registrationDigest=createHash("sha256").update(JSON.stringify([ref,location,process.pid])).digest("hex");
         writeFileSync(join(root,infoHash+".json"),JSON.stringify({ref,location,registrationDigest,
+          ...(mode==="crash-paused-add" && {paused:true}),
           ...(seedOnly && {seedOnly,layout,optimistic})}),{flag:"wx"});
         record(root,"accepted",infoHash);
         if(optimistic) {
           record(root,"linked-add",infoHash);
           if(mode==="crash-linked-add")process.kill(process.pid,"SIGKILL");
         }
-        if(mode==="crash" || (mode==="crash-four" && files.some(f=>f.path.includes("Part 4."))))
+        if(mode==="crash" || mode==="crash-paused-add" || (mode==="crash-four" && files.some(f=>f.path.includes("Part 4."))))
           process.kill(process.pid,"SIGKILL");
         return ref;
       },
@@ -228,6 +229,8 @@ export function external(root:string, mode:string, connect?:(client:ReturnType<t
         record(root,"inspect-client",ref.nativeId);
         const {size}=inspectMetainfo(releases.get(ref.nativeId)!.meta);
         const row=JSON.parse(readFileSync(entry,"utf8"));
+        if(row.paused && !row.started) return {...row,state:"inactive",complete:false,bytesDone:0,
+          sizeBytes:size,downloadBytesPerSecond:0,message:null,observedAt:new Date().toISOString()};
         if(row.optimistic) {
           return {ref,location:row.location,seedOnly:true,registrationDigest:row.registrationDigest,
             state:row.started?"seeding":"inactive",verifiedBytes:0,uncheckedBytes:size,downloadedEver:0,
@@ -295,7 +298,13 @@ export function external(root:string, mode:string, connect?:(client:ReturnType<t
         await rename(path,path+".retired");
         record(root,"client-removed",ref.nativeId);
       },
-      async resume() {throw Error("Unexpected resume")}
+      async resume(ref) {
+        const entry=join(root,ref.nativeId+".json");
+        const row=JSON.parse(readFileSync(entry,"utf8"));
+        if(!row.paused || row.started || row.seedOnly) throw Error("Unexpected resume");
+        writeFileSync(entry,JSON.stringify({...row,started:true}));
+        record(root,"client-start",ref.nativeId);
+      }
     };
     const connection = client as ReturnType<typeof managed.managedClient>;
     return connect ? connect(connection) : connection;

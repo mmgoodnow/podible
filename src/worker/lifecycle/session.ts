@@ -1,4 +1,4 @@
-import { sameGrant } from "@podible/engine/demand";
+import { canRefreshDemand, sameGrant } from "@podible/engine/demand";
 import { apply } from "@podible/engine/step";
 import type { Admission, Decision, Defect, Demand, Event, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
@@ -25,12 +25,13 @@ export type Discovery = {
 // follow an equivalent new audience with exactly the same scope and pins.
 export function requestChange(session: Pick<Session,"state"|"last">, demands: Demand[]) {
   const previous = session.state.demands.filter(d=>d.state==="wanted");
-  if (previous.length===demands.length && sameGrant(previous,demands) &&
-      previous.every(d=>demands.some(current=>current.id===d.id))) return;
-  const publishing=session.last && awaitingPublication(session.last);
-  if (!session.last || (!publishing && !awaitingStart(session.last) && (awaitingEffect(session.last) || !session.state.wakes.length)) ||
-      !sameGrant(previous,demands,!publishing))
-    throw Error("Request changed before effect");
+  const wanted = demands.filter(d=>d.state==="wanted");
+  if (previous.length===wanted.length && sameGrant(previous,wanted) &&
+      previous.every(d=>wanted.some(current=>current.id===d.id))) return;
+  const {last,state}=session;
+  const boundary = !last ? undefined : awaitingPublication(last) ? "publication" :
+    awaitingStart(last) ? "start" : !awaitingEffect(last) ? "parked" : undefined;
+  if (!boundary || !canRefreshDemand(state,demands,boundary)) throw Error("Request changed before effect");
   return { demands };
 }
 

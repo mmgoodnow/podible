@@ -1,7 +1,7 @@
 import { videoClock } from "../fixtures/video-providers";
 import { accepts } from "@podible/engine/values/preference";
 import { forJobCreation, forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
@@ -79,6 +79,61 @@ test("a choice changed during metadata retrieval cannot start the previously rev
     await expect(operationDispatcher(s.context)()).rejects.toThrow("selection changed");
     expect(fixture.stats.snatches).toBe(0);
     expect(JSON.parse(repo.movies.acquisition(row.id)!.decision_json!).manualOffer.key).toBe(next.key);
+  } finally {await s.close();}
+});
+
+test("a changed manual torrent cannot authorize an alternative on retry",async()=>{
+  const s=await movieLibrary();
+  try {
+    using ports = s.providers();
+    using clock = videoClock(s.db);
+    const {repo,fixture,request:{targetId}}=s;
+    const selected=fixture.addOffer("manual",1280);
+    const other=fixture.addOffer("other",1920);
+    queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial",selected);
+    const fetch=fixture.services.fetchMetainfo;
+    const fetched:string[]=[];
+    fixture.services.fetchMetainfo=async (offer,...args)=>{
+      fetched.push(offer.key);
+      return fetch(other,...args);
+    };
+    const tick=operationDispatcher(s.context);
+    await expect(tick()).rejects.toThrow("Acquisition unresolved");
+    clock.advance();
+    await expect(tick()).rejects.toThrow("Acquisition unresolved");
+    expect(fetched).toEqual([selected.key]);
+    expect(fixture.stats.searches).toBe(0);
+    expect(fixture.stats.snatches).toBe(0);
+    expect(repo.movies.downloads(targetId)).toEqual([]);
+  } finally {await s.close();}
+});
+
+test("an accepted manual transfer is reconciled but never started after its selection changes",async()=>{
+  const s=await movieLibrary();
+  try {
+    using ports = s.providers();
+    using clock = videoClock(s.db);
+    const {repo,fixture,request:{targetId}}=s;
+    const selected=fixture.addOffer("manual",1280);
+    const other=fixture.addOffer("other",1920);
+    const row=queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial",selected).acquisition;
+    const client=fixture.services.client;
+    const add=client.ensureAdded.bind(client);
+    using resume=spyOn(client,"resume");
+    using submit=spyOn(client,"ensureAdded").mockImplementation(async input=>{
+      const result=await add(input);
+      repo.movies.decision(row.id,{manualOffer:{...other,key:selected.key}});
+      return result;
+    });
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("selection changed");
+    expect(fixture.stats.snatches).toBe(1);
+    clock.advance();
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("Acquisition unresolved: stale");
+    expect(repo.movies.downloads(targetId,row.id).map(d=>d.native_id)).toEqual([selected.infoHash!]);
+    expect(fixture.stats.searches).toBe(0);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(resume).not.toHaveBeenCalled();
+    expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
   } finally {await s.close();}
 });
 

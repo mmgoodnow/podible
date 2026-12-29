@@ -18,6 +18,7 @@ import { downloadDirectory } from "../../media/storage-paths";
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
 type Boundary = {
+  selected?: readonly ReleaseOffer[];
   withdrawn?: boolean;
   readers?: readonly Registration[];
   maximumBytes?():number|undefined;
@@ -95,6 +96,16 @@ async function observeListings(rows: readonly { offer:ReleaseOffer; origin:Origi
   return {input,facts};
 }
 
+// Retain only the facts required to read and reconcile a fixed choice.
+// Transport URLs and provider attributes stay in the private selection store.
+export async function selectedObservation(offers: readonly ReleaseOffer[], setup: Setup, boundary: DiscoveryBoundary) {
+  if (!offers.length || offers.length > setup.policy.maxBatch) throw Error("Invalid selection size");
+  const rows = offers.map(offer => ({offer, origin:{via:"manual" as const, source:offer.provider}}));
+  const {input,facts} = await observeListings(rows, setup, undefined, boundary, "manual:" + digest(offers.map(o => o.key)));
+  facts.offers = facts.offers.map(o => ({...o, url:"", attributes:{}}));
+  return {event:{kind:"batch" as const,input},facts};
+}
+
 export async function feedObservation(offers: readonly FeedOffer[], setup: Setup, prior: Discovery | undefined,
   boundary: DiscoveryBoundary):Promise<{event:Extract<Event,{kind:"batch"}>;facts:Discovery}> {
   if (!offers.length || offers.length>setup.policy.maxBatch) throw Error("Invalid feed batch size");
@@ -160,7 +171,9 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         title:source.title,neighbors,files:some(files)})}};
     }
     case "get-file-list": {
-      const o=offer(action.release);
+      const saved=offer(action.release);
+      const selected=boundary.selected && requireValue(boundary.selected.find(o => o.key===saved.key));
+      const o=selected ? {...retainedRelease(saved,selected), attributes:selected.attributes} : saved;
       const source=listing(o.key);
       if (source.revision!==action.revision) throw Error("Stale listing");
       const current=o.inboxId !== undefined && boundary.currentFeed ?

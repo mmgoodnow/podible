@@ -4,6 +4,7 @@ import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
+import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { selectionPin } from "../../src/runtime/persistence/engine-request";
 import { BookAssets } from "../../src/library/book-assets";
 import type { TorznabResult } from "../../src/media/indexer-gateway";
@@ -24,14 +25,20 @@ test.each(["part","media","primary media","URL","hash","size","inbox","alternati
   repo.assets.addAsset({bookId, manifestationId:current.id, kind:"single", mime:"application/pdf",
     totalSize:10, files:[{path:"current.pdf",start:0,end:9,size:10,durationMs:0}]});
   using allocate = spyOn(BookAssets.prototype,"ensureManifestation");
+  const second = result("second");
+  const releases = [releaseOfferFromResult(primary).key, releaseOfferFromResult(second).key] as const;
   const { acquisitionId } = queueBookSelection(forQueueBookSelection(repo), {
-    bookId: book.id, mediaType: "ebook", parts: [primary, result("second")],
+    bookId: book.id, mediaType: "ebook", parts: [primary, second],
   });
   const { id } = db.query<{id:string}, [string]>(
     "SELECT decision_json->>'$.fixedSelection' AS id FROM lifecycle_acquisitions WHERE id=?").get(acquisitionId)!;
   const plan = readBookSelection(repo, id, bookId, "ebook");
   expect(plan.selection.parts.map(p => p.guid)).toEqual(["primary","second"]);
-  expect(selectionPin(db, item)).toEqual({pin:{kind:"edition", id:"book:" + current.id}});
+  // The new grant binds the ordered releases. Playback still belongs to
+  // the prior edition until the selected files are verified and published.
+  expect(selectionPin(db, item)).toEqual({pin:{kind:"ordered", id, releases}});
+  const playing = () => repo.assets.editions(bookId).ebook?.manifestation.id;
+  expect(playing()).toBe(current.id);
   // A saved choice authorizes exactly those parts, in that order. It
   // cannot acquire extra copy or inbox associations after admission.
   const parts = plan.selection.parts, first = parts[0]!;
@@ -49,6 +56,8 @@ test.each(["part","media","primary media","URL","hash","size","inbox","alternati
   }
   db.run("UPDATE lifecycle_rankings SET plan_json=? WHERE ranking_id=?", [JSON.stringify(plan), id]);
   expect(() => selectionPin(db, item)).toThrow("Book selection changed");
+  expect(playing()).toBe(current.id);
+  expect(db.query("SELECT id FROM lifecycle_engine_events WHERE acquisition_id=?").values(acquisitionId)).toEqual([]);
   expect(allocate).not.toHaveBeenCalled();
   expect(repo.assets.listManifestationsByBook(bookId).map(m => m.id)).toEqual([current.id]);
   expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);

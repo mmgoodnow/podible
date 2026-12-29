@@ -44,10 +44,13 @@ export const publicationHandoff = `(
   SELECT grant_json FROM (
     SELECT handoff AS grant_json FROM lifecycle_publish_grants WHERE acquisition_id=a.id
   ) WHERE json_type(grant_json,'$.items')='array' AND json_array_length(grant_json,'$.items')>0
-    AND json_type(grant_json,'$.remainingItems')='array' AND json_array_length(grant_json,'$.remainingItems')>0
+    AND json_type(grant_json,'$.remainingItems')='array'
+    AND (json_type(grant_json,'$.releasedItems') IS NULL OR json_type(grant_json,'$.releasedItems')='array')
+    AND (json_array_length(grant_json,'$.remainingItems')>0 OR json_array_length(grant_json,'$.releasedItems')>0)
     AND a.reservation_manifest=(SELECT json_group_array(value ORDER BY value) FROM (
       SELECT value FROM json_each(grant_json,'$.items')
       UNION ALL SELECT value FROM json_each(grant_json,'$.remainingItems')
+      UNION ALL SELECT value FROM json_each(grant_json,'$.releasedItems')
     ))
 )`;
 

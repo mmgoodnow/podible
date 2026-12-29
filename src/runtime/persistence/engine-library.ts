@@ -23,15 +23,21 @@ export type LibraryTarget = {
 export type { Origin } from "./engine-request";
 
 function source(db: Database, request: LibraryTarget, offer: string) {
-  const rows = typedAll(db, sql<Origin>`
+  const rows = typedAll(db, sql<Origin & { custody: string | null }>`
     SELECT p.acquisition_id AS acquisition, p.transfer_id AS transfer, p.release_id AS release,
-      t.offer_key AS offer,t.native_id AS native
+      t.offer_key AS offer,t.native_id AS native,c.work_id AS custody
     FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id
+    LEFT JOIN lifecycle_transfer_custody c ON c.transfer_id=t.id
     WHERE p.acquisition_id=${request.acquisition} AND t.offer_key=${offer}
       AND t.registration_id IS NOT NULL AND t.client_id<>'' AND t.native_id<>''
       AND t.id='torrent:' || t.client_id || ':' || t.native_id`);
   if (rows.length > 1) throw Error("Ambiguous release origin");
-  return rows[0];
+  if (!rows[0]) return;
+  // The source pair records which acquisition used the transfer. Its current
+  // custodian must still be the same work, even when several viewers share it.
+  const { custody, ...origin } = rows[0];
+  if (custody !== request.catalog.work) throw Error("Transfer custody changed");
+  return origin;
 }
 
 export function registerTransfer(db: Database, request: LibraryTarget,
@@ -153,7 +159,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   };
   return {
     catalog, demands, active, format, files, inspections, extents, defects,
-    withdrawn: request.withdrawn, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
+    selected: request.selected, withdrawn: request.withdrawn, released: request.released, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
     maximumBytes() {
       const {rootId}=projection;
       if (rootId==="books") return;
@@ -168,18 +174,36 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       registerTransfer(db, projection, transfer, listing, nativeId, guard);
     },
     async publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[], recovering=false): Promise<Publication> {
-      const { selected, bindings, evidence } = resolveMembers(db, projection, version, files);
+      // Publication can wait on storage or a destination. Recheck each live
+      // source at those boundaries. Retained objects have their own proof
+      // and can outlive the original download.
+      const live = new Map<string, Origin>();
+      const resolve = (candidate: Version) => {
+        const members = resolveMembers(db, projection, candidate, files);
+        for (const origin of members.origins)
+          if (origin.acquisition === acquisitionId) live.set(origin.offer, origin);
+        return members;
+      };
+      const checkPublication = () => {
+        current();
+        for (const origin of live.values()) {
+          const latest = source(db, projection, origin.offer);
+          if (latest?.transfer !== origin.transfer || latest.release !== origin.release)
+            throw Error("Publication source changed");
+        }
+      };
+      const { selected, bindings, evidence } = resolve(version);
       const id = fingerprint([destination, version.id, bindings]);
       // A TV pack has a single storage version, even when the engine stages
       // and verifies each of its items separately.
       const output = request.book ? await checkBook(settings.libraryRoot, request, selected)
         : await publishVideo(db, request, settings, clients, inspection!, version,
             versions.filter(v => v.status === "private").map(v => {
-              const member = resolveMembers(db, projection, v, files);
+              const member = resolve(v);
               if (member.selected.length !== 1) throw Error("Inconsistent video pack");
               return { item: v.item, file: member.selected[0]!, origin: member.origins[0]! };
-            }), { current, check }, recovering);
-      current();
+            }), { current: checkPublication, check }, recovering);
+      checkPublication();
       const proof = JSON.stringify({ id, evidence, output });
       return { id, destination, version: version.id, bindings, result: output === null
         ? { kind: "pending" } : { kind: "ready", proof, at: new Date().toISOString() } };

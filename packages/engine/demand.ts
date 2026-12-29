@@ -1,5 +1,5 @@
 import { eligibility } from "./values/preference";
-import type { Allocation, Demand, ReservationRequest } from "./values/engine";
+import type { Allocation, Demand, ReservationRequest, Slice } from "./values/engine";
 import type { LibraryItemRef } from "./item";
 import { requestGraceEnd } from "./retention";
 
@@ -7,7 +7,8 @@ import { requestGraceEnd } from "./retention";
 // compatible join may share an item, but cannot enlarge its scope or pin.
 export function sameGrant(before: readonly Demand[], after: readonly Demand[], requireOverlap = true) {
   const claims = new Map(before.map(d => [d.id,d]));
-  const grant = (d: Demand) => JSON.stringify([d.item,d.purpose,d.pin?.kind,d.pin?.id]);
+  const grant = (d: Demand) => JSON.stringify([d.item,d.purpose,d.pin?.kind,d.pin?.id,
+    d.pin?.kind === "ordered" ? d.pin.releases : d.pin?.revision]);
   const grants = new Set(before.map(grant));
   if (claims.size!==before.length || new Set(after.map(d=>d.id)).size!==after.length) return false;
   const retained = new Set<string>();
@@ -19,6 +20,33 @@ export function sameGrant(before: readonly Demand[], after: readonly Demand[], r
   }
   return before.length > 0 && before.every(d => d.state === "wanted" && retained.has(grant(d))) &&
     after.every(d => grants.has(grant(d)) && retained.has(grant(d)));
+}
+
+// A parked writer can observe a changing subset of its sealed reservation.
+// Every retained item still needs a surviving grant. Neither pins nor a new
+// authority can be inherited from a claimant who withdrew.
+export function canRefreshDemand(s: Slice, observed: readonly Demand[], boundary: "parked" | "start" | "publication" | "registration") {
+  const before = s.demands.filter(d => d.state === "wanted");
+  if (boundary === "parked" && !s.wakes.length) return false;
+  const after = observed.filter(d => d.state === "wanted");
+  const absent = observed.filter(d => d.state === "withdrawn");
+  if (observed.length !== after.length + absent.length || new Set(observed.map(d=>d.id)).size !== observed.length) return false;
+  if (sameGrant(before,after,boundary !== "publication" && boundary !== "registration")) return true;
+  if ((boundary !== "parked" && boundary !== "registration") ||
+      s.publications.length || s.versions.some(v => v.status === "private")) return false;
+  const [owner,...others] = s.acquisitions.filter(a => a.phase === "waiting" || a.phase === "open");
+  if (!owner || others.length) return false;
+  const scope = new Set<string>(owner.items);
+  const old = new Set(before.map(d => d.item)), next = new Set(after.map(d => d.item));
+  // Never enlarge a pending registration to an item which was absent
+  // when the client write was authorized.
+  if (boundary === "registration" && after.some(d => !old.has(d.item))) return false;
+  if ([...before,...observed].some(d => d.purpose !== "library" || d.pin || !scope.has(d.item)) ||
+      after.some(d => before.some(p => p.id === d.id && p.item !== d.item))) return false;
+  // A missing claimant or suspended item is never proof of withdrawal.
+  if (before.some(d => !next.has(d.item) && !absent.some(w => w.id === d.id && w.item === d.item &&
+      w.actor === d.actor && w.generation === d.generation && w.source === d.source))) return false;
+  return sameGrant(before.filter(d => next.has(d.item)), after.filter(d => old.has(d.item)));
 }
 
 export type RequestClaim = Readonly<{

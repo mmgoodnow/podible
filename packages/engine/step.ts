@@ -8,7 +8,7 @@ import { matchesBatch, observation, receiptChanges, reuseReading } from "./recei
 import { alternatives } from "./reuse-candidates";
 import { confirmsReuse, reusePlan, reuseRefusal } from "./reuse";
 import { markAndSweep } from "./reachability";
-import { reserveItems, sameGrant } from "./demand";
+import { reserveItems, canRefreshDemand } from "./demand";
 
 export { apply } from "./apply";
 
@@ -179,13 +179,14 @@ export function step(state: Facts, input: Input): Decision {
     // An acknowledged registration belongs to us even when it is no
     // longer wanted. Decide whether to start it only after recording it.
     if (event.registration) {
-      const { demands, catalog, maximumBytes } = event.registration;
+      const { demands: observed, catalog, maximumBytes } = event.registration;
+      const demands = observed.filter(d => d.state === "wanted");
       if (event.withdrawn || (action.kind !== "add" && action.kind !== "reconcile") || result.kind !== "transfer" ||
           !observations.some(c => c.kind === "set-attempt" && c.attempt.phase === "receiving"))
         throw Error("Unbound registration observation");
       const { release } = result.value;
       const previous = s.demands.filter(d => d.state === "wanted");
-      if (!scoped(s) || catalog !== s.catalog.revision || !sameGrant(previous, demands, false)) {
+      if (!scoped(s) || catalog !== s.catalog.revision || !canRefreshDemand(s,observed,"registration")) {
         why(release, "stale");
         return finish();
       }
@@ -303,6 +304,16 @@ export function step(state: Facts, input: Input): Decision {
     !claims.some(c => c.item === item) && (!arrival || s.searches.some(r => r.items.includes(item)) ||
       s.acquisitions.some(a => (a.phase === "open" || a.phase === "waiting") && a.items.includes(item))))
     .sort(compareId);
+  // An explicit release list is a closed search space. A missing or
+  // rejected choice cannot authorize an automatic search, including a
+  // retry after restart. Other items in the same query can still search.
+  const fixed = new Set(wanted.filter(d => d.pin && d.pin.kind !== "edition").map(d => d.item));
+  if (fixed.size) for (const search of s.searches) {
+    if (search.status === "disallowed" || !search.items.some(id => fixed.has(id))) continue;
+    record({kind:"set-search", search:{...search,status:"disallowed"}});
+    const rest = search.items.filter(id => !fixed.has(id));
+    if (rest.length) record({kind:"set-search",search:{...search,items:nonempty(rest)}});
+  }
   if (event.kind === "requested" && event.restored) {
     // Recovery of the same playback satisfies the waiting initial request.
     // It grants no replacement, new transfer or second availability notice.
@@ -395,7 +406,11 @@ export function step(state: Facts, input: Input): Decision {
   const repair = items.some(item => s.versions.some(v => v.item === item && v.status === "active" &&
     s.defects.some(d => d.item === item && d.version === v.id)));
   if (!acquisition) {
-    acquisition = { id: identity("acquisition", s.catalog.work, input.id), revision: "1", items: nonempty(items),
+    // Withdrawing a member before the first turn leaves its reservation
+    // intact. Only wanted members are eligible for selection or playback.
+    const released = s.demands.filter(d => d.state === "withdrawn" && eligible(d.item)).map(d => d.item);
+    const reserved = [...new Set([...items,...released])].sort(compareId);
+    acquisition = { id: identity("acquisition", s.catalog.work, input.id), revision: "1", items: nonempty(reserved),
       phase: "open", reason: repair ? "repair" : items.every(id => s.versions.some(v => v.item === id && v.status === "active")) ?
         "upgrade" : "obtain", remaining: { inspections: s.policy.maxInspections, alternatives: s.policy.maxAttempts, assistance: 0 } };
     setAcquisition(acquisition);
@@ -505,7 +520,9 @@ export function step(state: Facts, input: Input): Decision {
   const unread = s.batches.find(b => b.key.catalog === catalog.revision && b.key.work === catalog.work &&
     !s.readings.some(r => r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(b.key)));
   if (unread) return finish({ kind: "read-listings", key: unread.key });
-  const coverage = collect(s, items, s.attempts.filter(a => a.acquisition === owner.id), eligibleSet);
+  // A transfer remains ours even when its original pack narrows. An attempt
+  // for a withdrawn member cannot block a still-wanted member's publication.
+  const coverage = collect(s, items, s.attempts.filter(a => a.acquisition === owner.id && items.includes(a.item)), eligibleSet);
   for (const extent of coverage.extents) {
     const prior = s.extents.find(e => e.id === extent.id);
     if (!prior || prior.knownThrough !== extent.knownThrough || prior.end.kind !== extent.end.kind ||
@@ -580,8 +597,11 @@ export function step(state: Facts, input: Input): Decision {
     const destination = "library";
     // A partial publication must explain the entire reservation before any
     // file is exposed. Reuse this same partition when closing the acquisition.
-    const partition = handoff ? {
-      items: nonempty(versions.map(v => v.item).sort(compareId)), remainingItems: nonempty(unresolved),
+    const released = owner.items.filter(item => !items.includes(item) &&
+      s.demands.some(d => d.item === item && d.state === "withdrawn"));
+    const partition = handoff || released.length ? {
+      items: nonempty(versions.map(v => v.item).sort(compareId)), remainingItems: handoff ? unresolved : [],
+      ...(released.length && { releasedItems: nonempty(released) }),
     } : undefined;
     const activations: Change[] = [];
     for (const v of versions) {
@@ -598,7 +618,7 @@ export function step(state: Facts, input: Input): Decision {
     for (const c of activations) record(c);
     if (handoff) why(owner.id, atLimit ? "exhausted" : "gap", unresolved);
     setAcquisition({ ...owner, phase: "satisfied", revision: input.id,
-      ...(partition && { remainingItems: partition.remainingItems }) });
+      ...(handoff && { remainingItems: unresolved }) });
     return notify(owner);
   }
 
@@ -610,6 +630,13 @@ export function step(state: Facts, input: Input): Decision {
     if (owner.reason === "upgrade" && !partial.size && !attempts().some(a => a.phase === "checked")) {
       setAcquisition({ ...owner, phase: "satisfied", revision: input.id });
       why(owner.id, "not-better");
+      return finish();
+    }
+    if (unresolved.length && unresolved.every(item => fixed.has(item))) {
+      // Neither a periodic search nor a gap-free prefix can satisfy a
+      // fixed list that has no remaining eligible contributor.
+      setAcquisition({ ...owner, phase: "exhausted", revision: input.id });
+      why(owner.id, "pin", unresolved);
       return finish();
     }
     const gap = coverage.sequences.size > 0 || attempts().some(a => a.phase === "checked");

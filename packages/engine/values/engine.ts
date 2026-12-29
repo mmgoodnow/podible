@@ -33,7 +33,8 @@ export type SequenceExtent = {
 export type Demand = {
   id: Id, actor: Id, source: Id, generation: number, item: Id
   purpose: "library" | "test", state: "wanted" | "withdrawn" | "evicted"
-  pin?: { kind: "release" | "edition", id: Id }
+  pin?: { kind: "release" | "edition", id: Id, revision?: Revision }
+    | { kind: "ordered", id: Id, releases: Some<Id> }
 }
 export type Policy = {
   revision: Revision
@@ -213,7 +214,7 @@ export type Action =
   | { kind: "observe-transfer" | "stop-transfer" | "remove-registration", transfer: Id }
   | { kind: "inspect", release: Id, expected?: FileKey, transfer?: Id }
   | { kind: "publish" | "check-publication", version: Id, destination: Id, bindings: Some<Binding>,
-      handoff?: { items: Some<Id>, remainingItems: Some<Id> } }
+      handoff?: { items: Some<Id>, remainingItems: readonly Id[], releasedItems?: Some<Id> } }
   | { kind: "hide", version: Id, destination: Id, bindings: Some<Binding> }
   | { kind: "notify", notice: Notice }
   | { kind: "measure", device: Id }

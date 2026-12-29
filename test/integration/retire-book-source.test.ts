@@ -1,9 +1,10 @@
 import { afterEach, expect, test, setSystemTime } from "bun:test";
-import { readFileSync, realpathSync, readdirSync, renameSync, statSync } from "node:fs";
+import { copyFileSync, readFileSync, realpathSync, readdirSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { requestGrace } from "@podible/engine/retention";
 import { exercise, first, originalParts, replacement } from "../architecture/lifecycle-book-upgrade";
 import { part } from "../architecture/lifecycle-library";
+import { worker } from "../architecture/lifecycle-probes";
 import { sourceRow, type Offering } from "../architecture/lifecycle-client";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
@@ -98,12 +99,17 @@ test("a multipart audiobook retires old and withdrawn registrations without chan
     f.db.exec("UPDATE lifecycle_engine_events SET decision=a.decision FROM archived_decisions a WHERE a.id=lifecycle_engine_events.id");
   }, { original:originalParts }), 60_000);
 
+function thirdPart(root: string) {
+  const third = part(3);
+  const tone = Bun.spawnSync(["ffmpeg","-v","error","-nostdin","-f","lavfi","-i",
+    "sine=frequency=900:sample_rate=16000","-t","30","-c:a","aac","-b:a","32k",join(root,third.file)]);
+  expect(tone.exitCode).toBe(0);
+  return third;
+}
+
 test("a later recording extension retains every earlier source until withdrawal", () =>
   exercise("retire-book-extension", async ({ app, id, active, original, sources }, f) => {
-    const third=part(3);
-    const tone=Bun.spawnSync(["ffmpeg","-v","error","-nostdin","-f","lavfi","-i",
-      "sine=frequency=900:sample_rate=16000","-t","30","-c:a","aac","-b:a","32k",join(f.root,third.file)]);
-    expect(tone.exitCode).toBe(0);
+    const third = thirdPart(f.root);
     const offers=[part(1),part(2),third];
     await app.present(offers);
     await app.rpc("library.acquire",{bookId:id,media:["audio"]});
@@ -123,6 +129,43 @@ test("a later recording extension retains every earlier source until withdrawal"
     for(const [index,file] of current.entries())
       expect(readFileSync(file.path).equals(readFileSync(join(f.root,offers[index]!.file)))).toBe(true);
   }, { original:[part(1),part(2)] }),60_000);
+
+for (const changed of [false,true]) test(changed
+  ? "a changed managed file blocks extension after the original transfers retire"
+  : "a verified recording can grow from managed files after its original transfers retire", () =>
+  exercise("retire-then-extend", async ({ app, id, old, sources, baseline, active, original }, f) => {
+    const originals = [part(1),part(2)];
+    const {review,removed,records} = maintenance(f,originals);
+    const downloads = [...records.values()].map(row=>row.downloadDir);
+    expect((await app.rpc("library.withdraw",{bookId:id})).withdrawn).toBe(true);
+    setSystemTime(Date.now()+requestGrace+5000);
+    for (let n=0;n<5 && removed.length<2;n++) await review();
+    expect(removed.slice().sort()).toEqual([10,11]);
+    for (const directory of downloads) renameSync(directory,directory+".retired");
+    setSystemTime();
+    const third = thirdPart(f.root);
+    await app.present([...originals,third]);
+    f.repo.catalog.recordRequest(id,f.user.id);
+    await app.rpc("library.acquire",{bookId:id,media:["audio"]});
+    await app.run("crash-before-extension");
+    expect(active()).toEqual([original]);
+    if (changed) {
+      const path = old[0]!.path;
+      renameSync(path,path+".saved");
+      copyFileSync(path+".saved",path);
+      await expect(worker(f.root,"finish")).rejects.toThrow("Changed or unsafe publication source");
+      expect(active()).toEqual([original]);
+      expect(sources()).toEqual(old);
+      expect(app.count("accepted")).toBe(baseline.accepted+1);
+      return;
+    }
+    await app.run();
+    const current = sources();
+    expect(current).toHaveLength(3);
+    expect(current.slice(0,2)).toEqual(old);
+    expect(readFileSync(current[2]!.path).equals(readFileSync(join(f.root,third.file)))).toBe(true);
+    expect(app.count("accepted")).toBe(baseline.accepted+1);
+  }, { original:[part(1),part(2)],pending:changed }),60_000);
 
 test("unrelated files and late use of a second replacement source protect a single book torrent", () =>
   exercise("retire-single-book", async ({ poll, listen }, f) => {

@@ -16,7 +16,7 @@ import { fingerprint, RankingStore } from "@podible/lifecycle/rankings";
 import { bookPerformance } from "../../db/lifecycle/book-performance";
 import { bookManualSelectionKey } from "../../library/quality-intent";
 import { readBookSelection } from "../../media/book-selection";
-import { releaseOfferFromResult } from "../../media/release-offer";
+import { releaseOfferFromResult, releaseOfferSchema, type ReleaseOffer } from "../../media/release-offer";
 
 type Row = {
   acquisition: string; item: string; work: string; format: string; request: string | null;
@@ -191,21 +191,42 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
 
 export { previousExtents };
 
-// Project the same manual choice for discovery, on restart and just before
-// publication. Never copy credentials from the saved search into a decision.
-export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
+// The current reservation can carry a choice even before a first publication.
+// Only its owner receives the private transport details. All other observers
+// see the same release identities, including the order of an explicit group.
+function selection(db: Database, item: string): Pick<Demand, "pin"> & {owner?:string; offers?:ReleaseOffer[]} {
   const [format, id, policy] = item.split(":");
-  // A manual choice for the general slot never pins a separately requested edition.
+  const [pending, conflict] = typedAll(db, sql<{owner:string; fixed:string|null; offer:string|null}>`
+    SELECT a.id AS owner,a.decision_json->>'$.fixedSelection' AS fixed,a.decision_json->'$.manualOffer' AS offer
+    FROM lifecycle_acquisition_items m JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
+    WHERE m.item_id=${item} AND m.reserved=1 AND a.status='open'
+      AND (a.decision_json->>'$.fixedSelection' IS NOT NULL OR a.decision_json->>'$.manualOffer' IS NOT NULL)
+    LIMIT 2`);
+  if (conflict) throw Error("Competing manual selections");
+  if (pending) {
+    const {owner, fixed, offer} = pending;
+    if (fixed !== null && offer !== null) throw Error("Ambiguous manual selection");
+    if (fixed !== null) {
+      if (policy !== undefined || (format !== "audio" && format !== "ebook")) throw Error("Invalid selection scope");
+      const plan = readBookSelection({rankings:new RankingStore(db)}, fixed, Number(id), format);
+      const offers = plan.selection.parts.map(releaseOfferFromResult);
+      const releases = required(offers.map(o => o.key));
+      if (new Set(releases).size !== releases.length) throw Error("Duplicate selected release");
+      return {owner, offers, pin:releases.length === 1 ? {kind:"release",id:releases[0],revision:fixed} :
+        {kind:"ordered", id:fixed, releases}};
+    }
+    const selected = releaseOfferSchema.parse(JSON.parse(offer!));
+    const {key,provider,title,sizeBytes,infoHash} = selected;
+    return {owner, offers:[selected], pin:{kind:"release", id:key, revision:fingerprint([provider,title,sizeBytes,infoHash])}};
+  }
+  // A saved book edition hold continues after its original acquisition closes.
   if (policy !== undefined || (format !== "audio" && format !== "ebook")) return {};
   const key = bookManualSelectionKey(Number(id), format);
   const choice = typedGet(db, sql<{id: string; selection: string | null; held: number}>`
     SELECT p.version_id AS id, s.value_json IS NOT NULL AND s.value_json <> 'null' AS held,
-      (SELECT a.decision_json->>'$.fixedSelection' FROM lifecycle_acquisitions a
-       JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
-       WHERE m.item_id=p.item_id AND a.decision_json->>'$.fixedSelection' IS NOT NULL
-         AND ((a.status='open' AND m.reserved=1) OR a.id=p.publisher_id)
-       ORDER BY a.created_at DESC,a.id DESC LIMIT 1) AS selection
+      a.decision_json->>'$.fixedSelection' AS selection
     FROM lifecycle_publications p LEFT JOIN app_state s ON s.key=${key}
+    LEFT JOIN lifecycle_acquisitions a ON a.id=p.publisher_id
     WHERE p.item_id=${item} AND p.status='active'`);
   if (!choice?.selection && !choice?.held) return {};
   if (choice.selection) {
@@ -213,8 +234,12 @@ export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
     if (plan.selection.parts.length === 1)
       return {pin:{kind:"release", id:releaseOfferFromResult(plan.selection.parts[0]!).key}};
   }
-  // A saved edition or ordered group cannot be superseded by a single offer.
   return {pin: {kind: "edition", id: choice.id}};
+}
+
+export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
+  const {pin} = selection(db,item);
+  return pin ? {pin} : {};
 }
 
 // Reports are scoped to the requested item. Preserve the source rejection
@@ -263,6 +288,7 @@ function withdrawnClaims(db: Database, acquisition: string, items: string[], req
     LEFT JOIN lifecycle_demands d ON d.item_id=m.item_id AND (a.required_request_id IS NULL OR d.id=a.required_request_id)
     WHERE a.id=${acquisition} AND a.status='open' AND a.authority='request'
       AND a.reservation_manifest=${sql.raw(reservationManifest)}
+      AND m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)}))
     ORDER BY m.item_id,d.id`);
   if (!items.every(id => history.some(d => d.item===id)) || history.some(d => !d.withdrawn || d.incomplete || (requireUser && d.user === null)))
     return;
@@ -284,16 +310,26 @@ export function reservationAudience(db: Database, claims: Row[], options: {
     purpose: "library", state: "wanted", ...options.pin?.(db, row.item),
   }] : []);
   const ids = [...new Set(claims.map(row => row.item))];
-  const withdrawn = options.recovery && !demands.length ? withdrawnClaims(db, acquisition, ids, !!options.requireUser) : undefined;
-  if (!withdrawn && ids.some(id => !demands.some(d => d.item === id))) throw Error("Missing live demand for a reserved item");
-  return { demands, withdrawn, ids };
+  // Keep the sealed scope for origin and transfer checks. A fully withdrawn
+  // member grants no work, even while other members are still requested.
+  const absent = ids.filter(id => !demands.some(d => d.item === id));
+  const proof = absent.length && (demands.length || options.recovery)
+    ? withdrawnClaims(db, acquisition, absent, !!options.requireUser) : undefined;
+  if (absent.length && !proof) throw Error("Missing live demand for a reserved item");
+  return { demands, ids, released: demands.length ? proof : undefined, withdrawn: demands.length ? undefined : proof };
 }
 
 export function readRequest(db: Database, acquisitionId: string, recovery = false) {
   const claims = reservations(db, acquisitionId);
   const { acquisition, work, format: stored } = required(claims)[0];
   if (claims.some(row => row.work !== work || row.format !== stored)) throw Error("Mismatched acquisition scope");
-  const { demands, withdrawn, ids } = reservationAudience(db, claims, { recovery, pin: selectionPin });
+  const selections = new Map([...new Set(claims.map(c => c.item))].map(item => [item, selection(db,item)]));
+  const { demands, withdrawn, released, ids } = reservationAudience(db, claims, { recovery, pin: (_,item) => {
+    const pin = selections.get(item)?.pin;
+    return pin ? {pin} : {};
+  } });
+  const selected = [...selections.values()].find(s => s.owner === acquisition)?.offers;
+  if (selected && selections.size !== 1) throw Error("Ambiguous selection scope");
   const performance = bookPerformance(db, acquisitionId, work, stored, ids);
   const retained: Retained[] = [];
   const media: ActiveMedia = { files: [], inspections: [] };
@@ -305,7 +341,7 @@ export function readRequest(db: Database, acquisitionId: string, recovery = fals
   const files = media.files;
   const extents = previousExtents(db, acquisitionId, ids);
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
-  return { acquisition, demands, withdrawn, active, restored, files, inspections: media.inspections, extents, retained, manifestation,
+  return { acquisition, demands, selected, withdrawn, released, active, restored, files, inspections: media.inspections, extents, retained, manifestation,
     defects: reportedDefects(db, ids),
     publisher: claims[0]!.publisher, performance: performance?.request,
     ...projectCatalog(db, work, stored, ids, performance?.identity) };

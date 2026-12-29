@@ -74,6 +74,34 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     expect(f.client.adds).toEqual([f.hashes[0]!]);
   });
 
+test.each(["matching","reversed"])("a manual release group publishes only in the selected order after restart: %s", async order => {
+  using f = fixture();
+  f.queue(order==="matching" ? [0,1,2] : [2,1,0]);
+  await f.tick();
+  f.expectGroup();
+  for (const i of [2,0,1]) {
+    expect(f.repo.assets.editions(f.book.id).audio).toBeNull();
+    f.complete(i);
+    f.reopen();
+    expect(f.signal(i)).toBe(1);
+    if (i===1 && order==="reversed") await expect(f.tick()).rejects.toThrow("Acquisition unresolved: pin");
+    else expect(await f.tick()).toBe(true);
+  }
+  expect(f.searches).toBe(0);
+  f.expectGroup();
+  const edition = f.repo.assets.editions(f.book.id).audio;
+  if (order==="reversed") {
+    expect(edition).toBeNull();
+    expect(f.db.query("SELECT 1 FROM lifecycle_publications WHERE status='active'").values()).toEqual([]);
+  } else {
+    expect(edition?.containers).toHaveLength(3);
+    for (const [i,asset] of edition!.containers.entries()) {
+      const source = f.client.records.get(f.hashes[i]!)!.files[0]!.path;
+      expect(readFileSync(f.repo.assets.getAssetFiles(asset.id)[0]!.path)).toEqual(readFileSync(source));
+    }
+  }
+});
+
 test("a recording publishes all three original files in part order across restarts", async () => {
   using f = fixture();
   await f.automatic();

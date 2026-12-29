@@ -1,6 +1,8 @@
+import { LifecycleStore } from "@podible/lifecycle/store";
 import { fixture } from "../fixtures/pressure";
+import { assertAssemblyReplay } from "../architecture/lifecycle-assembly-replay";
 import { scenario } from "../architecture/lifecycle-library";
-import { calls, sourceRow, type Offering } from "../architecture/lifecycle-client";
+import { calls, completeTransfer, sourceRow, type Offering } from "../architecture/lifecycle-client";
 import { worker } from "../architecture/lifecycle-probes";
 import { forScreenWithdrawal, forRefreshFeedOffer } from "../fixtures/inputs";
 import { storedTvAttempt } from "../fixtures/jobs";
@@ -106,6 +108,116 @@ const episode = (range:string, incomplete=false): Offering => {
   const title = "A Work "+range+" 1080p WEB";
   return {media:"tv",title,path:title+".mkv",file:"video.mkv",incomplete};
 };
+
+async function overlapping(f:Awaited<ReturnType<typeof fixture>>) {
+  const app = await scenario(f,"surviving-episodes");
+  const { repo } = f;
+  const entry = app.tv.entry(), keys = ["tvdb:7001","tvdb:7002","tvdb:7003"];
+  const first = repo.tv.request(f.user.id,entry,defaultVideoQualityPolicy,keys);
+  const other = repo.identity.upsertUser({provider:"local",providerUserId:"second",username:"second",isAdmin:false});
+  const surviving = repo.tv.request(other.id,entry,defaultVideoQualityPolicy,keys.slice(1));
+  for (const request of [first,surviving]) repo.jobs.admit({kind:"tv",requestId:request.requestId,reason:"initial",seasons:true});
+  return {app,first,surviving,other,items:first.episodeIds.map(id=>"tv:"+first.targetId+":"+id)};
+}
+
+test.each(["before","after"] as const)("withdrawing %s the first search leaves only the surviving viewer's episodes playable", async timing => {
+  await using f = await fixture();
+  const {app,first,surviving,other,items} = await overlapping(f);
+  const {repo} = f;
+  const unwanted = episode("S01E01");
+  if (timing === "after") {
+    await app.present([{...unwanted,visible:false}]);
+    await app.run();
+    expect(app.count("search")).toBe(1);
+  }
+  withdrawTvRequest(forScreenWithdrawal(repo),first.requestId);
+  await app.present([unwanted]);
+  if (timing === "after") await app.run("next-search");
+  else await app.run();
+  expect(app.count("accepted")).toBe(0);
+  expect(app.active()).toEqual([]);
+  const pack = episode("S01E02-E03");
+  await app.present([pack]);
+  await presentFeed(f.root,"tv",[pack]);
+  await app.rpc("indexerFeeds.sync",{});
+  await app.run();
+  const wanted = items.slice(1);
+  expect(app.active()).toEqual(wanted);
+  expect(repo.tv.missingEpisodes(surviving.requestId)).toEqual([]);
+  expect(calls(f.root).filter(c=>c.kind==="accepted").map(c=>c.subject)).toEqual([sourceRow(f.root,pack).infoHash!]);
+  expect(app.sql("SELECT value_json->>'$.userId' FROM app_state WHERE key LIKE 'notifications:delivery:v1:pending:%'")).toEqual([[other.id]]);
+  const versions = app.sql("SELECT DISTINCT version_id,publisher_id FROM lifecycle_publications WHERE status='active'");
+  expect(versions).toHaveLength(1);
+  const [version,owner] = versions[0]!;
+  expect(new LifecycleStore(f.db).versionSources(String(version),String(owner))).toHaveLength(1);
+  const replay = await assertAssemblyReplay(f.db);
+  expect(replay.journals).toHaveLength(1);
+  expect(replay.journals[0]).toMatchObject({phase:"satisfied",activated:wanted,delivered:1,adds:1});
+},20_000);
+
+test("a partly withdrawn reservation publishes one member and searches only for the surviving gap", async () => {
+  await using f = await fixture();
+  const {app,first,items} = await overlapping(f);
+  withdrawTvRequest(forScreenWithdrawal(f.repo),first.requestId);
+  await app.present([episode("S01E02")]);
+  await app.run();
+  const [released,published,missing] = items;
+  expect(app.active()).toEqual([published]);
+  const rows = app.sql("SELECT acquisition_id,handoff,continuation FROM lifecycle_publish_grants");
+  expect(rows).toHaveLength(1);
+  const [owner,grant,continuation] = rows[0]!;
+  const handoff = {items:[published],remainingItems:[missing],releasedItems:[released]};
+  expect(JSON.parse(String(grant))).toEqual(handoff);
+  expect(JSON.parse(String(continuation))).toEqual([missing]);
+  expect(app.sql("SELECT reservation_manifest FROM lifecycle_acquisitions WHERE status='open'")).toEqual([[JSON.stringify([missing])]]);
+  const replay = await assertAssemblyReplay(f.db);
+  expect(replay.journals).toHaveLength(2);
+  expect(replay.journals).toContainEqual(expect.objectContaining({phase:"satisfied",activated:[published],remainingItems:[missing]}));
+  const version = app.sql("SELECT version_id FROM lifecycle_publications WHERE status='active'")[0]![0];
+  const sources = () => new LifecycleStore(f.db).versionSources(String(version),String(owner));
+  expect(sources()).toHaveLength(1);
+  for (const releasedItems of [[],[published],[released,released],["other"]]) {
+    f.db.run("UPDATE lifecycle_publish_grants SET handoff=? WHERE acquisition_id=?",[JSON.stringify({...handoff,releasedItems}),String(owner)]);
+    expect(sources).toThrow("Unrelated staged source");
+  }
+},20_000);
+
+test("an in-flight pack keeps the transfer but publishes only episodes still wanted",async()=>{
+  await using f = await fixture();
+  const {app,first,items} = await overlapping(f);
+  const pack = episode("S01E01-E03",true);
+  await app.present([pack]);
+  await app.run();
+  expect(app.count("accepted")).toBe(1);
+  expect(app.active()).toEqual([]);
+  withdrawTvRequest(forScreenWithdrawal(f.repo),first.requestId);
+  await completeTransfer(f.root,pack);
+  expect(f.repo.operations.signalTransfers("torrent:"+sourceRow(f.root,pack).infoHash)).toBe(1);
+  await app.run();
+  expect(app.count("accepted")).toBe(1);
+  expect(app.active()).toEqual(items.slice(1));
+  expect(app.notices()).toBe(1);
+  expect((await assertAssemblyReplay(f.db)).journals[0]).toMatchObject({phase:"satisfied",activated:items.slice(1),adds:1});
+},20_000);
+
+test.each(["shared","withdrawn"] as const)("after a lost add reply the %s transfer starts only for surviving demand",async scope=>{
+  await using f = await fixture();
+  const {app,first,items} = await overlapping(f);
+  const offered = episode(scope==="shared" ? "S01E01-E03" : "S01E01");
+  await app.present([offered]);
+  await app.run("crash-paused-add");
+  expect(app.count("accepted")).toBe(1);
+  expect(app.count("client-start")).toBe(0);
+  withdrawTvRequest(forScreenWithdrawal(f.repo),first.requestId);
+  await worker(f.root,"finish",Date.now()+100_000);
+  const hash = sourceRow(f.root,offered).infoHash!;
+  expect(app.sql("SELECT native_id FROM lifecycle_transfers")).toEqual([[hash]]);
+  expect(app.count("add-request")).toBe(1);
+  expect(calls(f.root).filter(c=>c.kind==="client-start").map(c=>c.subject)).toEqual(scope==="shared" ? [hash] : []);
+  if (scope==="shared") await worker(f.root,"finish",Date.now()+120_000);
+  expect(app.active()).toEqual(scope==="shared" ? items.slice(1) : []);
+  expect(app.count("add-request")).toBe(1);
+},20_000);
 
 test("exhausted stalled packs hand off once to smaller missing-only searches", async () => {
   await using f = await fixture();

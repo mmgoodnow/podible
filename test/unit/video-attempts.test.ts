@@ -1,3 +1,4 @@
+import { readRequest } from "../../src/runtime/persistence/engine-request";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { forMovieAdmission, forScreenWithdrawal } from "../fixtures/inputs";
@@ -140,6 +141,35 @@ test("TV withdrawal rolls back when a missing reservation would strand a live ac
   catch (error) { rejection = error; }
   expect(snapshot()).toEqual(before);
   expect(rejection).toBeInstanceOf(Error);
+});
+
+test("a deleted reservation row cannot hide a live writer from withdrawal", () => {
+  using db = new Database(":memory:");
+  const {repo,user} = setup(db);
+  const {targetId,requestId} = repo.movies.request(user.id,fixtureMovie,policy);
+  const {acquisition} = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial");
+  const writer = "movie:"+acquisition.id;
+  expect(db.run("DELETE FROM lifecycle_acquisition_items WHERE acquisition_id=?",[writer]).changes).toBe(1);
+  expect(() => withdrawMediaRequest(forScreenWithdrawal(repo),"movies",requestId)).toThrow("Incomplete acquisition authorization");
+  expect(repo.movies.requestById(requestId)?.withdrawn_at).toBeNull();
+  expect(db.query("SELECT count(*) FROM lifecycle_demands WHERE withdrawn_at IS NULL").values()).toEqual([[1]]);
+  expect(db.query("SELECT status FROM operations WHERE id=?").values("acquisition:"+writer)).toEqual([["ready"]]);
+});
+
+test.each(["missing","suspended"] as const)("a %s claim cannot stand in for a withdrawn member of a live reservation", mode => {
+  using db = new Database(":memory:");
+  const {repo,user} = setup(db);
+  const first = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001","tvdb:7002"]);
+  const {acquisition} = storedTvAttempt(repo, repo.jobs.admit({kind:"tv",requestId:first.requestId,reason:"initial",episodes:first.episodeIds}).primary!);
+  const item = "tv:"+first.targetId+":"+first.episodeIds[0];
+  const writer = "tv:"+acquisition.id;
+  expect(readRequest(db,writer,true).demands).toHaveLength(2);
+  if (mode === "missing") {
+    expect(db.run("DELETE FROM lifecycle_request_items WHERE item_id=?",[item]).changes).toBe(1);
+  } else {
+    db.run("INSERT INTO retention_resources VALUES('item',?,'evicted','unknown',1,'now')",[item]);
+  }
+  expect(() => readRequest(db,writer,true)).toThrow("Missing live demand for a reserved item");
 });
 
 test("a missing TV lookup key cannot erase the remaining viewer's demand or cancel shared work", () => {

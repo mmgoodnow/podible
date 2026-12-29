@@ -177,7 +177,10 @@ test("a stalled manual movie selection never authorizes an automatic replacement
   queueMovieAcquisition(forMovieAdmission(f.repo),target.targetId,"initial",selected);
   await app.present([movie,manual]);
   await app.run();
+  await presentFeed(f.root,"movie",[movie]);
+  await app.rpc("indexerFeeds.sync",{});
   await worker(f.root,"finish",Date.now()+86_400_000);
+  expect(app.count("search")).toBe(0);
   expect(calls(f.root).filter(c=>c.kind==="accepted").map(c=>c.subject)).toEqual([selected.infoHash!]);
   expect(app.active()).toEqual([]);
 },20_000);
