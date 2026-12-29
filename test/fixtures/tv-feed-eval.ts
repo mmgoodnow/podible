@@ -1,4 +1,4 @@
-import type { TvFeedMatcher, TvFeedOffer, TvFeedTarget } from "../../src/tv/feed";
+import type { TvFeedMatcher, TvFeedOffer, TvFeedTarget } from "../lab/tv-routing";
 import type { TvEpisode } from "../../src/tv/types";
 
 type Work = { title: string; year: number; alias?: string; season?: number; absoluteStart?: number; count?: number };

@@ -129,8 +129,11 @@ test.each(["before","storage","dispatch"])("a changed reservation at %s stops a 
     const inspect = f.client.inspect.bind(f.client);
     f.client.inspect = async ref => { live = false; return inspect(ref); };
   }
-  if (when === "dispatch") f.host.blocked = () => true;
-  await expect(f.send()).rejects.toThrow(when === "dispatch" ? "no longer eligible" : "Changed reservation");
+  if (when === "dispatch") {
+    f.host.blocked = () => true;
+    await f.feed.reply();
+    expect(f.feed.session().state.attempts).toMatchObject([{phase:"rejected",reason:"conflict"}]);
+  } else await expect(f.send()).rejects.toThrow("Changed reservation");
   expect(f.client.adds).toEqual([]);
   expect(f.client.resumes).toEqual([]);
   expect(f.feed.session().state.transfers).toEqual([]);

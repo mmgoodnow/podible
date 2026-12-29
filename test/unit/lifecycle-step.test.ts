@@ -104,6 +104,32 @@ test("the same saved prospects choose a different release after policy reversal,
   expect(replay(reversed)).toMatchObject({ release: "A" });
 });
 
+test("verified local playback satisfies another policy only for the same subject with every requirement proved",()=>{
+  const granted=reply(declared(),files("declared"),"add");
+  const checked=reply(granted,{kind:"transfer",value:transfer},"inspect");
+  const staged=reply(inspected(checked),files("observed"),"publish");
+  const state=initial();
+  state.demands=[state.demands[0]!];
+  state.catalog.items=[{...state.catalog.items[0]!,subject:"same"}];
+  state.local=[{subject:"same",publication:"proof",revision:"lease",blocked:false,files:staged.files,
+    inspections:staged.inspections.map(i=>({...i,expected:key("declared")})),
+    version:{...staged.versions[0]!,item:"another-policy",status:"active"}}];
+  const event={kind:"requested",demand:state.demands[0]!} as const;
+  const selected=next(state,event,"publish");
+  expect(selected.versions[0]).toMatchObject({item:"one",status:"private",
+    reusedFrom:{item:"another-policy",revision:"lease"}});
+  for (const change of [{subject:"other"},{blocked:true},{files:[]},{inspections:[]}]) {
+    next({...state,local:[{...state.local[0]!,...change}]},event,"search");
+  }
+  const unresolved=structuredClone(state);
+  unresolved.policy.profiles=[{item:"one",profile:{...profile,require:[[["language","en"]]]}}];
+  next(unresolved,event,"search");
+  const fixed={...state.demands[0]!,pin:{kind:"release" as const,id:"B"}};
+  const refused=next({...state,demands:[fixed]}, {kind:"requested",demand:fixed});
+  expect(refused.versions).toEqual([]);
+  expect(refused.acquisitions[0]?.phase).toBe("exhausted");
+});
+
 test("reviewed backups can hand off only the unspent budget, never repeat the search", () => {
   const empty = files("declared");
   if (empty.kind !== "files-read") throw Error();

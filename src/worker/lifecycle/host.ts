@@ -8,7 +8,7 @@ import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
 import { execute, feedObservation, requireValue, selectedObservation } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
-import type { Action, Defect, Demand, Event, File, ImportGrant, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import type { Action, Attempt, Decision, Defect, Demand, Event, File, ImportGrant, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers, type SearchHold } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { Restoration, SequenceExtent } from "@podible/engine/values/engine";
@@ -16,6 +16,9 @@ import type { Restoration, SequenceExtent } from "@podible/engine/values/engine"
 import { requestChange, restore, some, type FeedOffer, type Session, type Setup } from "./session";
 
 export type Media = {
+  publicationSource?:string;
+  reconcilePublicationChanges?(changes:readonly Extract<Decision["changes"][number],{kind:"activate"}>[],
+    retired:readonly Version[]):Promise<void>;
   selected?: readonly ReleaseOffer[];
   importGrant?: ImportGrant;
   format: string;
@@ -26,6 +29,9 @@ export type Media = {
   demands: Demand[];
   defects?: Defect[];
   active: Version[];
+  local?():Setup["local"];
+  currentLocal?(version:Version):boolean;
+  retireLocal?(version:Version):void;
   restored?: readonly Restoration[];
   withdrawn?: Demand[];
   released?: Demand[];
@@ -33,6 +39,7 @@ export type Media = {
   inspections?: Inspection[];
   extents?: SequenceExtent[];
   lostSources?(transfer:Transfer):readonly {id:string;path:string;size:number}[];
+  report?(decision:Decision, prior:readonly Attempt[], listings:readonly Listing[], at:string):void;
   register(transfer: Transfer, listing: Listing, nativeId: string): void;
   publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[], recovering?: boolean): Promise<Publication>;
   restorePublication?(version:Version, publication:Publication, files:readonly File[]):Promise<void>;
@@ -87,7 +94,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     online?():Promise<boolean>;
     access:Parameters<typeof execute>[2]["access"];
     searchHold: SearchHold;
-    currentFeed(id: number): FeedOffer;
+    currentFeed: NonNullable<Parameters<typeof execute>[2]["currentFeed"]>;
     forwardSaved(session:Session):void;
     retained(setup:Setup): readonly FeedOffer[];
     readers?: readonly Registration[];
@@ -123,8 +130,10 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     const registration=registrationFor(media.format,readers);
     const { readerVersion, schema, fields, source }=registration;
     const {catalog,active,files,inspections,extents}=media;
+    const local=media.local?.(), maximumBytes=media.maximumBytes?.();
     initial={catalog,demands:observed,importGrant,active,files,inspections,extents,defects,source,fields,reader:readerVersion,schema,
-      policy:defaultPolicy(catalog,registration,media.profile)};
+      ...(local?.length && {local}),
+      policy:{...defaultPolicy(catalog,registration,media.profile),...(maximumBytes!==undefined && {maximumBytes})}};
   }
   const io=providers(settings,initial.source ?? media.format);
   if (!saved.length) {
@@ -196,7 +205,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
           JSON.stringify(action.bindings)!==JSON.stringify(value.bindings)) throw Error("Unexpected publication receipt");
       for (const publication of [...prior.state.publications.filter(p=>p.version!==value.version),value]) {
         const version=prior.state.versions.find(v=>v.id===publication.version && v.status==="private");
-        if (version && publication.result.kind==="ready")
+        if (version && publication.result.kind==="ready" && (!version.reusedFrom || media.currentLocal?.(version)))
           await media.restorePublication(version,publication,prior.state.files);
       }
     }
@@ -215,6 +224,20 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   }
   return {
     check,
+    ...(media.publicationSource && {publicationSource:media.publicationSource}),
+    ...(media.reconcilePublicationChanges && {
+      async reconcilePublicationChanges() {
+        turn.check();
+        // The caller sees a working frame. Only this lease's persisted
+        // decision and its resulting versions can authorize link removal.
+        const {last,state}=restore(id,store.read());
+        if (!last) return;
+        const replaced=last.changes.filter(c=>c.kind==="activate").filter(c=>c.previous!==null);
+        const retired=last.changes.flatMap(c=>c.kind==="retire"
+          ? state.versions.filter(v=>v.id===c.version && v.status==="retired" && v.reusedFrom) : []);
+        if (replaced.length || retired.length) await media.reconcilePublicationChanges!(replaced,retired);
+      },
+    }),
     read() {
       session=restore(id,store.read(session.turn),session);
       // An independent grant survives withdrawal. Only current viewers may
@@ -222,6 +245,16 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       const event=session.input.event;
       if (!session.last && session.state.importGrant && event.kind==="receipt" && event.receipt.result.kind==="publication")
         session={...session,state:{...session.state,demands:current().demands}};
+      // A saved verified receipt proves the destination, not that the
+      // source is still available to authorize this particular handoff.
+      if (!session.last && event.kind==="receipt" && event.receipt.result.kind==="publication") {
+        const {version}=event.receipt.result.value;
+        const staged=session.state.versions.find(v=>v.id===version && v.status==="private");
+        if (staged?.reusedFrom && !media.currentLocal?.(staged)) {
+          const local=(session.state.local ?? []).filter(l=>l.revision!==staged.reusedFrom!.revision);
+          session={...session,state:{...session.state,local}};
+        }
+      }
       return session;
     },
     project(decision,next) {
@@ -234,12 +267,17 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
           const {infoHash}=inspectMetainfo(requireValue(session.descriptors.get(key)));
           media.register(change.transfer,listing,infoHash);
         }
+        if (change.kind==="retire") {
+          const retired=next.versions.find(v=>v.id===change.version);
+          if (retired?.reusedFrom) media.retireLocal?.(retired);
+        }
         if (change.kind==="activate") {
           const version=requireValue(next.versions.find(v=>v.id===change.version));
           const publication=requireValue(next.publications.find(p=>p.version===version.id && p.result.kind==="ready" && change.proofs.includes(p.result.proof)));
           batch.push({version,publication,previous:change.previous});
         }
       }
+      media.report?.(decision,state.attempts,session.discovery.listings,session.input.at);
       if (batch.length) media.activate(batch,next.files);
       if (!next.catalog || !next.policy) throw Error("Lost acquisition scope");
       session={...session,last:decision,state:{...next,catalog:next.catalog,policy:next.policy}};
@@ -272,7 +310,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       if (withdrawn && action.kind!=="reconcile") throw Error("Only registration reconciliation is allowed");
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
       const boundary={io,online,access,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
-        lostSources:media.lostSources,publish:media.publish,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
+        lostSources:media.lostSources,publish:media.publish,currentLocal:media.currentLocal,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },
     async interrupt(wake) {
@@ -292,6 +330,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     finish() {
       if (withdrawn && session.state.acquisitions.some(a=>a.phase==="withdrawn")) return {to:"cancelled"};
       const completed=session.state.acquisitions.find(a=>a.phase==="satisfied");
+      if (!completed && session.state.acquisitions.some(a=>a.phase==="exhausted")) return {to:"done"};
       if (!completed)
         throw Error("Acquisition unresolved: "+session.last?.reasons.map(r=>r.reason).join(","));
       return completed.remainingItems?.length ? {to:"handoff"} : {to:"done"};

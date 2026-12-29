@@ -8,8 +8,6 @@ import { meterAgentProvider } from "../agent-usage";
 const limits = {
   movie: { turns: 8, timeout: 1000, missing: "Configure the existing agents API key to enable movie semantic review" },
   tv: { turns: 32, timeout: 120_000, missing: "Configure the existing agent API key for TV review" },
-  "book-feed": { turns: 4, timeout: 1000, missing: "Configure the existing agents API key to enable book RSS matching" },
-  "tv-feed": { turns: 4, timeout: 60_000, missing: "TV RSS semantic matcher is not configured" },
 };
 
 export function decisionAgent(settings: AppSettings, modelProvider: ModelProvider | undefined,

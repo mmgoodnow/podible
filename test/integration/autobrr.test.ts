@@ -61,7 +61,7 @@ test("autobrr registration uses the global notification API and is idempotent ac
   expect(calls).toEqual(["GET", "POST", "GET", "GET", "PUT", "GET"]);
 });
 
-test("release webhook authenticates, deduplicates deliveries and schedules both matchers without moving RSS", async () => {
+test("release webhook authenticates, deduplicates deliveries and schedules one engine delivery without moving RSS", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
@@ -83,8 +83,9 @@ test("release webhook authenticates, deduplicates deliveries and schedules both 
   expect((await deliver({ ...event, id: "retry", data: { ...event.data, release: { ...release, seeders: 14 } } })).status).toBe(204);
   const jobs = repo.jobs.listRecentJobs();
   expect(jobs.map(j => j.type).sort()).toEqual(["tv_feed_match"]);
-  const { releaseIds, shareIdentity } = JSON.parse(jobs[0]!.payload_json!);
-  expect(shareIdentity).toBe(1);
+  const payload = JSON.parse(jobs[0]!.payload_json!);
+  const { releaseIds } = payload;
+  expect(payload).toEqual({releaseIds:[expect.any(Number)]});
   const [entry] = repo.releaseInbox.entries(releaseIds);
   expect(entry?.result).toMatchObject({
     mediaType: "tv", provider: "Fixture Indexer", seeders: 14,

@@ -3,7 +3,7 @@ import { MetainfoHttpError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
 
 function sameRelease(a: ReleaseOffer, b: ReleaseOffer) {
-  return a.key === b.key && a.provider === b.provider && a.infoHash === b.infoHash &&
+  return a.inboxId === b.inboxId && a.key === b.key && a.provider === b.provider && a.infoHash === b.infoHash &&
     a.sizeBytes === b.sizeBytes && a.title === b.title;
 }
 

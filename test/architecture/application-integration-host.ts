@@ -105,17 +105,11 @@ function prepare(f: Host, feedOnly: boolean) {
       return body.result;
     };
   }
-  function worker(match = feedOnly) {
+  function worker() {
     return operationDispatcher({
       ...f.context, ...bindWorkerFamilies(families), bookTorrentClient: books,
       ...(feedOnly && { modelProvider: reviewer.provider }),
       movieServices: movie.services, tvServices: tv.services, downloadNetworkAvailable: async () => true,
-      bookFeedMatcher: async ({ targets }) => !match ? [] : targets.map(({ bookId, media }) =>
-        ({ bookId, media, releaseIndexes: [0], reason: "Same book" })),
-      movieFeedMatcher: async ({ targets }) => !match ? [] : targets.map(({ targetId }) =>
-        ({ targetId, releaseIndexes: [0], reason: "Same film" })),
-      tvFeedMatcher: async ({ targets }) => !match ? [] : targets.map(({ targetId }) =>
-        ({ targetId, releaseIndexes: [0], reason: "Same show" })),
       indexerFeedGateway: {
         async page(source, mediaType, offset = 0) {
           polled.push(mediaType);

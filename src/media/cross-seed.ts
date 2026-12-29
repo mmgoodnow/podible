@@ -2,7 +2,8 @@ import type { FileRecord } from "@podible/engine/item";
 import type { CrossSeedRepo } from "./cross-seed-state";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import { managedPath } from "./storage-paths";
+import { readManagedObject } from "./managed-object";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { managedClient } from "./managed-transmission";
 import { formatJobs } from "@podible/application/formats";
@@ -105,9 +106,12 @@ async function availableSources(inventory:CatalogSources | ExactInventory,
             if (await adoptBookContent(settings.libraryRoot, sourcePath) !== sourcePath)
               throw new Error("Reuse book source ownership changed");
           } else {
-            z.string().uuid().parse(file.id);
-            if (!file.relative_path.startsWith(`files/${file.id.slice(0, 2)}/${file.id}.`)) throw new Error("Reuse source is not in its registered UUID layout");
+            const extension = path.extname(file.relative_path);
+            if (!extension || file.relative_path !== managedPath(file.id, extension))
+              throw new Error("Reuse source is not in its registered layout");
             sourcePath = path.resolve(contentRoot, file.relative_path);
+            if (file.id.length===64 && readManagedObject(contentRoot,sourcePath,
+              {id:file.id,sizeBytes:file.size_bytes})?.presence!=="present") continue;
           }
           const source = await captureReuseFile({ root: ownedRoot, sourceId: file.id, sourcePath });
           if (source.size === file.size_bytes) sources.set(source.path, source);

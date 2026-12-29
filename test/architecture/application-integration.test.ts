@@ -357,7 +357,7 @@ test("A4.3 trace identity recovery reuse and cleanup through each registered fam
     const feeds = identities.libraryFormats.map(app.retained);
     await f.reopen();
     const rpc = app.serve();
-    const tick = app.worker(true);
+    const tick = app.worker();
     using seeds = spyOn(reuse, "forwardCandidates");
     for (const job of feeds) {
       // Inspect durable admissions without asking an external daemon to seed.
@@ -422,7 +422,7 @@ test("A4.3 reject missing families without alternate lifecycle routing", async (
     await app.drain();
     await f.reopen();
     const rpc = app.serve();
-    const tick = app.worker(true);
+    const tick = app.worker();
     const before = () => f.db.query("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values();
     const published = before();
     expect(published).toHaveLength(6);

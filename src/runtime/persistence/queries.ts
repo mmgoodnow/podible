@@ -1,6 +1,7 @@
 import { sql, typedGet } from "@podible/database";
 import { displacement, nextDisplaced } from "@podible/lifecycle/retirement";
 import type { Database } from "bun:sqlite";
+import { settings } from "./accounts";
 import { ActivityReads } from "../../activity-reads";
 import { claimAcquisitionLatency, readAcquisitionEventTime } from "../../db/acquisition-latency";
 import { healthSummary } from "../../db/health-summary";
@@ -39,10 +40,17 @@ export function setStewardshipBindingProof(db: Database, jobs: LibraryStore) {
 }
 
 export function acquisitionLatency(db: Database, jobs: LibraryStore) {
-  jobs.writeFence(db);
+  return publicationLatency(db,jobs.writeFence(db));
+}
+
+export function publicationLatency(db:Database, guard:()=>void) {
+  const state = settings(db, guard);
   return {
+    transaction: state.transaction.bind(state),
+    getJsonState: state.getJsonState.bind(state),
+    setJsonState: state.setJsonState.bind(state),
     claimAcquisitionLatency: (media: "movie" | "tv", id: number) =>
-      jobs.transaction(() => claimAcquisitionLatency(db, media, id)),
+      state.transaction(() => claimAcquisitionLatency(db, media, id)),
     readAcquisitionEventTime: readAcquisitionEventTime.bind(null, db),
   };
 }

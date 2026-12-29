@@ -3,9 +3,12 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { publicationFactsSchema } from "@podible/lifecycle/schema";
+import { projectObservations } from "@podible/lifecycle/publication-facts";
 import { revision } from "../../src/db/lifecycle/installation";
 
-test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex timing report requires a completed download and its exact publication (%s)", layout => {
+test.each(["legacy","revision 8","revision 44","revision 61","current"])("the read-only Plex timing report requires a completed download and its exact publication (%s)", layout => {
+  const hasOrigins = layout === "revision 61" || layout === "current";
   const dir = mkdtempSync(path.join(tmpdir(), "plex-latency-report-"));
   const filename = path.join(dir, "podible.sqlite");
   const execution = path.join(dir, "execution.sqlite");
@@ -46,21 +49,26 @@ test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex t
       fixture("movie", 3, 1, 19); // Reused bytes.
       fixture("movie", 4, 4, 20); // Publishing attempt is ambiguous.
       fixture("tv", 5, 4, 21, false); // No recorded acquisition sample.
-      if (layout === "current") fixture("movie", 6, 4, 22); // Transfer without a registration.
+      if (hasOrigins) fixture("movie", 6, 4, 22); // Transfer without a registration.
+      if (layout === "current") {
+        fixture("movie", 7, 4, 23); // Ready event belongs to a different acquisition.
+        fixture("movie", 8, 4, 24); // One contributor lost registration.
+        fixture("movie", 9, 4, 25); // One contributor has no observed completion.
+      }
       if (layout !== "legacy") {
-        const origins = layout === "current" ? "lifecycle_version_origins" : "lifecycle_version_transfers";
+        const origins = hasOrigins ? "lifecycle_version_origins" : "lifecycle_version_transfers";
         db.exec(`CREATE TABLE lifecycle_installation(revision INTEGER);
           INSERT INTO lifecycle_installation VALUES(${layout === "current" ? revision : Number(layout.split(" ")[1])});
           CREATE TABLE lifecycle_requests(id TEXT);
           CREATE TABLE lifecycle_versions(id TEXT, acquisition_id TEXT, created_at);
-          CREATE TABLE lifecycle_acquisitions(id TEXT, reason, created_at, finished_at, decision_json TEXT);
+          CREATE TABLE lifecycle_acquisitions(id TEXT PRIMARY KEY, reason, created_at, finished_at, decision_json TEXT);
           CREATE TABLE lifecycle_acquisition_transfers(acquisition_id TEXT, transfer_id TEXT);
           CREATE TABLE jobs(id, acquisition_id TEXT);
-          ${layout === "current"
+          ${hasOrigins
             ? "CREATE TABLE lifecycle_transfers AS SELECT 'torrent:'||id AS id,nullif(id,6) AS registration_id,observation_json FROM media_torrents"
             : "CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id,observation_json FROM media_torrents"};
           DROP TABLE media_torrents;
-          CREATE TABLE ${origins}(version_id,acquisition_id,transfer_id${layout === "current" ? ",release_id,part" : ""});
+          CREATE TABLE ${origins}(version_id,acquisition_id,transfer_id${hasOrigins ? ",release_id,part" : ""});
           CREATE TABLE lifecycle_origin_holds(version_id);
           DROP TABLE app_state;
           UPDATE tv_versions SET facts_json=json_remove(facts_json,'$.source');`);
@@ -69,7 +77,7 @@ test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex t
               SELECT '${media}:'||id,'${media}:'||acquisition_id,created_at FROM ${media}_versions;
             INSERT INTO ${origins}
               SELECT '${media}:'||id,'${media}:'||acquisition_id,'torrent:'||acquisition_id
-                ${layout === "current" ? ",'offer:'||acquisition_id,0" : ""} FROM ${media}_versions;
+                ${hasOrigins ? ",'offer:'||acquisition_id,0" : ""} FROM ${media}_versions;
             CREATE TABLE ${media}_version_keys AS SELECT id,facts_json,'${media}:'||id AS version_id FROM ${media}_versions;
             DROP TABLE ${media}_versions;
             CREATE TABLE ${media}_attempt_keys AS SELECT id,target_id,NULL AS request_id FROM ${media}_acquisitions;
@@ -83,6 +91,30 @@ test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex t
               db.exec(`ALTER TABLE ${name} RENAME TO original_${name}; CREATE VIEW ${name} AS SELECT * FROM original_${name}`);
             else db.exec(`DROP TABLE ${name}`);
           }
+        }
+      }
+      if (layout === "current") {
+        db.exec(publicationFactsSchema);
+        db.exec(`DROP TABLE jobs; DROP TABLE job_executions;
+          UPDATE movie_events SET event_key='movie:'||acquisition_id||':publishing'
+            WHERE stage='publishing' AND acquisition_id<>4;
+          UPDATE movie_events SET acquisition_id=1 WHERE stage='available' AND acquisition_id=7;
+          UPDATE tv_events SET event_key='tv:2:publishing' WHERE id=21;
+          UPDATE tv_version_keys SET facts_json='{}';
+          INSERT INTO lifecycle_transfers VALUES ('torrent:10',10,NULL), ('torrent:11',NULL,NULL), ('torrent:12',12,NULL);
+          INSERT INTO lifecycle_acquisition_transfers VALUES ('tv:2','torrent:10'),('movie:8','torrent:11'),('movie:9','torrent:12');
+          INSERT INTO lifecycle_version_origins VALUES ('tv:102','tv:2','torrent:10','offer:10',1),
+            ('movie:108','movie:8','torrent:11','offer:11',1), ('movie:109','movie:9','torrent:12','offer:12',1);`);
+        // Use the worker's sealed observations. The mutable snapshot for TV
+        // says 4 seconds, while the final contributor completed at 6 seconds.
+        for (const id of [1,2,3,4,7,8,9,10]) {
+          const owner = id===2 || id===10 ? "tv:2" : "movie:"+id;
+          projectObservations(db, owner, id, [{ kind:"record-transfer", transfer: {
+            id:"torrent:"+id, release:"offer:"+id, authority:"managed", state:"seeding",
+            placement:{ client:"client", target:owner, device:"device", root:"root" },
+            protection:"isolated-writes", bindings:[], members:[{index:0,complete:true}],
+            obligation:"unknown", seededSeconds:0, completedAt:stamp(id===10 ? 6 : id===3 ? 1 : 4),
+          }}]);
         }
       }
     }
@@ -108,10 +140,17 @@ test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex t
       }
     }
     const result = Bun.spawnSync([process.execPath, "run", path.resolve(import.meta.dir, "../../scripts/report-plex-latency.ts"),
-      "--db", filename, "--execution-db", execution, "--since", stamp(18), "--limit", "1"]);
+      "--db", filename, "--execution-db", execution, "--since", stamp(18), "--limit", layout === "current" ? "10" : "1"]);
     expect(result.stderr.toString()).toBe("");
     expect(result.exitCode).toBe(0);
     const { report } = JSON.parse(result.stdout.toString());
+    if (layout === "current") {
+      expect(report[0].samples).toMatchObject([{ acquisitionId:1, versionId:101, totalMs:14000, timeline:null }]);
+      expect(report[1].samples).toMatchObject([{ acquisitionId:2, versionId:102, completeAt:stamp(6),
+        preparationMs:2000, publicationMs:26000, totalMs:28000, timeline:null }]);
+      expect(report.map((row:{samples:unknown[]})=>row.samples.length)).toEqual([1,1]);
+      return;
+    }
     expect(report).toMatchObject([
       { media: "movie", targetMs: 12000, candidatesExamined: 3, samples: [{ acquisitionId: 1, versionId: 101, preparationMs: 4000, publicationMs: 10000, totalMs: 14000, underTarget: false }] },
       { media: "tv", candidatesExamined: 1, samples: [{ acquisitionId: 2, versionId: 102, preparationMs: 4000, publicationMs: 26000, totalMs: 30000,

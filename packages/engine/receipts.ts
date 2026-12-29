@@ -98,7 +98,7 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
           prior.placement.target!==value.placement.target || prior.placement.root!==value.placement.root ||
           (prior.registration && prior.registration!==value.registration) || (prior.identity && prior.identity!==value.identity)))
         throw Error("Transfer observation changed registration");
-      const transfer = sample && value.state==="receiving" ? {...value,progress:{
+      const transfer = sample && (value.state==="receiving" || value.state==="error") ? {...value,progress:{
         ...advanceDownloadProgress({...sample,state:"downloading",complete:false},
           prior?.progress?.offline || sample.offline ? undefined : prior?.progress),offline:sample.offline,
       }} : value;

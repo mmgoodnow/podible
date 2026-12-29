@@ -1,3 +1,4 @@
+import type { Transfer } from "./values/engine";
 import { readPartSnapshot } from "./parts";
 
 export type TransferObservation = {
@@ -115,6 +116,20 @@ export function advanceDownloadProgress(snapshot: TransferObservation, previous?
 
 function downloadDeadline(progress: DownloadProgress, stallMs: number) {
   return Math.min(progress.startedAt + DOWNLOAD_LIMIT_MS, stallMs > 0 ? progress.progressedAt + stallMs : Infinity);
+}
+
+// The observer needs network evidence only if the same sample could
+// open recovery. An outage suspends both clocks until the first live poll.
+export function recoveryDue(value: Transfer) {
+  const p = value.progress;
+  return !p?.offline && ((value.state === "error" && !!value.registration) ||
+    (!!p && p.now >= downloadDeadline(p, DOWNLOAD_STALL_MS)));
+}
+
+export function needsConnectivity(value:Transfer, previous:Transfer["progress"], seen:TransferObservation) {
+  return !!previous?.offline || recoveryDue({...value, progress:{
+    ...advanceDownloadProgress(seen,previous), offline:false,
+  }});
 }
 
 function progressWindow(seen:TransferObservation, previous:DownloadProgress|undefined, stallMs:number, resumable:boolean) {

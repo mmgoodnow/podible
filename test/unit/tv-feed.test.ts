@@ -1,9 +1,8 @@
-import { forRefreshFeedOffer, forStateRead } from "../fixtures/inputs";
+import { forStateRead } from "../fixtures/inputs";
 import { feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { expect, test } from "bun:test";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { finishFixtureVideo } from "../fixtures/pressure";
-import { feedInventory, refreshFeedOffer } from "../../src/media/feed-offers";
 import { plausibleEpisodes } from "@podible/tv/episodes";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
@@ -22,13 +21,10 @@ function catalog(key = "anidb:5373", episodeBase = 100): TvCatalogEntry {
         { scheme: "anidb", season: 1, episode: i, absolute: null, source: "anime-list:explicit" }],
     })) };
 }
-function release(id: string, mediaType: IndexerMedia = "tv"): SearchResult<IndexerMedia> {
-  return { title: `Native release alias ${id} [pack]`, provider: "Shared TV provider", mediaType,
-    guid: id, url: `https://private.invalid/${id}?apikey=private-feed-secret`, sizeBytes: 1000,
-    infoHash: null, seeders: 2, leechers: null, raw: { attr: [
-      { name: "tvdbid", value: "79525" }, { name: "anidbid", value: "5373" },
-      { name: "description", value: "untrusted-private-description" },
-    ] } };
+function release(episode: number, guid: string): SearchResult<"tv"> {
+  return { title: `Native release alias S02E${episode} 1080p WEB`, provider: "Shared TV provider", mediaType: "tv",
+    guid, url: `https://private.invalid/${guid}`, sizeBytes: 1000, infoHash: null, seeders: 2,
+    leechers: null, raw: { attr: [{ name: "tvdbid", value: "79525" }] } };
 }
 function setup() {
   const db = openDatabase(":memory:");
@@ -42,12 +38,11 @@ function setup() {
   const feedId = "tv-shared-fixture";
   repo.releaseInbox.ensureFeed(feedId, "Shared TV provider", "tv", new Date().toISOString());
   const ingest = (...results: SearchResult<IndexerMedia>[]) => repo.releaseInbox.ingest(feedId, results, new Date().toISOString());
-  const ids = ingest(release("one"), release("two"));
+  const ids = ingest(release(13,"covered"),release(14,"withdrawn"),release(15,"future"),release(16,"undated"));
   const job = (releaseIds = ids) => repo.jobs.schedule({ type: "tv_feed_match", payload: { releaseIds }, maxAttempts: 3 });
   const ctx: FeedHost = { db, getSettings: () => settings };
   const acquisitions = () => repo.tv.acquisitions(requested.targetId);
-  const receipts = () => db.query("SELECT * FROM release_considerations ORDER BY release_id,target_revision").all();
-  return { db, repo, settings, users, input, requested, feedId, ids, ingest, job, ctx, acquisitions, receipts };
+  return { db, repo, settings, users, input, requested, feedId, ids, ingest, job, ctx, acquisitions };
 }
 type Fixture = ReturnType<typeof setup>;
 async function fixture(action: (f: Fixture) => Promise<void> | void) {
@@ -69,15 +64,24 @@ function publish(f: Fixture, episodeIds: number[]) {
 test("published coverage, withdrawn requests, future/undated episodes never trigger feed acquisitions", () => fixture(async f => {
   publish(f, [f.requested.episodeIds[0]!]);
   const before = f.acquisitions().length;
-  let calls = 0;
-  await feedTask(f.ctx, f.job(), async () => { calls++; return []; });
-  expect(calls).toBe(0);
-  expect(f.acquisitions()).toHaveLength(before);
-  expect(f.receipts()).toEqual([]);
   const requested = f.repo.tv.request(f.users[1]!.id, f.input, f.settings.movies.qualityPolicy, ["tvdb:102"]);
+  const job = f.job();
   f.repo.tv.withdrawRequest(requested.requestId);
-  await feedTask(f.ctx, f.job(), async () => { calls++; return []; });
-  expect(calls).toBe(0);
+  expect(await feedTask(f.ctx,job)).toBe("done");
+  expect(f.acquisitions()).toHaveLength(before);
+  const events = f.db.query("SELECT event->>'$.kind' FROM lifecycle_engine_events WHERE source_job_id=? ORDER BY id");
+  expect(events.values(job.id)).toContainEqual(["batch"]);
+  const deliveries = f.db.query("SELECT release_id FROM lifecycle_engine_deliveries WHERE source_job_id=?");
+  expect(deliveries.values(job.id)).toEqual([]);
+
+  // A fresh request for the very same aired episode must now match.
+  const restored = f.repo.tv.request(f.users[1]!.id, f.input, f.settings.movies.qualityPolicy, ["tvdb:102"]);
+  const next = f.job(f.ingest(release(14,"requested")));
+  expect(await feedTask(f.ctx,next)).toBe("done");
+  expect(f.acquisitions()).toHaveLength(before+1);
+  const assigned = f.db.query(`SELECT DISTINCT item_id FROM lifecycle_engine_deliveries
+    JOIN lifecycle_acquisition_items USING(acquisition_id) WHERE source_job_id=?`);
+  expect(assigned.values(next.id)).toEqual([["tv:"+restored.targetId+":"+restored.episodeIds[0]]]);
 }));
 
 test("operator pilot state stays private, bounded, and independent of Settings replacement", () => fixture(f => {
@@ -109,37 +113,11 @@ test("a TV title may narrow routing on any explicit numbering, not prove episode
     expect(plausibleEpisodes(name,episodes)).toBeNull();
 });
 
-test("TV feed refresh uses current provider URL but rejects identity drift or cross-domain rows", () => fixture(async f => {
-  const original = feedInventory(f.repo,"tv",f.ids)(f.ids[0]!).offer;
-  const changedUrl = { ...release("one"), url: "https://private.invalid/renewed?apikey=new-secret" };
-  expect(f.ingest(changedUrl)).toEqual([]);
-  const fresh = refreshFeedOffer(forRefreshFeedOffer(f.repo), "tv", original);
-  expect(fresh.key).toBe(original.key);
-  expect(fresh.url).toBe(changedUrl.url);
-  expect(original.url).toBe(release("one").url);
-  f.db.query("UPDATE release_inbox SET payload_json=? WHERE id=?").run(JSON.stringify({ ...changedUrl, title: "Different release identity" }), original.inboxId!);
-  expect(() => refreshFeedOffer(forRefreshFeedOffer(f.repo), "tv", original)).toThrow("immutable identity");
-  f.db.query("UPDATE release_inbox SET payload_json=? WHERE id=?").run(JSON.stringify(release("one", "movie")), original.inboxId!);
-  expect(() => refreshFeedOffer(forRefreshFeedOffer(f.repo), "tv", original)).toThrow("missing from the inbox");
-  expect(() => refreshFeedOffer(forRefreshFeedOffer(f.repo), "tv", { ...original, inboxId: 999999 })).toThrow("missing");
-}));
-
-
-
 test("withdrawing between RSS admission and dispatch leaves no demand or new acquisition", () => fixture(async f => {
   const job = f.job();
   f.repo.tv.withdrawRequest(f.requested.requestId);
   expect(f.db.query("SELECT id FROM lifecycle_demands WHERE id=? AND withdrawn_at IS NULL").all("tv:" + f.requested.requestId)).toEqual([]);
   await feedTask(f.ctx, job);
   expect(f.acquisitions()).toEqual([]);
-  expect(f.receipts()).toEqual([]);
-}));
-
-test("missing and cross-domain inbox entries cannot become TV offers", () => fixture(f => {
-  const [movie] = f.ingest(release("movie", "movie"));
-  const lookup = feedInventory(f.repo, "tv", [...f.ids, movie!, 999999]);
-  expect(() => lookup(movie!)).toThrow("missing from the inbox");
-  expect(() => lookup(999999)).toThrow("missing from the inbox");
-  expect(f.acquisitions()).toEqual([]);
-  expect(f.receipts()).toEqual([]);
+  expect(f.db.query("SELECT release_id FROM lifecycle_engine_deliveries WHERE source_job_id=?").all(job.id)).toEqual([]);
 }));

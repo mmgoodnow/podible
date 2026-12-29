@@ -1,3 +1,5 @@
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { videoClock } from "../fixtures/video-providers";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { forCrossSeedOffer, forMovieAdmission } from "../fixtures/inputs";
@@ -104,6 +106,44 @@ test("a second acquisition joining during the last stall check keeps the origina
   } finally { await s.close(); }
 });
 
+test("a local source withdrawn during destination verification cannot authorize another publication",async()=>{
+  const s=await movieLibrary();
+  try {
+    using ports=s.providers();
+    using clock=videoClock(s.db);
+    const tick=operationDispatcher(s.context);
+    s.fixture.addOffer("first",1280);
+    s.enqueue();
+    await tick();
+    clock.advance();
+    await tick();
+    const first=s.repo.movies.target(s.request.targetId)?.active_version_id;
+    expect(first).toBeGreaterThan(0);
+    const links=async()=> (await readdir(join(s.root,"views/plex/movies"),{recursive:true,withFileTypes:true}))
+      .filter(entry=>entry.isSymbolicLink()).map(entry=>entry.name);
+    const before=await links();
+    expect(before).toHaveLength(1);
+    const second=s.repo.movies.request(s.user.id,fixtureMovie,{...policy,preferredCodecs:["h264"]});
+    queueMovieAcquisition(forMovieAdmission(s.repo),second.targetId,"initial");
+    const verify=s.fixture.services.library.verify;
+    s.fixture.services.library.verify=async()=>{
+      s.fixture.services.library.verify=verify;
+      s.repo.movies.withdrawRequest(s.request.requestId);
+      s.fixture.addOffer("replacement",1920);
+      return true;
+    };
+    await tick();
+    expect(s.repo.movies.target(second.targetId)?.active_version_id).toBeNull();
+    expect(s.fixture.stats).toMatchObject({searches:2,snatches:2});
+    expect(await links()).toEqual(before);
+    expect(s.db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get("movie:"+second.targetId)).toBeNull();
+    clock.advance();
+    await operationDispatcher(s.context)();
+    expect(s.repo.movies.target(second.targetId)?.active_version_id).toBeGreaterThan(first!);
+    expect(s.fixture.stats).toMatchObject({searches:2,snatches:2});
+  } finally {await s.close();}
+});
+
 test("local fulfillment skips search but an upgrade still downloads and reuses saved matches", async () => {
   const s = await movieLibrary();
   try {
@@ -128,9 +168,14 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     expect(repo.movies.target(second.targetId)?.active_version_id).toBe(version);
     expect(stats).toMatchObject({searches:1,snatches:1});
     const better = fixture.addOffer("better",1920);
-    const copy = {...better,key:"saved",provider:"Other",url:"https://other.invalid/copy"};
+    // A second tracker has the same payload under a different torrent name.
+    // An alias for the winner's already registered info hash needs no work.
+    const copy = {...fixture.addOffer("saved",1920,false,undefined,undefined,Buffer.from("synthetic movie bytes better")),
+      provider:"Other",url:"https://other.invalid/copy"};
+    const alias = {...better,key:"same",provider:"Alias",url:"https://alias.invalid/same"};
+    expect(copy.infoHash).not.toBe(better.infoHash);
     const search = services.search;
-    services.search = async (...args) => ({...await search(...args),offers:[better,copy]});
+    services.search = async (...args) => ({...await search(...args),offers:[better,copy,alias]});
     const upgrade = s.enqueue("upgrade");
     await tick();
     clock.advance();
@@ -139,6 +184,7 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     expect(repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(version!);
     expect(repo.movies.target(second.targetId)?.active_version_id).toBe(version);
     expect(stats).toMatchObject({searches:2,snatches:2});
+    expect(repo.crossSeed.receipts()).toHaveLength(1);
     const [receipt] = repo.crossSeed.receipts();
     expect(receipt?.origin).toBe("acquisition-search");
     expect(crossSeedOffer(forCrossSeedOffer(repo),receipt!.command)).toMatchObject(copy);

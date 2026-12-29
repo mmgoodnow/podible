@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import {expect,spyOn,test} from "bun:test";
 import { join } from "node:path";
 import { provenFiles } from "@podible/lifecycle/store";
+import { journal } from "@podible/lifecycle/engine-journal";
+import { restore } from "../../src/worker/lifecycle/session";
 import { LostLease } from "../../src/runtime/lease";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import {assertAssemblyReplay} from "../architecture/lifecycle-assembly-replay";
@@ -160,13 +162,19 @@ test.each(["matching","reversed","withdrawn matching","withdrawn reversed"])("a 
     f.complete(i);
     f.reopen();
     expect(f.signal(i)).toBe(1);
-    if (i===1 && reversed) await expect(f.tick()).rejects.toThrow("Acquisition unresolved: pin");
-    else expect(await f.tick()).toBe(true);
+    expect(await f.tick()).toBe(true);
   }
   expect(f.searches).toBe(0);
   f.expectGroup();
   const edition = f.repo.assets.editions(f.book.id).audio;
   if (reversed) {
+    f.reopen();
+    const owner=f.owner(0);
+    const saved=restore(owner,journal(f.db,owner).read());
+    expect(saved.state.acquisitions).toMatchObject([{phase:"exhausted"}]);
+    expect(saved.last?.reasons.some(r=>r.reason==="pin")).toBe(true);
+    expect(saved.last?.effects).toEqual([]);
+    expect(f.op(0)).toMatchObject({status:"done",failures:0});
     expect(edition).toBeNull();
     expect(f.db.query("SELECT 1 FROM lifecycle_publications WHERE status='active'").values()).toEqual([]);
   } else {

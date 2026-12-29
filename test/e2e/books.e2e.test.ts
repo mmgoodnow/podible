@@ -181,7 +181,6 @@ describe("books e2e", () => {
       db: repo.db,
       getSettings: () => repo.settings.ensureSettings(),
       bookTorrentClient,
-      bookFeedMatcher: async () => [],
       downloadNetworkAvailable: async () => true,
       shouldStop: () => stopWorker,
     };

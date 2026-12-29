@@ -18,13 +18,21 @@ export const evidenceSchema = z.object({
 const prefix = "release-health:torrent:";
 export const stateKey = (torrentId: number) => prefix + id.parse(torrentId);
 
-export function blockedOffer(db: Database, offer: { key:string; infoHash:string | null }) {
+export function blockedOffer(db: Database, offer: { key:string; infoHash:string | null }, transfer?:string) {
   const hash = offer.infoHash?.toLowerCase() ?? "";
   const rows = typedAll(db, dbSql.selectFrom("app_state").select("value_json")
     .where("key", ">=", prefix).where("key", "<", prefix + "~")
     .where(sql<boolean>`(nullif(json_extract(value_json,'$.source.offerKey'),'')=${offer.key}
       OR (${hash}<>'' AND lower(json_extract(value_json,'$.source.nativeId'))=${hash}))`));
-  return rows.some(row => evidenceSchema.parse(JSON.parse(row.value_json)).status === "confirmed-nuked");
+  return rows.some(row => {
+    const {source}=evidenceSchema.parse(JSON.parse(row.value_json));
+    // A matching hash or key blocks a new add. Only a report about the
+    // exact registered origin can authorize replacing an existing copy.
+    return transfer===undefined || (source.nativeId.toLowerCase()===hash &&
+      transfer==="torrent:"+source.clientId+":"+source.nativeId &&
+      !!typedGet(db,dbSql.selectFrom("lifecycle_transfers").select("id")
+        .where("id","=",transfer).where("registration_id","=",source.id)));
+  });
 }
 
 

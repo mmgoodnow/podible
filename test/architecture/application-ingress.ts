@@ -159,7 +159,7 @@ async function traceActions({ repo, post, rpc, deliver }: Fixture, calls: string
   const { releaseIds } = JSON.parse(matches[0]!.payload_json!);
   expect(repo.releaseInbox.entries(releaseIds)).toMatchObject([{ result: { provider: "Fixture", url: download } }]);
   const deadline = performance.now() + 1800;
-  await runWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {}, movieFeedMatcher: async () => [],
+  await runWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {},
     shouldStop: () => performance.now() > deadline || [jobId, matches[0]!.id].every(id => repo.jobs.getJobStatus(id) === "succeeded") });
   expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
   expect(repo.jobs.getJobStatus(matches[0]!.id)).toBe("succeeded");

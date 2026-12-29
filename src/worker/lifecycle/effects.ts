@@ -1,3 +1,5 @@
+import { destinationBusy } from "@podible/engine/activation";
+import { needsConnectivity } from "@podible/engine/observation";
 import { controlTransfer } from "../../media/transfer-controls";
 import { withRegistrationLock } from "../../media/torrent-use";
 import { createHash } from "node:crypto";
@@ -30,10 +32,11 @@ type Boundary = PeerBoundary & {
   maximumBytes?():number|undefined;
   searchHold?: SearchHold;
   restored?: boolean;
-  currentFeed?(id: number): FeedOffer;
+  currentFeed?(media:string,id:number,prior:ReleaseOffer,endpoint?:string):ReleaseOffer;
   minimumFree:number;
   lostSources?(transfer:Transfer):readonly {id:string;path:string;size:number}[];
   readProperties?(file:File):Promise<Terms>;
+  currentLocal?(version:Version):boolean;
   publish(version:Version, files:readonly File[], destination:string, versions:readonly Version[],recovering?:boolean):Promise<Publication>;
 };
 const digest = (v:unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -223,8 +226,12 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const o=selected ? {...retainedRelease(saved,selected), attributes:selected.attributes} : saved;
       const source=listing(o.key);
       if (source.revision!==action.revision) throw Error("Stale listing");
+      const feed=source.foundBy.find(v=>v.via==="feed" && v.entry===String(o.inboxId));
+      if (!feed && source.foundBy.some(v=>v.via==="feed") && o.inboxId!==undefined)
+        throw Error("Mismatched retained feed entry");
       const current=o.inboxId !== undefined && boundary.currentFeed ?
-        retainedRelease(o,boundary.currentFeed(o.inboxId)) : o;
+        boundary.currentFeed(setup.source ?? catalog.items[0].format,o.inboxId,o,
+          feed?.via==="feed" ? feed.endpoint : undefined) : o;
       const origin=source.foundBy.find(v=>v.via==="search" && v.endpoint===o.provider);
       const refresh=boundary.restored && o.inboxId===undefined && origin?.via==="search" ?
         () => io.search(origin.text,o.provider) : undefined;
@@ -292,7 +299,8 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       };
       let prefilled=false;
       if (action.kind==="add") {
-        if (blocked() || meta.size>(boundary.maximumBytes?.() ?? Infinity)) throw Error("Release no longer eligible");
+        if (blocked()) return conflict;
+        if (meta.size>(boundary.maximumBytes?.() ?? Infinity)) return {result:{kind:"invalid",reason:"oversize"}};
         try {
           const prior=await io.client.inspect(ref,meta.files);
           check();
@@ -301,6 +309,8 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           throw Error("Unexpected existing registration");
         } catch(e) { if (!(e instanceof TorrentNotFoundError)) throw e; }
         check();
+        if (blocked()) return conflict;
+        if (meta.size>(boundary.maximumBytes?.() ?? Infinity)) return {result:{kind:"invalid",reason:"oversize"}};
         const metainfo=requireValue(descriptors.get(release));
         let sources;
         if (action.access.kind==="read-only") {
@@ -308,7 +318,8 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           if (!io.client.capabilities?.readOnlySeeding || !io.client.resumeSeedOnly || !io.client.recheck || !io.contentRoot)
             return {result:{kind:"invalid",reason:"reuse-mismatch"}};
           sources=await verifiedSources(io.contentRoot,meta.files,metainfo,meta.infoHash,action.access.existing,state.files,check);
-          if (blocked() || meta.size>(boundary.maximumBytes?.() ?? Infinity)) throw Error("Release no longer eligible");
+          if (blocked()) return conflict;
+          if (meta.size>(boundary.maximumBytes?.() ?? Infinity)) return {result:{kind:"invalid",reason:"oversize"}};
           // This is the only conclusive mismatch before any external mutation.
           // A writable add, if warranted, requires a separate engine intent.
           if (!sources) return {result:{kind:"invalid",reason:"reuse-mismatch"}};
@@ -434,13 +445,20 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const stopped=row.state==="inactive" && (denied || (inquiry && (seedOnly || !row.complete)) ||
         (action.kind==="observe-transfer" && "state" in selected && selected.state==="checking" && !row.complete));
       const value:Transfer={ id:"torrent:"+ref.clientId+":"+ref.nativeId, release, placement,
+        ...(complete && row.completedAt && {completedAt:row.completedAt}),
         identity:meta.infoHash, ...(prefilled && {prefilled:true}), ...(row.registrationDigest && {registration:row.registrationDigest}), ...(seal && {seal:true}),
         authority:"managed",bindings:existing,protection:row.seedOnly?"read-only":"isolated-writes",
         state:mismatch || row.integrityError || row.errorKind==="unknown" ? "error" : storage?"moving":
           stopped || seal?"stopped":complete?"seeding":row.state==="checking"?"checking":"receiving",
         members:meta.files.map(({path},index)=>({index,complete,...(existing.length && row.seedOnly ? {path} : {})})),obligation:"unknown",seededSeconds:0 };
-      const sample=value.state==="receiving" && !seedOnly ? {observedAt:row.observedAt,bytesDone:row.bytesDone,
-        downloadBytesPerSecond:row.downloadBytesPerSecond,offline:boundary.online ? !await boundary.online() : false} : undefined;
+      let sample;
+      if ((value.state==="receiving" || value.state==="error") && !seedOnly) {
+        const prior=state.transfers.find(t=>t.id===value.id);
+        const probe=needsConnectivity(value,prior?.progress,row);
+        const offline=probe && !await boundary.online?.();
+        if (probe) check();
+        sample={observedAt:row.observedAt,bytesDone:row.bytesDone,downloadBytesPerSecond:row.downloadBytesPerSecond,offline};
+      }
       return {result:{kind:"transfer",value,...(sample && {sample})},facts};
     }
     case "recheck-transfer": {
@@ -531,7 +549,17 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     case "publish":
     case "check-publication": {
       const version=requireValue(state.versions.find(v=>v.id===action.version && v.status==="private"));
-      return {result:{kind:"publication",value:await boundary.publish(version,state.files,action.destination,state.versions, boundary.restored && action.kind==="publish")}};
+      const { destination, bindings } = action;
+      try {
+        const value=await boundary.publish(version,state.files,destination,state.versions,boundary.restored && action.kind==="publish");
+        return {result:{kind:"publication",value}};
+      } catch (error) {
+        const stale=version.reusedFrom && boundary.currentLocal?.(version)===false;
+        if (!stale && !destinationBusy(error)) throw error;
+        boundary.check();
+        return {result:{kind:"publication",value:{ id:digest([destination,version.id,bindings]),
+          destination,version:version.id,bindings,result:{kind:stale?"failed":"pending"} }}};
+      }
     }
     default: throw Error("Unsupported lifecycle effect "+action.kind);
   }

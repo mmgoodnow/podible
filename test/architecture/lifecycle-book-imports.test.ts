@@ -53,7 +53,9 @@ test("A wrong-file report requires the caller's live demand and repairs an equal
     expect(app.sql("SELECT id FROM lifecycle_acquisitions WHERE reason='recovery'")).toEqual([]);
     await unchanged();
     const {jobId} = await app.rpc("library.reportImportIssue", {bookId:id,mediaType:"audio"});
-    expect((await app.rpc("library.reportImportIssue", report)).jobId).toBe(jobId);
+    expect(await app.rpc("library.reportImportIssue", report)).toMatchObject({
+      jobId,action:"wrong_file_review_queued",releaseId:asset.source_release_id,deletedAssetCount:0,deletedAssetFileCount:0,
+    });
     expect(app.sql("SELECT id FROM lifecycle_engine_events WHERE event->>'$.kind'='defect'")).toHaveLength(1);
     expect(f.repo.jobs.getJob(jobId)?.type).toBe("acquisition");
     await unchanged();

@@ -55,7 +55,7 @@ function upgradeOldTiers(tiers: Tiers): Tiers {
   const same = (rows: Tiers) => rows.length === tiers.length && rows.every((row, i) =>
     row.source === tiers[i]!.source && row.resolution === tiers[i]!.resolution);
   const defaults = defaultVideoQualityPolicy.tiers;
-  if (same(defaults.filter(t => t.source !== "unknown"))) return structuredClone(defaults);
+  if (same(defaults.filter(t => t.source !== "unknown"))) return defaults.map(tier => ({...tier}));
   const resolution = tiers[0]!.resolution;
   if (same((["hdtv", "web", "bluray"] as const).map(source => ({ source, resolution }))))
     return [{ source: "unknown", resolution }, ...tiers];

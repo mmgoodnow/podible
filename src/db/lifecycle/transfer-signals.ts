@@ -12,7 +12,7 @@ export function transferSignals(raw: string | null): string[] {
 export function changedSignals(claim: Claim, current: Pick<Claim,"wake_seq"|"state_json">) {
   if (claim.kind!=="acquisition" || claim.wake_seq>=current.wake_seq) return false;
   const cursor = (raw:string|null) => {
-    const {transferSignals:_, ...state} = JSON.parse(raw ?? "{}");
+    const {transferSignals:_, publicationSignal:_publication, ...state} = JSON.parse(raw ?? "{}");
     return JSON.stringify(state);
   };
   return cursor(claim.state_json)===cursor(current.state_json);

@@ -2,7 +2,6 @@ import type { JobRow } from "../../src/app-types";
 import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
 import type { TestStores } from "./stores";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import type { TvFeedMatcher } from "../../src/tv/feed";
 import { tickJob, type WorkerHost } from "./native-worker";
 
 export type FeedHost = WorkerHost;
@@ -31,7 +30,7 @@ export function discoveryTick(host: WorkerHost, jobId: number, options?: Paramet
   }
 }
 
-export async function feedTask(host: WorkerHost, job: JobRow, matcher?: TvFeedMatcher) {
+export async function feedTask(host: WorkerHost, job: JobRow) {
   const { db } = host;
   const run = openLibraryStore(db).getJobExecution(job.id)!.run_id;
   const ops = operations(db);
@@ -42,7 +41,7 @@ export async function feedTask(host: WorkerHost, job: JobRow, matcher?: TvFeedMa
     db.query("UPDATE operations SET status='ready',due_ms=0,state_json=NULL WHERE id=?").run(run);
   else if (op.status === "ready" && op.due_ms > Date.now())
     db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(run);
-  await discoveryTick(matcher ? {...host, tvFeedMatcher: matcher} : host, job.id);
+  await discoveryTick(host, job.id);
   return ops.get(run)!.status;
 }
 

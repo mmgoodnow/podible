@@ -1,4 +1,3 @@
-import { itemKey, type LibraryItemRef } from "./item";
 import { allocateItems } from "./demand";
 
 // Reserve overlapping claims before grouping the remainder. Exclusive alternatives
@@ -15,22 +14,6 @@ export function feedBatches<R, E extends { id: number|string }>(
     if (!exclusive) reserved.push({ job: owner, items: needed });
     return (exclusive ? [selected] : group(selected)).map(items => ({ owner, items, ids: items.map<E["id"]>(item => item.id) }));
   });
-}
-
-export type FeedMatch = { releaseIndexes: number[]; reason: string; reuseOnly?: boolean };
-
-type FeedRelease = { result: { mediaType: string } };
-export function validateMatches<T, M extends FeedMatch>(
-  adapter: { reference(item: T | M): LibraryItemRef }, items: T[], entries: FeedRelease[], matches: M[],
-) {
-  const allowed = new Set(items.map(item => itemKey(adapter.reference(item))));
-  for (const match of matches) {
-    const ref = adapter.reference(match);
-    if (!allowed.has(itemKey(ref)) || !match.releaseIndexes.length ||
-        match.releaseIndexes.some(i => !Number.isInteger(i) || entries[i]?.result.mediaType !== ref.media) ||
-        typeof match.reason !== "string" || !match.reason.trim())
-      throw new Error("Feed matcher returned an unknown scope/release or missing evidence");
-  }
 }
 
 type Gap = "history-exhausted" | "pagination-unsupported" | "repeated-page" | "page-budget-exhausted";

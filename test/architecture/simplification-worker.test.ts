@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import * as driver from "../../src/worker/lifecycle/driver";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { LostLease } from "../../src/runtime/lease";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { assertData } from "../../scripts/stage-0b/architecture/observations";
 import { albumRegistration } from "../fixtures/album-family/lifecycle";
@@ -20,14 +21,29 @@ async function integrations(hostile: boolean) {
   // we can inspect the real, leased capabilities before the first effect.
   using probe = spyOn(driver,"driveLifecycle").mockImplementation(async (turn, work) => {
     inspect(turn, methods("check","active","transaction"), "turn");
-    inspect(work, methods("check","read","project","append","observe","interrupt","finish"), "acquisition");
+    const owner = currentEffects()!.runId;
+    const section = owner.startsWith("acquisition:movie:") ? f.settings.movies.plexSectionId
+      : owner.startsWith("acquisition:tv:") ? f.settings.tv.plexSectionId : undefined;
+    inspect(work, {
+      ...methods("check","read","project","append","observe","interrupt","finish"),
+      ...(section && {publicationSource:"plex:"+section,...methods("reconcilePublicationChanges")}),
+    }, "acquisition");
     turn.check();
     work.check();
     const {state,input} = work.read();
     assertData(state);
     assertData(input);
     const id = state.guards.find(g => g.scope === "lease")!.id;
-    expect(currentEffects()!.runId).toBe("acquisition:" + id);
+    expect(owner).toBe("acquisition:" + id);
+    if (section) {
+      expect(work.reconcilePublicationChanges!.length).toBe(0);
+      if (hostile) {
+        // This first observation has no committed decision. Caller-supplied
+        // changes must neither be inspected nor authorize view cleanup.
+        const forged=new Proxy([], {get() { throw Error("Read caller-supplied publication grant"); }});
+        await Reflect.apply(work.reconcilePublicationChanges!,work,[forged,forged]);
+      }
+    }
     const reserved = f.db.query<{item:string},[string]>(
       "SELECT item_id AS item FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1 ORDER BY item_id"
     ).all(id).map(row => row.item);
@@ -44,6 +60,8 @@ async function integrations(hostile: boolean) {
       const [turn,work] = probe.mock.calls[n]!;
       expect(turn.check).toThrow();
       expect(work.check).toThrow();
+      if (work.reconcilePublicationChanges)
+        await expect(work.reconcilePublicationChanges()).rejects.toThrow(LostLease);
       let entered = false;
       expect(() => turn.transaction(() => { entered = true; })).toThrow();
       expect(entered).toBe(false);

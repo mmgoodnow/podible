@@ -435,10 +435,6 @@ export function forRecoveryService({
   };
 }
 
-export function forRefreshFeedOffer({ releaseInbox }: TestStores) {
-  return { releaseInbox: { entries: releaseInbox.entries.bind(releaseInbox) } };
-}
-
 export function forRegistration({ jobs, registrations }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),

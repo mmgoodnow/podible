@@ -32,6 +32,8 @@ const validDecision = sql`json_valid(reference)
       AND reference ->> '$.reason' IN (SELECT value FROM json_each(${JSON.stringify(rejectionReasons)}))))`;
 // Unary + drops the column's TEXT affinity so SQLite can seek directly
 // into the JSON expression index, rather than scanning it once per job.
+const decisionReceipts = sql`(SELECT receipt AS id, CASE WHEN kind='acquisition' AND id='acquisition:'||(input_json->>'$.acquisitionId')
+  THEN input_json->>'$.acquisitionId' ELSE acquisition_id END AS acquisition_id FROM operations)`;
 function decisions(input: { ids: number[] } | { now: number }) {
   const ids = "ids" in input ? JSON.stringify([...new Set(input.ids)]) : null;
   const owner = "now" in input
@@ -41,7 +43,7 @@ function decisions(input: { ids: number[] } | { now: number }) {
 evidence AS ${ids ? sql`MATERIALIZED` : sql``} (
   SELECT ${ids ? sql`j.id AS source,` : sql``}
     e.item_id,e.sequence,e.occurred_at,e.event,e.reference
-  FROM ${ids ? sql`sources c CROSS JOIN operation_receipts j ON j.id=c.source CROSS JOIN` : sql``}
+  FROM ${ids ? sql`sources c CROSS JOIN ${decisionReceipts} j ON j.id=c.source CROSS JOIN` : sql``}
     lifecycle_events e
   WHERE ${sql.raw(decisionEvents)}
     AND ${owner}
@@ -68,7 +70,7 @@ evidence AS ${ids ? sql`MATERIALIZED` : sql``} (
 // decision owner, not the latest job to touch a particular item.
 export function recentStopIds(db: Database, now: number) {
   return typedAll(db, sql<{id:number}>`
-    SELECT j.id FROM lifecycle_events e CROSS JOIN operation_receipts j
+    SELECT j.id FROM lifecycle_events e CROSS JOIN ${decisionReceipts} j
     WHERE ${sql.raw(decisionEvents)} AND e.occurred_at>${new Date(now-86_400_000).toISOString()} AND e.occurred_at<=${new Date(now).toISOString()}
       AND ${validDecision} AND reference ->> '$.action'='stop'
       AND j.id=reference ->> '$.jobId' AND j.acquisition_id=(${sql.raw(decisionOwner)})
@@ -91,6 +93,27 @@ export function jobDecisions(db: Database, ids: number[]) {
     result.set(row.jobId,list);
   }
   return result;
+}
+
+// An assignment can contain unrelated neighbors. Only project the entries
+// recorded on this offer's decision. Older dispatches kept that link separately.
+export function feedReviews(db:Database, ids:number[]) {
+  return typedAll(db,sql<{release:number;kind:string;item:number;job:number;payload:string}>`
+    WITH reviews AS (
+      SELECT DISTINCT feed.value AS release,e.reference->>'$.feed.kind' AS kind,e.reference->>'$.feed.target' AS item,
+        e.reference->>'$.jobId' AS job,e.occurred_at AS at
+      FROM lifecycle_events e CROSS JOIN json_each(e.reference,'$.feed.entries') feed
+      WHERE ${sql.raw(decisionEvents)}
+        AND e.occurred_at >= (SELECT min(i.first_seen_at) FROM json_each(${JSON.stringify(ids)}) p
+          CROSS JOIN release_inbox i ON i.id=p.value)
+        AND ${validDecision}
+        AND feed.value IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
+      UNION ALL
+      SELECT c.release_id,c.target_kind,c.target_id,c.job_id,c.created_at
+      FROM json_each(${JSON.stringify(ids)}) p CROSS JOIN release_considerations c ON c.release_id=p.value
+    )
+    SELECT r.release,replace(r.kind,'book:','') AS kind,r.item,r.job,i.payload_json AS payload
+    FROM reviews r JOIN release_inbox i ON i.id=r.release ORDER BY r.at DESC,r.job DESC`);
 }
 
 // Never infer a rejection from the job's last error: it may describe a

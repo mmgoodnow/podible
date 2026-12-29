@@ -163,7 +163,7 @@ export class LibraryStore {
     return this.listActivityJobs().filter(job => job.status === "queued" || job.status === "running");
   }
   listRecentJobs(limit = 25): JobRow[] {
-    return this.jobRows(this.jobQuery().orderBy("j.id", "desc").limit(Math.max(1, Math.trunc(limit))));
+    return this.jobRows(this.jobQuery(true).orderBy("j.id", "desc").limit(Math.max(1, Math.trunc(limit))));
   }
   listJobsByType(type: JobRow["type"]): JobRow[] {
     return this.jobRows(this.jobQuery().where("j.type", "=", type).orderBy("j.id", "desc"));
@@ -184,7 +184,7 @@ export class LibraryStore {
       .orderBy("j.id","desc").limit(1))[0] ?? null;
   }
   get acquisitionParts() { return new AcquisitionParts(this.db,this.beforeWrite); }
-  activeBookDownloads(scope: number | number[]) {
+  activeBookDownloads(scope?: number | number[]) {
     return typedAll(this.db, sql<{
       job_id:number; release_id:number; book_id:number; media_type:BookFormat; info_hash:string; registration_id:number;
       placement:string|null;
@@ -212,7 +212,7 @@ export class LibraryStore {
       JOIN lifecycle_transfers t ON t.id=p.transfer_id
       WHERE a.status='open' AND a.authority<>'unknown' AND o.status IN ('ready','waiting','running')
         AND s.phase IN ('snatched','downloading') AND t.registration_id IS NOT NULL
-        AND ${typeof scope === "number" ? sql`b.book_id=${scope}` :
+        AND ${scope === undefined ? sql`1` : typeof scope === "number" ? sql`b.book_id=${scope}` :
           sql`o.receipt IN (SELECT value FROM json_each(${JSON.stringify(scope)}))`}
       ORDER BY o.receipt DESC,b.id,t.registration_id`);
   }
@@ -260,8 +260,8 @@ export class LibraryStore {
     return JSON.parse(row.value) as unknown;
   }
   readBookActivity(bookId: number) {
-    const jobs = this.jobRows(this.jobQuery().where("j.book_id", "=", bookId)
-      .where("j.type", "in", ["acquire", "import", "local_files"]).orderBy("j.id", "desc").limit(12));
+    const jobs = this.jobRows(this.jobQuery(true).where("j.book_id", "=", bookId)
+      .where("j.type", "in", ["acquisition", "acquire", "import", "local_files"]).orderBy("j.id", "desc").limit(12));
     const active = this.bookReservations(bookId, bookFormats);
     const activeDownload = active.length > 0 && !!typedGet(this.db, sql`
       SELECT 1 FROM lifecycle_source_pairs p

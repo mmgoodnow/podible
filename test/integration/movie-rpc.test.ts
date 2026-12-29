@@ -160,7 +160,10 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
     expect(crossOrigin.status).toBe(403);
     expect(users).toHaveLength(2);
     expect(view.stage).toBe("available");
-    expect(view.decisionNote).toContain("fixture");
+    expect(view.decisionNote).toBeNull();
+    expect(view.events.slice(-2)).toMatchObject([{stage:"publishing"},{stage:"available"}]);
+    expect(view.acquisition).toMatchObject({status:"succeeded",error:null});
+    expect(view.quality?.eligibility).toBe("eligible");
   } finally {
     await runtime.stop();
     db.close();

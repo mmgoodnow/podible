@@ -46,7 +46,9 @@ test("a repeated edition request never authorizes the wrong language, performanc
   expect((await request()).jobId).toEqual(first.jobId);
   await drain();
   expect(providers.searches).toBe(1);
-  expect((await request()).status).toBe("no_match");
+  expect(await request()).toMatchObject({status:"no_match",jobId:first.jobId});
+  await drain();
+  expect(providers.searches).toBe(1);
   expect(client.adds).toEqual([]);
   expect(f.db.query("SELECT id FROM lifecycle_acquisitions").all()).toHaveLength(1);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications").all()).toEqual([]);

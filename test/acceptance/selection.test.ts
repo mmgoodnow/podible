@@ -1,4 +1,4 @@
-import { videoProviders } from "../fixtures/video-providers";
+import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { forBookAdmission, forMovieAdmission } from "../fixtures/inputs";
 import {expect,test,spyOn} from "bun:test";
 import {join} from "node:path";
@@ -107,11 +107,82 @@ test("automatic alternatives stop at three across restart while manual selection
         db.run("UPDATE operations SET due_ms=0 WHERE id=?",["acquisition:movie:"+row.id]);
         await operationDispatcher({...s.context,db: repo.db,getSettings:()=>repo.settings.ensureSettings()})();
       }
-      expect(fetched).toEqual(fixed?["alpha"]:["alpha","bravo","bravo","gamma"]);
+      // Equal candidates are ordered by stable release ID, independent of provider order.
+      expect(fetched).toEqual(fixed?["alpha"]:["alpha","bravo","bravo","delta"]);
       expect(stats.snatches).toBe(0);
       const last=s.repo.movies.events(s.request.targetId).at(-1);
       expect(last?.stage).toBe("blocked");
       expect(last?.message).toContain(fixed ? "Choose another release" : "attempts exhausted");
+      expect(s.repo.movies.acquisition(row.id)?.finished_at).toBeTruthy();
+      expect(s.repo.operations.get("acquisition:movie:"+row.id)?.status).toBe("done");
+      const retry=queueMovieAcquisition(forMovieAdmission(s.repo),s.request.targetId,"initial");
+      expect(retry.shared).toBe(false);
+      expect(retry.acquisition.id).not.toBe(row.id);
     } finally {await s.close();}
   }
+});
+
+test("a smaller release limit during add preflight rejects the fixed choice once and allows a new request",async()=>{
+  const s=await movieLibrary();
+  try {
+    using ports=s.providers();
+    const offer=s.fixture.addOffer("selected",1920);
+    const client=s.fixture.services.client;
+    const inspect=client.inspect;
+    let probes=0;
+    client.inspect=async(...args)=>{
+      probes++;
+      const settings=s.repo.settings.ensureSettings();
+      settings.movies.maximumReleaseBytes=10;
+      s.repo.settings.updateSettings(settings);
+      return inspect(...args);
+    };
+    const start=()=>queueMovieAcquisition(forMovieAdmission(s.repo),s.request.targetId,"initial",offer);
+    const original=start();
+    await operationDispatcher(s.context)();
+    expect(s.repo.operations.get("acquisition:movie:"+original.acquisition.id)?.status).toBe("done");
+    expect(probes).toBe(1);
+    expect(s.fixture.stats).toMatchObject({searches:0,snatches:0});
+    const settings=s.repo.settings.ensureSettings();
+    settings.movies.maximumReleaseBytes=1000;
+    s.repo.settings.updateSettings(settings);
+    client.inspect=inspect;
+    const retried=start();
+    expect(retried.shared).toBe(false);
+    await operationDispatcher(s.context)();
+    expect(s.fixture.stats).toMatchObject({searches:0,snatches:1});
+  } finally {await s.close();}
+});
+
+test("an empty search keeps its rejection budget until a fourth candidate arrives after restart",async()=>{
+  const s=await movieLibrary();
+  try {
+    using ports=s.providers();
+    using clock=videoClock(s.db);
+    const {services,stats}=s.fixture;
+    for (const id of ["alpha","bravo","charlie"]) s.fixture.addOffer(id,1920).sizeBytes=null;
+    const settings=s.repo.settings.ensureSettings();
+    settings.movies.maximumReleaseBytes=10;
+    s.repo.settings.updateSettings(settings);
+    const fetch=services.fetchMetainfo;
+    const fetched:string[]=[];
+    services.fetchMetainfo=async(offer,...args)=>{
+      fetched.push(offer.key);
+      return fetch(offer,...args);
+    };
+    const row=s.enqueue();
+    const id="acquisition:movie:"+row.id;
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    expect(s.repo.operations.get(id)).toMatchObject({status:"waiting",state_json:expect.stringContaining("retry")});
+    expect(fetched).toEqual(["alpha","bravo","charlie"]);
+    s.fixture.addOffer("fourth",1920,false,undefined,undefined,Buffer.from("small"));
+    using db=openDatabase(join(s.root,"app.sqlite"));
+    const repo=testStores(db);
+    clock.advance(db);
+    expect(await operationDispatcher({...s.context,db:repo.db,getSettings:()=>repo.settings.ensureSettings()})()).toBe(true);
+    expect(repo.operations.get(id)).toMatchObject({status:"done",failures:0});
+    expect(repo.movies.events(s.request.targetId).at(-1)?.message).toContain("attempts exhausted");
+    expect(fetched).toEqual(["alpha","bravo","charlie"]);
+    expect(stats).toMatchObject({searches:2,snatches:0});
+  } finally {await s.close();}
 });

@@ -128,7 +128,7 @@
       "integration/tv-native.test.ts#own request RPC hides other users' scope and diagnostics; withdrawal preserves shared demand and durable cancellation",
       "integration/cross-seed-backfill.test.ts#backfill RPCs require admin and never accept client-authored download URLs",
       "integration/transfer-metrics-http.test.ts#scrape token grants only metrics access and can be rotated without restarting",
-      "integration/autobrr.test.ts#release webhook authenticates, deduplicates deliveries and schedules both matchers without moving RSS"
+      "integration/autobrr.test.ts#release webhook authenticates, deduplicates deliveries and schedules one engine delivery without moving RSS"
     ],
     "proof": [
       "acceptance/access.test.ts#private requests reject unrelated viewers, stale ids and cross-site writes on the live HTTP router"
@@ -296,8 +296,9 @@
       "integration/shared-release.test.ts#a shared request survives an empty search and withdrawal, then resumes from RSS after restart",
       "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
       "integration/movie-acquisition.test.ts#a movie cannot select a changed torrent under an existing cross-seed source key",
-      "integration/tv-acquisition.test.ts#TV fetch resolves the current inbox URL even when it rotates after selection",
-      "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs"
+      "integration/movie-acquisition.test.ts#a held RSS download refuses a missing, moved or changed inbox entry before retry",
+      "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs",
+      "unit/tv-feed.test.ts#published coverage, withdrawn requests, future/undated episodes never trigger feed acquisitions"
     ],
     "proof": [
       "acceptance/seeding.test.ts#saved search, RSS and rescan share one live add in either order",
@@ -319,10 +320,13 @@
       "architecture/lifecycle-tv-consolidation.test.ts#RSS consolidates three 1080p episode transfers into one verified season pack without churn",
       "integration/transfer-manager.test.ts#an upgrade requiring local reuse never falls back to a full download",
       "integration/tv-acquisition.test.ts#an RSS miss with a partial local pack cannot authorize a title search",
-      "architecture/lifecycle-cross-seeding.test.ts#A saved movie alternative survives a lost registration reply without another search, add or publication"
+      "architecture/lifecycle-cross-seeding.test.ts#A saved movie alternative survives a lost registration reply without another search, add or publication",
+      "unit/lifecycle-step.test.ts#verified local playback satisfies another policy only for the same subject with every requirement proved",
+      "integration/movie-acquisition.test.ts#two requested movie policies share compatible bytes and keep independent publications"
     ],
     "proof": [
-      "acceptance/discovery.test.ts#local fulfillment skips search but an upgrade still downloads and reuses saved matches"
+      "acceptance/discovery.test.ts#local fulfillment skips search but an upgrade still downloads and reuses saved matches",
+      "acceptance/discovery.test.ts#a local source withdrawn during destination verification cannot authorize another publication"
     ]
   },
   {
@@ -368,6 +372,8 @@
       "integration/tv-sync.test.ts#one unresolved approved season cannot silently truncate a partially matching Seerr approval"
     ],
     "proof": [
+      "acceptance/selection.test.ts#an empty search keeps its rejection budget until a fourth candidate arrives after restart",
+      "acceptance/selection.test.ts#a smaller release limit during add preflight rejects the fixed choice once and allows a new request",
       "acceptance/selection.test.ts#invented primary releases cannot download and bad optional copies never veto a real release",
       "acceptance/selection.test.ts#automatic alternatives stop at three across restart while manual selection never substitutes",
       "acceptance/observation.test.ts#full storage before and after torrent admission preserves the same selected release"
@@ -379,6 +385,7 @@
     "requirement": "If you pick a specific release or recording and Podible can’t use it, it should tell you why instead of silently picking another. For automatic requests, try a limited number of alternatives. Remember failed attempts after restart and explain why the search stopped.",
     "remaining": "",
     "checks": [
+      "integration/book-performance-bindings.test.ts#a repeated edition request never authorizes the wrong language, performance or narrator",
       "integration/transfer-group.test.ts#a manual release group publishes only in the selected order after restart: withdrawn reversed",
       "integration/transfer-group.test.ts#a manual release group publishes only in the selected order after restart: withdrawn matching",
       "integration/transfer-group.test.ts#an independent import cannot inherit changed selection after restart",
@@ -415,6 +422,11 @@
     "requirement": "Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.",
     "remaining": "",
     "checks": [
+      "integration/release-health.test.ts#confirmed nuke recovery does not download a lower-tier candidate",
+      "integration/release-health.test.ts#failed replacement import retains old selection, old view and durable nuke evidence",
+      "integration/release-health.test.ts#nuke replacement still enforces actual identity requirements",
+      "integration/release-health.test.ts#nuke replacement still enforces actual cut requirements",
+      "integration/release-health.test.ts#nuke replacement still enforces actual language requirements",
       "unit/movie-quality.test.ts#the default puts unknown at the bottom of each resolution",
       "unit/movie-quality.test.ts#only the saved ordering decides whether unlabeled 1080p beats WEB at either size",
       "unit/movie-quality.test.ts#an unlabeled tier admits no excluded named source and is never a probe fact",
@@ -604,6 +616,7 @@
     "requirement": "While viewed, show useful live progress, rate and ETA where known. Unknown is not zero. A progress estimate cannot declare completion. Keep waiting work cheap when nobody is watching.",
     "remaining": "",
     "checks": [
+      "integration/book-spa-api.test.ts#a sleeping acquisition keeps its deadline and reservation without a job history entry",
       "architecture/lifecycle-transfer-samples.test.ts#Live progress follows a worker-owned movie transfer only for its requester",
       "architecture/lifecycle-transfer-samples.test.ts#Live progress follows a worker-owned tv transfer only for its requester",
       "integration/book-acquisition-activity.test.ts#Book activity follows the acquisition returned by the library without a job",
@@ -629,7 +642,8 @@
     ],
     "proof": [
       "acceptance/observation.test.ts#full storage before and after torrent admission preserves the same selected release",
-      "acceptance/observation.test.ts#a stalled download survives outages and aliases, then finishes or yields to a reviewed backup"
+      "acceptance/observation.test.ts#a stalled download survives outages and aliases, then finishes or yields to a reviewed backup",
+      "acceptance/observation.test.ts#the default worker checks connectivity only at recovery and grants a fresh window after reconnect"
     ]
   },
   {
@@ -706,7 +720,9 @@
     "checks": [
       "integration/movie-acquisition.test.ts#Plex infrastructure failure retains the current version and does not reacquire unrelated releases",
       "integration/shared-release.test.ts#a partially visible pack waits for the missing destination proof without another download",
-      "architecture/lifecycle-book-upgrades.test.ts#A complete compatible audiobook replaces MP3 with M4B through RSS and retains the old files"
+      "architecture/lifecycle-book-upgrades.test.ts#A complete compatible audiobook replaces MP3 with M4B through RSS and retains the old files",
+      "unit/acquisition-events.test.ts#native publications share one stream; reconnect wakes all but a timeline update wakes only its section",
+      "integration/movie-acquisition.test.ts#only the configured Plex section wakes a waiting movie verification"
     ],
     "proof": [
       "acceptance/availability.test.ts#Plex finding the old path cannot publish a new copy before or after restart",
@@ -720,6 +736,7 @@
     "requirement": "Keep the working copy available until the replacement is ready. Just before switching, confirm the files and request still match. If the destination accepted the new copy before Podible crashed, resume from there without publishing it twice.",
     "remaining": "",
     "checks": [
+      "integration/release-health.test.ts#replaying a committed replacement retires only its old view link",
       "architecture/journeys.test.ts#movie: keep the original through interrupted upgrade verification and promote only verified coverage",
       "architecture/lifecycle-integration.test.ts#The incumbent remains readable until the replacement has an exact Plex proof",
       "integration/shared-release.test.ts#a double episode interrupted after destination verification is published once across restart",

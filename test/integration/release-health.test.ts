@@ -36,8 +36,8 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const request = repo.movies.request(user.id, fixtureMovie, policy);
   const fixture = createFixtureMovieServices(root);
   const clock = videoClock(db);
-  const context = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog: () => {}, movieServices: fixture.services };
-  const run = async (acquisitionId:number, host:Parameters<typeof operationDispatcher>[0]=context) => {
+  const context = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog: () => {}, movieServices: fixture.services, downloadNetworkAvailable:async()=>true };
+  const run = async (acquisitionId:number, host:Parameters<typeof operationDispatcher>[0]=context, stalled?:string|null, untilPublication=false) => {
     const id="acquisition:movie:"+acquisitionId;
     using ports = videoProviders({ movie: fixture.services });
     const tick=operationDispatcher(host);
@@ -47,17 +47,25 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
       if (state.status==="done") return;
       if (state.status==="waiting") {
         const {wake} = JSON.parse(state.state_json!);
+        if (untilPublication && wake==="publication-poll") return;
         if (wake !== "transfer-poll") throw Error("Waiting for "+wake);
+        if (stalled) {
+          // The fixture advances client time by one second per poll,
+          // independently of the scheduler clock.
+          fixture.downloads.get(stalled)!.polls+=3600;
+          stalled=undefined;
+        }
         clock.advance();
       }
       if (!await tick()) throw Error("Movie acquisition stopped at "+state.status);
     }
     throw Error("Movie acquisition never completed");
   };
-  const initial = async (width = 1920) => {
+  const initial = async (width = 1920, afterStall=false) => {
+    const stalled=afterStall ? fixture.addOffer("stalled-before-original",1920,true) : undefined;
     const offer = fixture.addOffer("original", width);
     const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
-    await run(acquisition.id);
+    await run(acquisition.id,context,stalled?.infoHash);
     const versionId = repo.movies.target(request.targetId)!.active_version_id!;
     const file = repo.movies.version(versionId)!.files[0];
     const source = repo.movies.downloads(request.targetId).find((entry) => entry.offer_key === "original")!;
@@ -237,6 +245,39 @@ test("same-tier verified replacement excludes the nuked source and leaves origin
   } finally { await s.close(); }
 });
 
+test("replaying a committed replacement retires only its old view link", async () => {
+  const s=await setup();
+  try {
+    const old=await s.initial();
+    const other=await publishUnrelated(s);
+    s.fixture.clearOffers();
+    s.fixture.addOffer("replacement",1920);
+    const foreign=path.join(s.root,"views/plex/movies/unmanaged");
+    await fs.symlink(other.file,foreign);
+    const id=s.report(old.source.id).replacements[0].acquisitionId;
+    const runId="acquisition:movie:"+id;
+    const get=OperationStore.prototype.get;
+    {
+      using interrupted=spyOn(OperationStore.prototype,"get").mockImplementation(function (this:OperationStore,key) {
+        if (key===runId && !s.db.inTransaction && s.repo.movies.target(s.request.targetId)?.active_version_id!==old.versionId)
+          s.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'",[key]);
+        return get.call(this,key);
+      });
+      await expect(s.run(id)).rejects.toThrow(LostLease);
+    }
+    expect(s.repo.movies.target(s.request.targetId)?.active_version_id).not.toBe(old.versionId);
+    expect(await s.links()).toContain(old.file);
+    const snatches=s.fixture.stats.snatches;
+    await s.run(id);
+    const links=await s.links();
+    expect(links).not.toContain(old.file);
+    expect(links.filter(file=>file===other.file)).toHaveLength(2);
+    expect(await fs.realpath(foreign)).toBe(other.file);
+    expect(await fs.readFile(old.file,"utf8")).toContain("original");
+    expect(s.fixture.stats.snatches).toBe(snatches);
+  } finally { await s.close(); }
+});
+
 test("failed replacement import retains old selection, old view and durable nuke evidence", async () => {
   const s = await setup();
   try {
@@ -263,10 +304,17 @@ test("same-tier replacement cannot retire the old selected movie before exact Pl
     s.fixture.addOffer("replacement", 1920);
     s.fixture.setPlexVerified(false);
     const report = s.report(old.source.id);
-    await expect(s.run(report.replacements[0].acquisitionId)).rejects.toThrow("Plex did not verify");
+    const id=report.replacements[0].acquisitionId;
+    await s.run(id,s.context,undefined,true);
+    const pending=s.repo.operations.get("acquisition:movie:"+id)!;
+    expect(pending).toMatchObject({status:"waiting",failures:0});
+    expect(JSON.parse(pending.state_json!)).toMatchObject({wake:"publication-poll"});
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(await s.links()).toContain(old.file);
-    expect(s.repo.movies.publications()).toHaveLength(1);
+    expect(s.db.query(`SELECT 1 FROM lifecycle_engine_events e
+      WHERE e.acquisition_id=? AND e.event->>'$.receipt.result.kind'='publication'
+        AND e.event->>'$.receipt.result.value.result.kind'='pending'`).all("movie:"+id)).toHaveLength(1);
+    expect(s.fixture.stats.snatches).toBe(2);
     expect(s.repo.releaseHealth.evidence(old.source.id)).not.toBeNull();
     expect(s.fixture.stats.removals).toBe(0);
   } finally { await s.close(); }
@@ -460,8 +508,7 @@ test("unregistered tracker telemetry is not a confirmed nuke or an equal-tier pu
 test("reporting a failed earlier attempt does not misidentify the successfully imported source", async () => {
   const s = await setup();
   try {
-    s.fixture.addOffer("stalled-before-original", 1920, true);
-    const old = await s.initial(1280);
+    const old = await s.initial(1280,true);
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
     expect(failed).toBeDefined();
     expect(s.report(failed.id).replacements).toEqual([]);
@@ -483,6 +530,9 @@ test("a confirmed hash on another client blocks movie bytes without granting rep
     expect(s.report(source.id).replacements).toEqual([]);
     expect(s.repo.releaseHealth.isContentFileBlocked(file.id)).toBe(true);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
+    s.fixture.addOffer("same-quality",1920);
+    await s.run(queueMovieAcquisition(forMovieAdmission(s.repo),s.request.targetId,"upgrade").acquisition.id);
+    expect(s.fixture.stats.snatches).toBe(1);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
   } finally { await s.close(); }
 });
@@ -490,8 +540,7 @@ test("a confirmed hash on another client blocks movie bytes without granting rep
 test("version source is pinned independently of mutable acquisition decisions", async () => {
   const s = await setup();
   try {
-    s.fixture.addOffer("stalled-before-original", 1920, true);
-    const old = await s.initial(1280);
+    const old = await s.initial(1280,true);
     const acquisition = s.repo.movies.acquisitions(s.request.targetId)[0];
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
     s.repo.movies.decision(acquisition.id, { selection: { offerKey: failed.offer_key } });
@@ -525,8 +574,7 @@ test("a held source outside the acquisition can block publication but cannot aut
 test("ambiguous movie lineage cannot reuse possibly nuked bytes or grant an equal-tier exception", async () => {
   const s = await setup();
   try {
-    s.fixture.addOffer("stalled-before-original", 1920, true);
-    const old = await s.initial(1280);
+    const old = await s.initial(1280,true);
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
     // The acquisition tried both downloads but has no proved origin for this version.
     expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", ["movie:" + old.versionId]).changes).toBe(1);

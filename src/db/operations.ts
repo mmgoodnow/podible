@@ -155,7 +155,8 @@ export class OperationStore extends Operations {
   }
 
   signalPublications(source: string, prefix = false) {
-    const query = wakeQuery(this.clock()).where("stage", "=", verificationStage)
+    const query = wakeQuery(this.clock()).where("kind","=","acquisition").where("stage", "=", "run")
+      .set({state_json:sql<string>`json_set(state_json,'$.publicationSignal',wake_seq+1)`})
       .where("status", "in", ["waiting", "running"]).where(prefix
         ? sql<string>`substr(json_extract(state_json,'$.source'),1,${source.length})`
         : sql<string>`json_extract(state_json, '$.source')`, "=", source);
@@ -164,7 +165,7 @@ export class OperationStore extends Operations {
 
   hasPendingPublications(prefix: string) {
     return !!typedGet(this.db, dbSql.selectFrom("operations").select("id")
-      .where("stage", "=", verificationStage).where("status", "in", live)
+      .where("kind","=","acquisition").where("stage", "=", "run").where("status", "in", live)
       .where(sql<string>`substr(json_extract(state_json,'$.source'),1,${prefix.length})`, "=", prefix).limit(1));
   }
 

@@ -14,7 +14,7 @@ export function some<T>(xs: readonly T[]):Some<T> {
 }
 export type Setup = {
   catalog:Catalog; demands:Demand[]; importGrant?:ImportGrant; active:Version[]; policy:Policy; fields:readonly Field[]; reader:string; schema:string
-  defects?: Defect[]; files?: File[]; inspections?: Inspection[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
+  local?: Slice["local"]; defects?: Defect[]; files?: File[]; inspections?: Inspection[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
 };
 export type { FeedOffer } from "../../media/lifecycle-listings";
 export type Discovery = {
@@ -47,7 +47,9 @@ function initial(id:string, setup:Setup):Slice {
       queries:[{id:query.id,items}]}, policy, demands, ...(setup.importGrant && {importGrant:setup.importGrant}),
     searches:[{endpoint:"indexers",query:query.id,items,status:"due"}],
     admissions:[],devices:[],acquisitions:[],attempts:[],batches:[],fileLists:[],readings:[],
-    extents:setup.extents ?? [],transfers:[],files:setup.files ?? [],inspections:setup.inspections ?? [],versions:setup.active,publications:[],defects:setup.defects ?? [],
+    extents:setup.extents ?? [],transfers:[],...(setup.local?.length && {local:setup.local}),
+    files:[...setup.files ?? [],...setup.local?.flatMap(l=>l.files) ?? []],
+    inspections:[...setup.inspections ?? [],...setup.local?.flatMap(l=>l.inspections) ?? []],versions:setup.active,publications:[],defects:setup.defects ?? [],
     notices:[],ownership:[],intents:[],receipts:[],wakes:[],
   };
 }

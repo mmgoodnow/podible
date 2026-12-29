@@ -2,9 +2,9 @@ import { repairTransfer } from "./transfer-repair";
 import { publicationRepair } from "./activation";
 import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
 import type { Id, ListingReading, Some } from "./values/evidence";
-import { DOWNLOAD_STALL_MS, DOWNLOAD_LIMIT_MS } from "./observation";
+import { recoveryDue } from "./observation";
 import { change, inputKey, sameBindings } from "./apply";
-import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, admissionFor, rankOffers, validDeclared, verified, versionBindings } from "./offer";
+import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, admissionFor, rankOffers, reusableVersion, validDeclared, verified, versionBindings } from "./offer";
 import { bindPlan, failedPreflight } from "./plans";
 import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
@@ -189,6 +189,15 @@ export function step(state: Facts, input: Input): Decision {
     const observations = receiptChanges(s, action, result);
     record({ kind: "record-receipt", receipt });
     for (const c of observations) record(c);
+    if (result.kind==="publication") {
+      const staged=s.versions.find(v=>v.id===result.value.version && v.status==="private");
+      const from=staged?.reusedFrom;
+      if (staged && from && (result.value.result.kind==="failed" ||
+          !s.local?.some(l=>l.revision===from.revision && l.publication===from.publication && !l.blocked))) {
+        record({kind:"retire",version:staged.id});
+        why(staged.item,"stale",[from.item,from.revision]);
+      }
+    }
     // An acknowledged registration belongs to us even when it is no
     // longer wanted. Decide whether to start it only after recording it.
     if (event.registration) {
@@ -282,9 +291,9 @@ export function step(state: Facts, input: Input): Decision {
       const wake = s.wakes.find(w => w.id === event.wake.id);
       if (!wake || wake.at !== event.wake.at || wake.why !== event.wake.why || wake.subject !== event.wake.subject)
         return finish();
-      // The daemon can advance only the matching poll. Its notification is
-      // not evidence of progress, readiness, or an elapsed timeout.
-      if (event.signal ? wake.why !== "transfer-poll" : wake.at > input.at) return finish();
+      // Notifications only advance the matching poll. Neither a transfer
+      // completion nor a catalog update proves readiness.
+      if (event.signal ? wake.why !== event.signal+"-poll" : wake.at > input.at) return finish();
     }
     record(observation(event));
     if (event.kind === "arrived") return finish({ kind: "lookup", page: event.page.id });
@@ -464,7 +473,7 @@ export function step(state: Facts, input: Input): Decision {
   let acquisition = s.acquisitions.find((a): a is Unsettled =>
     (a.phase === "open" || a.phase === "waiting") && items.some(item => a.items.includes(item)));
   const repair = items.some(item => s.versions.some(v => v.item === item && v.status === "active" &&
-    s.defects.some(d => d.item === item && d.version === v.id)));
+    s.defects.some(d => d.item === item && d.version === v.id && d.problem !== "withdrawn-release")));
   if (!acquisition) {
     // Withdrawing a member before the first turn leaves its reservation
     // intact. Only wanted members are eligible for selection or playback.
@@ -536,9 +545,7 @@ export function step(state: Facts, input: Input): Decision {
         s.admissions.some(a=>a.release===release && a.approval==="granted"))
       return finish({kind:"seal-transfer",transfer:t.id});
     if (t.protection==="isolated-writes" && group.every(a=>!fixed.has(a.item)) &&
-        (group.some(a=>a.reason==="no-progress") || (receipt?.kind==="transfer" && receipt.value.id===t.id &&
-          ((t.state==="error" && t.registration) || (progress && !progress.offline && (progress.now-progress.progressedAt>=DOWNLOAD_STALL_MS ||
-            progress.now-progress.startedAt>=DOWNLOAD_LIMIT_MS)))))) {
+        (group.some(a=>a.reason==="no-progress") || (receipt?.kind==="transfer" && receipt.value.id===t.id && recoveryDue(t)))) {
       if (!group.some(a=>a.reason==="no-progress")) {
         for (const a of group) setAttempt({...a,reason:"no-progress"});
         for (const r of s.searches) if (r.status!=="disallowed" && (!r.retryAt || Date.parse(r.retryAt)<=(progress?.now ?? Date.parse(input.at))) && r.items.some(id=>group.some(a=>a.item===id)))
@@ -594,6 +601,12 @@ export function step(state: Facts, input: Input): Decision {
   const inspections = existing.filter(a => a.phase === "inspecting");
   for (const release of new Set(inspections.map(a => a.release))) {
     const declared = fileReading(s, release, "declared");
+    if (declared && policy.maximumBytes!==undefined &&
+        declared.files.members.reduce((sum,m)=>sum+m.bytes,0)>policy.maximumBytes) {
+      for (const a of inspections) if (a.release===release) setAttempt({...a,phase:"rejected",reason:"oversize"});
+      why(release,"oversize");
+      continue;
+    }
     if (!declared?.reading) continue;
     const plan = currentPlan(s, release, eligibleSet);
     if (plan && bindPlan(s, plan, declared.files, declared.reading)) continue;
@@ -632,6 +645,13 @@ export function step(state: Facts, input: Input): Decision {
     }
   }
   const { versions } = coverage;
+  if (owner.reason==="obtain" && items.length===1 && !s.attempts.length) {
+    const local=reusableVersion(s,items[0]!);
+    if (local) {
+      versions.push(local);
+      why(local.item,"reuse",[local.reusedFrom!.item]);
+    }
+  }
   for (const version of versions) if (!s.versions.some(v => v.id === version.id)) {
     record({ kind: "stage-version", version: { ...version, status: "private" } });
     if (version.content.kind === "parts") why(version.item,
@@ -658,7 +678,11 @@ export function step(state: Facts, input: Input): Decision {
   // An inspection already in flight has paid for its slot. Finish it even
   // when a fresh release would exceed this acquisition's budget.
   const inspecting = offer && attempts().some(a => a.release === offer.release && a.phase === "inspecting");
-  const atLimit = !!offer && !inspecting && (!owner.remaining.alternatives || (!declared && !owner.remaining.inspections));
+  const rejected=new Set(s.attempts.filter(a=>a.acquisition===owner.id && a.phase==="rejected").map(a=>a.release));
+  // The limit rejects a further candidate. An empty result can still wait
+  // for discovery, with the same rejected attempts retained across wakes.
+  const atLimit = !!offer && !inspecting && (rejected.size >= (policy.maxRejected ?? Infinity) ||
+    !owner.remaining.alternatives || (!declared && !owner.remaining.inspections));
   // Preserve the original deadline through an intervening read-listings.
   if (priorCapacity) record({ kind: "cancel-wake", id: capacityId });
   // Compatible, disjoint contributions can start while others are receiving.
@@ -727,6 +751,11 @@ export function step(state: Facts, input: Input): Decision {
     return notify(owner);
   }
 
+  if (atLimit) {
+    setAcquisition({ ...owner, phase: "exhausted", revision: input.id });
+    why(owner.id, unresolved.every(item=>fixed.has(item)) ? "pin" : "exhausted");
+    return finish();
+  }
   if (!offer) {
     if (search) {
       record({ kind: "set-search", search: { ...search, status: "waiting" } });
@@ -756,11 +785,6 @@ export function step(state: Facts, input: Input): Decision {
   }
   const { release } = offer;
   if (!inspecting) {
-    if (atLimit) {
-      setAcquisition({ ...owner, phase: "exhausted", revision: input.id });
-      why(owner.id, "exhausted");
-      return finish();
-    }
     const remaining = { ...owner.remaining, alternatives: owner.remaining.alternatives - 1,
       inspections: owner.remaining.inspections - (declared ? 0 : 1) };
     setAcquisition({ ...owner, remaining, revision: input.id });

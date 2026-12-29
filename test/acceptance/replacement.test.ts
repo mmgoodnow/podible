@@ -10,6 +10,11 @@ import { defaultVideoQualityPolicy, videoProfile, videoTerms } from "@podible/vi
 import { queueScreenIssueDiagnosis } from "../../src/issues/diagnosis-job";
 import { reportConfirmedReleaseNuke } from "../../src/media/release-health";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { openDatabase } from "../../src/db";
+import { testStores } from "../fixtures/stores";
+import { journal } from "@podible/lifecycle/engine-journal";
+import { restore } from "../../src/worker/lifecycle/session";
 
 test("diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",async()=>{
   const s=await movieLibrary();
@@ -86,25 +91,34 @@ test("a changed manual torrent cannot authorize an alternative on retry",async()
   const s=await movieLibrary();
   try {
     using ports = s.providers();
-    using clock = videoClock(s.db);
     const {repo,fixture,request:{targetId}}=s;
     const selected=fixture.addOffer("manual",1280);
     const other=fixture.addOffer("other",1920);
-    queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial",selected);
+    const row = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial",selected).acquisition;
     const fetch=fixture.services.fetchMetainfo;
     const fetched:string[]=[];
     fixture.services.fetchMetainfo=async (offer,...args)=>{
       fetched.push(offer.key);
       return fetch(other,...args);
     };
-    const tick=operationDispatcher(s.context);
-    await expect(tick()).rejects.toThrow("Acquisition unresolved");
-    clock.advance();
-    await expect(tick()).rejects.toThrow("Acquisition unresolved");
+    const owner="movie:"+row.id;
+    const operation="acquisition:"+owner;
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    using db=openDatabase(join(s.root,"app.sqlite"));
+    const restarted=testStores(db);
+    const saved=restore(owner,journal(db,owner).read());
+    expect(saved.state.demands).toMatchObject([{pin:{kind:"release",id:selected.key}}]);
+    expect(saved.state.attempts).toMatchObject([{release:selected.key,phase:"rejected",reason:"conflict"}]);
+    expect(saved.state.acquisitions).toMatchObject([{phase:"exhausted"}]);
+    expect(saved.last?.reasons.some(r=>r.reason==="pin")).toBe(true);
+    expect(restarted.movies.events(targetId).at(-1)).toMatchObject({acquisitionId:row.id,stage:"blocked"});
+    expect(restarted.operations.get(operation)).toMatchObject({status:"done",failures:0});
+    expect(await operationDispatcher({...s.context,db:restarted.db,getSettings:()=>restarted.settings.ensureSettings()})()).toBe(false);
+    expect(restarted.movies.target(targetId)?.active_version_id).toBeNull();
     expect(fetched).toEqual([selected.key]);
     expect(fixture.stats.searches).toBe(0);
     expect(fixture.stats.snatches).toBe(0);
-    expect(repo.movies.downloads(targetId)).toEqual([]);
+    expect(restarted.movies.downloads(targetId)).toEqual([]);
   } finally {await s.close();}
 });
 

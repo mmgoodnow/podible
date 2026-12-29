@@ -13,6 +13,7 @@ import { operations } from "./operations";
 import { readActive } from "./engine-request";
 import type { ReleaseOffer } from "../../media/release-offer";
 import type { CrossSeedCommand } from "../../media/cross-seed-state";
+import { currentFeedOffer } from "./engine-intake";
 import { scopeItems } from "./engine-seed-scope";
 
 // Persist the command and schedule exactly one attempt. The operation owns
@@ -90,7 +91,13 @@ export function reuseStore(db:Database, operationId:string, check:()=>void, look
   }
   return {
     receipt, repo, records, publication, latest, append, project, finish,
-    offer:()=> "scope" in command ? lookup(db,command) : "listing" in command ? command.listing : undefined,
+    offer() {
+      if ("scope" in command) return lookup(db,command);
+      if ("listing" in command) {
+        const {listing,sourceFormat}=command;
+        return listing.inboxId ? currentFeedOffer(db,sourceFormat,listing.inboxId,listing) : listing;
+      }
+    },
     descriptor:()=>typedGet(db,sql<{metainfo:Uint8Array}>`SELECT metainfo FROM lifecycle_engine_events
       WHERE source_job_id IS NULL AND acquisition_id IS NULL AND target=${target} AND metainfo IS NOT NULL ORDER BY id DESC LIMIT 1`)?.metainfo,
     blocked:(identity?:string)=>health.isOfferBlocked({key:receipt.offerKey!,infoHash:identity ?? null}),

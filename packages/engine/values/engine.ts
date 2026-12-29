@@ -6,7 +6,7 @@ import type { BatchKey, Coverage, End, Field, FileKey, FileReading,
 // Adapters retain the exact texts and hint bodies by immutable revision.
 // The engine sees which inputs exist and which claims they support.
 export type CatalogIndex = {
-  work: Id, revision: Revision, fields: readonly Field[], items: readonly Item[]
+  work: Id, revision: Revision, fields: readonly Field[], items: readonly (Item & {subject?: Id})[]
   itemSets?: readonly ItemSet[]
   queries: readonly { id: Id, items: readonly Id[] }[]
 }
@@ -48,6 +48,8 @@ export type Policy = {
   sequenceRules: readonly { format: Id, playback: "gap-free" | "require-end" }[]
   assistance: { mode: "off" } | { mode: "batch" | "unresolved", model: ModelRevision, limit: number }
   maxAttempts: number
+  maxRejected?: number // failed alternatives, independent of successful contributions
+  maximumBytes?: number
   maxInspections: number
   maxPlans: number
   maxBatch: number
@@ -112,6 +114,7 @@ export type Placement = {
 }
 export type Binding = { index: number, file: Id, revision: Revision }
 export type Transfer = {
+  completedAt?: Instant
   identity?: Id
   registration?: Id
   progress?: { lastBytes: number, startedAt: number, progressedAt: number, now: number, offline: boolean }
@@ -138,7 +141,14 @@ export type VerifiedMember = Binding & Member & {
 export type Version = {
   id: Id, item: Id, edition: Terms, quality: Terms
   content: Playable
+  reusedFrom?: { item: Id, publication: Id, revision: Revision }
   status: "private" | "active" | "superseded" | "lost" | "retired"
+}
+// A committed reading under a different request. The input revision
+// binds that request's publication, source identities and current audience.
+export type LocalVersion = {
+  subject: Id, publication: Id, revision: Revision, version: Version, blocked: boolean,
+  files: readonly File[], inspections: readonly Inspection[]
 }
 export type Publication = {
   id: Id, destination: Id, version: Id, bindings: Some<Binding>
@@ -147,7 +157,7 @@ export type Publication = {
 export type Defect = {
   id: Id, item: Id, version: Id, position?: number, file?: Id
   source?: { release: Id, identity: Id }
-  problem: "wrong-content" | "missing-part" | "unplayable" | "wrong-language" | "other"
+  problem: "withdrawn-release" | "wrong-content" | "missing-part" | "unplayable" | "wrong-language" | "other"
   evidence: { kind: "report", actor: Id, demand: Id, generation: number }
           | { kind: "check", inspection: Id }
 }
@@ -335,7 +345,7 @@ export type Event =
   | { kind: "defect", defect: Defect }
   | { kind: "receipt", receipt: Receipt, withdrawn?: readonly Demand[]
       registration?: { demands: readonly Demand[], catalog: Revision, maximumBytes?: number, importGrant?: ImportGrant } }
-  | { kind: "due", wake: Wake, signal?: "transfer" }
+  | { kind: "due", wake: Wake, signal?: "transfer" | "publication" }
 export type Reason =
   | "satisfied" | "joined" | "reserved"
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"
@@ -372,6 +382,7 @@ export interface Facts {
   files: readonly File[]
   inspections: readonly Inspection[]
   versions: readonly Version[]
+  local?: readonly LocalVersion[]
   publications: readonly Publication[]
   defects: readonly Defect[]
   notices: readonly Notice[]

@@ -1,14 +1,9 @@
-import { tvFeedCases, sparseTvFeedCases } from "../fixtures/tv-feed-eval";
-import { identityByItem, matchUnidentified } from "../../src/media/feed-identity";
-import { seriesIdentity } from "../../src/tv/feed-agent";
-import { DECISION_MAX_CANDIDATES } from "../../src/media/decisions";
 import { expect, test } from "bun:test";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { validateTvImportPlan } from "@podible/tv/import";
 import { createTvDecider } from "../../src/tv/agents";
 import { defaultSettings } from "@podible/application/settings";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
-import { createTvFeedMatcher } from "../../src/tv/feed-agent";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
 import bencode from "bencode";
@@ -197,97 +192,6 @@ test("pack coverage only accepts requested episode IDs backed by known playable 
   expect(fake.calls[0]!.tools.map(tool => tool.name)).toContain("getRequestedEpisodes");
 });
 
-test("production TV feed matcher uses the shared agent and receives no private offer URLs", async () => {
-  const fake = provider([{ matches: [{ targetId: 3, releaseIndexes: [0], reason: "Explicit provider season maps to the requested sequel." }] }]);
-  const matches = await createTvFeedMatcher(defaultSettings(), fake.model)({
-    targets: [{ targetId: 3, entry, episodes: [episode] }],
-    offers: [{ title: offer.title, provider: offer.provider, sizeBytes: offer.sizeBytes, seeders: offer.seeders, attributes: [] }],
-  });
-  expect(matches[0]?.releaseIndexes).toEqual([0]);
-  expect(fake.selectedModel()).toBe(TEXT_AGENT_MODEL);
-  expect(JSON.stringify(fake.calls)).not.toContain("hidden");
-  expect(JSON.stringify(fake.calls)).toContain("live-action");
-});
-
-for (const mode of ["acquire", "reuse"] as const) test(`TV feed ${mode} defaults to one Responses pass without Decisions`, async () => {
-  const fake = provider([{ matches: [{ targetId: 3, releaseIndexes: [0], reason: "Plausible work identity." }] }]);
-  let decisionsCalls = 0;
-  const matcher = createTvFeedMatcher(defaultSettings({ agents: { apiKey: "fixture" } }), fake.model, mode, async () => {
-    decisionsCalls++;
-    throw new Error("The production default must bypass Decisions");
-  });
-  const input = { targets: [{ targetId: 3, entry, episodes: [episode] }], offers: [
-    { title: offer.title, provider: offer.provider, sizeBytes: offer.sizeBytes, seeders: offer.seeders, attributes: [] },
-  ] };
-  expect((await matcher(input))[0]?.releaseIndexes).toEqual([0]);
-  expect(fake.calls).toHaveLength(1);
-  expect(decisionsCalls).toBe(0);
-  expect(await matcher({ ...input, offers: [] })).toEqual([]);
-  expect(await matcher({ ...input, targets: [] })).toEqual([]);
-  expect(fake.calls).toHaveLength(1);
-});
-
-test("explicit TV feed replay policy uses Decisions first and sends only unresolved offers to Responses", async () => {
-  const fake = provider([{ matches: [{ targetId: 3, releaseIndexes: [0], reason: "Plausible alternate numbering." }] }]);
-  const settings = defaultSettings();
-  settings.agents.apiKey = "fixture-key";
-  const matcher = createTvFeedMatcher(settings, fake.model, "acquire", async (_url, init) => {
-    const body = JSON.parse(String(init.body));
-    expect(body.questions.map((q: { name: string }) => q.name)).toEqual(["release_0", "release_1", "release_2"]);
-    expect(JSON.stringify(body)).toContain("An Aggregate Series");
-    expect(JSON.stringify(body)).not.toContain("fixture-secret");
-    return Response.json({ model: TEXT_AGENT_MODEL, answers: [
-      { type: "choice", name: "release_2", choice: "review", confidence: 1 },
-      { type: "choice", name: "release_0", choice: "t0", confidence: 0.98 },
-      { type: "choice", name: "release_1", choice: "no_match", confidence: 0.99 },
-    ] });
-  }, {});
-  const candidate = { title: offer.title, provider: offer.provider, sizeBytes: offer.sizeBytes, seeders: offer.seeders, attributes: [] };
-  const matches = await matcher({ targets: [{ targetId: 3, entry, episodes: [episode] }], offers: [
-    { ...candidate, title: "An Aggregate Series 02x01 1080p WEB-DL DD+ H.264-GROUP https://fixture.invalid/fixture-secret" },
-    { ...candidate, title: "Unrelated programme" },
-    { ...candidate, title: "Ambiguous release" },
-  ] });
-  expect(matches.map(({ releaseIndexes }) => releaseIndexes)).toEqual([[0], [2]]);
-  expect(fake.calls).toHaveLength(1);
-  expect(JSON.stringify(fake.calls)).toContain("Ambiguous release");
-  expect(JSON.stringify(fake.calls)).not.toContain("Unrelated programme");
-  expect(JSON.stringify(fake.calls)).not.toContain("fixture-secret");
-});
-
-test("a failed Decisions request is not treated as an empty TV feed", async () => {
-  const fake = provider([{ matches: [{ targetId: 3, releaseIndexes: [0], reason: "Alternate numbering." }] }]);
-  const settings = defaultSettings();
-  settings.agents.apiKey = "fixture-key";
-  const matcher = createTvFeedMatcher(settings, fake.model, "reuse", async () => new Response(null, { status: 503 }), {});
-  const matches = await matcher({ targets: [{ targetId: 3, entry, episodes: [episode] }], offers: [
-    { title: offer.title, provider: offer.provider, sizeBytes: offer.sizeBytes, seeders: offer.seeders, attributes: [] },
-  ] });
-  expect(matches[0]?.releaseIndexes).toEqual([0]);
-  expect(fake.calls).toHaveLength(1);
-});
-
-test("batched Responses-only TV routing preserves release offsets and does not call Decisions", async () => {
-  const fake = provider([
-    { matches: [{ targetId: 3, releaseIndexes: [1], reason: "First cohort and page." }] },
-    { matches: [{ targetId: 3, releaseIndexes: [0], reason: "First cohort, second page." }] },
-    { matches: [] },
-    { matches: [{ targetId: 15, releaseIndexes: [1], reason: "Second cohort and page." }] },
-  ]);
-  const settings = defaultSettings({ agents: { apiKey: "fixture" } });
-  const matcher = createTvFeedMatcher(settings, fake.model, "acquire", async () => {
-    throw new Error("Responses-only must not call Decisions");
-  });
-  const targets = Array.from({ length: 13 }, (_, i) => ({ targetId: i + 3, entry, episodes: [episode] }));
-  const offers = Array.from({ length: 52 }, (_, i) => ({ title: `Offer ${i}`, provider: "Fixture", sizeBytes: 10,
-    seeders: 1, attributes: [] }));
-  const results = await matcher({ targets, offers });
-  expect(results.map(({ targetId, releaseIndexes }) => [targetId, releaseIndexes])).toEqual([[3, [1]], [3, [50]], [15, [51]]]);
-  expect(fake.calls).toHaveLength(4);
-  expect(JSON.stringify(fake.calls[0]!.input)).toContain("numbering");
-  expect(JSON.stringify(fake.calls[0]!.input)).not.toContain("Offer 50");
-});
-
 test("TV selector research cannot reintroduce excluded or oversized releases", async () => {
   const fake = provider([[{ type: "function_call", name: "searchReleases", callId: "search", arguments: '{"query":"A Sequel"}', status: "completed" }],
     { index: null, reason: "Only excluded or oversized sources remain." }]);
@@ -316,27 +220,6 @@ test("TV agents receive the current episode scope once, not a duplicated whole-s
     expect(text).toContain("A Prequel");
     expect(text).toContain("anidb");
   }
-});
-
-test("joint TV decisions separate demand from reuse and reject conflicting or empty answers", async () => {
-  const input = tvFeedCases[0]!.input;
-  const promotion = provider([{ matches: [] }]);
-  await createTvFeedMatcher(defaultSettings(), promotion.model, "joint")({
-    targets: [{ ...input.targets[0]!, promotionSeasons: [1] }], offers: input.offers,
-  });
-  const evidence = JSON.stringify(promotion.calls[0]!.input);
-  expect(evidence).toContain("promotionSeasons");
-  expect(evidence).not.toContain("Episode 1");
-  const row = { targetId: 1, wanted: [0], reuseOnly: [1], reason: "One show, two seasons" };
-  const run = (matches: typeof row[]) =>
-    createTvFeedMatcher(defaultSettings(), provider([{ matches }]).model, "joint")(input);
-  expect(await run([row])).toEqual([
-    { targetId: 1, releaseIndexes: [0], reuseOnly: false, reason: row.reason },
-    { targetId: 1, releaseIndexes: [1], reuseOnly: true, reason: row.reason },
-  ]);
-  await expect(run([{ ...row, reuseOnly: [0] }])).rejects.toThrow("Ambiguous");
-  await expect(run([{ ...row, wanted: [], reuseOnly: [] }])).rejects.toThrow("Ambiguous");
-  await expect(run([row, row])).rejects.toThrow("Ambiguous");
 });
 
 test("TV expanded research candidates participate in the shared evidence tool and final semantic group", async () => {
@@ -524,39 +407,4 @@ test("evidence pages honor a character budget without silently dropping records"
   const first=evidencePage(values,0,10,value=>value);
   expect(first.items).toHaveLength(2);expect(first.total).toBe(10);expect(first.nextOffset).toBe(2);
   expect(evidencePage(values,first.nextOffset!,10,value=>value).items[0]).toEqual(values[2]);
-});
-
-test("joint TV routing preserves labeled series and episode sets across pages without another reuse call", async () => {
-  for (const { input, expected, mode } of [...tvFeedCases, ...sparseTvFeedCases]) {
-    const pages = [];
-    for (let start = 0; start < input.targets.length; start += DECISION_MAX_CANDIDATES) {
-      const cohort = input.targets.slice(start, start + DECISION_MAX_CANDIDATES);
-      for (let i = 0; i < expected.length; i += 50) {
-        const matches = cohort.flatMap(({ targetId }) => {
-          const indexes = expected.slice(i, i + 50).flatMap((ids, index) => ids.includes(targetId) ? [index] : []);
-          return !indexes.length ? [] : [{ targetId, reason: "Fixture",
-            wanted: mode === "acquire" ? indexes : [], reuseOnly: mode === "reuse" ? indexes : [] }];
-        });
-        pages.push({ matches });
-      }
-    }
-    const fake = provider(pages);
-    const matches = await createTvFeedMatcher(defaultSettings(), fake.model, "joint")(input);
-    const entries = input.offers.map((o, i) => ({ id: i + 1, result: { ...o, mediaType: "tv", raw: {} } }));
-    const byTarget = identityByItem(seriesIdentity, input.targets, entries, matches);
-    const retained = input.targets.map(t => ({ ...t, episodes: [], entry: { ...t.entry, episodes: [] } }));
-    const reused = await matchUnidentified(retained, seriesIdentity, { evidence: "fixture", byTarget }, entries,
-      async () => { throw new Error("Duplicate series match"); });
-    expect(fake.calls).toHaveLength(pages.length);
-    for (const [i, ids] of expected.entries()) {
-      expect(reused.filter(m => m.releaseIndexes.includes(i)).map(m => m.targetId)).toEqual(ids);
-      expect(matches.filter(m => !m.reuseOnly && m.releaseIndexes.includes(i)).map(m => m.targetId))
-        .toEqual(mode === "reuse" ? [] : ids);
-    }
-    const changed = { ...retained[0]!, entry: { ...retained[0]!.entry, year: 1800 } };
-    let checked = 0;
-    await matchUnidentified([changed], seriesIdentity, { evidence: "fixture", byTarget }, entries,
-      async pending => { checked += pending.length; return []; });
-    expect(checked).toBe(1);
-  }
 });

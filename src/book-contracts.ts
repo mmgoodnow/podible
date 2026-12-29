@@ -91,7 +91,8 @@ export const jobRowSchema = z.object({
 });
 
 export const downloadViewSchema = z.object({
-  contribution_id: positiveIntSchema,
+  // Acquisitions own transfers directly. Only historical writers have a contribution.
+  contribution_id: positiveIntSchema.nullable(),
   registration_id: positiveIntSchema.nullable(),
   part: z.number().int().nonnegative(),
   stage: z.string().nullable(),

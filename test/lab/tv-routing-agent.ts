@@ -1,22 +1,21 @@
-import { decisionAgent } from "../media/decision-agent";
-import type { ModelProvider } from "@openai/agents-core";
-import { output, jointOutput, unpackJoint } from "@podible/tv/feed";
+import { Agent, OpenAIProvider, Runner } from "@openai/agents";
+import { meterAgentProvider } from "../../src/agent-usage";
+import { TEXT_AGENT_MODEL } from "../../src/ai-models";
+import { output, jointOutput, unpackJoint } from "./tv-routing";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { feedRoutingDefaults } from "../ai-models";
-import { evidenceRow, smallerAgentEvidence } from "../media/agent-tables";
-import { modelEvidenceText } from "../media/model-evidence";
-import { DECISION_MAX_CANDIDATES, routeFeedWithDecisions, type DecisionsTransport, type FeedDecisionsPolicy } from "../media/decisions";
-export { seriesIdentity } from "./feed";
-import type { TvFeedMatcher, TvFeedMatch } from "./feed";
+import { evidenceRow, smallerAgentEvidence } from "../../src/media/agent-tables";
+import { modelEvidenceText } from "../../src/media/model-evidence";
+import { DECISION_MAX_CANDIDATES, routeFeedWithDecisions, type DecisionsTransport, type FeedDecisionsPolicy } from "./tv-routing-decisions";
+import type { TvFeedMatcher, TvFeedMatch } from "./tv-routing";
 
 export type TvFeedRoutingPolicy = FeedDecisionsPolicy & { compact?: boolean; responsesOnly?: boolean; workOnlyGate?: boolean; tableResponses?: boolean };
 
 const compactInstructions = "Episode rows are [episode title, [[scheme index, season, episode, absolute], ...]]. " +
   "Scheme indexes refer to that target's numberingSchemes array. Null is unknown, not zero.";
 
-/** Broad, semantic RSS routing; the normal selector/importer still verifies every candidate. */
-export function createTvFeedMatcher(settings: AppSettings, modelProvider?: ModelProvider, mode: "acquire" | "reuse" | "joint" = "acquire",
-  decisionsFetch: DecisionsTransport | undefined = modelProvider ? undefined : fetch, policy: TvFeedRoutingPolicy = feedRoutingDefaults.tv_feed): TvFeedMatcher {
+// Replay the retired routing strategy only on labeled test cases.
+export function createTvFeedMatcher(settings: AppSettings, mode: "acquire" | "reuse" | "joint" = "acquire",
+  decisionsFetch: DecisionsTransport = fetch, policy: TvFeedRoutingPolicy = {responsesOnly:true,tableResponses:true}): TvFeedMatcher {
   const scope = mode === "reuse"
     ? "Route releases for the same retained work, including completed episodes and season packs. This is work-level byte-reuse discovery, not episode selection."
     : mode === "joint"
@@ -49,7 +48,17 @@ export function createTvFeedMatcher(settings: AppSettings, modelProvider?: Model
       ({ name: modelEvidenceText(name, 80), value: modelEvidenceText(value, 120) })),
   });
   const workGate = policy.batchNegativeOnly && policy.workOnlyGate;
-  const run = decisionAgent(settings, modelProvider, "tv-feed");
+  async function run(name: string, outputType: typeof output | typeof jointOutput, instructions: string, input: unknown) {
+    const provider = new OpenAIProvider({ apiKey: settings.agents.apiKey, useResponses: true });
+    try {
+      const runner = new Runner({ modelProvider: meterAgentProvider(provider, "tv-feed"),
+        tracingDisabled: true, traceIncludeSensitiveData: false });
+      const agent = new Agent({ name, model: TEXT_AGENT_MODEL, outputType, instructions });
+      const result = await runner.run(agent, JSON.stringify(input), { maxTurns: 4,
+        signal: AbortSignal.timeout(Math.max(60_000, settings.agents.timeoutMs)) });
+      return result.finalOutput;
+    } finally { await provider.close().catch(() => {}); }
+  }
   const fallback: TvFeedMatcher = async ({ targets, offers }) => {
     const input = {
       targets: targets.map(target => ({ targetId: target.targetId, ...targetEvidence(target) })),
@@ -90,7 +99,6 @@ ${scope}${usePacked ? compactLegend : encoding} Return matches:[] if none are pl
       }
       return matches;
     }
-    if (!decisionsFetch || !settings.agents.apiKey.trim()) return fallback({ targets, offers });
     return routeFeedWithDecisions({
       settings, transport: decisionsFetch, question: "tv_feed", targets, offers,
       targetEvidence: workGate ? workEvidence : targetEvidence,

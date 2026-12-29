@@ -94,8 +94,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
         numbering:[{ scheme:"tvdb:aired", season:2, episode:i+1, absolute:i+13, source:"explicit-fixture" }] }));
       const request = repo.tv.requestSeasons(f.user.id, entry, settings.movies.qualityPolicy, [2]);
       const tv = fixtureServices(root, undefined, entry);
-      const services: Partial<WorkerHost> = { tvServices:tv.services,
-        tvFeedMatcher:async () => [{ targetId:request.targetId, releaseIndexes:[0], reason:"Whole season" }] };
+      const services: Partial<WorkerHost> = { tvServices:tv.services };
       const bytes = [Buffer.alloc(2 * fixturePieceBytes, 49), Buffer.alloc(fixturePieceBytes, 50)];
       for (const [i,ep] of entry.episodes.entries()) {
         tv.clearOffers();

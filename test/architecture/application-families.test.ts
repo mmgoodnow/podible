@@ -104,7 +104,6 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   const tick = operationDispatcher({
     ...f.context, ...bindWorkerFamilies(families), bookTorrentClient, movieServices: movie.services, tvServices: tv.services,
     downloadNetworkAvailable: async () => true,
-    bookFeedMatcher: async () => [], movieFeedMatcher: async () => [], tvFeedMatcher: async () => [],
     indexerFeedGateway: {
       async page(source, mediaType, offset = 0) {
         polled.push(mediaType);

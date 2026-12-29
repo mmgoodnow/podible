@@ -6,9 +6,8 @@ import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
-import { identityByItem, matchUnidentified, feedEvidence } from "../../src/media/feed-identity";
-import { createTvFeedMatcher, seriesIdentity, type TvFeedRoutingPolicy } from "../../src/tv/feed-agent";
-import type { TvFeedMatch, TvFeedMatcher } from "../../src/tv/feed";
+import { createTvFeedMatcher, type TvFeedRoutingPolicy } from "./tv-routing-agent";
+import type { TvFeedMatch, TvFeedMatcher } from "./tv-routing";
 import { pairedTvCases, type PairedTvCase, sparseTvFeedCases, tvFeedCases, type TvFeedCase } from "../fixtures/tv-feed-eval";
 
 export const policies: Record<string, TvFeedRoutingPolicy> = {
@@ -46,14 +45,9 @@ type PairMode = "separate" | "joint";
 export async function replayPair(fixture: PairedTvCase, mode: PairMode,
   matcher: (mode: "acquire" | "reuse" | "joint") => TvFeedMatcher) {
   const { targets, offers } = fixture.input;
-  const entries = offers.map((offer, i) => ({ id: i + 1, result: { ...offer, mediaType: "tv", raw: {} } }));
   const routes = await matcher(mode === "joint" ? "joint" : "acquire")(fixture.input);
-  const receipt = mode === "joint" ? {
-    evidence: feedEvidence(entries), byTarget: identityByItem(seriesIdentity, targets, entries, routes),
-  } : undefined;
   const retained = targets.map(({ targetId, entry }) => ({ targetId, entry, episodes: [] }));
-  const reuse = await matchUnidentified(retained, seriesIdentity, receipt, entries,
-    pending => matcher("reuse")({ targets: pending, offers }));
+  const reuse = mode === "joint" ? routes : await matcher("reuse")({ targets: retained, offers });
   const acquisition = routes.filter(row => !row.reuseOnly);
   const hints = offers.map(offer => tvSeasonPackHint(offer.title));
   const admitted = acquisition.map(row => {
@@ -86,7 +80,7 @@ async function replay(fixture: TvFeedCase | PairedTvCase, policy: TvFeedRoutingP
     return response;
   };
   const matcher = (mode: "acquire" | "reuse" | "joint") =>
-    createTvFeedMatcher(defaultSettings({ agents: { apiKey } }), undefined, mode, transport, policy);
+    createTvFeedMatcher(defaultSettings({ agents: { apiKey } }), mode, transport, policy);
   const started = performance.now();
   const score = await withAgentUsageAccounting(forStateTransaction(repo), async () => {
     if ("reuseExpected" in fixture && pair) return replayPair(fixture, pair, matcher);

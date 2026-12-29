@@ -152,12 +152,6 @@ async function backfill(sweep: Sweep) {
       return { results: [release(media, novel.title)], failures: [] };
     } },
   };
-  const reviewed: string[] = [];
-  host.bookFeedMatcher = async ({ releases }) => {
-    reviewed.push(releases[0]!.title);
-    return releases[0]!.title === novel.title
-      ? [{ bookId: scope.targetId, media: scope.media, releaseIndexes: [0], reason: "Same edition" }] : [];
-  };
   const requestId = randomUUID();
   const { jobId: id } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
   const common = {
@@ -172,7 +166,6 @@ async function backfill(sweep: Sweep) {
       expect("matching" in d || "eligible" in d).toBe(false);
     },
   });
-  expect(reviewed).toEqual([]);
   expect(searched).toEqual([]);
   await sweep.run(f, {
     kind: "torrent_reuse_backfill", id, operation: advanceBackfill,
@@ -190,12 +183,10 @@ async function backfill(sweep: Sweep) {
   });
   expect(planner.calls).toHaveLength(0);
   expect(searched).toEqual([[[tracker], target.query, "ebook", 50]]);
-  expect(reviewed).toEqual([]);
   expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(repo), { requestId })).toMatchObject({
     status: "completed", scanned: 1, queued: 0, skipped: 2, errors: 0,
   });
-  // A local asset alone is not evidence of a registered source. This
-  // callback must not turn a same-title listing into a new transfer.
+  // A local asset alone is not evidence of a registered source.
   expect(repo.crossSeed.receipts()).toEqual([]);
   expect(f.db.query("SELECT id FROM operations WHERE kind='reuse'").values()).toEqual([]);
 }

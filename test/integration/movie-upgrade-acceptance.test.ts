@@ -1,3 +1,4 @@
+import { observedTransfer } from "../../src/db/lifecycle/playback-record";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -207,9 +208,18 @@ async function setup(mode: Mode) {
         .find(([hash]) => hash === download.native_id)![1];
       expect(client.resumed).toBe(true);
       expect(persisted.quiesced).not.toContain(download.native_id);
-      expect(JSON.parse(download.observation_json!)).toMatchObject({
-        complete: true, state: "seeding",
-      });
+      if (download.observation_json) {
+        expect(JSON.parse(download.observation_json)).toMatchObject({complete:true,state:"seeding"});
+      } else {
+        const owned = db.query<{owner:string;transfer:string},[number]>(`
+          SELECT p.acquisition_id owner,t.id transfer FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id
+          WHERE t.registration_id=?`).all(download.id);
+        expect(owned).toHaveLength(1);
+        const seen=observedTransfer(db,owned[0]!.owner,owned[0]!.transfer);
+        expect(seen).toMatchObject({identity:download.native_id,state:"seeding"});
+        expect(seen!.members.length).toBeGreaterThan(0);
+        expect(seen!.members.every(member=>member.complete)).toBe(true);
+      }
       const directory = path.join(root, "downloads", client.location.relativePath);
       const files = await fs.readdir(directory);
       expect(files).toHaveLength(1);

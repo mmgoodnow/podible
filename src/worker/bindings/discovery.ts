@@ -8,22 +8,17 @@ import { releaseInbox } from "../../runtime/persistence/transfers";
 import { movies, tv } from "../../runtime/persistence/video";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { ModelProvider } from "@openai/agents-core";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { bookFormats, libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import type { LibraryStore } from "../../db/library-store";
-import type { BookFeedMatcher } from "../../library/feed-matcher";
-import type { MovieFeedMatcher } from "../../movies/agents";
-import type { TvFeedMatcher } from "../../tv/feed";
 import type { FamilyRegistration } from "../../media/formats";
 import { acceptFeed } from "../../runtime/persistence/engine-intake";
 import { endpointIdentity, sourceInventory } from "../../media/indexer-discovery";
 import { indexerGateway, type IndexerGateway, type SearchResult } from "../../media/indexer-gateway";
 import type { DiscoveredIndexer } from "../../media/prowlarr";
 import { feedIdentity, feedReleaseKey, type FeedMedia } from "../../media/release-inbox";
-import { feedBatch, type RecentWorkMatches } from "../../media/feed-identity";
-import type { Listing } from "../../media/feed-routing";
+import { feedBatch, type Listing } from "../../media/feed-routing";
 import type { CrossSeedBackfillAdapters } from "../../media/cross-seed-backfill";
 import { movieQueryEvidence, movieSearchIds, tvSearchEvidence } from "../../media/indexer-query-plan";
 import { recordIndexerTraffic } from "../../media/indexer-traffic";
@@ -49,11 +44,6 @@ type ReuseCommands = ReturnType<typeof reuseCommands>;
 
 export type DiscoveryProviders = {
   getSettings(): AppSettings;
-  modelProvider?: ModelProvider;
-  recentWorkMatches?: RecentWorkMatches;
-  bookFeedMatcher?: BookFeedMatcher;
-  movieFeedMatcher?: MovieFeedMatcher;
-  tvFeedMatcher?: TvFeedMatcher;
   indexerFeedMediaSources?(media: LibraryFormat): Promise<DiscoveredIndexer[]>;
   indexerFeedSources?(): Promise<DiscoveredIndexer[]>;
   // A requested category is a source hint. An upstream page can include

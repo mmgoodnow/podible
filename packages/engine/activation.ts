@@ -141,6 +141,11 @@ export type DestinationResult =
   | {status:"pending"}
   | {status:"failed"};
 
+export function destinationBusy(error: unknown) {
+  return error instanceof Error && "code" in error &&
+    ["EBUSY","EAGAIN","ESTALE","ETIMEDOUT"].includes(String(error.code));
+}
+
 export class PublicationDemandChanged extends Error {}
 
 export class DestinationPending extends Error {
@@ -353,8 +358,7 @@ async function observe<T,E>(input: Publication<T,E>, batch: PublicationBatch | u
   } catch (error) {
     // A busy destination is not a bad release. Retry the same selection;
     // access denial, a missing file or a failed identity check is not pending.
-    if (!(error instanceof Error) || !("code" in error) ||
-        !["EBUSY","EAGAIN","ESTALE","ETIMEDOUT"].includes(String(error.code))) throw error;
+    if (!destinationBusy(error)) throw error;
     proof = {status:"pending"};
   }
   if (proof.status === "pending" && suspend) {

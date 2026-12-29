@@ -121,6 +121,7 @@ function evidenceFor(db:Database, registration:Registration,
   const owners=sourceJobId===undefined ? [] : openOwners(db,itemIds,sourceJobId);
   const evidence:{files:File[];inspections:Inspection[]}={files:[],inspections:[]};
   const current=claims.map(c=>readActive(db,c.item,evidence));
+  const versions=current.flatMap(v=>v && v!=="unverified"?[v]:[]);
   const at=new Date().toISOString();
   const state:Slice={
     ...emptySlice([{scope:"catalog",id:catalog.work,revision:catalog.revision},
@@ -135,9 +136,9 @@ function evidenceFor(db:Database, registration:Registration,
     // Discovery needs only the verified identity. The owning worker resolves
     // the managed path again before any use of the file.
     files:evidence.files.map(({id,revision,device,bytes})=>({id,revision,device,bytes,pathRef:id})),
-    inspections:evidence.inspections, defects:reportedDefects(db,itemIds),
+    inspections:evidence.inspections, defects:reportedDefects(db,itemIds,versions,evidence.inspections),
     extents:previousExtents(db,null,itemIds),
-    versions:current.flatMap(v=>v && v!=="unverified"?[v]:[]),
+    versions,
     claims:claims.map(({item},i)=>({
       item,...(current[i]==="unverified" && {active:"unverified" as const}),
       owners:owners.filter(o=>o.item===item).map(o=>({

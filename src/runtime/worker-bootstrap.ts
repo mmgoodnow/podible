@@ -1,4 +1,3 @@
-import { RecentWorkMatches } from "../media/feed-identity";
 import { bindProbeCache } from "../media/probe-cache";
 import { dirname } from "node:path";
 import { handoffFence } from "./handoff";
@@ -71,7 +70,6 @@ export async function bootBackgroundWorker(options: {
       db,
       ...host,
       lifecycleReaders: options.lifecycleReaders,
-      recentWorkMatches: new RecentWorkMatches(),
       getSettings() {
         const settings = config.readSettings();
         if (!settings) throw Error("Worker settings are unavailable");

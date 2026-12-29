@@ -8,16 +8,18 @@ export type Frame = {turn:number;state:Facts;input:Input;last:Decision|undefined
 export type Observation = {result:Receipt["result"];facts?:object;metainfo?:Uint8Array};
 type Terminal = Transition | {to:"handoff"};
 export type Execution = {
+  publicationSource?:string;
   read():Frame;
   check(action?:Action):void;
   project(decision:Decision,next:Facts):void;
+  reconcilePublicationChanges?():Promise<void>;
   append(event:Event,observation?:Observation):void;
   observe(action:Action):Promise<Observation>;
   submitted?():boolean;
   interrupt?(wake:Wake):Promise<boolean>;
   finish():Terminal;
 };
-type TransferPolls = {
+type PollSignals = {
   next(wakes: readonly Wake[]): Wake | undefined;
   consume(wake: Wake): void;
 };
@@ -42,7 +44,7 @@ function receiptBoundary(action:Action):"read"|"publication"|"atomic" {
 // once per attempt. Recovered adds with an unknown result are reconciled
 // by the reducer before the host can issue any further client mutation.
 export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:Decide,
-  yieldToReady:()=>boolean, signals?:TransferPolls):Promise<Terminal | {to:"yielded"}> {
+  yieldToReady:()=>boolean, signals?:PollSignals):Promise<Terminal | {to:"yielded"}> {
   function project({state,input}:Frame) {
     work.check();
     decide(state,input,work.project);
@@ -57,6 +59,10 @@ export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:De
       resuming=false;
       continue;
     }
+    // The activation is durable. A crash before cleanup replays this same
+    // decision before the next effect or lease handoff, outside SQLite.
+    if (last.changes.some(c=>c.kind==="retire" || (c.kind==="activate" && c.previous!==null)))
+      await work.reconcilePublicationChanges?.();
     const dispatched=runEffect(last,async action=>{
       const boundary=receiptBoundary(action);
       const uncertain=resuming && (action.kind==="add" || (action.kind==="reuse-add" && work.submitted?.()));
@@ -80,7 +86,7 @@ export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:De
       if (signal && signals) {
         turn.transaction(()=>{
           signals.consume(signal);
-          work.append({kind:"due",wake:signal,signal:"transfer"});
+          work.append({kind:"due",wake:signal,signal:signal.why==="publication-poll" ? "publication" : "transfer"});
         });
         continue;
       }

@@ -170,6 +170,8 @@ export async function reconcileLibraryView(input: {
   /** On a publication, recheck these unchanged links and all manifest changes.
    * Initial reconciliation, journal recovery and legacy adoption still audit everything. */
   recheckUnchangedPaths?: ReadonlySet<string>;
+  /** Retire only these positively identified links, preserving unrelated journal entries. */
+  retireOnly?: ReadonlyMap<string,string>;
   /** Exact legacy hardlinks whose canonical content and DB cutover the caller verified. */
   adoptRegularFiles?: LibraryViewEntry[];
   assertActive?: () => void;
@@ -274,6 +276,19 @@ export async function reconcileLibraryView(input: {
     ...Object.keys(files),
     ...Object.keys(adoptions),
   ]);
+  if (input.retireOnly) for (const relative of knownPaths) {
+    if (files[relative] !== undefined) continue;
+    const target = input.retireOnly.get(relative);
+    const known = new Set([...(previous.files[relative] ?? []),...(pending?.files[relative] ?? [])]);
+    if (known.size!==1) throw Error("Ambiguous view ownership");
+    const recorded = [...known][0]!;
+    if (target !== undefined) {
+      if (contained(contentRoot,recorded)!==target) throw Error("Superseded publication changed");
+    } else {
+      files[relative]=recorded;
+      unchangedOutsidePublication.add(relative);
+    }
+  }
   const seen = new Set<string>();
   for (const relative of knownPaths) {
     contained(viewRoot, relative);

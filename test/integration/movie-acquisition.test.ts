@@ -1,3 +1,4 @@
+import { ReleaseInboxRepo } from "../../src/media/release-inbox";
 import { expect, spyOn, test } from "bun:test";
 import { indexerFailure } from "@podible/application/providers";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
@@ -139,7 +140,7 @@ test("a replayed metadata read refreshes only the original provider after expiry
   expect(app.count("accepted")).toBe(1);
 },20_000);
 
-test("a held RSS download reads the renewed inbox URL without searching again", async () => {
+async function retryFeed(change?: "missing"|"moved"|"media"|"title"|"id") {
   await using f = await fixture();
   const app = await scenario(f,"feed-replay");
   await app.present([{...movie,incomplete:true,visible:false}]);
@@ -160,13 +161,35 @@ test("a held RSS download reads the renewed inbox URL without searching again", 
   const saved = f.repo.releaseInbox.entries([Number(entry)])[0]!;
   expect(urls).toEqual([saved.result.url]);
   const rotated = saved.result.url+"?fresh";
-  f.repo.releaseInbox.ingest(saved.feed_id,[{...saved.result,url:rotated}],new Date().toISOString());
+  expect(f.repo.releaseInbox.ingest(saved.feed_id,[{...saved.result,url:rotated,seeders:100}],new Date().toISOString())).toEqual([]);
   clock.advance();
+  if (change) {
+    const original = ReleaseInboxRepo.prototype.entries;
+    using changed = spyOn(ReleaseInboxRepo.prototype, "entries").mockImplementation(function(this:ReleaseInboxRepo,ids){
+      return original.call(this,ids).flatMap(row => {
+        if (row.id!==saved.id) return [row];
+        if (change==="missing") return [];
+        if (change==="moved") return [{...row,feed_id:"different-feed"}];
+        if (change==="id") return [{...row,id:row.id+1}];
+        return [{...row,result:{...row.result,...(change==="media" ? {mediaType:"tv" as const} : {title:"another release"})}}];
+      });
+    });
+    await expect(tick()).rejects.toThrow(change==="missing" ? "Missing feed entries" : "identity");
+    expect(urls).toEqual([saved.result.url]);
+    expect(app.count("accepted")).toBe(0);
+    expect(app.count("search")).toBe(0);
+    return;
+  }
   expect(await tick()).toBe(true);
   expect(urls).toEqual([saved.result.url,rotated]);
   expect(app.count("search")).toBe(0);
   expect(app.count("accepted")).toBe(1);
-},20_000);
+}
+
+test("a held RSS download reads the renewed inbox URL without searching again", () => retryFeed(),20_000);
+test("a held RSS download refuses a missing, moved or changed inbox entry before retry",async()=>{
+  for (const change of ["missing","moved","media","title","id"] as const) await retryFeed(change);
+},30_000);
 
 test("a stalled manual movie selection never authorizes an automatic replacement", async () => {
   await using f = await fixture();
@@ -255,12 +278,13 @@ test("a new automatic search excludes prior movie transfers even under another l
   f.repo.releaseHealth.recordConfirmedNuke({
     reportId:crypto.randomUUID(), sourceTorrentId:Number(record![0]), reason:"Damaged movie",
   },f.user.id);
-  await app.present([{...movie,provider:"Alias"},lower]);
+  const alternate = {...movie,path:title+" Replacement.mkv"};
+  await app.present([{...movie,provider:"Alias"},alternate]);
   queueMovieAcquisition(forMovieAdmission(f.repo),owner.targetId,"recovery");
   await app.run("baseline");
   expect(app.count("search")).toBe(2);
   expect(calls(f.root).filter(c=>c.kind==="add-request").map(c=>c.subject)).toEqual([
-    hash,sourceRow(f.root,lower).infoHash!,
+    hash,sourceRow(f.root,alternate).infoHash!,
   ]);
 },20_000);
 

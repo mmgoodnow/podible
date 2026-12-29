@@ -35,8 +35,10 @@ test("the feed explains a rejected pack without blaming another listing reviewed
   pack.key=offer.key;
   const {acquisition}=storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: request.episodeIds }).primary!);
   const job=repo.jobs.acquisitionReceipt("tv:"+acquisition.id);
-  repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
-  for(const id of [first,second]) repo.releaseInbox.consider(id!,"tv",request.targetId,"1",job,"private");
+
+  repo.releaseInbox.consider(second!,"tv",request.targetId,"1",job,"private");
+  repo.jobs.schedule({type:"tv_feed_match",payload:{releaseIds:[first,second]}});
+  await operationDispatcher({...f.context,tvServices:tv.services})();
   await operationDispatcher({...f.context,tvServices:tv.services})();
   const page=repo.releaseInbox.releaseFeedPage({limit:10});
   const history=repo.activityReads.decisions([job]).get(job)!;
@@ -62,14 +64,15 @@ test("a picked feed pack names the series and records one decision across Activi
   const now=new Date().toISOString();
   const result={...pack,mediaType:"tv" as const,guid:"private-guid",url:"https://fixture.invalid/private-link",
     leechers:0,raw:{token:"private-token"}};
-  repo.releaseInbox.ensureFeed("tv",pack.provider,"tv",now);
+  // A poll category is only a hint. A mixed page still reports the actual release.
+  repo.releaseInbox.ensureFeed("tv",pack.provider,"movie",now);
   const [inboxId]=repo.releaseInbox.ingest("tv",[result],now);
   const offer={...releaseOfferFromResult(result),inboxId};
   pack.key=offer.key;
   const {acquisition}=storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: request.episodeIds }).primary!);
-  repo.tv.decision(acquisition.id,{...JSON.parse(acquisition.decision_json!),feedOffers:[offer]});
+
   const job=repo.jobs.acquisitionReceipt("tv:"+acquisition.id);
-  repo.releaseInbox.consider(inboxId!,"tv",request.targetId,"1",job,"private-token");
+  repo.jobs.schedule({type:"tv_feed_match",payload:{releaseIds:[inboxId]}});
   const inspect=tv.services.client.inspect;
   tv.services.client.inspect=async (...args)=>{
     const seen=await inspect(...args);
@@ -77,8 +80,12 @@ test("a picked feed pack names the series and records one decision across Activi
   };
   const tick=operationDispatcher({...f.context,tvServices:tv.services});
   await tick();
+  await tick();
   const page=repo.releaseInbox.releaseFeedPage({limit:10,pickedOnly:true});
   expect(page.items).toHaveLength(1);
+  expect(page.items[0]?.media).toBe("tv");
+  expect(repo.releaseInbox.releaseFeedPage({limit:10,media:"tv"}).items).toEqual(page.items);
+  expect(repo.releaseInbox.releaseFeedPage({limit:10,media:"movie",pickedOnly:true}).items).toEqual([]);
   expect(page.items[0]?.actions).toMatchObject([{targetKind:"tv",targetId:request.targetId,title:entry.title,
     status:"picked",purpose:"recovery"}]);
   const token=hashSessionToken("fixture");

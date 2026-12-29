@@ -24,7 +24,12 @@ test("Book activity follows the acquisition returned by the library without a jo
   expect(repo.jobs.bookReservations(book.id, ["audio"])).toMatchObject([
     { acquisition: acquire.acquisitionId, items: ["audio"] },
   ]);
-  expect(await activity(book.id)).toMatchObject({ activeAcquisition: true, watchDownload: false, jobs: [] });
-  expect((await activity(other.id)).activeAcquisition).toBe(false);
+  const receipt = repo.jobs.acquisitionReceipt(acquire.acquisitionId!);
+  expect(await activity(book.id)).toMatchObject({
+    activeAcquisition: true, watchDownload: false,
+    jobs: [{ id: receipt, type: "acquisition", status: "queued", state: "queued", nextRunAt: null }],
+  });
+  expect(await activity(other.id)).toMatchObject({ activeAcquisition: false, watchDownload: false, jobs: [] });
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name='jobs'").all()).toEqual([]);
   expect(repo.jobs.listJobsByType("acquire")).toEqual([]);
 });

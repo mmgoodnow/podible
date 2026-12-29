@@ -2,19 +2,20 @@ import { audioEditionLabels } from "@podible/books/performance";
 import { sameGrant, sameImport } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { sql, typedAll } from "@podible/database";
-import { assertEligible, InventoryStore, ReleaseStore, provenFiles } from "@podible/lifecycle/store";
+import { sql, typedAll, typedGet } from "@podible/database";
+import { assertEligible, InventoryStore, ReleaseStore, VersionStore, provenFiles } from "@podible/lifecycle/store";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { Catalog, Listing, Some } from "@podible/engine/values/evidence";
 import type { Binding, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { conflictingBookSource, writeBookRelease } from "../../db/lifecycle/book-attempts";
 import { observedTransfer } from "../../db/lifecycle/playback-record";
 import { NotificationOutbox } from "../../notifications/outbox";
-import { fileIdentity, readRequest, reservations, type Origin, type Retained } from "./engine-request";
+import { fileIdentity, localVersions, readRequest, reservations, type Origin, type Retained } from "./engine-request";
 import { activateBook, checkBook } from "./engine-book-output";
 import { settings as settingsStore } from "./accounts";
+import { reportAttempts } from "./engine-reporting";
 import { reconcileViews } from "./engine-view";
-import { assertStagedVideo, activateVideo, publishVideo, videoInspection, type VideoClients } from "./engine-video-output";
+import { assertStagedVideo, activateVideo, reconcilePublicationChanges, publishVideo, videoInspection, type VideoClients } from "./engine-video-output";
 
 export type LibraryTarget = {
   acquisition: string; catalog: Catalog; title: string; rootId: "books" | "movies" | "tv";
@@ -174,8 +175,26 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
         fingerprint([active, files, inspections, extents, defects])) throw Error("Changed publication authority");
     return latest;
   };
+  function localSource(version:Version) {
+    const from=version.reusedFrom;
+    if (!from) return;
+    const [match]=localVersions(db,request,from.item);
+    if (match && !match.facts.blocked && match.storage===from.publication && match.facts.revision===from.revision &&
+        fingerprint(match.facts.version.content)===fingerprint(version.content)) return match;
+  }
+  function shared(version:Version) {
+    if (!version.reusedFrom) return;
+    const match=localSource(version);
+    if (!match) throw Error("Reused publication changed before activation");
+    return match;
+  }
+  function members(version:Version,files:readonly File[]) {
+    const local=shared(version);
+    return {...resolveMembers(db,local ? {...projection,retained:local.retained} : projection,version,files),
+      shared:local?.storage};
+  }
   function verify(version:Version,publication:Publication,files:readonly File[]) {
-    const { origins, selected, bindings, evidence } = resolveMembers(db, projection, version, files);
+    const { origins, selected, bindings, evidence } = members(version, files);
     // A report may have invalidated a source since inspection. Check
     // every contribution again under the same transaction as activation.
     for (const source of origins) {
@@ -195,6 +214,19 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   };
   return {
     catalog, demands, active, format, files, inspections, extents, defects,
+    local:()=>localVersions(db,request).map(l=>l.facts),
+    currentLocal:(version:Version)=>!!localSource(version),
+    retireLocal(version:Version) {
+      guard();
+      const from=version.reusedFrom;
+      if (!from || version.status!=="retired") throw Error("Missing retired handoff");
+      const batch=VersionStore.batch(db,version.item,from.publication);
+      if (!batch) return;
+      const fence=typedGet(db,sql<{revision:number}>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${version.item}`);
+      if (batch.publisher!==request.acquisition || batch.items.length!==1 || batch.items[0]!==version.item ||
+          batch.revision!==fence?.revision) throw Error("Reused publication changed before cancellation");
+      new VersionStore(db).clear(version.item,from.publication);
+    },
     selected: request.selected, importGrant: request.importGrant, withdrawn: request.withdrawn, released: request.released, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
     lostSources:(transfer:Transfer)=>lostSources(db,acquisitionId,transfer),
     maximumBytes() {
@@ -205,8 +237,24 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       return live[rootId].maximumReleaseBytes ?? undefined;
     },
     conflictingRegistration(key: string, hash: string) {
-      return !!projection.book && conflictingBookSource(db, acquisitionId, projection.book.kind, key, hash);
+      if (projection.book) return conflictingBookSource(db, acquisitionId, projection.book.kind, key, hash);
+      // A registered source serving another policy cannot be added again,
+      // even when that publication no longer has sufficient proof for sharing.
+      return !!typedGet(db,sql<{found:number}>`
+        SELECT 1 AS found FROM lifecycle_transfers t
+        JOIN lifecycle_version_origins o ON o.transfer_id=t.id
+        JOIN lifecycle_publications p ON p.version_id=o.version_id AND p.status='active'
+        JOIN lifecycle_items i ON i.id=p.item_id
+        JOIN lifecycle_items wanted ON wanted.work_id=i.work_id AND wanted.format=i.format
+          AND wanted.policy_key<>i.policy_key
+        WHERE wanted.id=${catalog.items[0].id} AND t.registration_id IS NOT NULL
+          AND t.native_id=${hash.toLowerCase()} LIMIT 1`);
     },
+    ...(!request.book && {
+      publicationSource: "plex:"+(request.movie ? settings.movies : settings.tv).plexSectionId,
+      reconcilePublicationChanges: reconcilePublicationChanges.bind(null,db,request,settings,check),
+    }),
+    report: reportAttempts.bind(null, db, acquisitionId, projection.book?.kind ?? (request.movie ? "movie" : "tv"), request.target),
     register(transfer: Transfer, listing: Listing, nativeId: string) {
       registerTransfer(db, projection, transfer, listing, nativeId, guard);
     },
@@ -216,13 +264,14 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       // and can outlive the original download.
       const live = new Map<string, Origin>();
       const resolve = (candidate: Version) => {
-        const members = resolveMembers(db, projection, candidate, files);
-        for (const origin of members.origins)
+        const resolved = members(candidate,files);
+        for (const origin of resolved.origins)
           if (origin.acquisition === acquisitionId) live.set(origin.offer, origin);
-        return members;
+        return resolved;
       };
       const checkPublication = () => {
         current();
+        shared(version);
         for (const origin of live.values()) {
           const latest = source(db, projection, origin.offer);
           if (latest?.transfer !== origin.transfer || latest.release !== origin.release)
@@ -238,7 +287,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
             versions.filter(v => v.status === "private").map(v => {
               const member = resolve(v);
               if (member.selected.length !== 1) throw Error("Inconsistent video pack");
-              return { item: v.item, file: member.selected[0]!, origin: member.origins[0]! };
+              return { item: v.item, file: member.selected[0]!, origin: member.origins[0]!,shared:member.shared };
             }), { current: checkPublication, check }, recovering);
       checkPublication();
       const proof = JSON.stringify({ id, evidence, output });
@@ -267,7 +316,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
           throw Error("Activation would replace a different version");
         return verify(version,publication,files);
       });
-      if (!request.book) return activateVideo(db, request, verified);
+      if (!request.book) return activateVideo(db, request, verified, guard);
       const book = verified[0]!;
       // A single publication may satisfy the named and general slots, but
       // only if the engine activated both with exactly the same evidence.

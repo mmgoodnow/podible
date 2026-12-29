@@ -5,11 +5,11 @@ import path from "node:path";
 import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
 import { previousExtents } from "@podible/lifecycle/publication-facts";
 import { playbackRecord, type InspectionRecord } from "../../db/lifecycle/playback-record";
-import { attemptDemand, incompleteClaims, reservationManifest } from "@podible/lifecycle/store";
+import { attemptDemand, blockedOffer, hasDefects, incompleteClaims, reservationManifest } from "@podible/lifecycle/store";
 import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
-import type { Defect, Demand, File, ImportGrant, Inspection, Restoration, Version } from "@podible/engine/values/engine";
+import type { Defect, Demand, File, ImportGrant, Inspection, LocalVersion, Restoration, Version } from "@podible/engine/values/engine";
 import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
@@ -80,7 +80,7 @@ export function fileIdentity(file: File, at = file.pathRef) {
 // Feed evaluation needs the incumbent before an acquisition exists. Read
 // the same proof that gates publication. An old or damaged publication is
 // explicitly unknown, never evidence that the item has no current copy.
-type ActiveMedia = { files: File[]; inspections: Inspection[] };
+type ActiveMedia = { files: File[]; inspections: Inspection[]; retained?:Retained[] };
 export function readActive(db: Database, item: string, media?: ActiveMedia): Version | undefined | "unverified" {
   return inspectActive(db, item, undefined, media);
 }
@@ -180,11 +180,15 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   }
   if ((row.format !== "movie" && row.format !== "tv") || version.content.kind !== "whole" ||
       version.content.content.length !== 1) throw Error("Unsupported existing version");
-  const files = typedAll(db, sql<{ path: string; file: string; size: number }>`
-    SELECT c.path, c.id AS file, c.size_bytes AS size
+  const files = typedAll(db, sql<Origin & { path: string; file: string; size: number }>`
+    SELECT c.path, c.id AS file, c.size_bytes AS size, s.acquisition_id AS acquisition,
+      o.transfer_id AS transfer, o.release_id AS release, t.offer_key AS offer, t.native_id AS native
     FROM lifecycle_versions v JOIN lifecycle_version_files f ON f.version_id=v.id
     JOIN lifecycle_files c ON c.id=f.file_id
-    WHERE v.id=${row.active} AND v.acquisition_id=${row.publisher} AND f.item_id=${row.item}`);
+    JOIN lifecycle_file_sources s ON s.version_id=v.id AND s.item_id=f.item_id AND s.file_id=f.file_id
+    JOIN lifecycle_version_origins o ON o.version_id=v.id AND o.acquisition_id=s.acquisition_id AND o.part=s.part
+    JOIN lifecycle_transfers t ON t.id=o.transfer_id
+    WHERE v.id=${row.active} AND v.acquisition_id=s.acquisition_id AND f.item_id=${row.item}`);
   const member = version.content.content[0];
   const inspection = inspections.find(c => c.inspection.id === member.inspection);
   const file = inspection?.files.find(f => f.id === member.file && f.revision === member.revision);
@@ -201,10 +205,42 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   // Retain observed identities and provenance. Access the bytes through the
   // verified managed object, even if the original transfer was retired.
   if (media) {
+    const {acquisition,transfer,release,offer,native}=files[0]!;
+    media.retained?.push({file,offer,path:object,origin:{acquisition,transfer,release,offer,native}});
     if (!media.inspections.some(i => i.id === inspection.inspection.id)) media.inspections.push(inspection.inspection);
     if (!media.files.some(f => f.id === file.id)) media.files.push({ ...file, pathRef: object });
   }
   return { ...active, ...publishedVideoTerms(active) };
+}
+
+// A movie's catalog subject is the work itself. Only this destination
+// currently supports linking an existing storage version across policies.
+// Expose every proved sibling, including one that fails the new profile.
+export function localVersions(db: Database, request: LibraryRequest, source?: string) {
+  if (!request.movie || request.active.length || request.selected || request.restored) return [];
+  const {work,items}=request.catalog;
+  const rows=typedAll(db,sql<Pick<Row,"active"|"publisher"|"item"|"format">>`
+    SELECT p.version_id AS active,p.publisher_id AS publisher,i.id AS item,i.format
+    FROM lifecycle_publications p JOIN lifecycle_items i ON i.id=p.item_id
+    JOIN movie_target_keys k ON k.scope=i.id AND k.policy_key=i.policy_key
+    JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=k.movie_id
+    WHERE i.work_id=${work} AND i.work_id='movie:'||k.movie_id AND i.format=${request.stored}
+      AND p.status='active' AND p.publisher_id IS NOT NULL AND i.id<>${items[0]!.id}
+      AND (${source ?? null} IS NULL OR i.id=${source ?? null})
+      AND EXISTS(SELECT 1 FROM lifecycle_demands d WHERE d.item_id=i.id AND d.withdrawn_at IS NULL)
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id)
+    ORDER BY i.id`);
+  return rows.flatMap(row=>{
+    const retained:Retained[]=[];
+    const media:ActiveMedia={files:[],inspections:[],retained};
+    const version=readActive(db,row.item,media);
+    if (!version || version==="unverified") return [];
+    const blocked=reportedDefects(db,[row.item]).some(d=>d.version===version.id) ||
+      media.inspections.some(i=>blockedOffer(db,{key:i.input.release,infoHash:i.expected?.revision ?? null}));
+    const revision=fingerprint([row,version,retained,blocked]);
+    const facts:LocalVersion={subject:work,publication:row.active!,version,revision,blocked,files:media.files,inspections:media.inspections};
+    return [{facts,retained,storage:row.active!}];
+  });
 }
 
 export { previousExtents };
@@ -266,11 +302,28 @@ export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
 
 // Reports are scoped to the requested item. Preserve the source rejection
 // after repair so a later feed announcement cannot reinstall the same copy.
-export function reportedDefects(db: Database, items: readonly string[]): Defect[] {
-  return typedAll(db, sql<{ value: string }>`SELECT c.value -> '$.defect' AS value
+export function reportedDefects(db: Database, items: readonly string[],
+  active: readonly Version[] = [], inspections: readonly Inspection[] = []): Defect[] {
+  const defects = typedAll(db, sql<{ value: string }>`SELECT c.value -> '$.defect' AS value
     FROM lifecycle_engine_events e JOIN json_each(e.decision, '$.changes') c
     WHERE e.source_job_id IS NULL AND e.target IN (SELECT 'defect:'||value FROM json_each(${JSON.stringify(items)}))
       AND c.value ->> '$.kind'='record-defect' ORDER BY e.id`).map(row => JSON.parse(row.value) as Defect);
+  // A confirmed source failure only invalidates a current version when
+  // its committed bindings prove that the source actually supplied it.
+  if (hasDefects(db)) for (const version of active) {
+    const body = version.content;
+    const members = body.kind==="whole" ? body.content : body.parts.flatMap(p=>p.content);
+    for (const m of members) {
+      const proof=inspections.find(i=>i.id===m.inspection);
+      if (!proof?.expected || proof.input.release!==m.reading.input.release ||
+          !proof.bindings.some(b=>b.file===m.file && b.revision===m.revision && b.index===m.index)) continue;
+      const source={release:proof.input.release,identity:proof.expected.revision};
+      if (!blockedOffer(db,{key:source.release,infoHash:source.identity},proof.transfer)) continue;
+      defects.push({id:fingerprint([version.id,proof.id,m.file]),item:version.item,version:version.id,file:m.file,
+        source,problem:"withdrawn-release",evidence:{kind:"check",inspection:proof.id}});
+    }
+  }
+  return defects;
 }
 
 // A successful eviction rollback records the waiting writer, exact version
@@ -366,7 +419,7 @@ export function readRequest(db: Database, acquisitionId: string, recovery = fals
   const extents = previousExtents(db, acquisitionId, ids);
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
   return { acquisition, demands, selected, importGrant, withdrawn, released, active, restored, files, inspections: media.inspections, extents, retained, manifestation,
-    defects: reportedDefects(db, ids),
+    defects: reportedDefects(db, ids, active, media.inspections),
     publisher: claims[0]!.publisher, performance: performance?.request,
     ...projectCatalog(db, work, stored, ids, performance?.identity) };
 }

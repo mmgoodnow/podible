@@ -7,7 +7,8 @@ import { fingerprint } from "@podible/lifecycle/rankings";
 import type { LibraryStore } from "../../db/library-store";
 import { AUTOBRR_ID_PREFIX } from "../../media/autobrr";
 import { enqueueReleaseMatches } from "../../media/enqueue-release-matches";
-import { releaseOfferFromResult } from "../../media/release-offer";
+import { retainedRelease } from "../../media/release-retrieval";
+import { releaseOfferFromResult, type ReleaseOffer } from "../../media/release-offer";
 import { feedOrigin, listing } from "../../media/lifecycle-listings";
 import { releaseInbox } from "./transfers";
 
@@ -18,6 +19,16 @@ export function offers(db: Database, ids: number[]) {
     ...releaseOfferFromResult(result), inboxId: id, endpoint: feed_id, firstSeenAt: first_seen_at,
     via: feed_id.startsWith(AUTOBRR_ID_PREFIX) ? "push" as const : "rss" as const, media: result.mediaType,
   }));
+}
+
+// The offer key is shared across media. Bind the inbox row and source
+// separately before taking its current URL, including after a cooldown.
+export function currentFeedOffer(db:Database, media:string, id:number, prior?:ReleaseOffer, endpoint?:string) {
+  const [row]=offers(db,[id]);
+  // A mixed feed can contain other categories than the poll requested.
+  if (!row || row.inboxId!==id || row.media!==media || (endpoint!==undefined && row.endpoint!==endpoint))
+    throw Error("Retained feed entry changed identity or media type");
+  return prior ? retainedRelease(prior,row) : row;
 }
 
 function nonempty<T>(rows: T[]): Some<T> {

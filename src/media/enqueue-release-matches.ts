@@ -3,7 +3,7 @@ import type { IndexerMedia } from "./indexer-gateway";
 
 /** Call in the same transaction that inserts the releases. */
 export function enqueueReleaseMatches(repo: {
-  schedule(input: { type: (typeof formatJobs)[IndexerMedia]["feed"]; payload: {releaseIds: number[]; shareIdentity: 1};
+  schedule(input: { type: (typeof formatJobs)[IndexerMedia]["feed"]; payload: {releaseIds: number[]};
     idempotencyKey: string; maxAttempts: number }): unknown;
 }, sourceId: string, media: IndexerMedia, ids: number[]) {
   for (let start = 0; start < ids.length; start += 100) {
@@ -11,7 +11,7 @@ export function enqueueReleaseMatches(repo: {
     const key = sourceId + ":" + releaseIds.join(",");
     repo.schedule({
       type: formatJobs[media].feed,
-      payload: { releaseIds, shareIdentity: 1 },
+      payload: { releaseIds },
       idempotencyKey: "rss-match:" + key, maxAttempts: 3,
     });
   }

@@ -9,11 +9,10 @@ import { crossSeedCommandSchema, crossSeedPolicySchema, seedCommandHash, type Cr
   type CrossSeedScope, type SeedCommand, type SeedReceipt } from "../../media/cross-seed-state";
 import { selectedCopyOffer } from "../../media/selected-copies";
 import { releaseOfferSchema, type ReleaseOffer } from "../../media/release-offer";
-import { retainedRelease } from "../../media/release-retrieval";
 import { crossSeed, releaseHealth } from "./transfers";
 import { registeredGrant, scopeItems } from "./engine-seed-scope";
 export { scopeItems, activeItems } from "./engine-seed-scope";
-import { offers } from "./engine-intake";
+import { currentFeedOffer } from "./engine-intake";
 import { enqueueReuse } from "./engine-reuse";
 import { journal } from "@podible/lifecycle/engine-journal";
 
@@ -30,9 +29,7 @@ export function crossSeedOffer(db: Database, command: CrossSeedCommand): Release
   if (copy && !copy.inboxId) return copy;
   const id=copy ? copy.inboxId : releaseId;
   if (!id) throw Error("Missing reuse candidate");
-  const [row]=offers(db,[id]);
-  if (!row || row.media!==scope.media) throw Error("Reuse release is not a retained result for this media type");
-  return copy ? retainedRelease(copy,row) : row;
+  return currentFeedOffer(db,scope.media,id,copy || undefined);
 }
 
 function identity(hash?:string|null) {

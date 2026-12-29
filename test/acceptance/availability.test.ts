@@ -164,7 +164,6 @@ test("movie and episode batch latency include Plex verification and survive rest
   movie.addOffer("film",1920);
   tv.addPack("episodes",keys);
   using ports=videoProviders({movie:movie.services,tv:tv.services,entry:()=>f.repo.tv.entries()[0]!});
-  using clock=videoClock(f.db);
   queueMovieAcquisition(forMovieAdmission(f.repo),film.targetId,"initial");
   f.repo.jobs.admit({ kind: "tv", requestId: season.requestId, reason: "initial", seasons: true });
   const metric=(media:string,stat:string,phase="complete_to_ready")=>{
@@ -189,15 +188,24 @@ test("movie and episode batch latency include Plex verification and survive rest
   }
   const tick=operationDispatcher({...f.context,movieServices:movie.services,tvServices:tv.services});
   for(let n=0;n<32 && (!f.repo.movies.target(film.targetId)?.active_version_id || f.repo.tv.activeEpisodes(season.targetId).length!==3);n++){
-    clock.advance(f.db);
+    // Keep the wall clock running while Plex verifies the batch.
+    f.repo.operations.signalTransfers();
     await tick();
   }
   await f.reopen();
   expect(f.repo.movies.target(film.targetId)?.active_version_id).toBeTruthy();
   expect(f.repo.tv.activeEpisodes(season.targetId)).toHaveLength(3);
+  const report=Bun.spawnSync([process.execPath,"run",join(import.meta.dir,"../../scripts/report-plex-latency.ts"),
+    "--db",join(f.root,"app.sqlite")]);
+  expect(report.stderr.toString()).toBe("");
+  expect(report.exitCode).toBe(0);
+  const timing=JSON.parse(report.stdout.toString()).report;
   for(const [media,goal] of [["movie",12],["tv",20]] as const){
     expect(metric(media,"count")).toBe(1);
     const elapsed=metric(media,"sum");
+    const rows=timing.find((row:{media:string})=>row.media===media).samples;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].totalMs/1000).toBeCloseTo(elapsed,3);
     expect(elapsed).toBeCloseTo(metric(media,"sum","complete_to_publish")+metric(media,"sum","publish_to_ready"),3);
     expect(metric(media,"sum","publish_to_ready")).toBeGreaterThanOrEqual(0.035);
     expect(elapsed).toBeLessThan(goal);

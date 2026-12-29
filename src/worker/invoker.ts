@@ -99,6 +99,7 @@ function serviceBindings(host: WorkerStartup, options: WorkerOptions, registrati
 
 export type WorkerOptions = Pick<WorkerStartup, "backfill" | "chapterDeps" | "coverDeps" | "afterBatch"> & {
   observeDisk?: typeof observeRetentionDisk;
+  publicationPending?():void;
   stallMs?: number;
 };
 

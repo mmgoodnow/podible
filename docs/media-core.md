@@ -49,7 +49,7 @@ import connects that exact file to the episode. A matching name isn't enough.
 | --- | --- | --- |
 | Item and request | Format repositories, with shared identity in `packages/engine/item.ts` | Request ownership is not ownership of a transfer. |
 | Acquisition | `packages/engine/acquisition.ts` and format adapters | One attempt may cover multiple items. TV intake excludes transient progress. |
-| Release | `src/media/release-offer.ts` and `feed-offers.ts` | A rotated URL is not a new release. A different content identity is. |
+| Release | `src/media/release-offer.ts` and `release-retrieval.ts` | A rotated URL is not a new release. A different content identity is. |
 | Transfer | `src/media/transfer-manager.ts` and `transfer-controls.ts` | Client plus native ID and checked location. Recheck demand before changing it. |
 | File | `src/media/file-inventory.ts` | Claims are made independently of a displayed path; a seed-only claim cannot authorize repair. |
 | Version and publication | Format repositories and `src/media/publication.ts` | Stage, verify external paths, then promote. Retain the old version on failure. |
@@ -134,58 +134,20 @@ for retry, interruption and multipart handoff examples.
 
 ## Implementation and evidence
 
-### 1. Recognize a release once · Implemented for feed batches
+### 1. Deliver feed pages to the engine
 
-Podible used to ask what a release was twice: once to decide whether to
-download it, and again to see whether it could seed files we already have
-on another tracker. That's cross-seeding. We can share the answer without
-confusing "same movie" with "same files."
+The worker passes each new page to the engine. An index identifies titles
+and aliases worth reading together. The family reader interprets those
+listings and the engine checks current demand and coverage. The worker can
+resume older batches, but it ignores any saved matches from the former model.
 
-Movies, TV, audiobooks and ebooks now share that answer within each feed batch.
-[TV](../src/tv/feed.ts) separates “this is the right show” from “this covers
-the episodes we want.” A match for reuse alone cannot start a download.
-If the show metadata changes, the reuse worker asks again.
-In a simulated catalog, we got the same 250 matches with 40% fewer comparisons.
-The [paired TV replay](tv-feed-routing-eval.md#comparing-acquisition-and-reuse-together)
-used live model calls on three synthetic batches, each repeated three times.
-It found the same 15 acquisition and 33 reuse matches with 9 calls instead
-of 18 and 37% lower estimated cost. We haven't measured production savings.
+For example, a newly listed episode might match the right series after its
+viewer withdrew the request. The page still reaches the engine. No acquisition
+starts for the withdrawn episode. If someone requests the episode later,
+the engine can use the retained listings without waiting for another poll.
 
-#### A short walk through the code
-
-Suppose you have *Dune* (2021) in 1080p and a tracker lists a 4K release.
-Podible first needs to distinguish it from *Dune* (1984). Then it has two
-different questions: would the 4K copy be an upgrade, and can we seed it
-using files we already have? The answer could be yes to the first and no
-to the second.
-
-Start in [the movie feed](../src/movies/feed.ts). It calls
-[`matchFeedItems`](../src/worker/feed-matching.ts) with `filmIdentity`,
-which tells the shared code which details distinguish films, like year and
-catalog ID. [The book feed](../src/worker/book-feeds.ts) calls the same
-function with `bookIdentity`, which uses details like author and language.
-
-The shared function saves which releases matched each title and queues
-[the cross-seeding check](../src/media/cross-seed-feed.ts) before the
-download decision. Here are two lines from the
-[shared matching code](../src/media/feed-identity.ts) that the check uses:
-
-```ts
-if (!pending.length) return known;
-const fresh = await match(pending);
-```
-
-`pending` means titles we still need to identify, not pending downloads.
-If the list is empty, return what we already know without another AI call.
-Otherwise, ask only about the remaining titles. That's important for a
-movie you kept but no longer want to upgrade: the download side might
-never have checked it, but it can still be a cross-seeding opportunity.
-
-**How we'll know:** Compare AI calls and cost per 1,000 releases, then replay
-past releases to check that we still find the downloads and cross-seeds we
-previously found. The [TV fixture tests](../test/unit/tv-agents.test.ts) exercise
-the routing contract without paying for live model calls. They don't establish
-live recall. Identifying the show doesn't identify the episode.
+The [TV replay](tv-feed-routing-eval.md) compares historical model strategies
+on labeled fixtures. It is separate from live RSS routing.
 
 ### 2. Give transfers one owner · Implemented for normal workflows
 

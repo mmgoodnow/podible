@@ -220,7 +220,8 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
       }),
     ).rejects.toThrow();
     const status = await client.book.activity({ bookId: data.failedBook.id });
-    expect(status.jobs).toEqual([]);
+    expect(status.jobs).toMatchObject([{type:"acquisition",status:"failed",state:"needs_attention",
+      message:expect.stringContaining("A provider is in cooldown"),nextRunAt:null}]);
     expect(status.activeAcquisition).toBe(false);
     expect(JSON.stringify(status)).not.toContain("NEVER-EXPOSE");
     expect(JSON.stringify(status)).not.toContain("provider.invalid");
@@ -235,16 +236,16 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
     await expect(
       anonymous.book.activity({ bookId: data.book.id }),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-    const report = await client.library.reportImportIssue({
+    // A legacy alternative in the catalog has no verified current grant.
+    // Its listing must not authorize a repair against the selected edition.
+    await expect(client.library.reportImportIssue({
       bookId: data.book.id,
       mediaType: "audio",
       releaseId: editions.audio.find(row => row.manifestationId === data.manifestations[1]!.id)!.releaseIds[0],
       manifestationId: data.manifestations[1]!.id,
-    });
-    expect(report.action).toBe("wrong_file_review_queued");
+    })).rejects.toMatchObject({code:"NOT_FOUND"});
     expect(data.repo.assets.listAssetsByBook(data.book.id)).toHaveLength(4);
-    const payload = JSON.parse(data.repo.jobs.getJob(report.jobId)!.payload_json!);
-    expect(payload.rejectedManifestationId).toBe(data.manifestations[1]!.id);
+    expect(data.db.query("SELECT id FROM lifecycle_acquisitions WHERE reason='recovery'").all()).toEqual([]);
     const queued = await client.library.requestTranscription({
       bookId: data.book.id,
       manifestationId: data.manifestations[1]!.id,
@@ -380,7 +381,12 @@ test("a sleeping acquisition keeps its deadline and reservation without a job hi
     const client = appRouter.createCaller(rpcContext(data.repo, "book-spa-reader"));
     const activity = await client.book.activity({ bookId: data.book.id });
     expect(activity.activeAcquisition).toBe(true);
-    expect(activity.jobs).toEqual([]);
+    expect(activity.watchDownload).toBe(false);
+    expect(activity.jobs).toMatchObject([{
+      id: data.repo.jobs.acquisitionReceipt(id), type: "acquisition",
+      status: "queued", state: "scheduled", nextRunAt: new Date(deadline).toISOString(),
+    }]);
+    expect(data.repo.jobs.listJobsByType("acquire")).toEqual([]);
     expect(data.repo.jobs.bookReservations(data.book.id, ["audio"])).toMatchObject([{ acquisition: id }]);
   } finally {
     await data.close();

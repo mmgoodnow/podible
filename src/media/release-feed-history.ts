@@ -1,5 +1,4 @@
 import { sql, typedAll } from "@podible/database";
-import { sharedVideoHistory } from "../db/lifecycle/video-attempts";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import type { IndexerMedia } from "./indexer-gateway";
@@ -17,7 +16,7 @@ export type ReleaseAction = {
 // Keep the expression identical in the page/read queries so SQLite can seek the indexes.
 export const crossSeedFeedReleaseId = "op.release_id";
 
-export function releaseActions(db: Database, ids: number[]) {
+export function releaseActions(db: Database, ids: number[], reviews:{release:number;kind:string;item:number;job:number}[]) {
   const { moviePolicies, tvPolicies } = publicationSql();
   const seeds = `(SELECT source_key AS source_id,registration_no AS torrent_id,operation_id,seeded_at
     FROM lifecycle_seed_files WHERE seeded_at IS NOT NULL)`;
@@ -25,19 +24,22 @@ export function releaseActions(db: Database, ids: number[]) {
     releaseId: number; tmdbId: number | null; entryId: number | null; minOrdinal: number | null; maxOrdinal: number | null;
   };
   const rows = typedAll(db, sql<Row>`
-    WITH ids(id) AS (SELECT value FROM json_each(${JSON.stringify(ids)})), activities AS (
+    WITH ids(id) AS (SELECT value FROM json_each(${JSON.stringify(ids)})), candidates AS (
+      SELECT value->>'$.release' AS release_id,value->>'$.kind' AS target_kind,value->>'$.item' AS target_id,value->>'$.job' AS job_id
+      FROM json_each(${JSON.stringify(reviews.map(({release,kind,item,job})=>({release,kind,item,job})))})
+    ), activities AS (
       SELECT p.release_id,p.target_kind,p.target_id,p.purpose,'picked' AS status,NULL AS operation_id
       FROM ids CROSS JOIN release_feed_picks p ON p.release_id=ids.id
       UNION ALL
       SELECT c.release_id,c.target_kind,c.target_id,CASE
-        WHEN c.target_kind IN ('movie','tv') THEN coalesce(ma.reason,ta.reason,'initial')
-        WHEN json_extract(j.payload_json,'$.considerUpgrade')=1 THEN 'upgrade' ELSE 'initial' END,
+        WHEN a.reason IN ('recovery','upgrade') THEN a.reason
+        WHEN json_extract(j.input_json,'$.considerUpgrade')=1 THEN 'upgrade' ELSE 'initial' END,
         'candidate',NULL
-      FROM ids CROSS JOIN release_considerations c ON c.release_id=ids.id
-      LEFT JOIN ${sql.raw(sharedVideoHistory("movie"))} ma ON c.target_kind='movie' AND ma.job_id=c.job_id
-      LEFT JOIN ${sql.raw(sharedVideoHistory("tv"))} ta ON c.target_kind='tv' AND ta.job_id=c.job_id
-      LEFT JOIN operation_receipts j ON c.target_kind IN ('book:audio','book:ebook') AND j.id=c.job_id
-      WHERE c.target_kind IN ('movie','tv','book:audio','book:ebook')
+      FROM candidates c
+      LEFT JOIN operations j ON j.receipt=c.job_id
+      LEFT JOIN lifecycle_acquisitions a ON j.kind='acquisition' AND j.id='acquisition:'||a.id
+        AND a.id=j.input_json->>'$.acquisitionId'
+      WHERE c.target_kind IN ('movie','tv','audio','ebook')
       UNION ALL
       SELECT ids.id,json_extract(op.value_json,'$.command.scope.media'),json_extract(op.value_json,'$.command.scope.targetId'),
         'cross-seed',CASE WHEN json_extract(op.value_json,'$.outcome.kind')='seeding' THEN 'cross-seeded'

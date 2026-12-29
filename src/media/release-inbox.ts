@@ -1,6 +1,6 @@
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { libraryFormats } from "@podible/application/formats";
-import { feedDecisions } from "../db/lifecycle/decisions";
+import { feedDecisions, feedReviews } from "../db/lifecycle/decisions";
 import { releaseOfferFromResult } from "./release-offer";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
@@ -172,7 +172,7 @@ export class ReleaseInboxRepo {
     immediateTransaction(this.db, this.beforeWrite, () => {
       const kind = media === "audio" || media === "ebook" ? `book:${media}` : media;
       typedRun(this.db, sql`INSERT OR IGNORE INTO release_feed_picks(release_id,target_kind,target_id,purpose)
-        SELECT i.id,${kind},${targetId},${purpose} FROM release_inbox i JOIN indexer_feeds f ON f.id=i.feed_id WHERE i.id=${releaseId} AND f.media_type=${media}`);
+        SELECT i.id,${kind},${targetId},${purpose} FROM release_inbox i WHERE i.id=${releaseId} AND i.payload_json->>'$.mediaType'=${media}`);
     });
   }
 
@@ -181,7 +181,7 @@ export class ReleaseInboxRepo {
     const seededReleaseId = sql.raw(crossSeedFeedReleaseId);
     const beforeCursor = cursor === undefined ? sql`` : sql`AND release_inbox.id < ${cursor}`;
     const matchMedia = media === undefined ? sql`AND feed.media_type IN (${sql.join(releaseFeedMedia)})`
-      : sql`AND feed.media_type = ${media}`;
+      : sql`AND feed.media_type IN (${sql.join(releaseFeedMedia)}) AND inbox.payload_json->>'$.mediaType'=${media}`;
     // For sparse media, seek each matching feed's (feed_id, id) index rather than walking unrelated releases.
     const page = (pickedOnly ? sql<{ id: number }>`(
         WITH acquired AS (
@@ -206,10 +206,10 @@ export class ReleaseInboxRepo {
           SELECT candidate.value AS id
           FROM indexer_feeds AS feed
           CROSS JOIN json_each((SELECT json_group_array(id) FROM (
-            SELECT id FROM release_inbox WHERE feed_id = feed.id ${beforeCursor}
+            SELECT id FROM release_inbox WHERE feed_id = feed.id AND payload_json->>'$.mediaType'=${media} ${beforeCursor}
             ORDER BY id DESC LIMIT ${pageSize}
           ))) AS candidate
-          WHERE feed.media_type = ${media}
+          WHERE feed.media_type IN (${sql.join(releaseFeedMedia)})
           ORDER BY id DESC LIMIT ${pageSize}
         )`
       : sql<{ id: number }>`(
@@ -222,7 +222,7 @@ export class ReleaseInboxRepo {
       .innerJoin("release_inbox", "release_inbox.id", "page.id")
       .innerJoin("indexer_feeds", "indexer_feeds.id", "release_inbox.feed_id")
       .select([
-        "page.id", "indexer_feeds.media_type as media",
+        "page.id", sql<string>`release_inbox.payload_json->>'$.mediaType'`.as("media"),
         "release_inbox.first_seen_at as receivedAt",
         sql<string>`json_extract(release_inbox.payload_json, '$.title')`.as("title"),
         sql<string>`json_extract(release_inbox.payload_json, '$.provider')`.as("provider"),
@@ -233,13 +233,8 @@ export class ReleaseInboxRepo {
     if (!pageRows.length) return { items: [], nextCursor: null };
 
     const ids = pageRows.map(row => row.id);
-    const actions = releaseActions(this.db, ids);
-    const reviews = typedAll(this.db, sql<{release:number;kind:string;item:number;job:number;payload:string}>`
-      SELECT c.release_id AS release,replace(c.target_kind,'book:','') AS kind,c.target_id AS item,
-        c.job_id AS job,i.payload_json AS payload
-      FROM json_each(${JSON.stringify(ids)}) p CROSS JOIN release_considerations c ON c.release_id=p.value
-      JOIN release_inbox i ON i.id=c.release_id
-      ORDER BY c.created_at DESC,c.job_id DESC`);
+    const reviews=feedReviews(this.db,ids);
+    const actions = releaseActions(this.db, ids, reviews);
     const history=feedDecisions(this.db,reviews.map(row=>row.job));
     const seen=new Set<string>();
     for (const row of reviews) {

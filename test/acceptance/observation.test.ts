@@ -17,6 +17,50 @@ import { calls, external } from "../architecture/lifecycle-client";
 import { worker } from "../architecture/lifecycle-probes";
 import * as lifecycle from "../../src/worker/lifecycle/providers";
 
+test("the default worker checks connectivity only at recovery and grants a fresh window after reconnect",async()=>{
+  const s=await movieLibrary();
+  try {
+    using ports=s.providers();
+    using clock=videoClock(s.db);
+    let online=false;
+    const probe=spyOn(globalThis,"fetch").mockImplementation((async (_url,options)=>{
+      if (options?.method!=="HEAD" || !online) throw Error("offline");
+      return new Response(null,{status:403});
+    }) as typeof fetch);
+    try {
+      const first=s.fixture.addOffer("stuck",1920,true);
+      s.enqueue();
+      const turn=async()=>{
+        using db=openDatabase(join(s.root,"app.sqlite"));
+        const repo=testStores(db);
+        clock.advance(db);
+        expect(await operationDispatcher({...s.context,db:repo.db,getSettings:()=>repo.settings.ensureSettings()})()).toBe(true);
+      };
+      await turn();
+      const original=s.fixture.downloads.get(first.infoHash!)!;
+      s.fixture.addOffer("backup",1280);
+      await turn();
+      expect(probe).not.toHaveBeenCalled();
+      original.polls+=600;
+      await turn();
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(s.fixture.stats).toMatchObject({searches:1,snatches:1,quiesces:0});
+      original.polls+=86400;
+      online=true;
+      await turn();
+      expect(probe).toHaveBeenCalledTimes(4);
+      original.polls+=590;
+      await turn();
+      expect(probe).toHaveBeenCalledTimes(4);
+      expect(s.fixture.stats).toMatchObject({searches:1,snatches:1,quiesces:0});
+      original.polls+=10;
+      await turn();
+      expect(probe).toHaveBeenCalledTimes(6);
+      expect(s.fixture.stats).toMatchObject({searches:2,snatches:2,quiesces:1});
+    } finally {probe.mockRestore();}
+  } finally {await s.close();}
+});
+
 test("a stalled download survives outages and aliases, then finishes or yields to a reviewed backup", async () => {
   for (const backup of [false,true]) {
     const s = await movieLibrary();
@@ -145,7 +189,7 @@ async function rescue(compatible:boolean,unsupported:boolean) {
       using db=openDatabase(join(s.root,"app.sqlite"));
       const repo=testStores(db);
       clock.advance(db);
-      expect(await operationDispatcher({...s.context,db:repo.db,getSettings:()=>repo.settings.ensureSettings()})()).toBe(true);
+      expect(await operationDispatcher({...s.context,db:repo.db,getSettings:()=>repo.settings.ensureSettings(),downloadNetworkAvailable:async()=>true})()).toBe(true);
       const run=repo.operations.get("acquisition:movie:"+id);
       expect(run?.failures,JSON.stringify(run)).toBe(0);
     };

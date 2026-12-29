@@ -140,7 +140,7 @@ if (mode === "fail-observed") {
     });
   }
 }
-const tick=operationDispatcher({db,getSettings,movieServices:movies,tvServices:tv,
+const tick=operationDispatcher({db,getSettings,movieServices:movies,tvServices:tv,downloadNetworkAvailable:async()=>true,
   lifecycleReaders,...feedSource(root),
   modelProvider:{getModel(){record(root,"model","unexpected");throw Error("Forbidden model call")}}},
   {leaseMs:700});

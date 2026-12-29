@@ -12,6 +12,7 @@ export type { Authority };
 export const attemptScope = (id:string) => "attempt:" + id;
 
 type Decision = {
+  feed?: {entries:number[];kind:string;target:number};
   releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
   hash?: string; action?: "next" | "stop"; position?: number; baseline?: string; jobId?: number;
 };
@@ -122,7 +123,7 @@ export class AttemptStore {
 
   // A batch has one decision, visible in each participating item's history.
   // A job searching independently for several formats can narrow it to one.
-  decision(id: string, choice: Decision, at: string, itemId: string | null = null) {
+  decision(id: string, choice: Decision, at: string, itemId: string | readonly string[] | null = null) {
     this.appendDecision(id,choice,at,itemId,false);
   }
 
@@ -135,7 +136,7 @@ export class AttemptStore {
     this.appendDecision(id,choice,at,itemId,choice.reason === "wrong-file");
   }
 
-  private appendDecision(id: string, choice: Decision, at: string, itemId: string | null, allowFinished: boolean) {
+  private appendDecision(id: string, choice: Decision, at: string, itemId: string | readonly string[] | null, allowFinished: boolean) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
     const event = choice.reason ? "candidate-rejected" : "candidate-selected";
     const reference = JSON.stringify({ ...choice, acquisitionId:id, decisionId:crypto.randomUUID() });
@@ -144,10 +145,11 @@ export class AttemptStore {
       .select(eb => ["m.item_id", eb.val(event).as("event"), eb.val(reference).as("reference"), eb.val(at).as("occurred_at")])
       .where("a.status", "in", allowFinished ? ["open", "finished"] : ["open"])
       .where("m.acquisition_id", "=", id).where("m.reserved", "=", 1);
+    const items = typeof itemId === "string" ? [itemId] : itemId;
     const result = typedRun(this.db, dbSql.insertInto("lifecycle_events")
       .columns(["item_id", "event", "reference", "occurred_at"])
-      .expression(itemId === null ? members : members.where("m.item_id", "=", itemId)));
-    if (!result.changes) throw new Error("Decision requires a reserved item in an open acquisition");
+      .expression(items === null ? members : members.where(sql<boolean>`m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)}))`)));
+    if (!result.changes || (items && result.changes!==items.length)) throw new Error("Decision requires a reserved item in an open acquisition");
   }
 
   decisions(id: string, itemId: string | null = null) {

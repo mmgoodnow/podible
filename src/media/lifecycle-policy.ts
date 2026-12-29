@@ -11,7 +11,7 @@ export function defaultPolicy(catalog: Catalog, registration: Registration, sele
     revision: selected ? "target:" + catalog.revision : "default:" + schema,
     profiles: catalog.items.map(item => ({ item: item.id, profile })),
     sequenceRules: [{ format, playback: playback ?? "require-end" }],
-    assistance: { mode: "off" }, maxAttempts: 8, maxInspections: 8,
+    assistance: { mode: "off" }, maxAttempts: 8, maxInspections: 8, maxRejected: 3,
     maxPlans: 8, maxBatch: 100, maxWaitMs: 5000, retryIntervalMs: 30 * 60_000,
   };
 }

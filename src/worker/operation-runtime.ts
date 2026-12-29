@@ -22,7 +22,7 @@ export function createOperationRuntime(ctx: Parameters<typeof operationDispatche
   // Reconnect parked readers even if no new publication starts this run.
   if (signals.hasPendingPublications("plex:")) connectPublisher();
   ctx.activeLocks ??= new Set();
-  const tick = operationDispatcher(ctx, { observeDisk: observeRetentionDisk, ...options });
+  const tick = operationDispatcher(ctx, { observeDisk: observeRetentionDisk, ...options, publicationPending:connectPublisher });
   const inFlight = new Set<Promise<void>>();
   const stopSignals = directory ? watchTorrentCompletions(directory, async (source, prefix) => {
     if (!stopping) signals.signalTransfers(prefix ? undefined : source);

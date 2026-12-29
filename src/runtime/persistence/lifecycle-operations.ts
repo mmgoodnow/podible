@@ -97,14 +97,28 @@ export function searchCooldown(db: Database, claim: Claim, check: () => void) {
 
 // Only hints present on admission belong to this turn. A completion that
 // races an inspection must survive the stale read and the next park.
-export function transferPolls(db: Database, claim: Claim) {
+export function lifecyclePolls(db: Database, claim: Claim, source?:string) {
   const ops = operations(db);
   const incoming = new Set(transferSignals(claim.state_json));
+  const cursor=JSON.parse(claim.state_json ?? "{}");
+  let publication=source && cursor.source===source && cursor.publicationSignal;
   return {
     next(wakes: readonly Wake[]) {
-      return wakes.find(w => w.why === "transfer-poll" && incoming.has(w.subject));
+      return wakes.find(w => (w.why==="publication-poll" && publication) ||
+        (w.why === "transfer-poll" && incoming.has(w.subject)));
     },
     consume(wake: Wake) {
+      if (wake.why==="publication-poll") {
+        const state=JSON.parse(ops.get(claim.id)!.state_json ?? "{}");
+        if (!db.inTransaction || !publication || state.source!==source) throw Error("Changed publication signal");
+        // A newer event may have arrived after this lease was granted.
+        if (state.publicationSignal===publication) {
+          delete state.publicationSignal;
+          ops.checkpoint(claim,state);
+        }
+        publication=undefined;
+        return;
+      }
       if (!db.inTransaction || !incoming.delete(wake.subject) || !ownsTransfer(db,claim,wake.subject))
         throw Error("Transfer signal lost its registration");
       const raw = ops.get(claim.id)!.state_json;
@@ -114,7 +128,13 @@ export function transferPolls(db: Database, claim: Claim) {
     },
     park(step: Extract<Transition,{to:"waiting"}>) {
       const state = step.state;
-      if (!state || typeof state!=="object" || Array.isArray(state) || !Array.isArray(state.polls)) return step;
+      if (!state || typeof state!=="object" || Array.isArray(state)) return step;
+      if (state.wake==="publication-poll" && source) {
+        const current=JSON.parse(ops.get(claim.id)!.state_json ?? "{}");
+        const signal=current.source===source && current.publicationSignal;
+        return {...step,state:{...state,source,...(signal && {publicationSignal:signal})}};
+      }
+      if (!Array.isArray(state.polls)) return step;
       const polls = new Set(state.polls);
       const pending = transferSignals(ops.get(claim.id)!.state_json).filter(id=>polls.has(id));
       return pending.length ? {...step,state:{...state,transferSignals:pending}} : step;

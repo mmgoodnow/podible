@@ -1,4 +1,5 @@
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
+import { observedTransfer } from "../src/db/lifecycle/playback-record";
 import { snapshotVideo } from "./snapshot-video";
 import { versionHistory } from "../src/db/lifecycle/video-versions";
 import { Database, constants } from "bun:sqlite";
@@ -79,6 +80,8 @@ const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
   const { attempts, transfers, shared } = snapshotVideo(db,media);
   // Immutable snapshots may predate the writable installation revision.
   const revision = shared ? typedGet(db, dbSql.selectFrom("lifecycle_installation").select("revision"))!.revision : 0;
+  // Starting at revision 63, the worker records sealed observations for each contributor.
+  const live = revision >= 63;
   const attachment = revision >= 9
     ? sql`JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=origin.acquisition_id AND d.transfer_id=origin.transfer_id`
     : sql`JOIN ${sql.raw(transfers)} d ON d.acquisition_id=a.id AND d.torrent_id=t.id`;
@@ -98,29 +101,41 @@ const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
         AND t.native_id=json_extract(v.facts_json,'$.source.ref.nativeId')`;
   const prefix = media === "movie" ? "published:" : "tv-published:";
   const tvAttempt = sql`json_extract(v.facts_json,'$.attemptKey')`;
-  const matchAttempt = media === "tv" ? sql`AND (${tvAttempt} IS NULL OR published.event_key =
+  const matchAttempt = live ? sql`AND published.event_key=${media}||':'||a.id||':publishing'`
+    : media === "tv" ? sql`AND (${tvAttempt} IS NULL OR published.event_key =
     'tv-acquisition:'||a.id||':'||
     CASE WHEN ${tvAttempt} GLOB 'tv:attempt:*' THEN substr(${tvAttempt},12) ELSE ${tvAttempt} END||':publishing')` : sql``;
   const events = sql.table(`${media}_events`);
   const cutoff = since === null ? null : new Date(since).toISOString();
+  const historicalJobs = revision>=9 && !!typedGet(db,sql`SELECT 1 FROM sqlite_schema WHERE name='jobs'`);
+  const job = historicalJobs ? sql`(SELECT CASE WHEN count(*)=1 THEN min(j.id) END FROM jobs j
+    WHERE j.acquisition_id=${media}||':'||a.id)` : sql`a.job_id`;
   const rows = typedAll(db, sql<Receipt>`
-    SELECT a.id AS acquisitionId,v.id AS versionId,a.job_id AS jobId,a.reason,a.created_at AS queuedAt,ready.created_at AS readyAt,
+    SELECT a.id AS acquisitionId,v.id AS versionId,${job} AS jobId,a.reason,a.created_at AS queuedAt,ready.created_at AS readyAt,
       (SELECT CASE WHEN count(*)=1 THEN min(published.created_at) END FROM ${events} published
        WHERE published.target_id=a.target_id AND published.acquisition_id=a.id
          AND published.stage='publishing' AND published.id<ready.id ${matchAttempt}) AS publishingAt,
-      t.observation_json AS observation
+      ${live ? sql`json_group_array(DISTINCT origin.transfer_id)` : sql`t.observation_json`} AS observation
     FROM ${sql.raw(attempts)} a JOIN ${history} h ON h.acquisition_id=a.id
     JOIN ${keys} v ON v.id=h.version_id
     JOIN acquisition_latency_receipts r ON r.media=${media} AND r.acquisition_id=a.id
     JOIN ${events} ready ON ready.event_key=${prefix}||a.target_id||':'||v.id AND ready.stage='available'
+      ${live ? sql`AND ready.target_id=a.target_id AND ready.acquisition_id=a.id` : sql``}
     ${source}
     ${attachment}
     WHERE (${cutoff} IS NULL OR ready.created_at>=${cutoff})
+    ${live ? sql`GROUP BY a.id,v.id,ready.id
+      HAVING count(*)=(SELECT count(*) FROM lifecycle_version_origins o WHERE o.version_id=origin.version_id)` : sql``}
     ORDER BY ready.created_at DESC,ready.id DESC LIMIT ${limit * 10}
   `);
   const targetMs = media === "movie" ? 12_000 : 20_000;
   const samples = rows.flatMap(({ observation, jobId, ...row }) => {
-    const completeAt = savedCompletionTime(observation);
+    let completeAt: string|null;
+    if (live) {
+      const contributors:string[]=JSON.parse(observation!);
+      const times=contributors.map(id=>Date.parse(observedTransfer(db,media+":"+row.acquisitionId,id)?.completedAt ?? ""));
+      completeAt=times.length && times.every(Number.isFinite) ? new Date(Math.max(...times)).toISOString() : null;
+    } else completeAt=savedCompletionTime(observation);
     const complete = Date.parse(completeAt ?? ""), publish = Date.parse(row.publishingAt ?? ""), ready = Date.parse(row.readyAt);
     if (!(Date.parse(row.queuedAt) <= complete && complete <= publish && publish <= ready)) return [];
     return [{ ...row, completeAt, preparationMs: publish - complete, publicationMs: ready - publish,

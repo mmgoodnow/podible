@@ -5,7 +5,7 @@ import { DOWNLOAD_LIMIT_MS } from "@podible/engine/observation";
 import { scenario } from "../architecture/lifecycle-library";
 import { calls, completeTransfer, sourceRow, type Offering } from "../architecture/lifecycle-client";
 import { worker } from "../architecture/lifecycle-probes";
-import { forScreenWithdrawal, forRefreshFeedOffer } from "../fixtures/inputs";
+import { forScreenWithdrawal } from "../fixtures/inputs";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -15,8 +15,6 @@ import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { withdrawTvRequest } from "../../src/tv/service";
-import { releaseOfferFromResult } from "../../src/media/release-offer";
-import { refreshFeedOffer } from "../../src/media/feed-offers";
 import { presentFeed } from "../architecture/lifecycle-client";
 import { catalog } from "../fixtures/tv-services";
 
@@ -276,20 +274,6 @@ test("a stalled pack stays live when one episode has no other source", async () 
   expect(accepted).toEqual([sourceRow(f.root,stalled).infoHash!]);
   expect(app.active()).toEqual([]);
 },20_000);
-
-test("TV fetch resolves the current inbox URL even when it rotates after selection", async () => {
-  await using f = await fixture();
-  const at = new Date().toISOString();
-  const row = {mediaType:"tv" as const,title:"A Work S02E01",provider:"Fixture",guid:"release",
-    url:"https://fixture.invalid/old",infoHash:null,sizeBytes:128,seeders:1,leechers:0,raw:{}};
-  const inbox = f.repo.releaseInbox;
-  inbox.ensureFeed("tv","Fixture","tv",at);
-  const [inboxId] = inbox.ingest("tv",[row],at);
-  const offer = {...releaseOfferFromResult(row),inboxId};
-  const url = "https://fixture.invalid/rotated";
-  expect(inbox.ingest("tv",[{...row,url}],at)).toEqual([]);
-  expect(refreshFeedOffer(forRefreshFeedOffer(f.repo),"tv",offer)).toMatchObject({key:offer.key,inboxId,url});
-});
 
 test("an RSS miss with a partial local pack cannot authorize a title search", async () => {
   await using f = await fixture();

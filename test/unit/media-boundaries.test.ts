@@ -42,7 +42,7 @@ test("only startup and upgrades can probe the lifecycle installation", async () 
 });
 
 test("engine decisions do not import format workflows or application storage", async () => {
-  const units = ["formats", "feed-identity", "download-lifecycle",
+  const units = ["formats", "feed-routing", "download-lifecycle",
     "transfer-controls", "storage-paths", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
@@ -100,6 +100,7 @@ test("one gateway commits decisions and only the shared feed route delivers them
     for (const [, call] of source.matchAll(/\b(commitEvent|assignFeed|step|driveLifecycle|beginRetirementPass)\s*\(/g))
       if (call !== "step" || source.includes("@podible/engine/step")) (owners[call] ??= []).push(file);
     expect(source, file).not.toMatch(/\.consider\s*\(|\brecordFeedDecision\b|lifecycle_engine_feed_decisions/);
+    expect(source, file).not.toMatch(/\b(?:RecentWorkMatches|create(?:Book|Movie|Tv)FeedMatcher|(?:book|movie|tv)FeedMatcher|rememberFeedMatch)\b/);
     if ([...source.matchAll(insert)].some(match => match[1] === "release_considerations"))
       expect(file).toBe("media/release-inbox.ts");
   }

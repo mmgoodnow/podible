@@ -1,8 +1,9 @@
 import { familyIdentity } from "@podible/application/formats";
+import { downloadNetworkProbe } from "../download-network";
 import { underPressure } from "@podible/engine/retention";
 import { workerRegistrations } from "../../runtime/family-host";
 import { lifecycleIdentities } from "../../runtime/lifecycle-catalog";
-import { lifecycleOperations, searchCooldown, transferPolls } from "../../runtime/persistence/lifecycle-operations";
+import { lifecycleOperations, searchCooldown, lifecyclePolls } from "../../runtime/persistence/lifecycle-operations";
 import type { WorkerOptions, WorkerStartup } from "../invoker";
 import type { LifecycleAdmission } from "../operation-admission";
 import { observeRegisteredTransfers, type TransferScan } from "../../runtime/persistence/engine-observation";
@@ -17,7 +18,7 @@ import { transferAccess } from "../../runtime/persistence/engine-transfer";
 import { readRequest } from "../../runtime/persistence/engine-request";
 import { decide } from "@podible/lifecycle/engine-decision";
 import { cachedReading } from "@podible/lifecycle/engine-readings";
-import { offers } from "../../runtime/persistence/engine-intake";
+import { currentFeedOffer } from "../../runtime/persistence/engine-intake";
 import { pendingFeed, retainedFeed } from "../../runtime/persistence/engine-feed";
 import { watchFeed } from "../../runtime/persistence/engine-feed-signal";
 import { acquisitionSession } from "../lifecycle/host";
@@ -32,7 +33,7 @@ function runLifecycle(db:Database,turn:LifecycleTurn,session:Execution,
 }
 
 type Work = LifecycleAdmission["work"];
-type Options = Pick<WorkerOptions, "observeDisk">;
+type Options = Pick<WorkerOptions, "observeDisk"|"publicationPending">;
 
 // Validate pending catalogs up front, including operations that are asleep.
 // Selection only needs reservation facts and cannot validate library readers.
@@ -40,6 +41,7 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
   const {db, lifecycleReaders=[]}=host;
   const families=[...workerRegistrations(host).map(familyIdentity), ...lifecycleIdentities(lifecycleReaders)];
   const queue=lifecycleOperations(db,families);
+  const online=host.downloadNetworkAvailable ?? downloadNetworkProbe();
   for (const {work,family} of queue.pending()) {
     const reader=lifecycleReaders.find(r=>r.catalog?.family===family.family);
     if (reader?.catalog && !reader.catalog.entries.some(entry=>entry.catalog.work===work))
@@ -72,13 +74,18 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
       : await prepareAcquisition(db, turn, settings, {
         movie: host.movieServices?.library, tv: host.tvServices?.library,
         probe: work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
-      }, work, lifecycleReaders, admitted.claim, host.downloadNetworkAvailable);
-    const polls = work.kind==="acquisition" ? transferPolls(db,admitted.claim) : undefined;
+      }, work, lifecycleReaders, admitted.claim, online);
+    const polls = work.kind==="acquisition" ? lifecyclePolls(db,admitted.claim,session.publicationSource) : undefined;
     const next = await runLifecycle(db,turn,session,() => {
       check();
       return admitted.yieldToReady();
     }, polls);
-    if (next.to === "waiting" && polls) return () => polls.park(next);
+    if (next.to === "waiting" && polls) {
+      const state=next.state;
+      if (session.publicationSource && state && typeof state==="object" && !Array.isArray(state) && state.wake==="publication-poll")
+        options.publicationPending?.();
+      return () => polls.park(next);
+    }
     if (next.to === "cancelled" && work.kind === "acquisition") return () => {
       session.check();
       queue.cancel(work.id);
@@ -109,7 +116,7 @@ function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
   return acquisitionSession(acquisitionId,turn,settings,{
     store:journal(db,acquisitionId),online,access:transferAccess(db,acquisitionId,turn.check),
     searchHold:searchCooldown(db,claim,turn.check),
-    currentFeed:id=>offers(db,[id])[0]!,
+    currentFeed:currentFeedOffer.bind(null,db),
     forwardSaved:session=>forwardSaved(db,session,turn.check),
     cached:key=>cachedReading(db,key),
     retained:setup=>retainedFeed(db,setup.catalog,setup.source ?? output.media.format,setup.policy.maxBatch),

@@ -80,6 +80,10 @@ test("older video defaults gain explicit Unknown tiers once without duplicating 
   const read = (policy: typeof current) => parseSettings(JSON.stringify({
     ...settings, movies: {...settings.movies, qualityPolicy: policy},
   })).movies.qualityPolicy;
+  const upgraded = read(legacy);
+  expect(upgraded).toEqual(current);
+  upgraded.tiers[0]!.resolution = 2160;
+  upgraded.tiers.pop();
   expect(read(legacy)).toEqual(current);
   const namedOnly = { ...current, tiers: legacy.tiers };
   expect(read(namedOnly)).toEqual(namedOnly);

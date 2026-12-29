@@ -1,6 +1,6 @@
 import { inputKey, sameBindings } from "./apply";
 import { bindPlan, comparePlans, compareQuality, cover, failedPreflight, playing, projectedPlans, replacement, type Placement, type Replacement } from "./plans";
-import { rate } from "./values/preference";
+import { eligibility, rate } from "./values/preference";
 import { evaluate, has, sameTerms } from "./quality";
 import type { Admission, Attempt, Playable, SequenceExtent, Slice, VerifiedMember, Version } from "./values/engine";
 import type { Bundle, Coverage, Description, End, FileReading, Id, ListingReading, Member, Prospect, Some } from "./values/evidence";
@@ -58,9 +58,10 @@ function grade(s: Evaluation, claim: Bundle | Prospect, evidence: Parameters<typ
   if (!assessment) return;
   const { item, profile, rank } = assessment;
   const previous = s.versions.find(v => v.item === item.id && v.status === "active");
-  // A reported copy can stay playable until activation, but it no longer
-  // sets the quality floor or supplies a prefix for a replacement.
-  if (previous && s.defects.some(d => d.item === previous.item && d.version === previous.id)) return rank;
+  // A withdrawn release is still playable. It can be replaced at the same
+  // quality, but it cannot waive the identity check or lower the floor.
+  const defects = previous && s.defects.filter(d => d.item === previous.item && d.version === previous.id);
+  if (defects?.some(d => d.problem !== "withdrawn-release")) return rank;
   if (previous?.content.kind === "parts" && claim.coverage.kind === "parts" &&
       previous.content.group === claim.coverage.group && sameTerms(previous.quality, claim.quality) &&
       sameEdition(s, previous, claim)) return rank;
@@ -68,7 +69,8 @@ function grade(s: Evaluation, claim: Bundle | Prospect, evidence: Parameters<typ
     if (!replacementIdentity(s, previous, claim)) return;
     const current = rate(profile, [...previous.edition, ...previous.quality]).rank;
     // A contribution cannot claim any savings until the entire plan is known.
-    if (!current || compareQuality([rank], [current]) >= 0) return;
+    const difference = compareQuality([rank], [current]);
+    if (!current || difference > 0 || (!difference && !defects?.length)) return;
   }
   return rank;
 }
@@ -93,7 +95,7 @@ export function admissionFor(s: Slice, release: Id, bytes?: number): { admission
   }
   // A feed might omit size. Permit inspection with space available, then use
   // the complete declared byte count for the transfer admission.
-  if (bytes !== undefined && bytes <= 0) return;
+  if (bytes !== undefined && (bytes <= 0 || bytes > (s.policy.maximumBytes ?? Infinity))) return;
   const free = device?.online && device.availableBytes !== undefined ?
     device.availableBytes - device.reservedBytes - outstanding : 0;
   return { admission, fits: free > 0 && need <= free };
@@ -608,6 +610,38 @@ export function rankOffers(s: Slice, collected: ReturnType<typeof collect>, targ
   return ranked.sort((a, b) => comparePlans(a.outcome, b.outcome) ||
     Number(b.identified) - Number(a.identified) || b.positions - a.positions || a.first - b.first || a.bytes - b.bytes ||
     compareId(a.release, b.release) || compareId(inputKey(a.reading.key.input), inputKey(b.reading.key.input)));
+}
+
+// Local playback is already measured. Apply the new target's requirements
+// and ordering to those facts, not the source owner's preference ranking.
+export function reusableVersion(s: Slice, item: Id): Version | undefined {
+  const target=s.catalog.items.find(i=>i.id===item);
+  const profile=s.policy.profiles.find(p=>p.item===item)?.profile;
+  if (!target?.subject || !profile || s.importGrant || s.demands.some(d=>d.item===item && d.state==="wanted" && d.pin) ||
+      s.versions.some(v=>v.item===item && v.status==="active")) return;
+  const options=(s.local ?? []).flatMap(({subject,publication,revision,version,files,inspections,blocked})=>{
+    if (blocked || !revision || !publication ||
+        s.versions.some(v=>v.status==="retired" && v.item===item && v.reusedFrom?.revision===revision) ||
+        version.status!=="active" || version.item===item || target.subject!==subject ||
+        version.content.kind!=="whole" || s.defects.some(d=>d.version===version.id)) return [];
+    const terms=[...version.edition,...version.quality];
+    if (eligibility(profile,terms)!=="eligible" || !target.identity.every(t=>has(terms,t))) return [];
+    for (const m of version.content.content) {
+      const inspection=inspections.find(i=>i.id===m.inspection);
+      if (!inspection?.expected || inspection.input.work!==s.catalog.work || inspection.input.format!==target.format ||
+          inputKey(inspection.input)!==inputKey(m.reading.input) ||
+          !inspection.bindings.some(b=>b.index===m.index && b.file===m.file && b.revision===m.revision) ||
+          !files.some(f=>f.id===m.file && f.revision===m.revision && f.bytes>0) ||
+          s.defects.some(d=>d.source && (d.source.release===inspection.input.release ||
+            d.source.identity===inspection.expected!.revision))) return [];
+    }
+    return [{publication,revision,version,rank:rate(profile,terms).rank}];
+  });
+  const choice=options.sort((a,b)=>b.rank-a.rank || compareId(a.version.id,b.version.id))[0];
+  if (!choice) return;
+  const {version,publication,revision}=choice;
+  return {...version,item,status:"private",id:"local:"+JSON.stringify([item,version.id]),
+    reusedFrom:{item:version.item,publication,revision}};
 }
 
 export function versionBindings(version: Version) {

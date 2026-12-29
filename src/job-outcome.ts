@@ -115,7 +115,9 @@ export function bookOutcome(job: Observation, waitingForSearch: boolean, now = D
   const state = status === "failed" && (provider || error?.code === "provider-configuration") ? "needs_attention"
     : status === "queued" && (waitingForSearch || (scheduled && provider)) ? "waiting_provider"
     : scheduled ? "scheduled" : status;
-  const message = status === "failed" ? error!.message
+  const message = status === "failed" && job.type==="acquisition" && error?.code==="operation-failed"
+    ? messages["book-acquisition-failed"]
+    : status === "failed" ? error!.message
     : state === "waiting_provider" ? "Waiting for the search provider. Podible will retry automatically."
     : state === "scheduled" ? "Waiting before the next scheduled attempt. No need to start another acquisition."
     : status === "queued" ? "Queued for processing."

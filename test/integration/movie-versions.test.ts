@@ -86,12 +86,19 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
     expect(page.requests).toHaveLength(3);
     expect(page.requests.every(request => request.available)).toBe(true);
     expect(new Set(movieViewEntries(repo.movies, roots).map(entry => entry.contentPath)).size).toBe(2);
+    // An unverified sibling must not veto a different, proved match.
+    expect(db.run("DELETE FROM lifecycle_playback_records WHERE item_id=?",["movie:"+hd.targetId]).changes).toBe(1);
+    const uhdEnglish = (await request({ resolution:2160, audioLanguage:"en" })).request;
+    await work(uhdEnglish.acquisition!.id);
+    expect(repo.movies.target(uhdEnglish.targetId)!.active_version_id).toBe(repo.movies.target(uhd.targetId)!.active_version_id);
+    expect(fixture.stats).toMatchObject({searches:before.searches,snatches:before.snatches,probes:before.probes});
     const corrupt = entries.find(entry => entry.relativePath.includes(`t${hd.targetId}v`))!.contentPath;
     await fs.chmod(corrupt, 0o600);
     await fs.writeFile(corrupt, "truncated");
     const sdr = (await ctx().execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId,
       version: { resolution: 1080, sdrOnly: true } })).request;
-    await expect(work(sdr.acquisition!.id)).rejects.toThrow("no longer matches");
+    await tick();
+    expect(repo.operations.get("acquisition:movie:"+sdr.acquisition!.id)?.status).toBe("waiting");
     expect(repo.movies.target(sdr.targetId)!.active_version_id).toBeNull();
     expect(fixture.stats.snatches).toBe(before.snatches);
   } finally { db.close(); await fs.rm(root, { recursive: true, force: true }); }
