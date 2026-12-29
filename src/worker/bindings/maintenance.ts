@@ -295,7 +295,6 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
   const inventory = {
     transaction: turn.transaction,
     readTorrentRetirementConsumers: readTorrentRetirementConsumers(db),
-    engineRetirement: engineRetirement(db),
     withdrawnRegistration: withdrawnRegistration(db),
     displacement: readDisplacement(db),
     ...methods(repository, "getJobStatus"),
@@ -314,7 +313,7 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
     evidence: (key: string) => readRetirementEvidence(state, key),
     history: (binding: Parameters<typeof savedObservation>[1]) => savedObservation(state, binding),
     mountPin: (root: string) => readMountPin(state, root),
-    bookTorrents: methods(bookTorrents(db, guard), "get"),
+    bookTorrents: methods(bookTorrents(db, guard), "stewardship"),
     movies: methods(filmStore(db, guard), "torrent"),
     testRequests: methods(testRequests(db, repository), "historicalLinks"),
     tv: methods(seriesStore(db, guard), "target", "publicationAcquisitionId",
@@ -326,7 +325,7 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
       ...writes(turn, holds, "claim", "finish", "plan", "advance"),
     },
   };
-  const service = new TorrentRetirement(inventory, {
+  const service = new TorrentRetirement({...inventory,engineRetirement:engineRetirement(db,inventory)}, {
     daemon, now,
     fence: overrides.fence && methods(overrides.fence, "inspect", "assert", "claim", "finish"),
     movieLibrary: overrides.movieLibrary && { verify: provider(turn, (entry, files) => overrides.movieLibrary!.verify(entry, files)) },
@@ -401,7 +400,7 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
         const cursor = config.getJsonState<number>(key);
         const next = readNextDisplaced(db)(review.daemon.clientId, Number.isSafeInteger(cursor) ? cursor! : 0);
         config.setJsonState(key, next?.cursor ?? 0);
-        return next && { source:"screen" as const, clientId:next.clientId, infoHash:next.infoHash, replacement:next.replacement };
+        return next && { source:next.root==="books" ? "books" as const : "screen" as const, clientId:next.clientId, infoHash:next.infoHash, replacement:next.replacement };
       }),
       bindings: batch => stewardshipBindingPage(review.inventory, batch.source, batch.offset, 50, review.daemon.clientId).bindings,
     },

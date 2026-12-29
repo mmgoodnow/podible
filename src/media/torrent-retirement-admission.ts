@@ -50,7 +50,7 @@ export function createOrphanRetirementFence(repo: OrphanFence, options: {
     let identityDigest: string | null = null;
     try { identityDigest = options.readIdentityDigest?.() ?? retirementDigest(readTransmissionIdentity()); } catch { /* Unknown identity never authorizes a claim. */ }
     const configurationDigest = retirementDigest([settings?.libraryRoot, settings?.movies.managedRoot, settings?.tv.managedRoot, identityDigest]);
-    if (retainedHistory && (test || binding.media === "books")) complete = false;
+    if (retainedHistory && test) complete = false;
     return { completeInventory: !!identityDigest && !!actual && complete,
       domainBindings: domains.count, activeConsumers: current.users.length, activeAcquisitions, activePublications: domains.activePublications,
       bindingDigest: actual?.bindingDigest ?? "", configurationDigest,

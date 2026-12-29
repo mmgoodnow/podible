@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SelectionStore } from "@podible/lifecycle/selections";
 import { openDatabase } from "../../src/db";
+import { revision } from "../../src/db/lifecycle/installation";
 import { historicalDatabase, bridge, previousInstallation } from "../fixtures/application";
 
 const scope = {media:"movie",targetId:16};
@@ -59,7 +60,7 @@ test("38 selections migrate via 56 with their original identities and source ord
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
-test("the 61 to 62 worker upgrade preserves saved alternatives and their source order", () => {
+test("the worker upgrade from revision 61 preserves saved alternatives and their source order", () => {
   const root = mkdtempSync(join(tmpdir(), "selection-upgrade-"));
   const file = join(root, "previous.sqlite");
   try {
@@ -74,7 +75,7 @@ test("the 61 to 62 worker upgrade preserves saved alternatives and their source 
       return { first, later };
     })();
     using upgraded = openDatabase(file);
-    expect(upgraded.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[62]]);
+    expect(upgraded.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
     const store = new SelectionStore(upgraded);
     expect(store.get(scope.media, 47, selected.key)).toEqual(saved.first);
     expect(store.get(scope.media, 48, selected.key)).toEqual(saved.later);

@@ -32,7 +32,7 @@ type InventoryRead = { readStewardshipInventory: BoundQuery<typeof readStewardsh
 type TitleRead = { readStewardshipTitles: BoundQuery<typeof readStewardshipTitles> };
 type SettingsRead = { readSettings(): import("./managed-roots").StorageRoots | null };
 type BindingRead = SettingsRead & {
-  readonly bookTorrents: Pick<BookTorrentsRepo, "get">;
+  readonly bookTorrents: Pick<BookTorrentsRepo, "stewardship">;
   readonly movies: Pick<MovieRepo, "torrent">;
 };
 
@@ -97,7 +97,7 @@ export function stewardshipBinding(repo: SettingsRead, source: StewardshipSource
 export function findBinding(repo: BindingRead, {source, clientId, infoHash}: {
   source: StewardshipSource; clientId: string; infoHash: string;
 }) {
-  const row = source === "books" ? repo.bookTorrents.get(infoHash) : repo.movies.torrent(clientId, infoHash);
+  const row = source==="books" ? repo.bookTorrents.stewardship(clientId,infoHash) : repo.movies.torrent(clientId,infoHash);
   return row ? stewardshipBinding(repo, source, { ...row }, clientId) : null;
 }
 
@@ -138,12 +138,15 @@ async function marker(file: string): Promise<Record<string, unknown>> {
     return z.record(z.string(), z.unknown()).parse(JSON.parse(await handle.readFile("utf8")));
   } finally { await handle.close(); }
 }
-export async function verifyStewardshipDirectory(repo: SettingsRead, target: Binding) {
+export async function verifyStewardshipDirectory(repo: SettingsRead, target: Binding, mode?: "observe") {
   await canonicalDirectory(target.root); await canonicalDirectory(target.directory);
   if (target.media === "books") {
     const library = await fs.realpath(repo.readSettings()!.libraryRoot);
     if (target.root !== path.join(library, ".podible", "downloads")) throw new Error("Book root changed");
     if (target.rootToken === null) {
+      // A pinned release path suffices for observation only. Control of
+      // native registrations requires the separate publication proof.
+      if (mode==="observe" && /^release-[a-f0-9]{64}$/.test(path.relative(target.root,target.directory))) return;
       const reuse = await captureReuseRoot({ rootPath: path.join(target.root, "reuse"),
         markerName: ".podible-reuse-root.json", ownerId: target.clientId });
       const id = /^\.podible-reuse-([a-f0-9]{64})-/.exec(path.basename(path.dirname(target.directory)))?.[1];
@@ -297,7 +300,7 @@ export function collectionJournal(store: Omit<StewardshipStore, keyof TitleRead>
     observe: (key: string, row: z.infer<typeof historySchema>) => store.setJsonState(PREFIX + "observation:" + key, row),
     page: (source: StewardshipSource, offset: number, clientId: string | null) =>
       stewardshipBindingPage(store, source, offset, 50, clientId),
-    verify: (target: Binding) => verifyStewardshipDirectory(store, target),
+    verify: (target: Binding) => verifyStewardshipDirectory(store, target, "observe"),
     index(target: Binding, ref: { source: StewardshipSource; row: Record<string, unknown> }, candidate: StewardshipObservation) {
       const settings = store.readSettings();
       const index = settings && stewardshipStatusIndex(settings, ref.source, ref.row, target, candidate);

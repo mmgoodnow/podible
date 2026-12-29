@@ -521,6 +521,7 @@
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
     "remaining": "",
     "checks": [
+      "unit/stewardship-attention.test.ts#book ownership and status keys agree across legacy and native registration layouts",
       "integration/shared-release.test.ts#completion after partial withdrawal publishes for the remaining viewer without another add",
       "integration/transfer-group.test.ts#a wake racing the first group read survives restart without parking on stale progress",
       "integration/transfer-group.test.ts#a wake racing the later group read survives restart without parking on stale progress",
@@ -615,6 +616,7 @@
     "requirement": "Keep a new copy private until the destination confirms it can serve the exact files Podible selected. Starting a scan, finding the same title or hearing that an older copy is ready isn’t enough.",
     "remaining": "",
     "checks": [
+      "integration/publication-facts.test.ts#missing or conflicting evidence cannot become a verified publication on upgrade or restart",
       "integration/book-quality.test.ts#one-part publication checks the actual output again after restart: empty client",
       "integration/book-quality.test.ts#one-part publication checks the actual output again after restart: different client",
       "integration/book-quality.test.ts#a complete-looking book cannot publish with missing or changed ownership: changed during review",
@@ -664,6 +666,7 @@
     "requirement": "Preserve stable links and paid work for unchanged content. Never attach an old transcript to different audio. Run independent covers, thumbnails, chapters and analysis off the readiness path.",
     "remaining": "",
     "checks": [
+      "integration/publication-facts.test.ts#current publication facts survive conversion and append without completed decision payloads",
       "integration/book-storage-publication.test.ts#legacy books become rebuildable views without changing IDs, bytes, or paid transcript identity",
       "integration/chapter-execution.test.ts#worker transcribes a requested alternate with the active EPUB at execution"
     ],
@@ -824,6 +827,7 @@
     "requirement": "Withdrawing a request, hiding an item from the library, removing a torrent from Transmission and deleting the files are four different actions. For example, a movie can disappear from Plex and still need to stay on disk for seeding.",
     "remaining": "",
     "checks": [
+      "integration/retire-book-source.test.ts#a multipart audiobook retires old and withdrawn registrations without changing playback files",
       "integration/retire-upgraded-source.test.ts#engine upgrade and withdrawal retire only unmarked registrations (withdrawn)",
       "integration/retire-upgraded-source.test.ts#engine upgrade and withdrawal retire only unmarked registrations (renewed after reservation)",
       "unit/mark-and-sweep.test.ts#collection marks shared dependencies in one direction and collects only unrooted cycles",
@@ -841,6 +845,8 @@
     "requirement": "Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.",
     "remaining": "",
     "checks": [
+      "integration/retire-book-source.test.ts#unrelated files and late use of a second replacement source protect a single book torrent",
+      "integration/retire-book-source.test.ts#a later recording extension retains every earlier source until withdrawal",
       "integration/retention-execution.test.ts#movie cleanup rechecks acquisition ownership: unlinked",
       "integration/retention-execution.test.ts#ownership overflow rolls back detachment, scheduling and the sweep journal together",
       "integration/retention-execution.test.ts#file collection journals only the detached sweep and rechecks a late seed at the unlink fence",
@@ -947,7 +953,7 @@
     "remaining": "",
     "checks": [
       "integration/operation-scheduling.test.ts#worker startup rejects an unconverted selected-copy dispatch before executing any work",
-      "integration/selection-upgrade.test.ts#the 61 to 62 worker upgrade preserves saved alternatives and their source order",
+      "integration/selection-upgrade.test.ts#the worker upgrade from revision 61 preserves saved alternatives and their source order",
       "integration/operation-scheduling.test.ts#a saved alternative survives a dispatcher outage and resumes exactly once",
       "integration/lifecycle-startup.test.ts#an unbound legacy add is rejected without changing its checkpoint",
       "architecture/direct-operations.test.ts#a scheduled service carries its own input and runs under that same operation's lease",

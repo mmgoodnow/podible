@@ -1,4 +1,5 @@
 import path from "node:path";
+import { realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { StorageRoots } from "./managed-roots";
@@ -32,10 +33,23 @@ const screenLocation = z.object({ rootId: screenRoot, relativePath: z.string().r
 /** Preserve the original collector/evidence identities; the status projection is not ownership authority. */
 export function stewardshipBindingFromSettings(settings: StorageRoots | null, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {
   if (!settings || !stewardshipPrivateIdSchema.safeParse(privateId).success || row.client_id !== privateId) return null;
-  const hash = source === "books" ? row.info_hash : row.native_id;
+  // Engine-owned downloads use a registered release directory for every
+  // destination. Older books and independent seeds have separate layouts.
+  const engineBook = source==="books" && row.backend===null && row.reuse!==1;
+  const hash = source === "books" && !engineBook ? row.info_hash : row.native_id;
   if (!hashSchema.safeParse(hash).success) return null;
   let media: Binding["media"], root: string, directory: string, rootToken: string | null = null, label: string;
-  if (source === "books" && row.reuse === 1) {
+  if (engineBook) {
+    if (!path.isAbsolute(settings.libraryRoot) || row.transfer_id!=="torrent:"+privateId+":"+hash ||
+        row.backend!==null || row.root_path!==null || row.root_token!==null || row.ownership_tag!==null ||
+        typeof row.offer_key!=="string" || !row.offer_key) return null;
+    const target = "release-"+digest(row.offer_key);
+    if (row.location_json!==JSON.stringify({rootId:"books",relativePath:target})) return null;
+    try { root = path.join(realpathSync(settings.libraryRoot),".podible","downloads"); }
+    catch { return null; }
+    media="books"; directory=path.join(root,target);
+    label="Book torrent "+row.id;
+  } else if (source === "books" && row.reuse === 1) {
     if (row.root_id !== "books" || !path.isAbsolute(settings.libraryRoot) ||
         typeof row.relative_path !== "string" || !/^reuse\/\.podible-reuse-[0-9a-f]{64}-[0-9a-f-]{36}\/data$/.test(row.relative_path)) return null;
     media = "books";
@@ -60,7 +74,7 @@ export function stewardshipBindingFromSettings(settings: StorageRoots | null, so
   }
   return { key: digest([source, privateId, hash]), media, label, hash: String(hash), clientId: privateId, root, directory, rootToken,
     bindingDigest: digest([source, privateId, hash, root, directory, rootToken,
-      source === "books" ? [row.book_id, consumerContext(row), settings.libraryRoot] : row.id]) };
+      source !== "books" ? row.id : [row.book_id, consumerContext(row), settings.libraryRoot, ...(engineBook ? [row.id] : [])]]) };
 }
 
 export const stewardshipIndexPrefix = "torrent-stewardship:v1:binding-index:";
@@ -68,6 +82,9 @@ export function stewardshipIndexKey(source: StewardshipSource, clientId: string,
   return stewardshipIndexPrefix + source + ":" + clientId + ":" + hash;
 }
 export function stewardshipIndexContext(settings: StorageRoots, source: StewardshipSource, row: Record<string, unknown>) {
+  if (source === "books" && row.backend===null && row.reuse!==1)
+    return JSON.stringify([source, row.client_id, row.native_id, row.book_id, consumerContext(row), row.id,
+      row.transfer_id, row.location_json, row.offer_key, settings.libraryRoot]);
   if (source === "books") return JSON.stringify([source, row.client_id, row.info_hash, row.book_id, consumerContext(row),
     row.backend, row.root_path, row.root_token, row.root_id, row.relative_path, settings.libraryRoot]);
   const location = screenLocation.safeParse(JSON.parse(String(row.location_json)));

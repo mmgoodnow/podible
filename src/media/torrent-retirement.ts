@@ -9,7 +9,6 @@ import { observedSeedFloor, findBinding, stewardshipBindingPage, stewardshipPage
 import { qualifiedRetirementEvidence, readRetirementEvidence, retirementDigest } from "./torrent-retirement-evidence";
 import { eligibleDaemonRecord, privateRetirementDaemon, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { createOrphanRetirementFence, idleTorrentUseRevision } from "./torrent-retirement-admission";
-import { inspectCanonicalTv, verifyPackAnchor, verifyPackCandidate, verifyTvPackRetirement } from "../tv/retirement-proof";
 import {
   replacementSchema, retirementIntentSchema, retirementIntentViewSchema, retirementPreviewParamsSchema, retirementPreviewSchema,
   type RegistrationProof, type RetirementBinding, type RetirementConsumerSnapshot, type RetirementIntent, type TorrentRetirementAdapters,
@@ -39,14 +38,14 @@ function assertSameSession(intent: RetirementIntent, snapshot: RetirementDaemonS
     throw new Error("Private daemon identity/session/record changed; removal is not replayed");
 }
 type RetirementInventory = Parameters<typeof createOrphanRetirementFence>[0] &
-  Parameters<typeof inspectCanonicalTv>[0] & Parameters<typeof verifyTvPackRetirement>[0] &
   Parameters<typeof observedSeedFloor>[0] & Parameters<typeof stewardshipBindingPage>[0] &
   Partial<Parameters<typeof stewardshipPageTitles>[0]> & {
     engineRetirement(pair:NonNullable<ReturnType<typeof displacement>>,binding:RetirementBinding,
-      ports:Pick<TorrentRetirementAdapters,"movieLibrary"|"packLibrary">): RegistrationProof | null;
+      ports:Pick<TorrentRetirementAdapters,"movieLibrary"|"packLibrary">): RegistrationProof;
+    crossSeed: Pick<import("./cross-seed-state").CrossSeedRepo, "registrationOwner">;
     withdrawnRegistration(work:string,binding:RetirementBinding): RegistrationProof & {history:NonNullable<RetirementBinding["displaced"]>};
     displacement(ref:{clientId:string;infoHash:string},replacement:string):ReturnType<typeof displacement>;
-    registrations: Pick<RegistrationJournal, "intent" | "pendingIntents" | "bindingOperation" | "plan" | "advance">;
+    registrations: Pick<RegistrationJournal, "review" | "intent" | "pendingIntents" | "bindingOperation" | "plan" | "advance">;
   };
 
 export class TorrentRetirement {
@@ -120,26 +119,21 @@ export class TorrentRetirement {
       throw new Error("Retirement operation belongs to another binding");
     if (intent?.phase === "retired" || intent?.phase === "aborted") return { status: intent.phase, intent: view(intent), blockers: [] };
     const blocked = (reason:string) => ({status:"blocked" as const,intent:intent ? view(intent) : null,blockers:[reason]});
-    if (historical && (input.source !== "screen" || (intent && !(packNomination ? intent.packProof : intent.sourceProof)))) throw new Error("Invalid historical registration intent");
+    if (historical && intent && !(packNomination ? intent.packProof : intent.sourceProof)) throw new Error("Invalid historical registration intent");
     const inspect = (binding: RetirementBinding) => {
       if (this.repo.crossSeed.registrationOwner({clientId:binding.clientId,nativeId:binding.hash}))
         throw Error("Registration belongs to a cross-seed");
       if (withdrawnWork) return this.repo.withdrawnRegistration(withdrawnWork,binding);
       const pair = replacement && this.repo.displacement({clientId:binding.clientId,infoHash:binding.hash},replacement);
       if (!pair || !replacement) throw Error("No verified replacement");
-      const current = pair.current;
-      const anchorRevision = idleTorrentUseRevision(this.repo,{clientId:current.clientId,infoHash:current.infoHash});
-      if (anchorRevision===null || this.repo.crossSeed.registrationOwner({clientId:current.clientId,nativeId:current.infoHash})) throw Error("Registration busy");
+      const anchorRevision = pair.current.sources.map(({clientId,infoHash})=>{
+        const rev = idleTorrentUseRevision(this.repo,{clientId,infoHash});
+        if (rev===null || this.repo.crossSeed.registrationOwner({clientId,nativeId:infoHash})) throw Error("Registration busy");
+        return rev;
+      });
       const history={versionId:pair.previous.versionId,acquisitionId:pair.previous.acquisitionId,replacement};
-      const engine=this.repo.engineRetirement(pair,binding,this.adapters);
-      if (engine) return {...engine,history,digest:retirementDigest([engine.digest,anchorRevision])};
-      const pack=inspectCanonicalTv(this.repo,pair,binding);
-      return {history,digest:pack.digest,
-        candidate:(snapshot:RetirementDaemonSnapshot)=>verifyPackCandidate(pack,snapshot),
-        verify:(snapshot:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void)=>
-          verifyTvPackRetirement(this.repo,pack,snapshot,daemon,active,this.adapters.packLibrary),
-        verifyAnchor:(snapshot:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void)=>
-          verifyPackAnchor(pack,snapshot,daemon,active)};
+      const proof=this.repo.engineRetirement(pair,binding,this.adapters);
+      return {...proof,history,digest:retirementDigest([proof.digest,anchorRevision.length===1 ? anchorRevision[0] : anchorRevision])};
     };
     const concreteFence = createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => { active(); return true; },
       readIdentityDigest: this.adapters.readIdentityDigest, testItem,
@@ -196,7 +190,7 @@ export class TorrentRetirement {
         consumer = inspectConsumers();
       } else if (historyCheck) {
         try {
-          // Check cheap use/seed gates before contacting Plex or inspecting files.
+          // Check cheap use/seed gates before verifying the publication.
           consumer = inspectConsumers();
           if (intent) assertIntent(intent);
           const proof = historyCheck();

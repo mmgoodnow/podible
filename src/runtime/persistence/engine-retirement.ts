@@ -1,63 +1,55 @@
-import { registrationRetirement } from "../../db/lifecycle/registration-sweep";
-import { lstatSync, realpathSync } from "node:fs";
-import path from "node:path";
 import type { Database } from "bun:sqlite";
-import { sql, typedGet } from "@podible/database";
-import type { Transfer } from "@podible/engine/values/engine";
+import path from "node:path";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { displacement } from "@podible/lifecycle/retirement";
-import { playbackRecord } from "../../db/lifecycle/playback-record";
+import { fingerprint } from "@podible/lifecycle/rankings";
+import { observedTransfer, playbackRecord } from "../../db/lifecycle/playback-record";
+import { registrationRetirement } from "../../db/lifecycle/registration-sweep";
 import { TorrentRecordsRepo } from "../../db/torrent-records";
-import { PlexMovieLibrary } from "../../media/plex-library";
 import { retirementDigest } from "../../media/torrent-retirement-evidence";
 import { completeDaemonRecord, type RetirementDaemon, type RetirementDaemonSnapshot } from "../../media/torrent-retirement-transmission";
 import type { RetirementBinding, TorrentRetirementAdapters } from "../../media/torrent-retirement-types";
 import { stewardshipBindingFromSettings } from "../../media/stewardship-binding";
-import { assertVideoStorage } from "../../media/video-storage";
-import { MovieRepo } from "../../movies/repo";
-import { TvRepo } from "../../tv/repo";
-import { packPlayback } from "../../tv/retirement-proof";
+import { inspectCanonicalTv, verifyPackAnchor, verifyPackCandidate, verifyTvPackRetirement } from "../../tv/retirement-proof";
 import { settings } from "./accounts";
+import { bookTorrents } from "./books";
+import { bookDestination } from "./engine-book-output";
 import { fileIdentity, readActive } from "./engine-request";
+import { videoDestination } from "./engine-video-output";
 
 type Pair = NonNullable<ReturnType<typeof displacement>>;
 type Origin = Pair["current"];
+type Source = Origin["sources"][number];
+type Ports = Pick<TorrentRetirementAdapters,"movieLibrary"|"packLibrary">;
 
-// The engine's publication proof describes hardlinks into the managed
-// object store. A historical view may be gone, but its inspected member,
-// object identity and complete transfer manifest must still be provable.
-function observed(db: Database, origin: Origin, binding: RetirementBinding) {
-  const transfer = typedGet(db, sql<{value:string}>`SELECT c.value->'$.transfer' value
-    FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.changes') c
-    WHERE e.acquisition_id=${origin.acquisitionId} AND c.value->>'$.kind'='record-transfer'
-      AND c.value->>'$.transfer.id'=${origin.transferId} ORDER BY e.id DESC,c.key DESC LIMIT 1`);
-  if (!transfer) throw Error("No proven transfer");
-  const registered:Transfer = JSON.parse(transfer.value);
-  if (registered.authority!=="managed" || registered.state!=="seeding" || registered.protection==="unverified" ||
-      registered.placement.client!==binding.clientId || registered.placement.root!==binding.root ||
-      path.join(binding.root,registered.placement.target)!==binding.directory || registered.members.length>256 ||
-      registered.members.some((member,index)=>!member.complete || member.index!==index))
+type Receipt = ReturnType<typeof playbackRecord>["inspections"][number];
+
+// Publication adapters identify their ordered objects and revalidate their
+// own storage. External publishers also verify that the selected view plays.
+type Destination = {
+  paths:readonly (readonly string[])[];
+  digest:string;
+  storage():Promise<string|void>;
+  validate():void;
+  verify?():Promise<void>;
+};
+
+const managed = (source:Source) => source.transferId==="torrent:"+source.clientId+":"+source.infoHash;
+
+// The client must still be seeding exactly what was inspected, including
+// non-playable members. A matching publication alone never identifies it.
+function registration(db:Database, source:Source, binding:RetirementBinding, {inspection,files}:Receipt) {
+  const transfer=observedTransfer(db,source.acquisitionId,source.transferId);
+  if (!transfer || !managed(source) || transfer.id!==source.transferId || transfer.authority!=="managed" ||
+      transfer.state!=="seeding" || transfer.protection==="unverified" ||
+      transfer.release!==inspection.input.release || inspection.expected?.revision!==source.infoHash ||
+      transfer.placement.client!==binding.clientId || transfer.placement.root!==binding.root ||
+      path.join(binding.root,transfer.placement.target)!==binding.directory || source.infoHash!==binding.hash ||
+      !files.length || files.length>256 || transfer.members.length!==files.length ||
+      transfer.members.some((member,i)=>!member.complete || member.index!==i) ||
+      files.some(file=>!file.pathRef.startsWith(binding.directory+path.sep) || path.resolve(file.pathRef)!==file.pathRef))
     throw Error("No complete managed transfer inspection");
-  const evidence = origin.items.map(({item})=>{
-    const {staged,changes,proof} = playbackRecord(db,{active:origin.versionId,publisher:origin.acquisitionId,item});
-    const content = staged.version.content;
-    const member = content.kind==="whole" && content.content.length===1 && content.content[0];
-    const inspection = member && changes.find(c=>c.kind==="record-inspection" && c.inspection.id===member.inspection);
-    if (!member || !inspection || inspection.kind!=="record-inspection" || inspection.inspection.transfer!==registered.id ||
-        inspection.inspection.input.release!==registered.release || inspection.files.length!==registered.members.length ||
-        inspection.inspection.bindings.length!==inspection.files.length || !inspection.files[member.index] ||
-        inspection.files[member.index]!.id!==member.file || inspection.files[member.index]!.revision!==member.revision ||
-        inspection.files.some((file,index)=>{
-          const pin=inspection.inspection.bindings[index];
-          return pin?.index!==index || pin.file!==file.id || pin.revision!==file.revision ||
-            !file.pathRef.startsWith(binding.directory + path.sep) || path.resolve(file.pathRef)!==file.pathRef;
-        })) throw Error("Incomplete publication inspection");
-    const output:{object:string;link:string;serverPath:string;id:number}=proof.output;
-    if (origin.versionId!==item.split(":")[0]+":"+output.id) throw Error("Wrong publication identity");
-    return {item,output,index:member.index,files:inspection.files};
-  });
-  const files = evidence[0]!.files;
-  if (evidence.some(row=>retirementDigest(row.files)!==retirementDigest(files))) throw Error("Conflicting inspections");
-  const readOnly=registered.protection==="read-only";
+  const readOnly=transfer.protection==="read-only";
   function record(snapshot:RetirementDaemonSnapshot) {
     const row=completeDaemonRecord(binding,snapshot);
     if (row.labels.includes("Podible Seed Only")!==readOnly || row.files?.length!==files.length ||
@@ -69,93 +61,129 @@ function observed(db: Database, origin: Origin, binding: RetirementBinding) {
         })) throw Error("Daemon membership changed");
     return row;
   }
-  function validate(active:boolean) {
-    for (const file of files) fileIdentity(file);
-    for (const {item,output,index} of evidence) {
-      const object=output.object;
-      if (path.dirname(object)!==path.join(path.dirname(binding.root),"objects")) throw Error("Unmanaged video object");
-      fileIdentity(files[index]!,object);
-      if (active || origin.items.some(row=>row.item===item && row.active===origin.versionId)) {
-        const current=readActive(db,item);
-        if (!current || current==="unverified" || !lstatSync(output.link).isSymbolicLink() ||
-            realpathSync(path.dirname(output.link))!==path.dirname(output.link) || realpathSync(output.link)!==object)
-          throw Error("Replacement destination is no longer verified");
-      }
-    }
-  }
-  return {record,validate,evidence};
+  return {binding,record,digest:retirementDigest([binding.bindingDigest,transfer,files]),
+    validate:()=>{ for (const file of files) fileIdentity(file); }};
 }
 
-export function engineRetirement(db:Database) {
-  return (pair:Pair, binding:RetirementBinding, ports:Pick<TorrentRetirementAdapters,"movieLibrary"|"packLibrary">) => {
-    const {previous,current}=pair;
-    const managed=(source:Origin)=>source.transferId==="torrent:"+source.clientId+":"+source.infoHash;
-    if (!managed(previous) && !managed(current)) return null;
-    if (!managed(previous) || !managed(current) || binding.media==="books" ||
-        current.items.some(row=>row.publisher!==current.acquisitionId)) throw Error("Inconsistent registration origins");
-    const config=settings(db).readSettings();
-    const anchor=new TorrentRecordsRepo(db).get(current.clientId,current.infoHash);
-    const target=anchor && stewardshipBindingFromSettings(config,"screen",{...anchor},current.clientId);
-    if (!config || !target || target.media!==binding.media || anchor?.transfer_id!==current.transferId)
-      throw Error("Unknown replacement registration");
-    const before=observed(db,previous,binding), after=observed(db,current,target);
-    const profile=config[binding.media], root=path.join(profile.managedRoot,"views","plex",binding.media);
-    const plex={url:config.movies.plexUrl,token:config.movies.plexToken,sectionId:profile.plexSectionId};
-    const outputs=after.evidence.map(({output})=>output);
-    if (outputs.some(output=>!output.link.startsWith(root+path.sep) ||
-        output.serverPath!==path.posix.join(profile.plexViewPath,path.relative(root,output.link))))
-      throw Error("Plex destination changed");
-    const work=typedGet(db,sql<{id:string}>`SELECT work_id id FROM lifecycle_items WHERE id=${current.items[0]!.item}`)!.id;
-    const readOnly=()=>{ throw Error("Read-only playback verification"); };
-    const movie=binding.media==="movies" && new MovieRepo(db,readOnly).movie(Number(work.split(":")[1]));
-    const series=binding.media==="tv" && new TvRepo(db,readOnly).entry(Number(work.split(":")[1]));
-    const episodes=after.evidence.map(({item,output})=>({serverPath:output.serverPath,
-      episodes:series ? series.episodes.filter(ep=>ep.id===Number(item.split(":")[2])) : []}));
-    const digest=retirementDigest([pair,target.bindingDigest,before.evidence,after.evidence,plex,work,movie,episodes]);
-    const validate=()=>{ before.validate(false); after.validate(true); };
-    async function verifyAnchor(candidate:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void) {
-      active();
-      const fresh=await daemon.read(target!,true);
-      active();
-      const row=after.record(fresh);
-      if (fresh.identityDigest!==candidate.identityDigest || fresh.sessionDigest!==candidate.sessionDigest || row.id===candidate.record?.id)
-        throw Error("Replacement registration changed");
-      await assertVideoStorage(settings(db),path.join(profile.managedRoot,"objects"));
-      active();
-      validate();
-      return retirementDigest([digest,fresh.identityDigest,fresh.sessionDigest,row.id]);
+// Read one sealed publication per item and the exact inspections contributing
+// to it, even if a later writer appended to the same recording.
+function publication(db:Database, config:AppSettings, origin:Origin, candidate:RetirementBinding, ports?:Ports) {
+  const {versionId,publisher}=origin;
+  if (!publisher) throw Error("Unverified publication owner");
+  const inspected=new Map<string,Receipt>();
+  const items=origin.items.map(({item,active,publisher:writer})=>{
+    const {version,publication,proof,inspections}=playbackRecord(db,{active:versionId,publisher,item});
+    const selected=active===versionId;
+    if (selected && writer!==publisher) throw Error("Changed publication owner");
+    for (const {inspection,files} of inspections) {
+      const id=inspection.transfer;
+      if (!id || inspection.input.revision!==fingerprint(files) || inspection.bindings.length!==files.length || files.some((file,index)=>{
+        const pin=inspection.bindings[index];
+        return pin?.index!==index || pin.file!==file.id || pin.revision!==file.revision;
+      }) || (inspected.has(id) && inspected.get(id)!.inspection.id!==inspection.id))
+        throw Error("Conflicting publication inspection");
+      inspected.set(id,{inspection,files});
     }
-    return {digest,candidate:before.record,verifyAnchor,
-      async verify(candidate:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void) {
-        validate();
-        active();
-        const verified=movie ? await (ports.movieLibrary ?? new PlexMovieLibrary(plex)).verify(movie,outputs.map(row=>row.serverPath))
-          : series && episodes.every(row=>row.episodes.length===1) && await (ports.packLibrary ?? packPlayback(plex)).verify(series,episodes);
-        if (!verified) throw Error("Plex no longer verifies the selected version");
-        return verifyAnchor(candidate,daemon,active);
-      }};
+    const bindings=publication.bindings;
+    const files=bindings.map(binding=>{
+      const file=inspections.find(c=>c.files[binding.index]?.id===binding.file)?.files[binding.index];
+      if (!file || file.revision!==binding.revision) throw Error("Missing publication member");
+      return file;
+    });
+    return {item,selected,files,bindings,version:version.id,output:proof.output,evidence:proof.evidence};
+  });
+  if (origin.sources.length!==inspected.size || origin.sources.some(s=>!inspected.has(s.transferId)))
+    throw Error("Unaccounted publication source");
+  const destination:Destination=candidate.media==="books" ? bookDestination(config.libraryRoot,items)
+    : videoDestination(db,config,candidate.media,versionId,items,ports);
+  return { inspected, destination, digest:retirementDigest([origin,items,destination.digest]),
+    validate() {
+      destination.validate();
+      for (const [i,{item,selected,files,bindings,version,evidence}] of items.entries()) {
+        const identities=files.map((file,j)=>fileIdentity(file,destination.paths[i]![j]!));
+        if (fingerprint([version,item,bindings,identities])!==evidence) throw Error("Changed publication files");
+        if (selected) {
+          const current=readActive(db,item);
+          if (!current || current==="unverified" || current.id!==version) throw Error("Unverified current publication");
+        }
+      }
+    },
   };
 }
 
-// Withdrawal uses the same managed transfer proof and claim as replacement.
-// The work is only a scheduling hint. Rebuild all item claims and their
-// grace deadlines even when resuming a previously journalled operation.
+// Only the proposed registration is needed from a superseded version. Its
+// siblings may have retired already. Every replacement source must survive.
+function proof(db:Database, previous:Origin, binding:RetirementBinding, current?:Origin, ports?:Ports) {
+  const config=settings(db).readSettings();
+  if (!config) throw Error("Unavailable publication settings");
+  const before=publication(db,config,previous,binding);
+  const source=registration(db,previous,binding,before.inspected.get(previous.transferId)!);
+  const after=current && publication(db,config,current,binding,ports);
+  const anchors=(current?.sources ?? []).map(origin=>{
+    const row=binding.media==="books" ? bookTorrents(db).stewardship(origin.clientId,origin.infoHash)
+      : new TorrentRecordsRepo(db).get(origin.clientId,origin.infoHash);
+    const target=row && "transfer_id" in row && stewardshipBindingFromSettings(config,binding.media==="books" ? "books" : "screen",{...row},origin.clientId);
+    if (!target || target.media!==binding.media || row.transfer_id!==origin.transferId || target.hash===binding.hash)
+      throw Error("Unknown replacement registration");
+    return registration(db,origin,target,after!.inspected.get(origin.transferId)!);
+  });
+  const digest=retirementDigest([before.digest,source.digest,after?.digest,anchors.map(r=>r.digest)]);
+  async function verifyAnchor(candidate:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void) {
+    const ids=new Set([candidate.record!.id]);
+    active();
+    for (const anchor of anchors) {
+      const fresh=await daemon.read(anchor.binding,true);
+      active();
+      const row=anchor.record(fresh);
+      if (fresh.identityDigest!==candidate.identityDigest || fresh.sessionDigest!==candidate.sessionDigest || ids.has(row.id))
+        throw Error("Replacement registration changed");
+      ids.add(row.id);
+    }
+    const owners=[await before.destination.storage(),await after?.destination.storage()];
+    active();
+    source.validate();
+    for (const anchor of anchors) anchor.validate();
+    before.validate();
+    after?.validate();
+    return retirementDigest([digest,candidate.identityDigest,candidate.sessionDigest,[...ids],owners]);
+  }
+  return {digest,candidate:source.record,verifyAnchor,
+    async verify(candidate:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void) {
+      if (after?.destination.verify) {
+        after.validate();
+        active();
+        await after.destination.verify();
+      }
+      return verifyAnchor(candidate,daemon,active);
+    }};
+}
+
+type CanonicalStorage = Parameters<typeof inspectCanonicalTv>[0] & Parameters<typeof verifyTvPackRetirement>[0];
+
+export function engineRetirement(db:Database, legacy:CanonicalStorage) {
+  return (pair:Pair, binding:RetirementBinding, ports:Ports) => {
+    const {previous,current}=pair;
+    if (managed(previous) || managed(current)) return proof(db,previous,binding,current,ports);
+    // The older sealed TV layout has its own storage proof. An incomplete
+    // engine receipt may never fall back to that different authority.
+    if (binding.media!=="tv" || previous.sources.length!==1 || current.sources.length!==1)
+      throw Error("Unsupported historical storage layout");
+    const pack=inspectCanonicalTv(legacy,pair,binding);
+    return { digest:pack.digest,
+      candidate:(snapshot:RetirementDaemonSnapshot)=>verifyPackCandidate(pack,snapshot),
+      verify:(snapshot:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void)=>
+        verifyTvPackRetirement(legacy,pack,snapshot,daemon,active,ports.packLibrary),
+      verifyAnchor:(snapshot:RetirementDaemonSnapshot,daemon:RetirementDaemon,active:()=>void)=>
+        verifyPackAnchor(pack,snapshot,daemon,active)};
+  };
+}
+
 export function withdrawnRegistration(db:Database) {
   const store=registrationRetirement(db);
   return (work:string,binding:RetirementBinding)=>{
     const origin=store.withdrawnOrigin(work,{clientId:binding.clientId,infoHash:binding.hash});
-    if (!origin || origin.transferId!=="torrent:"+binding.clientId+":"+binding.hash || binding.media==="books")
-      throw Error("No attributable withdrawn source");
-    const source=observed(db,origin,binding);
-    const digest=retirementDigest([work,origin,source.evidence,binding.bindingDigest]);
-    async function verify(_candidate:RetirementDaemonSnapshot,_daemon:RetirementDaemon,active:()=>void) {
-      active();
-      await assertVideoStorage(settings(db),path.join(path.dirname(binding.root),"objects"));
-      active();
-      source.validate(false);
-      return digest;
-    }
-    return { digest,candidate:source.record,verify,verifyAnchor:verify,
+    if (!origin || !managed(origin)) throw Error("No attributable withdrawn source");
+    return { ...proof(db,origin,binding),
       history:{versionId:origin.versionId,acquisitionId:origin.acquisitionId,withdrawnWork:work} };
   };
 }

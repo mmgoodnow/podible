@@ -21,44 +21,64 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       return { complete:false, count, jobIds, activePublications };
     if (withdrawal && (!withdrawal.withdrawn || binding.displaced || binding.media === "books"))
       return { complete:false, count, jobIds, activePublications };
-    count += bookFilesUnder(db, binding.directory);
-    if (binding.media === "books") {
+    const publication = binding.displaced;
+    const book = binding.media==="books";
+    if (publication) {
+      const {versionId, acquisitionId, replacement, withdrawnWork} = publication;
+      history = retainedHistory(db,candidate.id,{acquisitionId,versionId,withdrawnWork}) ?? undefined;
+      if (!history) return {complete:false,count,jobIds,activePublications};
+      // A source path from this publication is historical evidence. A
+      // playback object, seed link or unrelated path in the same directory
+      // blocks unregistering it. Check the whole storage namespace.
+      const collision = typedGet(db,sql`WITH original AS (
+        SELECT registration_id,location_json->>'$.relativePath' AS path FROM lifecycle_transfers WHERE id=${candidate.id}
+      ) SELECT 1 FROM lifecycle_transfers t JOIN original o ON o.registration_id<>t.registration_id
+        WHERE CASE WHEN json_valid(t.location_json) THEN
+          (t.location_json->>'$.rootId'='books')=${Number(book)} AND (
+            t.location_json->>'$.relativePath'=o.path OR
+            instr(t.location_json->>'$.relativePath',o.path || '/')=1 OR
+            instr(o.path,t.location_json->>'$.relativePath' || '/')=1) END
+        UNION ALL SELECT 1 FROM media_content_losses l JOIN lifecycle_version_files f ON f.file_id='managed:' || l.file_id
+          WHERE f.version_id IN (${versionId},${replacement ?? versionId})
+        LIMIT 1`);
+      if (collision) return {complete:false,count,jobIds,activePublications};
+    }
+    count += bookFilesUnder(db,binding.directory,book && publication ?
+      {transfer:candidate.id,version:publication.versionId} : undefined);
+    if (book) {
       const row = typedGet(db, sql<{ book_id: number }>`SELECT b.book_id FROM ${sql.raw(bookRegistrationSql())} b
-        JOIN lifecycle_transfers t ON t.registration_id=b.torrent_id WHERE b.consumers_complete AND t.client_id=${binding.clientId} AND t.native_id=${binding.hash}`);
+        JOIN lifecycle_transfers t ON t.registration_id=b.torrent_id WHERE b.consumers_complete AND t.id=${candidate.id}`);
       if (!row) return { complete: false, count, jobIds, activePublications };
       const bookId = Number(row.book_id);
-      custody = "book:" + bookId;
       const offers = dbSql.selectFrom("book_offers").where("info_hash", "=", binding.hash);
-      count += typedGet(db, dbSql.selectFrom("books").select("id").where("id", "=", bookId)) ? 1 : 0;
-      count += typedGet(db, offers.select(eb => eb.fn.countAll<number>().as("n")))!.n;
-      count += typedGet(db, dbSql.selectFrom("assets").select(eb => eb.fn.countAll<number>().as("n"))
-        .where(eb => eb.or([eb("book_id", "=", bookId), eb("source_release_id", "in", offers.select("id"))])))!.n;
+      if (publication) {
+        // A historical catalog offer can describe a retired source. Only
+        // the exact release and its attributed assets get that treatment.
+        if (typedGet(db,sql`WITH source AS (
+          SELECT o.release_id FROM lifecycle_version_origins o
+          WHERE o.transfer_id=${candidate.id} AND o.version_id=${publication.versionId}
+        ) SELECT 1 FROM book_offers b WHERE b.info_hash=${binding.hash}
+          AND (b.book_id IS NOT ${bookId} OR 'book:'||b.id NOT IN source)
+        UNION ALL SELECT 1 FROM assets a WHERE 'book:'||a.source_release_id IN source
+          AND (a.book_id IS NOT ${bookId} OR 'book:'||a.manifestation_id IS NOT ${publication.versionId})
+        LIMIT 1`)) return {complete:false,count,jobIds,activePublications};
+      } else {
+        custody = "book:" + bookId;
+        count += typedGet(db, dbSql.selectFrom("books").select("id").where("id", "=", bookId)) ? 1 : 0;
+        count += typedGet(db, offers.select(eb => eb.fn.countAll<number>().as("n")))!.n;
+        count += typedGet(db, dbSql.selectFrom("assets").select(eb => eb.fn.countAll<number>().as("n"))
+          .where(eb => eb.or([eb("book_id", "=", bookId), eb("source_release_id", "in", offers.select("id"))])))!.n;
+      }
       jobIds = typedAll(db, dbSql.selectFrom("operations").select("receipt as id")
         .where(eb => eb.or([eb("book_id", "=", bookId), eb("release_id", "in", offers.select("id"))]))
-        .orderBy("id").limit(101)).map(row => row.id);
+        .where("status","in",["ready","running","waiting"]).orderBy("id").limit(101)).map(row => row.id);
     } else {
-      const row = typedGet(db, dbSql.selectFrom("lifecycle_transfers").select(["registration_id as id", "location_json"])
-        .where("registration_id", "is not", null).where("client_id", "=", binding.clientId).where("native_id", "=", binding.hash));
+      const row = typedGet(db, dbSql.selectFrom("lifecycle_transfers").select("registration_id as id")
+        .where("registration_id", "is not", null).where("id","=",candidate.id));
       if (!row) return { complete: false, count, jobIds, activePublications };
-      const id = Number(row.id);
-      if (binding.displaced) {
-        const { versionId, acquisitionId, replacement, withdrawnWork } = binding.displaced;
-        history = retainedHistory(db,candidate.id,{acquisitionId, versionId, withdrawnWork}) ?? undefined;
-        if (!history) return { complete:false, count, jobIds, activePublications };
-        const relative = JSON.parse(String(row.location_json)).relativePath;
-        const fileConflict = typedGet(db, sql`SELECT 1 FROM media_content_losses l JOIN lifecycle_version_files f ON f.file_id='managed:' || l.file_id
-            WHERE f.version_id IN (${versionId},${replacement ?? versionId}) LIMIT 1`);
-        const conflict = fileConflict || typedGet(db, sql`SELECT 1 FROM ${sql.raw(bookRegistrationSql())} WHERE torrent_id=${id}
-          UNION ALL SELECT 1 FROM book_offers WHERE info_hash=${binding.hash}
-          UNION ALL SELECT 1 FROM lifecycle_transfers t
-            WHERE t.registration_id<>${id} AND CASE WHEN json_valid(t.location_json) THEN
-              json_extract(t.location_json,'$.rootId') IN ('tv','movies') AND (
-                json_extract(t.location_json,'$.relativePath')=${relative} OR
-                instr(json_extract(t.location_json,'$.relativePath'), ${relative} || '/')=1 OR
-                instr(${relative},json_extract(t.location_json,'$.relativePath') || '/')=1) END
-          LIMIT 1`);
-        if (conflict) return { complete: false, count, jobIds, activePublications };
-      }
+      if (publication && typedGet(db,sql`SELECT 1 FROM ${sql.raw(bookRegistrationSql())} WHERE torrent_id=${row.id}
+        UNION ALL SELECT 1 FROM book_offers WHERE info_hash=${binding.hash} LIMIT 1`))
+        return {complete:false,count,jobIds,activePublications};
       if (withdrawal) {
         history = retainedHistory(db,candidate.id,withdrawal) ?? undefined;
         if (!history) return { complete:false, count, jobIds, activePublications };

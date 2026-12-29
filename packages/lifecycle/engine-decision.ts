@@ -24,7 +24,9 @@ export function decide(db: Database, state: Facts, input: Input,
   if (existing?.decision) return existing.decision;
   if (!existing) appendEvent(db,input,origin);
   const { decision, next } = evaluate(state, input);
-  commitEvent(db,input,state,decision,commit=>project?.(decision,next,commit));
+  const action = decision.effects[0]?.action;
+  const grant = action?.kind==="publish" ? action.handoff ?? null : undefined;
+  commitEvent(db,input,state,decision,next,grant,commit=>project?.(decision,next,commit));
   rememberReading(db,input);
   return decision;
 }

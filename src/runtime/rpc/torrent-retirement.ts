@@ -21,14 +21,13 @@ export function bindings(db: Database, jobs: LibraryStore, adapters: TorrentReti
     ...methods(jobs, "transaction", "getJobStatus"),
     ...stateReads(db),
     readTorrentRetirementConsumers: readTorrentRetirementConsumers(db),
-    engineRetirement: engineRetirement(db),
     withdrawnRegistration: withdrawnRegistration(db),
     displacement: readDisplacement(db),
     ...stewardshipReads(db),
     reuseTorrent: reuse(db, jobs).reuseTorrent,
     registrations: methods(registrations(db, jobs.writeFence(db)), "state", "claim", "finish", "review", "intent", "pendingIntents",
         "bindingOperation", "plan", "advance"),
-    bookTorrents: methods(bookTorrents(db), "get"),
+    bookTorrents: methods(bookTorrents(db), "stewardship"),
     testRequests: methods(testRequests(db, jobs), "historicalLinks"),
     movies: methods(movies(db), "torrent"),
     tv: methods(tv(db), "target", "publicationAcquisitionId", "requestById",
@@ -37,7 +36,7 @@ export function bindings(db: Database, jobs: LibraryStore, adapters: TorrentReti
     retention: methods(retention(db), "get"),
     crossSeed: methods(crossSeed(db), "registrationOwner"),
   };
-  const service = new TorrentRetirement(inventory, {
+  const service = new TorrentRetirement({...inventory,engineRetirement:engineRetirement(db,inventory)}, {
     ...adapters,
     fence: adapters.fence ?? createOrphanRetirementFence(inventory, {
       globalMaintenanceHeld: () => false, readIdentityDigest: adapters.readIdentityDigest,

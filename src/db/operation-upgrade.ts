@@ -1,3 +1,4 @@
+import { installPublicationFacts } from "./lifecycle/publication-upgrade";
 import type { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { sql, typedAll, typedGet, typedRun } from "@podible/database";
@@ -150,22 +151,24 @@ function convert(db: Database) {
     WHERE s.type='table' AND (f."table"='jobs' OR (f."table"='operations' AND f."to"<>'receipt')) LIMIT 1`))
     throw Error("Unconverted receipt reference");
   validateOperations(db);
-  typedRun(db,sql`UPDATE lifecycle_installation SET revision=${revision}`);
-  requireCurrentInstallation(db);
 }
 
 export function upgradeOperations(db: Database) {
-  const previous = () => typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'`)
-    && typedGet(db, sql`SELECT 1 FROM lifecycle_installation WHERE revision=61`);
+  const previous = () => !!typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'`)
+    && typedGet(db, sql<{revision:number}>`SELECT revision FROM lifecycle_installation WHERE revision IN (61,62)`);
   if (!previous()) return;
   if (db.inTransaction) throw Error("Operation upgrade requires its own transaction");
   db.exec("PRAGMA foreign_keys=OFF");
   try {
     db.transaction(() => {
-      if (!previous()) return; // A concurrent starter finished first.
-      requireCurrentInstallation(db,61);
+      const prior = previous();
+      if (!prior) return; // A concurrent starter finished first.
+      requireCurrentInstallation(db,prior.revision);
       if (typedGet(db,sql`PRAGMA foreign_key_check`)) throw Error("Invalid reference before operation upgrade");
-      convert(db);
+      if (prior.revision===61) convert(db);
+      installPublicationFacts(db);
+      typedRun(db,sql`UPDATE lifecycle_installation SET revision=${revision}`);
+      requireCurrentInstallation(db);
       if (typedGet(db,sql`PRAGMA foreign_key_check`)) throw Error("Invalid reference after operation upgrade");
     }).immediate();
   } finally {

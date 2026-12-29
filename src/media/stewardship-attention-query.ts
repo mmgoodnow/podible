@@ -14,6 +14,18 @@ const rootId = `json_extract(${location},'$.rootId')`, relative = `json_extract(
 // attention projection on the same inventory, without inventing a binding.
 const generation = "[0-9a-f]".repeat(64) + "-" + "[0-9a-f-]".repeat(36);
 export const bookContext = "CASE WHEN json_array_length(b.release_ids)>1 THEN b.release_ids ELSE b.release_ids ->> '$[0]' END";
+// Select exactly the same private registration and custody in the collector,
+// attention view, direct lookup and index backfill. Every layout has a transfer ID.
+export const bookRow = `json_object('info_hash',t.native_id,'book_id',b.book_id,'release_context',${bookContext},
+  'backend',t.backend,'client_id',t.client_id,'reuse',b.torrent_id IS NULL,
+  'root_path',t.root_path,'root_token',t.root_token,'root_id',${rootId},'relative_path',${relative},
+  'id',t.id,'native_id',t.native_id,'transfer_id',t.transfer_id,'offer_key',t.offer_key,
+  'location_json',t.location_json,'ownership_tag',t.ownership_tag)`;
+const registeredRelease = `b.torrent_id IS NOT NULL AND t.backend IS NULL AND t.ownership_tag IS NULL
+  AND t.root_path IS NULL AND t.root_token IS NULL AND length(t.offer_key)>0
+  AND t.transfer_id='torrent:'||t.client_id||':'||t.native_id
+  AND ${relative} GLOB 'release-${"[0-9a-f]".repeat(64)}'
+  AND t.location_json=json_object('rootId','books','relativePath',${relative})`;
 export function stewardshipSources(db: Database) {
   const registrations = bookRegistrationSql();
   // Include even attempts without a surviving catalog key.
@@ -44,11 +56,12 @@ export function readStewardshipAttention(db: Database, input: StewardshipInvento
       (${privateHash} AND ${scope.libraryRoot} IS NOT NULL AND ${sql.raw(rootId)}='books' AND
         ((b.torrent_id IS NOT NULL AND t.backend='transmission' AND ${sql.raw(relative)}=t.native_id
           AND substr(t.root_path,1,1)='/' AND ${sql.raw(uuid)}) OR
-         (b.torrent_id IS NULL AND substr(${scope.libraryRoot},1,1)='/'))) AS eligible,
-      json_array('books',t.client_id,t.native_id,b.book_id,${sql.raw(bookContext)},t.backend,t.root_path,t.root_token,${sql.raw(rootId)},${sql.raw(relative)},${scope.libraryRoot}) AS context,
+         ((b.torrent_id IS NULL OR (${sql.raw(registeredRelease)})) AND substr(${scope.libraryRoot},1,1)='/'))) AS eligible,
+      CASE WHEN t.backend IS NULL AND b.torrent_id IS NOT NULL THEN
+        json_array('books',t.client_id,t.native_id,b.book_id,${sql.raw(bookContext)},t.id,t.transfer_id,t.location_json,t.offer_key,${scope.libraryRoot})
+      ELSE json_array('books',t.client_id,t.native_id,b.book_id,${sql.raw(bookContext)},t.backend,t.root_path,t.root_token,${sql.raw(rootId)},${sql.raw(relative)},${scope.libraryRoot}) END AS context,
       ${stewardshipIndexPrefix + "books:"}||t.client_id||':'||t.native_id AS index_key,
-      json_object('info_hash',t.native_id,'book_id',b.book_id,'release_context',${sql.raw(bookContext)},'backend',t.backend,'client_id',t.client_id,'reuse',b.torrent_id IS NULL,
-        'root_path',t.root_path,'root_token',t.root_token,'root_id',${sql.raw(rootId)},'relative_path',${sql.raw(relative)}) AS row_json
+      ${sql.raw(bookRow)} AS row_json
     FROM ${sql.raw(books)}
     UNION ALL
     SELECT 'screen',1,t.id,t.native_id,${sql.raw(json("t.stewardship_binding_json"))},

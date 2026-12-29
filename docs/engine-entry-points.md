@@ -90,11 +90,12 @@ The inventory groups writes by source module. `packages/lifecycle` is the defaul
 | Writer | `contributions` `releases` `rankings` | Save evidence and reproducible comparisons, including alternatives. |
 | Writer | `inventory` `imports` | Apply file bindings and transfer observations. Protect unresolved imports. |
 | Writer | `registration` `reuse` | Persist reserved targets, reuse bindings, obligations and receipts. |
+| Writer | `publication-facts` | Persist the first publish grant, source observations and verified playback records in the same transaction as the engine decision. During upgrade, use completed decisions to populate only records with unambiguous sources. |
 | Writer | `publication-reviews` `versions` `selections` | Store private versions and exact proofs. Require the decision for every switch. |
 | Writer | `evictions` `recoveries` `retirement` | Record the guarded device and repair decisions, including unknown effects. |
 | Writer | `store` | Retain the shared event history. |
 | Writer | `src/db/lifecycle/demand` `src/db/lifecycle/video-versions` `src/db/lifecycle/installation` | Only catalog identity links or installation markers. No second episode owner. |
-| Writer | `src/db/operation-upgrade` | Startup converts revision 61 under one write lock and validates every reference. |
+| Writer | `src/db/operation-upgrade` | Startup upgrades revisions 61 and 62 to 63 under one write lock and validates references before committing. |
 | Writer | `src/db/operations` | One operation stores the input, receipt number, lease, checkpoint and retry state. |
 
 Use the writer checks alongside the stopped-step experiments. A single SQL writer can still have multiple callers making independent decisions.

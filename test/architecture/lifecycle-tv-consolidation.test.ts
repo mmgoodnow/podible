@@ -291,12 +291,8 @@ test("Two available singles publish before an already aired finale and only the 
     } catch (error) { if (error!==rollback) throw error; }
     expect(proof(before)).toEqual(originalSources);
   }
-  // Keep the second grant intact. It cannot retroactively authorize the first.
-  const changeGrant = f.db.query(`UPDATE lifecycle_engine_events SET decision=CASE
-    WHEN ?1 IS NULL THEN json_remove(decision,'$.effects[0].action.handoff')
-    ELSE json_set(decision,'$.effects[0].action.handoff',json(?1)) END
-    WHERE id=(SELECT id FROM lifecycle_engine_events WHERE acquisition_id=?2
-      AND decision ->> '$.effects[0].action.kind'='publish' ORDER BY turn LIMIT 1)`);
+  // A second journaled grant cannot replace the first durable authorization.
+  const changeGrant = f.db.query(`UPDATE lifecycle_publish_grants SET handoff=?1 WHERE acquisition_id=?2`);
   for (const handoff of [
     null,
     {items:"malformed",remainingItems:[items[2]]},

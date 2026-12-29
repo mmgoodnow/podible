@@ -77,11 +77,14 @@ export function bookReferences(db: Database, paths: string[]) {
   return found;
 }
 
-export function bookFilesUnder(db: Database, directory: string) {
+export function bookFilesUnder(db: Database, directory: string, origin?:{transfer:string; version:string}) {
   const prefix = directory + "/", upper = directory + "0";
-  return typedGet(db, sql<{ n: number }>`SELECT COUNT(*) AS n FROM ${sql.raw(bookPathClaims(db))} WHERE
-    path=${directory} OR (path>=${prefix} AND path<${upper}) OR source_path=${directory} OR (source_path>=${prefix} AND source_path<${upper})
-    OR identity_path=${directory} OR (identity_path>=${prefix} AND identity_path<${upper})`)!.n;
+  return typedGet(db, sql<{ n: number }>`SELECT COUNT(*) AS n FROM ${sql.raw(bookPathClaims(db))} claims WHERE
+    path=${directory} OR (path>=${prefix} AND path<${upper}) OR source_path=${directory}
+    OR identity_path=${directory} OR (identity_path>=${prefix} AND identity_path<${upper})
+    OR (source_path>=${prefix} AND source_path<${upper} AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_file_sources f JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
+      WHERE o.transfer_id=${origin?.transfer ?? null} AND o.version_id=${origin?.version ?? null} AND f.file_id='asset:'||claims.id))`)!.n;
 }
 
 /** Detect a changed file across async checks without reading the media payload. */

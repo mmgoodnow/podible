@@ -1,7 +1,7 @@
 import { sql, typedAll, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { stewardshipSources, bookContext, readStewardshipAttention } from "./stewardship-attention-query";
+import { stewardshipSources, bookRow, readStewardshipAttention } from "./stewardship-attention-query";
 import type { StewardshipStatus } from "./torrent-stewardship-types";
 
 const schema = z.object({ source: z.enum(["all", "books", "screen"]), offset: z.number().int().nonnegative().safe(), limit: z.number().int().min(1).max(50),
@@ -20,12 +20,10 @@ export function readStewardshipInventory(db: Database, input: StewardshipInvento
   const rows: StewardshipInventoryPage["rows"] = [];
   const bookLimit = source !== "screen" && offset < counts.books ? Math.min(limit, counts.books - offset) : 0;
   if (bookLimit) {
-    const books = typedAll(db, sql<Record<string, unknown>>`
-      SELECT t.native_id AS info_hash,b.book_id,${sql.raw(bookContext)} AS release_context,t.backend,t.client_id,t.root_path,t.root_token,b.torrent_id IS NULL AS reuse,
-      CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END AS root_id,
-      CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.relativePath') END AS relative_path,b.created_at
+    const books = typedAll(db, sql<{ row_json: string }>`
+      SELECT ${sql.raw(bookRow)} AS row_json
       FROM ${sql.raw(sources.books)} ORDER BY t.native_id,t.client_id LIMIT ${bookLimit} OFFSET ${offset}`);
-    rows.push(...books.map(row => ({ source: "books" as const, row })));
+    rows.push(...books.map(({row_json}) => ({ source: "books" as const, row: JSON.parse(row_json) })));
   }
   const screenLimit = source === "books" ? 0 : limit - rows.length;
   if (screenLimit) {

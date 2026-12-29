@@ -12,7 +12,8 @@ type Roots = {
   composition: string[];
 };
 const current: Roots = {
-  values: ["packages/engine/values/evidence.ts", "packages/engine/values/engine.ts", "packages/engine/values/family.ts"],
+  values: ["packages/engine/values/evidence.ts", "packages/engine/values/engine.ts", "packages/engine/values/family.ts",
+    "packages/engine/values/publication.ts"],
   readerHelpers: ["packages/engine/values/reading.ts"],
   sharedReaders: { "packages/engine-readers/video.ts": ["movies", "tv"] },
   readers: {

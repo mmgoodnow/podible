@@ -2,12 +2,13 @@ import type { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
-import { playbackRecord } from "../../db/lifecycle/playback-record";
+import { previousExtents } from "@podible/lifecycle/publication-facts";
+import { playbackRecord, type InspectionRecord } from "../../db/lifecycle/playback-record";
 import { attemptDemand, incompleteClaims, reservationManifest } from "@podible/lifecycle/store";
 import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
-import type { Change, Defect, Demand, File, Inspection, Restoration, SequenceExtent, Version } from "@podible/engine/values/engine";
+import type { Defect, Demand, File, Inspection, Restoration, Version } from "@podible/engine/values/engine";
 import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
@@ -92,25 +93,18 @@ function inspectActive(db: Database, item: string, expected?: MissingView, media
 
 // An append can reuse files inspected in an earlier acquisition. Recover
 // those exact receipts by origin, never by counting files or positions.
-export function retainedMedia(db: Database, version: Version, publisher: string, changes: readonly Change[],
+export function retainedMedia(version: Version, observations: readonly InspectionRecord[],
   retained: readonly Retained[], media: ActiveMedia) {
-  const receipts = new Map<string, readonly Change[]>([[publisher, changes]]);
   const members = version.content.kind === "whole" ? version.content.content :
     version.content.parts.flatMap(part => part.content);
   const inspections = new Map<string, Inspection>();
   const files = new Map<string, File>();
   for (const {file,path,origin} of retained) {
-    if (!receipts.has(origin.acquisition)) {
-      const rows = typedAll(db,sql<{change:string}>`
-        SELECT c.value AS change FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.changes') c
-        WHERE e.acquisition_id=${origin.acquisition} AND c.value ->> '$.kind'='record-inspection'`);
-      receipts.set(origin.acquisition,rows.map(r => JSON.parse(r.change) as Change));
-    }
     const claims = members.filter(m => m.file === file.id && m.revision === file.revision);
     if (!claims.length || files.has(file.id)) throw Error("Ambiguous recording file");
     for (const member of claims) {
-      const receipt = receipts.get(origin.acquisition)!.find(c => c.kind==="record-inspection" && c.inspection.id===member.inspection);
-      if (receipt?.kind!=="record-inspection" || receipt.inspection.transfer!==origin.transfer ||
+      const receipt = observations.find(c => c.inspection.id===member.inspection);
+      if (!receipt || receipt.inspection.transfer!==origin.transfer ||
           receipt.inspection.expected?.revision!==origin.native || receipt.inspection.input.release!==origin.offer ||
           fingerprint(receipt.inspection.input)!==fingerprint(member.reading.input) ||
           !receipt.inspection.bindings.some(b => b.index===member.index && b.file===file.id && b.revision===file.revision) ||
@@ -131,10 +125,10 @@ export function retainedMedia(db: Database, version: Version, publisher: string,
 function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "item" | "format">,
   retained: Retained[], expected?: MissingView, media?: ActiveMedia): Version {
   if (!row.active || !row.publisher) throw Error("Unsupported existing publication");
-  const { action, staged, changes, publication, proof } = playbackRecord(db, {
+  const { version, inspections, publication, proof } = playbackRecord(db, {
     active: row.active, publisher: row.publisher, item: row.item,
   });
-  const active: Version = { ...staged.version, status: "active" };
+  const active: Version = { ...version, status: "active" };
   if (row.format === "audio" || row.format === "ebook") {
     if (expected) throw Error("Expected a video publication");
     const files = typedAll(db, sql<Origin & { path: string; source: string; size: number; offer: string }>`
@@ -148,7 +142,7 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
         AND t.id='torrent:' || t.client_id || ':' || t.native_id
       WHERE f.version_id=${row.active} AND f.item_id=${row.item} AND f.version_id='book:' || a.manifestation_id
         AND o.release_id='book:' || a.source_release_id ORDER BY f.sequence`);
-    const bindings = publication.publication.bindings;
+    const bindings = publication.bindings;
     if (files.length !== bindings.length || proof.output.objects.length !== files.length)
       throw Error("Incomplete recording");
     const recording: Retained[] = [];
@@ -160,31 +154,31 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
       recording.push({ file, offer, path, origin: { ...origin, offer } });
       return fileIdentity(file, path);
     });
-    if (proof.evidence !== fingerprint([action.version, row.item, bindings, identities]))
+    if (proof.evidence !== fingerprint([active.id, row.item, bindings, identities]))
       throw Error("Recording identity changed");
-    if (media) retainedMedia(db,active,row.publisher,changes,recording,media);
+    if (media) retainedMedia(active,inspections,recording,media);
     retained.push(...recording);
     return active;
   }
-  if ((row.format !== "movie" && row.format !== "tv") || staged.version.content.kind !== "whole" ||
-      staged.version.content.content.length !== 1) throw Error("Unsupported existing version");
+  if ((row.format !== "movie" && row.format !== "tv") || version.content.kind !== "whole" ||
+      version.content.content.length !== 1) throw Error("Unsupported existing version");
   const files = typedAll(db, sql<{ path: string; file: string; size: number }>`
     SELECT c.path, c.id AS file, c.size_bytes AS size
     FROM lifecycle_versions v JOIN lifecycle_version_files f ON f.version_id=v.id
     JOIN lifecycle_files c ON c.id=f.file_id
     WHERE v.id=${row.active} AND v.acquisition_id=${row.publisher} AND f.item_id=${row.item}`);
-  const member = staged.version.content.content[0];
-  const inspection = changes.find(c => c.kind === "record-inspection" && c.inspection.id === member.inspection);
-  const file = inspection?.kind === "record-inspection" && inspection.files.find(f => f.id === member.file && f.revision === member.revision);
+  const member = version.content.content[0];
+  const inspection = inspections.find(c => c.inspection.id === member.inspection);
+  const file = inspection?.files.find(f => f.id === member.file && f.revision === member.revision);
   const { object, link, id } = proof.output;
-  if (files.length !== 1 || !file || inspection?.kind !== "record-inspection" ||
+  if (files.length !== 1 || !file || !inspection ||
       !inspection.inspection.bindings.some(b => b.index === member.index && b.file === file.id && b.revision === file.revision) ||
       row.active !== row.format + ":" + id ||
       files[0]!.file !== "managed:" + fingerprint([file.id, file.revision]) ||
       files[0]!.size !== file.bytes || files[0]!.path !== path.basename(object) ||
       (expected ? expected.link !== link || expected.object !== object || !!lstatSync(link, { throwIfNoEntry: false })
         : realpathSync(link) !== object) ||
-      proof.evidence !== fingerprint([action.version, row.item, publication.publication.bindings, [fileIdentity(file, object)]]))
+      proof.evidence !== fingerprint([active.id, row.item, publication.bindings, [fileIdentity(file, object)]]))
     throw Error("Existing video destination changed");
   // Retain observed identities and provenance. Access the bytes through the
   // verified managed hardlink, even if the original transfer was retired.
@@ -195,21 +189,7 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   return { ...active, ...publishedVideoTerms(active) };
 }
 
-export function previousExtents(db: Database, acquisitionId: string | null, items: string[]) {
-  const extents = new Map<string, SequenceExtent>();
-  const rows = typedAll(db, sql<{ value: string }>`
-    SELECT c.value -> '$.extent' AS value FROM lifecycle_acquisition_items m
-    JOIN lifecycle_engine_events e ON e.acquisition_id=m.acquisition_id
-    JOIN json_each(e.decision,'$.changes') c
-    WHERE m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)})) AND e.acquisition_id IS NOT ${acquisitionId}
-      AND c.value ->> '$.kind'='set-extent' AND c.value ->> '$.extent.item'=m.item_id
-    ORDER BY e.id,c.key`);
-  for (const row of rows) {
-    const extent = JSON.parse(row.value) as SequenceExtent;
-    extents.set(extent.id, extent);
-  }
-  return [...extents.values()];
-}
+export { previousExtents };
 
 // Project the same manual choice for discovery, on restart and just before
 // publication. Never copy credentials from the saved search into a decision.

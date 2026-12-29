@@ -1,3 +1,5 @@
+import { projectObservations, projectPlayback } from "./publication-facts";
+import type { PublishGrant } from "@podible/engine/values/publication";
 import { sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import type { Decision, Event, Facts, Input } from "@podible/engine/values/engine";
@@ -40,10 +42,7 @@ export const journalSchema = `
 // duplicate, overlap, or substituted item from passing as complete coverage.
 export const publicationHandoff = `(
   SELECT grant_json FROM (
-    SELECT e.decision -> '$.effects[0].action.handoff' AS grant_json
-    FROM lifecycle_engine_events e
-    WHERE e.acquisition_id=a.id AND e.decision ->> '$.effects[0].action.kind'='publish'
-    ORDER BY e.turn LIMIT 1
+    SELECT handoff AS grant_json FROM lifecycle_publish_grants WHERE acquisition_id=a.id
   ) WHERE json_type(grant_json,'$.items')='array' AND json_array_length(grant_json,'$.items')>0
     AND json_type(grant_json,'$.remainingItems')='array' AND json_array_length(grant_json,'$.remainingItems')>0
     AND a.reservation_manifest=(SELECT json_group_array(value ORDER BY value) FROM (
@@ -85,21 +84,25 @@ export function consumeAssignments(db: Database, commit: Commit) {
   return changes;
 }
 
-export function commitEvent(db: Database, input: Input, facts: Facts, decision: Decision, project: (commit:Commit)=>void) {
+export function commitEvent(db: Database, input: Input, facts: Facts, decision: Decision, next: Facts, grant: PublishGrant, project: (commit:Commit)=>void) {
   if (!db.inTransaction) throw Error("Unfenced engine decision");
   const bytes = JSON.stringify(decision);
   // Only standalone inputs need a replay projection. A stream of related
   // observations already carries its initial facts and ordered deltas.
-  const row = typedGet(db, sql<{sourceJobId:number|null;target:string|null}>`
+  const row = typedGet(db, sql<{id:number;owner:string|null;sourceJobId:number|null;target:string|null}>`
     UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN acquisition_id IS NULL THEN ${JSON.stringify(facts)} END
     WHERE event_id=${input.id} AND at=${input.at} AND event=${JSON.stringify(input.event)} AND decision IS NULL
-    RETURNING source_job_id AS sourceJobId,target`);
+    RETURNING id,acquisition_id AS owner,source_job_id AS sourceJobId,target`);
   if (!row) throw Error("Stale engine decision");
   const commit = Object.freeze({id:input.id, decision, sourceJobId:row.sourceJobId ?? undefined, target:row.target ?? undefined});
   active.set(commit,{db,bytes,consumed:false});
   try {
+    if (row.owner) projectObservations(db,row.owner,row.id,decision.changes,grant);
     const result: unknown = project(commit);
     if (result instanceof Promise) throw Error("Asynchronous engine projection");
+    if (row.owner) for (const change of decision.changes) {
+      if (change.kind==="activate") projectPlayback(db,row.owner,next,change);
+    }
     if (bytes!==JSON.stringify(decision)) throw Error("Altered engine projection");
     if (decision.changes.some(c=>c.kind==="assign") && !active.get(commit)?.consumed) throw Error("Unapplied assignment");
   } finally {

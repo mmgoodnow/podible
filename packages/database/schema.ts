@@ -304,6 +304,15 @@ export interface DB {
     "expected_release": string | null;
   };
 
+  "lifecycle_playback_records": {
+    "version_id": string;
+    "item_id": string;
+    "publisher_id": string;
+    "version": string;
+    "publication": string;
+    "seal": string;
+  };
+
   "lifecycle_publication_intents": {
     "scope": string;
     "expected_revision": number;
@@ -333,6 +342,12 @@ export interface DB {
     "status": string;
     "scope": string | null;
     "publisher_id": string | null;
+  };
+
+  "lifecycle_publish_grants": {
+    "acquisition_id": string;
+    "handoff": string | null;
+    "continuation": string | null;
   };
 
   "lifecycle_rankings": {
@@ -456,6 +471,16 @@ export interface DB {
     "selected_json": string;
     "selected_key": GeneratedAlways<string>;
     "review_json": string | null;
+  };
+
+  "lifecycle_source_observations": {
+    "acquisition_id": string;
+    "kind": string;
+    "ref": string;
+    "value": string;
+    "seal": string;
+    "sequence": number;
+    "position": number;
   };
 
   "lifecycle_source_pairs": {

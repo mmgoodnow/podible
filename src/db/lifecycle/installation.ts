@@ -6,7 +6,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./reservations";
 
-export const revision = 62;
+export const revision = 63;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
@@ -27,7 +27,7 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
   const versions = typedAll(db, dbSql.selectFrom("lifecycle_installation").select("revision").limit(2));
   if (versions.length !== 1 || versions[0]?.revision !== expected)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  if (expected === revision && (tables.has("jobs") || tables.has("job_executions") || tables.has("job_commands") ||
+  if (expected >= 62 && (tables.has("jobs") || tables.has("job_executions") || tables.has("job_commands") ||
       !typedGet(db, sql`SELECT 1 FROM pragma_table_info('operations') WHERE name='receipt' AND pk=1`) ||
       !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('operations')
         WHERE name IN ('id','created_at','book_id','release_id','acquisition_id','dedupe_key','generation','max_attempts')
@@ -38,6 +38,7 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
+  if (expected >= 63) required.push("lifecycle_publish_grants","lifecycle_playback_records","lifecycle_source_observations");
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
   if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
       !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('lifecycle_engine_events')

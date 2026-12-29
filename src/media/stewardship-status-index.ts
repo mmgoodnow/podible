@@ -2,7 +2,7 @@ import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { setStewardshipBindingProof, torrentRecords } from "../db/lifecycle/transfers";
-import { bookContext } from "./stewardship-attention-query";
+import { bookRow } from "./stewardship-attention-query";
 import { parseSettings } from "@podible/application/settings";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { StorageRoots } from "./managed-roots";
@@ -18,16 +18,14 @@ export function stewardshipStatusIndex(settings: StorageRoots, source: Stewardsh
   } };
 }
 
-/** One-time migration only. Batches 100 rows; never called by status/render, never samples a daemon or touches files. */
+/** One-time migration only. Batches 100 rows; never called by status/render, never samples a daemon or changes files. */
 export function backfillStewardshipStatusIndex(db: Database) {
   const settingsRow = typedGet(db, dbSql.selectFrom("settings").select("value_json").where("id", "=", 1));
   if (!settingsRow) return { scannedCount: 0, indexedCount: 0 };
   let settings: AppSettings;
   try { settings = parseSettings(settingsRow.value_json); }
   catch { return { scannedCount: 0, indexedCount: 0 }; }
-  const read = (cursor: number) => typedAll(db, sql<Record<string, unknown> & { id: number; native_id: string; client_id: string; torrent_id: number | null }>`SELECT t.*,b.torrent_id,b.book_id,${sql.raw(bookContext)} AS release_context,
-    CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END AS root_id,
-    CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.relativePath') END AS relative_path
+  const read = (cursor: number) => typedAll(db, sql<Record<string, unknown> & { id: number; native_id: string; client_id: string; torrent_id: number | null; book_row: string }>`SELECT t.*,b.torrent_id,${sql.raw(bookRow)} AS book_row
     FROM ${sql.raw(torrentRecords)} t LEFT JOIN ${sql.raw(bookRegistrationSql())} b ON b.torrent_id=t.id WHERE t.id>${cursor} ORDER BY t.id LIMIT 100`);
   let cursor = 0, scannedCount = 0, indexedCount = 0;
   for (;;) {
@@ -35,7 +33,8 @@ export function backfillStewardshipStatusIndex(db: Database) {
     if (!rows.length) break;
     for (const raw of rows) {
       scannedCount++; cursor = raw.id;
-      const source = raw.torrent_id === null ? "screen" : "books", row = { ...raw, info_hash: raw.native_id };
+      const source = raw.torrent_id === null && raw.ownership_tag !== "Podible Books" ? "screen" : "books";
+      const row = source === "books" ? JSON.parse(raw.book_row) : raw;
       const binding = stewardshipBindingFromSettings(settings, source, row, raw.client_id);
       if (!binding) continue;
       const saved = typedGet(db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", "torrent-stewardship:v1:observation:" + binding.key));

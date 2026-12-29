@@ -103,8 +103,10 @@ function violations(file: string, source: string) {
         file === "packages/lifecycle/" + module + ".ts");
       const data = journal && (name === "@podible/engine/values/engine" ||
         (file.endsWith("/engine-readings.ts") && name === "@podible/engine/values/evidence"));
+      const publication = ["packages/lifecycle/publication-facts.ts","packages/lifecycle/engine-journal.ts"].includes(file) &&
+        name === "@podible/engine/values/publication" && !ts.scanImports(source).some(edge => edge.path===name);
       const reducer = file === "packages/lifecycle/engine-decision.ts" && name === "@podible/engine/step";
-      if (!data && !reducer) errors.push(name);
+      if (!data && !publication && !reducer) errors.push(name);
     }
     if (owner && !local && !builtin && !edges[owner]?.some(dep => name === dep || name.startsWith(dep + "/")))
       errors.push(name);
@@ -133,6 +135,11 @@ test("package dependencies are explicit and only point toward shared policy", as
 });
 
 test("guards reject cross-format, deep relative, undeclared and reverse dependencies", () => {
+  const facts = "packages/lifecycle/publication-facts.ts";
+  expect(violations(facts, 'import type { Publication } from "@podible/engine/values/publication"')).toEqual([]);
+  expect(violations(facts, 'import "@podible/engine/values/publication"')).toHaveLength(1);
+  expect(violations(facts, 'import type { Decision } from "@podible/engine/values/engine"')).toHaveLength(1);
+  expect(violations(facts, 'import "@podible/engine/step"')).toHaveLength(1);
   expect(violations("packages/lifecycle/store.ts", 'import "@podible/engine/step"')).toHaveLength(1);
   expect(violations("packages/lifecycle/engine-journal.ts", 'import "@podible/engine/step"')).toHaveLength(1);
   expect(violations("packages/lifecycle/engine-decision.ts", 'import "@podible/engine/plans"')).toHaveLength(1);

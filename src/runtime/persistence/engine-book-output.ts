@@ -13,7 +13,7 @@ import type { File, Version } from "@podible/engine/values/engine";
 import { BookAssets } from "../../library/book-assets";
 import { PublicationSources } from "@podible/lifecycle/coordination";
 import { remuxAudio } from "../../library/media";
-import { adoptBookContent } from "../../library/book-storage";
+import { adoptBookContent, assertBookObjects } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
 import type { LibraryRequest, Origin } from "./engine-request";
 
@@ -28,6 +28,26 @@ function identity(name: string, bytes: number) {
   const stat = lstatSync(name, { bigint: true });
   if (!stat.isFile() || stat.size !== BigInt(bytes)) throw Error("Book object changed");
   return fingerprint([name, String(stat.dev), String(stat.ino), String(stat.mtimeNs), bytes]);
+}
+
+// The streaming asset is the publication. Validate the same ordered objects
+// as activation without re-adopting files or creating a derived audio stream.
+export function bookDestination(root:string, items:readonly {files:readonly File[]; output:unknown}[]) {
+  const records=items.map(({files,output})=>{
+    const {objects,mime}=bookProof.parse(output);
+    if (objects.length!==files.length || objects.some((object,i)=>
+        media[path.extname(files[i]!.pathRef).toLowerCase()]!==mime || (mime.startsWith("audio/") && !object.durationMs)))
+      throw Error("Incomplete book destination");
+    return objects;
+  });
+  const paths=records.map(objects=>objects.map(object=>object.path));
+  return { paths, digest:fingerprint([root,records]),
+    storage:()=>assertBookObjects(root,[...new Set(paths.flat())]),
+    validate() {
+      for (const [i,objects] of records.entries()) for (const [j,object] of objects.entries())
+        if (object.identity!==identity(object.path, items[i]!.files[j]!.bytes)) throw Error("Book destination changed");
+    },
+  };
 }
 
 // Retain an owned copy independent of the download. Playback reads this

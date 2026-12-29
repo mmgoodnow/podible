@@ -6,6 +6,27 @@ import { reuseSchema } from "./reuse";
 import type { Database } from "bun:sqlite";
 import { installRegistrationJournal } from "./registration";
 
+export const publicationFactsSchema = `
+  CREATE TABLE lifecycle_playback_records (
+    version_id TEXT NOT NULL, item_id TEXT NOT NULL,
+    publisher_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
+    version TEXT NOT NULL CHECK(json_valid(version)), publication TEXT NOT NULL CHECK(json_valid(publication)),
+    seal TEXT NOT NULL, PRIMARY KEY(version_id,item_id),
+    FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX lifecycle_playback_writer ON lifecycle_playback_records(publisher_id,item_id);
+  CREATE TABLE lifecycle_source_observations (
+    acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('inspection','transfer','extent')), ref TEXT NOT NULL,
+    value TEXT NOT NULL CHECK(json_valid(value)), seal TEXT NOT NULL,
+    sequence INTEGER NOT NULL, position INTEGER NOT NULL,
+    PRIMARY KEY(acquisition_id,kind,ref)
+  ) STRICT;
+  CREATE TABLE lifecycle_publish_grants (
+    acquisition_id TEXT PRIMARY KEY REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
+    handoff TEXT CHECK(json_valid(handoff)), continuation TEXT CHECK(json_valid(continuation))
+  ) STRICT;`;
+
 export const retentionResources = `
 CREATE TABLE IF NOT EXISTS retention_resources (
   namespace TEXT NOT NULL CHECK (length(namespace) BETWEEN 1 AND 64),
@@ -330,5 +351,5 @@ function installVersions(db: Database) {
   installVersionOrigins(db);
   installTransferFiles(db);
   installParts(db);
-  db.exec(sourceSchema + contributionSchema + sourceGuards);
+  db.exec(sourceSchema + contributionSchema + sourceGuards + publicationFactsSchema);
 }

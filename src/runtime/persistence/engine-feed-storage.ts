@@ -92,18 +92,14 @@ export function projectContinuation(db: Database, registry: Registry, acquisitio
         AND a.required_request_id IS NULL AND a.reservation_manifest=${sql.raw(reservationManifest)}
     )
     SELECT i.id AS item, i.format, i.work_id AS work, CAST(substr(i.id,instr(i.id,':')+1) AS INTEGER) AS target
-    FROM lifecycle_engine_events e JOIN authorized a ON a.id=e.acquisition_id
-    JOIN json_each(e.decision,'$.changes') c
-    JOIN json_each(c.value,'$.acquisition.remainingItems') part
+    FROM authorized a JOIN lifecycle_publish_grants g ON g.acquisition_id=a.id
+    JOIN json_each(g.continuation) part
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.item_id=part.value AND m.reserved=1
     JOIN lifecycle_items i ON i.id=m.item_id
-    WHERE e.acquisition_id=${acquisitionId} AND c.value->>'$.kind'='set-acquisition'
-      AND c.value->>'$.acquisition.phase'='satisfied'
-      AND (a.handoff -> '$.remainingItems')=(c.value -> '$.acquisition.remainingItems')
+    WHERE (a.handoff -> '$.remainingItems')=g.continuation
       AND (a.handoff -> '$.items')=(
         SELECT json_group_array(p.item_id ORDER BY p.item_id)
-        FROM lifecycle_publications p JOIN json_each(e.decision,'$.changes') activation
-          ON activation.value->>'$.kind'='activate' AND activation.value->>'$.item'=p.item_id
+        FROM lifecycle_publications p JOIN lifecycle_playback_records r USING(version_id,item_id,publisher_id)
         WHERE p.publisher_id=a.id AND p.status='active')
     ORDER BY i.id`);
   const media = libraryFormats.find(format => format === rows[0]?.format);

@@ -133,6 +133,18 @@ async function assertBookRecord(source:string, before:BigIntStats) {
     throw new Error("Canonical book content identity changed");
 }
 
+// Retirement can verify an existing library, never initialize or repair it.
+export async function assertBookObjects(libraryRoot: string, files: readonly string[]) {
+  const root = path.join(await fs.realpath(libraryRoot), ".podible", "content");
+  const owner = await assertOwner(root);
+  for (const file of files) {
+    if (!adoptedFilePath.test(path.relative(root,file)) || path.resolve(file)!==file ||
+        await fs.realpath(path.dirname(file))!==path.dirname(file)) throw Error("Unmanaged book destination");
+    await assertBookRecord(file, await fs.lstat(file, {bigint:true}));
+  }
+  return owner;
+}
+
 function fingerprint(info: BigIntStats) {
   return { dev: String(info.dev), ino: String(info.ino), size: String(info.size), mtimeNs: String(info.mtimeNs) };
 }

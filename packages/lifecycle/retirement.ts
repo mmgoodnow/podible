@@ -70,8 +70,9 @@ export function maintenanceCandidate(db: Database, ref: RegistrationRef) {
 // A sweep visits one historical origin per maintenance turn, independently
 // of the daemon observation page. The cursor is a hint, never a grant.
 export function nextDisplaced(db: Database, clientId: string, after: number) {
-  return typedGet(db, sql<{ cursor:number; clientId:string; infoHash:string; replacement:string }>`
-    SELECT t.registration_id AS cursor, t.client_id AS clientId, t.native_id AS infoHash, p.version_id AS replacement
+  return typedGet(db, sql<{ cursor:number; clientId:string; infoHash:string; replacement:string; root:string|null }>`
+    SELECT t.registration_id AS cursor, t.client_id AS clientId, t.native_id AS infoHash, p.version_id AS replacement,
+      CASE WHEN json_valid(t.location_json) THEN t.location_json->>'$.rootId' END AS root
     FROM lifecycle_transfers t JOIN lifecycle_version_origins o ON o.transfer_id=t.id
     JOIN lifecycle_version_items m ON m.version_id=o.version_id
     JOIN lifecycle_publications p ON p.item_id=m.item_id AND p.status='active' AND p.version_id<>o.version_id
@@ -80,35 +81,45 @@ export function nextDisplaced(db: Database, clientId: string, after: number) {
     ORDER BY t.registration_id,p.version_id LIMIT 1`);
 }
 
-function verifiedOrigin(db:Database,version: string,clientId:string) {
-  const rows = typedAll(db, sql<{ acquisitionId:string; transferId:string; clientId:string; infoHash:string }>`
-    SELECT o.acquisition_id acquisitionId, o.transfer_id transferId, t.client_id clientId, t.native_id infoHash
-    FROM lifecycle_version_origins o JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
-    JOIN lifecycle_transfers t ON t.id=o.transfer_id
-    WHERE o.version_id=${version} AND a.status='finished' AND ${knownRegistration}
+// The ordered sources describe the entire published version. A registration
+// being retired must be one exact member, never just the first sibling.
+function verifiedOrigin(db:Database,version:string,clientId:string,candidate?:string) {
+  const sources = typedAll(db,sql<{ acquisitionId:string; transferId:string; clientId:string; infoHash:string;
+    part:number; releaseId:string; verified:number }>`
+    SELECT o.acquisition_id acquisitionId,o.transfer_id transferId,t.client_id clientId,t.native_id infoHash,
+      o.part,o.release_id releaseId,
+      (a.status='finished' AND t.registration_id IS NOT NULL AND ${knownRegistration}
+       AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files x WHERE x.transfer_id=t.id)) AS verified
+    FROM lifecycle_version_origins o LEFT JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
+    LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
+    WHERE o.version_id=${version}
       AND EXISTS (SELECT 1 FROM (${sql.raw(versionsWithOrigins)}) v WHERE v.version_id=o.version_id)
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins x WHERE x.version_id=o.version_id AND x.part<>o.part)
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files x WHERE x.transfer_id=t.id)
-    LIMIT 2`);
-  const items = typedAll(db, sql<{ item:string; active:string|null; publisher:string|null }>`
-    SELECT m.item_id item,p.version_id active,p.publisher_id publisher FROM lifecycle_version_items m
-    LEFT JOIN lifecycle_publications p ON p.item_id=m.item_id AND p.status='active'
+    ORDER BY (SELECT min(f.sequence) FROM lifecycle_file_sources s
+      JOIN lifecycle_version_files f USING(version_id,item_id,file_id)
+      WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part),o.transfer_id LIMIT 257`);
+  const selected = candidate ? sources.find(s=>s.transferId===candidate) : sources[0];
+  if (!selected || sources.length>256 || new Set(sources.map(s=>s.transferId)).size!==sources.length ||
+      sources.some(s=>!s.verified || s.clientId!==clientId)) return null;
+  const items = typedAll(db,sql<{item:string; active:string|null; publisher:string|null; writer:string|null}>`
+    SELECT m.item_id item,p.version_id active,p.publisher_id publisher,r.publisher_id writer
+    FROM lifecycle_version_items m LEFT JOIN lifecycle_publications p ON p.item_id=m.item_id AND p.status='active'
+    LEFT JOIN lifecycle_playback_records r ON r.version_id=m.version_id AND r.item_id=m.item_id
     WHERE m.version_id=${version} ORDER BY m.item_id LIMIT 257`);
-  if (rows.length !== 1 || rows[0]!.clientId !== clientId || !items.length || items.length>256) return null;
-  return { versionId: version,...rows[0]!,items };
+  const publisher = items[0]?.writer ?? null;
+  if (!items.length || items.length>256 || items.some(m=>m.writer!==publisher)) return null;
+  return {versionId:version,...selected,items,publisher,sources};
 }
 
-// Exactly one finished, attributed registration on each side. Every former
-// item must still be covered, and every member of the replacement verified
-// and active. Split or partially migrated versions wait for stronger proof.
+// Every former item must still be covered. A registration shared with the
+// current version is a live source, even if other members were replaced.
 export function displacement(db: Database, ref: RegistrationRef, replacement: string) {
   const candidate = maintenanceCandidate(db,ref);
   if (!candidate || candidate.origins !== 1) return null;
   const origin = typedGet(db, dbSql.selectFrom("lifecycle_version_origins")
     .select("version_id").where("transfer_id","=",candidate.id))!;
   if (origin.version_id === replacement) return null;
-  const previous = verifiedOrigin(db,origin.version_id,ref.clientId), current = verifiedOrigin(db,replacement,ref.clientId);
-  if (!previous || !current || current.transferId===previous.transferId ||
+  const previous = verifiedOrigin(db,origin.version_id,ref.clientId,candidate.id), current = verifiedOrigin(db,replacement,ref.clientId);
+  if (!previous || !current || current.sources.some(s=>s.transferId===candidate.id) ||
       current.items.some(m=>m.active!==replacement) ||
       previous.items.some(m=>m.active!==replacement || !current.items.some(selected=>selected.item===m.item))) return null;
   return {previous,current};
@@ -247,7 +258,10 @@ export function retainedHistory(db: Database, transfer: string, history: History
       SELECT value acquisition_id,${request} request FROM json_each(${JSON.stringify(attempts)})
     ), ${qualification},
     conflicts AS (
-      SELECT 1 FROM bindings b WHERE b.transfer_id<>${transfer} OR b.acquisition_id NOT IN (SELECT acquisition_id FROM exemptions)
+      SELECT 1 FROM bindings b WHERE
+        CASE WHEN ${version} IS NULL THEN b.transfer_id<>${transfer} OR b.acquisition_id NOT IN (SELECT acquisition_id FROM exemptions)
+        ELSE NOT EXISTS (SELECT 1 FROM lifecycle_version_origins o WHERE o.version_id=${version}
+          AND o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id) END
       UNION ALL SELECT 1 FROM seeds
       UNION ALL SELECT 1 FROM versions v
         WHERE (${version} IS NOT NULL AND v.version_id<>${version})
@@ -256,7 +270,7 @@ export function retainedHistory(db: Database, transfer: string, history: History
             AND (${Number(displaced ? !history.withdrawnWork : history.withdrawn)} OR p.status='staged'))
       UNION ALL SELECT 1 FROM versions v JOIN lifecycle_version_items i USING(version_id)
         LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
-        LEFT JOIN sources s USING(version_id,item_id,file_id)
+        LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
         WHERE s.acquisition_id IS NULL OR NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items a
           WHERE a.acquisition_id=s.acquisition_id AND a.item_id=i.item_id)
       UNION ALL SELECT 1 FROM members m WHERE ${request} IS NOT NULL AND NOT EXISTS (
@@ -266,7 +280,8 @@ export function retainedHistory(db: Database, transfer: string, history: History
       (SELECT json_group_array(version_id ORDER BY version_id) FROM versions) versions
     FROM qualified WHERE NOT seeded AND NOT EXISTS (SELECT 1 FROM conflicts)
       AND NOT EXISTS (SELECT 1 FROM exemptions WHERE acquisition_id NOT IN (SELECT acquisition_id FROM bindings))
-      AND (${version} IS NULL OR EXISTS (SELECT 1 FROM versions WHERE version_id=${version}))`);
+      AND (${version} IS NULL OR EXISTS (SELECT 1 FROM sources WHERE version_id=${version}
+        AND acquisition_id IN (SELECT acquisition_id FROM exemptions)))`);
 }
 
 const eligible = (workId: string, transferId: string | null) => sql<Registration & { item_id: string }>`
@@ -313,7 +328,7 @@ export class RetirementStore {
     if (!current || current.due>Date.now()) return null;
     const row = typedGet(this.db,dbSql.selectFrom("lifecycle_version_origins")
       .select("version_id").where("transfer_id","=",transfer.id));
-    return row && verifiedOrigin(this.db,row.version_id,ref.clientId);
+    return row && verifiedOrigin(this.db,row.version_id,ref.clientId,transfer.id);
   }
 
   // Periodic maintenance repairs missed wakes, not just jobs with a live

@@ -16,7 +16,7 @@ import { stagePublication, promoteVideo, clearPublication } from "../../db/lifec
 import { recordMovieVersion, recordTvVersion } from "../../db/lifecycle/video-versions";
 import { claimManagedFile } from "../../media/file-inventory";
 import { reconcileLibraryView } from "../../media/library-view";
-import { prepareVideoStorage } from "../../media/video-storage";
+import { assertVideoStorage, prepareVideoStorage } from "../../media/video-storage";
 import { settings as settingsStore } from "./accounts";
 import { PlexMovieLibrary } from "../../media/plex-library";
 import { probeVideo } from "../../media/probe-video";
@@ -28,6 +28,8 @@ import type { TvLibrary } from "../../tv/publication";
 import { TvRepo } from "../../tv/repo";
 import { fileIdentity, type LibraryRequest, type Origin } from "./engine-request";
 import { sealTransfers } from "./engine-sources";
+import { packPlayback } from "../../tv/retirement-proof";
+import type { TorrentRetirementAdapters } from "../../media/torrent-retirement-types";
 
 export type VideoClients = { movie?: MovieLibrary; tv?: TvLibrary; probe?: typeof probeVideo };
 
@@ -221,6 +223,44 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
     if (!await library.verify(request.tv!, [{ serverPath, episodes: current.episodes }])) return null;
   }
   return { id: current.id, object, link: path.join(viewRoot, current.relativePath), serverPath };
+}
+
+// A superseded view can already be gone. Its managed object must still
+// match, and a replacement must be playable through the configured view.
+export function videoDestination(db:Database,config:AppSettings,media:"movies"|"tv",version:string,
+  items:readonly {item:string; selected:boolean; files:readonly File[]; output:unknown}[],
+  ports?:Pick<TorrentRetirementAdapters,"movieLibrary"|"packLibrary">) {
+  const profile=config[media], root=path.join(profile.managedRoot,"views","plex",media);
+  const store=path.join(profile.managedRoot,"objects");
+  const outputs=items.map(({item,files,output})=>{
+    const value=output as {object:string;link:string;serverPath:string;id:number};
+    if (version!==item.split(":")[0]+":"+value.id || files.length!==1 ||
+        value.object!==path.join(store,objectFor(files[0]!).relativePath) ||
+        !value.link.startsWith(root+path.sep) || path.resolve(value.link)!==value.link ||
+        value.serverPath!==path.posix.join(profile.plexViewPath,path.relative(root,value.link)))
+      throw Error("Plex destination changed");
+    return value;
+  });
+  const plex={url:config.movies.plexUrl,token:config.movies.plexToken,sectionId:profile.plexSectionId};
+  const work=typedGet(db,sql<{id:string}>`SELECT work_id id FROM lifecycle_items WHERE id=${items[0]!.item}`)!.id;
+  const readOnly=()=>{ throw Error("Read-only playback verification"); };
+  const movie=media==="movies" && new MovieRepo(db,readOnly).movie(Number(work.split(":")[1]));
+  const series=media==="tv" && new TvRepo(db,readOnly).entry(Number(work.split(":")[1]));
+  const episodes=items.map(({item},i)=>({serverPath:outputs[i]!.serverPath,
+    episodes:series ? series.episodes.filter(ep=>ep.id===Number(item.split(":")[2])) : []}));
+  return { paths:outputs.map(output=>[output.object]), digest:fingerprint([plex,work,movie,episodes,outputs]),
+    storage:()=>assertVideoStorage(settingsStore(db),store),
+    validate() {
+      for (const [i,{link,object}] of outputs.entries()) if (items[i]!.selected &&
+          (!lstatSync(link).isSymbolicLink() || realpathSync(path.dirname(link))!==path.dirname(link) ||
+            realpathSync(link)!==object)) throw Error("Video view changed");
+    },
+    async verify() {
+      const verified=movie ? await (ports?.movieLibrary ?? new PlexMovieLibrary(plex)).verify(movie,outputs.map(row=>row.serverPath))
+        : series && episodes.every(row=>row.episodes.length===1) && await (ports?.packLibrary ?? packPlayback(plex)).verify(series,episodes);
+      if (!verified) throw Error("Plex no longer verifies the selected version");
+    },
+  };
 }
 
 export function activateVideo(db: Database, request: LibraryRequest,

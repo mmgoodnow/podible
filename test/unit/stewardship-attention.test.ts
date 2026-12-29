@@ -1,4 +1,7 @@
 import { forSettingsRead, forStewardshipBindingPage, forTorrentStewardship } from "../fixtures/inputs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { expect, spyOn, test } from "bun:test";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
@@ -153,5 +156,35 @@ test("malformed UUID groups are excluded before pagination just as they are by t
     expect(status.items).toEqual([]);
     expect(status.summary).toEqual({ scope: "current-private-bindings", total: 0, healthy: 0, attention: 0, excluded: 1 });
     expect(status.nextOffset).toBeNull();
+  } finally { f.db.close(); }
+});
+
+test("book ownership and status keys agree across legacy and native registration layouts", () => {
+  const f = fixture();
+  try {
+    const settings = f.repo.settings.ensureSettings();
+    settings.libraryRoot = tmpdir();
+    f.repo.settings.updateSettings(settings);
+    const legacy = f.book(1);
+    const book = f.repo.catalog.createBook({title:"Managed audiobook", author:"Writer"});
+    const nativeId = "b".repeat(40), id = "torrent:"+clientId+":"+nativeId, offer = "release:fixture";
+    const relativePath = "release-"+createHash("sha256").update(JSON.stringify(offer)).digest("hex");
+    f.db.transaction(() => {
+      const store = new InventoryStore(f.db);
+      store.register({id,clientId,nativeId});
+      store.registerReservedTransfer(id,clientId,nativeId,JSON.stringify({rootId:"books",relativePath}),offer);
+      store.claimCustody(id,"book:"+book.id);
+    })();
+    const direct = stewardshipBinding(forSettingsRead(f.repo),"books",f.repo.bookTorrents.stewardship(clientId,nativeId)!,clientId)!;
+    expect(stewardshipBindingPage(forStewardshipBindingPage(f.repo),"books",0,50,clientId).bindings).toEqual([legacy.binding,direct]);
+    expect(direct.key).not.toBe(legacy.binding.key);
+    const latest = sample(direct.bindingDigest,{state:"paused-incomplete"});
+    f.repo.settings.setJsonState("torrent-stewardship:v1:observation:"+direct.key,{latest,history:[latest]});
+    expect(backfillStewardshipStatusIndex(f.db)).toEqual({scannedCount:2,indexedCount:2});
+    const attention = () => f.service.status({view:"attention",source:"books"});
+    expect(attention().summary).toMatchObject({total:2,healthy:1,attention:1});
+    expect(attention().items).toMatchObject([{key:direct.key,label:book.title,observation:latest}]);
+    f.db.transaction(() => new InventoryStore(f.db).claimCustody(id,"book:"+legacy.book.id,"book:"+book.id))();
+    expect(attention().items).toMatchObject([{key:direct.key,label:legacy.book.title,observation:null}]);
   } finally { f.db.close(); }
 });

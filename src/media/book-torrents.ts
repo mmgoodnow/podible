@@ -7,6 +7,8 @@ import { InventoryStore, provenConsumers } from "@podible/lifecycle/store";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
+import { bookRow } from "./stewardship-attention-query";
+import { torrentRecords } from "../db/lifecycle/transfers";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
@@ -55,6 +57,17 @@ export class BookTorrentsRepo {
     private db: Database,
     private beforeWrite: () => void = () => {},
   ) {}
+
+  // A native registration can be observed without granting the legacy
+  // importer access to it. Use the same custody and consumers as collection.
+  stewardship(clientId: string, infoHash: string) {
+    const row = typedGet(this.db, sql<{book_row:string}>`SELECT ${sql.raw(bookRow)} AS book_row
+      FROM ${sql.raw(torrentRecords)} t JOIN ${sql.raw(bookRegistrationSql())} b ON b.torrent_id=t.id
+      WHERE t.client_id=${clientId} AND t.native_id=${infoHash} AND b.consumers_complete`);
+    if (!row) return null;
+    const binding: Record<string,unknown> = JSON.parse(row.book_row);
+    return binding.backend===null ? binding : this.get(infoHash);
+  }
 
   get(infoHash: string): BookTorrentBinding | null {
     const rows = typedAll(this.db, sql<Omit<BookTorrentBinding, "releaseIds"> & {release_ids: string; consumers_complete: number}>`${sql.raw(bindingSelect())} WHERE t.native_id=${infoHash.toLowerCase()} LIMIT 2`);

@@ -63,12 +63,11 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
     const active: Version[] = [];
     if (first.active && first.publisher !== acquisitionId) {
       if (!first.publisher) throw Error("Missing ordered publisher");
-      const { staged,publication,changes } = playbackRecord(db,{active:first.active,publisher:first.publisher,item:first.item});
-      const version = staged.version;
+      const { version,publication,inspections } = playbackRecord(db,{active:first.active,publisher:first.publisher,item:first.item});
       if (version.id !== first.active) throw Error("Changed ordered version");
-      const original = changes.flatMap(change => change.kind==="record-inspection" ? change.files : []);
+      const original = inspections.flatMap(record => record.files);
       const previous:LibraryTarget = {acquisition:first.publisher,catalog,title:catalog.groups[0].names[0],rootId:"books"};
-      const {selected,origins,objects,parts} = verifiedOutput(previous,version,original,publication.publication);
+      const {selected,origins,objects,parts} = verifiedOutput(previous,version,original,publication);
       const store = new LifecycleStore(db);
       const files = store.reuseFiles([first.item]).get(first.item)!;
       const sources = store.versionSources(first.active,first.publisher);
@@ -76,7 +75,7 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
           sources.some(({source,fileIds},i) => source.transferId!==parts[i]!.transferId ||
             source.key!==parts[i]!.releaseId || fingerprint([...parts[i]!.fileIds].sort())!==fingerprint(fileIds)))
         throw Error("Changed ordered sources");
-      retainedMedia(db,version,first.publisher,changes,selected.map((file,i) => ({
+      retainedMedia(version,inspections,selected.map((file,i) => ({
         file,offer:origins[i]!.offer,path:objects[i]!.path,origin:origins[i]!,
       })),media);
       active.push({...version,status:"active"});

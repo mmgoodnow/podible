@@ -127,7 +127,7 @@ export function forCreateOrphanRetirementFence({
 }: TestStores) {
   return {
     readSettings: settings.readSettings.bind(settings),
-    bookTorrents: { get: bookTorrents.get.bind(bookTorrents) },
+    bookTorrents: { stewardship: bookTorrents.stewardship.bind(bookTorrents) },
     movies: { torrent: movies.torrent.bind(movies) },
     transaction: jobs.transaction.bind(jobs),
     getJobStatus: jobs.getJobStatus.bind(jobs),
@@ -677,10 +677,10 @@ export function forTorrentCache(s: TestStores) {
 export function forTorrentRetirement({
   db, settings, bookTorrents, movies, jobs, registrations, testRequests, readTorrentRetirementConsumers, tv, retention, crossSeed, reuse, readStewardshipInventory, readStewardshipTitles,
 }: TestStores) {
-  return {
+  const inventory = {
     getJsonState: settings.getJsonState.bind(settings),
     readSettings: settings.readSettings.bind(settings),
-    bookTorrents: { get: bookTorrents.get.bind(bookTorrents) },
+    bookTorrents: { stewardship: bookTorrents.stewardship.bind(bookTorrents) },
     movies: { torrent: movies.torrent.bind(movies) },
     transaction: jobs.transaction.bind(jobs),
     getJobStatus: jobs.getJobStatus.bind(jobs),
@@ -697,7 +697,6 @@ export function forTorrentRetirement({
     },
     testRequests: { historicalLinks: testRequests.historicalLinks.bind(testRequests) },
     readTorrentRetirementConsumers,
-    engineRetirement: engineRetirement(db),
     withdrawnRegistration: withdrawnRegistration(db),
     displacement: displacement.bind(null,db),
     tv: {
@@ -718,6 +717,7 @@ export function forTorrentRetirement({
     readStewardshipInventory,
     readStewardshipTitles,
   };
+  return {...inventory,engineRetirement: engineRetirement(db,inventory)};
 }
 
 export function forTorrentStewardship(s: TestStores) {

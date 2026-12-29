@@ -82,7 +82,7 @@ test("only inventory writes claims, the release store saves book releases and pu
   const driver = await Bun.file(path.join(src, "worker/lifecycle/driver.ts")).text();
   expect(driver).toContain("decide(state,input,work.project)");
   const gateway = await Bun.file(path.join(src, "../packages/lifecycle/engine-decision.ts")).text();
-  expect(gateway).toMatch(/const decision=step\(state,input\);[\s\S]+commitEvent\(db,input,state,decision,commit=>project\?\.\(decision,next,commit\)\)/);
+  expect(gateway).toMatch(/const decision=step\(state,input\);[\s\S]+commitEvent\(db,input,state,decision,next,grant,commit=>project\?\.\(decision,next,commit\)\)/);
   const host = await Bun.file(path.join(src, "worker/lifecycle/host.ts")).text();
   const projection = host.match(/project\(decision,next\) \{([\s\S]*?)\n    \},/)?.[1];
   for (const change of ["media.activate(", "media.register("]) {

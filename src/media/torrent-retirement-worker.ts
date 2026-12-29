@@ -107,7 +107,7 @@ function inventory(ctx:ItemRetirement, pass?:RetirementPass, wake?:Wake, sweep?:
             const locator = {source,clientId,infoHash};
             const binding = managed.find(locator);
             if (!binding) continue;
-            if (source==="screen")
+            if (source==="screen" || binding.rootToken===null)
               yield {...review({...locator,withdrawnWork:workId},"binding:"+binding.key),due};
             else if (managed.eligible(binding,pass!.now()))
               yield {...review(locator,"binding:"+binding.key),due};
