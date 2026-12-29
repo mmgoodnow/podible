@@ -113,13 +113,75 @@ test("a protected seed with a lost link is rechecked and resumes across a worker
     await f.restart();
     await f.collect();
     expect(rechecks).toBe(1);
+    const decisions=()=>f.db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events WHERE target LIKE 'transfer-layout:%' ORDER BY id").values();
+    const waiting=decisions();
+    await f.collect();
+    expect(decisions()).toEqual(waiting);
     checking=false;
     verified=true;
     await f.collect();
     expect(started).toBe(true);
     expect(f.counts().removals).toBe(0);
     expect(await fs.readFile(file)).toEqual(f.bytes);
-    expect(f.db.query("SELECT 1 FROM lifecycle_engine_events WHERE decision->>'$.effects[0].action.kind'='repair-view'").all()).toHaveLength(1);
+    expect(decisions().flat().filter(Boolean)).toEqual(["repair-view","recheck-transfer","observe-transfer","resume-transfer"]);
+    const settled=decisions();
+    await f.collect();
+    expect(decisions()).toEqual(settled);
+  } finally {await f.close();}
+});
+
+test("a lost recheck reply resumes the same repair without another client check", async()=>{
+  const f=await fixture();
+  try {
+    const file=path.join(f.root,"downloads",f.location.relativePath,"episode.mkv");
+    const digest="d".repeat(64);
+    f.repo.crossSeed.bindRegistrationDigest(f.command.operationId,digest);
+    const base=await f.client.inspect(f.ref);
+    let checks=0,starts=0,verified=false;
+    f.client.inspect=async()=>({...base,registrationDigest:digest,downloadedEver:0,integrityError:null,
+      state:starts?"seeding":checks && !verified?"checking":"inactive",complete:verified,
+      verifiedBytes:verified?f.bytes.length:0,uncheckedBytes:0,errorKind:null});
+    f.client.recheck=async(ref,guard)=>{
+      guard!(await f.client.inspect(ref));
+      checks++;
+      throw Error("Lost client reply");
+    };
+    f.client.resumeSeedOnly=async(ref,guard)=>{
+      guard!(await f.client.inspect(ref));
+      starts++;
+    };
+    await fs.unlink(file);
+    await f.collect();
+    expect(checks).toBe(1);
+    expect(starts).toBe(0);
+    await f.restart();
+    await f.collect();
+    expect(starts).toBe(0);
+    verified=true;
+    await f.collect();
+    expect(checks).toBe(1);
+    expect(starts).toBe(1);
+    expect(await fs.readlink(file)).toBe(f.source);
+    expect(f.counts().removals).toBe(0);
+  } finally { await f.close(); }
+});
+
+test("a layout receipt cannot restore a link after its file binding disappears",async()=>{
+  const f=await fixture();
+  try {
+    const file=path.join(f.root,"downloads",f.location.relativePath,"episode.mkv");
+    const digest="e".repeat(64);
+    f.repo.crossSeed.bindRegistrationDigest(f.command.operationId,digest);
+    const base=await f.client.inspect(f.ref);
+    f.client.inspect=async()=>({...base,registrationDigest:digest,downloadedEver:0,integrityError:null});
+    f.client.resumeSeedOnly=async()=>{throw Error("Unexpected start");};
+    await fs.unlink(file);
+    f.db.run("DELETE FROM lifecycle_seed_files WHERE operation_id=?",[f.command.operationId]);
+    await f.restart();
+    await f.collect();
+    expect(await fs.lstat(file).catch(()=>null)).toBeNull();
+    expect(f.counts()).toEqual({stops:0,removals:0});
+    expect(await fs.readFile(f.source)).toEqual(f.bytes);
   } finally {await f.close();}
 });
 

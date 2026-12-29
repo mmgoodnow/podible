@@ -39,7 +39,7 @@ const required = new Map([
   [seedDecision, [matcher]], [candidates, [matcher]], [layout, [matcher]],
 ]);
 const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling, driver, seed, seedStore, seedAdapter, seedDecision, candidates, matcher, layout];
-const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|plans|consolidation|receipts|apply|reuse|reuse-candidates)\.ts$/;
+const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|plans|consolidation|receipts|apply|reuse|reuse-candidates|transfer-repair)\.ts$/;
 // Readers and catalog adapters translate names into evidence. A decision
 // must survive substituting an opaque family and quality vocabulary.
 const familyLiteral = /^["'`](?:book|movie|tv|audio|audiobook|ebook|mp3|m4b|epub|pdf|season|season-pack|episode|1080p|720p|tvdb:aired)["'`]$/i;
@@ -47,8 +47,8 @@ const ranking = /\/(?:quality|rankings|offer|consider|rules)\.ts$/;
 const retiredBookWorkflow = /\b(?:assessBookUpgrade|assessBookQuality|bookQualityAssessmentSchema|reviewBookCandidate|stageBookUpgrade|finalizeBookUpgrade|currentBookQualityBaseline|planSnatchGroup|bookAutomaticUpgradeAllowed|chooseBookPublications|selectPreferredAudioManifestation)\b/;
 // Keep retired orchestration off the production graph, including relocated entry points.
 const retiredPreferences = /\b(?:evaluateVideoQuality|compareVideoQuality|assessVideoUpgrade|assessCompatibleUpgrade|movieEligibility|minimumGain)\b/;
-const retiredWorkflow = /\b(?:stageInitialBook|stageBookRepair|finalizeBookPublication|queueTvAcquisition|queueTvSeasons|queueTvPackFallback|registerLibraryDownload|inspectPinnedDownload|submitDownloads|executeSeed|queueCrossSeed|enqueueSeed|admitSeeds|scopeSeedEvidence|queueMatchedReuse|selectedSeedEvidence|canReuse|runCopyDispatch|selectedItemEvidence|claimReuse|dispatchReuse|driveReuse)\b/;
-const isolated = /^src\/(?:worker\/(?:provider-step|publication-wait|video-maintenance|media-completion|copy-clock)|library\/quality-state|tv\/acquisition-input|media\/(?:transfer-manager|seed-execution|seed-queue|reuse-matching|reuse-dispatch|reuse-items))\.ts$/;
+const retiredWorkflow = /\b(?:stageInitialBook|stageBookRepair|finalizeBookPublication|queueTvAcquisition|queueTvSeasons|queueTvPackFallback|registerLibraryDownload|inspectPinnedDownload|submitDownloads|executeSeed|queueCrossSeed|enqueueSeed|admitSeeds|scopeSeedEvidence|queueMatchedReuse|selectedSeedEvidence|canReuse|runCopyDispatch|selectedItemEvidence|claimReuse|dispatchReuse|driveReuse|processOptimisticCrossSeeds|checkOptimisticSeed|repairSeedView|seed-repair)\b/;
+const isolated = /^src\/(?:worker\/(?:provider-step|publication-wait|video-maintenance|media-completion|copy-clock)|library\/quality-state|tv\/acquisition-input|media\/(?:transfer-manager|seed-execution|seed-queue|reuse-matching|reuse-dispatch|reuse-items|cross-seed-monitor))\.ts$/;
 
 // The existing graph includes type imports, re-exports and resolved relative
 // paths. No helper, even an apparently innocuous barrel, can widen the
@@ -286,6 +286,8 @@ export function checkDiscoveryControls() {
     ["src/tv/relocated.ts", "export function queueTvSeasons() {}"],
     ["src/media/relocated.ts", "export function registerLibraryDownload() {}"],
     ["src/media/relocated.ts", "export function executeSeed() {}"],
+    ["src/media/relocated.ts", "export function processOptimisticCrossSeeds() {}"],
+    ["src/media/relocated.ts", 'settings.setJsonState("seed-repair:"+revision,phase)'],
     ["src/db/lifecycle/book-versions.ts", "export const winner = chooseBookPublications(db, id)"],
     ["src/runtime/persistence/engine-book-output.ts", "if (acceptCandidate(copy)) publish(copy)"],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],

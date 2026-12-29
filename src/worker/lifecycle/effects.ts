@@ -438,7 +438,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         authority:"managed",bindings:existing,protection:row.seedOnly?"read-only":"isolated-writes",
         state:mismatch || row.integrityError || row.errorKind==="unknown" ? "error" : storage?"moving":
           stopped || seal?"stopped":complete?"seeding":row.state==="checking"?"checking":"receiving",
-        members:meta.files.map((_,index)=>({index,complete})),obligation:"unknown",seededSeconds:0 };
+        members:meta.files.map(({path},index)=>({index,complete,...(existing.length && row.seedOnly ? {path} : {})})),obligation:"unknown",seededSeconds:0 };
       const sample=value.state==="receiving" && !seedOnly ? {observedAt:row.observedAt,bytesDone:row.bytesDone,
         downloadBytesPerSecond:row.downloadBytesPerSecond,offline:boundary.online ? !await boundary.online() : false} : undefined;
       return {result:{kind:"transfer",value,...(sample && {sample})},facts};

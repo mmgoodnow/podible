@@ -236,11 +236,6 @@ export function observedSeedFloor(repo: ObservationRead, binding: Binding, evide
     row.ownership === "verified-private-binding").map(row => row.actualSeedSeconds ?? 0));
 }
 
-/** Scheduling hint only; collection still verifies private-client ownership. Tombstones retain seed obligations. */
-export function hasTorrentStewardshipBindings(repo: InventoryRead): boolean {
-  return repo.readStewardshipInventory({ source: "all", offset: 0, limit: 1 }).total > 0;
-}
-
 type StewardshipStore = InventoryRead & TitleRead & SettingsRead & Pick<LibraryStore, "transaction"> &
   Pick<SettingsStore, "getJsonState" | "setJsonState"> & {
     setStewardshipBindingProof: BoundQuery<typeof setStewardshipBindingProof>;

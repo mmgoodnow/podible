@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { notifications } from "./runtime/persistence/accounts";
 import { catalog } from "./runtime/persistence/books";
 import { retention } from "./runtime/persistence/lifecycle";
-import { readStewardshipInventory } from "./runtime/persistence/queries";
+import { hasRegisteredTransfers } from "./runtime/persistence/queries";
 import { trackerAnnounces } from "./runtime/persistence/transfers";
 import { movies, tv } from "./runtime/persistence/video";
 import { workerStore } from "./worker/connection";
@@ -14,7 +14,6 @@ import { activeFormats } from "./media/formats";
 import { createHash } from "node:crypto";
 import { scheduleTick, periodicPrefix, type Schedule } from "./application/periodic";
 import type { ServiceKind } from "./service-operations";
-import { hasTorrentStewardshipBindings } from "./media/torrent-stewardship";
 import { queuePeriodic } from "./worker/periodic";
 import { startNotificationDelivery } from "./notifications/delivery";
 
@@ -31,7 +30,6 @@ export function bindSchedule(db: Database) {
     movies: { hasTargets: films.hasTargets.bind(films) },
     tv: { hasTargets: series.hasTargets.bind(series) },
   };
-  const stewardship = { readStewardshipInventory: readStewardshipInventory(db) };
   const announces = trackerAnnounces(db), policy = retention(db);
   const observations: Pick<Schedule, "enqueue" | "hasBooks" | "hasMovies" | "hasTv" | "hasStewardshipBindings"
     | "hasPendingAnnounce" | "hasPublications" | "hasNativeSeasons" | "hasActiveFormats"> = {
@@ -43,7 +41,7 @@ export function bindSchedule(db: Database) {
     hasBooks: inventory.catalog.hasBooks,
     hasMovies: inventory.movies.hasTargets,
     hasTv: inventory.tv.hasTargets,
-    hasStewardshipBindings: () => hasTorrentStewardshipBindings(stewardship),
+    hasStewardshipBindings: () => hasRegisteredTransfers(db),
     hasPendingAnnounce: () => Boolean(announces.pendingProvider()),
     hasPublications: () => policy.hasPublications(),
     hasNativeSeasons: () => series.requests().some(request =>

@@ -853,6 +853,8 @@
       "acceptance/observation.test.ts#a sealed seed whose object was lost recovers from a verified peer without regaining writes",
       "integration/cross-seed-monitor.test.ts#a lost seed link cannot authorize repair over a foreign file or changed registration",
       "integration/cross-seed-monitor.test.ts#a protected seed with a lost link is rechecked and resumes across a worker restart",
+      "integration/cross-seed-monitor.test.ts#a lost recheck reply resumes the same repair without another client check",
+      "integration/cross-seed-monitor.test.ts#a layout receipt cannot restore a link after its file binding disappears",
       "integration/transfer-manager.test.ts#application workflows cannot bypass transfer controls",
       "integration/cross-seed.test.ts#a lost seed start reply stops the registered torrent before retry",
       "integration/cross-seed.test.ts#a protective pause refuses a replacement registration with the same hash and location",
@@ -1072,6 +1074,7 @@
     "remaining": "",
     "checks": [
       "acceptance/observation.test.ts#a different torrent finishes a stalled peer and both seed the same verified object after restart",
+      "acceptance/observation.test.ts#without reflinks a replacement downloads privately and the rescued transfer can repair its link",
       "unit/operations.test.ts#a deferral resumes the last checkpoint without consuming or forgiving a failure",
       "unit/operation-dispatcher.test.ts#a cooldown and a storage wait survive restart without changing the retry budget",
       "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: cooldown",

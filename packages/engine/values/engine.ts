@@ -122,7 +122,7 @@ export type Transfer = {
   bindings: readonly Binding[]
   protection: "isolated-writes" | "read-only" | "unverified"
   state: "receiving" | "checking" | "moving" | "seeding" | "stopped" | "absent" | "error"
-  members: readonly { index: number, complete: boolean, lastProgress?: Instant }[]
+  members: readonly { index: number, complete: boolean, lastProgress?: Instant, path?:string }[]
   obligation: "met" | "open" | "unknown"
   seededSeconds: number
 }
@@ -217,6 +217,15 @@ export type ReuseManifest = {
   pieceLength?: number
 }
 
+// Observed under one registration and one immutable set of file bindings.
+// The client can prove seeding safety independently of the transfer's origin.
+export type LayoutObservation = {
+  kind: "layout-observed", target: Id, revision: Revision, missing: boolean,
+  state: "inactive" | "checking" | "seeding" | "downloading" | "absent",
+  verified: boolean, protected: boolean, blocked: boolean,
+  mismatch: boolean, removable: boolean, removing: boolean, repairable:boolean
+}
+
 // Each intent requests one action. Dispatchers return observations and never pick a fallback.
 export type Action =
   | { kind: "reuse-metadata", release: Id, revision: Revision }
@@ -249,6 +258,7 @@ export type Intent = { id: Id, guards: Some<Guard>, action: Action }
 export type Receipt = {
   intent: Id, at: Instant
   result:
+    | LayoutObservation
     | ReuseManifest
     | { kind: "references", page: Id, matches: readonly { work: Id, listings: readonly Id[] }[] }
     | { kind: "view-repaired", target: Id, revision: Revision }
@@ -305,6 +315,7 @@ export type Allocation = {
 export type Restoration = { item: Id; version: Id; eviction: Id; publisher: Id | null }
 
 export type Event =
+  | LayoutObservation
   | { kind: "collect", graph: OwnershipGraph, candidates: readonly ResourceRef[], release?: readonly ResourceRef[] }
   | { kind: "reuse", request: ReuseRequest }
   | { kind: "reuse-candidates", keys: readonly BatchKey[], policy: ReusePolicy, limit?: number,

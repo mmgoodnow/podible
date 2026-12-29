@@ -1,6 +1,7 @@
+import { forceReflink } from "./file-views";
 import { dlopen } from "bun:ffi";
 import {
-  closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync,
   readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, promises as fs,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -236,17 +237,15 @@ export async function adoptManagedObject(input:Adoption) {
       // acceptable isolation mechanism for those files.
       check();
       const temp=object+"-"+randomUUID();
-      try { copyFileSync(source,temp,constants.COPYFILE_EXCL|constants.COPYFILE_FICLONE_FORCE); }
-      catch (error) {
-        if (!["ENOTSUP","EOPNOTSUPP","EXDEV","ENOSYS","EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-        throw Object.assign(new Error("External import requires reflink support. The original file was left in place.",{cause:error}),
-          {code:(error as NodeJS.ErrnoException).code});
-      }
+      const code=await forceReflink(source,temp);
+      if (code) throw Object.assign(new Error("External import requires reflink support. The original file was left in place."),{code});
       try {
         const clone=openSync(temp,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
         try {
           const info=fstatSync(clone,{bigint:true}), current=entry(source);
-          if (!info.isFile() || info.nlink!==1n || info.size!==before.size ||
+          check();
+          directory(parent);
+          if (!info.isFile() || info.nlink!==1n || info.size!==before.size || (info.dev===before.dev && info.ino===before.ino) ||
               !current?.isFile() || !matchesIdentity(current,identity(before)) || current.ctimeNs!==before.ctimeNs)
             throw Error("External source changed during adoption");
           fchmodSync(clone,0o444);

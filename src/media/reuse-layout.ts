@@ -1,3 +1,4 @@
+import { forceReflink, readOnlyView } from "./file-views";
 import { renameNoReplace } from "./managed-object";
 import bencode from "bencode";
 import { inspectMetainfo } from "./metainfo";
@@ -186,22 +187,30 @@ export async function clonePartialFile(file:string,destination:string,active:()=
 }
 
 async function clonePrivateFile(source: Pick<ReuseSourceFile,"path"|"identity"|"size">,destination:string,
-  active:()=>void,verify:()=>Promise<void>) {
+  active:()=>void,verify:()=>Promise<void>,layoutSize?:number) {
   await verify();
   const temporary = `${destination}.${randomUUID()}.prefill`;
+  if (await forceReflink(source.path,temporary)) return false;
   try {
-    try { await fs.copyFile(source.path, temporary, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE); }
-    catch (error) {
-      if (!isCloneUnsupported(error)) throw error;
-      return false;
-    }
     await verify();
     const handle = await fs.open(temporary, READ);
     try {
-      const copy = statIdentity(await handle.stat({ bigint: true }));
+      const stat=await handle.stat({bigint:true});
+      if (stat.nlink!==1n) throw Error("Reflink must have a private inode");
+      const copy = statIdentity(stat);
       if (copy.size !== source.size || (copy.device === source.identity.device && copy.inode === source.identity.inode))
         throw new Error("Reuse prefill is not a complete private file");
-      await handle.chmod(0o644);
+      await handle.chmod(layoutSize===undefined?0o644:0o600);
+      if (layoutSize!==undefined && layoutSize!==copy.size) {
+        const output=await fs.open(temporary,constants.O_RDWR|constants.O_NOFOLLOW);
+        try {
+          const current=await output.stat({bigint:true});
+          if (current.dev!==stat.dev || current.ino!==stat.ino || current.nlink!==1n) throw Error("Reflink changed");
+          await output.truncate(layoutSize);
+        } finally { await output.close(); }
+      }
+      const current=await fs.lstat(temporary,{bigint:true});
+      if (current.dev!==stat.dev || current.ino!==stat.ino || current.nlink!==1n) throw Error("Reflink changed");
       await handle.sync();
     } finally { await handle.close(); }
     if (await maybeStat(destination)) throw new Error("Prefill destination already exists");
@@ -265,10 +274,6 @@ async function maybeStat(filePath: string) {
     if (error.code === "ENOENT") return null;
     throw error;
   });
-}
-
-function isCloneUnsupported(error: unknown) {
-  return ["ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS", "EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "");
 }
 
 /** Recover a published mode after a lost journal checkpoint; materialization still fully validates it. */
@@ -351,9 +356,9 @@ export async function materializeReuseLayout(input: {
       if (recorded.kind === "missing" && !output) continue;
       if (!output) throw new Error("Reuse layout file disappeared");
       if (recorded.kind === "symlink") {
-        if (!canLink ||
-          !output.isSymbolicLink() || (await fs.readlink(destination)) !== file.source?.path)
-          throw new Error("Reuse symlink changed or is no longer verified");
+        if (!canLink || !file.source) throw Error("Reuse symlink changed or is no longer verified");
+        try { readOnlyView(file.source,destination).verify(); }
+        catch (cause) { throw Error("Reuse symlink changed or is no longer verified",{cause}); }
       } else if ((recorded.kind !== "clone" && recorded.kind !== "missing") ||
         !output.isFile() || output.size !== BigInt(file.size) ||
         (recorded.kind === "clone" && (String(output.dev) !== recorded.device || String(output.ino) !== recorded.inode)) ||
@@ -387,36 +392,14 @@ export async function materializeReuseLayout(input: {
       if (!file.source) { files.push({ path: file.candidatePath, kind: "missing" }); continue; }
       await assertSource(file.source);
       if (canLink) {
-        await fs.symlink(file.source.path, destination);
+        await readOnlyView(file.source,destination).create();
         files.push({ path: file.candidatePath, kind: "symlink" });
         continue;
       }
-      try {
-        await fs.copyFile(file.source.path, destination, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
-      } catch (error) {
-        if (isCloneUnsupported(error)) return { status: "unsupported", reason: `Filesystem does not support forced CoW clone (${(error as NodeJS.ErrnoException).code})` };
-        throw error;
-      }
-      const clone = await sourceStat(destination);
-      if ((clone.device === file.source.identity.device && clone.inode === file.source.identity.inode) ||
-        clone.size !== file.source.size)
-        throw new Error("CoW clone aliases source or copied different bytes");
-      const permissions = await fs.open(destination, READ);
-      try {
-        const stat = await permissions.stat({ bigint: true });
-        if (String(stat.dev) !== clone.device || String(stat.ino) !== clone.inode)
-          throw new Error("CoW destination identity changed before chmod");
-        await permissions.chmod(0o600);
-      } finally { await permissions.close(); }
-      const output = await fs.open(destination, constants.O_RDWR | constants.O_NOFOLLOW);
-      try {
-        const stat = await output.stat({ bigint: true });
-        if (String(stat.dev) !== clone.device || String(stat.ino) !== clone.inode)
-          throw new Error("CoW destination identity changed before write");
-        await output.truncate(file.size);
-        await output.chmod(0o600);
-        await output.sync();
-      } finally { await output.close(); }
+      const source=file.source;
+      if (!await clonePrivateFile(source,destination,()=>{},()=>assertSource(source),file.size))
+        return {status:"unsupported",reason:"Filesystem does not support forced CoW clone"};
+      const clone=await sourceStat(destination);
       files.push({ path: file.candidatePath, kind: "clone", device: clone.device, inode: clone.inode });
     }
     for (const file of plan.files) if (file.source) await assertSource(file.source);

@@ -14,6 +14,14 @@ function evaluate(state: Facts, input: Input) {
   return { decision, next: apply(state, decision) };
 }
 
+// Repeated healthy samples do not need a journal entry. Only the reducer
+// determines whether a new observation requires action or another poll.
+export function transferObservation(event:Extract<Event,{kind:"layout-observed"}>) {
+  const state=emptySlice([{scope:"transfer",id:event.target,revision:event.revision}]);
+  const {decision}=evaluate(state,{id:"preview",at:new Date().toISOString(),event});
+  if (decision.effects.length || decision.wakes.length) return state;
+}
+
 // One append, decision and projection boundary for every observation.
 // A duplicate input may inspect its original decision but cannot project
 // the same effects, acquire a second lease or open another claim.

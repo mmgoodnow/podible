@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, realpath, readlink, symlink } from "node:fs/promises";
+import { readOnlyView } from "../../media/file-views";
+import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { Binding, File } from "@podible/engine/values/engine";
 import { readManagedObject } from "../../media/managed-object";
@@ -53,7 +54,7 @@ export async function linkBoundFiles(directory: string, manifest: TorrentManifes
     }
     if (await realpath(parent) !== parent) throw Error("Prefill destination redirected");
     check();
-    await symlink(sources[index]!.path, path.join(directory, member.path));
+    readOnlyView(sources[index]!,path.join(directory,member.path)).restore();
   }
   check();
 }
@@ -62,15 +63,7 @@ export async function linkBoundFiles(directory: string, manifest: TorrentManifes
 // the exact object selected by the committed binding and its current inode.
 export async function assertLinkedLayout(directory: string, manifest: TorrentManifest, sources: readonly ReuseSourceFile[]) {
   for (const [index, member] of manifest.entries()) {
-    const file = path.join(directory, member.path);
-    const source = sources[index]!;
-    if (await realpath(path.dirname(file)) !== path.dirname(file) ||
-        !((await lstat(file)).isSymbolicLink()) || await readlink(file) !== source.path ||
-        await realpath(file) !== source.path) throw Error("Read-only layout changed");
-    const stat = await lstat(source.path,{bigint:true});
-    if (String(stat.dev)!==source.identity.device || String(stat.ino)!==source.identity.inode ||
-        String(stat.ctimeNs)!==source.identity.ctimeNs || stat.size!==BigInt(member.size) ||
-        !stat.isFile() || stat.nlink!==1n || (stat.mode&0o222n)!==0n) throw Error("Changed read-only source");
+    readOnlyView(sources[index]!,path.join(directory,member.path)).verify();
   }
 }
 

@@ -1,3 +1,4 @@
+import { publicationView } from "./file-views";
 import { readManagedObject } from "./managed-object";
 import type { SettingsStore } from "../db/settings-store";
 import {
@@ -6,7 +7,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
-  openSync, opendirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, writeFileSync,
+  openSync, opendirSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync,
   type BigIntStats,
 } from "node:fs";
 import path from "node:path";
@@ -219,7 +220,11 @@ export function repairRecoveryView(mount: RecoveryMount, entries: LibraryViewEnt
     const destination = recoveryContained(mount.viewRoot, entry.relativePath);
     recoveryDirectory(path.dirname(destination), true);
     if (recoveryStat(destination)) continue;
-    symlinkSync(path.relative(path.dirname(destination), entry.contentPath), destination);
+    const source=recoveryStat(entry.contentPath);
+    if (!source?.isFile()) throw Error("Missing publication source");
+    publicationView(entry.contentPath,destination,{
+      dev:String(source.dev),ino:String(source.ino),size:String(source.size),
+    }).restore();
     const directory = openSync(path.dirname(destination), "r");
     try { fsyncSync(directory); } finally { closeSync(directory); }
   }

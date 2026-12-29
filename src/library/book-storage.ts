@@ -150,9 +150,11 @@ export async function adoptBookContent(libraryRoot: string, sourcePath: string, 
   if (await finalizedCanonicalObject(contentRoot, source)) return source;
   if (await fs.realpath(path.dirname(source)) !== path.dirname(source))
     throw Error("Book source must be a canonical regular file without symlink traversal");
-  const projected=(await fs.lstat(source)).isSymbolicLink();
-  const original=projected ? resolveManagedSource(contentRoot,source,true) : source;
-  const before=await fs.lstat(original,{bigint:true});
+  // A concurrent adoption can exchange the source for its link after
+  // this read. Carry the original inode through the serialized claim.
+  const entry=await fs.lstat(source,{bigint:true});
+  const before=entry.isSymbolicLink()
+    ? await fs.lstat(resolveManagedSource(contentRoot,source,true),{bigint:true}) : entry;
   if (!before.isFile()) throw Error("Book source must be a regular file");
   const marker = await fs.lstat(path.join(contentRoot, markerName), { bigint: true });
   if (marker.dev === before.dev && marker.ino === before.ino) throw Error("Cannot adopt a book ownership marker");

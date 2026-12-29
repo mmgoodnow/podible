@@ -1,5 +1,6 @@
 import { controlTransfer } from "../../media/transfer-controls";
-import { lstatSync, readlinkSync, realpathSync, symlinkSync } from "node:fs";
+import { readOnlyView } from "../../media/file-views";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { Action, Transfer } from "@podible/engine/values/engine";
@@ -73,15 +74,17 @@ export async function prefillFromPeer(session:Session, boundary:PeerBoundary, id
         row.errorKind==="storage" || (t.progress && ((row.bytesDone??-1)>t.progress.lastBytes ||
           (row.downloadBytesPerSecond??0)>0))) return false;
     guard(row);
+    // The replacement has already been selected. Stop the stalled transfer
+    // even if no part of its private file can be reused by the replacement.
     await controlTransfer(client,"quiesce",ref,guard);
-    if (!t.registration || !client.recheck || !client.capabilities?.pausedAdd || !client.capabilities.recheck) return false;
-    const stopped=await client.inspect(ref,meta.files);
-    guard(stopped);
-    if (stopped.state!=="inactive" || stopped.seedOnly || !stopped.verifiedBytes) return false;
+    if (!client.recheck || !client.capabilities?.pausedAdd || !client.capabilities.recheck) return false;
     const a=reuseCandidate(p.bytes,ref.nativeId), b=reuseCandidate(incoming);
     if (!a.v1 || !b.v1 || a.files.length!==b.files.length ||
         !a.files.every((f,i)=>f.size===b.files[i]!.size) || a.v1.pieceLength!==b.v1.pieceLength ||
         !a.v1.pieceHashes.every((hash,i)=>b.v1!.pieceHashes[i]===hash)) return false;
+    const stopped=await client.inspect(ref,meta.files);
+    guard(stopped);
+    if (stopped.state!=="inactive" || stopped.seedOnly || !stopped.verifiedBytes) return false;
     let cloned=false;
     for (const [i,member] of a.files.entries()) {
       assertReusePath(member.path);
@@ -171,7 +174,7 @@ export async function restorePeer(session:Session,boundary:PeerBoundary,
           // Preserve interrupted data without overwriting another path.
           renameNoReplace(file,path.join(directory,".podible-partial-"+index));
         }
-        symlinkSync(target,file);
+        readOnlyView(sources[index]!,file).restore();
       }
       await assertLinkedLayout(directory,meta.files,sources);
       protect(await read());
@@ -195,7 +198,7 @@ export async function restorePeer(session:Session,boundary:PeerBoundary,
     if (row.state==="seeding") verified(row);
     const state=row.state==="checking" ? "checking" : row.state==="seeding" ? "seeding" : "error";
     const transfer:Transfer={...t,protection:"read-only",bindings:action.bindings,state,
-      members:meta.files.map((_,index)=>({index,complete:state==="seeding"}))};
+      members:meta.files.map(({path},index)=>({index,path,complete:state==="seeding"}))};
     return transfer;
   });
 }

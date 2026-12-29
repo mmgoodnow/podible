@@ -1,4 +1,5 @@
-import { forHasTorrentStewardshipBindings, forTorrentStewardship } from "../fixtures/inputs";
+import { hasRegisteredTransfers } from "../../src/runtime/persistence/queries";
+import { forTorrentStewardship } from "../fixtures/inputs";
 import { rpcContext } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -8,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { hasTorrentStewardshipBindings, TorrentStewardship, type StewardshipConnection } from "../../src/media/torrent-stewardship";
+import { TorrentStewardship, type StewardshipConnection } from "../../src/media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS, STEWARDSHIP_INTERVAL_MS } from "../../src/media/torrent-stewardship-types";
 import { stewardshipRouter } from "../../src/rpc/stewardship-router";
 import { hashSessionToken } from "../../src/auth";
@@ -368,8 +369,11 @@ test("scheduler eligibility retains orphaned book seed bindings instead of depen
   try {
     s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM lifecycle_transfers WHERE registration_id IS NOT NULL AND id NOT IN (SELECT transfer_id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*')").run();
     expect(s.repo.catalog.hasBooks()).toBe(false); expect(s.repo.movies.hasTargets()).toBe(false); expect(s.repo.tv.hasTargets()).toBe(false);
-    expect(hasTorrentStewardshipBindings(forHasTorrentStewardshipBindings(s.repo))).toBe(true);
+    expect(hasRegisteredTransfers(s.db)).toBe(true);
     s.db.query("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").run();
-    expect(hasTorrentStewardshipBindings(forHasTorrentStewardshipBindings(s.repo))).toBe(false);
+    expect(s.repo.readStewardshipInventory({source:"all",offset:0,limit:1}).total).toBe(0);
+    expect(hasRegisteredTransfers(s.db)).toBe(true);
+    s.db.run("DELETE FROM lifecycle_transfers WHERE registration_id IS NOT NULL");
+    expect(hasRegisteredTransfers(s.db)).toBe(false);
   } finally { await s.close(); }
 });

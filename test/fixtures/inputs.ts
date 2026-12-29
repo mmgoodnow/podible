@@ -216,10 +216,6 @@ export function forGetBookTranscriptStatus({ assets, jobs, chapters }: TestStore
   };
 }
 
-export function forHasTorrentStewardshipBindings({ readStewardshipInventory }: TestStores) {
-  return { readStewardshipInventory };
-}
-
 export function forHttpSession({ identity }: TestStores) {
   return {
     identity: {

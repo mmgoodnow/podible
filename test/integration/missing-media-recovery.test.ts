@@ -60,7 +60,8 @@ for (const [mode,name] of Object.entries(cases)) test(name, async () => {
       paused=false;
     };
   }
-  const runtime = await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: fixture.services, onLog() {} });
+  const runtime = await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), movieServices: fixture.services,
+    stewardshipAdapters:{connection:null,retirement:{daemon:null}}, onLog() {} });
   const until = async (check: () => boolean) => {
     const deadline = Date.now() + 10000;
     while (!check()) { await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Recovery runtime timed out"); await Bun.sleep(15); }
@@ -73,7 +74,7 @@ for (const [mode,name] of Object.entries(cases)) test(name, async () => {
     const contentRoot=path.join(root,"objects"), canonical=path.join(contentRoot,file.relativePath);
     const receipt=readManagedObject(contentRoot,canonical)!;
     const scan=async()=>{
-      const job=repo.jobs.schedule({type:"movie_reconcile",maxAttempts:1});
+      const job=repo.jobs.schedule({type:mode==="projection"?"torrent_stewardship_collect":"movie_reconcile",maxAttempts:1});
       await until(()=>repo.jobs.getJobStatus(job.id)==="succeeded");
     };
     expect(receipt.presence).toBe("present");
@@ -93,6 +94,8 @@ for (const [mode,name] of Object.entries(cases)) test(name, async () => {
       expect(paused).toBe(false);
       await scan();
       expect(fixture.stats).toMatchObject({snatches:1,rechecks:1,searches:1});
+      expect(db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events WHERE target LIKE 'transfer-layout:%' ORDER BY id").values().flat().filter(Boolean))
+        .toEqual(["stop-transfer","repair-view","recheck-transfer","resume-transfer"]);
       expect(repo.movies.target(requested.targetId)!.active_version_id).toBe(oldId);
       return;
     }

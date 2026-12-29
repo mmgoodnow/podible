@@ -1,3 +1,4 @@
+import { publicationView } from "./file-views";
 import { randomUUID } from "node:crypto";
 import { promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
@@ -407,10 +408,7 @@ export async function reconcileLibraryView(input: {
     if (!matchesIdentity(await canonicalSource(target), checked.get(relative)!))
       throw new Error("Publication source changed during reconciliation");
     input.assertActive?.();
-    await fs.symlink(
-      path.relative(path.dirname(destination), target),
-      temporary,
-    );
+    await publicationView(target,temporary,checked.get(relative)!).create();
     await assertUnchanged(relative);
     input.assertActive?.();
     await fs.rename(temporary, destination);

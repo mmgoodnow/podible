@@ -1,5 +1,6 @@
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { ReuseStore } from "@podible/lifecycle/reuse";
+import { fileBindings } from "../db/lifecycle/file-locations";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { bookEdges, sharedVideoTransfers, hasOtherOwner } from "../db/lifecycle/transfer-links";
@@ -257,12 +258,18 @@ export class CrossSeedRepo {
     const row = typedGet(this.db, dbSql.selectFrom("lifecycle_reuse_plans").select("value_json").where("operation_id", "=", operationId));
     return row ? JSON.parse(row.value_json) : null;
   }
-  optimisticRegistrations(limit = 25, afterOperationId = ""): OptimisticRegistration[] {
-    z.number().int().min(1).max(25).parse(limit);
-    if (afterOperationId) z.string().uuid().parse(afterOperationId);
-    return typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_plans").select("value_json")
-      .where("operation_id", ">", afterOperationId)
-      .where(sql<string>`json_extract(value_json, '$.status')`, "!=", "removed").orderBy("operation_id").limit(limit)).map(row => JSON.parse(row.value_json));
+  // A layout receipt describes how to project files. The same edges used
+  // by collection must still pin every one of those files before a repair.
+  assertSeedBindings(registration:OptimisticRegistration) {
+    const receipt=this.seedReceipt(registration.operationId);
+    const record=new TorrentRecordsRepo(this.db).byId(registration.torrentId);
+    if (!receipt || !record || reuseDigest(this.optimisticRegistration(registration.operationId))!==reuseDigest(registration))
+      throw Error("Missing or changed transfer ownership");
+    const expected=new Set(seedFiles(sourceFiles(registration.plan),receipt.command).map(f=>f.id));
+    const bindings=fileBindings(this.db,[],[record.transfer_id]);
+    if (!expected.size || bindings.length>5000 || bindings.length!==expected.size ||
+        bindings.some(b=>!b.consumer || b.registration!==registration.torrentId || !expected.has(b.file)))
+      throw Error("Changed seed bindings");
   }
   ownsOptimisticRegistration(operationId: string): boolean {
     const registration = this.optimisticRegistration(operationId);

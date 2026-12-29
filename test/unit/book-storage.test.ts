@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -128,6 +128,25 @@ describe("book canonical content", () => {
     const paths = await Promise.all(Array.from({ length: 20 }, () => adoptBookContent(libraryRoot, source, "parallel")));
     expect(new Set(paths).size).toBe(1);
     expect((await fs.stat(source)).nlink).toBe(1);
+  });
+
+  test("an adoption can finish while another reader is inspecting the original file",async()=>{
+    const {libraryRoot,source}=await fixture();
+    const lstat=fs.lstat.bind(fs);
+    let adopted='';
+    let paused=false;
+    using read=spyOn(fs,"lstat").mockImplementation((async (...args:Parameters<typeof fs.lstat>)=>{
+      const result=await lstat(...args);
+      if (args[0]===source && !paused) {
+        paused=true;
+        adopted=await adoptBookContent(libraryRoot,source,"parallel");
+      }
+      return result;
+    }) as typeof fs.lstat);
+    const other=await adoptBookContent(libraryRoot,source,"parallel");
+    expect(other).toBe(adopted);
+    expect(await fs.readlink(source)).toBe(other);
+    expect((await fs.stat(other)).nlink).toBe(1);
   });
 
   test("source symlinks, parent symlinks, directories and FIFOs fail closed", async () => {

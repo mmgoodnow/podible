@@ -1,3 +1,4 @@
+import { repairTransfer } from "./transfer-repair";
 import { publicationRepair } from "./activation";
 import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
 import type { Id, ListingReading, Some } from "./values/evidence";
@@ -65,6 +66,16 @@ export function step(state: Facts, input: Input): Decision {
   }
   function setAttempt(attempt: Attempt) { record({ kind: "set-attempt", attempt }); }
   function setAcquisition(acquisition: Acquisition) { record({ kind: "set-acquisition", acquisition }); }
+
+  if (event.kind === "layout-observed" || (s.catalog===null && s.guards.length===1 &&
+      s.guards[0].scope==="transfer" && (event.kind==="due" ||
+        event.kind==="receipt" && event.receipt.result.kind==="layout-observed"))) {
+    const result=repairTransfer(s,input);
+    for (const change of result.changes) record(change);
+    if (result.wake) wakes.push(result.wake);
+    why(s.guards[0].id,result.reason);
+    return finish(result.action);
+  }
 
   if (event.kind === "defect" && event.defect.evidence.kind === "report") {
     const { defect } = event;

@@ -103,7 +103,7 @@ export async function maintenance(sweep: Sweep) {
         log: fn, rotation: undefined, collect: fn,
         sweep: { log: fn, page: fn, saveCursor: fn, candidates: undefined,
           tests: methods("pending", "inventory", "release", "finish", "transaction", "withdraw") },
-        monitor: methods("active", "cursor", "saveCursor", "batch"),
+        observeTransfers: fn,
       },
     },
     inspect(d, check) {

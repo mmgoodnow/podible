@@ -127,8 +127,8 @@ export function operationDispatcher(host: WorkerStartup, options: Options = {}) 
   if ("processJob" in options) throw new Error("Cannot replace worker dispatch");
   if (options.stallMs !== undefined) validateStallMs(options.stallMs);
   const locks = host.activeLocks ??= new Set();
-  const service = bindServices(host, options);
   const lifecycle = bindLifecycle(host, options);
+  const service = bindServices(host, options, lifecycle.observeTransfers);
   const next = createWorkerAdmission(host.db, lifecycle.families, locks, options.leaseMs);
   return async () => {
     if (host.shouldStop?.()) return false;

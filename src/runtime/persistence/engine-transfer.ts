@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll, typedGet } from "@podible/database";
 import type { Transfer } from "@podible/engine/values/engine";
+import { fileBindings } from "../../db/lifecycle/file-locations";
 import { consumerManifest, InventoryStore } from "@podible/lifecycle/store";
 
 // A registration may be shared. An extra consumer, even one that cannot
@@ -36,15 +37,17 @@ export function transferAccess(db:Database, acquisition:string, check:()=>void) 
     db.transaction(()=>{
       if (!exclusive(t,root)) throw Error("Transfer is no longer exclusive");
       const inventory=new InventoryStore(db);
+      const rows=fileBindings(db,[],[source],acquisition);
+      if (rows.length>5000) throw Error("Unbounded transfer source");
+      const byPath=new Map<string,string|null>();
+      for (const row of rows) {
+        const key=JSON.stringify([row.path,row.size]);
+        byPath.set(key,byPath.has(key)?null:row.file);
+      }
       const ids=paths.map(file=>{
-        const rows=typedAll(db,sql<{id:string}>`SELECT DISTINCT f.id FROM lifecycle_files f
-          JOIN lifecycle_transfer_files s ON s.file_id=f.id
-          JOIN lifecycle_version_files m ON m.file_id=f.id
-          JOIN lifecycle_publications p USING(version_id,item_id)
-          WHERE s.transfer_id=${source} AND f.path=${file.path} AND f.size_bytes=${file.size}
-            AND p.status='active' AND p.publisher_id=${acquisition}`);
-        if (rows.length!==1) throw Error("Missing or changed transfer source");
-        return rows[0]!.id;
+        const id=byPath.get(JSON.stringify([file.path,file.size]));
+        if (!id) throw Error("Missing or changed transfer source");
+        return id;
       });
       const prior=typedAll(db,sql<{file:string}>`SELECT file_id AS file FROM lifecycle_seed_files WHERE transfer_id=${t.id}`);
       if (prior.some(r=>!ids.includes(r.file))) throw Error("Seed file allocation changed");

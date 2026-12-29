@@ -1,4 +1,5 @@
-import { publicationDecision } from "@podible/lifecycle/engine-decision";
+import type { TransferScan } from "../../runtime/persistence/engine-observation";
+import { providers as transferProviders } from "../lifecycle/providers";
 import { engineRetirement, withdrawnRegistration } from "../../runtime/persistence/engine-retirement";
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
@@ -11,7 +12,7 @@ import { movies as filmStore, tv as seriesStore } from "../../runtime/persistenc
 import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { LibraryStore } from "../../db/library-store";
-import { familyIdentity, formatJobs } from "@podible/application/formats";
+import { familyIdentity, formatJobs, libraryFormats } from "@podible/application/formats";
 import { familyByStorage, linkedFamilies } from "../../media/formats";
 import { managedClient, readTransmissionIdentity } from "../../media/managed-transmission";
 import { TransmissionRpc } from "../../media/transmission-client";
@@ -22,7 +23,7 @@ import {
   boundedStewardshipFetch, savedObservation, collectStewardship, collectionJournal, findBinding,
   observedSeedFloor, stewardshipBindingPage, verifyStewardshipDirectory, type StewardshipAdapters,
 } from "../../media/torrent-stewardship";
-import { checkOptimisticSeed, type CrossSeedMonitorAdapters, type SeedMonitor } from "../../media/cross-seed-monitor";
+import { reuseView, type SeedClientAdapters } from "../../media/transfer-observation";
 import { TorrentRetirement, type TorrentRetirementAdapters } from "../../media/torrent-retirement";
 import { readRetirementEvidence } from "../../media/torrent-retirement-evidence";
 import type { ItemRetirement } from "../../media/torrent-retirement-worker";
@@ -48,13 +49,14 @@ import type { Turn } from "../turn";
 
 type Cleanup = Parameters<typeof runRetentionCleanup>[0];
 type CleanupTurn = Turn<"retention_cleanup">;
+type ObserveTransfers=(turn:StewardshipTurn,scan:TransferScan)=>Promise<void>;
 type Providers = {
   getSettings(): AppSettings;
   onLog?: (message: string) => void;
   itemServices?: ItemServices;
   retentionAdapters?: RetentionAdapters;
   tvRetentionAdapters?: TvRetentionAdapters;
-  stewardshipAdapters?: StewardshipAdapters & { optimistic?: CrossSeedMonitorAdapters };
+  stewardshipAdapters?: StewardshipAdapters & { optimistic?: SeedClientAdapters };
 };
 
 function inspection(turn: CleanupTurn, adapters: Omit<RetentionAdapters, "watchHistory">) {
@@ -226,7 +228,7 @@ function cleanup(db: Database, repository: LibraryStore, providers: Providers, t
 
 type Collection = NonNullable<Parameters<typeof processStewardshipCollection>[0]["collection"]>;
 type StewardshipTurn = Turn<"torrent_stewardship_collect">;
-type SeedCheck = Parameters<typeof checkOptimisticSeed>[0];
+type SeedCheck = Parameters<typeof reuseView>[0];
 
 // A stewardship pass can visit all installed works. A lifecycle request can
 // only reconcile its own work and a previously dispatched removal for it.
@@ -337,7 +339,7 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
   return { daemon, service, inventory };
 }
 
-function collection(db: Database, repository: LibraryStore, services: Providers, turn: StewardshipTurn,
+function collection(db: Database, repository: LibraryStore, services: Providers & {observe:ObserveTransfers}, turn: StewardshipTurn,
   active: () => void, operationId: string | undefined, review: ReturnType<typeof retirementReview>, now: () => number): Collection {
   const adapters = services.stewardshipAdapters;
   const log = (message: string) => services.onLog?.(message);
@@ -407,8 +409,8 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
     },
   };
 
-  const inspection: Omit<SeedCheck, "receipt" | "client" | "repair"> = {
-    active, log,
+  const inspection: Omit<SeedCheck, "receipt" | "client"> = {
+    active,
     roots: () => storageRoots(services.getSettings()),
     itemDownloads: services.itemServices?.storage.downloadRoot,
     ...methods(repository, "getJobStatus"),
@@ -416,27 +418,23 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
     ...methods(items, "registrationFiles"),
     releaseHealth: methods(releaseHealth(db, guard), "isOfferBlocked", "isContentFileBlocked", "isLibraryFileBlocked"),
     crossSeed: {
-      ...methods(records, "optimisticRegistration", "receipt", "ownsOptimisticRegistration", "isIncompatible"),
+      ...methods(records, "optimisticRegistration", "receipt", "assertSeedBindings", "ownsOptimisticRegistration", "isIncompatible"),
       ...writes(turn, records, "completeOptimisticRemoval", "markIncompatible"),
     },
   };
-  const monitor: SeedMonitor = {
-    active, ...position("cross-seed:optimistic-monitor-cursor"),
-    batch: (cursor, limit) => records.optimisticRegistrations(Math.min(25, limit), cursor).map(({ operationId, ref, location }) => ({
-      operationId, clientId: ref.clientId, infoHash: ref.nativeId,
-      check: () => checkOptimisticSeed({
+  const observeTransfers=()=>services.observe(turn,{
+    active,log,...position("transfer-observation-cursor"),
+    connect(root) {
+      const format=libraryFormats.find(key=>formatJobs[key].rootId===root);
+      if (!format) throw Error("Unknown transfer root");
+      return transferProviders(services.getSettings(),format);
+    },
+    async reuse(operationId) {
+      const registration=records.optimisticRegistration(operationId);
+      if (!registration) return;
+      const {ref,location}=registration;
+      return reuseView({
         ...inspection,
-        repair:{
-          pending:revision=>config.getJsonState<string>("seed-repair:"+revision) ?? "",
-          authorize: (revision,repair)=>turn.transaction(()=>{
-            const target="transfer:"+operationId;
-            const action=publicationDecision({kind:"view-observed",target,revision,mount:"verified",
-              content:"present",view:"missing",wanted:records.ownsOptimisticRegistration(operationId),blocked:false},
-              {db,id:"seed-repair:"+crypto.randomUUID(),repair}).action;
-            if (action!=="repair-view") throw Error("Unapproved seed repair");
-          }),
-          save:(revision,phase)=>turn.transaction(()=>config.setJsonState("seed-repair:"+revision,phase)),
-        },
         client: provider({ active }, async (scope, downloads, rootId) => {
           const client = scope
             ? await (services.stewardshipAdapters?.optimistic?.client?.(scope) ?? managedClient(formatJobs[scope.media].rootId, downloads))
@@ -453,9 +451,9 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
           return { jobId, running, source: "scope" in command ? { scope: command.scope } :
             "listing" in command ? {rootId:formatJobs[command.sourceFormat].rootId} : { transferId: command.offer.transfer.id } };
         },
-      }, operationId),
-    })),
-  };
+      },operationId);
+    },
+  });
 
   const connection = adapters?.connection;
   return {
@@ -477,11 +475,11 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
       assertActive: active, now: adapters?.now && (() => adapters.now!()), deadlineMs: adapters?.deadlineMs,
       connection: connection && { clientId: connection.clientId, get: provider(turn, (ids, fields) => connection.get(ids, fields)) },
     }, { operationId: operationId ?? turn.maintenance.id("collect") }),
-    sweep, monitor,
+    sweep, observeTransfers,
   };
 }
 
-function stewardship(db: Database, repository: LibraryStore, services: Providers, turn: StewardshipTurn): {
+function stewardship(db: Database, repository: LibraryStore, services: Providers & {observe:ObserveTransfers}, turn: StewardshipTurn): {
   dependencies: Parameters<typeof processStewardshipCollection>[0];
   input: Parameters<typeof processStewardshipCollection>[1];
 } {
@@ -510,9 +508,11 @@ function stewardship(db: Database, repository: LibraryStore, services: Providers
   return { dependencies: { retirement, collection: collection(db, repository, services, turn, active, operationId, review, now) }, input: undefined };
 }
 
-export function bindings(db: Database, providers: Providers) {
+export function bindings(db: Database, providers: Providers, observe:ObserveTransfers=async()=>{
+  throw Error("Transfer observation requires a scheduled worker");
+}) {
   return [
-    bind("torrent_stewardship_collect", processStewardshipCollection, (turn, repository) => stewardship(db, repository, providers, turn)),
+    bind("torrent_stewardship_collect", processStewardshipCollection, (turn, repository) => stewardship(db, repository, {...providers,observe}, turn)),
     bind("retention_cleanup", runRetentionCleanup, (turn, repository) => ({
       dependencies: cleanup(db, repository, providers, turn),
       input: { id: turn.receipt, ...z.strictObject({ evictionId: z.string().uuid().optional() }).parse(JSON.parse(turn.input_json ?? "{}")) },

@@ -98,6 +98,11 @@ export function ownership(db:Database, scope:Scope):OwnershipGraph {
     };
     for (const binding of bindings) {
       const file=node("file",binding.file);
+      if (binding.consumer) {
+        const transfer=node("transfer",binding.transfer);
+        link(transfer,file);
+        if (files.length) pin(transfer,"seeding");
+      }
       let found;
       try { found=locate(binding); }
       catch { pin(file,"unresolved"); continue; }
@@ -119,8 +124,10 @@ export function ownership(db:Database, scope:Scope):OwnershipGraph {
   // is independently checked against the client by the retirement adapter.
   const seeds = evidence(typedAll(db,sql<{transfer_id:string|null; file:string; pending_file:string|null}>`
     SELECT transfer_id,coalesce(file_id,pending_file) AS file,pending_file,registration_no,operation_id
-    FROM lifecycle_seed_files WHERE file_id IN (${values(files)}) OR pending_file IN (${values(files)})
-      OR transfer_id IN (${values(transfers)}) ORDER BY transfer_id,file,registration_no,operation_id LIMIT 5001`));
+    FROM lifecycle_seed_files s WHERE (file_id IS NULL OR transfer_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM lifecycle_transfers t WHERE t.id=s.transfer_id AND t.registration_id IS NOT NULL))
+      AND (file_id IN (${values(files)}) OR pending_file IN (${values(files)})
+      OR transfer_id IN (${values(transfers)})) ORDER BY transfer_id,file,registration_no,operation_id LIMIT 5001`));
   if (seeds.length>limit) return snapshot(false);
   for (const seed of seeds) {
     if (!seed.file) return snapshot(false);

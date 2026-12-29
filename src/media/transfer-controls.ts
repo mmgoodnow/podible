@@ -440,6 +440,8 @@ export function seedControls(client: SeedControlClient,
   }
   return {
     reconcileMismatch,
+    observe:()=>inspect(false),
+    identity:(seen:TorrentSnapshot)=>validate(seen,false),
     read,
     pause: (seen:TorrentSnapshot) => locked(() => client.quiesce(ref,guard(seen))),
     protect: () => locked(async () => {

@@ -5,6 +5,7 @@ import { lifecycleIdentities } from "../../runtime/lifecycle-catalog";
 import { lifecycleOperations, searchCooldown, transferPolls } from "../../runtime/persistence/lifecycle-operations";
 import type { WorkerOptions, WorkerStartup } from "../invoker";
 import type { LifecycleAdmission } from "../operation-admission";
+import { observeRegisteredTransfers, type TransferScan } from "../../runtime/persistence/engine-observation";
 import { reuseStore } from "../../runtime/persistence/engine-reuse";
 import { reuseSession } from "../lifecycle/reuse";
 import type { Database } from "bun:sqlite";
@@ -20,10 +21,15 @@ import { offers } from "../../runtime/persistence/engine-intake";
 import { pendingFeed, retainedFeed } from "../../runtime/persistence/engine-feed";
 import { watchFeed } from "../../runtime/persistence/engine-feed-signal";
 import { acquisitionSession } from "../lifecycle/host";
-import { driveLifecycle, type LifecycleTurn } from "../lifecycle/driver";
+import { driveLifecycle, type Execution, type LifecycleTurn } from "../lifecycle/driver";
 import type { Registration } from "@podible/engine/values/family";
 import { forwardSaved, crossSeedOffer } from "../../runtime/persistence/engine-seed";
 import { orderedLibrary } from "../../runtime/persistence/engine-ordered-output";
+
+function runLifecycle(db:Database,turn:LifecycleTurn,session:Execution,
+  yieldToReady=()=>false, polls?:Parameters<typeof driveLifecycle>[4]) {
+  return driveLifecycle(turn,session,(state,input,project)=>decide(db,state,input,project),yieldToReady,polls);
+}
 
 type Work = LifecycleAdmission["work"];
 type Options = Pick<WorkerOptions, "observeDisk">;
@@ -68,7 +74,7 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
         probe: work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
       }, work, lifecycleReaders, admitted.claim, host.downloadNetworkAvailable);
     const polls = work.kind==="acquisition" ? transferPolls(db,admitted.claim) : undefined;
-    const next = await driveLifecycle(turn, session, (state, input, project) => decide(db, state, input, project), () => {
+    const next = await runLifecycle(db,turn,session,() => {
       check();
       return admitted.yieldToReady();
     }, polls);
@@ -84,7 +90,12 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
       return { to: "done" as const };
     };
   }
-  return { families, run };
+  function observeTransfers(turn:LifecycleTurn,scan:TransferScan) {
+    return observeRegisteredTransfers(db,{
+      ...scan,transaction:turn.transaction,execute:session=>runLifecycle(db,turn,session),
+    });
+  }
+  return { families, run, observeTransfers };
 }
 
 function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,

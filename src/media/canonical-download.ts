@@ -1,3 +1,4 @@
+import { downloadView } from "./file-views";
 import { resolveManagedSource } from "./managed-object";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
@@ -158,9 +159,10 @@ async function prepare(input: PrepareInput | (Inspection & {allowCreate:false; p
     file.device = String(existing.dev); file.inode = String(existing.ino);
     const link = await stat(view);
     if (!link && readOnly) throw new Error("Missing shared download link");
-    if (!link) { await fs.symlink(canonical, view); await sync(path.dirname(view)); }
-    else if (!link?.isSymbolicLink() || await fs.readlink(view) !== canonical)
-      throw new Error("Torrent view no longer points to its reserved canonical object");
+    const projection=downloadView(canonical,view,existing);
+    if (!link) { await projection.create(); await sync(path.dirname(view)); }
+    else try { projection.verify(); }
+    catch (cause) { throw new Error("Torrent view no longer points to its reserved canonical object",{cause}); }
   }
   if (!plan.ready) {
     active(); plan.ready = true; await writeJson(manifestPath(contentRoot, sourceRoot), plan);

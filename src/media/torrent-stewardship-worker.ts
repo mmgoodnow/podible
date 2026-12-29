@@ -1,6 +1,5 @@
 import type { StewardshipCollectResult } from "./torrent-stewardship-types";
 import { processTorrentRetirements, retirementWake, type RetirementPass } from "./torrent-retirement-worker";
-import { processOptimisticCrossSeeds, type SeedMonitor } from "./cross-seed-monitor";
 
 type Collection = {
   log(message: string): void;
@@ -10,7 +9,7 @@ type Collection = {
   };
   collect(): Promise<StewardshipCollectResult>;
   sweep: Parameters<typeof processTorrentRetirements>[1];
-  monitor: SeedMonitor;
+  observeTransfers(): Promise<void>;
 };
 type Work = { retirement: RetirementPass; collection?: Collection };
 type Wake = { id: string; workId: string; stage: string };
@@ -42,6 +41,6 @@ export async function processStewardshipCollection(work: Work, wake: Wake | unde
     log(`[stewardship] ${result.unavailableReason} Observation will retry on the next scheduled collection.`);
   await processTorrentRetirements(retirement, collection.sweep, { source: result.source, offset: result.offset });
   active();
-  await processOptimisticCrossSeeds(collection.monitor);
+  await collection.observeTransfers();
   return "done" as const;
 }

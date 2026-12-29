@@ -1,13 +1,14 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
 import type { StorageRoots } from "./managed-roots";
 import path from "node:path";
-import { constants, promises as fs, lstatSync, realpathSync, symlinkSync } from "node:fs";
+import { constants, promises as fs, lstatSync } from "node:fs";
 import { z } from "zod";
 import { formatJobs } from "@podible/application/formats";
 import { managedRoots } from "./managed-roots";
 import { managedPaths } from "./managed-storage";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { captureReuseFile, captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
+import { readOnlyView } from "./file-views";
 import { reuseDigest } from "@podible/application/reuse-digest";
 
 const layoutReceiptSchema = z.object({
@@ -96,24 +97,13 @@ export async function verifySeedLayout(ctx: Lease, registration:Pick<OptimisticR
     if (!output) {
       if (!missing || recorded.kind!=="symlink" || capabilities.symlinkMode==="never")
         throw Error("Missing seed member");
-      const parent=path.dirname(leaf);
-      const before=lstatSync(parent,{bigint:true});
-      missing.push({leaf,restore() {
-        assertActive(ctx);
-        const source=lstatSync(current.path,{bigint:true});
-        const dir=lstatSync(parent,{bigint:true});
-        if (realpathSync(parent)!==parent || dir.dev!==before.dev || dir.ino!==before.ino ||
-            !source.isFile() || source.nlink!==1n || (source.mode&0o222n)!==0n || realpathSync(current.path)!==current.path ||
-            String(source.dev)!==current.identity.device || String(source.ino)!==current.identity.inode ||
-            String(source.mtimeNs)!==current.identity.mtimeNs || String(source.ctimeNs)!==current.identity.ctimeNs ||
-            source.size!==BigInt(current.size)) throw Error("Seed repair source or destination changed");
-        symlinkSync(current.path,leaf);
-      }});
+      const view=readOnlyView(current,leaf);
+      missing.push({leaf,restore(){ assertActive(ctx); view.restore(); }});
       continue;
     }
     if (recorded.kind === "symlink") {
-      if (capabilities.symlinkMode === "never" || !output.isSymbolicLink() || await fs.readlink(leaf) !== file.source.path)
-        throw new Error("Optimistic member left its captured source");
+      if (capabilities.symlinkMode==="never") throw Error("Seed links disabled");
+      readOnlyView(current,leaf).verify();
     } else if (recorded.kind !== "clone" || capabilities.cow !== "clone-force" || !output.isFile() ||
       output.size !== BigInt(file.size) || output.nlink !== 1n || String(output.dev) !== recorded.device ||
       String(output.ino) !== recorded.inode || registration.plan.sources.some(source =>

@@ -1,3 +1,4 @@
+import { sql, typedGet } from "@podible/database";
 import { displacement, nextDisplaced } from "@podible/lifecycle/retirement";
 import type { Database } from "bun:sqlite";
 import { ActivityReads } from "../../activity-reads";
@@ -18,6 +19,10 @@ export const retentionInventory = (db: Database) => inventory.bind(null, db);
 export const readTorrentRetirementConsumers = (db: Database) => readConsumerCount.bind(null, db);
 export const readHomeRecent = (db: Database) => recent.bind(null, db);
 export const readMigrationCoverage = (db: Database) => coverage.bind(null, db);
+// Schedule the same population that the transfer observer pages through.
+// Permission to act on any one registration is checked under its lock.
+export const hasRegisteredTransfers=(db:Database)=>!!typedGet(db,
+  sql`SELECT 1 FROM lifecycle_transfers WHERE registration_id IS NOT NULL LIMIT 1`);
 export const readStewardshipInventory = (db: Database) => stewardship.bind(null, db);
 export const readStewardshipTitles = (db: Database) => titles.bind(null, db);
 export const readRecoveryInventory = (db: Database) => recovery.bind(null, db);
