@@ -209,6 +209,7 @@ export type Action =
   | { kind: "add", release: Id, expected: FileKey, placement: Placement,
       access: { kind: "isolated-writes" } | { kind: "read-only", existing: Some<Binding> } }
   | { kind: "reconcile", original: Id, placement: Placement }
+  | { kind: "resume-transfer", transfer: Id }
   | { kind: "observe-transfer" | "stop-transfer" | "remove-registration", transfer: Id }
   | { kind: "inspect", release: Id, expected?: FileKey, transfer?: Id }
   | { kind: "publish" | "check-publication", version: Id, destination: Id, bindings: Some<Binding>,
@@ -292,14 +293,15 @@ export type Event =
   | { kind: "capacity", resource: Resource }
   | { kind: "transfer-changed", transfer: Transfer }
   | { kind: "defect", defect: Defect }
-  | { kind: "receipt", receipt: Receipt, withdrawn?: readonly Demand[] }
+  | { kind: "receipt", receipt: Receipt, withdrawn?: readonly Demand[]
+      registration?: { demands: readonly Demand[], catalog: Revision, maximumBytes?: number } }
   | { kind: "due", wake: Wake, signal?: "transfer" }
 export type Reason =
   | "satisfied" | "joined" | "reserved"
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"
   | "repair" | "repaired"
   | "awaiting-evidence" | "ambiguous" | "conflict" | "excluded" | "gap" | "open-end"
-  | "best-effort" | "new-parts" | "complete-cover" | "reuse-mismatch" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
+  | "best-effort" | "new-parts" | "complete-cover" | "reuse-mismatch" | "oversize" | "preferred" | "reuse" | "pin" | "capacity" | "unapproved"
   | "stale" | "unavailable" | "uncertain-effect" | "deadline" | "no-progress"
   | "unverified" | "not-better" | "defect" | "protected" | "exhausted" | "cancelled"
 

@@ -8,7 +8,7 @@ import { matchesBatch, observation, receiptChanges, reuseReading } from "./recei
 import { alternatives } from "./reuse-candidates";
 import { confirmsReuse, reusePlan, reuseRefusal } from "./reuse";
 import { markAndSweep } from "./reachability";
-import { reserveItems } from "./demand";
+import { reserveItems, sameGrant } from "./demand";
 
 export { apply } from "./apply";
 
@@ -176,6 +176,31 @@ export function step(state: Facts, input: Input): Decision {
     const observations = receiptChanges(s, action, result);
     record({ kind: "record-receipt", receipt });
     for (const c of observations) record(c);
+    // An acknowledged registration belongs to us even when it is no
+    // longer wanted. Decide whether to start it only after recording it.
+    if (event.registration) {
+      const { demands, catalog, maximumBytes } = event.registration;
+      if (event.withdrawn || (action.kind !== "add" && action.kind !== "reconcile") || result.kind !== "transfer" ||
+          !observations.some(c => c.kind === "set-attempt" && c.attempt.phase === "receiving"))
+        throw Error("Unbound registration observation");
+      const { release } = result.value;
+      const previous = s.demands.filter(d => d.state === "wanted");
+      if (!scoped(s) || catalog !== s.catalog.revision || !sameGrant(previous, demands, false)) {
+        why(release, "stale");
+        return finish();
+      }
+      for (const old of previous) if (!demands.some(d => d.id === old.id))
+        record({kind:"set-demand", demand:{...old,state:"withdrawn"}});
+      for (const d of demands) if (!previous.some(old => old.id === d.id)) record({kind:"set-demand", demand:d});
+      const admission = s.admissions.find(a=>a.release===release);
+      const bytes = fileReading(s, release, "declared")?.files.members.reduce((n,m)=>n+m.bytes,0);
+      if (admission && maximumBytes !== undefined && (bytes === undefined || bytes > maximumBytes)) {
+        record({kind:"set-admission", admission:{...admission,approval:"denied"}});
+        why(release, "oversize", [result.value.id]);
+        for (const search of s.searches) if (search.status === "answered")
+          record({kind:"set-search", search:{...search,status:"due"}});
+      }
+    }
     if (result.kind === "references") {
       const page = s.pages!.find(p => p.id === result.page)!;
       for (const row of page.listings) {
@@ -195,7 +220,7 @@ export function step(state: Facts, input: Input): Decision {
       return finish({ kind: "reconcile", original: receipt.intent, placement: action.placement });
     }
     if (event.withdrawn) {
-      if (action.kind !== "reconcile" || result.kind !== "transfer" ||
+      if (result.kind !== "transfer" ||
           !observations.some(c => c.kind === "set-attempt" && c.attempt.phase === "receiving"))
         throw Error("Unresolved withdrawn registration");
       for (const a of s.acquisitions) if (a.phase === "open" || a.phase === "waiting")
@@ -433,6 +458,10 @@ export function step(state: Facts, input: Input): Decision {
     const denied = s.admissions.some(a => a.release === release && a.approval === "denied");
     if (!denied && !mismatch && (t.state !== "seeding" ||
         !expected.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)))) {
+      if (t.state === "stopped" && event.kind === "receipt" && event.registration &&
+          receipt?.kind === "transfer" && receipt.value.id === t.id && t.protection !== "unverified" &&
+          s.admissions.some(a => a.release === release && a.approval === "granted"))
+        return finish({kind:"resume-transfer",transfer:t.id});
       if (event.kind === "due" && event.wake.id === identity("transfer-poll", t.id))
         return finish({ kind: "observe-transfer", transfer: t.id });
       schedulePoll(t.id, "transfer-poll");

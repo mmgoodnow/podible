@@ -33,7 +33,7 @@ import { fixtureServices } from "./tv-services";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
 
-function bookClient(root:string, complete:Record<string,Buffer>, clientId?:string) {
+export function bookClient(root:string, complete:Record<string,Buffer>, clientId?:string) {
   mkdirSync(root,{recursive:true});
   const client = new MockBookTorrentClient(join(root,".podible","downloads"),clientId);
   const resume = client.resume.bind(client);

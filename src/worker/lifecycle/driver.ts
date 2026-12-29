@@ -9,7 +9,7 @@ export type Observation = {result:Receipt["result"];facts?:object;metainfo?:Uint
 type Terminal = Transition | {to:"handoff"};
 export type Execution = {
   read():Frame;
-  check():void;
+  check(action?:Action):void;
   project(decision:Decision,next:Facts):void;
   append(event:Event,observation?:Observation):void;
   observe(action:Action):Promise<Observation>;
@@ -61,7 +61,7 @@ export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:De
       const boundary=receiptBoundary(action);
       const uncertain=resuming && (action.kind==="add" || (action.kind==="reuse-add" && work.submitted?.()));
       if (uncertain) return {boundary,result:{kind:"unknown",reason:"uncertain-effect"}} as const;
-      work.check();
+      work.check(action);
       return {...await work.observe(action),boundary};
     },(event,{boundary,...observation})=>turn.transaction(()=>{
       work.append(event,observation);

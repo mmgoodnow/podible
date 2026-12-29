@@ -1,7 +1,25 @@
 import { eligibility } from "./values/preference";
-import type { Allocation, ReservationRequest } from "./values/engine";
+import type { Allocation, Demand, ReservationRequest } from "./values/engine";
 import type { LibraryItemRef } from "./item";
 import { requestGraceEnd } from "./retention";
+
+// Changes to the audience are independent of changes to the grant. A
+// compatible join may share an item, but cannot enlarge its scope or pin.
+export function sameGrant(before: readonly Demand[], after: readonly Demand[], requireOverlap = true) {
+  const claims = new Map(before.map(d => [d.id,d]));
+  const grant = (d: Demand) => JSON.stringify([d.item,d.purpose,d.pin?.kind,d.pin?.id]);
+  const grants = new Set(before.map(grant));
+  if (claims.size!==before.length || new Set(after.map(d=>d.id)).size!==after.length) return false;
+  const retained = new Set<string>();
+  for (const d of after) {
+    const prior = claims.get(d.id);
+    if (d.state !== "wanted" || (prior && (d.actor !== prior.actor || d.source !== prior.source ||
+        d.generation !== prior.generation || grant(d) !== grant(prior)))) return false;
+    if (prior || !requireOverlap) retained.add(grant(d));
+  }
+  return before.length > 0 && before.every(d => d.state === "wanted" && retained.has(grant(d))) &&
+    after.every(d => grants.has(grant(d)) && retained.has(grant(d)));
+}
 
 export type RequestClaim = Readonly<{
   source: "direct" | "seerr" | "adopted";

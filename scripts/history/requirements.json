@@ -5,6 +5,9 @@
     "requirement": "If two people request the same item, both can see their request, but Podible only needs to get one copy. Asking twice doesn’t start another download or send another notice.",
     "remaining": "",
     "checks": [
+      "architecture/coverage.test.ts#book: join during add and withdraw the first requester before reconciliation",
+      "architecture/coverage.test.ts#movie: join during add and withdraw the first requester before reconciliation",
+      "architecture/coverage.test.ts#TV pack: join during add and withdraw the first requester before reconciliation",
       "integration/album-lifecycle.test.ts#two listeners share one acquisition across restart and cannot change each other’s requests (fresh)",
       "integration/album-lifecycle.test.ts#two listeners share one acquisition across restart and cannot change each other’s requests (converted)",
       "unit/admission-command.test.ts#ordinary book requests fill missing formats and explicit attempts can revisit a published edition",
@@ -48,6 +51,9 @@
     "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
     "remaining": "",
     "checks": [
+      "architecture/coverage.test.ts#book: settle a lost add after final withdrawal without publishing",
+      "architecture/coverage.test.ts#movie: settle a lost add after final withdrawal without publishing",
+      "architecture/coverage.test.ts#TV pack: settle a lost add after final withdrawal without publishing",
       "integration/withdrawn-registration.test.ts#a registered ordered destination settles an interrupted add after the last withdrawal",
       "integration/withdrawn-registration.test.ts#movie withdrawal settles an unacknowledged add without publishing or resubmitting",
       "integration/withdrawn-registration.test.ts#tv withdrawal settles an unacknowledged add without publishing or resubmitting",
@@ -479,6 +485,12 @@
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
     "remaining": "",
     "checks": [
+      "integration/transfer-evidence.test.ts#a second listing cannot adopt a moved client registration",
+      "integration/transfer-manager.test.ts#seed-only mode reaches the client and changed metainfo is rejected before add",
+      "architecture/coverage.test.ts#a lost start reply can admit another reader without adding or starting the torrent twice",
+      "unit/lifecycle-step.test.ts#a reconciled registration needs a current grant before starting",
+      "architecture/application-persistence.test.ts#A3.3 restart after lost replies and reconcile each effect before new policy",
+      "architecture/application-persistence.test.ts#A3.3 hold ambiguous effects across changed demand without replay or replacement",
       "architecture/lifecycle-cross-seeding.test.ts#A crash while recording either add preserves the grant and reconciles exactly once",
       "integration/transfer-manager.test.ts#reconciliation cannot re-add an absent torrent or adopt a different client",
       "integration/transfer-manager.test.ts#two simultaneous calls on the same reservation cannot send two adds",
@@ -523,6 +535,7 @@
     "checks": [
       "unit/stewardship-attention.test.ts#book ownership and status keys agree across legacy and native registration layouts",
       "integration/shared-release.test.ts#completion after partial withdrawal publishes for the remaining viewer without another add",
+      "integration/transfer-group.test.ts#a wake racing the registration group read survives restart without parking on stale progress",
       "integration/transfer-group.test.ts#a wake racing the first group read survives restart without parking on stale progress",
       "integration/transfer-group.test.ts#a wake racing the later group read survives restart without parking on stale progress",
       "integration/transfer-group.test.ts#the completion watcher rechecks pending transfers once on startup without trusting a completion",
@@ -649,6 +662,7 @@
     "requirement": "Keep the working copy available until the replacement is ready. Just before switching, confirm the files and request still match. If the destination accepted the new copy before Podible crashed, resume from there without publishing it twice.",
     "remaining": "",
     "checks": [
+      "architecture/journeys.test.ts#movie: keep the original through interrupted upgrade verification and promote only verified coverage",
       "architecture/lifecycle-integration.test.ts#The incumbent remains readable until the replacement has an exact Plex proof",
       "integration/shared-release.test.ts#a double episode interrupted after destination verification is published once across restart",
       "integration/album-lifecycle.test.ts#an unverified upgrade finishes without publishing, leaving room for a future attempt",
@@ -681,6 +695,7 @@
     "requirement": "Notify the requester once when the specific item they asked for first becomes available. A routine upgrade is silent. A separately requested edition, cut or 4K copy gets its own notice. Respect delivery preferences and dry run. Delivery failures never restart downloads.",
     "remaining": "",
     "checks": [
+      "integration/registration-restart.test.ts#a manual ebook selection survives a lost add and verified publication without blocking notification",
       "integration/shared-demand-books.test.ts#a requested book keeps both format claims through download and ebook import",
       "architecture/lifecycle-ordered-upgrade.test.ts#A registered family replaces its ordered files only after verifying the complete upgrade",
       "acceptance/sharing.test.ts#two readers and a simultaneous repeat share one recording and receive one notice each",
@@ -699,6 +714,7 @@
     "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
     "remaining": "",
     "checks": [
+      "integration/movie-acquisition.test.ts#a conflicting file at an interrupted publication path is preserved and blocks activation",
       "integration/recovery.test.ts#a mixed confirmed-loss batch can be read back and resumed after a partial commit and reconnect",
       "integration/recovery.test.ts#malformed acquisition IDs prevent recovery receipt replay",
       "integration/recovery.test.ts#digest-only recovery bindings fail closed even for the original exact command",

@@ -126,7 +126,7 @@ test("one dispatcher turn observes three transfers and routes completed siblings
   expect(f.client.resumes).toEqual(f.hashes);
 });
 
-test.each(["first","later"])("a wake racing the %s group read survives restart without parking on stale progress", async when => {
+test.each(["registration","first","later"])("a wake racing the %s group read survives restart without parking on stale progress", async when => {
   using f = fixture();
   f.queue([0,1,2]);
   if (when==="later") {
@@ -141,6 +141,10 @@ test.each(["first","later"])("a wake racing the %s group read survives restart w
   using observation = spyOn(f.client,"inspect").mockImplementation(async ref => {
     const snapshot = structuredClone(await inspect(ref));
     if (!raced && ref.nativeId === f.hashes[2]) {
+      // The registration read and the pre-start read straddle the custody commit.
+      const registered = f.db.query("SELECT 1 FROM lifecycle_transfers WHERE native_id=?").get(ref.nativeId);
+      if (when==="first" && !registered) return snapshot;
+      if (when==="registration") expect(registered).toBeNull();
       raced = true;
       const {kind,id,lease,due_ms} = f.op(0);
       f.complete(2);
@@ -159,7 +163,14 @@ test.each(["first","later"])("a wake racing the %s group read survives restart w
   f.reopen();
   observation.mockClear();
   expect(await f.tick()).toBe(true);
-  expect(observation.mock.calls.map(([ref])=>ref.nativeId)).toEqual([f.hashes[2]!]);
+  if (when==="registration") {
+    // The pre-start read already saw completion, so no start or extra poll is due.
+    expect(f.client.resumes).toEqual(f.hashes.slice(0,2));
+    expect(observation).not.toHaveBeenCalled();
+    expect(f.db.query(`SELECT event->>'$.receipt.result.value.state' FROM lifecycle_engine_events
+      WHERE event->>'$.receipt.result.kind'='transfer' AND event->>'$.receipt.result.value.id'=?
+      ORDER BY turn DESC LIMIT 1`).values("torrent:"+f.client.id+":"+f.hashes[2])).toEqual([["seeding"]]);
+  } else expect(observation.mock.calls.map(([ref])=>ref.nativeId)).toEqual([f.hashes[2]!]);
   expect(f.signal(2)).toBe(0);
   expect(f.op(2).status).toBe("waiting");
   expect(f.repo.assets.editions(f.book.id).audio).toBeNull();

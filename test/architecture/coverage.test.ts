@@ -14,7 +14,8 @@ import type { DownloadLocation, TorrentSnapshot } from "../../src/media/torrent-
 import type { WorkerHost } from "../fixtures/native-worker";
 import { addEdition, fixture } from "../fixtures/pressure";
 import { fixture as wholeSeason } from "../fixtures/whole-season";
-import { journeyClient } from "../fixtures/journeys";
+import { bookProviders, bookTorrent } from "../fixtures/book-providers";
+import { bookClient, journeyClient } from "../fixtures/journeys";
 import { album, albumClients, itemIds, tracks, offer } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
@@ -80,11 +81,17 @@ async function start(f:Host,family:Family) {
   const noop = ()=>{};
   switch (family) {
     case "book": {
-      const book = books(f);
-      const {bookId,services} = book;
+      const root=f.settings.libraryRoot=join(f.root,"books");
+      f.repo.settings.updateSettings(f.settings);
+      const bytes=Buffer.from("%PDF-1.4\nPiranesi");
+      const source=bookTorrent("Piranesi Susanna Clarke English PDF","Piranesi.pdf",bytes);
+      const bookId=f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:user}).id;
+      const client=bookClient(root,{[source.infoHash]:bytes});
+      const ports=bookProviders(client,()=>[source]).ports();
+      const services={bookTorrentClient:client};
       const request = () => admitBookFormats(forBookAdmission(f.repo),bookId,["ebook"]).acquisitionId;
       const acquisitionId = request();
-      return {acquisitionId,services,items:["ebook:"+bookId],[Symbol.dispose]:book[Symbol.dispose],
+      return {acquisitionId,services,items:["ebook:"+bookId],[Symbol.dispose]:()=>ports.mockRestore(),
         async join(other:number) {
           f.repo.catalog.recordRequest(bookId,other);
           expect(request()).toBe(acquisitionId);
@@ -120,6 +127,31 @@ async function start(f:Host,family:Family) {
   }
 }
 
+test("a lost start reply can admit another reader without adding or starting the torrent twice",async()=>{
+  await using f = await fixture();
+  using work = await start(f,"book");
+  if (!("bookTorrentClient" in work.services)) throw Error("Missing book client");
+  const client = work.services.bookTorrentClient;
+  const add = client.ensureAdded.bind(client);
+  const resume = client.resume.bind(client);
+  let adds = 0, starts = 0;
+  client.ensureAdded = async input=>{ adds++; return add(input); };
+  client.resume = async ref=>{
+    starts++;
+    expect(f.db.query("SELECT native_id FROM lifecycle_transfers").values()).toEqual([[ref.nativeId]]);
+    await resume(ref);
+    throw Error("Lost start reply");
+  };
+  await expect(until(f,work.services,()=>false)).rejects.toThrow("Lost start reply");
+  await f.reopen();
+  const other = f.repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other",isAdmin:false});
+  await work.join(other.id);
+  await until(f,work.services,()=>active(f).length===1);
+  expect(active(f)).toEqual(work.items);
+  expect(owners(f,work.items[0]!)).toEqual([f.user.id,other.id]);
+  expect([adds,starts]).toEqual([1,1]);
+});
+
 for (const family of families) for (const shared of [true,false]) test(family + (shared
   ? ": join during add and withdraw the first requester before reconciliation"
   : ": settle a lost add after final withdrawal without publishing"),async()=>{
@@ -133,7 +165,11 @@ for (const family of families) for (const shared of [true,false]) test(family + 
   const add = client.ensureAdded.bind(client);
   const sent:string[] = [];
   let destination:DownloadLocation | undefined;
-  const holds = ()=>f.repo.registrations.state({clientId:client.id,infoHash:sent[0]!}).users;
+  const holds = () => f.db.query(`
+    WITH latest AS (SELECT decision->'$.effects[0]' AS effect FROM lifecycle_engine_events
+      WHERE acquisition_id=? ORDER BY turn DESC LIMIT 1)
+    SELECT coalesce(effect->>'$.action.original',effect->>'$.id') FROM latest
+    WHERE effect->>'$.action.kind' IN ('add','reconcile')`).values(acquisitionId);
   client.ensureAdded = async input=>{
     destination = {...input.location};
     const ref = await add(input);

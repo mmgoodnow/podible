@@ -53,7 +53,16 @@ function observe(db: Database, family: "movie" | "tv", mount: RecoveryMount, ent
   return { event, view };
 }
 
-export async function reconcileViews(db: Database, family: "movie" | "tv", settings: AppSettings, check: () => void) {
+// A verified publication may have been interrupted before activation.
+// Its private link uses the same additive repair decision and sender as a
+// selected one. Only the original publication can vouch for a staged entry.
+type StagedView = {
+  publication: string; item: string; version: number;
+  verify(entry: Entry): string;
+};
+
+export async function reconcileViews(db: Database, family: "movie" | "tv", settings: AppSettings, check: () => void,
+  staged?: StagedView) {
   const kind = family === "movie" ? "movies" : "tv";
   const root = settings[kind].managedRoot;
   const store = settingsStore(db, check);
@@ -61,9 +70,20 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
   await withKeyedMutex({ kind: "publication", key: path.join(root, "views", "plex", kind) }, async () => {
     check();
     const current = mount();
-    const entries = videoView(db, family, current.contentRoot).filter(entry => entry.visible);
+    const entries = videoView(db, family, current.contentRoot).filter(entry => staged
+      ? !entry.visible && entry.id===staged.version && entry.items.includes(staged.item) : entry.visible);
+    if (staged && entries.length!==1) throw Error("Unverified pending view");
+    function inspect(mount: RecoveryMount, entry: Entry) {
+      if (!staged) return observe(db,family,mount,entry);
+      const view=observeRecoveryView(mount,[entry]);
+      const evidence=staged.verify(entry);
+      const revision=fingerprint([staged.publication,evidence,entry.relativePath,entry.contentPath,mount.evidence,view.fence]);
+      const event:Extract<Event,{kind:"view-observed"}>={kind:"view-observed",target:staged.item,revision,
+        mount:mount.state,view:view.state,content:"present",wanted:true,blocked:!!view.update};
+      return {event,view};
+    }
     const failures: unknown[] = [];
-    const origin = { target: "view-repair:" + family };
+    const origin = { target: "view-repair:" + family + (staged ? ":"+staged.publication : "") };
 
     // Serialize repairs to this view. If the worker stopped after committing
     // a grant, report against that exact intent, even if its item disappeared.
@@ -78,7 +98,7 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
           throw Error("Unexpected library view authorization");
         const freshMount = mount();
         const matches = entries.filter(e => e.items.includes(action.target)).flatMap(entry => {
-          const fresh = observe(db, family, freshMount, entry);
+          const fresh = inspect(freshMount,entry);
           return fresh && fresh.event.revision === action.revision ? [{ entry, view: fresh.view }] : [];
         });
         let result: Receipt["result"] = { kind: "refused", reason: "stale" };
@@ -107,7 +127,7 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
     for (const [index, entry] of entries.entries()) {
       if (scan.files[index]?.presence === "present") continue;
       check();
-      const observation = observe(db, family, current, entry);
+      const observation = inspect(current,entry);
       if (!observation || observation.view.state === "present") continue;
       const { event } = observation;
       const state = emptySlice([{ scope: "publication", id: event.target, revision: event.revision }]);
@@ -121,6 +141,8 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
       // physical checks under the writer lock before the additive link.
       db.transaction(settle).immediate();
     }
+    if (staged && (failures.length || observeRecoveryView(mount(),entries).state!=="present"))
+      throw Error("Cannot restore verified publication");
     if (failures.length) throw new AggregateError(failures, "Could not verify every library view");
   });
 }

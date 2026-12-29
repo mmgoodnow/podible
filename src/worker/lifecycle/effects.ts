@@ -20,13 +20,14 @@ type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metain
 type Boundary = {
   withdrawn?: boolean;
   readers?: readonly Registration[];
+  maximumBytes?():number|undefined;
   searchHold?: SearchHold;
   restored?: boolean;
   currentFeed?(id: number): FeedOffer;
   io:Providers; minimumFree:number; check():void;
   blocked(key:string,hash:string|null):boolean;
   readProperties?(file:File):Promise<Terms>;
-  publish(version:Version, files:readonly File[], destination:string, versions:readonly Version[]):Promise<Publication>;
+  publish(version:Version, files:readonly File[], destination:string, versions:readonly Version[],recovering?:boolean):Promise<Publication>;
 };
 const digest = (v:unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export function requireValue<T>(v:T|undefined):T {
@@ -183,9 +184,10 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     }
     case "add":
     case "reconcile":
+    case "resume-transfer":
     case "observe-transfer": {
       const original = action.kind==="reconcile" ? state.intents.find(i=>i.id===action.original)?.action : action;
-      const selected = action.kind==="observe-transfer" ? state.transfers.find(t=>t.id===action.transfer) : original;
+      const selected = action.kind==="observe-transfer" || action.kind==="resume-transfer" ? state.transfers.find(t=>t.id===action.transfer) : original;
       if (!selected || !("placement" in selected) || !("release" in selected)) throw Error("Unbound add");
       const {placement,release}=selected;
       if (placement.client!==io.client.id || placement.root!==io.root) throw Error("Client or destination changed");
@@ -195,13 +197,17 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const ref={clientId:io.client.id,nativeId:meta.infoHash};
       const admission=requireValue(state.admissions.find(a=>a.release===release));
       let denied=admission.approval==="denied";
-      const blocked=()=>denied ||= boundary.blocked(release,meta.infoHash);
+      const blocked=()=>denied ||= boundary.blocked(release,meta.infoHash) ||
+        (action.kind==="resume-transfer" && meta.size>(boundary.maximumBytes?.() ?? Infinity));
       const seedOnly = "protection" in selected ? selected.protection === "read-only" :
         "access" in selected && typeof selected.access==="object" && selected.access.kind === "read-only";
       const conflict = {result:{kind:"invalid",reason:"conflict"}} as const;
       if (original?.kind==="add" && original.expected.revision!==meta.infoHash) throw Error("Unverified transfer");
+      if (action.kind==="resume-transfer" && (!("authority" in selected) || selected.authority!=="managed" ||
+          selected.state!=="stopped" || selected.protection==="unverified" || selected.id!=="torrent:"+ref.clientId+":"+ref.nativeId))
+        throw Error("Unverified transfer start");
       if (action.kind==="add") {
-        if (blocked()) throw Error("Release no longer eligible");
+        if (blocked() || meta.size>(boundary.maximumBytes?.() ?? Infinity)) throw Error("Release no longer eligible");
         // A pre-existing registration cannot establish our authority.
         try {
           await io.client.inspect(ref,meta.files);
@@ -213,7 +219,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         if (action.access.kind==="read-only") {
           if (!io.client.resumeSeedOnly || !io.contentRoot) return conflict;
           sources=await verifiedSources(io.contentRoot,meta.files,metainfo,meta.infoHash,action.access.existing,state.files,check);
-          if (blocked()) throw Error("Release no longer eligible");
+          if (blocked() || meta.size>(boundary.maximumBytes?.() ?? Infinity)) throw Error("Release no longer eligible");
           // This is the only conclusive mismatch before any external mutation.
           // A writable add, if warranted, requires a separate engine intent.
           if (!sources) return {result:{kind:"invalid",reason:"reuse-mismatch"}};
@@ -242,14 +248,22 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         throw Error("Transfer identity or destination mismatch");
       assertReadable(row);
       let mismatch=false;
-      if (seedOnly && !boundary.withdrawn) {
+      // Observing an add cannot start a transfer or trigger a piece
+      // check. The reducer must see the exact registration first.
+      const inquiry=action.kind==="add" || action.kind==="reconcile";
+      if (seedOnly && inquiry) {
+        if (!row.seedOnly || row.downloadedEver!==0 || row.sizeBytes!==meta.size || row.state==="downloading")
+          throw Error("Unverified seed registration");
+        await assertPrivateLayout(directory,meta.files);
+      }
+      if (seedOnly && !inquiry && !boundary.withdrawn) {
         await assertPrivateLayout(directory,meta.files);
         const seed=await verifySeed(io.client,row,meta.size,meta.files,action.kind!=="observe-transfer",check,blocked);
         check();
         if (!seed) return conflict;
         if (seed==="piece-mismatch") mismatch=true;
         else row=seed;
-      } else if (!boundary.withdrawn && !row.complete && row.state==="inactive" && action.kind!=="observe-transfer") {
+      } else if (!boundary.withdrawn && !row.complete && row.state==="inactive" && action.kind==="resume-transfer") {
         check();
         if (!blocked()) await io.client.resume(ref);
       }
@@ -259,10 +273,11 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         offers:[{...offer(release),infoHash:meta.infoHash}],listings:[],devices:[],
         admissions:[{...admission,approval:"denied"}],
       }:undefined;
-      const complete=!mismatch && row.complete && row.state==="seeding";
+      const complete=!mismatch && row.complete && row.state==="seeding" && !(inquiry && seedOnly);
+      const stopped=row.state==="inactive" && (denied || (inquiry && (seedOnly || !row.complete)));
       const value:Transfer={ id:"torrent:"+ref.clientId+":"+ref.nativeId, release, placement,
         authority:"managed",bindings:[],protection:seedOnly?"read-only":"isolated-writes",
-        state:mismatch?"error":denied && row.state==="inactive"?"stopped":complete?"seeding":row.state==="checking"?"checking":"receiving",
+        state:mismatch?"error":stopped?"stopped":complete?"seeding":row.state==="checking"?"checking":"receiving",
         members:meta.files.map((_,index)=>({index,complete})),obligation:"unknown",seededSeconds:0 };
       return {result:{kind:"transfer",value},facts};
     }
@@ -290,7 +305,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     case "publish":
     case "check-publication": {
       const version=requireValue(state.versions.find(v=>v.id===action.version && v.status==="private"));
-      return {result:{kind:"publication",value:await boundary.publish(version,state.files,action.destination,state.versions)}};
+      return {result:{kind:"publication",value:await boundary.publish(version,state.files,action.destination,state.versions, boundary.restored && action.kind==="publish")}};
     }
     default: throw Error("Unsupported lifecycle effect "+action.kind);
   }

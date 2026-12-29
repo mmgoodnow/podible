@@ -102,7 +102,7 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
             .map((attempt):Change => ({ kind: "set-attempt", attempt: trusted ?
               { ...attempt, phase: "receiving", transfer: result.value.id } : { ...attempt, phase: "unknown" } }))];
       }
-      if (action.kind === "observe-transfer" && action.transfer === result.value.id)
+      if ((action.kind === "observe-transfer" || action.kind === "resume-transfer") && action.transfer === result.value.id)
         return [{ kind: "record-transfer", transfer: result.value }];
       break;
     }

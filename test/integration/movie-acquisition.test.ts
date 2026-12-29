@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { indexerFailure } from "@podible/application/providers";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
-import { readFile, stat, unlink } from "node:fs/promises";
+import { readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fixture } from "../fixtures/pressure";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -207,12 +207,37 @@ test("an interrupted movie publication restores a missing view without another P
   const link = join(managedRoot,"views/plex/movies",relative(plexViewPath,observed));
   const inode = (await stat(link)).ino;
   await unlink(link);
+  // Kill a second process after the reducer authorizes a repair. The next
+  // worker must settle that exact grant before activating the movie.
+  await app.run("crash-shared-repair");
+  expect(app.active()).toEqual([]);
+  expect(app.count("stopped-effect")).toBe(1);
   await app.run();
   await app.run();
   expect((await stat(link)).ino).toBe(inode);
+  expect(app.sql("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.receipt.result.kind'='view-repaired'")).toEqual([[1]]);
   expect(app.count("accepted")).toBe(1);
   expect(app.count("plex")).toBe(1);
   expect(app.active()).toHaveLength(1);
+},20_000);
+
+test("a conflicting file at an interrupted publication path is preserved and blocks activation", async () => {
+  await using f=await fixture();
+  const app=await scenario(f,"movie-repair-conflict");
+  await app.present([movie]);
+  await request(app);
+  await app.run("crash-before-activation");
+  const {managedRoot,plexViewPath}=f.settings.movies;
+  const seen=calls(f.root).find(c=>c.kind==="plex")!.subject;
+  const link=join(managedRoot,"views/plex/movies",relative(plexViewPath,seen));
+  await unlink(link);
+  await writeFile(link,"unmanaged",{flag:"wx"});
+  await expect(worker(f.root,"finish")).rejects.toThrow("Cannot restore verified publication");
+  expect(await readFile(link,"utf8")).toBe("unmanaged");
+  expect(app.active()).toEqual([]);
+  expect(app.count("accepted")).toBe(1);
+  expect(app.count("plex")).toBe(1);
+  expect(app.sql("SELECT 1 FROM lifecycle_engine_events WHERE decision->>'$.effects[0].action.kind'='repair-view'")).toEqual([]);
 },20_000);
 
 test("a new automatic search excludes prior movie transfers even under another listing", async () => {

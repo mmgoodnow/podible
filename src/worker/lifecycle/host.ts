@@ -1,3 +1,4 @@
+import { sameGrant } from "@podible/engine/demand";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
 import { awaitingRegistration } from "@podible/lifecycle/engine-decision";
@@ -6,7 +7,7 @@ import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
 import { execute, feedObservation, requireValue } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
-import type { Defect, Demand, Event, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import type { Action, Defect, Demand, Event, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers, type SearchHold } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { Restoration, SequenceExtent } from "@podible/engine/values/engine";
@@ -17,6 +18,7 @@ export type Media = {
   format: string;
   catalog: Catalog;
   profile?: Profile;
+  maximumBytes?():number|undefined;
   readProperties?(file: File): Promise<Terms>;
   demands: Demand[];
   defects?: Defect[];
@@ -27,7 +29,8 @@ export type Media = {
   inspections?: Inspection[];
   extents?: SequenceExtent[];
   register(transfer: Transfer, listing: Listing, nativeId: string): void;
-  publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[]): Promise<Publication>;
+  publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[], recovering?: boolean): Promise<Publication>;
+  restorePublication?(version:Version, publication:Publication, files:readonly File[]):Promise<void>;
   activate(batch: {version:Version; publication:Publication; previous:string|null}[], files: readonly File[]): void;
   notify(notice: Notice): void;
 };
@@ -98,7 +101,11 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       !prior.state.demands.length || prior.state.demands.some(d => !withdrawn.some(w =>
         w.id===d.id && w.generation===d.generation && w.actor===d.actor && w.source===d.source && w.item===d.item))))
     throw Error("Unverified registration withdrawal");
-  const audience=!withdrawn && prior && requestChange(prior,media.demands);
+  // The unresolved instruction, not today's audience, identifies the
+  // external write. Notification delivery is separately fenced by its recipient.
+  const settling=prior?.last && awaitingRegistration(prior.last);
+  const completed=prior?.state.acquisitions.some(a=>a.phase==="satisfied");
+  const audience=!withdrawn && !settling && !completed && prior && requestChange(prior,media.demands);
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
@@ -131,27 +138,59 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   // A repair can join a live acquisition after its initial observation.
   // Every report already has its own committed decision in the journal.
   session.state={...session.state,defects};
-  function check() {
+  function check(pending?:Action) {
     turn.check();
     const {state,setup}=session;
+    const event=session.input.event;
+    // Atomic receipts are facts about an existing action. Their projection
+    // needs the lease, even if the new audience cannot authorize another write.
+    if (pending?.kind==="reconcile" || (!session.last && event.kind==="receipt" &&
+        (event.registration || event.withdrawn || event.receipt.result.kind==="unknown"))) return;
+    if (pending?.kind==="notify" || (!session.last && event.kind==="receipt" &&
+        event.receipt.result.kind==="delivered")) return;
     const latest=current();
-    const alreadyActivated=state.acquisitions.some(a=>a.phase==="satisfied");
+    const expected=audience && session.turn===prior?.turn ? audience.demands : state.demands.filter(d=>d.state==="wanted");
     if (latest.catalog.revision!==setup.catalog.revision ||
         JSON.stringify(latest.withdrawn)!==JSON.stringify(withdrawn) ||
-        (session.input.event.kind==="requested" && JSON.stringify(latest.restored)!==JSON.stringify(session.input.event.restored)) ||
-        (!alreadyActivated && (JSON.stringify(latest.active)!==JSON.stringify(setup.active) ||
+        (event.kind==="requested" && JSON.stringify(latest.restored)!==JSON.stringify(event.restored)) ||
+        (!withdrawn && !sameGrant(expected,latest.demands)) ||
+        JSON.stringify(latest.defects ?? [])!==JSON.stringify(defects))
+      throw Error("Request changed before effect");
+    // Reading a listing or inspecting an existing registration does not
+    // depend on playback. A write based on the incumbent still does.
+    if ((pending?.kind==="add" || pending?.kind==="resume-transfer" || pending?.kind==="publish" ||
+        pending?.kind==="check-publication" || (!pending && event.kind==="receipt" && event.receipt.result.kind==="publication")) &&
+        (JSON.stringify(latest.active)!==JSON.stringify(setup.active) ||
           JSON.stringify(latest.inspections ?? [])!==JSON.stringify(setup.inspections ?? []) ||
           JSON.stringify(latest.files ?? [])!==JSON.stringify(setup.files ?? []) ||
-          JSON.stringify(latest.extents ?? [])!==JSON.stringify(setup.extents ?? []))) ||
-        JSON.stringify(latest.defects ?? [])!==JSON.stringify(defects) ||
-        JSON.stringify(latest.demands)!==JSON.stringify(media.demands))
+          JSON.stringify(latest.extents ?? [])!==JSON.stringify(setup.extents ?? [])))
       throw Error("Request changed before effect");
+  }
+  // A crash can leave an undecided, verified publication receipt. Restore
+  // the exact staged output before reducing it. Never send the publish again.
+  if (prior && !prior.last && media.restorePublication && prior.input.event.kind==="receipt") {
+    const {receipt}=prior.input.event;
+    if (receipt.result.kind==="publication" && receipt.result.value.result.kind==="ready") {
+      check();
+      const action=prior.state.intents.find(i=>i.id===receipt.intent)?.action;
+      const value=receipt.result.value;
+      if ((action?.kind!=="publish" && action?.kind!=="check-publication") ||
+          action.version!==value.version || action.destination!==value.destination ||
+          JSON.stringify(action.bindings)!==JSON.stringify(value.bindings)) throw Error("Unexpected publication receipt");
+      for (const publication of [...prior.state.publications.filter(p=>p.version!==value.version),value]) {
+        const version=prior.state.versions.find(v=>v.id===publication.version && v.status==="private");
+        if (version && publication.result.kind==="ready")
+          await media.restorePublication(version,publication,prior.state.files);
+      }
+    }
   }
   // Record the changed audience with the observation that wakes the
   // acquisition. Replaying that turn needs neither a live query nor a search.
   function append(event: Event, facts?: object, metainfo?: Uint8Array) {
     if (audience && session.turn===prior?.turn) {
-      if (event.kind!=="batch" && event.kind!=="due") throw Error("Request changed before effect");
+      if (event.kind!=="batch" && event.kind!=="due" && !(event.kind==="receipt" &&
+          (event.receipt.result.kind==="publication" || event.receipt.result.kind==="transfer")))
+        throw Error("Request changed before effect");
       check();
       facts={...facts,...audience};
     }
@@ -186,20 +225,26 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     },
     append(event,observation) {
       if (event.kind==="receipt" && event.receipt.result.kind==="delivered") {
-        check();
+        // The notice store checks the recipient, request generation and active publication together.
+        turn.check();
         media.notify(event.receipt.result.notice);
       }
-      if (withdrawn) {
-        if (event.kind!=="receipt") throw Error("Expected a registration receipt");
-        event={...event,withdrawn};
+      if (event.kind==="receipt" && session.last && awaitingRegistration(session.last)) {
+        const latest=current();
+        if (latest.withdrawn) event={...event,withdrawn:latest.withdrawn};
+        else if (event.receipt.result.kind==="transfer") {
+          const maximumBytes=media.maximumBytes?.();
+          event={...event,registration:{demands:latest.demands,catalog:latest.catalog.revision,
+            ...(maximumBytes!=null && {maximumBytes})}};
+        }
       }
       append(event,observation?.facts,observation?.metainfo);
     },
     async observe(action) {
       if (withdrawn && action.kind!=="reconcile") throw Error("Only registration reconciliation is allowed");
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
-      const boundary={io,check,blocked,readers,minimumFree,searchHold,currentFeed,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
-        publish:media.publish,readProperties:media.readProperties};
+      const boundary={io,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
+        publish:media.publish,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },
     async interrupt(wake) {

@@ -1,7 +1,8 @@
+import { sameGrant } from "@podible/engine/demand";
 import { apply } from "@podible/engine/step";
 import type { Admission, Decision, Defect, Demand, Event, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
-import { awaitingEffect } from "@podible/lifecycle/engine-decision";
+import { awaitingEffect, awaitingPublication, awaitingStart } from "@podible/lifecycle/engine-decision";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import type { ReleaseOffer } from "../../media/release-offer";
 import type { File, Inspection, SequenceExtent } from "@podible/engine/values/engine";
@@ -20,21 +21,15 @@ export type Discovery = {
   offers:ReleaseOffer[]; listings:Listing[]; admissions:Admission[]; devices:Resource[];
   inboxIds?:number[];
 };
-// Only a parked writer can accept a new audience. Each item must retain a
-// live, unchanged claimant. New claimants cannot change the chosen release.
+// Parked work and transfer starts retain a claimant per grant. A pending publication can
+// follow an equivalent new audience with exactly the same scope and pins.
 export function requestChange(session: Pick<Session,"state"|"last">, demands: Demand[]) {
-  const previous = session.state.demands;
-  if (JSON.stringify(previous) === JSON.stringify(demands)) return;
-  const byId = new Map(previous.map(d => [d.id, d]));
-  const grant = (d: Demand) => JSON.stringify([d.item, d.purpose, d.pin]);
-  const retained = new Set<string>();
-  for (const demand of demands) {
-    const before = byId.get(demand.id);
-    if (before && JSON.stringify(before) !== JSON.stringify(demand)) throw Error("Request changed before effect");
-    if (before && demand.state === "wanted") retained.add(grant(demand));
-  }
-  if (!session.last || awaitingEffect(session.last) || !session.state.wakes.length ||
-      [...previous, ...demands].some(d => d.state !== "wanted" || !retained.has(grant(d))))
+  const previous = session.state.demands.filter(d=>d.state==="wanted");
+  if (previous.length===demands.length && sameGrant(previous,demands) &&
+      previous.every(d=>demands.some(current=>current.id===d.id))) return;
+  const publishing=session.last && awaitingPublication(session.last);
+  if (!session.last || (!publishing && !awaitingStart(session.last) && (awaitingEffect(session.last) || !session.state.wakes.length)) ||
+      !sameGrant(previous,demands,!publishing))
     throw Error("Request changed before effect");
   return { demands };
 }
@@ -77,11 +72,13 @@ export function restore(id:string, rows:Row[], prior?:Session): Session {
     const result = event.kind === "receipt" ? event.receipt.result : undefined;
     const facts = turn > 0 && row.facts ? JSON.parse(row.facts) : undefined;
     if (facts?.demands) {
-      if (event.kind !== "batch" && event.kind !== "due") throw Error("Invalid request observation");
+      if (last && awaitingPublication(last) ? result?.kind!=="publication" :
+          last && awaitingStart(last) ? result?.kind!=="transfer" : event.kind !== "batch" && event.kind !== "due")
+        throw Error("Invalid request observation");
       const change = requestChange({ state, last }, facts.demands);
       if (change) state = { ...state, ...change };
     }
-    if (event.kind==="batch" || result?.kind==="discovery" || (result?.kind==="transfer" && row.facts)) {
+    if (event.kind==="batch" || result?.kind==="discovery" || (result?.kind==="transfer" && facts?.offers)) {
       const incoming:Discovery | undefined = turn === 0 ? setup.feed : facts;
       if (!incoming) throw Error("Missing discovery observation");
       // A retry or feed might supply only the missing pieces. Retain the

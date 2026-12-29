@@ -76,6 +76,15 @@ export function awaitingEffect(decision: Decision) {
   return decision.effects.length > 0;
 }
 
+export function awaitingPublication(decision: Decision) {
+  const action = decision.effects[0]?.action;
+  return decision.effects.length===1 && (action?.kind==="publish" || action?.kind==="check-publication");
+}
+
+export function awaitingStart(decision: Decision) {
+  return decision.effects.length===1 && decision.effects[0]?.action.kind==="resume-transfer";
+}
+
 // Withdrawal can only narrow authority to settling a previously committed
 // add. It cannot grant another submission or any form of publication.
 export function awaitingRegistration(decision: Decision) {

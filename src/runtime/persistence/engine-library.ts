@@ -1,4 +1,5 @@
 import { audioEditionLabels } from "@podible/books/performance";
+import { sameGrant } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll } from "@podible/database";
@@ -10,7 +11,9 @@ import { conflictingBookSource, writeBookRelease } from "../../db/lifecycle/book
 import { NotificationOutbox } from "../../notifications/outbox";
 import { fileIdentity, readRequest, reservations, type Origin, type Retained } from "./engine-request";
 import { activateBook, checkBook } from "./engine-book-output";
-import { activateVideo, publishVideo, videoInspection, type VideoClients } from "./engine-video-output";
+import { settings as settingsStore } from "./accounts";
+import { reconcileViews } from "./engine-view";
+import { assertStagedVideo, activateVideo, publishVideo, videoInspection, type VideoClients } from "./engine-video-output";
 
 export type LibraryTarget = {
   acquisition: string; catalog: Catalog; title: string; rootId: "books" | "movies" | "tv";
@@ -124,24 +127,47 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   const current = () => {
     check();
     const latest = readRequest(db, acquisitionId);
-    if (latest.catalog.revision !== catalog.revision || fingerprint(latest.demands) !== fingerprint(demands) ||
+    if (latest.catalog.revision !== catalog.revision || !sameGrant(demands, latest.demands) ||
         fingerprint([latest.active, latest.files, latest.inspections, latest.extents, latest.defects]) !==
         fingerprint([active, files, inspections, extents, defects])) throw Error("Changed publication authority");
     return latest;
   };
+  function verify(version:Version,publication:Publication,files:readonly File[]) {
+    const { origins, selected, bindings, evidence } = resolveMembers(db, projection, version, files);
+    // A report may have invalidated a source since inspection. Check
+    // every contribution again under the same transaction as activation.
+    for (const source of origins) {
+      if (defects.some(d => d.item === version.item && (d.source?.release === source.offer || d.source?.identity === source.native)))
+        throw Error("Reported source cannot repair its own version");
+      assertEligible(db, source.offer, source.native);
+    }
+    if (publication.result.kind !== "ready" || publication.version !== version.id ||
+        publication.id !== fingerprint([publication.destination, version.id, bindings]) ||
+        fingerprint(publication.bindings) !== fingerprint(bindings)) throw Error("Publication binding changed");
+    const proof = JSON.parse(publication.result.proof);
+    if (proof.id !== publication.id || proof.evidence !== evidence) throw Error("Stale destination proof");
+    return { version, files: selected, origins, proof: proof.output };
+  }
   const guard = () => {
     if (!db.inTransaction) throw Error("Library projection requires a fenced transaction");
   };
   return {
     catalog, demands, active, format, files, inspections, extents, defects,
     withdrawn: request.withdrawn, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
+    maximumBytes() {
+      const {rootId}=projection;
+      if (rootId==="books") return;
+      const live=settingsStore(db,check).readSettings();
+      if (!live) throw Error("Unavailable download settings");
+      return live[rootId].maximumReleaseBytes ?? undefined;
+    },
     conflictingRegistration(key: string, hash: string) {
       return !!projection.book && conflictingBookSource(db, acquisitionId, projection.book.kind, key, hash);
     },
     register(transfer: Transfer, listing: Listing, nativeId: string) {
       registerTransfer(db, projection, transfer, listing, nativeId, guard);
     },
-    async publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[]): Promise<Publication> {
+    async publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[], recovering=false): Promise<Publication> {
       const { selected, bindings, evidence } = resolveMembers(db, projection, version, files);
       const id = fingerprint([destination, version.id, bindings]);
       // A TV pack has a single storage version, even when the engine stages
@@ -152,11 +178,25 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
               const member = resolveMembers(db, projection, v, files);
               if (member.selected.length !== 1) throw Error("Inconsistent video pack");
               return { item: v.item, file: member.selected[0]!, origin: member.origins[0]! };
-            }), { current, check });
+            }), { current, check }, recovering);
       current();
       const proof = JSON.stringify({ id, evidence, output });
       return { id, destination, version: version.id, bindings, result: output === null
         ? { kind: "pending" } : { kind: "ready", proof, at: new Date().toISOString() } };
+    },
+    async restorePublication(version:Version,publication:Publication,files:readonly File[]) {
+      if (request.book) return;
+      const {proof}=verify(version,publication,files);
+      const family=request.movie ? "movie" : "tv";
+      await reconcileViews(db,family,settings,check,{
+        publication:publication.id,item:version.item,version:proof.id,
+        verify(entry) {
+          current();
+          const verified=verify(version,publication,files);
+          assertStagedVideo(db,request,settings,verified,entry,check);
+          return fingerprint([verified.proof,verified.origins]);
+        },
+      });
     },
     activate(batch: readonly { version: Version; publication: Publication; previous: string | null }[], files: readonly File[]) {
       guard();
@@ -164,20 +204,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       const verified = batch.map(({ version, publication, previous }) => {
         if ((incumbents.find(v => v.item === version.item)?.id ?? null) !== previous)
           throw Error("Activation would replace a different version");
-        const { origins, selected, bindings, evidence } = resolveMembers(db, projection, version, files);
-        // A report may have invalidated a source since inspection. Check
-        // every contribution again under the same transaction as activation.
-        for (const source of origins) {
-          if (defects.some(d => d.item === version.item && (d.source?.release === source.offer || d.source?.identity === source.native)))
-            throw Error("Reported source cannot repair its own version");
-          assertEligible(db, source.offer, source.native);
-        }
-        if (publication.result.kind !== "ready" || publication.version !== version.id ||
-            publication.id !== fingerprint([publication.destination, version.id, bindings]) ||
-            fingerprint(publication.bindings) !== fingerprint(bindings)) throw Error("Publication binding changed");
-        const proof = JSON.parse(publication.result.proof);
-        if (proof.id !== publication.id || proof.evidence !== evidence) throw Error("Stale destination proof");
-        return { version, files: selected, origins, proof: proof.output };
+        return verify(version,publication,files);
       });
       if (!request.book) return activateVideo(db, request, verified);
       const book = verified[0]!;

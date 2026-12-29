@@ -170,7 +170,7 @@ export function videoView(db: Database, family: "movie" | "tv", contentRoot: str
 
 export async function publishVideo(db: Database, request: LibraryRequest, settings: AppSettings, clients: VideoClients,
   inspection: ReturnType<typeof videoInspection>, version: Version, files: Member[],
-  guard: { current(): void; check(): void }) {
+  guard: { current(): void; check(): void }, recovering=false) {
   const file = files.find(member => member.item === version.item)?.file;
   if (!file || new Set(files.map(f => f.item)).size !== files.length) throw Error("Expected one video file per item");
   const family = request.movie ? "movie" : "tv";
@@ -205,6 +205,15 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
       lstatSync(path.join(viewRoot, entry.relativePath), { throwIfNoEntry: false })?.isSymbolicLink());
     const current = entries.find(e => e.id === id && e.items.includes(version.item) && e.contentPath === object);
     if (!current) throw Error("Missing Plex projection");
+    if (recovering && !prepared.length) {
+      // An interrupted scan may already have exposed this exact file.
+      // Check the saved link before issuing another external write.
+      const link=path.join(viewRoot,current.relativePath);
+      if (lstatSync(link,{throwIfNoEntry:false})) {
+        if (realpathSync(link)!==object) throw Error("Pending video destination changed");
+        return {...current,submitted:true};
+      }
+    }
     await reconcileLibraryView({ contentRoot, viewRoot, entries, assertActive: guard.check });
     return current;
   });
@@ -213,12 +222,12 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
   guard.current();
   if (request.movie) {
     const library: MovieLibrary = clients.movie ?? new PlexMovieLibrary(config);
-    await library.scan([serverPath]);
+    if (!("submitted" in current)) await library.scan([serverPath]);
     guard.current();
     if (!await library.verify(request.movie, [serverPath])) return null;
   } else {
     const library = clients.tv ?? new PlexTvLibrary(config);
-    await library.scan();
+    if (!("submitted" in current)) await library.scan();
     guard.current();
     if (!await library.verify(request.tv!, [{ serverPath, episodes: current.episodes }])) return null;
   }
@@ -261,6 +270,22 @@ export function videoDestination(db:Database,config:AppSettings,media:"movies"|"
       if (!verified) throw Error("Plex no longer verifies the selected version");
     },
   };
+}
+
+export function assertStagedVideo(db:Database, request:LibraryRequest, settings:AppSettings,
+  {version,files,proof}:{version:Version;files:File[];proof:{id:number;object:string;link:string;serverPath:string}},
+  entry:ReturnType<typeof videoView>[number], check:()=>void) {
+  const staged=privateVersion(db,request,version.item);
+  const kind=request.movie ? "movies" : "tv";
+  const {managedRoot,plexViewPath}=settings[kind];
+  const configured=settingsStore(db,check).readSettings()?.[kind];
+  if (!staged || staged.id!==proof.id || staged.file!=="managed:"+objectFor(files[0]!).id ||
+      configured?.managedRoot!==managedRoot || configured.plexViewPath!==plexViewPath ||
+      entry.contentPath!==proof.object || entry.id!==proof.id ||
+      path.join(managedRoot,"views","plex",kind,entry.relativePath)!==proof.link ||
+      path.posix.join(plexViewPath,entry.relativePath)!==proof.serverPath)
+    throw Error("Pending video destination changed");
+  checkObject(files[0]!,proof.object);
 }
 
 export function activateVideo(db: Database, request: LibraryRequest,

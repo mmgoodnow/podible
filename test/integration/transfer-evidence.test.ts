@@ -8,7 +8,9 @@ import { transferAction } from "../fixtures/transfer-action";
 test("a second listing cannot adopt a moved client registration", async () => {
   await using current = await transferAction();
   await using alternative = await transferAction(current);
-  await current.send();
+  const observed = await current.send();
+  expect(observed.result).toMatchObject({kind:"transfer",value:{state:"stopped"}});
+  expect(current.client.resumes).toEqual([]);
   const {snapshot} = current.client.records.get(current.ref.nativeId)!;
   snapshot.location = {...snapshot.location,relativePath:"moved"};
   using add = spyOn(current.client,"ensureAdded");
@@ -19,7 +21,7 @@ test("a second listing cannot adopt a moved client registration", async () => {
   current.lost();
   await expect(current.feed.reply()).rejects.toThrow("identity or destination mismatch");
   expect(current.feed.session().state.transfers).toEqual([]);
-  expect(current.client.resumes).toEqual([current.ref.nativeId]);
+  expect(current.client.resumes).toEqual([]);
   expect(add).not.toHaveBeenCalled();
 });
 

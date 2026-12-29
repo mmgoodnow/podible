@@ -22,7 +22,7 @@ export async function retirementSweep({ db, repo }: { db: Database; repo: TestSt
   }, jobId);
 }
 
-export async function reconcileWithdrawal(repo: TestStores, media: "movies" | "tv", clientId: string) {
+export async function reconcileWithdrawal(repo: TestStores, media: "movies" | "tv", clientId: string, expectScan = true) {
   const type = media === "movies" ? "movie_reconcile" : "tv_reconcile";
   const queued = repo.jobs.listJobsByType(type).filter(job => job.status === "queued");
   expect(queued).toHaveLength(1);
@@ -31,11 +31,11 @@ export async function reconcileWithdrawal(repo: TestStores, media: "movies" | "t
   if (media === "movies") {
     const movie = createFixtureMovieServices(repo.settings.ensureSettings().movies.managedRoot, clientId);
     await tickJob({ ...host, movieServices: movie.services }, job.id);
-    expect(movie.stats.scans).toBe(1);
+    expect(movie.stats.scans).toBe(expectScan ? 1 : 0);
   } else {
     const tv = createFixtureTvServices(repo.settings.ensureSettings().tv.managedRoot, clientId);
     await tickJob({ ...host, tvServices: tv.services }, job.id);
-    expect(tv.stats.scans).toBe(1);
+    expect(tv.stats.scans).toBe(expectScan ? 1 : 0);
   }
   expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
 }

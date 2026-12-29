@@ -142,6 +142,11 @@ test("a stale lease cannot resume a transfer after the client accepts it", async
   expect(f.client.resumes).toEqual([]);
   f.host.check = () => {};
   f.lost();
+  const authorized = await f.feed.reply();
+  const [registered] = f.feed.session().state.transfers;
+  expect(registered).toMatchObject({authority:"managed",state:"stopped"});
+  expect(authorized.effects.map(e=>e.action)).toEqual([{kind:"resume-transfer",transfer:registered!.id}]);
+  expect(f.client.resumes).toEqual([]);
   await f.feed.reply();
   expect(f.client.adds).toEqual([f.ref.nativeId]);
   expect(f.client.resumes).toEqual([f.ref.nativeId]);
@@ -222,9 +227,16 @@ test.each(["add","lost reply","poll","recheck"])("a blocked read-only %s never s
       return execute({kind:"reconcile",original:intent.id,placement:action.placement},session,f.host);
     }
     const first = await send();
-    if (phase !== "poll") return first;
+    if (phase === "add") return first;
     if (first.result.kind !== "transfer") throw Error("Expected a recorded transfer");
     session.state.transfers = [first.result.value];
+    if (phase === "recheck") {
+      expect(checked).toBe(false);
+      expect(first.result.value.state).toBe("stopped");
+      const resumed = await execute({kind:"resume-transfer",transfer:first.result.value.id},session,f.host);
+      expect(checked).toBe(true);
+      return resumed;
+    }
     blocked = true;
     return execute({kind:"observe-transfer",transfer:first.result.value.id},session,f.host);
   }

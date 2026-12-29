@@ -157,6 +157,29 @@ test("an unknown add survives restart and reconciles once before poll, verificat
   expect(notified.intents.filter(i => i.action.kind === "add")).toHaveLength(1);
 });
 
+test("a reconciled registration needs a current grant before starting", () => {
+  const added=reply(declared(),files("declared"),"add");
+  const pending=reply(added,{kind:"unknown",reason:"uncertain-effect"},"reconcile");
+  const receipt={intent:pending.intents.at(-1)!.id,at,
+    result:{kind:"transfer",value:{...receiving,state:"stopped"}}} as const;
+  const demands=[...pending.demands,{...pending.demands[0]!,actor:"second",id:"new"}];
+  const registration={catalog:"c",demands};
+  const accepted=next(pending,{kind:"receipt",receipt,registration},"resume-transfer");
+  expect(accepted.demands).toEqual(demands);
+  expect(accepted.transfers).toEqual([receipt.result.value]);
+  expect(accepted.intents.at(-1)?.action).toEqual({kind:"resume-transfer",transfer:receiving.id});
+  for (const changed of [
+    {...registration,catalog:"other"},
+    {...registration,demands:demands.slice(1,2)},
+    {...registration,demands:demands.map(d=>({...d,generation:2}))},
+    {...registration,demands:demands.map(d=>({...d,pin:{kind:"release" as const,id:"B"}}))},
+  ]) {
+    const held=next(pending,{kind:"receipt",receipt,registration:changed});
+    expect(held.transfers).toEqual([receipt.result.value]);
+    expect(held.intents).toEqual(pending.intents);
+  }
+});
+
 test("a stale decision cannot be applied against different authority", () => {
   const s = initial();
   const decision = step(s, { id: "event", at, event: { kind: "requested", demand: s.demands[0] } });

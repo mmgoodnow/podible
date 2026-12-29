@@ -65,7 +65,9 @@ function journal(ioBoundary = boundary) {
   async function reply(time=at) {
     const current = session(), intent = current.last!.effects[0]!;
     const { result, facts, metainfo } = await execute(intent.action,current,ioBoundary);
-    append({kind:"receipt",receipt:{intent:intent.id,at:time,result}},facts,metainfo,time);
+    const registration = (intent.action.kind==="add" || intent.action.kind==="reconcile") && result.kind==="transfer"
+      ? {catalog:setup.catalog.revision,demands:setup.demands} : undefined;
+    append({kind:"receipt",receipt:{intent:intent.id,at:time,result},registration},facts,metainfo,time);
     return decide();
   }
   return { session, append, observe, decide, reply, entries };

@@ -16,6 +16,8 @@ The worker and sampling timer both use the shared scheduler and `executeOperatio
 
 Revision 62 converts revision 61 in one transaction. Startup validates old execution links, receipt numbers and foreign keys. Unfinished work without a safe translation aborts the upgrade. A pristine manual import can continue when its selection, ownership and local file proof agree. Restore the untouched backup to run the earlier worker.
 
+After an interrupted add, the worker checks the original client, torrent and destination and records what it finds. Starting a stopped transfer requires a separate engine decision using the current requests, selection and limits. A verified publication interrupted before activation can restore a missing link from its recorded files through the same repair path as an active publication. A conflicting file blocks activation and stays untouched.
+
 Current owners are relative to `src/worker` unless qualified. Owner names identify the modules to examine, including callers of the shared stores.
 
 | Kind | Registered names | Current owner | Destination and obligation |

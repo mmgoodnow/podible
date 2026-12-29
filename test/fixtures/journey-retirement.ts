@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
-import { join } from "node:path";
+import { statSync } from "node:fs";
+import { join, relative } from "node:path";
 import { transmissionRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
@@ -43,7 +44,12 @@ export async function maintenanceJourney(f:Awaited<ReturnType<typeof fixture>>, 
     expect(row.complete).toBe(true);
     expect(row.location.rootId).toBe(media);
     state.reads.push(state.seconds);
+    const files=(await client.files(ref)).map(f=>{
+      const length=statSync(f.path).size;
+      return {name:relative(join(downloadRoot,row.location.relativePath),f.path),length,bytesCompleted:length};
+    });
     return success({torrents:[{
+      files,fileStats:files.map(()=>({wanted:!row.seedOnly})),
       id:71,hashString:row.ref.nativeId,downloadDir:join(downloadRoot,row.location.relativePath),
       labels:row.seedOnly ? [label,"Podible Seed Only"] : [label],
       status:{inactive:0,checking:2,downloading:4,seeding:6}[row.state],error:row.integrityError ? 3 : 0,
