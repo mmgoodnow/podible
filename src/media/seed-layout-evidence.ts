@@ -1,7 +1,7 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
 import type { StorageRoots } from "./managed-roots";
 import path from "node:path";
-import { constants, promises as fs } from "node:fs";
+import { constants, promises as fs, lstatSync, realpathSync, symlinkSync } from "node:fs";
 import { z } from "zod";
 import { formatJobs } from "@podible/application/formats";
 import { managedRoots } from "./managed-roots";
@@ -39,7 +39,7 @@ export async function readLayoutReceipt(generation: string) {
 export async function validateSeedLayout(ctx: Lease & {
   repo: { crossSeed: Pick<CrossSeedRepo, "receipt"> };
   getSettings(): StorageRoots;
-}, registration: OptimisticRegistration) {
+}, registration: OptimisticRegistration, missing?: MissingLink[]) {
   const receipt = ctx.repo.crossSeed.receipt(registration.operationId)!;
   const settings = ctx.getSettings(), scope = receipt.command.scope;
   const expectedRoot = formatJobs[scope.media].rootId;
@@ -48,7 +48,7 @@ export async function validateSeedLayout(ctx: Lease & {
   if (profile.layout === "objects" && managed !== path.resolve(configured))
     throw new Error("Reuse storage root traverses a symlink");
   const { downloadRoot: downloads } = managedPaths(expectedRoot, managed);
-  return verifySeedLayout(ctx,registration,expectedRoot,downloads);
+  return verifySeedLayout(ctx,registration,expectedRoot,downloads,missing);
 }
 
 export function assertSeedMembers(downloads:string, registration:Pick<OptimisticRegistration,"location"|"plan">,
@@ -61,8 +61,9 @@ export function assertSeedMembers(downloads:string, registration:Pick<Optimistic
     throw Error("Reuse requires the exact active files");
 }
 
+export type MissingLink={leaf:string;restore():void};
 export async function verifySeedLayout(ctx: Lease, registration:Pick<OptimisticRegistration,"ref"|"location"|"planId"|"plan">,
-  expectedRoot:string, downloads:string) {
+  expectedRoot:string, downloads:string, missing?:MissingLink[]) {
   if (registration.location.rootId !== expectedRoot || path.isAbsolute(registration.location.relativePath) ||
     registration.location.relativePath.split(/[\\/]/).some(part => !part || part === "." || part === ".."))
     throw new Error("Optimistic registry location is not bounded");
@@ -89,8 +90,27 @@ export async function verifySeedLayout(ctx: Lease, registration:Pick<OptimisticR
     const leaf = path.resolve(data, file.candidatePath);
     if (!leaf.startsWith(data + path.sep) || await fs.realpath(path.dirname(leaf)) !== path.dirname(leaf))
       throw new Error("Optimistic member left its captured source");
-    const recorded = layout.files[index], output = await fs.lstat(leaf, { bigint: true });
+    const recorded = layout.files[index];
     if (recorded.path !== file.candidatePath) throw new Error("Optimistic member receipt changed");
+    const output = lstatSync(leaf, { bigint:true, throwIfNoEntry:false });
+    if (!output) {
+      if (!missing || recorded.kind!=="symlink" || capabilities.symlinkMode==="never")
+        throw Error("Missing seed member");
+      const parent=path.dirname(leaf);
+      const before=lstatSync(parent,{bigint:true});
+      missing.push({leaf,restore() {
+        assertActive(ctx);
+        const source=lstatSync(current.path,{bigint:true});
+        const dir=lstatSync(parent,{bigint:true});
+        if (realpathSync(parent)!==parent || dir.dev!==before.dev || dir.ino!==before.ino ||
+            !source.isFile() || source.nlink!==1n || (source.mode&0o222n)!==0n || realpathSync(current.path)!==current.path ||
+            String(source.dev)!==current.identity.device || String(source.ino)!==current.identity.inode ||
+            String(source.mtimeNs)!==current.identity.mtimeNs || String(source.ctimeNs)!==current.identity.ctimeNs ||
+            source.size!==BigInt(current.size)) throw Error("Seed repair source or destination changed");
+        symlinkSync(current.path,leaf);
+      }});
+      continue;
+    }
     if (recorded.kind === "symlink") {
       if (capabilities.symlinkMode === "never" || !output.isSymbolicLink() || await fs.readlink(leaf) !== file.source.path)
         throw new Error("Optimistic member left its captured source");

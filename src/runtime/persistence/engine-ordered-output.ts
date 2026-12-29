@@ -9,8 +9,8 @@ import { attemptScope, LifecycleStore, VersionStore } from "@podible/lifecycle/s
 import { adoptBookContent } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
 import { sealTransfers } from "./engine-sources";
-import { queueNotice, registerTransfer, resolveMembers, type LibraryTarget } from "./engine-library";
-import { previousExtents, reservationAudience, reservations, retainedMedia } from "./engine-request";
+import { lostSources, queueNotice, registerTransfer, resolveMembers, type LibraryTarget } from "./engine-library";
+import { fileIdentity, previousExtents, reservationAudience, reservations, retainedMedia } from "./engine-request";
 import { playbackRecord } from "../../db/lifecycle/playback-record";
 
 // The existing items transport grants a catalog work, never a destination
@@ -92,6 +92,7 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
   };
   const media = {
     ...initial,
+    lostSources:(transfer:Transfer)=>lostSources(db,acquisitionId,transfer),
     register(transfer: Transfer, listing: Listing, nativeId: string) {
       registerTransfer(db,target,transfer,listing,nativeId,guard);
     },
@@ -100,7 +101,8 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
       const outputs = [];
       for (const file of selected) {
         check();
-        const path = await adoptBookContent(settings.libraryRoot,file.pathRef,fingerprint([file.id,file.revision]));
+        const path = await adoptBookContent(settings.libraryRoot,file.pathRef,fingerprint([file.id,file.revision]),
+          () => { check(); fileIdentity(file); });
         const duration = getDurationSeconds(path,lstatSync(path).mtimeMs);
         if (!duration || duration <= 0) throw Error("Unreadable ordered audio");
         outputs.push({ path, identity: outputIdentity(path,file) });

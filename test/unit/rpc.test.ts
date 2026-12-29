@@ -11,7 +11,7 @@ import { model } from "../fixtures/model";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { storedBookTorrent } from "../fixtures/book-transfer";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
-import { mkdir, mkdtempDisposable, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtempDisposable, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -1552,7 +1552,9 @@ describe("json-rpc handler", () => {
     const repo = testStores(db);
     repo.settings.updateSettings(defaultSettings({libraryRoot:path.join(root.path,"library")}));
     const book = repo.catalog.createBook({title:"Volumes",author:"Reader"});
-    const files = ["z.m4b","a.m4b"].map(name=>path.join(root.path,name));
+    const folder=path.join(root.path,"library");
+    await mkdir(folder);
+    const files = ["z.m4b","a.m4b"].map(name=>path.join(folder,name));
     for (const file of files) await writeFile(file,"fixture");
     const {jobId,release} = (await callRpc(repo,{jsonrpc:"2.0",id:1,method:"import.manual",
       params:{bookId:book.id,mediaType:"audio",path:root.path,selectedPaths:files}})).result;
@@ -1581,6 +1583,34 @@ describe("json-rpc handler", () => {
     expect(resumed.assets.editions(book.id).audio?.manifestation.id).toBe(asset.manifestation_id!);
   });
 
+  test("a manual selection outside the library needs a real reflink and leaves the original untouched", async () => {
+    await using dir=await mkdtempDisposable(path.join(os.tmpdir(),"external-file-"));
+    using db=new Database(":memory:");
+    initializeApplication(db);
+    const repo=testStores(db);
+    repo.settings.updateSettings(defaultSettings({libraryRoot:path.join(dir.path,"library")}));
+    const book=repo.catalog.createBook({title:"External",author:"Fixture"});
+    const file=path.join(dir.path,"outside.pdf");
+    await writeFile(file,"%PDF-fixture");
+    const before=await lstat(file);
+    const {jobId}=(await callRpc(repo,{jsonrpc:"2.0",id:1,method:"import.manual",
+      params:{bookId:book.id,mediaType:"ebook",path:file}})).result;
+    try {
+      await operationDispatcher({db,getSettings:()=>repo.settings.ensureSettings(),onLog(){}})();
+      expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
+      const asset=repo.assets.listAssetsByBook(book.id)[0]!;
+      const saved=repo.assets.getAssetFiles(asset.id)[0]!.path;
+      expect((await lstat(saved)).ino).not.toBe(before.ino);
+      expect(await Bun.file(saved).text()).toBe("%PDF-fixture");
+    } catch (error) {
+      expect(String(error)).toContain("External import requires reflink support");
+      expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
+      expect(repo.jobs.getJobStatus(jobId)).not.toBe("succeeded");
+    }
+    expect(await lstat(file)).toMatchObject({ino:before.ino,mode:before.mode,nlink:1});
+    expect(await Bun.file(file).text()).toBe("%PDF-fixture");
+  });
+
   test("import.manual queues folder repair without rejecting a committed import", async () => {
     using db = new Database(":memory:");
     initializeApplication(db);
@@ -1590,7 +1620,7 @@ describe("json-rpc handler", () => {
       const libraryRoot = path.join(root, "library");
       await mkdir(libraryRoot);
       await writeFile(path.join(libraryRoot, "Author"), "do not replace");
-      const source = path.join(root, "fixture.pdf");
+      const source = path.join(libraryRoot, "fixture.pdf");
       await writeFile(source, "%PDF-1.4\nfixture");
       repo.settings.updateSettings(defaultSettings({ libraryRoot, auth: { mode: "plex" } }));
       const book = repo.catalog.createBook({ title: "Fixture", author: "Author" });
@@ -1618,8 +1648,8 @@ describe("json-rpc handler", () => {
     const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-import-"));
-    const sourceDir = path.join(root, "source");
     const libraryRoot = path.join(root, "library");
+    const sourceDir = path.join(libraryRoot, "incoming");
     await mkdir(sourceDir, { recursive: true });
     await mkdir(libraryRoot, { recursive: true });
     const sourceFile = path.join(sourceDir, "twilight.epub");
@@ -1697,8 +1727,8 @@ describe("json-rpc handler", () => {
     const repo = testStores(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-select-"));
-    const sourceDir = path.join(root, "source");
     const libraryRoot = path.join(root, "library");
+    const sourceDir = path.join(libraryRoot, "incoming");
     await mkdir(sourceDir, { recursive: true });
     await mkdir(libraryRoot, { recursive: true });
 

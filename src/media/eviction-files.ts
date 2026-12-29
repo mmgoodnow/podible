@@ -1,5 +1,6 @@
 import { finalizationPath } from "./storage-paths";
-import { linkSync, lstatSync, realpathSync, renameSync, unlinkSync, type BigIntStats } from "node:fs";
+import { managedReceiptPath, refreshManagedReceipt, renameNoReplace } from "./managed-object";
+import { lstatSync, realpathSync, renameSync, unlinkSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { EvictionStorage } from "@podible/engine/eviction";
 import { inspectRetentionFile, matchesRetentionFile, verifiedAllocation, type ext4ReclaimableAllocation } from "./retention-filesystem";
@@ -12,7 +13,7 @@ import { randomUUID } from "node:crypto";
 type Digest = (path: string) => Promise<string>;
 
 // Called only inside the restore transaction after assertRestored has
-// rechecked the digest-proven inode. Link/unlink changes ctime, not content.
+// rechecked the digest-proven inode. Renaming changes ctime, not content.
 export function refreshFinalization(root:string,owner:string,file:File) {
   const canonical = path.join(root,file.relativePath);
   const name = finalizationPath(canonical);
@@ -56,7 +57,7 @@ export async function originalProof(root: string, file: File, digest: Digest) {
   return sha256;
 }
 
-function assertCurrent(name: string, file: File, ctime: bigint, links: 1n | 2n) {
+function assertCurrent(name: string, file: File, ctime: bigint, links: 1n) {
   const current = lstatSync(name, { bigint: true });
   if (realpathSync(name) !== name || !matchesRetentionFile(current, file, true, links) || current.ctimeNs !== ctime)
     throw new Error("Retention object changed at mutation fence");
@@ -74,7 +75,7 @@ export function evictionFiles(options: Options) {
   const staging = path.join(root, directory);
   const staged = (file: File) => ({ relativePath: directory + "/" + options.id + "-" + file.id + path.extname(file.relativePath) });
   const owned = () => assertStagingOwner(staging, contentId);
-  const prove = async (entry: Found, file: File, links: 1n | 2n) => {
+  const prove = async (entry: Found, file: File, links: 1n) => {
     if (!matchesRetentionFile(entry.stat, file, true, links) || await digest(entry.path) !== proofs.get(file.id))
       throw new Error("Retention object differs from durable proof");
     assertCurrent(entry.path, file, entry.stat.ctimeNs, links);
@@ -135,28 +136,17 @@ export function evictionFiles(options: Options) {
       if (moved) {
         owned();
         const name = path.join(root, file.relativePath);
-        // link is exclusive. If interrupted between link and unlink, both
-        // names must still refer to exactly the planned two-link inode.
-        if (!canonical) {
-          await prove(moved, file, 1n);
-          options.restoreFence(revision,() => {
-            owned();
-            if (realpathSync(path.dirname(name)) !== path.dirname(name)) throw new Error("Recovery directory changed");
-            assertCurrent(moved.path, file, moved.stat.ctimeNs, 1n);
-            linkSync(moved.path, name);
-          });
-          await syncDirectory(path.dirname(name));
-          await afterCheckpoint?.("file-restored-linked");
-        }
-        const latest = await inspectRetentionFile(root, staged(file));
-        if (!latest) throw new Error("Staged object lost during restoration");
-        await prove(latest, file, 2n);
+        if (canonical) throw Error("Recovery destination occupied");
+        await prove(moved, file, 1n);
+        await afterCheckpoint?.("file-restore-ready");
         options.restoreFence(revision,() => {
           owned();
-          assertCurrent(name, file, latest.stat.ctimeNs, 2n);
-          assertCurrent(latest.path, file, latest.stat.ctimeNs, 2n);
-          unlinkSync(latest.path);
+          if (realpathSync(path.dirname(name)) !== path.dirname(name)) throw Error("Recovery directory changed");
+          assertCurrent(moved.path, file, moved.stat.ctimeNs, 1n);
+          renameNoReplace(moved.path, name);
         });
+        await syncDirectory(path.dirname(name));
+        await afterCheckpoint?.("file-restored");
         await syncDirectory(staging);
         canonical = await inspectRetentionFile(root, file);
         if (!canonical) throw new Error("Lost restored canonical object");
@@ -195,6 +185,9 @@ export function evictionFiles(options: Options) {
         if (ctime === null) absent(name);
         else {
           assertCurrent(name, file, ctime, 1n);
+          const receipt = recoveryJson(managedReceiptPath(name));
+          if (receipt && typeof receipt==="object" && "contentOwner" in receipt)
+            refreshManagedReceipt(root,contentId,name,file);
           present.add(name);
         }
       }

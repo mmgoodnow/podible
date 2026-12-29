@@ -5,7 +5,7 @@ import { reconcileBookView, type BookStorageRepo } from "../library/book-storage
 
 type Reconcile = { libraryRoot: string; active(): void } & (
   | { view: BookStorageRepo }
-  | { storage: StorageAdoption; downloadedWithoutAssets(): { enqueueIfEligible(): void }[] }
+  | { observeFiles?():Promise<void>; storage: StorageAdoption; downloadedWithoutAssets(): { enqueueIfEligible(): void }[] }
 );
 
 export async function processReconcileJob(ctx: Reconcile, _input: undefined): Promise<"done"> {
@@ -14,6 +14,7 @@ export async function processReconcileJob(ctx: Reconcile, _input: undefined): Pr
     await reconcileBookView(ctx.view, ctx.libraryRoot, ctx.active);
     return "done";
   }
+  await ctx.observeFiles?.();
   const storage = await reconcileBookStorage(ctx.storage, ctx.libraryRoot, ctx.active);
   ctx.active();
   if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);

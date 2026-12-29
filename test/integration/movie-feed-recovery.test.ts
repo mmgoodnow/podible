@@ -20,7 +20,7 @@ test("an actual failed RSS download can trigger bounded recovery search, never a
   await app.run();
   expect(app.count("accepted")).toBe(1);
   expect(app.count("search")).toBe(1);
-  await app.present([stalled,{...stalled,incomplete:false,visible:true,path:"replacement.mkv"}]);
+  await app.present([stalled,{...stalled,incomplete:false,visible:true,path:title+" replacement.mkv"}]);
   await worker(f.root,"finish",Date.now()+86_400_000);
   await worker(f.root,"finish",Date.now()+86_401_000);
   expect(app.count("search")).toBe(2);

@@ -31,6 +31,31 @@ export function decide(db: Database, state: Facts, input: Input,
   return decision;
 }
 
+// The preview, an operator replay and a background observation use the
+// same reducer. Database changes are projected inside the caller's writer.
+// A local view repair is an external effect, with a receipt like any other.
+export function publicationDecision(event: Extract<Event,{kind:"view-observed"}>,
+  commit?: {db: Database; id: string; repair(): void}) {
+  const state = emptySlice([{scope:"publication",id:event.target,revision:event.revision}]);
+  const input = {event,id:commit?.id ?? "preview",at:new Date().toISOString()};
+  const origin = {target:"recovery:"+event.target};
+  const decision = commit ? decide(commit.db,state,input,undefined,origin) : evaluate(state,input).decision;
+  const recovery = decision.changes.find(c=>c.kind==="recover-items");
+  if (recovery) return {action:"queue-acquisition" as const,recovery};
+  if (decision.effects.length) {
+    if (commit) runEffect(decision, action => {
+      if (action.kind!=="repair-view" || action.target!==event.target || action.revision!==event.revision)
+        throw Error("Invalid repair authority");
+      commit.repair();
+      return {result:{kind:"view-repaired",target:event.target,revision:event.revision} as const};
+    }, receipt => decide(commit.db,apply(state,decision),{
+      id:receipt.receipt.intent+":receipt",at:receipt.receipt.at,event:receipt,
+    },undefined,origin));
+    return {action:"repair-view" as const};
+  }
+  return {action:decision.reasons.some(r=>r.reason==="duplicate") ? "none" as const : "blocked" as const};
+}
+
 // Read-only eligibility checks and pressure previews must not grow the
 // journal. Reserve the exact removal through decide in the writer transaction.
 function collection(graph: OwnershipGraph, candidates: readonly ResourceRef[], at: string,

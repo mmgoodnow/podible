@@ -1,23 +1,29 @@
+import { controlTransfer } from "../../media/transfer-controls";
+import { withRegistrationLock } from "../../media/torrent-use";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, realpath, statfs } from "node:fs/promises";
 import path from "node:path";
-import { assertReadable } from "@podible/engine/observation";
+import { OperationDeferred } from "@podible/operations/store";
 import type { Action, Admission, BatchIndex, Event, File, Publication, Receipt, Transfer, Version } from "@podible/engine/values/engine";
 import type { Discovery as Origin, FileEntry, Listing, Terms } from "@podible/engine/values/evidence";
-import { providerRead, type Providers, type SearchHold } from "./providers";
-import { assertPrivateLayout, prefillBoundFiles, verifiedSources, verifySeed } from "./isolated-seed";
+import { providerRead, type SearchHold } from "./providers";
+import { lstatSync, realpathSync, readlinkSync, unlinkSync } from "node:fs";
+import { prefillFromPeer, restorePeer, type PeerBoundary } from "./transfer-peer";
+import { readManagedObject, resolveManagedSource } from "../../media/managed-object";
+import { assertLinkedLayout, linkBoundFiles, verifiedSources, verifySeed } from "./isolated-seed";
 import type { Registration } from "@podible/engine/values/family";
 import { some, type Discovery, type FeedOffer, type Session, type Setup } from "./session";
 import type { ReleaseOffer } from "../../media/release-offer";
 import { fetchRetainedMetainfo, readRelease, retainedRelease } from "../../media/release-retrieval";
 import { feedOrigin, listing as describeListing } from "../../media/lifecycle-listings";
 import { AdvertisedHashMismatch, inspectMetainfo } from "../../media/metainfo";
-import { TorrentNotFoundError, type TorrentClient, type TorrentRef } from "../../media/torrent-client";
+import { TorrentNotFoundError, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "../../media/torrent-client";
 import { downloadDirectory } from "../../media/storage-paths";
 
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
-type Boundary = {
+type Boundary = PeerBoundary & {
+  online?():Promise<boolean>;
   selected?: readonly ReleaseOffer[];
   withdrawn?: boolean;
   readers?: readonly Registration[];
@@ -25,8 +31,8 @@ type Boundary = {
   searchHold?: SearchHold;
   restored?: boolean;
   currentFeed?(id: number): FeedOffer;
-  io:Providers; minimumFree:number; check():void;
-  blocked(key:string,hash:string|null):boolean;
+  minimumFree:number;
+  lostSources?(transfer:Transfer):readonly {id:string;path:string;size:number}[];
   readProperties?(file:File):Promise<Terms>;
   publish(version:Version, files:readonly File[], destination:string, versions:readonly Version[],recovering?:boolean):Promise<Publication>;
 };
@@ -89,7 +95,7 @@ async function observeListings(rows: readonly { offer:ReleaseOffer; origin:Origi
   const devices=[await measure(boundary)];
   const device=io.root;
   const admissions:Admission[] = listings.map(({id,revision})=>({
-    release:id,revision,approval:boundary.blocked(id,requireValue(context.get(id)).infoHash)?"denied":"granted",
+    release:id,revision,...(context.get(id)?.infoHash && {identity:context.get(id)!.infoHash!}),approval:boundary.blocked(id,requireValue(context.get(id)).infoHash)?"denied":"granted",
     placement:{client:io.client.id,root:io.root,device,target:"release-"+digest(id)},
   }));
   const facts:Discovery={offers:[...offers.values()],listings,admissions,devices};
@@ -124,6 +130,39 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
   const descriptor = (id:string) => inspectMetainfo(requireValue(descriptors.get(id)),offer(id).infoHash);
   const entries = (id:string):FileEntry[] => descriptor(id).files.map(({path, size},index)=>
     ({index, path, bytes:size, tracks:[], properties:[]}));
+  // Every member must be absent under the original canonical directory.
+  // Never grant downloads through a view, or into a partially shared pack.
+  const loss = (transfer:Transfer) => {
+    const root=io.contentRoot;
+    if (!root || transfer.bindings.length || !boundary.lostSources) return;
+    const missing=boundary.lostSources(transfer);
+    if (!missing.length || missing.length>256) return;
+    const directory=downloadDirectory({downloadRoot:io.root,rootId:io.rootId},
+      {rootId:io.rootId,relativePath:transfer.placement.target});
+    if (transfer.placement.root!==io.root || realpathSync(directory)!==directory) return;
+    const proofs=missing.map(file=>{
+      const object=path.resolve(root,file.path);
+      if (!object.startsWith(root+path.sep)) throw Error("Unknown lost content root");
+      const receipt=readManagedObject(root,object,{sizeBytes:file.size});
+      return {object,receipt};
+    });
+    const links:string[]=[];
+    const members=entries(transfer.release);
+    for (const {path:name,bytes} of members) {
+      const source=path.resolve(directory,name);
+      if (!source.startsWith(directory+path.sep) || realpathSync(path.dirname(source))!==path.dirname(source)) return;
+      const proof=proofs.find(p=>p.receipt?.source===source && p.receipt.presence==="missing" &&
+        p.receipt.kind==="projection" && p.receipt.sizeBytes===bytes);
+      if (!proof) return;
+      if (lstatSync(source+".part",{throwIfNoEntry:false})) return;
+      const found=lstatSync(source,{throwIfNoEntry:false});
+      if (found) {
+        if (!found.isSymbolicLink() || path.resolve(path.dirname(source),readlinkSync(source))!==proof.object) return;
+        links.push(source);
+      }
+    }
+    return {links,revision:digest([transfer.id,proofs,members])};
+  };
   switch(action.kind) {
     case "measure": {
       if (action.device!==io.root) throw Error("Changed storage device");
@@ -131,8 +170,16 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     }
     case "search": {
       const query = requireValue(catalog.searches.find(q=>q.id===action.query));
-      const offers = await providerRead(check, () => io.search(query.text), boundary.searchHold?.(session.turn));
       const search = {endpoint:action.endpoint,query:query.id,items:action.items};
+      let offers;
+      try { offers = await providerRead(check, () => io.search(query.text), boundary.searchHold?.(session.turn)); }
+      catch (error) {
+        if (!(error instanceof OperationDeferred) || !state.attempts.some(a=>a.phase==="receiving" && a.reason==="no-progress"))
+          throw error;
+        // An indexer cooldown cannot suspend polling of a live transfer.
+        return {result:{kind:"discovery",search:{...search,status:"unavailable",
+          retryAt:new Date((state.transfers.find(t=>t.progress)?.progress?.now ?? Date.now())+error.delayMs).toISOString()},batches:[]},facts:{offers:[],listings:[],admissions:[],devices:[]}};
+      }
       if (!offers.length) return {result:{kind:"discovery",search:{...search,status:"empty"},batches:[]},
         facts:{offers:[],listings:[],admissions:[],devices:[]}};
       const rows=offers.map(offer=>({offer,origin:{via:"search" as const,endpoint:offer.provider,
@@ -195,12 +242,17 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         }}};
       }
     }
+    case "restore-transfer": {
+      const value=await restorePeer(session,boundary,action);
+      return {result:value?{kind:"transfer",value}:{kind:"invalid",reason:"reuse-mismatch"}};
+    }
     case "add":
     case "reconcile":
+    case "seal-transfer":
     case "resume-transfer":
     case "observe-transfer": {
       const original = action.kind==="reconcile" ? state.intents.find(i=>i.id===action.original)?.action : action;
-      const selected = action.kind==="observe-transfer" || action.kind==="resume-transfer" ? state.transfers.find(t=>t.id===action.transfer) : original;
+      const selected = action.kind==="seal-transfer" || action.kind==="observe-transfer" || action.kind==="resume-transfer" ? state.transfers.find(t=>t.id===action.transfer) : original;
       if (!selected || !("placement" in selected) || !("release" in selected)) throw Error("Unbound add");
       const {placement,release}=selected;
       if (placement.client!==io.client.id || placement.root!==io.root) throw Error("Client or destination changed");
@@ -212,25 +264,49 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       let denied=admission.approval==="denied";
       const blocked=()=>denied ||= boundary.blocked(release,meta.infoHash) ||
         (action.kind==="resume-transfer" && meta.size>(boundary.maximumBytes?.() ?? Infinity));
-      const seedOnly = "protection" in selected ? selected.protection === "read-only" :
-        "access" in selected && typeof selected.access==="object" && selected.access.kind === "read-only";
+      const existing = "protection" in selected ? selected.bindings :
+        "access" in selected && typeof selected.access==="object" && selected.access.kind === "read-only" ? selected.access.existing : [];
+      const seedOnly = existing.length>0;
+      const verifyLinks=async()=>{
+        const sources=requireValue(await verifiedSources(requireValue(io.contentRoot),meta.files,requireValue(descriptors.get(release)),
+          meta.infoHash,existing,state.files,check,false) ?? undefined);
+        await assertLinkedLayout(directory,meta.files,sources);
+      };
       const conflict = {result:{kind:"invalid",reason:"conflict"}} as const;
       if (original?.kind==="add" && original.expected.revision!==meta.infoHash) throw Error("Unverified transfer");
       if (action.kind==="resume-transfer" && (!("authority" in selected) || selected.authority!=="managed" ||
           selected.state!=="stopped" || selected.protection==="unverified" || selected.id!=="torrent:"+ref.clientId+":"+ref.nativeId))
         throw Error("Unverified transfer start");
+      // A prior managed publication can prove ownership of an existing
+      // registration. Matching a client hash or a directory alone cannot.
+      const lostRegistration=(row:TorrentSnapshot)=>{
+        if (existing.length || !row.registrationDigest || row.sizeBytes!==meta.size ||
+            row.ref.clientId!==ref.clientId || row.ref.nativeId!==ref.nativeId ||
+            row.location.rootId!==location.rootId || row.location.relativePath!==location.relativePath) return;
+        const prior:Transfer={id:"torrent:"+ref.clientId+":"+ref.nativeId,release,placement,
+          identity:meta.infoHash,registration:row.registrationDigest,authority:"managed",bindings:[],
+          protection:row.seedOnly?"read-only":"isolated-writes",state:"error",
+          members:meta.files.map((_,index)=>({index,complete:false})),obligation:"unknown",seededSeconds:0};
+        const proof=loss(prior);
+        if (proof) return {...prior,missingLayout:proof.revision};
+      };
+      let prefilled=false;
       if (action.kind==="add") {
         if (blocked() || meta.size>(boundary.maximumBytes?.() ?? Infinity)) throw Error("Release no longer eligible");
-        // A pre-existing registration cannot establish our authority.
         try {
-          await io.client.inspect(ref,meta.files);
+          const prior=await io.client.inspect(ref,meta.files);
+          check();
+          const known=lostRegistration(prior);
+          if (known) return {result:{kind:"transfer",value:known}};
           throw Error("Unexpected existing registration");
         } catch(e) { if (!(e instanceof TorrentNotFoundError)) throw e; }
         check();
         const metainfo=requireValue(descriptors.get(release));
         let sources;
         if (action.access.kind==="read-only") {
-          if (!io.client.resumeSeedOnly || !io.contentRoot) return conflict;
+          if (!action.access.existing.every(b=>state.files.some(f=>f.id===b.file && f.revision===b.revision))) return conflict;
+          if (!io.client.capabilities?.readOnlySeeding || !io.client.resumeSeedOnly || !io.client.recheck || !io.contentRoot)
+            return {result:{kind:"invalid",reason:"reuse-mismatch"}};
           sources=await verifiedSources(io.contentRoot,meta.files,metainfo,meta.infoHash,action.access.existing,state.files,check);
           if (blocked() || meta.size>(boundary.maximumBytes?.() ?? Infinity)) throw Error("Release no longer eligible");
           // This is the only conclusive mismatch before any external mutation.
@@ -240,26 +316,73 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         await mkdir(io.root,{recursive:true});
         if (await realpath(io.root)!==io.root) throw Error("Download root changed");
         await mkdir(directory);
+        if (action.access.kind==="isolated-writes" && action.access.peer)
+          prefilled=await prefillFromPeer(session,boundary,action.access.peer,metainfo,directory);
         if (sources) {
-          await prefillBoundFiles(directory,meta.files,sources,check);
-          await assertPrivateLayout(directory,meta.files);
+          await linkBoundFiles(directory,meta.files,sources,check);
+          await verifyLinks();
         }
         check();
         if (blocked()) throw Error("Release no longer eligible");
         await submitTransfer(io.client,ref,{metainfo,location,...(seedOnly && {seedOnly:true})});
       }
       check();
-      let row;
+      let row:TorrentSnapshot;
       try { row=await io.client.inspect(ref,meta.files); }
       catch (error) {
         if (seedOnly && action.kind==="reconcile" && error instanceof TorrentNotFoundError) return conflict;
         throw error;
       }
+      if (action.kind==="reconcile" && !blocked()) {
+        if (original?.kind==="add" && original.access.kind==="isolated-writes" && original.access.peer)
+          prefilled=meta.files.some(f=>lstatSync(path.join(directory,f.path),{throwIfNoEntry:false})?.isFile());
+        const known=lostRegistration(row);
+        if (known) return {result:{kind:"transfer",value:known}};
+      }
       if (row.ref.clientId!==ref.clientId || row.ref.nativeId!==ref.nativeId ||
           row.location.relativePath!==location.relativePath || row.location.rootId!==location.rootId ||
-          (!seedOnly && (row.integrityError || row.seedOnly)) || (row.sizeBytes!==null && row.sizeBytes!==meta.size))
+          (!seedOnly && row.seedOnly && action.kind!=="seal-transfer") || (row.sizeBytes!==null && row.sizeBytes!==meta.size) ||
+          ("registration" in selected && selected.registration && selected.registration!==row.registrationDigest))
         throw Error("Transfer identity or destination mismatch");
-      assertReadable(row);
+      // A lost add has no committed registration yet. Never adopt
+      // a broken client row as the starting point for recovery.
+      if (action.kind==="reconcile" && original?.kind==="add") {
+        if (row.integrityError) throw Error("Transfer identity or destination mismatch");
+        if (row.errorKind==="storage") throw Error("Transfer storage error");
+      }
+      if (action.kind==="seal-transfer") {
+        if (!("authority" in selected) || selected.authority!=="managed" || !selected.seal || !selected.registration ||
+            !io.client.sealDownload || blocked()) return conflict;
+        const guard=(current:typeof row)=>{
+          check();
+          if (blocked() || current.ref.clientId!==ref.clientId || current.ref.nativeId!==ref.nativeId ||
+              current.registrationDigest!==selected.registration || current.location.rootId!==location.rootId ||
+              current.location.relativePath!==location.relativePath || current.sizeBytes!==meta.size ||
+              current.verifiedBytes!==meta.size || current.uncheckedBytes!==0 || current.integrityError ||
+              current.errorKind==="storage" || current.errorKind==="unknown") throw Error("Unverified completed transfer");
+        };
+        guard(row);
+        if (!row.seedOnly || row.state==="inactive") await controlTransfer(io.client,"sealDownload",ref,guard);
+        row=await io.client.inspect(ref,meta.files);
+        guard(row);
+        if (!row.seedOnly || row.state!=="seeding") throw new OperationDeferred(5000);
+      }
+      if (action.kind==="resume-transfer" && "prefilled" in selected && selected.prefilled && !blocked()) {
+        if (!io.client.recheck || !selected.registration) throw Error("Cannot recheck private clone");
+        const guard=(current:TorrentSnapshot)=>{
+          check();
+          if (blocked() || current.registrationDigest!==selected.registration || current.seedOnly || current.downloadedEver!==0 ||
+              current.ref.clientId!==ref.clientId || current.ref.nativeId!==ref.nativeId ||
+              current.location.rootId!==location.rootId || current.location.relativePath!==location.relativePath)
+            throw Error("Changed clone target");
+        };
+        guard(row);
+        if (row.state==="inactive") {
+          await controlTransfer(io.client,"recheck",ref,guard);
+          row=await io.client.inspect(ref,meta.files);
+          guard(row);
+        }
+      }
       let mismatch=false;
       // Observing an add cannot start a transfer or trigger a piece
       // check. The reducer must see the exact registration first.
@@ -267,18 +390,31 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       if (seedOnly && inquiry) {
         if (!row.seedOnly || row.downloadedEver!==0 || row.sizeBytes!==meta.size || row.state==="downloading")
           throw Error("Unverified seed registration");
-        await assertPrivateLayout(directory,meta.files);
+        await verifyLinks();
       }
       if (seedOnly && !inquiry && !boundary.withdrawn) {
-        await assertPrivateLayout(directory,meta.files);
+        await verifyLinks();
         const seed=await verifySeed(io.client,row,meta.size,meta.files,action.kind!=="observe-transfer",check,blocked);
         check();
         if (!seed) return conflict;
         if (seed==="piece-mismatch") mismatch=true;
         else row=seed;
-      } else if (!boundary.withdrawn && !row.complete && row.state==="inactive" && action.kind==="resume-transfer") {
+      } else if (!boundary.withdrawn && !row.complete && row.state==="inactive" && action.kind==="resume-transfer" && !row.integrityError && !row.errorKind) {
         check();
-        if (!blocked()) await io.client.resume(ref);
+        const recovery=state.intents.find(i=>i.action.kind==="recheck-transfer" && i.action.transfer===action.transfer)?.action;
+        if (!blocked() && recovery?.kind==="recheck-transfer") {
+          await withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async()=>{
+            const current=await io.client.inspect(ref,meta.files);
+            check();
+            if (!("authority" in selected)) throw Error("Unbound recovery transfer");
+            const fresh=loss(selected);
+            if (!fresh || fresh.revision!==recovery.revision || fresh.links.length || current.seedOnly ||
+                current.state!=="inactive" || current.registrationDigest!==selected.registration || blocked() ||
+                current.location.relativePath!==placement.target || current.location.rootId!==io.rootId)
+              throw Error("Changed recovery destination");
+            await io.client.resume(ref);
+          });
+        } else if (!blocked()) await io.client.resume(ref);
       }
       // A denied add can still have happened. Keep custody and journal the
       // new admission alongside this receipt, including the verified hash.
@@ -286,24 +422,101 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         offers:[{...offer(release),infoHash:meta.infoHash}],listings:[],devices:[],
         admissions:[{...admission,approval:"denied"}],
       }:undefined;
-      const complete=!mismatch && row.complete && row.state==="seeding" && !(inquiry && seedOnly);
-      const stopped=row.state==="inactive" && (denied || (inquiry && (seedOnly || !row.complete)));
+      // A recheck may be acknowledged while the daemon still returns
+      // cached completion. Poll the same grant without dispatching it twice.
+      if (action.kind==="observe-transfer" && "authority" in selected && selected.state==="checking" &&
+          row.complete && state.intents.some(i=>i.action.kind==="recheck-transfer" && i.action.transfer===selected.id) &&
+          loss(selected)) return {result:{kind:"transfer",value:selected}};
+      const storage=row.errorKind==="storage" && !row.integrityError;
+      const seal=!storage && !row.integrityError && !row.seedOnly && io.client.capabilities?.canonicalDownloads &&
+        io.client.sealDownload && row.complete && (row.state==="seeding" || row.state==="inactive");
+      const complete=!storage && !seal && !row.integrityError && !mismatch && row.complete && row.state==="seeding" && !(inquiry && seedOnly);
+      const stopped=row.state==="inactive" && (denied || (inquiry && (seedOnly || !row.complete)) ||
+        (action.kind==="observe-transfer" && "state" in selected && selected.state==="checking" && !row.complete));
       const value:Transfer={ id:"torrent:"+ref.clientId+":"+ref.nativeId, release, placement,
-        authority:"managed",bindings:[],protection:seedOnly?"read-only":"isolated-writes",
-        state:mismatch?"error":stopped?"stopped":complete?"seeding":row.state==="checking"?"checking":"receiving",
+        identity:meta.infoHash, ...(prefilled && {prefilled:true}), ...(row.registrationDigest && {registration:row.registrationDigest}), ...(seal && {seal:true}),
+        authority:"managed",bindings:existing,protection:row.seedOnly?"read-only":"isolated-writes",
+        state:mismatch || row.integrityError || row.errorKind==="unknown" ? "error" : storage?"moving":
+          stopped || seal?"stopped":complete?"seeding":row.state==="checking"?"checking":"receiving",
         members:meta.files.map((_,index)=>({index,complete})),obligation:"unknown",seededSeconds:0 };
-      return {result:{kind:"transfer",value},facts};
+      const sample=value.state==="receiving" && !seedOnly ? {observedAt:row.observedAt,bytesDone:row.bytesDone,
+        downloadBytesPerSecond:row.downloadBytesPerSecond,offline:boundary.online ? !await boundary.online() : false} : undefined;
+      return {result:{kind:"transfer",value,...(sample && {sample})},facts};
+    }
+    case "recheck-transfer": {
+      const t=requireValue(state.transfers.find(t=>t.id===action.transfer));
+      const meta=descriptor(t.release);
+      const ref={clientId:io.client.id,nativeId:meta.infoHash};
+      const authorize=()=>{
+        check();
+        if (boundary.blocked(t.release,ref.nativeId) || boundary.withdrawn ||
+            t.id!=="torrent:"+ref.clientId+":"+ref.nativeId || t.protection!=="isolated-writes" ||
+            t.authority!=="managed" || meta.size>(boundary.maximumBytes?.() ?? Infinity))
+          throw Error("Transfer repair authorization changed");
+        const proof=loss(t);
+        if (!proof || proof.revision!==action.revision) throw Error("Lost transfer layout changed");
+        return proof.links;
+      };
+      const guard=(row:TorrentSnapshot)=>{
+        authorize();
+        if (!t.registration || row.ref.clientId!==ref.clientId || row.ref.nativeId!==ref.nativeId ||
+            row.location.rootId!==io.rootId || row.location.relativePath!==t.placement.target || row.seedOnly ||
+            row.registrationDigest!==t.registration || row.sizeBytes!==meta.size)
+          throw Error("Changed recovery registration");
+      };
+      const verify=async()=>{
+        const row=await io.client.inspect(ref,meta.files);
+        guard(row);
+        return row;
+      };
+      return withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async():Promise<Observation>=>{
+        authorize();
+        let row=await verify();
+        if (!io.client.recheck || !io.client.quiesce) throw Error("No safe recheck available");
+        if (row.state!=="checking" && (row.complete || authorize().length)) {
+          await controlTransfer(io.client,"quiesce",ref,guard);
+          row=await verify();
+          if (row.state!=="inactive") throw Error("Recovery registration is still active");
+          // Remove only exact dangling projections. On a retry all may
+          // already be absent. The committed proof is still required.
+          for (const link of authorize()) unlinkSync(link);
+          const clear=(snapshot:TorrentSnapshot)=>{
+            guard(snapshot);
+            if (authorize().length) throw Error("Recovery destination is a link");
+          };
+          clear(row);
+          await controlTransfer(io.client,"recheck",ref,clear);
+          row=await verify();
+        }
+        if (authorize().length) throw Error("Changed transfer layout");
+        return {result:{kind:"transfer",value:{...t,state:row.complete || row.state==="checking"?"checking":
+          row.state==="inactive"?"stopped":"receiving",members:t.members.map(m=>({...m,complete:false}))}}};
+      });
     }
     case "inspect": {
       const transfer=requireValue(state.transfers.find(t=>t.id===action.transfer && t.release===action.release));
-      if (transfer.placement.root!==io.root || transfer.state!=="seeding") throw Error("Unfinished transfer");
+      if (transfer.placement.root!==io.root) throw Error("Changed transfer root");
       const directory=downloadDirectory({downloadRoot:io.root,rootId:io.rootId},
         {rootId:io.rootId,relativePath:transfer.placement.target});
+      const missing=loss(transfer);
+      if (transfer.state!=="seeding" && (!missing || missing.revision!==transfer.missingLayout))
+        throw Error("Unfinished transfer");
+      if (missing) return {result:{kind:"layout-missing",transfer:transfer.id,revision:missing.revision}};
       const files:File[]=[];
-      for (const entry of entries(action.release)) {
+      if (transfer.bindings.length) {
+        if (transfer.protection!=="read-only") throw Error("Unprotected shared transfer");
+        const meta=descriptor(transfer.release);
+        const sources=requireValue(await verifiedSources(requireValue(io.contentRoot),meta.files,
+          requireValue(descriptors.get(transfer.release)),meta.infoHash,transfer.bindings,state.files,check,false) ?? undefined);
+        await assertLinkedLayout(directory,meta.files,sources);
+        for (const source of sources) files.push(requireValue(state.files.find(f=>f.id===source.id)));
+      } else for (const entry of entries(action.release)) {
         const file=path.resolve(directory,entry.path);
-        const stat=await lstat(file,{bigint:true});
-        if (!file.startsWith(directory+path.sep) || await realpath(file)!==file || !stat.isFile() ||
+        if (!file.startsWith(directory+path.sep)) throw Error("File does not match approved directory");
+        const object=(await lstat(file)).isSymbolicLink() && transfer.protection==="read-only" ?
+          resolveManagedSource(requireValue(io.contentRoot),file) : file;
+        const stat=await lstat(object,{bigint:true});
+        if (await realpath(object)!==object || !stat.isFile() || stat.nlink!==1n ||
             stat.size!==BigInt(entry.bytes)) throw Error("File does not match approved path and size");
         const id=digest([String(stat.dev),String(stat.ino),file]);
         files.push({id,device:String(stat.dev),revision:digest([id,String(stat.mtimeNs),entry.bytes]),

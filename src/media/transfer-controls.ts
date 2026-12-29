@@ -8,6 +8,25 @@ import { withRegistrationLock } from "./torrent-use";
 import type { FileRecord } from "@podible/engine/item";
 import type { Transfer } from "@podible/application/item-command";
 
+type RepairCommand = "recheck" | "quiesce" | "protectDownload" | "sealDownload" | "resumeSeedOnly";
+
+// Keep the live client identity check on the command boundary. The
+// caller must also prove the exact registration, location and custody.
+export async function controlTransfer(client:Partial<Pick<TorrentClient,RepairCommand>>,
+  command:RepairCommand,ref:TorrentRef,verify:TorrentGuard) {
+  const send=client[command];
+  if (!send || !verify) throw Error("Missing guarded transfer control");
+  const pin={...ref};
+  await send.call(client,{...pin},(current:TorrentSnapshot)=>{
+    if (current.ref.clientId!==pin.clientId || current.ref.nativeId!==pin.nativeId)
+      throw Error("Changed transfer registration");
+    if (command==="resumeSeedOnly" && (!current.seedOnly || !current.complete ||
+        current.integrityError || current.errorKind==="storage" || current.errorKind==="unknown"))
+      throw Error("Cannot start an unverified seed");
+    verify(current);
+  });
+}
+
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
 }
@@ -295,7 +314,7 @@ export async function activateLinkedSeed(
 }
 
 /** Shared files must never take the writable download path, even during recovery. */
-type SeedControlClient = Pick<SeedClient, "id" | "inspect" | "quiesce" | "removeRecord" | "forgetSeedOnlyIntent" | "resumeSeedOnly"> & {
+type SeedControlClient = Partial<Pick<TorrentClient,"recheck">> & Pick<SeedClient, "id" | "inspect" | "quiesce" | "removeRecord" | "forgetSeedOnlyIntent" | "resumeSeedOnly"> & {
   capabilities: Pick<SeedClient["capabilities"], "optimisticSeeding" | "readOnlySeeding">;
 };
 
@@ -318,8 +337,11 @@ export function scopedSeedClient(client:SeedControlClient, registration:Pick<Opt
         throw Error("Seed registration changed");
       return client.forgetSeedOnlyIntent!(pin,saved);
     })),
-    ...(mode === "acquire" && {
+    ...((mode!=="monitor" || client.recheck) && {
       resumeSeedOnly:client.resumeSeedOnly && ((value,guard)=>control(value,(pin,_,check)=>client.resumeSeedOnly!(pin,check(guard)))),
+    }),
+    ...(mode === "monitor" && {
+      recheck:client.recheck && ((value,guard)=>control(value,(pin,_,check)=>client.recheck!(pin,check(guard)))),
     }),
   };
 }

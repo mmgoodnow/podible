@@ -649,13 +649,13 @@ test("cleanup without durable execution cannot commit eviction intent", async ()
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
 });
 
-test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-superseded"])("SQLite restart settles newer demand after %s", async (checkpoint) => {
+test.each(["file-staged", "file-unlinked", "file-restored", "demand-superseded"])("SQLite restart settles newer demand after %s", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
   const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand restart" }, f.adapters);
   f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(queued.jobId);
   let interrupted = false;
   f.adapters.afterCheckpoint = async (name) => {
-    if (checkpoint === "file-restored-linked" || checkpoint === "demand-superseded") {
+    if (checkpoint === "file-restored" || checkpoint === "demand-superseded") {
       if (name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     }
     if (!interrupted && name === checkpoint) { interrupted = true; throw new Error("demand restart interrupted"); }
@@ -918,7 +918,7 @@ test("supersession never overwrites a new canonical file or restores corrupted s
   }
 });
 
-test.each(["staged replacement", "owner swap", "lost lease"])("movie supersession stops after file-restored-linked: %s", async kind => {
+test.each(["staged replacement", "owner swap", "lost lease"])("movie supersession stops after file-restore-ready: %s", async kind => {
   await using f = await fixture();
   const movie = await f.add(1);
   const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), {
@@ -934,9 +934,9 @@ test.each(["staged replacement", "owner swap", "lost lease"])("movie supersessio
   let injected = false;
   f.adapters.afterCheckpoint = async name => {
     if (name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
-    if (name !== "file-restored-linked") return;
+    if (name !== "file-restore-ready") return;
     if (kind === "staged replacement") {
-      // Keep both original links intact while substituting a foreign inode at the staging name.
+      // Keep the staged inode while substituting a foreign file.
       await fs.rename(staged, staged + ".original");
       await fs.writeFile(staged, foreign, { flag: "wx" });
     } else if (kind === "owner swap") {
@@ -957,10 +957,9 @@ test.each(["staged replacement", "owner swap", "lost lease"])("movie supersessio
     finished: eviction.finishedAt !== null, result: eviction.result,
   }).toEqual({ cleanup: "rejected", staged: true, finished: false, result: null });
   const linked = kind === "staged replacement" ? staged + ".original" : staged;
-  for (const file of [movie.canonical, linked]) {
-    expect(await fs.lstat(file, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, nlink: 2n });
-    expect(await fs.readFile(file)).toEqual(bytes);
-  }
+  await expect(fs.lstat(movie.canonical)).rejects.toMatchObject({code:"ENOENT"});
+  expect(await fs.lstat(linked, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, nlink: 1n });
+  expect(await fs.readFile(linked)).toEqual(bytes);
   if (kind === "staged replacement") expect(await fs.readFile(staged)).toEqual(foreign);
   if (kind === "owner swap") expect(await fs.readFile(marker, "utf8")).toBe(otherOwner);
   expect(await fs.readFile(movie.seed)).toEqual(bytes);

@@ -1,5 +1,7 @@
+import { publicationRepair } from "./activation";
 import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
 import type { Id, ListingReading, Some } from "./values/evidence";
+import { DOWNLOAD_STALL_MS, DOWNLOAD_LIMIT_MS } from "./observation";
 import { change, inputKey, sameBindings } from "./apply";
 import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, admissionFor, rankOffers, validDeclared, verified, versionBindings } from "./offer";
 import { bindPlan, failedPreflight } from "./plans";
@@ -8,7 +10,7 @@ import { matchesBatch, observation, receiptChanges, reuseReading } from "./recei
 import { alternatives } from "./reuse-candidates";
 import { confirmsReuse, reusePlan, reuseRefusal } from "./reuse";
 import { markAndSweep } from "./reachability";
-import { reserveItems, canRefreshDemand } from "./demand";
+import { reserveItems, canRefreshDemand, sameImport } from "./demand";
 
 export { apply } from "./apply";
 
@@ -186,7 +188,8 @@ export function step(state: Facts, input: Input): Decision {
         throw Error("Unbound registration observation");
       const { release } = result.value;
       const previous = s.demands.filter(d => d.state === "wanted");
-      if (!scoped(s) || catalog !== s.catalog.revision || !canRefreshDemand(s,observed,"registration")) {
+      if (!scoped(s) || catalog !== s.catalog.revision || (s.importGrant || event.registration.importGrant
+        ? !sameImport(s.importGrant,event.registration.importGrant) : !canRefreshDemand(s,observed,"registration"))) {
         why(release, "stale");
         return finish();
       }
@@ -209,6 +212,18 @@ export function step(state: Facts, input: Input): Decision {
         why(row.id, works.length ? "matched" : "unmatched", works);
       }
       return finish();
+    }
+    if (result.kind==="layout-missing") {
+      const t=s.transfers.find(t=>t.id===result.transfer)!;
+      if (t.protection==="isolated-writes" && !t.bindings.length && (t.state==="seeding" || t.missingLayout===result.revision) &&
+          s.admissions.some(a=>a.release===t.release && a.approval==="granted") &&
+          !s.intents.some(i=>i.action.kind==="recheck-transfer" && i.action.transfer===t.id)) {
+        why(t.id,"repair",[result.revision]);
+        return finish({kind:"recheck-transfer",transfer:t.id,revision:result.revision});
+      }
+      // No writable path remains. Keep custody and look for a peer.
+      record({kind:"record-transfer",transfer:{...t,state:"error"}});
+      why(t.id,"protected");
     }
     if (result.kind === "view-repaired") {
       why(result.target, "repaired", [result.revision]);
@@ -264,9 +279,13 @@ export function step(state: Facts, input: Input): Decision {
     if (event.kind === "arrived") return finish({ kind: "lookup", page: event.page.id });
     if (event.kind === "view-observed") {
       const { target, revision } = event;
-      const reason = !event.wanted ? "cancelled" : event.blocked ? "protected" :
-        event.mount !== "verified" ? "unavailable" : event.content !== "present" ? "unverified" :
-        event.view === "present" ? "duplicate" : event.view !== "missing" ? "conflict" : "repair";
+      const reason = s.guards.some(g=>g.scope==="publication" && g.id===target && g.revision===revision)
+        ? publicationRepair(event) : "stale";
+      if (typeof reason !== "string") {
+        record(reason);
+        why(target,"repair",reason.items);
+        return finish();
+      }
       why(target, reason, [revision]);
       return finish(reason === "repair" ? { kind: "repair-view", target, revision } : undefined);
     }
@@ -300,7 +319,9 @@ export function step(state: Facts, input: Input): Decision {
   // item may act only in its reserved search or live acquisition. For
   // other items the most we can grant is a guarded assignment.
   const claims = s.claims ?? [];
-  const items = [...new Set(wanted.map(d => d.item))].filter(item =>
+  const target = new Set(wanted.map(d => d.item));
+  if (s.importGrant && eligible(s.importGrant.item)) target.add(s.importGrant.item);
+  const items = [...target].filter(item =>
     !claims.some(c => c.item === item) && (!arrival || s.searches.some(r => r.items.includes(item)) ||
       s.acquisitions.some(a => (a.phase === "open" || a.phase === "waiting") && a.items.includes(item))))
     .sort(compareId);
@@ -308,6 +329,7 @@ export function step(state: Facts, input: Input): Decision {
   // rejected choice cannot authorize an automatic search, including a
   // retry after restart. Other items in the same query can still search.
   const fixed = new Set(wanted.filter(d => d.pin && d.pin.kind !== "edition").map(d => d.item));
+  if (s.importGrant) fixed.add(s.importGrant.item);
   if (fixed.size) for (const search of s.searches) {
     if (search.status === "disallowed" || !search.items.some(id => fixed.has(id))) continue;
     record({kind:"set-search", search:{...search,status:"disallowed"}});
@@ -384,20 +406,47 @@ export function step(state: Facts, input: Input): Decision {
   // A request covering a pack receives one notice per actor and generation.
   // Only the initial acquisition can open this notification window.
   const done = s.acquisitions.find(a => a.phase === "satisfied" && items.every(item => a.items.includes(item)));
-  if (done && event.kind === "receipt")
-    return event.receipt.result.kind === "delivered" ? notify(done) : finish();
+  if (done && (event.kind==="receipt" || (event.kind==="due" && event.wake.why==="transfer-poll" &&
+      s.intents.some(i=>i.action.kind==="restore-transfer" && i.action.transfer===event.wake.subject)))) {
+    if (event.kind==="receipt" && (event.receipt.result.kind==="delivered" || event.receipt.result.kind==="notice-cancelled"))
+      return notify(done);
+    return restorePeers(done);
+  }
+  // Issuing a new download never grants write access to its predecessor.
+  // Once the new files are active, offer those exact immutable bindings to
+  // the previous registration. The adapter must verify the original pieces.
+  function restorePeers(a:Acquisition) {
+    for (const failed of s.attempts) {
+      if (failed.acquisition!==a.id || failed.phase!=="rejected" || (failed.reason!=="no-progress" && failed.reason!=="unavailable") || !failed.transfer) continue;
+      const old=s.transfers.find(t=>t.id===failed.transfer && t.release===failed.release);
+      if (!old?.registration || old.authority!=="managed" || old.state==="seeding" || old.protection==="unverified" ||
+          !s.admissions.some(r=>r.release===old.release && r.approval==="granted")) continue;
+      const checked=s.attempts.find(t=>t.acquisition===a.id && t.item===failed.item && t.phase==="checked");
+      const source=s.transfers.find(t=>t.id===checked?.transfer && t.state==="seeding" && t.authority==="managed");
+      const inspection=source && s.inspections.find(i=>i.transfer===source.id && i.input.release===source.release);
+      if (!source || !inspection || old.members.length!==inspection.bindings.length ||
+          !inspection.bindings.every(b=>s.versions.some(v=>v.status==="active" && versionBindings(v).some(
+            ref=>ref.file===b.file && ref.revision===b.revision)))) continue;
+      const prior=s.intents.filter(i=>i.action.kind==="restore-transfer" && i.action.transfer===old.id);
+      const action={kind:"restore-transfer" as const,transfer:old.id,source:source.id,bindings:inspection.bindings};
+      if (!prior.length) return finish(action);
+      if (old.state==="checking" && prior.length<360) return poll(old.id,"transfer-poll",action);
+    }
+    return finish();
+  }
   function notify(a: Acquisition) {
-    if (a.reason !== "obtain") return finish();
+    if (a.reason !== "obtain") return restorePeers(a);
     for (const demand of [...wanted].sort((x, y) => compareId(x.item, y.item) || compareId(x.actor, y.actor))) {
       const { actor, item, generation } = demand;
-      if (!a.items.includes(item) || s.notices.some(n => n.actor === actor && a.items.includes(n.item) && n.state !== "cancelled")) continue;
+      if (!a.items.includes(item) || s.notices.some(n => n.actor === actor && a.items.includes(n.item) &&
+          (n.state !== "cancelled" || n.generation === generation))) continue;
       const active = s.versions.find(v => v.item === item && v.status === "active");
       if (!active) continue;
       const notice = { actor, item, generation, version: active.id, state: "queued" as const };
       record({ kind: "set-notice", notice });
       return finish({ kind: "notify", notice });
     }
-    return finish();
+    return restorePeers(a);
   }
 
   type Unsettled = Exclude<Acquisition, { phase: "satisfied" }>;
@@ -466,14 +515,37 @@ export function step(state: Facts, input: Input): Decision {
       why(release, "unverified");
       return finish();
     }
-    // A failed private copy remains a managed registration. Its pieces
+    // An elapsed window grants a search, never a deletion or a change
+    // to a fixed selection. Hold the original while inspecting alternatives.
+    const group = receiving.filter(a=>a.release===release);
+    const progress = t.progress;
+    if (t.missingLayout && !s.receipts.some(r=>r.result.kind==="layout-missing" && r.result.transfer===t.id))
+      return finish({kind:"inspect",release,transfer:t.id,expected:expected.files.key});
+    if (t.seal && t.protection==="isolated-writes" &&
+        s.admissions.some(a=>a.release===release && a.approval==="granted"))
+      return finish({kind:"seal-transfer",transfer:t.id});
+    if (t.protection==="isolated-writes" && group.every(a=>!fixed.has(a.item)) &&
+        (group.some(a=>a.reason==="no-progress") || (receipt?.kind==="transfer" && receipt.value.id===t.id &&
+          ((t.state==="error" && t.registration) || (progress && !progress.offline && (progress.now-progress.progressedAt>=DOWNLOAD_STALL_MS ||
+            progress.now-progress.startedAt>=DOWNLOAD_LIMIT_MS)))))) {
+      if (!group.some(a=>a.reason==="no-progress")) {
+        for (const a of group) setAttempt({...a,reason:"no-progress"});
+        for (const r of s.searches) if (r.status!=="disallowed" && (!r.retryAt || Date.parse(r.retryAt)<=(progress?.now ?? Date.parse(input.at))) && r.items.some(id=>group.some(a=>a.item===id)))
+          record({kind:"set-search",search:{...r,status:"due"}});
+        why(release,"no-progress",[t.id]);
+      }
+      continue;
+    }
+    // A failed protected layout remains a managed registration. Its pieces
     // must never be repaired by a download, regardless of which poll or
     // reconciliation first established the mismatch.
     const mismatch = t.protection === "read-only" && t.state === "error";
     const denied = s.admissions.some(a => a.release === release && a.approval === "denied");
     if (!denied && !mismatch && (t.state !== "seeding" ||
         !expected.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)))) {
-      if (t.state === "stopped" && event.kind === "receipt" && event.registration &&
+      if (t.state === "stopped" && event.kind === "receipt" && (event.registration ||
+            state.transfers.some(prior=>prior.id===t.id && prior.state==="checking") ||
+            s.intents.some(i=>i.action.kind==="recheck-transfer" && i.action.transfer===t.id)) &&
           receipt?.kind === "transfer" && receipt.value.id === t.id && t.protection !== "unverified" &&
           s.admissions.some(a => a.release === release && a.approval === "granted"))
         return finish({kind:"resume-transfer",transfer:t.id});
@@ -485,7 +557,11 @@ export function step(state: Facts, input: Input): Decision {
     for (const wake of s.wakes) if (wake.subject === t.id && wake.why === "transfer-poll")
       record({ kind: "cancel-wake", id: wake.id });
     if (mismatch || denied) {
-      const reason = denied ? "unapproved" : "conflict";
+      const reason = denied ? "unapproved" :
+        receipt?.kind==="layout-missing" && receipt.transfer===t.id ? "unavailable" : "conflict";
+      if (reason==="unavailable") for (const search of s.searches)
+        if (search.status!=="disallowed" && search.items.some(id=>group.some(a=>a.item===id)))
+          record({kind:"set-search",search:{...search,status:"due"}});
       for (const a of receiving) if (a.release === release)
         setAttempt({ ...a, phase: "rejected", reason });
       why(release, reason, [t.id]);
@@ -522,7 +598,9 @@ export function step(state: Facts, input: Input): Decision {
   if (unread) return finish({ kind: "read-listings", key: unread.key });
   // A transfer remains ours even when its original pack narrows. An attempt
   // for a withdrawn member cannot block a still-wanted member's publication.
-  const coverage = collect(s, items, s.attempts.filter(a => a.acquisition === owner.id && items.includes(a.item)), eligibleSet);
+  const held = attempts().filter(a=>a.phase==="receiving" && a.reason==="no-progress");
+  const coverage = collect(s, items, s.attempts.filter(a => a.acquisition === owner.id && items.includes(a.item))
+    .map(a=>held.includes(a) ? {...a,phase:"rejected" as const} : a), eligibleSet);
   for (const extent of coverage.extents) {
     const prior = s.extents.find(e => e.id === extent.id);
     if (!prior || prior.knownThrough !== extent.knownThrough || prior.end.kind !== extent.end.kind ||
@@ -551,7 +629,13 @@ export function step(state: Facts, input: Input): Decision {
   const unresolved = items.filter(item => !versions.some(v => v.item === item) &&
     (owner.reason !== "obtain" || !s.versions.some(v => v.item === item && v.status === "active") ||
       coverage.offers.some(o => o.plan && o.prospects.some(p => p.item === item))));
-  const offer = unresolved.length ? rankOffers(s, coverage, unresolved)[0] : undefined;
+  const ranked = unresolved.length ? rankOffers(s, coverage, unresolved) : [];
+  // Do not displace part of a shared reservation if that strands one
+  // of its other items. Alternatives may collectively cover the group.
+  const covered = new Set(ranked.flatMap(o=>o.prospects.map(p=>p.item)));
+  const incomplete = new Set(held.filter(a=>!covered.has(a.item)).map(a=>a.transfer));
+  const protectedItems = new Set(held.filter(a=>incomplete.has(a.transfer)).map(a=>a.item));
+  const offer = ranked.find(o=>!o.prospects.some(p=>protectedItems.has(p.item)));
   const partial = new Set([...coverage.sequences.values()].filter(seq => !seq.base && !seq.conflict &&
     seq.available.size && s.versions.some(v => v.item === seq.item && v.status === "active")).map(seq => seq.item));
   if (offer || partial.size) for (const pendingSearch of s.searches)
@@ -568,7 +652,17 @@ export function step(state: Facts, input: Input): Decision {
   if (priorCapacity) record({ kind: "cancel-wake", id: capacityId });
   // Compatible, disjoint contributions can start while others are receiving.
   // A reservation never authorizes publication, handoff or exhaustion.
-  if (coverage.pending.size && (!offer || atLimit)) return finish();
+  if (held.length && (atLimit || (!offer && !search))) {
+    for (const a of held) {
+      const {reason,...attempt}=a;
+      setAttempt(attempt);
+      const t=s.transfers.find(row=>row.id===a.transfer)!;
+      if (t.progress) record({kind:"record-transfer",transfer:{...t,progress:{...t.progress,startedAt:t.progress.now,progressedAt:t.progress.now}}});
+      if (!wakes.some(w=>w.subject===t.id)) schedulePoll(t.id,"transfer-poll");
+    }
+    return finish();
+  }
+  if (coverage.pending.size && !held.length && (!offer || atLimit)) return finish();
   // Only wait for space when a real offer would win with room available.
   // Keep the discovery and any paid inspection. A fresh listing can still
   // win immediately, and unrelated arrivals cannot postpone the measurement.
@@ -691,7 +785,10 @@ export function step(state: Facts, input: Input): Decision {
     }
     setAttempt({ ...a, phase: "adding", candidate: { kind: "bundle", key: declared.reading.key, bundle: bundle.id } });
   }
+  const peers=held.filter(a=>candidates.some(c=>c.item===a.item));
+  for (const a of peers) setAttempt({...a,phase:"rejected"});
+  const peer=peers[0]?.transfer;
   return finish({ kind: "add", release, expected: declared.files.key, placement: placement.admission.placement,
     access: bound?.reuse && !failedPreflight(s, declared.files.key) ? { kind: "read-only", existing: nonempty(bound.reuse) } :
-      { kind: "isolated-writes" } });
+      { kind: "isolated-writes", ...(peer && {peer}) } });
 }

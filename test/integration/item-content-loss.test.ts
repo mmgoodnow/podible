@@ -72,13 +72,16 @@ for (const kind of ["book","registered"] as const) test(kind+": approved shared 
   await f.reopen();
   const result = await recover(renewed);
   expect(result.results[0]!.status).toBe("queued");
-  expect(result.results[0]!.jobIds).toHaveLength(1);
+  expect(result.results[0]!.acquisitionIds).toHaveLength(1);
+  const acquisition = result.results[0]!.acquisitionIds![0]!;
+  expect(f.repo.operations.get("acquisition:"+acquisition)?.status).toBe("ready");
   expect(active()).toEqual([]);
   if (kind==="book") {
     const bookId = Number(key.id.split(":")[1]);
     expect(f.repo.assets.editions(bookId).options).toEqual([]);
     expect(f.repo.assets.listAssetsByBook(bookId)).toEqual([]);
-    expect(f.repo.jobs.discoveryDecision(result.results[0]!.jobIds[0]!)).toMatchObject({edition:"narrated",bookId});
+    expect(f.db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1")
+      .values(acquisition).flat().sort()).toEqual([...journey.items].sort());
   }
   await f.reopen();
   expect(await recover(renewed)).toEqual(result);

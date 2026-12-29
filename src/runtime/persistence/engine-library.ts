@@ -1,13 +1,14 @@
 import { audioEditionLabels } from "@podible/books/performance";
-import { sameGrant } from "@podible/engine/demand";
+import { sameGrant, sameImport } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll } from "@podible/database";
-import { assertEligible, InventoryStore, ReleaseStore } from "@podible/lifecycle/store";
+import { assertEligible, InventoryStore, ReleaseStore, provenFiles } from "@podible/lifecycle/store";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { Catalog, Listing, Some } from "@podible/engine/values/evidence";
 import type { Binding, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { conflictingBookSource, writeBookRelease } from "../../db/lifecycle/book-attempts";
+import { observedTransfer } from "../../db/lifecycle/playback-record";
 import { NotificationOutbox } from "../../notifications/outbox";
 import { fileIdentity, readRequest, reservations, type Origin, type Retained } from "./engine-request";
 import { activateBook, checkBook } from "./engine-book-output";
@@ -38,6 +39,34 @@ function source(db: Database, request: LibraryTarget, offer: string) {
   const { custody, ...origin } = rows[0];
   if (custody !== request.catalog.work) throw Error("Transfer custody changed");
   return origin;
+}
+
+// Authorize a targeted recheck only from confirmed loss of this exact
+// registration's contribution, within the current live reservation.
+export function lostSources(db:Database,acquisition:string,transfer:Transfer) {
+  if (!transfer.registration || !transfer.identity || transfer.authority!=="managed") return [];
+  const rows=typedAll(db,sql<{id:string;path:string;size:number;origin:string}>`
+    SELECT DISTINCT f.id,f.path,f.size_bytes AS size,o.acquisition_id AS origin
+    FROM lifecycle_acquisition_items a JOIN lifecycle_items i ON i.id=a.item_id
+    JOIN lifecycle_events e ON e.item_id=a.item_id AND e.event='content-lost'
+    JOIN lifecycle_files f ON f.id=e.reference
+    JOIN (${sql.raw(provenFiles)}) o ON o.item_id=e.item_id AND o.file_id=f.id
+    JOIN lifecycle_transfers t ON t.id=o.transfer_id AND t.id=${transfer.id}
+    JOIN lifecycle_transfer_custody c ON c.transfer_id=t.id AND c.work_id=i.work_id
+    WHERE a.acquisition_id=${acquisition} AND a.reserved=1
+      AND t.registration_id IS NOT NULL AND t.client_id=${transfer.placement.client} AND t.native_id=${transfer.identity}
+      AND t.location_json->>'$.relativePath'=${transfer.placement.target}
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers x JOIN lifecycle_acquisitions y ON y.id=x.acquisition_id
+        WHERE x.transfer_id=t.id AND y.status='open' AND y.id<>a.acquisition_id)
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_publications p JOIN lifecycle_version_files m USING(item_id,version_id)
+                     WHERE m.file_id=f.id)
+    ORDER BY f.id LIMIT 257`);
+  return rows.filter(row=>{
+    const previous=observedTransfer(db,row.origin,transfer.id);
+    return previous?.registration===transfer.registration && previous?.identity===transfer.identity &&
+      previous?.authority==="managed" && previous.release===transfer.release &&
+      previous.protection===transfer.protection && fingerprint(previous.placement)===fingerprint(transfer.placement);
+  });
 }
 
 export function registerTransfer(db: Database, request: LibraryTarget,
@@ -82,8 +111,13 @@ export function resolveMembers(db: Database, request: LibraryTarget, version: Ve
     if (!file) throw Error("Missing publication binding");
     const offer = m.reading.input.release;
     const retained = request.retained?.find(r => r.file.id === file.id && r.file.revision === file.revision);
-    if (retained && retained.offer !== offer) throw Error("Reused file belongs to another release");
-    const origin = retained?.origin ?? source(db, request, offer);
+    const origin = retained?.offer===offer ? retained.origin : source(db, request, offer);
+    if (retained && retained.offer!==offer) {
+      const transfer=origin && observedTransfer(db,request.acquisition,origin.transfer);
+      if (transfer?.protection!=="read-only" || transfer.authority!=="managed" || transfer.state!=="seeding" ||
+          transfer.release!==offer || !transfer.bindings.some(b=>b.index===m.index && b.file===file.id && b.revision===file.revision))
+        throw Error("Reused file belongs to another release");
+    }
     if (!origin) throw Error("Missing registered transfer");
     const prior = selected.findIndex(f => f.id === file.id);
     if (prior >= 0) {
@@ -94,7 +128,7 @@ export function resolveMembers(db: Database, request: LibraryTarget, version: Ve
     }
     // A retained member is read via its managed object. Its immutable
     // inspection identity still includes the original transfer path.
-    selected.push(retained?.file ?? file);
+    selected.push(retained?.offer===offer ? retained.file : file);
     origins.push(origin);
     bindings.push({ index: m.index, file: m.file, revision: m.revision });
   }
@@ -133,7 +167,9 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   const current = () => {
     check();
     const latest = readRequest(db, acquisitionId);
-    if (latest.catalog.revision !== catalog.revision || !sameGrant(demands, latest.demands) ||
+    const authorized = request.importGrant || latest.importGrant
+      ? sameImport(request.importGrant,latest.importGrant) : sameGrant(demands, latest.demands);
+    if (latest.catalog.revision !== catalog.revision || !authorized ||
         fingerprint([latest.active, latest.files, latest.inspections, latest.extents, latest.defects]) !==
         fingerprint([active, files, inspections, extents, defects])) throw Error("Changed publication authority");
     return latest;
@@ -159,7 +195,8 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   };
   return {
     catalog, demands, active, format, files, inspections, extents, defects,
-    selected: request.selected, withdrawn: request.withdrawn, released: request.released, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
+    selected: request.selected, importGrant: request.importGrant, withdrawn: request.withdrawn, released: request.released, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
+    lostSources:(transfer:Transfer)=>lostSources(db,acquisitionId,transfer),
     maximumBytes() {
       const {rootId}=projection;
       if (rootId==="books") return;
@@ -196,7 +233,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
       const id = fingerprint([destination, version.id, bindings]);
       // A TV pack has a single storage version, even when the engine stages
       // and verifies each of its items separately.
-      const output = request.book ? await checkBook(settings.libraryRoot, request, selected)
+      const output = request.book ? await checkBook(settings.libraryRoot, request, selected, checkPublication)
         : await publishVideo(db, request, settings, clients, inspection!, version,
             versions.filter(v => v.status === "private").map(v => {
               const member = resolve(v);

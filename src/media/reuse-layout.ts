@@ -1,3 +1,4 @@
+import { renameNoReplace } from "./managed-object";
 import bencode from "bencode";
 import { inspectMetainfo } from "./metainfo";
 import { torrentFileRole } from "./content-file-role";
@@ -170,15 +171,31 @@ export async function matchesReusePieces(sources: readonly ReuseSourceFile[], me
 
 /** Prepopulate a private writable reservation; never give a downloader a shared inode. */
 export async function prefillReuseFile(source: ReuseSourceFile, destination: string, active: () => void) {
-  await assertSource(source);
+  return clonePrivateFile(source,destination,active,()=>assertSource(source));
+}
+
+// An incomplete file is useful only as a private CoW snapshot. The client
+// must rehash it against the new manifest before any bytes count as present.
+export async function clonePartialFile(file:string,destination:string,active:()=>void) {
+  const identity=await sourceStat(file);
+  const verify=async()=>{
+    if (await fs.realpath(file)!==file || (await fs.lstat(file)).nlink!==1 ||
+        reuseDigest(await sourceStat(file))!==reuseDigest(identity)) throw Error("Partial download changed during clone");
+  };
+  return clonePrivateFile({path:file,size:identity.size,identity},destination,active,verify);
+}
+
+async function clonePrivateFile(source: Pick<ReuseSourceFile,"path"|"identity"|"size">,destination:string,
+  active:()=>void,verify:()=>Promise<void>) {
+  await verify();
   const temporary = `${destination}.${randomUUID()}.prefill`;
   try {
     try { await fs.copyFile(source.path, temporary, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE); }
     catch (error) {
       if (!isCloneUnsupported(error)) throw error;
-      await fs.copyFile(source.path, temporary, constants.COPYFILE_EXCL);
+      return false;
     }
-    await assertSource(source);
+    await verify();
     const handle = await fs.open(temporary, READ);
     try {
       const copy = statIdentity(await handle.stat({ bigint: true }));
@@ -189,8 +206,9 @@ export async function prefillReuseFile(source: ReuseSourceFile, destination: str
     } finally { await handle.close(); }
     if (await maybeStat(destination)) throw new Error("Prefill destination already exists");
     active();
-    await fs.rename(temporary, destination);
+    renameNoReplace(temporary,destination);
     await syncDirectory(path.dirname(destination));
+    return true;
   } finally { await fs.unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; }); }
 }
 

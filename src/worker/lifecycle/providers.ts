@@ -29,7 +29,7 @@ export function providerRead<T>(check: () => void, read: () => Promise<T>, hold?
 }
 
 export interface Providers {
-  client: Pick<TorrentClient, "id" | "inspect" | "ensureAdded" | "resume" | "resumeSeedOnly"> & Partial<Pick<TorrentClient,"recheck"|"capabilities"|"quiesce">>;
+  client: Pick<TorrentClient, "id" | "inspect" | "ensureAdded" | "resume" | "resumeSeedOnly"> & Partial<Pick<TorrentClient,"recheck"|"capabilities"|"quiesce"|"sealDownload"|"protectDownload">>;
   rootId: RootId;
   root: string;
   contentRoot?: string;

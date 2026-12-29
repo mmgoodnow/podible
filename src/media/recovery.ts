@@ -9,7 +9,7 @@ import type { RecoveryReadInput, readRecoveryInventory } from "./recovery-query"
 import type { RetentionRepo } from "./retention-repo";
 import { recoveryPerformance } from "../library/audio-editions";
 import { linkedFamilies, type FamilyRegistration } from "./formats";
-import { publicationRepair } from "@podible/engine/activation";
+import { familyIdentity, type FamilyIdentity } from "@podible/application/formats";
 import type { LibraryViewEntry } from "./library-view";
 import {
   observeRecoveryMount, observeRecoveryView, recoveryDigest, repairRecoveryView,
@@ -28,6 +28,7 @@ type Snapshot = {
   resource: RecoveryResource; mount?: RecoveryMount; view: RecoveryView; entries: LibraryViewEntry[];
   policy?: typeof recoveryPolicies[FamilyRegistration["adapter"]];
   commands: AdmissionCommand[]; fence: string; files: File[];
+  observation?: ReturnType<ContentLossRepo["plan"]>["event"];
 };
 const keyString = (key: RecoveryTarget) => `${key.namespace}:${key.id}`;
 const reason = (code: string, message: string) => ({ code, message });
@@ -38,7 +39,7 @@ type RecoverySources = Parameters<typeof recoveryPerformance>[0]
     readSettings(): RecoverySettings | null;
     readRecoveryInventory(input: RecoveryReadInput): ReturnType<typeof readRecoveryInventory>;
     recoveryCommands: Pick<RecoveryStore, "operation" | "bind" | "receipt" | "record">;
-    contentLoss: Pick<ContentLossRepo, "inventory" | "plan" | "invalidate">;
+    contentLoss: Pick<ContentLossRepo, "inventory" | "plan" | "authorize" | "invalidate">;
     retention: Pick<RetentionRepo, "get">;
   };
 
@@ -48,12 +49,26 @@ function recoverySettings(settings: RecoverySettings | null) {
 }
 
 export class RecoveryService {
-  private readonly registrations: readonly FamilyRegistration[];
+  private readonly registrations: readonly FamilyIdentity[];
   private readonly contentRoot;
 
-  constructor(private readonly repo: RecoverySources, services?: { registrations: readonly FamilyRegistration[]; storage?: { contentRoot: string } }) {
-    this.registrations = services ? [...services.registrations] : linkedFamilies.descriptors;
+  constructor(private readonly repo: RecoverySources, services?: { registrations: readonly FamilyRegistration[]; storage?: { contentRoot: string }; lifecycle?: readonly {identity:FamilyIdentity}[] },
+    identities?: readonly FamilyIdentity[]) {
+    this.registrations = identities ?? [
+      ...(services?.registrations ?? linkedFamilies.descriptors).map(familyIdentity),
+      ...services?.lifecycle?.map(entry=>entry.identity) ?? [],
+    ];
     this.contentRoot = services?.storage?.contentRoot ?? "";
+  }
+
+  // Background observations only cover confirmed loss of an active object.
+  // An empty target or a missing view alone never triggers another search.
+  recoverMissing(key:RecoveryTarget) {
+    const {resource}=this.inspect(key);
+    if (resource.canonical.state!=="missing" || resource.action!=="queue-acquisition") return;
+    return this.recover({operationId:crypto.randomUUID(),targets:[
+      {key,action:resource.action,expectedRevision:resource.revision},
+    ]});
   }
 
   inventory(input: z.input<typeof recoveryInventoryParamsSchema>) {
@@ -119,6 +134,11 @@ export class RecoveryService {
         // <=20 exact canonical/view paths, and does not hash media or call the network.
         if (this.quickFence(fresh) !== fresh.fence)
           return blocked(reason("stale-revision", "Targeted recovery fence changed; no action was taken."));
+        if (!fresh.observation || this.repo.contentLoss.authorize(fresh.observation,
+          "recovery:"+operationId+":"+recoveryDigest(key),()=>{
+            if (command.action!=="repair-view") throw Error("Unexpected repair effect");
+            repairRecoveryView(fresh.mount!,fresh.entries,fresh.view);
+          }) !== command.action) throw Error("Recovery grant changed");
         const jobIds: number[] = [];
         const acquisitionIds: string[] = [];
         const missingSelected = fresh.resource.canonical.files.filter(file => file.selected && file.presence === "missing").map(file => file.id);
@@ -130,9 +150,7 @@ export class RecoveryService {
             idempotencyKey: `recovery-view:${operationId}:${keyString(key)}`,
           }).id);
         }
-        if (command.action === "repair-view") {
-          repairRecoveryView(fresh.mount!,fresh.entries,fresh.view);
-        } else {
+        if (command.action === "queue-acquisition") {
           if (!fresh.commands.length) throw Error("Missing recovery demand");
           for (const [index,input] of fresh.commands.entries()) {
             const queued = this.repo.admit({...input,
@@ -259,7 +277,12 @@ export class RecoveryService {
         block("loss-invalidation-blocked","A reused selection cannot invalidate its source.");
       if (!resource.reasons.length) {
         try {
-          const {needed} = this.repo.contentLoss.plan(inventory,missing);
+          const {needed,event,action} = this.repo.contentLoss.plan(inventory,missing,{
+            target:keyString(key),revision:recoveryDigest(snapshot.fence),content:resource.canonical.state,
+            view:view.state,mount:mount.state,wanted:!!inventory.claims.length,blocked:false,
+          });
+          snapshot.observation = event;
+          resource.action = action;
           if (needed.length) snapshot.commands = policy.encode(key,inventory,needed,
             (bookId, policyKey) => recoveryPerformance(this.repo, bookId, policyKey));
         } catch { block("loss-invalidation-blocked","Selection, ownership or demand cannot be proven."); }
@@ -267,7 +290,6 @@ export class RecoveryService {
       if (!missing.length && snapshot.commands.length && observed.some(f=>!f.selected && f.presence==="present"))
         block("unsupported-repair","Surviving unselected files require verification before reacquisition.");
       if (!resource.reasons.length) {
-        resource.action = publicationRepair({content:resource.canonical.state,view:view.state,missingDemand:!!snapshot.commands.length});
         if (resource.action!=="none" && (files.length>20 || entries.length>20 || jobs.length>20 ||
             (database?.links.length ?? 0)>20 || (database?.versions.length ?? 0)>20 || snapshot.commands.length>20 || inventory.files.length>20 ||
             inventory.members.length>20 || new Set(inventory.claims.map(c=>c.id)).size>20 ||
@@ -287,6 +309,7 @@ export class RecoveryService {
       resource.action="blocked";
       if (!(error instanceof InspectionBlocked)) block("inventory-unverified","Incomplete or unsupported inventory. No absence inferred.");
     }
+    if (resource.reasons.length && resource.action!=="none") resource.action="blocked";
     resource.revision = recoveryDigest([resource,snapshot.fence,snapshot.commands,snapshot.view.evidence]);
     return snapshot;
   }

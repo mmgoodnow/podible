@@ -179,8 +179,9 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       expect(after.filter(e => e.startsWith("verify:")).sort()).toEqual(
         Array.from({ length: 8 }, (_, i) => "verify:tvdb:" + (901 + i)),
       );
-      // The worker checks each source at publication. Check every
-      // inspected member and its binding instead of a client seal callback.
+      // The daemon durably gives up write access before adoption. The
+      // worker also checks each inspected member and its binding.
+      expect(after.filter(e => e === "seal")).toHaveLength(1);
       expect(after.filter(e => e.startsWith("probe:")).sort()).toEqual(
         Array.from({ length: 9 }, (_, i) => "probe:" + i),
       );

@@ -56,7 +56,8 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
   async function add(id: number, mime: string, sequence = 0,
     planned?: { multipart?: boolean; repairReviewJobId?: number; audioEditionRequestId?: number }, infoHash?: string) {
     const ext = mime === "audio/mp4" ? ".m4b" : mime === "audio/mpeg" ? ".mp3" : mime === "application/pdf" ? ".pdf" : ".epub";
-    const source = path.join(root, `source-${++n}${ext}`);
+    const source = path.join(root,".podible","downloads", `source-${++n}${ext}`);
+    await fs.mkdir(path.dirname(source),{ recursive:true });
     await fs.writeFile(source, "%PDF-1.4\nVerified fixture bytes.");
     const file = await adoptBookContent(root, source);
     const size = (await fs.stat(file)).size;
@@ -364,7 +365,8 @@ test.each(["managed","historical","lost registration","moved client","revoked",
     expect(repo.assets.reviews.get(key, "repair")).toMatchObject({reported:{
       releaseId:original.source_release_id,clientId:historical ? null : "fixture",
     }});
-    const source = path.join(f.root,"correct.pdf");
+    const source = path.join(f.root,".podible","downloads","correct.pdf");
+    await fs.mkdir(path.dirname(source),{ recursive:true });
     await fs.writeFile(source,"%PDF-1.4 Correct edition");
     const file = await adoptBookContent(f.root,source);
     const size = (await fs.stat(file)).size;

@@ -18,7 +18,7 @@ import type { MediaType, ReleaseRow } from "../app-types";
 /**
  * Release importer that materializes downloader output as library assets.
  *
- * Reserved downloader objects are finalized in place; legacy files are hardlinked. Library names
+ * Owned files are projected through symlinks. External inputs require reflinks. Library names
  * are a declarative symlink view, never the identity of an imported file.
  */
 type ImportResult = {

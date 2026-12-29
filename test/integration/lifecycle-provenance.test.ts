@@ -1,3 +1,4 @@
+import { fileOrigins } from "../../src/db/lifecycle/origins";
 import { forReusableTvSources } from "../fixtures/inputs";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync } from "node:fs";
@@ -104,11 +105,11 @@ test("a second TV offer for the same registration retains its own source and los
   const reuse = await reusableTvSources(forReusableTvSources(f.repo), f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
   expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
   f.repo.contentLoss.invalidate(f.key, 2, [f.files[1]!.id], crypto.randomUUID());
-  expect(f.repo.contentLoss.retryDownloads(f.key)).toEqual([{ offer_key: "second", native_id: f.ref.nativeId }]);
+  expect(fileOrigins(db,[f.files[1]!.id])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   expect(db.query("SELECT transfer_id,release_id FROM lifecycle_version_origins WHERE version_id=?").values("tv:" + second.versionId))
     .toEqual([["torrent:" + second.torrentId, "offer:second"]]);
   expect(db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", ["tv:" + second.versionId]).changes).toBe(1);
-  expect(f.repo.contentLoss.retryDownloads(f.key)).toEqual([]);
+  expect(fileOrigins(db,[f.files[1]!.id])).toEqual([]);
   expect(f.repo.tv.versionDownloads(second.versionId)).toEqual([]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
@@ -154,7 +155,7 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
   const reuse = await reusableTvSources(forReusableTvSources(repo), f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
   expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
   repo.contentLoss.invalidate(f.key, 2, [late], crypto.randomUUID());
-  expect(repo.contentLoss.retryDownloads(f.key)).toEqual([{ offer_key: "second", native_id: f.ref.nativeId }]);
+  expect(fileOrigins(db,[late])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

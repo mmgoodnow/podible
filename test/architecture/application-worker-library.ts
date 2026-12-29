@@ -26,7 +26,8 @@ async function observeFiles(sweep: Sweep) {
   }
   const user = repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
   const book = repo.catalog.createBook({title:"Verified book",author:"Reader"});
-  const path = join(f.root, "original.pdf");
+  mkdirSync(f.settings.libraryRoot,{recursive:true});
+  const path = join(f.settings.libraryRoot, "original.pdf");
   writeFileSync(path, "%PDF-1.4\nA verified edition.");
   const {jobId} = await rpcContext(repo,rpcToken(repo,user.id)).execute(importRouter.routes.manual,
     {bookId:book.id,mediaType:"ebook",path}, "import.manual");
@@ -55,7 +56,7 @@ export async function libraryJobs(sweep: Sweep) {
   const { title, author, id: bookId } = repo.catalog.createBook({ title: "Novel", author: "Writer" });
   await sweep.run(f, {
     kind: "reconcile", id: repo.jobs.schedule({ type: "reconcile" }).id, operation: processReconcileJob,
-    grants: { libraryRoot, active: fn, storage, downloadedWithoutAssets: fn },
+    grants: { libraryRoot, active: fn, storage, downloadedWithoutAssets: fn, observeFiles: fn },
     inspect(d, check) {
       if (!("storage" in d)) throw Error("Missing adoption rights");
       check(d.storage.catalog.listAllBooks(), [{ id: bookId, title, author }], "storage catalog");

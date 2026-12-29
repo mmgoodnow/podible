@@ -28,7 +28,8 @@ async function fixture(media: "audio" | "ebook") {
   const repo = testStores(db), settings = repo.settings.ensureSettings();
   settings.libraryRoot = path.join(root, "library"); repo.settings.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "Reusable book", author: "Writer" });
-  const source = path.join(root, media === "audio" ? "original.mp3" : "original.epub");
+  const source = path.join(settings.libraryRoot, ".podible", "downloads", media === "audio" ? "original.mp3" : "original.epub");
+  await fs.mkdir(path.dirname(source),{ recursive:true });
   await fs.writeFile(source, "abcdefgh");
   const canonical = await adoptBookContent(settings.libraryRoot, source);
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: media });
@@ -73,10 +74,11 @@ test("cross-seeding a published multipart recording excludes only its defective 
   expect(await sources()).toEqual([original[0], [], original[2]]);
 });
 
-for (const media of ["audio", "ebook"] as const) test(`${media} identifies hardlinked book content as a reusable source`, async () => {
+for (const media of ["audio", "ebook"] as const) test(`${media} identifies sealed book content as a reusable source`, async () => {
   const f = await fixture(media);
   try {
-    expect((await fs.lstat(f.canonical)).nlink).toBe(2);
+    expect((await fs.lstat(f.canonical)).nlink).toBe(1);
+    expect(await fs.readlink(f.source)).toBe(f.canonical);
     expect(f.repo.crossSeed.hasFiles(f.scope)).toBe(true);
     expect(f.repo.crossSeed.files(f.scope, [8])).toEqual([expect.objectContaining({ relative_path: f.canonical, size_bytes: 8 })]);
     const plan = await crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo);
@@ -115,11 +117,12 @@ test("book inventory rejects foreign paths and missing or changed ownership reco
     f.repo.assets.relocateAssetFile(file.id, f.source, f.canonical);
     const marker = path.join(path.dirname(f.canonical), ".podible-file.json"), record = await fs.readFile(marker, "utf8");
     await fs.unlink(marker);
-    expect((await crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo)).sources).toHaveLength(0);
+    await expect(crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo)).rejects.toThrow("not owned");
     expect(await fs.lstat(marker).catch(() => null)).toBeNull();
     await fs.writeFile(marker, record);
+    await fs.chmod(f.canonical, 0o644);
     await fs.writeFile(f.canonical, "xxxxabcd");
-    await expect(crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo)).rejects.toThrow("identity changed");
+    await expect(crossSeedPlan(forCrossSeedPlan(f.repo), f.settings, f.command, f.metainfo)).rejects.toThrow("changed file");
     expect(f.db.query("SELECT id FROM lifecycle_transfers").all()).toEqual([]);
   } finally { await f.close(); }
 });

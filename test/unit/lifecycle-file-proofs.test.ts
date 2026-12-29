@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 import { AttemptStore, LifecycleStore, InventoryStore } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { recordVideoDecision } from "../../src/db/lifecycle/video-attempts";
-import { ContentLossRepo } from "../../src/media/content-loss";
 import { ReleaseHealthRepo } from "../../src/media/release-health";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { openDatabase } from "../../src/db";
@@ -147,10 +146,9 @@ test("an unidentified origin blocks orphan retirement even if only an alternativ
 
 test.each(["missing","torrent:2"])("a lost movie retries only its exact source, not %s", transfer => {
   using db = lostMovie(["film"]);
-  const losses = new ContentLossRepo(db, () => {}, () => null);
-  expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toEqual([{offer_key:"key",native_id:"aa"}]);
+  expect(fileOrigins(db,["film"])).toMatchObject([{offer_key:"key",native_id:"aa"}]);
   damageOrigin(db,"UPDATE lifecycle_version_origins SET transfer_id=?",[transfer]);
-  expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toEqual([]);
+  expect(fileOrigins(db,["film"])).toEqual([]);
 });
 
 test.each([
@@ -161,11 +159,9 @@ test.each([
   "UPDATE lifecycle_transfers SET consumer_manifest=NULL WHERE id='torrent:1'",
 ])("a surviving file alone cannot authorize publication, reuse or repair: %s", damage => {
   using db = lostMovie(["film","tail"]);
-  const losses = new ContentLossRepo(db, () => {}, () => null);
   function check(count: number) {
     expect(versionDownloads(db,"movie:1")).toHaveLength(count);
     expect(fileOrigins(db,["film"])).toHaveLength(count);
-    expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toHaveLength(count);
   }
   check(1);
   if (damage.startsWith("UPDATE lifecycle_version_origins")) damageOrigin(db,damage);

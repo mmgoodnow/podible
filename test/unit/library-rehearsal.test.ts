@@ -1,7 +1,7 @@
 import { forRehearsal, forStateRead } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
@@ -58,15 +58,61 @@ test("staging and rollback preserve the original and an existing cross-seed hard
   expect(stage().rehearsal).toMatchObject({phase:"staged",processed:1,issue:null});
   expect(stage().rehearsal?.phase).toBe("staged");
   const expected = await lstat(original);
-  expect((await lstat(staged)).ino).toBe(expected.ino);
-  const backup = path.join(folder,"retained","1.mkv");
+  expect(expected.nlink).toBe(2);
+  expect((await lstat(staged)).isSymbolicLink()).toBe(true);
+  expect(await readlink(staged)).toBe(original);
+  expect(await readFile(staged,"utf8")).toBe("abc");
   // Simulate the Arr path disappearing before rollback. The original torrent link still exists.
-  await rename(original,path.join(f.title,"old.mkv"));
+  const moved = path.join(f.title,"old.mkv");
+  await rename(original,moved);
+  await expect(readFile(staged)).rejects.toMatchObject({code:"ENOENT"});
+  expect(await readlink(staged)).toBe(original);
   expect(advanceRehearsal(forRehearsal(f.repo),{id:plan.id,action:"roll-back"}).rehearsal?.phase).toBe("rolled-back");
   await expect(lstat(staged)).rejects.toMatchObject({code:"ENOENT"});
-  expect((await lstat(backup)).ino).toBe(expected.ino);
+  expect((await lstat(moved)).ino).toBe(expected.ino);
+  expect((await lstat(moved)).nlink).toBe(2);
   expect(await readFile(crossSeed,"utf8")).toBe("abc");
   expect(f.repo.jobs.listRecentJobs(10)).toEqual([]);
+});
+
+test.each(["regular file","wrong symlink","dangling symlink"])(
+  "a rehearsal refuses to replace or remove a foreign %s", async kind => {
+    await using f = await fixture();
+    const {id} = (await f.plan()).rehearsal!;
+    const stage = path.join(f.destination,".podible-migration",id), staged = path.join(stage,"1.mkv");
+    const original = path.join(f.title,"1.mkv");
+    await mkdir(stage,{recursive:true,mode:0o700});
+    const target = kind==="wrong symlink" ? path.join(f.title,"foreign.mkv") : path.join(f.title,"missing.mkv");
+    if (kind==="regular file") await writeFile(staged,"foreign");
+    else {
+      if (kind==="wrong symlink") await link(original,target);
+      await symlink(target,staged);
+    }
+    for (const action of ["stage","roll-back"] as const) {
+      const result = advanceRehearsal(forRehearsal(f.repo),{id,action}).rehearsal!;
+      expect(result.processed).toBe(0);
+      expect(result.issue).toContain("unexpected");
+      if (kind==="regular file") expect(await readFile(staged,"utf8")).toBe("foreign");
+      else expect(await readlink(staged)).toBe(target);
+      expect(await readFile(original,"utf8")).toBe("abc");
+    }
+  });
+
+test("an interrupted stage accepts only the original link and unchanged source", async () => {
+  await using f = await fixture();
+  const {id} = (await f.plan()).rehearsal!;
+  const stage = path.join(f.destination,".podible-migration",id), staged = path.join(stage,"1.mkv");
+  const original = path.join(f.title,"1.mkv");
+  await mkdir(stage,{recursive:true,mode:0o700});
+  await symlink(original,staged);
+  const entry = await lstat(staged);
+  expect(advanceRehearsal(forRehearsal(f.repo),{id,action:"stage"}).rehearsal?.phase).toBe("staged");
+  expect((await lstat(staged)).ino).toBe(entry.ino);
+  await rename(original,path.join(f.title,"original.mkv"));
+  await writeFile(original,"xyz");
+  expect(advanceRehearsal(forRehearsal(f.repo),{id,action:"roll-back"}).rehearsal?.phase).toBe("rolled-back");
+  await expect(lstat(staged)).rejects.toMatchObject({code:"ENOENT"});
+  expect(await readFile(original,"utf8")).toBe("xyz");
 });
 
 test("TV rehearsal resumes a partial manifest from a reopened DB and stops on a replaced source", async () => {

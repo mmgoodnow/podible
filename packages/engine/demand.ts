@@ -1,7 +1,13 @@
 import { eligibility } from "./values/preference";
-import type { Allocation, Demand, ReservationRequest, Slice } from "./values/engine";
+import type { Allocation, Demand, ImportGrant, ReservationRequest, Slice } from "./values/engine";
 import type { LibraryItemRef } from "./item";
 import { requestGraceEnd } from "./retention";
+
+export function sameImport(before: ImportGrant | undefined, after: ImportGrant | undefined) {
+  return !!before && !!after && before.owner === after.owner && before.item === after.item &&
+    before.selection === after.selection && before.releases.length === after.releases.length &&
+    before.releases.every((id,position) => id === after.releases[position]);
+}
 
 // Changes to the audience are independent of changes to the grant. A
 // compatible join may share an item, but cannot enlarge its scope or pin.

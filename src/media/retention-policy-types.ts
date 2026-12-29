@@ -1,4 +1,5 @@
 import type { RemovalResult } from "@podible/lifecycle/evictions";
+import { managedId, managedPath } from "./storage-paths";
 import { isVideoExtension } from "@podible/video/containers";
 import { z } from "zod";
 
@@ -23,14 +24,14 @@ export const seedObligation = z.object({
 });
 
 export const physicalRemovalFile = z.object({
-  id: z.string().uuid(), relativePath: z.string().min(1), sizeBytes: count,
+  id: managedId, relativePath: z.string().min(1), sizeBytes: count,
   device: z.string().regex(/^\d+$/), inode: z.string().regex(/^\d+$/),
   mtimeNs: z.string().regex(/^\d+$/), ctimeNs: z.string().regex(/^\d+$/),
   allocatedBytes: count, reclaimableBytes: count,
 }).strict();
 export const retentionFilePlanSchema = physicalRemovalFile.refine((file) => {
   const extension = file.relativePath.slice(file.relativePath.lastIndexOf("."));
-  return isVideoExtension(extension) && file.relativePath === `files/${file.id.slice(0, 2)}/${file.id}${extension}`;
+  return isVideoExtension(extension) && file.relativePath === managedPath(file.id,extension);
 });
 export const retentionEvictionPlanSchema = z.object({
   id: z.string().uuid(), targetId: id, mode: z.enum(["operator", "pressure"]), reason: z.string().trim().min(1).max(1000),

@@ -1,4 +1,4 @@
-import { sameGrant } from "@podible/engine/demand";
+import { sameGrant, sameImport } from "@podible/engine/demand";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
 import { awaitingRegistration } from "@podible/lifecycle/engine-decision";
@@ -8,7 +8,7 @@ import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
 import { execute, feedObservation, requireValue, selectedObservation } from "./effects";
 import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from "@podible/engine/values/evidence";
-import type { Action, Defect, Demand, Event, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import type { Action, Defect, Demand, Event, File, ImportGrant, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers, type SearchHold } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { Restoration, SequenceExtent } from "@podible/engine/values/engine";
@@ -17,6 +17,7 @@ import { requestChange, restore, some, type FeedOffer, type Session, type Setup 
 
 export type Media = {
   selected?: readonly ReleaseOffer[];
+  importGrant?: ImportGrant;
   format: string;
   catalog: Catalog;
   profile?: Profile;
@@ -31,6 +32,7 @@ export type Media = {
   files?: File[];
   inspections?: Inspection[];
   extents?: SequenceExtent[];
+  lostSources?(transfer:Transfer):readonly {id:string;path:string;size:number}[];
   register(transfer: Transfer, listing: Listing, nativeId: string): void;
   publish(version: Version, files: readonly File[], destination: string, versions: readonly Version[], recovering?: boolean): Promise<Publication>;
   restorePublication?(version:Version, publication:Publication, files:readonly File[]):Promise<void>;
@@ -81,7 +83,9 @@ async function observe(action: Parameters<typeof execute>[0], session: Session,
 }
 
 export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:AppSettings,
-  { store, media, current, blocked: globallyBlocked, readers, pending, watch, cached, retained, forwardSaved, searchHold, currentFeed }:Incoming & {
+  { store, media, current, online, access, blocked: globallyBlocked, readers, pending, watch, cached, retained, forwardSaved, searchHold, currentFeed }:Incoming & {
+    online?():Promise<boolean>;
+    access:Parameters<typeof execute>[2]["access"];
     searchHold: SearchHold;
     currentFeed(id: number): FeedOffer;
     forwardSaved(session:Session):void;
@@ -89,7 +93,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     readers?: readonly Registration[];
     store:ReturnType<typeof journal>;
     media:Media;
-    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn"|"released">;
+    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn"|"released"|"importGrant">;
     blocked(key:string, infoHash:string|null):boolean;
   }):Promise<Execution> {
   const defects=media.defects ?? [];
@@ -98,7 +102,9 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   const saved=store.read();
   const minimumFree=settings.retention.minimumFreeBytes;
   const prior=saved.length ? restore(id,saved) : undefined;
-  const { withdrawn } = media;
+  const { withdrawn, importGrant } = media;
+  if (prior && (prior.setup.importGrant || importGrant) && !sameImport(prior.setup.importGrant,importGrant))
+    throw Error("Request changed before effect: selection changed");
   if (withdrawn && (!prior?.last || media.demands.length ||
       (!awaitingRegistration(prior.last) && !prior.state.acquisitions.some(a => a.phase==="withdrawn")) ||
       !prior.state.demands.length || prior.state.demands.some(d => !withdrawn.some(w =>
@@ -109,7 +115,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   const settling=prior?.last && awaitingRegistration(prior.last);
   const completed=prior?.state.acquisitions.some(a=>a.phase==="satisfied");
   const observed = [...media.demands,...(media.released ?? [])];
-  const audience=!withdrawn && !settling && !completed && prior && requestChange(prior,observed);
+  const audience=!importGrant && !withdrawn && !settling && !completed && prior && requestChange(prior,observed);
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
@@ -117,7 +123,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     const registration=registrationFor(media.format,readers);
     const { readerVersion, schema, fields, source }=registration;
     const {catalog,active,files,inspections,extents}=media;
-    initial={catalog,demands:observed,active,files,inspections,extents,defects,source,fields,reader:readerVersion,schema,
+    initial={catalog,demands:observed,importGrant,active,files,inspections,extents,defects,source,fields,reader:readerVersion,schema,
       policy:defaultPolicy(catalog,registration,media.profile)};
   }
   const io=providers(settings,initial.source ?? media.format);
@@ -152,10 +158,12 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     if (pending?.kind==="reconcile" || (!session.last && event.kind==="receipt" &&
         (event.registration || event.withdrawn || event.receipt.result.kind==="unknown"))) return;
     if (pending?.kind==="notify" || (!session.last && event.kind==="receipt" &&
-        event.receipt.result.kind==="delivered")) return;
+        (event.receipt.result.kind==="delivered" || event.receipt.result.kind==="notice-cancelled"))) return;
     const latest=current();
     const expected=(audience && session.turn===prior?.turn ? audience : state).demands.filter(d=>d.state==="wanted");
-    if (!withdrawn && !sameGrant(expected,latest.demands)) {
+    const authorized=state.importGrant || latest.importGrant
+      ? sameImport(state.importGrant,latest.importGrant) : sameGrant(expected,latest.demands);
+    if (!withdrawn && !authorized) {
       const changed=latest.demands.some(d=>expected.some(old=>old.id===d.id &&
         JSON.stringify(old.pin)!==JSON.stringify(d.pin)));
       throw Error(changed ? "Request changed before effect: selection changed" : "Request changed before effect");
@@ -167,7 +175,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       throw Error("Request changed before effect");
     // Reading a listing or inspecting an existing registration does not
     // depend on playback. A write based on the incumbent still does.
-    if ((pending?.kind==="add" || pending?.kind==="resume-transfer" || pending?.kind==="publish" ||
+    if ((pending?.kind==="add" || pending?.kind==="recheck-transfer" || pending?.kind==="resume-transfer" || pending?.kind==="publish" ||
         pending?.kind==="check-publication" || (!pending && event.kind==="receipt" && event.receipt.result.kind==="publication")) &&
         (JSON.stringify(latest.active)!==JSON.stringify(setup.active) ||
           JSON.stringify(latest.inspections ?? [])!==JSON.stringify(setup.inspections ?? []) ||
@@ -209,6 +217,11 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     check,
     read() {
       session=restore(id,store.read(session.turn),session);
+      // An independent grant survives withdrawal. Only current viewers may
+      // receive a notice, even for a receipt saved before a restart.
+      const event=session.input.event;
+      if (!session.last && session.state.importGrant && event.kind==="receipt" && event.receipt.result.kind==="publication")
+        session={...session,state:{...session.state,demands:current().demands}};
       return session;
     },
     project(decision,next) {
@@ -236,7 +249,12 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       if (event.kind==="receipt" && event.receipt.result.kind==="delivered") {
         // The notice store checks the recipient, request generation and active publication together.
         turn.check();
-        media.notify(event.receipt.result.notice);
+        const {notice}=event.receipt.result;
+        const latest=session.state.importGrant && current();
+        if (latest && !sameImport(session.state.importGrant,latest.importGrant)) throw Error("Changed notification authority");
+        if (latest && !latest.demands.some(d=>d.item===notice.item && d.actor===notice.actor && d.generation===notice.generation))
+          event={...event,receipt:{...event.receipt,result:{kind:"notice-cancelled",notice}}};
+        else media.notify(notice);
       }
       if (event.kind==="receipt" && session.last && awaitingRegistration(session.last)) {
         const latest=current();
@@ -244,6 +262,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         else if (event.receipt.result.kind==="transfer") {
           const maximumBytes=media.maximumBytes?.();
           event={...event,registration:{demands:[...latest.demands,...(latest.released ?? [])],catalog:latest.catalog.revision,
+            ...(latest.importGrant && {importGrant:latest.importGrant}),
             ...(maximumBytes!=null && {maximumBytes})}};
         }
       }
@@ -252,8 +271,8 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     async observe(action) {
       if (withdrawn && action.kind!=="reconcile") throw Error("Only registration reconciliation is allowed");
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
-      const boundary={io,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
-        publish:media.publish,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
+      const boundary={io,online,access,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
+        lostSources:media.lostSources,publish:media.publish,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },
     async interrupt(wake) {

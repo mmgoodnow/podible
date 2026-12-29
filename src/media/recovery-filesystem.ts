@@ -1,3 +1,4 @@
+import { readManagedObject } from "./managed-object";
 import type { SettingsStore } from "../db/settings-store";
 import {
   adoptedFilePath, adoptedRecordName, adoptedRecordSchema, finalizationPath, finalizedSchema, matchesIdentity, objectPath,
@@ -87,6 +88,16 @@ export function observeRecoveryMount(repo: MountRead, root: string, kind: "movie
   }
 }
 
+// A verified volume alone cannot prove a lost file. The object receipt
+// binds the publication to one path, volume, source and measured inode.
+export function observeManagedObject(mount:RecoveryMount, file:{relativePath:string;sizeBytes:number}, id:string) {
+  const full = recoveryContained(mount.contentRoot,file.relativePath);
+  if (mount.state !== "verified" || !mount.contentId || !recoveryDirectory(path.dirname(full))) throw Error("Unknown storage");
+  const proof = readManagedObject(mount.contentRoot,full,{id,sizeBytes:file.sizeBytes,contentOwner:mount.contentId});
+  if (!proof) throw Error("Missing object receipt");
+  return { presence: proof.presence, evidence: [proof,recoveryIdentity(recoveryStat(full))] };
+}
+
 // Absolute inventory objects carry their own mount-bound finalization receipt.
 // The marker alone does not establish ownership on an empty replacement volume.
 export function observeFinalizedFile(mount:RecoveryMount, file:{id:string;relativePath:string;sizeBytes:number}) {
@@ -94,7 +105,10 @@ export function observeFinalizedFile(mount:RecoveryMount, file:{id:string;relati
     const full = recoveryContained(mount.contentRoot,file.relativePath);
     if (mount.state !== "verified" || !recoveryDirectory(path.dirname(full))) throw Error();
     const found = recoveryStat(full);
-    if (file.id.startsWith("asset:") && adoptedFilePath.test(file.relativePath)) {
+    if (adoptedFilePath.test(file.relativePath)) {
+      const id = path.basename(path.dirname(full));
+      if (readManagedObject(mount.contentRoot,full)) return observeManagedObject(mount,file,id);
+      if (!file.id.startsWith("asset:")) throw Error();
       const parent = path.dirname(full);
       const proof = adoptedRecordSchema.parse(recoveryJson(path.join(parent, adoptedRecordName)));
       const view = path.dirname(path.dirname(mount.contentRoot));

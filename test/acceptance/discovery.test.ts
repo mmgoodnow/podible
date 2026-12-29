@@ -76,7 +76,10 @@ test("a second acquisition joining during the last stall check keeps the origina
     const client = fixture.services.client;
     const ref = {clientId:client.id,nativeId:first.infoHash!};
     const transfer = repo.movies.torrent(ref.clientId,ref.nativeId)!;
-    expect(repo.movies.canInterruptDownload(transfer.id,acquisition.id)).toBe(true);
+    const participants = () => s.db.query(
+      "SELECT acquisition_id FROM lifecycle_acquisition_transfers WHERE transfer_id='torrent:' || ? || ':' || ?"
+    ).all(ref.clientId,ref.nativeId);
+    expect(participants()).toHaveLength(1);
     const inspect = client.inspect.bind(client);
     let joined = false;
     client.inspect = async current => {
@@ -95,7 +98,7 @@ test("a second acquisition joining during the last stall check keeps the origina
     clock.advance();
     await tick();
     expect(joined).toBe(true);
-    expect(repo.movies.canInterruptDownload(transfer.id,acquisition.id)).toBe(false);
+    expect(participants()).toHaveLength(2);
     expect(original.resumed).toBe(true);
     expect(fixture.stats).toMatchObject({quiesces:0,removals:0,rechecks:0});
   } finally { await s.close(); }

@@ -82,6 +82,62 @@ test.each(["planId","infoHash","torrentId"] as const)("a conflicting %s on resta
   } finally { await f.close(); }
 });
 
+test("a protected seed with a lost link is rechecked and resumes across a worker restart", async () => {
+  const f=await fixture();
+  try {
+    const file=path.join(f.root,"downloads",f.location.relativePath,"episode.mkv");
+    const digest="c".repeat(64);
+    f.repo.crossSeed.bindRegistrationDigest(f.command.operationId,digest);
+    const base=await f.client.inspect(f.ref);
+    let verified=false,checking=false,started=false,rechecks=0;
+    f.client.inspect=async()=>({...base,registrationDigest:digest,downloadedEver:0,
+      state:checking?"checking":started?"seeding":"inactive",complete:verified,
+      verifiedBytes:verified?f.bytes.length:0,uncheckedBytes:0,
+      errorKind:verified?null:"storage",integrityError:null});
+    f.client.recheck=async(ref,guard)=>{
+      guard!(await f.client.inspect(ref));
+      expect(await fs.readlink(file)).toBe(f.source);
+      checking=true;
+      rechecks++;
+    };
+    f.client.resumeSeedOnly=async(ref,guard)=>{
+      guard!(await f.client.inspect(ref));
+      expect(verified).toBe(true);
+      started=true;
+    };
+    await fs.unlink(file);
+    await f.collect();
+    expect(rechecks).toBe(1);
+    expect(await fs.readlink(file)).toBe(f.source);
+    expect(started).toBe(false);
+    await f.restart();
+    await f.collect();
+    expect(rechecks).toBe(1);
+    checking=false;
+    verified=true;
+    await f.collect();
+    expect(started).toBe(true);
+    expect(f.counts().removals).toBe(0);
+    expect(await fs.readFile(file)).toEqual(f.bytes);
+    expect(f.db.query("SELECT 1 FROM lifecycle_engine_events WHERE decision->>'$.effects[0].action.kind'='repair-view'").all()).toHaveLength(1);
+  } finally {await f.close();}
+});
+
+test("a lost seed link cannot authorize repair over a foreign file or changed registration", async () => {
+  const f=await fixture();
+  try {
+    const file=path.join(f.root,"downloads",f.location.relativePath,"episode.mkv");
+    f.repo.crossSeed.bindRegistrationDigest(f.command.operationId,"c".repeat(64));
+    await fs.unlink(file);
+    await f.collect();
+    expect(await fs.lstat(file).catch(()=>null)).toBeNull();
+    await fs.writeFile(file,"unmanaged");
+    await f.collect();
+    expect(await fs.readFile(file,"utf8")).toBe("unmanaged");
+    expect(f.counts()).toEqual({stops:0,removals:0});
+  } finally {await f.close();}
+});
+
 test("tracker errors never blacklist or remove optimistic candidates", async () => {
   const f = await fixture();
   try {

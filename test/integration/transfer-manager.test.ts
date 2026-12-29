@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { adoptManagedObject } from "../../src/media/managed-object";
+import { chmod, mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { downloadObservation } from "../../src/media/download-observation";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
@@ -166,13 +167,16 @@ async function seedAction(f:Awaited<ReturnType<typeof transferAction>>, contents
   const root = path.join(f.root,"objects");
   await mkdir(root);
   await writeFile(path.join(root,".podible-content.json"),JSON.stringify({id:crypto.randomUUID()}));
-  const file = path.join(root,"source.mkv");
-  await writeFile(file,contents);
-  const {dev,mtimeNs} = await stat(file,{bigint:true});
-  const revision = createHash("sha256").update(JSON.stringify(["source",String(mtimeNs),3])).digest("hex");
+  const source = path.join(f.root,"downloads","source.mkv");
+  await mkdir(path.dirname(source),{recursive:true});
+  await writeFile(source,contents);
+  const {dev,ino,mtimeNs} = await stat(source,{bigint:true});
+  const id = createHash("sha256").update(JSON.stringify([String(dev),String(ino),source])).digest("hex");
+  const file = await adoptManagedObject({contentRoot:root,source,id,relativePath:id+".mkv",sizeBytes:3});
+  const revision = createHash("sha256").update(JSON.stringify([id,String(mtimeNs),3])).digest("hex");
   const session = f.feed.session();
-  session.state.files = [{id:"source",revision,pathRef:file,bytes:3,device:String(dev)}];
-  const action = {...f.add,access:{kind:"read-only",existing:[{index:0,file:"source",revision}]}} as const;
+  session.state.files = [{id,revision,pathRef:file,bytes:3,device:String(dev)}];
+  const action = {...f.add,access:{kind:"read-only",existing:[{index:0,file:id,revision}]}} as const;
   const {io} = f.host;
   io.contentRoot = root;
   return {session,action,io};
@@ -182,12 +186,14 @@ test("a read-only mismatch is reported before creating a destination and never s
   await using f = await transferAction();
   const {session,action,io} = await seedAction(f,"xyz");
   io.client = {
-    id:f.client.id, ensureAdded:f.client.ensureAdded.bind(f.client), resume:f.client.resume.bind(f.client),
-    inspect:f.client.inspect.bind(f.client), async resumeSeedOnly() { throw Error("Unexpected seed start"); },
+    capabilities:{...f.client.capabilities,readOnlySeeding:true}, id:f.client.id, ensureAdded:f.client.ensureAdded.bind(f.client), resume:f.client.resume.bind(f.client),
+    inspect:f.client.inspect.bind(f.client), async recheck() { throw Error("Unexpected recheck"); },
+    async resumeSeedOnly() { throw Error("Unexpected seed start"); },
   };
   const send = () => execute(action,session,f.host);
   expect((await send()).result).toEqual({kind:"invalid",reason:"reuse-mismatch"});
   await expect(stat(path.join(f.root,f.location.relativePath))).rejects.toMatchObject({code:"ENOENT"});
+  await chmod(session.state.files[0]!.pathRef,0o644);
   await writeFile(session.state.files[0]!.pathRef,"changed");
   await expect(send()).rejects.toThrow("Prefill source changed");
   expect(f.client.adds).toEqual([]);
@@ -204,7 +210,7 @@ test.each(["add","lost reply","poll","recheck"])("a blocked read-only %s never s
   let starts = 0;
   f.host.blocked = (_,hash) => blocked && hash === f.ref.nativeId;
   io.client = {
-    id:f.client.id, resume:f.client.resume.bind(f.client),
+    capabilities:{...f.client.capabilities,readOnlySeeding:true}, id:f.client.id, resume:f.client.resume.bind(f.client),
     async ensureAdded(input) {
       if (phase === "add") blocked = true;
       return f.client.ensureAdded(input);
@@ -253,8 +259,9 @@ test("seed-only mode reaches the client and changed metainfo is rejected before 
   const {session,action,io} = await seedAction(f);
   const modes: (boolean | undefined)[] = [];
   io.client = {
-    id:f.client.id, resume:f.client.resume.bind(f.client),
+    capabilities:{...f.client.capabilities,readOnlySeeding:true}, id:f.client.id, resume:f.client.resume.bind(f.client),
     async ensureAdded(input) { modes.push(input.seedOnly); return f.client.ensureAdded(input); },
+    async recheck() { throw Error("Unexpected recheck"); },
     async resumeSeedOnly() { throw Error("Cannot resume while verifying"); },
     async inspect(ref) {
       const seen = await f.client.inspect(ref);
@@ -290,7 +297,7 @@ test("application workflows cannot bypass transfer controls", async () => {
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     if (["media/transfer-controls.ts", "media/transmission-client.ts", "media/rtorrent-client.ts"].includes(file)) continue;
     const source = await Bun.file(path.join(src, file)).text();
-    for (const [, method] of source.matchAll(/\.(resume|resumeWhenStable|resumeSeedOnly|quiesce|recheck|removeRecord|forgetSeedOnlyIntent|sealDownload)(?:!|\?\.)?\s*\(/g))
+    for (const [, method] of source.matchAll(/\.(resume|resumeWhenStable|resumeSeedOnly|quiesce|recheck|removeRecord|forgetSeedOnlyIntent|sealDownload|protectDownload)(?:!|\?\.)?\s*\(/g))
       if (!specialized.get(file)?.includes(method!)) bypasses.push(file + ":" + method);
   }
   expect(bypasses).toEqual([]);

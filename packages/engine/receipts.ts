@@ -1,3 +1,4 @@
+import { advanceDownloadProgress } from "./observation";
 import { inputKey, sameBindings } from "./apply";
 import type { Action, BatchIndex, Change, Event, Facts, Receipt } from "./values/engine";
 import type { ListingReading } from "./values/evidence";
@@ -91,21 +92,37 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
         return [{ kind: "save-files", input: result.input }];
       break;
     case "transfer": {
+      const {value,sample} = result;
+      const prior = s.transfers.find(t=>t.id===value.id);
+      if (prior && (prior.release!==value.release || prior.placement.client!==value.placement.client ||
+          prior.placement.target!==value.placement.target || prior.placement.root!==value.placement.root ||
+          (prior.registration && prior.registration!==value.registration) || (prior.identity && prior.identity!==value.identity)))
+        throw Error("Transfer observation changed registration");
+      const transfer = sample && value.state==="receiving" ? {...value,progress:{
+        ...advanceDownloadProgress({...sample,state:"downloading",complete:false},
+          prior?.progress?.offline || sample.offline ? undefined : prior?.progress),offline:sample.offline,
+      }} : value;
       const original = action.kind === "reconcile" ? s.intents.find(i => i.id === action.original)?.action : action;
       if (original?.kind === "add" && original.release === result.value.release) {
         const { client, device, target, root } = original.placement;
         const p = result.value.placement;
         const trusted = p.client === client && p.device === device && p.target === target &&
           p.root === root && result.value.authority === "managed" && result.value.state !== "absent";
-        return [{ kind: "record-transfer", transfer: result.value },
+        return [{ kind: "record-transfer", transfer },
           ...s.attempts.filter(a => a.release === original.release && (a.phase === "adding" || a.phase === "unknown"))
             .map((attempt):Change => ({ kind: "set-attempt", attempt: trusted ?
               { ...attempt, phase: "receiving", transfer: result.value.id } : { ...attempt, phase: "unknown" } }))];
       }
-      if ((action.kind === "observe-transfer" || action.kind === "resume-transfer") && action.transfer === result.value.id)
-        return [{ kind: "record-transfer", transfer: result.value }];
+      if ((action.kind === "recheck-transfer" || action.kind === "observe-transfer" || action.kind === "resume-transfer" || action.kind === "seal-transfer" ||
+          action.kind === "restore-transfer") && action.transfer === result.value.id && prior &&
+          (action.kind!=="restore-transfer" || (transfer.protection==="read-only" && sameBindings(transfer.bindings,action.bindings))))
+        return [{ kind: "record-transfer", transfer }];
       break;
     }
+    case "layout-missing":
+      if (action.kind==="inspect" && action.transfer===result.transfer && result.revision &&
+          s.transfers.some(t=>t.id===result.transfer && t.release===action.release && t.authority==="managed")) return [];
+      break;
     case "inspected":
       if (action.kind === "inspect" && action.release === result.input.key.release &&
           action.transfer === result.inspection.transfer && inputKey(result.input.key) === inputKey(result.inspection.input) &&
@@ -120,10 +137,11 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
         return [{ kind: "record-publication", publication: result.value }];
       break;
     case "delivered":
+    case "notice-cancelled":
       if (action.kind === "notify" && action.notice.item === result.notice.item &&
           action.notice.actor === result.notice.actor && action.notice.version === result.notice.version &&
           action.notice.generation === result.notice.generation)
-        return [{ kind: "set-notice", notice: { ...result.notice, state: "delivered" } }];
+        return [{ kind: "set-notice", notice: { ...result.notice, state: result.kind === "delivered" ? "delivered" : "cancelled" } }];
       break;
     case "unknown":
     case "refused":

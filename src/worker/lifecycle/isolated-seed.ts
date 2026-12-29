@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath, readlink, symlink } from "node:fs/promises";
 import path from "node:path";
 import type { Binding, File } from "@podible/engine/values/engine";
-import { captureReuseFile, captureReuseRoot, matchesReusePieces, prefillReuseFile } from "../../media/reuse-layout";
+import { readManagedObject } from "../../media/managed-object";
+import { captureReuseFile, captureReuseRoot, matchesReusePieces } from "../../media/reuse-layout";
 import { assertReusePath, type ReuseSourceFile } from "../../media/reuse-plan";
 import { startProtectedSeed } from "../../media/transfer-controls";
 import type { TorrentManifest, TorrentSnapshot } from "../../media/torrent-client";
@@ -11,7 +12,7 @@ import type { Providers } from "./providers";
 // The reducer specifies every source. Neither a matching filename nor a
 // matching length on its own authorizes copying anything from the library.
 export async function verifiedSources(contentRoot: string, manifest: TorrentManifest, metainfo: Uint8Array, hash: string,
-  existing: readonly Binding[], files: readonly File[], check: () => void) {
+  existing: readonly Binding[], files: readonly File[], check: () => void, verify = true) {
   const bindings = new Map(existing.map(binding => [binding.index, binding]));
   if (existing.length !== manifest.length || bindings.size !== existing.length)
     throw Error("Missing or duplicate file binding");
@@ -26,13 +27,17 @@ export async function verifiedSources(contentRoot: string, manifest: TorrentMani
     const revision = createHash("sha256").update(JSON.stringify([file.id, source.identity.mtimeNs, file.bytes])).digest("hex");
     if (source.identity.device !== file.device || source.size !== file.bytes || revision !== file.revision)
       throw Error("Prefill source changed");
+    const record = readManagedObject(contentRoot,source.path,{sizeBytes:file.bytes});
+    if (record?.presence !== "present" || createHash("sha256").update(JSON.stringify([
+      record.dev,record.ino,record.source,
+    ])).digest("hex") !== file.id) throw Error("Changed managed prefill source");
     assertReusePath(member.path);
     sources.push(source);
   }
-  return await matchesReusePieces(sources, metainfo, hash, check) ? sources : null;
+  return !verify || await matchesReusePieces(sources, metainfo, hash, check) ? sources : null;
 }
 
-export async function prefillBoundFiles(directory: string, manifest: TorrentManifest,
+export async function linkBoundFiles(directory: string, manifest: TorrentManifest,
   sources: readonly ReuseSourceFile[], check: () => void) {
   const created = new Set<string>();
   for (const [index, member] of manifest.entries()) {
@@ -48,19 +53,24 @@ export async function prefillBoundFiles(directory: string, manifest: TorrentMani
     }
     if (await realpath(parent) !== parent) throw Error("Prefill destination redirected");
     check();
-    await prefillReuseFile(sources[index]!, path.join(directory, member.path), check);
+    await symlink(sources[index]!.path, path.join(directory, member.path));
   }
   check();
 }
 
-// Revalidate the private layout on reconciliation too. A hardlink or
-// symlink here would defeat the separation from a published source.
-export async function assertPrivateLayout(directory: string, manifest: TorrentManifest) {
-  for (const member of manifest) {
+// A link grants no authority by itself. Every client operation rechecks
+// the exact object selected by the committed binding and its current inode.
+export async function assertLinkedLayout(directory: string, manifest: TorrentManifest, sources: readonly ReuseSourceFile[]) {
+  for (const [index, member] of manifest.entries()) {
     const file = path.join(directory, member.path);
-    const stat = await lstat(file);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== member.size || await realpath(file) !== file)
-      throw Error("Private prefill layout changed");
+    const source = sources[index]!;
+    if (await realpath(path.dirname(file)) !== path.dirname(file) ||
+        !((await lstat(file)).isSymbolicLink()) || await readlink(file) !== source.path ||
+        await realpath(file) !== source.path) throw Error("Read-only layout changed");
+    const stat = await lstat(source.path,{bigint:true});
+    if (String(stat.dev)!==source.identity.device || String(stat.ino)!==source.identity.inode ||
+        String(stat.ctimeNs)!==source.identity.ctimeNs || stat.size!==BigInt(member.size) ||
+        !stat.isFile() || stat.nlink!==1n || (stat.mode&0o222n)!==0n) throw Error("Changed read-only source");
   }
 }
 

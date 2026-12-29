@@ -342,9 +342,10 @@ export class TransmissionAdapter implements TorrentClient {
       await Bun.sleep(50);
     }
   }
-  async recheck(ref: TorrentRef) {
-    await this.quiesce(ref);
-    await this.options.rpc.call("torrent-verify", { ids: [ref.nativeId] });
+  async recheck(ref: TorrentRef, guard?:TorrentGuard) {
+    await this.quiesce(ref,guard);
+    if (guard) guard(await this.inspect(ref));
+    await this.options.rpc.call("torrent-verify", { ids: [ref.nativeId] },!!guard);
   }
   async resume(ref: TorrentRef) {
     const row = await this.owned(ref);
@@ -407,7 +408,14 @@ export class TransmissionAdapter implements TorrentClient {
     const parent = openSync(this.options.seedOnlyIntentDirectory, "r");
     try { fsyncSync(parent); } finally { closeSync(parent); }
   }
+  async protectDownload(ref: TorrentRef, guard:TorrentGuard) {
+    await this.protectFiles(ref,false,guard);
+  }
   async sealDownload(ref: TorrentRef, check?:TorrentGuard) {
+    const guard = await this.protectFiles(ref,true,check);
+    await this.resumeSeedOnly(ref,guard);
+  }
+  private async protectFiles(ref:TorrentRef, complete:boolean, check?:TorrentGuard) {
     if (!this.options.seedOnlyIntentDirectory) throw new Error("Canonical downloads require durable startup protection");
     const guard = check && ((row:TorrentSnapshot) => {
       if (!row.registrationDigest) throw Error("Missing registration identity");
@@ -416,7 +424,7 @@ export class TransmissionAdapter implements TorrentClient {
     await this.quiesce(ref,guard);
     const row = await this.owned(ref);
     guard?.(this.snapshot(ref,row));
-    if (row.totalSize === undefined || row.haveValid !== row.totalSize || row.haveUnchecked !== 0)
+    if (complete && (row.totalSize === undefined || row.haveValid !== row.totalSize || row.haveUnchecked !== 0))
       throw new Error("Cannot seal an incomplete or unchecked canonical download");
     // Persist before changing flags: an interrupted transition is repaired before daemon startup.
     await persistSeedOnlyIntent(this.options.seedOnlyIntentDirectory, { infoHash: ref.nativeId,
@@ -424,6 +432,12 @@ export class TransmissionAdapter implements TorrentClient {
     if (guard) guard(await this.inspect(ref));
     await this.options.rpc.call("torrent-set", { ids: [ref.nativeId],
       labels: [...new Set([...row.labels, SEED_ONLY_LABEL])], "files-unwanted": row.files.map((_, index) => index) },!!guard);
-    await this.resumeSeedOnly(ref,guard);
+    if (!complete) {
+      const stopped = await this.inspect(ref);
+      guard?.(stopped);
+      if (stopped.state !== "inactive" || !stopped.seedOnly)
+        throw Error("Missing durable protection for transfer recovery");
+    }
+    return guard;
   }
 }

@@ -1,6 +1,9 @@
 import { videoClock } from "../fixtures/video-providers";
 import { expect, spyOn, test, setSystemTime } from "bun:test";
-import { rename } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { forRecoveryService } from "../fixtures/inputs";
+import { RecoveryService } from "../../src/media/recovery";
+import { lstat, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
@@ -75,6 +78,173 @@ test("a stalled download survives outages and aliases, then finishes or yields t
     } finally { await s.close(); }
   }
 });
+
+test("a different torrent finishes a stalled peer and both seed the same verified object after restart", async () => {
+  for (const compatible of [true,false]) {
+    const s=await movieLibrary();
+    try {
+      using ports=s.providers();
+      using clock=videoClock(s.db);
+      const {fixture}=s;
+      const {client}=fixture.services;
+      const bytes=Buffer.alloc(5*16384,0x35);
+      const saved=bytes.subarray(0,4*16384);
+      const a=fixture.addOffer("first",1920,true,undefined,undefined,bytes);
+      const original=a.infoHash!;
+      const inspect=client.inspect.bind(client);
+      const pathFor=(hash:string,name:string)=>join(s.root,"downloads",fixture.downloads.get(hash)!.location.relativePath,name+".mkv");
+      let sealed=false, protectedA=false, checking=false, verified=false, seeding=false, partial="";
+      let rechecked=0, resumed=0;
+      Object.assign(client.capabilities,{canonicalDownloads:true,readOnlySeeding:true});
+      client.inspect=async ref=>{
+        const row=await inspect(ref);
+        const first=ref.nativeId===original;
+        const done=first ? verified : row.complete;
+        return {...row,registrationDigest:"stable-"+ref.nativeId,
+          ...(first && protectedA ? {state:checking?"checking" as const:seeding?"seeding" as const:"inactive" as const} : {}),
+          seedOnly:first?protectedA:sealed,complete:done,downloadedEver:first?saved.length:row.complete?bytes.length:0,
+          bytesDone:done?bytes.length:first?saved.length:0,uncheckedBytes:0,verifiedBytes:done?bytes.length:first?saved.length:0};
+      };
+      client.sealDownload=async(ref,guard)=>{
+        expect(ref.nativeId).not.toBe(original);
+        guard!(await client.inspect(ref));
+        sealed=true;
+      };
+      client.protectDownload=async(ref,guard)=>{
+        expect(ref.nativeId).toBe(original);
+        expect(sealed).toBe(true);
+        guard(await client.inspect(ref));
+        protectedA=true;
+      };
+      client.recheck=async(ref,guard)=>{
+        if (ref.nativeId!==original) return; // private clone verification on a CoW-capable filesystem
+        expect(protectedA).toBe(true);
+        guard!(await client.inspect(ref));
+        expect((await lstat(partial)).isSymbolicLink()).toBe(true);
+        expect((await readFile(partial)).equals(bytes)).toBe(true);
+        rechecked++;
+        checking=true;
+      };
+      client.resumeSeedOnly=async(ref,guard)=>{
+        expect(ref.nativeId).toBe(original);
+        expect(verified).toBe(true);
+        guard!(await client.inspect(ref));
+        seeding=true;
+        resumed++;
+      };
+      const id=s.enqueue().id;
+      const turn=async()=>{
+        using db=openDatabase(join(s.root,"app.sqlite"));
+        const repo=testStores(db);
+        clock.advance(db);
+        expect(await operationDispatcher({...s.context,db:repo.db,getSettings:()=>repo.settings.ensureSettings()})()).toBe(true);
+        const run=repo.operations.get("acquisition:movie:"+id);
+        expect(run?.failures,JSON.stringify(run)).toBe(0);
+      };
+      await turn();
+      partial=pathFor(original,a.title);
+      await writeFile(partial,saved,{flag:"wx"});
+      const b=fixture.addOffer("other",1920,false,undefined,undefined,compatible?bytes:Buffer.alloc(bytes.length,0x43));
+      expect(b.infoHash).not.toBe(original);
+      fixture.downloads.get(original)!.polls+=610;
+      await turn();
+      expect(fixture.stats.snatches).toBe(2);
+      const second=pathFor(b.infoHash!,b.title);
+      expect(await lstat(second).then(s=>s.isSymbolicLink()).catch(()=>false)).toBe(false);
+      await turn();
+      expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(0);
+      expect(sealed).toBe(true);
+      expect(resumed).toBe(0);
+      const retained=()=>s.db.query("SELECT t.native_id, f.file_id FROM lifecycle_transfer_files f JOIN lifecycle_transfers t ON t.id=f.transfer_id").all();
+      if (compatible) {
+        expect(rechecked).toBe(1);
+        expect(await realpath(partial)).toBe(await realpath(second));
+        expect(retained()).toHaveLength(2);
+        expect(new Set(retained().map(r=>(r as {file_id:string}).file_id)).size).toBe(1);
+        checking=false;
+        verified=true;
+        await turn();
+        expect(rechecked).toBe(1);
+        expect(resumed).toBe(1);
+        expect(seeding).toBe(true);
+      } else {
+        expect(rechecked).toBe(0);
+        expect(protectedA).toBe(false);
+        expect((await readFile(partial)).equals(saved)).toBe(true);
+        expect(retained()).toHaveLength(1);
+      }
+      expect(fixture.stats.removals).toBe(0);
+    } finally {await s.close();}
+  }
+},15000);
+
+test("a sealed seed whose object was lost recovers from a verified peer without regaining writes", async () => {
+  const s=await movieLibrary();
+  try {
+    using ports=s.providers();
+    using clock=videoClock(s.db);
+    const bytes=Buffer.alloc(16384,0x55);
+    const a=s.fixture.addOffer("A",1920,false,undefined,undefined,bytes);
+    const {client}=s.fixture.services;
+    const inspect=client.inspect.bind(client);
+    const sealed=new Set<string>();
+    let lost=false, stopped=false, checked=false, started=false;
+    Object.assign(client.capabilities,{canonicalDownloads:true,readOnlySeeding:true});
+    client.inspect=async ref=>{
+      const row=await inspect(ref);
+      const failed=ref.nativeId===a.infoHash && lost;
+      return {...row,seedOnly:sealed.has(ref.nativeId),uncheckedBytes:0,downloadedEver:row.bytesDone!,
+        verifiedBytes:failed && !checked?0:row.bytesDone!,
+        ...(failed && {state:started?"seeding" as const:"inactive" as const,complete:checked,
+          errorKind:checked?null:"storage" as const})};
+    };
+    client.sealDownload=async(ref,guard)=>{
+      guard!(await client.inspect(ref));
+      sealed.add(ref.nativeId);
+    };
+    client.protectDownload=async(ref,guard)=>{
+      expect(sealed.has(ref.nativeId)).toBe(true);
+      guard(await client.inspect(ref));
+      stopped=true;
+    };
+    client.recheck=async(ref,guard)=>{
+      expect(stopped).toBe(true);
+      guard!(await client.inspect(ref));
+      checked=true;
+    };
+    client.resumeSeedOnly=async(ref,guard)=>{
+      expect(checked).toBe(true);
+      guard!(await client.inspect(ref));
+      started=true;
+    };
+    const turn=async()=>{
+      clock.advance();
+      expect(await operationDispatcher(s.context)()).toBe(true);
+    };
+    s.enqueue();
+    await turn();
+    await turn();
+    const first=join(s.root,"downloads",s.fixture.downloads.get(a.infoHash!)!.location.relativePath,a.title+".mkv");
+    const old=await realpath(first);
+    await unlink(old);
+    lost=true;
+    const b=s.fixture.addOffer("B",1280,false,undefined,undefined,bytes);
+    const service=new RecoveryService(forRecoveryService(s.repo));
+    const key={namespace:"movie-target" as const,id:String(s.request.targetId)};
+    const preview=service.preview({targets:[key]}).resources[0]!;
+    const result=service.recover({operationId:randomUUID(),targets:[{key,expectedRevision:preview.revision,action:"queue-acquisition"}]});
+    const run="acquisition:"+result.results[0]!.acquisitionIds![0]!;
+    for (let i=0;i<5 && s.repo.operations.get(run)?.status!=="done";i++) await turn();
+    expect(s.repo.operations.get(run)?.status).toBe("done");
+    expect(started).toBe(true);
+    const second=join(s.root,"downloads",s.fixture.downloads.get(b.infoHash!)!.location.relativePath,b.title+".mkv");
+    expect(await realpath(first)).toBe(await realpath(second));
+    expect(await realpath(first)).not.toBe(old);
+    expect(await readFile(first)).toEqual(bytes);
+    expect(s.fixture.stats.snatches).toBe(2);
+    expect(s.fixture.stats.removals).toBe(0);
+  } finally {await s.close();}
+},15000);
 
 test("full storage before and after torrent admission preserves the same selected release", async () => {
   await using f = await fixture();

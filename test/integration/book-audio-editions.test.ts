@@ -242,7 +242,9 @@ test("targeted download failure cannot enqueue generic recovery or leak private 
     record.snapshot.observedAt=new Date().toISOString();
     await f.until(()=>f.op(request.jobId!).due_ms>before);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
-    expect(f.torrentClient.adds).toHaveLength(1);
+    // An edition may try another recording of the same performance
+    // within the existing acquisition. It cannot widen to the drama.
+    expect([...f.torrentClient.adds].sort()).toEqual([f.hash("reading"),f.hash("copy0")].sort());
     expect(f.db.query("SELECT receipt FROM operations WHERE kind='acquisition'").values()).toEqual([[request.jobId!]]);
     expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
     const response = JSON.stringify(await f.caller.book.audioEditionRequests(f.params));

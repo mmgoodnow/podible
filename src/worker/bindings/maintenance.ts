@@ -1,3 +1,4 @@
+import { publicationDecision } from "@podible/lifecycle/engine-decision";
 import { engineRetirement, withdrawnRegistration } from "../../runtime/persistence/engine-retirement";
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
@@ -406,7 +407,7 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
     },
   };
 
-  const inspection: Omit<SeedCheck, "receipt" | "client"> = {
+  const inspection: Omit<SeedCheck, "receipt" | "client" | "repair"> = {
     active, log,
     roots: () => storageRoots(services.getSettings()),
     itemDownloads: services.itemServices?.storage.downloadRoot,
@@ -425,6 +426,17 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
       operationId, clientId: ref.clientId, infoHash: ref.nativeId,
       check: () => checkOptimisticSeed({
         ...inspection,
+        repair:{
+          pending:revision=>config.getJsonState<string>("seed-repair:"+revision) ?? "",
+          authorize: (revision,repair)=>turn.transaction(()=>{
+            const target="transfer:"+operationId;
+            const action=publicationDecision({kind:"view-observed",target,revision,mount:"verified",
+              content:"present",view:"missing",wanted:records.ownsOptimisticRegistration(operationId),blocked:false},
+              {db,id:"seed-repair:"+crypto.randomUUID(),repair}).action;
+            if (action!=="repair-view") throw Error("Unapproved seed repair");
+          }),
+          save:(revision,phase)=>turn.transaction(()=>config.setJsonState("seed-repair:"+revision,phase)),
+        },
         client: provider({ active }, async (scope, downloads, rootId) => {
           const client = scope
             ? await (services.stewardshipAdapters?.optimistic?.client?.(scope) ?? managedClient(formatJobs[scope.media].rootId, downloads))

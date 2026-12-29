@@ -1,7 +1,7 @@
 import type { Event, ResourceRef, Sweep } from "./values/engine";
 
 type Collection = Extract<Event, { kind: "collect" }>;
-const kinds = new Set<ResourceRef["kind"]>(["item", "acquisition", "version", "publication", "transfer", "file"]);
+const kinds = new Set<ResourceRef["kind"]>(["item", "acquisition", "version", "publication", "transfer", "file", "location"]);
 function key({ kind, id }: ResourceRef) {
   return kinds.has(kind) && typeof id === "string" && id.trim() ? kind + ":" + id : "";
 }
@@ -24,7 +24,11 @@ export function markAndSweep({ graph, candidates, release }: Collection, at: str
     const id = key(node);
     if (!id || outgoing.has(id)) return;
     outgoing.set(id, []);
-    if (node.managed === true) managed.add(id);
+    if (node.kind==="location") {
+      if (!node.location?.revision || !["object","projection"].includes(node.location.role) ||
+          !["present","missing","unknown"].includes(node.location.presence)) return;
+      if (node.location.presence==="unknown") live.add(id);
+    } else if (node.managed === true) managed.add(id);
     else if (node.managed === false || node.kind === "transfer" || node.kind === "file") live.add(id);
   }
   for (const { from, to } of graph.edges) {

@@ -1,10 +1,11 @@
 import { segment } from "@podible/books/files";
-import { createHash, randomUUID } from "node:crypto";
-import { constants, promises as fs, type BigIntStats } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 import { finalizedCanonicalObject } from "../media/canonical-download";
-import { adoptedFilePath, adoptedRecordName, adoptedRecordSchema, matchesIdentity } from "../media/storage-paths";
+import { adoptedFilePath } from "../media/storage-paths";
+import { adoptManagedObject, readManagedObject, resolveManagedSource } from "../media/managed-object";
 import { z } from "zod";
 import {
   initializeManagedContent,
@@ -127,12 +128,6 @@ export async function prepareBookStorage(libraryRoot: string): Promise<string> {
   return contentRoot;
 }
 
-async function assertBookRecord(source:string, before:BigIntStats) {
-  const record = adoptedRecordSchema.parse(await readRecord(path.join(path.dirname(source), adoptedRecordName)));
-  if (path.basename(source) !== record.name || !matches(before, record))
-    throw new Error("Canonical book content identity changed");
-}
-
 // Retirement can verify an existing library, never initialize or repair it.
 export async function assertBookObjects(libraryRoot: string, files: readonly string[]) {
   const root = path.join(await fs.realpath(libraryRoot), ".podible", "content");
@@ -140,110 +135,43 @@ export async function assertBookObjects(libraryRoot: string, files: readonly str
   for (const file of files) {
     if (!adoptedFilePath.test(path.relative(root,file)) || path.resolve(file)!==file ||
         await fs.realpath(path.dirname(file))!==path.dirname(file)) throw Error("Unmanaged book destination");
-    await assertBookRecord(file, await fs.lstat(file, {bigint:true}));
+    if (readManagedObject(root,file,{contentOwner:owner})?.presence!=="present") throw Error("Canonical book content identity changed");
   }
   return owner;
 }
 
-function fingerprint(info: BigIntStats) {
-  return { dev: String(info.dev), ino: String(info.ino), size: String(info.size), mtimeNs: String(info.mtimeNs) };
-}
-
-function matches(info: BigIntStats, record: ReturnType<typeof fingerprint>) {
-  return info.isFile() && matchesIdentity(info, record);
-}
-
-async function assertSource(source: string, before: BigIntStats) {
-  if ((await fs.realpath(path.dirname(source))) !== path.dirname(source) || !matches(await fs.lstat(source, { bigint: true }), fingerprint(before)))
-    throw new Error("Book source changed or traverses a symlink");
-}
-
-async function claimRecord(file: string, record: z.infer<typeof adoptedRecordSchema>) {
-  if (await lstat(file)) return adoptedRecordSchema.parse(await readRecord(file));
-  const temporary = path.join(path.dirname(file), `.podible-claim-${randomUUID()}`);
-  const handle = await fs.open(temporary, "wx", 0o600);
-  try {
-    await handle.writeFile(JSON.stringify(record));
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    // Atomic, no-overwrite publication: a crash can leave a claim, never partial JSON.
-    try {
-      await fs.link(temporary, file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-    await syncDirectory(path.dirname(file));
-    return adoptedRecordSchema.parse(await readRecord(file));
-  } finally {
-    await fs.unlink(temporary);
-  }
-}
-
-/** Sources must be finalized: hardlinks deliberately share bytes, never copy or chmod them. */
-export async function adoptBookContent(libraryRoot: string, sourcePath: string, stableKey?: string): Promise<string> {
+/** Verified downloads become read-only managed objects. External imports
+ * can only be isolated with a reflink and keep their original files. */
+export async function adoptBookContent(libraryRoot: string, sourcePath: string, stableKey?: string, check:()=>void=()=>{}): Promise<string> {
   if (stableKey !== undefined && (typeof stableKey !== "string" || !stableKey.length))
     throw new Error("Book content stable key must be a nonempty string");
   const contentRoot = await prepareBookStorage(libraryRoot);
   const source = path.resolve(sourcePath);
   if (await finalizedCanonicalObject(contentRoot, source)) return source;
-  // A hardlinked leaf's realpath can name its peer on macOS; validate parents and lstat the leaf.
-  if ((await fs.realpath(path.dirname(source))) !== path.dirname(source) || !(await fs.lstat(source)).isFile())
-    throw new Error("Book source must be a canonical regular file without symlink traversal");
-  const handle = await fs.open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const before = await handle.stat({ bigint: true });
-    if (!before.isFile()) throw new Error("Book source must be a regular file");
-    const marker = await fs.lstat(path.join(contentRoot, markerName), { bigint: true });
-    if (marker.dev === before.dev && marker.ino === before.ino)
-      throw new Error("Cannot adopt a book ownership marker");
-    if (source.startsWith(`${contentRoot}${path.sep}`)) {
-      const relative = path.relative(contentRoot, source);
-      if (!adoptedFilePath.test(relative))
-        throw new Error("Source is not owned canonical book content");
-      await assertBookRecord(source,before);
-      await assertOwner(contentRoot);
-      return source;
-    }
-    const key = createHash("sha256").update(stableKey === undefined
-      ? `inode\0${before.dev}:${before.ino}:${before.birthtimeNs}`
-      : `key\0${stableKey}`).digest("hex");
-    return await serialized(`object:${contentRoot}:${key}`, async () => {
-      await assertSource(source, before);
-      await assertOwner(contentRoot);
-      let parent = contentRoot;
-      for (const part of ["files", key.slice(0, 2), key]) {
-        parent = path.join(parent, part);
-        await directory(parent);
-      }
-      const extension = path.extname(source).toLowerCase();
-      const record = await claimRecord(path.join(parent, adoptedRecordName), {
-        ...fingerprint(before),
-        name: `content${/^\.[a-z0-9]{1,16}$/.test(extension) ? extension : ""}`,
-      });
-      if (!matches(before, record)) throw new Error("Book content identity is occupied by a different or changed file");
-      const destination = path.join(parent, record.name);
-      await assertOwner(contentRoot);
-      await assertSource(source, before);
-      try {
-        await fs.link(source, destination);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      const stored = await fs.lstat(destination, { bigint: true });
-      if ((await fs.realpath(parent)) !== parent || !matches(stored, record))
-        throw new Error("Book content destination collision or changed file");
-      await assertSource(source, before);
-      if (!matches(await handle.stat({ bigint: true }), record)) throw new Error("Book source changed during adoption");
-      await assertOwner(contentRoot);
-      await syncDirectory(parent);
-      return destination;
-    });
-  } finally {
-    await handle.close();
+  if (await fs.realpath(path.dirname(source)) !== path.dirname(source))
+    throw Error("Book source must be a canonical regular file without symlink traversal");
+  const projected=(await fs.lstat(source)).isSymbolicLink();
+  const original=projected ? resolveManagedSource(contentRoot,source,true) : source;
+  const before=await fs.lstat(original,{bigint:true});
+  if (!before.isFile()) throw Error("Book source must be a regular file");
+  const marker = await fs.lstat(path.join(contentRoot, markerName), { bigint: true });
+  if (marker.dev === before.dev && marker.ino === before.ino) throw Error("Cannot adopt a book ownership marker");
+  if (source.startsWith(contentRoot+path.sep)) {
+    if (!adoptedFilePath.test(path.relative(contentRoot,source)) ||
+        readManagedObject(contentRoot,source)?.presence!=="present") throw Error("Source is not owned canonical book content");
+    return source;
   }
+  const key = createHash("sha256").update(stableKey === undefined
+    ? `inode\0${before.dev}:${before.ino}:${before.birthtimeNs}`
+    : `key\0${stableKey}`).digest("hex");
+  return serialized(`object:${contentRoot}:${key}`, async () => {
+    await assertOwner(contentRoot);
+    const extension = path.extname(source).toLowerCase();
+    const name = "content"+(/^\.[a-z0-9]{1,16}$/.test(extension) ? extension : "");
+    const relativePath = path.join("files",key.slice(0,2),key,name);
+    return adoptManagedObject({contentRoot,source,id:key,relativePath,sizeBytes:Number(before.size),check,external:true,
+      expected:{dev:String(before.dev),ino:String(before.ino),size:String(before.size),mtimeNs:String(before.mtimeNs)}});
+  });
 }
 
 export function bookViewDirectory(book: { id: number; title: string; author: string }): string {
@@ -304,6 +232,10 @@ function regularFilesToAdopt(repo: BookStorageRepo, libraryRoot: string): Librar
         const relative = path.relative(libraryRoot, original);
         if (!relative || original === file.path || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
           || relative.includes("\\") || relative.includes("\0") || relative.split(path.sep).some((part) => part.startsWith(".podible"))) continue;
+        // A recorded source is already a projection or a retained external
+        // original. Only old inode-identical entries need conversion.
+        const record = readManagedObject(contentRoot,file.path);
+        if (record?.source===original) continue;
         const collisionKey = relative.normalize("NFC").toLowerCase();
         const previous = entries.get(collisionKey);
         if (previous && previous.contentPath !== file.path) throw new Error(`Conflicting legacy book identity: ${relative}`);

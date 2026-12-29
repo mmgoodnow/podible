@@ -1,6 +1,6 @@
 import { afterEach, expect, test, setSystemTime } from "bun:test";
 import { copyFileSync, readFileSync, realpathSync, readdirSync, renameSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { requestGrace } from "@podible/engine/retention";
 import { exercise, first, originalParts, replacement } from "../architecture/lifecycle-book-upgrade";
 import { part } from "../architecture/lifecycle-library";
@@ -71,10 +71,13 @@ test("a multipart audiobook retires old and withdrawn registrations without chan
       .toBeGreaterThan(0);
     const { review,removed }=maintenance(f,[...originalParts,...replacement]);
     const part = current[1]!.path;
-    renameSync(part,part+".missing");
+    // Simulate a missing volume without modifying the immutable object
+    // itself. Renaming the payload and back changes its ctime.
+    const volume = dirname(part);
+    renameSync(volume,volume+".missing");
     await review(); await review();
     expect(removed).toEqual([]);
-    renameSync(part+".missing",part);
+    renameSync(volume+".missing",volume);
     const version=selected[0]!.version;
     const records=f.db.query<{seal:string},[string]>("SELECT seal FROM lifecycle_playback_records WHERE version_id=?").all(version);
     expect(records).toHaveLength(1);

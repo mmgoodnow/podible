@@ -1,6 +1,6 @@
 import { canRefreshDemand, sameGrant } from "@podible/engine/demand";
 import { apply } from "@podible/engine/step";
-import type { Admission, Decision, Defect, Demand, Event, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
+import type { Admission, Decision, Defect, Demand, Event, ImportGrant, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
 import { awaitingEffect, awaitingPublication, awaitingStart } from "@podible/lifecycle/engine-decision";
 import type { journal } from "@podible/lifecycle/engine-journal";
@@ -13,7 +13,7 @@ export function some<T>(xs: readonly T[]):Some<T> {
   return xs as Some<T>;
 }
 export type Setup = {
-  catalog:Catalog; demands:Demand[]; active:Version[]; policy:Policy; fields:readonly Field[]; reader:string; schema:string
+  catalog:Catalog; demands:Demand[]; importGrant?:ImportGrant; active:Version[]; policy:Policy; fields:readonly Field[]; reader:string; schema:string
   defects?: Defect[]; files?: File[]; inspections?: Inspection[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
 };
 export type { FeedOffer } from "../../media/lifecycle-listings";
@@ -44,7 +44,7 @@ function initial(id:string, setup:Setup):Slice {
   return {
     guards:[{scope:"catalog",id:catalog.work,revision:catalog.revision},{scope:"lease",id,revision:"0"}],
     catalog:{work:catalog.work,revision:catalog.revision,fields,items:catalog.items,...(catalog.itemSets && {itemSets:catalog.itemSets}),
-      queries:[{id:query.id,items}]}, policy, demands,
+      queries:[{id:query.id,items}]}, policy, demands, ...(setup.importGrant && {importGrant:setup.importGrant}),
     searches:[{endpoint:"indexers",query:query.id,items,status:"due"}],
     admissions:[],devices:[],acquisitions:[],attempts:[],batches:[],fileLists:[],readings:[],
     extents:setup.extents ?? [],transfers:[],files:setup.files ?? [],inspections:setup.inspections ?? [],versions:setup.active,publications:[],defects:setup.defects ?? [],
@@ -72,6 +72,12 @@ export function restore(id:string, rows:Row[], prior?:Session): Session {
     const event:Event = JSON.parse(row.event);
     const result = event.kind === "receipt" ? event.receipt.result : undefined;
     const facts = turn > 0 && row.facts ? JSON.parse(row.facts) : undefined;
+    if (facts?.audience) {
+      if (!state.importGrant || result?.kind!=="publication" ||
+          !Array.isArray(facts.audience) || facts.audience.some((d:Demand)=>d.state!=="wanted" || d.item!==state.importGrant!.item))
+        throw Error("Invalid publication audience");
+      state={...state,demands:facts.audience};
+    }
     if (facts?.demands) {
       if (last && awaitingPublication(last) ? result?.kind!=="publication" :
           last && awaitingStart(last) ? result?.kind!=="transfer" : event.kind !== "batch" && event.kind !== "due")

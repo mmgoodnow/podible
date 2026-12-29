@@ -22,8 +22,8 @@ async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-storage-")));
   temporaryRoots.push(root);
   const libraryRoot = path.join(root, "library");
-  const source = path.join(root, "original.epub");
-  await fs.mkdir(libraryRoot);
+  const source = path.join(libraryRoot, ".podible", "downloads", "original.epub");
+  await fs.mkdir(path.dirname(source),{ recursive:true });
   await fs.writeFile(source, "immutable finalized book", { mode: 0o644 });
   return { root, libraryRoot, source };
 }
@@ -69,14 +69,16 @@ describe("book canonical content", () => {
     expect(await fs.readdir(libraryRoot)).toEqual([".podible"]);
   });
 
-  test("adoption hardlinks without copying, chmod, source deletion or presentation changes", async () => {
+  test("adoption keeps one read-only inode behind an exact seed symlink", async () => {
     const { libraryRoot, source } = await fixture();
     const before = await fs.stat(source);
     const canonical = await adoptBookContent(libraryRoot, source);
     const stored = await fs.stat(canonical);
     expect(canonical.startsWith(`${bookContentRoot(libraryRoot)}/`)).toBe(true);
-    expect([stored.dev, stored.ino, stored.mode, stored.size, stored.mtimeMs]).toEqual([before.dev, before.ino, before.mode, before.size, before.mtimeMs]);
-    expect(stored.nlink).toBe(before.nlink + 1);
+    expect([stored.dev, stored.ino, stored.size, stored.mtimeMs]).toEqual([before.dev, before.ino, before.size, before.mtimeMs]);
+    expect(stored.nlink).toBe(1);
+    expect(stored.mode & 0o222).toBe(0);
+    expect(await fs.readlink(source)).toBe(canonical);
     expect(await fs.readFile(source, "utf8")).toBe("immutable finalized book");
     expect(await adoptBookContent(libraryRoot, source)).toBe(canonical);
     expect(await adoptBookContent(libraryRoot, canonical)).toBe(canonical);
@@ -84,14 +86,14 @@ describe("book canonical content", () => {
     expect(await fs.readdir(libraryRoot)).toEqual([".podible"]);
   });
 
-  test("arbitrary stable keys are hashed and same-inode renamed sources reuse the original extension", async () => {
+  test("arbitrary stable keys are hashed and an unregistered alias has no authority", async () => {
     const { root, libraryRoot, source } = await fixture();
     const key = "release:../outside\\name\0:edition/file:123";
     const canonical = await adoptBookContent(libraryRoot, source, key);
     expect(canonical.includes(createHash("sha256").update(`key\0${key}`).digest("hex"))).toBe(true);
     const renamed = path.join(root, "renamed.PDF");
     await fs.rename(source, renamed);
-    expect(await adoptBookContent(libraryRoot, renamed, key)).toBe(canonical);
+    await expect(adoptBookContent(libraryRoot, renamed, key)).rejects.toThrow();
     expect(path.extname(canonical)).toBe(".epub");
     expect((await fs.stat(renamed)).ino).toBe((await fs.stat(canonical)).ino);
     await expect(adoptBookContent(libraryRoot, renamed, "")).rejects.toThrow("nonempty");
@@ -102,26 +104,30 @@ describe("book canonical content", () => {
     const canonical = await adoptBookContent(libraryRoot, source, "same-key");
     const different = path.join(root, "different.epub");
     await fs.copyFile(source, different);
-    await expect(adoptBookContent(libraryRoot, different, "same-key")).rejects.toThrow("different or changed");
+    await expect(adoptBookContent(libraryRoot, different, "same-key")).rejects.toThrow("ownership changed");
     expect((await fs.stat(source)).ino).toBe((await fs.stat(canonical)).ino);
     expect(await fs.readFile(canonical, "utf8")).toBe("immutable finalized book");
   });
 
-  test("retries recover both an already-linked object and a durable claim awaiting its link", async () => {
+  test("a restart completes the durable claim after exchange, without recreating missing bytes", async () => {
     const { libraryRoot, source } = await fixture();
     const canonical = await adoptBookContent(libraryRoot, source, "crash-retry");
     expect(await adoptBookContent(libraryRoot, source, "crash-retry")).toBe(canonical);
-    await fs.unlink(canonical);
+    const receipt = path.join(path.dirname(canonical), ".podible-file.json");
+    await fs.rename(receipt, receipt+".pending");
     expect(await adoptBookContent(libraryRoot, source, "crash-retry")).toBe(canonical);
     expect((await fs.stat(source)).ino).toBe((await fs.stat(canonical)).ino);
     expect((await fs.readdir(path.dirname(canonical))).sort()).toEqual([".podible-file.json", "content.epub"]);
+    await fs.unlink(canonical);
+    await expect(adoptBookContent(libraryRoot, source, "crash-retry")).rejects.toThrow();
+    expect(await fs.readlink(source)).toBe(canonical);
   });
 
-  test("concurrent adoptions of one key create one canonical hardlink", async () => {
+  test("concurrent adoptions of one key create one canonical object", async () => {
     const { libraryRoot, source } = await fixture();
     const paths = await Promise.all(Array.from({ length: 20 }, () => adoptBookContent(libraryRoot, source, "parallel")));
     expect(new Set(paths).size).toBe(1);
-    expect((await fs.stat(source)).nlink).toBe(2);
+    expect((await fs.stat(source)).nlink).toBe(1);
   });
 
   test("source symlinks, parent symlinks, directories and FIFOs fail closed", async () => {
@@ -190,8 +196,9 @@ describe("book canonical content", () => {
   test("a modified source violates the immutable identity rather than silently reusing the claim", async () => {
     const { libraryRoot, source } = await fixture();
     await adoptBookContent(libraryRoot, source, "immutable");
+    await fs.chmod(source,0o644);
     await fs.writeFile(source, "a changed finalized source");
-    await expect(adoptBookContent(libraryRoot, source, "immutable")).rejects.toThrow("different or changed");
+    await expect(adoptBookContent(libraryRoot, source, "immutable")).rejects.toThrow("changed file");
   });
 });
 
@@ -294,20 +301,19 @@ describe("book view reconciliation", () => {
     expect((await fs.lstat(legacy)).isFile()).toBe(true);
   });
 
-  test("identity paths beneath a configured root alias retire only inode-verified old regular files", async () => {
-    const { root, libraryRoot } = await fixture();
+  test("identity paths beneath an alias never authorize removal of unrelated regular files", async () => {
+    const { root, libraryRoot, source } = await fixture();
     const alias = path.join(root, "configured-library");
     await fs.symlink(libraryRoot, alias);
     const oldRealPath = path.join(libraryRoot, "Old Author/Old Title/Original.epub");
     const identity = path.join(alias, "Old Author/Old Title/Original.epub");
     await fs.mkdir(path.dirname(oldRealPath), { recursive: true });
     await fs.writeFile(oldRealPath, "legacy finalized bytes");
-    const canonical = await adoptBookContent(alias, oldRealPath, "file:1");
-    const { repo } = fakeRepo([{ id: 1, path: canonical, identity_path: identity, size: "legacy finalized bytes".length }]);
-    await reconcileBookView(repo, alias);
-    expect(await exists(oldRealPath)).toBe(false);
-    expect(await fs.readFile(canonical, "utf8")).toBe("legacy finalized bytes");
-    expect((await reconcileBookView(repo, alias)).unchanged).toBe(1);
+    const canonical = await adoptBookContent(alias, source, "file:1");
+    const { repo } = fakeRepo([{ id: 1, path: canonical, identity_path: identity }]);
+    await expect(reconcileBookView(repo, alias)).rejects.toThrow();
+    expect(await fs.readFile(oldRealPath, "utf8")).toBe("legacy finalized bytes");
+    expect(await fs.readFile(canonical, "utf8")).toBe("immutable finalized book");
     expect(repo.assets.getAssetFiles(7)[0]!.identity_path).toBe(identity);
   });
 
@@ -317,7 +323,7 @@ describe("book view reconciliation", () => {
     const missing = path.join(libraryRoot, "Old/Missing.epub");
     const privatePath = path.join(libraryRoot, ".podible/downloads/source.epub");
     await fs.mkdir(path.dirname(privatePath), { recursive: true });
-    await fs.link(source, privatePath);
+    await fs.symlink(canonical, privatePath);
     const { repo, assetFiles } = fakeRepo([{ id: 1, path: canonical, identity_path: missing }]);
     await reconcileBookView(repo, libraryRoot);
     for (const identity of [source, privatePath, canonical]) {

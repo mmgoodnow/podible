@@ -14,6 +14,13 @@ export const storageRelativePath = z.string().min(1).refine(value => !path.isAbs
   !/[\\\x00-\x1f\x7f]/.test(value) && value.split("/").every(part => part && part !== "." && part !== ".."));
 export const storageSize = z.number().int().nonnegative().safe();
 
+// Old rows can still be read. New files are addressed by the same stable
+// fingerprint that was committed with the inspection.
+export const managedId = z.union([z.string().regex(/^[a-f0-9]{64}$/), z.string().uuid()]);
+export function managedPath(id: string, extension: string) {
+  return managedId.parse(id).length === 64 ? id + extension : objectPath(id, extension);
+}
+
 export function objectPath(id: string, extension: string) {
   return `files/${id.slice(0, 2)}/${id}${extension}`;
 }

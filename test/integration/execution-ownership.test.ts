@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import * as openLibrary from "../../src/library/openlibrary";
 import { initializeApplication } from "../../src/db";
 import { storesForJobs, testStores } from "../fixtures/stores";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { defaultSettings } from "@podible/application/settings";
@@ -75,7 +75,8 @@ test("durable import respects the filesystem-refresh lane", async () => {
   const repo = testStores(db);
   repo.settings.updateSettings(defaultSettings({ libraryRoot: path.join(root, "library") }));
   const book = repo.catalog.createBook({ title: "Lane fixture", author: "Test" });
-  const source = path.join(root, "source.pdf");
+  await mkdir(path.join(root, "library"),{recursive:true});
+  const source = path.join(root, "library", "source.pdf");
   await writeFile(source, "%PDF-fixture");
   const rpc = rpcContext(repo, rpcToken(repo, "admin"));
   const { jobId, release } = await rpc.execute(importRouter.routes.manual,

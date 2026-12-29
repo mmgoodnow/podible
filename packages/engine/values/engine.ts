@@ -36,6 +36,11 @@ export type Demand = {
   pin?: { kind: "release" | "edition", id: Id, revision?: Revision }
     | { kind: "ordered", id: Id, releases: Some<Id> }
 }
+// An explicit import authorizes one immutable selection, independently
+// of who currently wants or may be notified about its publication.
+export type ImportGrant = {
+  owner: Id, item: Id, selection: Revision, releases: Some<Id>
+}
 export type Policy = {
   revision: Revision
   profiles: readonly { item: Id, profile: Profile }[]
@@ -64,7 +69,18 @@ export type Claim = {
 export type Assignment = {
   item: Id, owner?: Id, reason: "initial" | "upgrade", key: BatchKey
 }
+export type PublicationCoverage = {
+  missing: readonly Id[]
+  members: readonly {
+    item: Id, version: Id | null, files: readonly Id[], wanted: boolean, eligible: boolean
+  }[]
+}
+export type Recovery = {
+  kind: "recover-items", target: Id, revision: Revision
+  missing: readonly Id[], items: readonly Id[], selections: readonly { item: Id, version: Id }[]
+}
 export type ViewObservation = {
+  coverage?: PublicationCoverage
   target: Id, revision: Revision, mount: "verified" | "unavailable"
   content: "present" | "missing" | "unknown" | "not-selected"
   view: "present" | "missing" | "conflict" | "unknown" | "not-selected"
@@ -97,6 +113,11 @@ export type Placement = {
 export type Binding = { index: number, file: Id, revision: Revision }
 export type Transfer = {
   identity?: Id
+  registration?: Id
+  progress?: { lastBytes: number, startedAt: number, progressedAt: number, now: number, offline: boolean }
+  seal?: boolean
+  missingLayout?: Revision
+  prefilled?: boolean
   id: Id, release: Id, placement: Placement, authority: "managed" | "external" | "unknown"
   bindings: readonly Binding[]
   protection: "isolated-writes" | "read-only" | "unverified"
@@ -145,13 +166,15 @@ export type Resource = {
 // A bounded dependency closure. An edge says its source needs its target
 // now. Provenance and completed operations do not keep their inputs alive.
 export type ResourceRef = {
-  kind: "acquisition" | "item" | "version" | "publication" | "transfer" | "file"
+  kind: "acquisition" | "item" | "version" | "publication" | "transfer" | "file" | "location"
   id: Id
 }
 export type OwnershipGraph = {
   revision: Revision
   complete: boolean
-  nodes: readonly (ResourceRef & { managed?: boolean })[]
+  nodes: readonly (ResourceRef & { managed?: boolean
+    location?: { role:"object"|"projection", presence:"present"|"missing"|"unknown", revision:Revision }
+  })[]
   edges: readonly { from: ResourceRef, to: ResourceRef }[]
   roots: readonly {
     resource: ResourceRef
@@ -170,7 +193,7 @@ export type Ownership = {
   unresolved: boolean, protectedUntil?: Instant
 }
 export type Admission = {
-  release: Id, revision: Revision, placement: Placement
+  release: Id, revision: Revision, placement: Placement, identity?: Id
   approval: "granted" | "required" | "denied", reserveBytes?: number
 }
 
@@ -208,9 +231,12 @@ export type Action =
   | { kind: "assist", key: InputKey, model: ModelRevision }
   | { kind: "get-file-list", release: Id, revision: Revision }
   | { kind: "add", release: Id, expected: FileKey, placement: Placement,
-      access: { kind: "isolated-writes" } | { kind: "read-only", existing: Some<Binding> } }
+      access: { kind: "isolated-writes", peer?: Id } | { kind: "read-only", existing: Some<Binding> } }
   | { kind: "reconcile", original: Id, placement: Placement }
   | { kind: "resume-transfer", transfer: Id }
+  | { kind: "recheck-transfer", transfer: Id, revision: Revision }
+  | { kind: "seal-transfer", transfer: Id }
+  | { kind: "restore-transfer", transfer: Id, source: Id, bindings: Some<Binding> }
   | { kind: "observe-transfer" | "stop-transfer" | "remove-registration", transfer: Id }
   | { kind: "inspect", release: Id, expected?: FileKey, transfer?: Id }
   | { kind: "publish" | "check-publication", version: Id, destination: Id, bindings: Some<Binding>,
@@ -231,10 +257,12 @@ export type Receipt = {
     | { kind: "listings-read", value: ListingReading }
     | { kind: "files-read", value: FileReading }
     | { kind: "file-list", input: FileIndex }
-    | { kind: "transfer", value: Transfer }
+    | { kind: "transfer", value: Transfer, sample?: {
+        bytesDone: number | null, downloadBytesPerSecond: number | null, observedAt: Instant, offline: boolean } }
+    | { kind: "layout-missing", transfer: Id, revision: Revision }
     | { kind: "inspected", input: FileIndex & { key: ObservedKey }, inspection: Inspection, files: Some<File> }
     | { kind: "publication", value: Publication }
-    | { kind: "delivered", notice: Notice }
+    | { kind: "delivered" | "notice-cancelled", notice: Notice }
     | { kind: "measured", resource: Resource }
     | { kind: "unlinked", file: File }
     | { kind: "unknown" | "transient" | "refused" | "invalid", reason: Reason, retryAt?: Instant }
@@ -295,7 +323,7 @@ export type Event =
   | { kind: "transfer-changed", transfer: Transfer }
   | { kind: "defect", defect: Defect }
   | { kind: "receipt", receipt: Receipt, withdrawn?: readonly Demand[]
-      registration?: { demands: readonly Demand[], catalog: Revision, maximumBytes?: number } }
+      registration?: { demands: readonly Demand[], catalog: Revision, maximumBytes?: number, importGrant?: ImportGrant } }
   | { kind: "due", wake: Wake, signal?: "transfer" }
 export type Reason =
   | "satisfied" | "joined" | "reserved"
@@ -309,6 +337,7 @@ export type Reason =
 export interface Facts {
   allocation?: Allocation
   sweep?: Sweep
+  recovery?: Recovery
   guards: Some<Guard>
   reuse?: readonly ReuseRequest[]
   reuseCandidates?: readonly ReuseCandidate[]
@@ -319,6 +348,7 @@ export interface Facts {
   claims?: readonly Claim[]
   assignments?: readonly Assignment[]
   demands: readonly Demand[]
+  importGrant?: ImportGrant
   searches: readonly Search[]
   batches: readonly BatchIndex[]
   fileLists: readonly FileIndex[]
@@ -352,6 +382,7 @@ export type Change =
   | { kind: "set-reuse", request: ReuseRequest }
   | { kind: "admit", allocation: Allocation }
   | { kind: "save-page", page: Page }
+  | Recovery
   | { kind: "record-view", view: ViewObservation }
   | ({ kind: "assign" } & Assignment)
   | { kind: "set-demand", demand: Demand }

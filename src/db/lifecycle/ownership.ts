@@ -5,6 +5,7 @@ import { consumerManifest, fileManifest, incompleteClaims, reservationManifest }
 import { authorizeSweep, previewSweep, sweep } from "@podible/lifecycle/engine-decision";
 import { requestGraceEnd } from "@podible/engine/retention";
 import type { OwnershipGraph, ResourceRef } from "@podible/engine/values/engine";
+import { fileBindings, fileLocations } from "./file-locations";
 import { liveAcquisitionWriter } from "../../media/acquisition-writers";
 
 export type FileOwner = { item:string; version:string };
@@ -81,6 +82,36 @@ export function ownership(db:Database, scope:Scope):OwnershipGraph {
     const file = node("file",row.id,!!owners.size && !row.imported && !row.alias);
     if (row.alias) pin(file,"unresolved");
     if (row.imported) pin(file,"foreign");
+  }
+
+  // Pin actual byte dependencies. A symlink cannot outlive its object.
+  // A retired registration no longer pins bytes just because it supplied them.
+  const bindings=evidence(fileBindings(db,files,transfers));
+  if (bindings.length>limit) return snapshot(false);
+  if (bindings.length) {
+    const locate=fileLocations(db);
+    const location=(role:"object"|"projection",{id,...observation}:{id:string;presence:"present"|"missing"|"unknown";revision:string})=>{
+      const ref=node("location",id);
+      nodes.set("location:"+id,{...ref,location:{role,...observation}});
+      evidence([ref,role,observation]);
+      return ref;
+    };
+    for (const binding of bindings) {
+      const file=node("file",binding.file);
+      let found;
+      try { found=locate(binding); }
+      catch { pin(file,"unresolved"); continue; }
+      if (!found) continue;
+      const object=location("object",found.observation);
+      link(object,file);
+      if (found.projection) {
+        const registration=node("transfer",binding.transfer);
+        const projection=location("projection",found.projection);
+        link(registration,projection);
+        link(projection,object);
+        if (files.length) pin(registration,"seeding");
+      }
+    }
   }
 
   // A registration can be removed without removing its files. Its edges

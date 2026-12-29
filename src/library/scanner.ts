@@ -1,3 +1,5 @@
+import { resolveManagedSource } from "../media/managed-object";
+import { bookContentRoot } from "./book-storage";
 import { preferredBookFiles, supportsAudio, supportsEbook } from "@podible/books/files";
 import { activateVerified, publicationFiles } from "@podible/engine/activation";
 import { promises as fs } from "node:fs";
@@ -33,14 +35,20 @@ async function safeReadDir(dir: string) {
   }
 }
 
-async function listFiles(dir: string): Promise<FileInfo[]> {
+async function listFiles(dir: string, contentRoot:string): Promise<FileInfo[]> {
   const entries = await safeReadDir(dir);
   const out: FileInfo[] = [];
   for (const entry of entries) {
-    if (!entry.isFile()) continue;
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     if (isHiddenOrBundleDir(entry.name)) continue;
     const fullPath = path.join(dir, entry.name);
-    const stat = await fs.stat(fullPath).catch(() => null);
+    // Only a projected original can be rediscovered after an interrupted
+    // scan. Ordinary view links and arbitrary symlinks are never inputs.
+    let actual=fullPath;
+    if (entry.isSymbolicLink()) {
+      try { actual=resolveManagedSource(contentRoot,fullPath,true); } catch { continue; }
+    }
+    const stat = await fs.lstat(actual).catch(() => null);
     if (!stat || !stat.isFile()) continue;
     out.push({
       sourcePath: fullPath,
@@ -130,7 +138,7 @@ export async function scanLibraryRoot(scan: LibraryScan): Promise<ScanResult> {
       const title = bookDir;
       const bookPath = path.join(authorPath, title);
       active();
-      const files = await listFiles(bookPath);
+      const files = await listFiles(bookPath,bookContentRoot(libraryRoot));
       const hasAudio = files.some(file => supportsAudio(file.ext));
       const hasEbook = files.some(file => supportsEbook(file.ext));
       if (!hasAudio && !hasEbook) {

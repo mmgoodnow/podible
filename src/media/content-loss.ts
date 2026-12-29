@@ -1,13 +1,15 @@
+import { publicationDecision } from "@podible/lifecycle/engine-decision";
+import type { ViewObservation, Event } from "@podible/engine/values/engine";
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction } from "../db-transaction";
 import { fileManifest, publicationFileUse, VersionStore } from "@podible/lifecycle/store";
-import { lostFileDownloads } from "../db/lifecycle/origins";
 import { assertPublicationLinks } from "../db/lifecycle/publication-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
-import { familyByStorage, linkedFamilies, type FamilyRegistration } from "./formats";
+import { familyByStorage, type FamilyIdentity } from "@podible/application/formats";
+import { managedId } from "./storage-paths";
 import { recoveryPolicies, type LossInventory, type Member } from "./recovery-policy";
 import type { RecoveryKey, RecoveryTarget } from "./recovery-types";
 import { RetentionRepo } from "./retention-repo";
@@ -32,7 +34,7 @@ export class ContentLossRepo {
   constructor(private db: Database, private beforeWrite: () => void,
     private getJob: (id: number) => Pick<JobRow, "status"> | null) {}
 
-  inventory(key:RecoveryTarget, registrations:readonly FamilyRegistration[] = linkedFamilies.descriptors):LossInventory {
+  inventory(key:RecoveryTarget, registrations?:readonly FamilyIdentity[]):LossInventory {
     const scope = selectionScope[key.namespace](key.id);
     const members = typedAll(this.db, sql<Member>`
       SELECT i.id item,i.work_id work,w.family,i.format,i.policy_key policy,p.version_id version,
@@ -73,26 +75,35 @@ export class ContentLossRepo {
     return {adapter,family,members,claims,files};
   }
 
-  plan(inventory:LossInventory, missing:string[]) {
+  plan(inventory:LossInventory, missing:string[], view?:ViewObservation) {
     const {members,claims,files} = inventory;
     const policy = recoveryPolicies[inventory.adapter];
     const lost = missing.map(policy.inventoryId);
-    const affected = files.filter(f=>lost.includes(f.id));
-    const selections = [...new Map(affected.map(({item,version})=>[item,{item,version}])).values()];
-    if (lost.length && publicationFileUse(this.db,lost,selections)!=="exclusive")
+    const event = {
+      kind:"view-observed" as const,
+      ...view ?? {target:members[0]!.work,revision:"revalidate",mount:"verified" as const,
+        view:"not-selected" as const,content:"missing" as const,wanted:true,blocked:false},
+      blocked:!!view?.blocked || members.some(m=>!!m.pending || !!m.busy),
+      coverage:{ missing:lost,members:members.map(m=>({
+        item:m.item,version:m.version,files:files.filter(f=>f.item===m.item).map(f=>f.id),
+        wanted:!m.suspended && claims.some(c=>c.item===m.item),eligible:policy.eligible(m),
+      })) },
+    };
+    const {recovery,action} = publicationDecision(event);
+    const selections = recovery?.selections ?? [];
+    if (lost.length && publicationFileUse(this.db,lost,[...selections])!=="exclusive")
       throw Error("Lost file is unselected or shared; joint invalidation is required");
-    if (members.some(m=>m.pending || m.busy)) throw Error("Acquisition or publication in progress");
-    const needed = members.filter(m=>(!m.version || selections.some(s=>s.item===m.item)) && !m.suspended &&
-      claims.some(c=>c.item===m.item) && policy.eligible(m));
-    // One object can cover withdrawn and still-wanted items. Invalidate its
-    // whole selection, but authorize each lost object by a live claim on it.
-    if (lost.some(id=>!affected.some(f=>f.id===id && needed.some(m=>m.item===f.item))))
-      throw Error("Lost file lacks active demand");
-    return {lost,selections,needed};
+    if (action==="blocked" || lost.length && !recovery) throw Error("Unverified or unwanted content loss");
+    const needed = members.filter(m=>recovery?.items.includes(m.item));
+    return {lost,selections:[...selections],needed,event,action};
+  }
+
+  authorize(event:Extract<Event,{kind:"view-observed"}>, id:string, repair:()=>void) {
+    return publicationDecision(event,{db:this.db,id,repair}).action;
   }
 
   invalidate(key: RecoveryTarget, expectedRevision: number|null, fileIds: string[], operationId: string,
-    registrations: readonly FamilyRegistration[] = linkedFamilies.descriptors) {
+    registrations?: readonly FamilyIdentity[]) {
     z.string().uuid().parse(operationId);
     z.array(z.string().min(1)).min(1).max(20).parse(fileIds);
     if (new Set(fileIds).size !== fileIds.length) throw Error("Duplicate lost file");
@@ -119,7 +130,7 @@ export class ContentLossRepo {
         const retention = new RetentionRepo(this.db,this.beforeWrite), intent = retention.get(target);
         if (intent?.desiredPresence!=="present") throw Error("Loss recovery requires retained present intent");
         for (const file of fileIds) typedRun(this.db, dbSql.insertInto("media_content_losses").values({
-          file_id: z.string().uuid().parse(file), namespace: target.namespace, target_id: id, operation_id: operationId, observed_at: now,
+          file_id: managedId.parse(file), namespace: target.namespace, target_id: id, operation_id: operationId, observed_at: now,
         }));
         const remaining = inventory.members.some(m=>m.version && !selections.some(s=>s.item===m.item));
         retention.observe(target,{expectedRevision:intent.revision,actualPresence:remaining ? "unknown" : "missing",
@@ -129,13 +140,8 @@ export class ContentLossRepo {
     });
   }
 
-  /** Retry successful source releases whose adopted copy was lost, not previously rejected releases. */
+  /** Confirmed losses remain unavailable for eviction even if a path is reused. */
   fileIds(key: RecoveryKey): string[] {
     return typedAll(this.db, dbSql.selectFrom("media_content_losses").select("file_id").where("namespace", "=", key.namespace).where("target_id", "=", Number(key.id)).orderBy("file_id").limit(501)).map(row => row.file_id);
-  }
-
-  retryDownloads(key: RecoveryKey): { offer_key: string; native_id: string }[] {
-    if (key.namespace !== "movie-target" && key.namespace !== "tv-target") return [];
-    return lostFileDownloads(this.db,key.namespace,Number(key.id));
   }
 }

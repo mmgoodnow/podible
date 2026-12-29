@@ -1,5 +1,4 @@
 import { realpath } from "node:fs/promises";
-import { recoverMissingTorrentSource, type RecoveryWait } from "./recovery-source";
 import { inspectIfPresent, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import { type DownloadClaim, downloadLocation, pauseIfUnneeded, recheckDownload, resumeDownload } from "./transfer-controls";
@@ -31,9 +30,7 @@ type Member = {
   metadata?():Promise<NonNullable<Storage["metadata"]>>;
   verifyDirectory?():Promise<void>;
   storage?():Promise<Storage>;
-  control?:{client:ControlClient;claim:DownloadClaim;repair?:{
-    sourceRoot:string; metadata:Parameters<typeof recoverMissingTorrentSource>[0]["metadata"]; subscribe():RecoveryWait;
-  }};
+  control?:{client:ControlClient;claim:DownloadClaim};
   prefill?:{size:number;verified:number;eligible():boolean};
 };
 
@@ -157,14 +154,10 @@ export type Watch<P extends WatchedMember,S> = Omit<Parameters<typeof observeTra
 export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>):Promise<Batch<S>|RejectedRelease> {
   for (const part of input.parts) {
     if (part.passive || !part.control) continue;
-    const {client,claim,repair} = part.control;
+    const {client,claim} = part.control;
     if (client.id !== part.client.id || claim.ref.clientId !== part.ref.clientId ||
         claim.ref.nativeId !== part.ref.nativeId || claim.location.rootId !== part.location.rootId ||
         claim.location.relativePath !== part.location.relativePath) throw Error("Transfer control does not match observation");
-    if (repair) {
-      part.assertActive();
-      await recoverMissingTorrentSource({client,claim,sourceRoot:repair.sourceRoot,metadata:repair.metadata,watch:repair.subscribe()});
-    }
   }
   const watch = downloadObservation(input.parts);
   const shared = input.parts.filter(part => part.passive && part.storage);

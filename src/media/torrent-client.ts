@@ -55,7 +55,7 @@ export interface TorrentClient extends TorrentReader {
   }): Promise<TorrentRef>;
   files(ref: TorrentRef): Promise<{ index: number; path: string }[]>;
   quiesce(ref: TorrentRef, guard?: TorrentGuard): Promise<void>;
-  recheck(ref: TorrentRef): Promise<void>;
+  recheck(ref: TorrentRef, guard?: TorrentGuard): Promise<void>;
   resume(ref: TorrentRef): Promise<void>;
   /** Queue an ordinary download to start once the client's current check finishes. */
   resumeWhenStable?(ref: TorrentRef): Promise<void>;
@@ -64,6 +64,8 @@ export interface TorrentClient extends TorrentReader {
   forgetSeedOnlyIntent?(ref: TorrentRef, location: DownloadLocation): Promise<void>;
   /** Persist no-download file selection before starting an exact-match symlink layout. */
   resumeSeedOnly?(ref: TorrentRef, guard?: TorrentGuard): Promise<void>;
+  /** Stop and durably surrender write authority before restoring a damaged layout. */
+  protectDownload?(ref: TorrentRef, guard: TorrentGuard): Promise<void>;
   /** Permanently surrender write authority after a canonical initial download completes. */
   sealDownload?(ref: TorrentRef, guard?: TorrentGuard): Promise<void>;
 }

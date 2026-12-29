@@ -112,6 +112,7 @@ export function bestClaim<T extends Prospect | Bundle>(s: Evaluation, claims: re
 // Recheck every live pin as the evidence changes. A listing cannot authorize
 // a different edition in the file list. One claimant cannot override another.
 function permitsChoice(s: Slice, release: Id, claim: Description) {
+  if (s.importGrant?.item === claim.item && !s.importGrant.releases.includes(release)) return false;
   return s.demands.every(({state, item, pin}) => {
     if (state !== "wanted" || item !== claim.item || !pin) return true;
     if (pin.kind === "release") return pin.id === release;
@@ -386,6 +387,8 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       const declared = fileReading(s, listing.id, "declared");
       const bytes = declared?.files.members.reduce((sum, member) => sum + member.bytes, 0) ?? listing.bytes;
       const placement = admissionFor(s, listing.id, bytes);
+      const identity = declared?.files.key.revision ?? placement?.admission.identity;
+      if (identity && s.transfers.some(t=>t.identity===identity && t.release!==listing.id)) continue;
       const approved = placement?.admission.revision === listing.source.revision;
       if (approved && !placement.fits) capacity.set(listing.id, placement.admission.placement.device);
       const plan = approved && replacementPlan(s, row, eligible);
@@ -499,12 +502,13 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
     }
     // An explicit list authorizes exactly those contributors in playback
     // order. A gap-free prefix or an unselected incumbent is insufficient.
-    const ordered = s.demands.filter(d => d.item === item && d.state === "wanted" && d.pin?.kind === "ordered");
+    const ordered = s.demands.flatMap(d => d.item === item && d.state === "wanted" && d.pin?.kind === "ordered" ? [d.pin.releases] : []);
+    if (s.importGrant?.item === item) ordered.push(s.importGrant.releases);
     if (ordered.length) {
       const members = content.kind === "whole" ? content.content : content.parts.flatMap(p => p.content);
       const sources = members.map(m => m.reading.input.release).filter((id,i,all) => !i || id !== all[i-1]);
-      if (ordered.some(({pin}) => pin?.kind !== "ordered" || pin.releases.length !== sources.length ||
-          pin.releases.some((id,i) => id !== sources[i]))) continue;
+      if (ordered.some(releases => releases.length !== sources.length ||
+          releases.some((id,i) => id !== sources[i]))) continue;
     }
     const id = content.kind === "whole" ?
       ["version", item, content.content[0].inspection, entry.id].map(encodeURIComponent).join(":") :

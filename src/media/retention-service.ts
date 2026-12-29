@@ -6,7 +6,9 @@ import type { MountRead } from "./recovery-filesystem";
 import type { retentionInventory } from "../db/retention-inventory";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { observedFile, seedObligation } from "./retention-policy-types";
-import { isVideoExtension } from "@podible/video/containers";
+import { managedId } from "./storage-paths";
+import { observeVideoFile } from "./video-storage";
+import { observeRecoveryMount } from "./recovery-filesystem";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -203,16 +205,13 @@ export class RetentionService {
     let mountVerified = false;
     let contentId: string | null = null;
     let views: Set<string> | null = null;
-    try {
-      if (!path.isAbsolute(settings.managedRoot) || (await fs.realpath(settings.managedRoot)) !== settings.managedRoot)
-        throw new Error("Managed root is not canonical");
-      await assertVideoStorage(this.repo, contentRoot);
-      mountVerified = true;
-      const marker = z.object({ id: z.string().uuid() }).parse(JSON.parse(await fs.readFile(path.join(contentRoot, ".podible-content.json"), "utf8")));
-      contentId = marker.id;
-      try { views = await viewReferences(path.join(settings.managedRoot, "views", "plex", "movies"), marker.id); }
+    const mount = observeRecoveryMount(this.repo,settings.managedRoot,"movies");
+    mountVerified = mount.state === "verified";
+    contentId = mount.contentId;
+    if (mountVerified && contentId) {
+      try { views = await viewReferences(mount.viewRoot,contentId); }
       catch { reasons.push("Published view references could not be verified."); }
-    } catch { reasons.push("Owned movie mount is unavailable, replaced, uninitialized, or noncanonical; this is an inspection error, not verified absence."); }
+    } else reasons.push("Owned movie mount is unavailable, replaced, uninitialized, or noncanonical; this is an inspection error, not verified absence.");
     const files: FileDetail[] = [];
     const physical = new Map<string, PhysicalFile>();
     for (const raw of objectRows) {
@@ -228,11 +227,12 @@ export class RetentionService {
       files.push(detail);
       if (!mountVerified || !parsed.success) { detail.reasons.push("Owned mount or canonical database object is unverified."); continue; }
       const file = parsed.data;
-      const extension = path.extname(file.relative_path);
-      if (!z.string().uuid().safeParse(file.id).success ||
-          !isVideoExtension(extension) ||
-          file.relative_path !== `files/${file.id.slice(0, 2)}/${file.id}${extension}`) {
-        detail.reasons.push("Database path does not match the owned canonical object layout; no filesystem lookup was attempted."); continue;
+      const observed = observeVideoFile(mount,{id:file.id,relativePath:file.relative_path,sizeBytes:file.size_bytes});
+      if (observed.presence === "unknown") {
+        detail.reasons.push("invalidPath" in observed
+          ? "Database path does not match the owned canonical object layout. No file is authorized and no filesystem lookup was attempted."
+          : "Canonical file ownership could not be verified.");
+        continue;
       }
       try {
         const actual = await observeObject(contentRoot,detail,file.size_bytes);
@@ -352,7 +352,7 @@ export class RetentionService {
       id: object.id ?? path.basename(object.canonicalPath, path.extname(object.canonicalPath)) }));
     let downloads: ReturnType<RetentionRepo["seedDownloads"]> = [];
     try {
-      const ids = z.array(z.string().uuid()).parse(files.map(file => file.id));
+      const ids = z.array(managedId).parse(files.map(file => file.id));
       downloads = this.repo.retention.seedDownloads(targetId, ids);
     } catch { /* Unknown inventory cannot establish an independent copy. */ }
     const {state, obligations} = await observeIndependentSeeds(movieSeeds, {

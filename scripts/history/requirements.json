@@ -56,6 +56,9 @@
     "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
     "remaining": "",
     "checks": [
+      "integration/transfer-group.test.ts#an independent import settles a pending notice after its viewer withdraws",
+      "integration/transfer-group.test.ts#an independent selection publishes without inventing a viewer after withdrawal while downloading",
+      "integration/transfer-group.test.ts#a first edition waits for publication after the file claim: manual",
       "unit/video-attempts.test.ts#a suspended claim cannot stand in for a withdrawn member of a live reservation",
       "unit/video-attempts.test.ts#a missing claim cannot stand in for a withdrawn member of a live reservation",
       "unit/video-attempts.test.ts#a deleted reservation row cannot hide a live writer from withdrawal",
@@ -376,6 +379,10 @@
     "requirement": "If you pick a specific release or recording and Podible can’t use it, it should tell you why instead of silently picking another. For automatic requests, try a limited number of alternatives. Remember failed attempts after restart and explain why the search stopped.",
     "remaining": "",
     "checks": [
+      "integration/transfer-group.test.ts#a manual release group publishes only in the selected order after restart: withdrawn reversed",
+      "integration/transfer-group.test.ts#a manual release group publishes only in the selected order after restart: withdrawn matching",
+      "integration/transfer-group.test.ts#an independent import cannot inherit changed selection after restart",
+      "integration/transfer-group.test.ts#an independent import cannot inherit changed authority after restart",
       "integration/book-selected-copies.test.ts#mismatched part evidence is rejected before torrent addition",
       "integration/book-selected-copies.test.ts#mismatched media evidence is rejected before torrent addition",
       "integration/book-selected-copies.test.ts#mismatched primary media evidence is rejected before torrent addition",
@@ -672,6 +679,11 @@
     "requirement": "Keep a new copy private until the destination confirms it can serve the exact files Podible selected. Starting a scan, finding the same title or hearing that an older copy is ready isn’t enough.",
     "remaining": "",
     "checks": [
+      "unit/content-store.test.ts#foreign files stay independent, even when this filesystem cannot reflink",
+      "unit/rpc.test.ts#a manual selection outside the library needs a real reflink and leaves the original untouched",
+      "unit/content-store.test.ts#a crash after exchange preserves the daemon path and needs its exact claim",
+      "unit/content-store.test.ts#a crash before exchange preserves the daemon path and needs its exact claim",
+      "unit/content-store.test.ts#adoption preserves a read-only seed view and refuses replacement bytes",
       "integration/retire-book-source.test.ts#a changed managed file blocks extension after the original transfers retire",
       "integration/blocked-registration.test.ts#a transfer reassigned while Plex verifies cannot authorize publication",
       "architecture/lifecycle-book-upgrades.test.ts#Missing custody of one verified part blocks the entire audiobook replacement",
@@ -760,6 +772,14 @@
     "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
     "remaining": "",
     "checks": [
+      "integration/missing-media-recovery.test.ts#a foreign partial file prevents writable recovery",
+      "integration/missing-media-recovery.test.ts#stale completion after loss does not repeat the recheck",
+      "integration/missing-media-recovery.test.ts#a sealed original registration regains its missing link and resumes after a piece check",
+      "integration/missing-media-recovery.test.ts#an unavailable volume does not authorize another download",
+      "integration/missing-media-recovery.test.ts#a same-size replacement cannot prove ownership or loss",
+      "integration/missing-media-recovery.test.ts#scheduled recovery reopens confirmed loss once and restores playback",
+      "integration/missing-media-recovery.test.ts#losing the object and its projection rechecks exactly one registration",
+      "integration/missing-media-recovery.test.ts#a dangling seed link does not count as surviving media",
       "integration/item-content-loss.test.ts#book: approved shared object loss fences the mount and replays one admission",
       "integration/item-content-loss.test.ts#registered: approved shared object loss fences the mount and replays one admission",
       "integration/movie-acquisition.test.ts#a conflicting file at an interrupted publication path is preserved and blocks activation",
@@ -830,6 +850,9 @@
     "requirement": "Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.",
     "remaining": "",
     "checks": [
+      "acceptance/observation.test.ts#a sealed seed whose object was lost recovers from a verified peer without regaining writes",
+      "integration/cross-seed-monitor.test.ts#a lost seed link cannot authorize repair over a foreign file or changed registration",
+      "integration/cross-seed-monitor.test.ts#a protected seed with a lost link is rechecked and resumes across a worker restart",
       "integration/transfer-manager.test.ts#application workflows cannot bypass transfer controls",
       "integration/cross-seed.test.ts#a lost seed start reply stops the registered torrent before retry",
       "integration/cross-seed.test.ts#a protective pause refuses a replacement registration with the same hash and location",
@@ -909,6 +932,7 @@
     "requirement": "Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.",
     "remaining": "",
     "checks": [
+      "unit/content-store.test.ts#a fenced rollback can refresh ctime only on the same immutable object",
       "integration/retire-book-source.test.ts#unrelated files and late use of a second replacement source protect a single book torrent",
       "integration/retire-book-source.test.ts#a later recording extension retains every earlier source until withdrawal",
       "integration/retention-execution.test.ts#movie cleanup rechecks acquisition ownership: unlinked",
@@ -1047,6 +1071,7 @@
     "requirement": "Limit how many jobs run at once, how long they can go without progress and how often they retry. A job waiting for Plex shouldn’t hold up unrelated requests. A timeout doesn’t mean the old job stopped. Before another job takes over, prevent the old one from making further changes and check what it already did.",
     "remaining": "",
     "checks": [
+      "acceptance/observation.test.ts#a different torrent finishes a stalled peer and both seed the same verified object after restart",
       "unit/operations.test.ts#a deferral resumes the last checkpoint without consuming or forgiving a failure",
       "unit/operation-dispatcher.test.ts#a cooldown and a storage wait survive restart without changing the retry budget",
       "integration/cross-seed.test.ts#a busy tracker defers reuse without spending retries: cooldown",

@@ -129,6 +129,10 @@ if (import.meta.main) {
     if (phase === "satisfied") {
       const requested = new Set(state.demands.filter(d => d.state === "wanted" && state.catalog.items.some(i =>
         i.id === d.item && (!i.eligibleAt || i.eligibleAt <= input.at))).map(d => d.item));
+      if (state.importGrant) {
+        assert.equal(state.importGrant.owner, id, "Independent grant belongs to another acquisition");
+        requested.add(state.importGrant.item);
+      }
       const active = state.versions.filter(v => v.status === "active");
       assert.deepEqual([...active.map(v => v.item), ...remainingItems].sort(), [...requested].sort(),
         "Active and handed-off items must partition the eligible request exactly");

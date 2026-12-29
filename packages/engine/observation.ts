@@ -81,7 +81,7 @@ export async function verifyPrefill(input: {
 }
 
 export const DOWNLOAD_STALL_MS = 10 * 60_000;
-const DOWNLOAD_LIMIT_MS = 24 * 60 * 60_000;
+export const DOWNLOAD_LIMIT_MS = 24 * 60 * 60_000;
 
 export function assertReadable(snapshot: TransferObservation) {
   if (snapshot.errorKind === "storage" && !snapshot.integrityError)

@@ -126,7 +126,7 @@ function Rehearsal({ scanned, scanAgain }: { scanned: Scanned[]; scanAgain: () =
   const busy = status.isPending || prepare.isPending || advance.isPending;
   return <section className="migration-section" aria-label="Stage a title">
     <div className="migration-section-heading"><h3>Rehearse with one title</h3>
-      <p>Hardlink the exact movie or episode files into an isolated directory on the same filesystem. This does not publish media, change Plex, or touch any torrent or cross-seed registration.</p></div>
+      <p>Create temporary symbolic links to the selected movie or episode files in an isolated directory. The originals must stay in place. Plex and torrent registrations are unchanged.</p></div>
     {status.isPending && <p role="status">Checking for a saved rehearsal...</p>}
     {status.isError && <p role="alert">Could not load the rehearsal. <button type="button" className="settings-text-button" onClick={() => void status.refetch()}>Try again</button></p>}
     {run && <div className="migration-note" data-attention={!!run.issue || undefined}>
@@ -135,7 +135,7 @@ function Rehearsal({ scanned, scanAgain }: { scanned: Scanned[]; scanAgain: () =
       <p role="status">{number(run.processed)} of {number(run.total)} files checked · {metricBytes(run.bytes)} · {names[run.source]}</p>
       {run.issue && <p role="alert">{run.issue}</p>}
       {run.phase === "staged" && <p>The links are staged outside the live library. Nothing was moved, copied, or published.</p>}
-      {run.phase === "rolled-back" && <p>Staged links were removed from the rehearsal area. Retained links and original files were not deleted.</p>}
+      {run.phase === "rolled-back" && <p>The temporary links were removed. The original files were left in place.</p>}
     </div>}
     {active ? <div className="migration-actions">
       <button className="secondary" type="button" disabled={busy} onClick={() => advance.mutate({ id: run.id, action: "roll-back" })}>
@@ -227,7 +227,7 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
         {plan.destination.root ? <code>{plan.destination.root}</code> : <strong>No shared library root configured</strong>}</div>
         <div><p className="migration-label">Free space</p><strong>{plan.destination.freeBytes === null ? "Not measured" : metricBytes(plan.destination.freeBytes)}</strong></div>
         <p className="settings-note">{plan.destination.state === "unavailable" ? "Podible could not read this destination. Check its path and mount."
-          : "Available space is not a staging estimate. Copy and hardlink requirements need a file-level scan."}</p>
+          : "The rehearsal uses temporary links. Estimating space for a full migration requires a file scan."}</p>
       </div>
       {plan.sources.map(result => <SourceReport key={result.source} result={result} />)}
       <p className="settings-note">Scanned {new Date(plan.observedAt).toLocaleString()}. Podible's recorded versions are not a fresh Plex or filesystem check.</p>
@@ -239,7 +239,7 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
     {step === "handoff" && <section className="migration-section" aria-label="Handoff requirements">
       <div className="migration-section-heading"><h3>Not ready to switch</h3><p>A single-title rehearsal does not adopt media or change the live library.</p></div>
       <ol className="migration-checklist">
-        <li><strong>Stage and check files.</strong> Verify exact movie versions and episode coverage, then hardlink or copy into the managed library with room for rollback.</li>
+        <li><strong>Stage and check files.</strong> Verify movie versions and episode coverage. Keep the originals available throughout the rehearsal and rollback.</li>
         <li><strong>Carry over monitoring and quality rules.</strong> Preserve wanted titles without starting a library-wide search.</li>
         <li><strong>Preserve torrents and cross-seeds.</strong> Match the existing client registrations and their files, keep all tracker copies, and leave unverified or active jobs where they are. Use Import inventory on the Sources tab to record existing torrents.</li>
         <li><strong>Switch and verify.</strong> Save a final inventory, pause the old writers, verify playback in the existing Plex sections and check seeding. Keep original paths for rollback.</li>

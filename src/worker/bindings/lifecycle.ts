@@ -12,6 +12,7 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import { journal } from "@podible/lifecycle/engine-journal";
 import { releaseHealth } from "../../runtime/persistence/transfers";
 import { library } from "../../runtime/persistence/engine-library";
+import { transferAccess } from "../../runtime/persistence/engine-transfer";
 import { readRequest } from "../../runtime/persistence/engine-request";
 import { decide } from "@podible/lifecycle/engine-decision";
 import { cachedReading } from "@podible/lifecycle/engine-readings";
@@ -65,7 +66,7 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
       : await prepareAcquisition(db, turn, settings, {
         movie: host.movieServices?.library, tv: host.tvServices?.library,
         probe: work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
-      }, work, lifecycleReaders, admitted.claim);
+      }, work, lifecycleReaders, admitted.claim, host.downloadNetworkAvailable);
     const polls = work.kind==="acquisition" ? transferPolls(db,admitted.claim) : undefined;
     const next = await driveLifecycle(turn, session, (state, input, project) => decide(db, state, input, project), () => {
       check();
@@ -88,14 +89,14 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
 
 function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
   clients:Parameters<typeof library>[3],{id:acquisitionId,family}:Extract<Work,{kind:"acquisition"}>,
-  readers:readonly Registration[], claim:LifecycleAdmission["claim"]) {
+  readers:readonly Registration[], claim:LifecycleAdmission["claim"], online?:WorkerStartup["downloadNetworkAvailable"]) {
   const health=releaseHealth(db);
   const pending=()=>pendingFeed(db,acquisitionId);
   const output = family.adapter === "ordered"
     ? orderedLibrary(db, acquisitionId, settings, family.family, readers, turn.check)
     : { media: library(db,acquisitionId,settings,clients,turn.check), current: () => readRequest(db,acquisitionId,true) };
   return acquisitionSession(acquisitionId,turn,settings,{
-    store:journal(db,acquisitionId),
+    store:journal(db,acquisitionId),online,access:transferAccess(db,acquisitionId,turn.check),
     searchHold:searchCooldown(db,claim,turn.check),
     currentFeed:id=>offers(db,[id])[0]!,
     forwardSaved:session=>forwardSaved(db,session,turn.check),

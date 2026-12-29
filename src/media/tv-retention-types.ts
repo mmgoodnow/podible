@@ -1,3 +1,4 @@
+import { managedId } from "./storage-paths";
 import type { RemovalResult } from "@podible/lifecycle/evictions";
 import { z } from "zod";
 import { observedFile, retentionFilePlanSchema, seedObligation } from "./retention-policy-types";
@@ -68,7 +69,7 @@ export const tvRetentionEvictParamsSchema = tvRetentionSeasonSchema.extend({
 export const tvRetentionEvictResultSchema = z.object({
   status: z.enum(["queued", "blocked"]), evictionId: z.string().uuid().nullable(), jobId: id.nullable(), blockers: z.array(blocker),
 }).strict();
-export const tvRetentionSeedProofSchema = z.object({ fileId: z.string().uuid(), bindingId: id, memberName: z.string(),
+export const tvRetentionSeedProofSchema = z.object({ fileId: managedId, bindingId: id, memberName: z.string(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export type TvRetentionSeedProof = z.output<typeof tvRetentionSeedProofSchema>;
 export const tvRetentionPlanSchema = z.object({

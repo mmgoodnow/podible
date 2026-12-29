@@ -1,7 +1,8 @@
 import type { SettingsStore } from "../db/settings-store";
 import { isVideoExtension } from "@podible/video/containers";
 import { readMountPin, recoveryContained, recoveryDirectory, recoveryIdentity, recoveryStat, type MountRead, type RecoveryMount } from "./recovery-filesystem";
-import { objectPath } from "./storage-paths";
+import { managedId, managedPath } from "./storage-paths";
+import { observeManagedObject } from "./recovery-filesystem";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -47,9 +48,10 @@ export function observeVideoFile(mount: RecoveryMount, file: { id: string; relat
   const unknown = { presence: "unknown" as const, evidence: null as ReturnType<typeof recoveryIdentity> };
   if (mount.state !== "verified") return unknown;
   try {
-    if (!z.string().uuid().safeParse(file.id).success || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 ||
-        !isVideoExtension(path.extname(file.relativePath)) ||
-        file.relativePath !== objectPath(file.id, path.extname(file.relativePath))) return unknown;
+    if (!Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 ||
+        !isVideoExtension(path.extname(file.relativePath)) || !managedId.safeParse(file.id).success ||
+        file.relativePath !== managedPath(file.id, path.extname(file.relativePath))) return {...unknown,invalidPath:true};
+    if (file.id.length === 64) return observeManagedObject(mount,file,file.id);
     const full = recoveryContained(mount.contentRoot, file.relativePath);
     if (!recoveryDirectory(path.dirname(full))) return { presence: "missing" as const, evidence: null };
     const found = recoveryStat(full);

@@ -71,15 +71,16 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
     edition: Pick<VideoFacts,"cut" | "proper"> = {cut:"theatrical",proper:false},
     title = [fixtureMovie.title, fixtureMovie.year, fixtureFacts(width).height + "p", "WEB",
       edition.cut, edition.proper ? "PROPER" : "", key].filter(Boolean).join(" "),
+    bytes = Buffer.from(`synthetic movie bytes ${key}`),
   ) {
-    const bytes = Buffer.from(`synthetic movie bytes ${key}`);
     const metainfo = new Uint8Array(
       bencode.encode({
         info: {
           name: `${title}.mkv`,
           length: bytes.length,
           "piece length": 16384,
-          pieces: createHash("sha1").update(bytes).digest(),
+          pieces: Buffer.concat(Array.from({length:Math.ceil(bytes.length/16384)},(_,i)=>
+            createHash("sha1").update(bytes.subarray(i*16384,(i+1)*16384)).digest())),
         },
       }),
     );
@@ -165,6 +166,7 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
         }
         return {
           ref,
+          registrationDigest: createHash("sha256").update(JSON.stringify([ref,item.location])).digest("hex"),
           location: item.location,
           state: item.resumed
             ? complete

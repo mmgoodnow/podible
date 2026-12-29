@@ -1,5 +1,6 @@
+import { managedObjectRoot, readManagedObject, resolveManagedSource } from "../../media/managed-object";
 import type { Database } from "bun:sqlite";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
 import { previousExtents } from "@podible/lifecycle/publication-facts";
@@ -8,7 +9,7 @@ import { attemptDemand, incompleteClaims, reservationManifest } from "@podible/l
 import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
-import type { Defect, Demand, File, Inspection, Restoration, Version } from "@podible/engine/values/engine";
+import type { Defect, Demand, File, ImportGrant, Inspection, Restoration, Version } from "@podible/engine/values/engine";
 import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
@@ -50,12 +51,29 @@ export function reservations(db: Database, acquisitionId: string) {
 // The managed object may outlive the transfer path. Both must still
 // describe the exact inode and revision observed during inspection.
 export function fileIdentity(file: File, at = file.pathRef) {
-  const stat = lstatSync(at, { bigint: true });
-  const id = fingerprint([String(stat.dev), String(stat.ino), file.pathRef]);
+  let object = at;
+  if (lstatSync(at).isSymbolicLink()) {
+    if (at!==file.pathRef) throw Error("Changed or unsafe publication source");
+    try { object = resolveManagedSource(managedObjectRoot(readlinkSync(at)),at,true); }
+    catch (cause) { throw Error("Changed or unsafe publication source", { cause }); }
+  }
+  const stat = lstatSync(object, { bigint: true });
+  let inspected = file.pathRef;
+  if (object===at && at===file.pathRef && fingerprint([String(stat.dev),String(stat.ino),at])!==file.id) {
+    // A second seed can cite a sealed recording after the first torrent
+    // has retired. Its original inspected path lives in the receipt.
+    const record=readManagedObject(managedObjectRoot(object),object,{sizeBytes:file.bytes});
+    if (record?.presence!=="present") throw Error("Changed or unsafe publication source");
+    inspected=record.source;
+  }
+  const id = fingerprint([String(stat.dev), String(stat.ino), inspected]);
   const revision = fingerprint([id, String(stat.mtimeNs), file.bytes]);
   if (!stat.isFile() || stat.size !== BigInt(file.bytes) || file.bytes <= 0 ||
-      realpathSync(path.dirname(at)) !== path.dirname(at) || file.id !== id || file.revision !== revision)
+      realpathSync(path.dirname(object)) !== path.dirname(object) || file.id !== id || file.revision !== revision)
     throw Error("Changed or unsafe publication source");
+  if (at !== file.pathRef && readManagedObject(managedObjectRoot(at),at,
+      {source:file.pathRef,sizeBytes:file.bytes})?.presence!=="present")
+    throw Error("Unverified managed publication");
   return [file.id, file.revision, file.pathRef, stat.dev, stat.ino, stat.size, stat.mtimeNs].map(String);
 }
 
@@ -181,7 +199,7 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
       proof.evidence !== fingerprint([active.id, row.item, publication.bindings, [fileIdentity(file, object)]]))
     throw Error("Existing video destination changed");
   // Retain observed identities and provenance. Access the bytes through the
-  // verified managed hardlink, even if the original transfer was retired.
+  // verified managed object, even if the original transfer was retired.
   if (media) {
     if (!media.inspections.some(i => i.id === inspection.inspection.id)) media.inspections.push(inspection.inspection);
     if (!media.files.some(f => f.id === file.id)) media.files.push({ ...file, pathRef: object });
@@ -194,10 +212,13 @@ export { previousExtents };
 // The current reservation can carry a choice even before a first publication.
 // Only its owner receives the private transport details. All other observers
 // see the same release identities, including the order of an explicit group.
-function selection(db: Database, item: string): Pick<Demand, "pin"> & {owner?:string; offers?:ReleaseOffer[]} {
+function selection(db: Database, item: string): Pick<Demand, "pin"> & {owner?:string; offers?:ReleaseOffer[]; importGrant?:ImportGrant} {
   const [format, id, policy] = item.split(":");
-  const [pending, conflict] = typedAll(db, sql<{owner:string; fixed:string|null; offer:string|null}>`
-    SELECT a.id AS owner,a.decision_json->>'$.fixedSelection' AS fixed,a.decision_json->'$.manualOffer' AS offer
+  const [pending, conflict] = typedAll(db, sql<{owner:string; fixed:string|null; offer:string|null; independent:number}>`
+    SELECT a.id AS owner,a.decision_json->>'$.fixedSelection' AS fixed,a.decision_json->'$.manualOffer' AS offer,
+      (a.authority='independent' AND a.required_request_id IS NULL AND a.reservation_manifest=json_array(m.item_id)
+        AND NOT ${sql.raw(incompleteClaims)}
+        AND NOT EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=m.item_id)) AS independent
     FROM lifecycle_acquisition_items m JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
     WHERE m.item_id=${item} AND m.reserved=1 AND a.status='open'
       AND (a.decision_json->>'$.fixedSelection' IS NOT NULL OR a.decision_json->>'$.manualOffer' IS NOT NULL)
@@ -212,7 +233,8 @@ function selection(db: Database, item: string): Pick<Demand, "pin"> & {owner?:st
       const offers = plan.selection.parts.map(releaseOfferFromResult);
       const releases = required(offers.map(o => o.key));
       if (new Set(releases).size !== releases.length) throw Error("Duplicate selected release");
-      return {owner, offers, pin:releases.length === 1 ? {kind:"release",id:releases[0],revision:fixed} :
+      if (!pending.independent) throw Error("Missing independent import authority");
+      return {owner, offers, importGrant:{owner,item,selection:fixed,releases}, pin:releases.length === 1 ? {kind:"release",id:releases[0],revision:fixed} :
         {kind:"ordered", id:fixed, releases}};
     }
     const selected = releaseOfferSchema.parse(JSON.parse(offer!));
@@ -298,7 +320,7 @@ function withdrawnClaims(db: Database, acquisition: string, items: string[], req
 }
 
 export function reservationAudience(db: Database, claims: Row[], options: {
-  recovery: boolean; requireUser?: boolean; pin?: typeof selectionPin;
+  recovery: boolean; requireUser?: boolean; pin?: typeof selectionPin; importGrant?: ImportGrant;
 }) {
   const { acquisition } = required(claims)[0];
   if (options.requireUser && claims.some(row => row.request !== null &&
@@ -312,7 +334,7 @@ export function reservationAudience(db: Database, claims: Row[], options: {
   const ids = [...new Set(claims.map(row => row.item))];
   // Keep the sealed scope for origin and transfer checks. A fully withdrawn
   // member grants no work, even while other members are still requested.
-  const absent = ids.filter(id => !demands.some(d => d.item === id));
+  const absent = ids.filter(id => id !== options.importGrant?.item && !demands.some(d => d.item === id));
   const proof = absent.length && (demands.length || options.recovery)
     ? withdrawnClaims(db, acquisition, absent, !!options.requireUser) : undefined;
   if (absent.length && !proof) throw Error("Missing live demand for a reserved item");
@@ -324,12 +346,14 @@ export function readRequest(db: Database, acquisitionId: string, recovery = fals
   const { acquisition, work, format: stored } = required(claims)[0];
   if (claims.some(row => row.work !== work || row.format !== stored)) throw Error("Mismatched acquisition scope");
   const selections = new Map([...new Set(claims.map(c => c.item))].map(item => [item, selection(db,item)]));
-  const { demands, withdrawn, released, ids } = reservationAudience(db, claims, { recovery, pin: (_,item) => {
+  const chosen = [...selections.values()].find(s => s.owner === acquisition);
+  if (chosen && selections.size !== 1) throw Error("Ambiguous selection scope");
+  const importGrant = chosen?.importGrant;
+  const { demands, withdrawn, released, ids } = reservationAudience(db, claims, { recovery, importGrant, pin: (_,item) => {
     const pin = selections.get(item)?.pin;
     return pin ? {pin} : {};
   } });
-  const selected = [...selections.values()].find(s => s.owner === acquisition)?.offers;
-  if (selected && selections.size !== 1) throw Error("Ambiguous selection scope");
+  const selected = chosen?.offers;
   const performance = bookPerformance(db, acquisitionId, work, stored, ids);
   const retained: Retained[] = [];
   const media: ActiveMedia = { files: [], inspections: [] };
@@ -341,7 +365,7 @@ export function readRequest(db: Database, acquisitionId: string, recovery = fals
   const files = media.files;
   const extents = previousExtents(db, acquisitionId, ids);
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
-  return { acquisition, demands, selected, withdrawn, released, active, restored, files, inspections: media.inspections, extents, retained, manifestation,
+  return { acquisition, demands, selected, importGrant, withdrawn, released, active, restored, files, inspections: media.inspections, extents, retained, manifestation,
     defects: reportedDefects(db, ids),
     publisher: claims[0]!.publisher, performance: performance?.request,
     ...projectCatalog(db, work, stored, ids, performance?.identity) };

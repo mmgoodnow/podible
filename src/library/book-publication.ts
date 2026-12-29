@@ -1,5 +1,6 @@
 import path from "node:path";
 import { promises as fs } from "node:fs";
+import { readManagedObject, resolveManagedSource } from "../media/managed-object";
 import { adoptBookContent, bookContentRoot, reconcileBookView, type BookStorageRepo } from "./book-storage";
 
 export type StorageAdoption = BookStorageRepo & {
@@ -34,12 +35,15 @@ export async function reconcileBookStorage(
           const relative = path.relative(configuredRoot, file.path);
           const sourcePath = relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
             ? path.join(libraryRoot, relative) : file.path;
-          const source = await fs.lstat(sourcePath);
-          if (!source.isFile() || source.isSymbolicLink() || source.size !== file.size)
+          const original = await fs.lstat(sourcePath);
+          const source = original.isSymbolicLink()
+            ? await fs.lstat(resolveManagedSource(contentRoot,sourcePath,true)) : original;
+          if (!source.isFile() || source.size !== file.size)
             throw new Error("Legacy book file is missing, changed, or not a regular file");
-          const canonicalPath = await adoptBookContent(configuredRoot, sourcePath, `legacy:${file.path}`);
-          const current = await fs.stat(canonicalPath);
-          if (current.dev !== source.dev || current.ino !== source.ino || current.size !== source.size)
+          const canonicalPath = await adoptBookContent(configuredRoot, sourcePath, `legacy:${file.path}`, assertActive);
+          const record = readManagedObject(contentRoot,canonicalPath,{source:sourcePath,sizeBytes:file.size});
+          const current = record?.original ?? record;
+          if (record?.presence!=="present" || current?.dev!==String(source.dev) || current.ino!==String(source.ino))
             throw new Error("Book file changed during canonical adoption");
           assertActive();
           repo.assets.relocateAssetFile(file.id, file.path, canonicalPath);

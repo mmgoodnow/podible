@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import path from "node:path";
-import * as fs from "node:fs/promises";
+import * as objects from "../../../src/media/managed-object";
 import { initializeApplication } from "../../../src/db";
 import { testStores } from "../stores";
 import { defaultSettings } from "@podible/application/settings";
@@ -34,15 +34,16 @@ using files = kind === "tv" ? spyOn(reader, "readFiles").mockImplementation((...
   run.trace("read-files:" + args[0].key.stage);
   return readFiles(...args);
 }) : null;
-// Interrupt real adoption between file links, before the version is staged.
-const { link } = fs;
+// Interrupt after the fourth verified object, before the version is staged.
+const { adoptManagedObject } = objects;
 let linked = 0;
-using adoption = fault === "adopt" ? spyOn(fs,"link").mockImplementation(async (from, to) => {
-  await link(from, to);
+using adoption = fault === "adopt" ? spyOn(objects,"adoptManagedObject").mockImplementation(async input => {
+  const to = await adoptManagedObject(input);
   if (String(to).startsWith(path.join(root, "objects") + path.sep) && ++linked === 4) {
     run.trace("adopted:4");
     await run.checkpoint("adopt");
   }
+  return to;
 }) : null;
 const settings = defaultSettings();
 settings.agents.apiKey = "fixture-no-network";

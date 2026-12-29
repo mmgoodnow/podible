@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -22,7 +22,8 @@ test("server starts durable media execution, serves its published asset, and dra
   repo.settings.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "Acceptance PDF", author: "Fixture" });
   repo.catalog.updateBookMetadata(book.id, { openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION });
-  const source = path.join(root, "fixture.pdf");
+  await mkdir(path.join(root, "library"),{recursive:true});
+  const source = path.join(root, "library", "fixture.pdf");
   const bytes = "%PDF-1.4\nfixture\n%%EOF\n";
   await writeFile(source, bytes);
   const {jobId} = await rpcContext(repo,rpcToken(repo,"admin"))

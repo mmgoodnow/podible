@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, readFile, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir, readlink } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
 
@@ -50,7 +50,10 @@ try {
   const [operation] = await readdir(base);
   const staged = path.join(base,operation!,"234.mkv");
   const original = path.join(fixture.legacy,"Movie","film.mkv");
-  assert.equal((await lstat(staged)).ino,(await lstat(original)).ino);
+  assert((await lstat(staged)).isSymbolicLink());
+  assert.equal(await readlink(staged),original);
+  assert.equal(await readFile(staged,"utf8"),"movie bytes");
+  assert.equal((await lstat(original)).nlink,1);
   await page.reload();
   await open();
   await nav.getByRole("button",{name:"Stage a title",exact:true}).click();
@@ -62,7 +65,7 @@ try {
   await nav.getByRole("button",{name:"Cutover checklist",exact:true}).click();
   await page.getByRole("heading",{name:"Not ready to switch",exact:true}).waitFor();
   assert.deepEqual(errors,[]);
-  console.log("Migration rehearsal Chrome acceptance passed: prepare, real hardlinks, reload, verified rollback, and production handoff gate.");
+  console.log("Migration rehearsal Chrome acceptance passed: prepare, verified symlinks, reload, verified rollback, and production handoff gate.");
 } finally {
   await browser?.close();
   server.kill("SIGTERM");

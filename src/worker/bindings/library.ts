@@ -2,6 +2,8 @@ import { processLocalFiles } from "../../application/import";
 import { localFileSource, reconcileDownloaded } from "../../runtime/persistence/engine-import";
 import type { Database } from "bun:sqlite";
 import type { LibraryStore } from "../../db/library-store";
+import { providers as transferProviders } from "../lifecycle/providers";
+import { observeLibraryFiles } from "../../runtime/persistence/engine-recovery";
 import { reconcileViews } from "../../runtime/persistence/engine-view";
 import { assets as bookAssets, bookReleases, catalog as bookCatalog, chapters as chapterStore } from "../../runtime/persistence/books";
 import path from "node:path";
@@ -196,8 +198,12 @@ export function bindings(db: Database, providers: Providers) {
     return bind(kind, async ({ observe }: { observe(): Promise<void> }) => {
       await observe();
       return "done" as const;
-    }, turn => ({
-      dependencies: { observe: () => reconcileViews(db, family, providers.getSettings(), turn.active) },
+    }, (turn,store) => ({
+      dependencies: { observe: async () => {
+        await observeLibraryFiles(db,store,family==="movie"?"movies":"tv",turn.active,
+          ()=>transferProviders(providers.getSettings(),family));
+        await reconcileViews(db, family, providers.getSettings(), turn.active);
+      } },
       input: undefined,
     }));
   }
@@ -217,6 +223,7 @@ export function bindings(db: Database, providers: Providers) {
       return {
         dependencies: {
           libraryRoot, active, storage: storage(books, files, turn),
+          observeFiles:()=>observeLibraryFiles(db,repository,"books",active,()=>transferProviders(providers.getSettings(),"audiobook")),
           downloadedWithoutAssets: () => releases.downloadedWithoutAssets().map(({ id }) => ({
             enqueueIfEligible() {
               turn.transaction(() => reconcileDownloaded(db, repository, id));

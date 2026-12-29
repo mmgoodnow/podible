@@ -121,7 +121,8 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
   repo.settings.updateSettings(settings);
   const book = repo.catalog.createBook({title:"A volume",author:"An author",addedByUserId:f.user.id});
   const edition = repo.assets.addManifestation({bookId:book.id,kind:"ebook"});
-  const source = path.join(volume,"import.epub");
+  const source = path.join(root,".podible","downloads","import.epub");
+  await fs.mkdir(path.dirname(source),{ recursive:true });
   await fs.writeFile(source,Buffer.alloc(5000,1));
   const file = await adoptBookContent(root,source);
   await fs.unlink(source);

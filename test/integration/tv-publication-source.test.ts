@@ -39,8 +39,8 @@ async function fixture() {
   await prepareVideoStorage(forStateWrite(repo), roots.contentRoot);
 
   async function makeVersion(coverage: number[][], options: { pack?: true; ordinary?: true; fault?: SourceFault } = {}) {
-    const sourceRoot = path.join(root, randomUUID());
-    await fs.mkdir(sourceRoot);
+    const sourceRoot = path.join(path.dirname(roots.contentRoot),"downloads",randomUUID());
+    await fs.mkdir(sourceRoot,{recursive:true});
     const acquisition = repo.jobs.admit({ kind: "tv", requestId, reason: options.pack && !options.ordinary ? "upgrade" : "initial" }).primary!.acquisition;
     if (options.pack) repo.tv.decision(acquisition.key!, { seasonPromotion: { season: 1, revision: revision(), fingerprint, episodeIds: coverage.flat() } });
     const ref = { clientId: options.fault === "foreign-client" ? `transmission:${randomUUID()}` : clientId,

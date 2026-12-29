@@ -15,7 +15,7 @@ import { PublicationSources } from "@podible/lifecycle/coordination";
 import { remuxAudio } from "../../library/media";
 import { adoptBookContent, assertBookObjects } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
-import type { LibraryRequest, Origin } from "./engine-request";
+import { fileIdentity, type LibraryRequest, type Origin } from "./engine-request";
 
 const media: Record<string, string> = {
   ".mp3": "audio/mpeg", ".m4b": "audio/mp4", ".epub": "application/epub+zip", ".pdf": "application/pdf",
@@ -52,7 +52,7 @@ export function bookDestination(root:string, items:readonly {files:readonly File
 
 // Retain an owned copy independent of the download. Playback reads this
 // same canonical object through the asset created by the activation change.
-export async function checkBook(root: string, request: LibraryRequest, files: File[]) {
+export async function checkBook(root: string, request: LibraryRequest, files: File[], check: () => void) {
   const mime = media[path.extname(files[0]!.pathRef).toLowerCase()];
   const audio = request.stored === "audio";
   if (!mime || audio !== mime.startsWith("audio/") || (!audio && files.length !== 1) ||
@@ -61,7 +61,9 @@ export async function checkBook(root: string, request: LibraryRequest, files: Fi
   const objects = [];
   for (const file of files) {
     const prior = request.retained.find(r => r.file.id === file.id && r.file.revision === file.revision);
-    const name = await adoptBookContent(root, prior?.path ?? file.pathRef, fingerprint([file.id, file.revision]));
+    const verify = () => { check(); fileIdentity(file, prior?.path); };
+    const name = await adoptBookContent(root, prior?.path ?? file.pathRef, fingerprint([file.id, file.revision]), verify);
+    verify();
     const durationMs = audio ? Math.round((getDurationSeconds(name, lstatSync(name).mtimeMs) ?? 0) * 1000) : 0;
     if (audio && !(durationMs > 0)) throw Error("Unplayable audio");
     if (!audio) {

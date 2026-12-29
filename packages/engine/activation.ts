@@ -1,3 +1,4 @@
+import type { Recovery, ViewObservation } from "./values/engine";
 // The publisher proves these exact bindings, not just the title or the
 // existence of a file. Identity includes the ordered paths and media keys.
 export type PublicationBinding = {itemId:string; identity:string};
@@ -90,18 +91,27 @@ export function publicationSubset<T extends {itemId:string}>(rows:readonly T[], 
   return subset;
 }
 
-// A lost projection is not a lost source. Only an explicit inventory of
-// missing, still-wanted work may authorize a replacement acquisition.
-export function publicationRepair(input: {
-  content: "present" | "missing" | "unknown" | "not-selected";
-  view: "present" | "missing" | "conflict" | "unknown" | "not-selected";
-  missingDemand: boolean;
-}) {
-  const { content, view, missingDemand } = input;
-  if (content === "unknown" || view === "unknown" || view === "conflict") return "blocked";
-  if (content === "present" && view === "missing") return "repair-view";
-  if (missingDemand) return "queue-acquisition";
-  return "none";
+// Losing one object can invalidate several selected items. Preserve all
+// unaffected selections and reacquire only members still in demand.
+export function publicationRepair(observation: ViewObservation) {
+  const { target, revision, coverage, content, view } = observation;
+  if (!observation.wanted) return "cancelled";
+  if (observation.blocked) return "protected";
+  if (observation.mount !== "verified") return "unavailable";
+  if (content === "unknown" || view === "unknown") return "unverified";
+  if (view === "conflict") return "conflict";
+  if (content === "present" && view === "missing") return "repair";
+  if (!coverage) return content === "present" ? "duplicate" : "unverified";
+  const { missing, members } = coverage;
+  if ((content === "missing") !== !!missing.length || new Set(missing).size !== missing.length ||
+      new Set(members.map(m=>m.item)).size !== members.length ||
+      members.some(m=>!!m.version !== !!m.files.length)) return "unverified";
+  const affected = members.filter(m => m.files.some(id => missing.includes(id)));
+  const needed = members.filter(m => m.wanted && m.eligible && (!m.version || affected.includes(m)));
+  if (missing.some(id => !needed.some(m => m.files.includes(id)))) return "protected";
+  if (!needed.length) return "duplicate";
+  return { kind:"recover-items",target,revision,missing,items:needed.map(m => m.item),
+    selections:affected.map(m=>({item:m.item,version:m.version!})) } satisfies Recovery;
 }
 
 // Publisher adapters share one immutable snapshot. A scan must not rewrite

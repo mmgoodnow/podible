@@ -68,7 +68,8 @@ try {
   const client = bookMedia ? managedBookTransmission(path.join(root, ".podible", "downloads"), engine) : managedTransmission(root, engine);
   let scope: CrossSeedScope, associationId: number, canonical: string, assertSelection: () => void;
   if (bookMedia) {
-    const source = path.join(base, `source.${bookMedia === "audio" ? "m4b" : "epub"}`);
+    const source = path.join(root, ".podible", "downloads", `source.${bookMedia === "audio" ? "m4b" : "epub"}`);
+    await fs.mkdir(path.dirname(source),{ recursive:true });
     await fs.writeFile(source, data);
     canonical = await adoptBookContent(root, source);
     const book = repo.catalog.createBook({ title: "Synthetic Book", author: "Synthetic Author" });

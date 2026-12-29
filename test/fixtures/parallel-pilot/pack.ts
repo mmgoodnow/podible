@@ -56,6 +56,7 @@ export function packServices(lab: Lab): TvServices {
   const metadata = inspectMetainfo(metainfo);
   const client = createFixtureMovieServices(root).services.client;
   const binding = path.join(root, "daemon.json");
+  const sealed = path.join(root, "daemon.sealed");
   const location = () => torrentLocation(JSON.parse(readFileSync(binding, "utf8")));
   const files = () =>
     metadata.files.map((file, index) => ({
@@ -108,6 +109,9 @@ export function packServices(lab: Lab): TvServices {
         return {
           ref,
           location: location(),
+          registrationDigest: createHash("sha256").update(readFileSync(binding)).digest("hex"),
+          verifiedBytes: bytesDone, uncheckedBytes: 0,
+          seedOnly: existsSync(sealed),
           state: lab.fault === "transfer" ? "downloading" : "seeding",
           complete: lab.fault !== "transfer",
           bytesDone,
@@ -120,7 +124,9 @@ export function packServices(lab: Lab): TvServices {
       async files() {
         return files();
       },
-      async sealDownload() {
+      async sealDownload(ref, guard) {
+        guard?.(await this.inspect(ref));
+        writeFileSync(sealed, ref.nativeId, {flag:"wx"});
         trace("seal");
       },
     },

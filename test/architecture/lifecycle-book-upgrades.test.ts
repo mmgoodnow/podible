@@ -2,7 +2,7 @@ import { paperback } from "../fixtures/paperback";
 import { expect, spyOn, test } from "bun:test";
 import { LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 import { join } from "node:path";
-import { readFile, rename, truncate, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, truncate, writeFile } from "node:fs/promises";
 import * as openLibrary from "../../src/library/openlibrary";
 import { bookManualSelectionKey } from "../../src/library/quality-intent";
 import { fixture } from "../fixtures/pressure";
@@ -104,6 +104,7 @@ test("Missing custody of one verified part blocks the entire audiobook replaceme
 
 test("A truncated file cannot activate an audiobook replacement", () =>
   interrupted("truncated", async (_f, _id, files) => {
+    await chmod(files[0]!,0o644);
     await truncate(files[0]!, 1);
   }, /Changed or unsafe publication source|Book object changed/), 45_000);
 
@@ -112,7 +113,7 @@ test("A same-size file swap cannot activate an audiobook replacement", () =>
     const path = files[0]!;
     await writeFile(path + ".substitute", Buffer.alloc((await readFile(path)).length, 42));
     await rename(path + ".substitute", path);
-  }, /Book destination changed/), 45_000);
+  }, /Changed or unsafe publication source|Book destination changed|Managed object collision/), 45_000);
 
 test("An existing manual edition hold prevents automatic replacement before download", () =>
   exercise("rss-book-held", async ({ app, poll, id, baseline, upgrades, unchanged }, f) => {

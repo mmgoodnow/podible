@@ -2,7 +2,7 @@ import { forBookViewEntries } from "../fixtures/inputs";
 import { publication } from "../fixtures/book-publication";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import JSZip from "jszip";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -30,6 +30,12 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
+function download(library:string,prefix:string) {
+  const downloads=path.join(library,".podible","downloads");
+  mkdirSync(downloads,{recursive:true});
+  return mkdtempSync(path.join(downloads,prefix));
+}
+
 function setupRepo() {
   const db = openDatabase(":memory:");
   return { db, repo: testStores(db) };
@@ -37,8 +43,8 @@ function setupRepo() {
 
 describe("importer file selection", () => {
   function fixture(mediaType: "audio" | "ebook") {
-    const source = tempDir("books-selection-");
     const library = tempDir("books-library-");
+    const source = download(library,"books-selection-");
     const db = openDatabase(":memory:");
     const repo = testStores(db);
     const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
@@ -133,8 +139,8 @@ describe("importer path collisions", () => {
   test("allocates a unique library path when a different source collides with an existing import path", async () => {
     const { db, repo } = setupRepo();
     const libraryRoot = tempDir("books-lib-");
-    const srcA = tempDir("books-src-a-");
-    const srcB = tempDir("books-src-b-");
+    const srcA = download(libraryRoot,"books-src-a-");
+    const srcB = download(libraryRoot,"books-src-b-");
 
     const sourceA = path.join(srcA, "book.epub");
     const sourceB = path.join(srcB, "book.epub");
@@ -188,6 +194,8 @@ describe("importer path collisions", () => {
       expect((await lstat(view)).isSymbolicLink()).toBe(true);
       expect(await readFile(view)).toEqual(await readFile(entry.contentPath));
     }
+    expect((await lstat(sourceA)).isSymbolicLink()).toBe(true);
+    expect((await stat(files1[0]!.path)).nlink).toBe(1);
     expect((await stat(sourceA)).ino).toBe((await stat(files1[0]!.path)).ino);
     await unlink(sourceA);
     expect(await readFile(files1[0]!.path)).toEqual(await readFile(path.join(libraryRoot, entries.find((entry) => entry.contentPath === files1[0]!.path)!.relativePath)));
@@ -198,7 +206,7 @@ describe("importer path collisions", () => {
   test("attaches imported assets to a requested manifestation", async () => {
     const { db, repo } = setupRepo();
     const libraryRoot = tempDir("books-lib-");
-    const src = tempDir("books-src-manifestation-");
+    const src = download(libraryRoot,"books-src-manifestation-");
     const source = path.join(src, "book.epub");
     await createMinimalEpub(source, "Manifestation ebook content");
 

@@ -22,7 +22,7 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
   const repo = testStores(db);
   try {
     const library = path.join(root, "library");
-    const oldPath = path.join(library, "Writer", "Original", "Original.m4b");
+    const oldPath = path.join(library, ".podible", "downloads", "Original.m4b");
     await fs.mkdir(path.dirname(oldPath), { recursive: true });
     const bytes = Buffer.from("synthetic audiobook bytes");
     await fs.writeFile(oldPath, bytes);
@@ -51,6 +51,7 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
     expect(repo.assets.getAsset(asset.id)).toEqual(asset);
     expect(await fs.stat(file.path).then((stat) => stat.ino)).toBe(originalStat.ino);
     expect((await fs.lstat(file.path)).isSymbolicLink()).toBe(false);
+    expect(await fs.readlink(oldPath)).toBe(file.path);
     expect((await getBookTranscriptStatus(forGetBookTranscriptStatus(repo), book.id, options)).status).toBe("current");
     expect(repo.chapters.transcript(manifestation.id)?.fingerprint).toBe(fingerprint);
     const firstView = bookViewEntries(forBookViewEntries(repo), library)[0]!;

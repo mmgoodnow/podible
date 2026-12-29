@@ -501,7 +501,7 @@ test.each(["settings drift", "retry with replaced bytes", "retry with intact byt
   }, integrationTimeoutMs);
 
 test.each(["staged file", "owner marker", "lease"])(
-  "superseded TV eviction preserves staging when the %s changes at file-restored-linked", async race => {
+  "superseded TV eviction preserves staging when the %s changes at file-restore-ready", async race => {
     await using f = await fixture();
     const queued = await f.queue();
     const jobId = queued.jobId!;
@@ -518,12 +518,10 @@ test.each(["staged file", "owner marker", "lease"])(
     let injected = false;
     f.adapters.afterCheckpoint = async name => {
       if (name === "file-staged") f.repo.tvRetention.restoreDemand(f.scope.targetId, f.request.episodeIds);
-      if (name !== "file-restored-linked" || injected) return;
-      const original = await fs.lstat(file.canonical);
-      expect(original.nlink).toBe(2);
-      expect((await fs.lstat(staged)).ino).toBe(original.ino);
+      if (name !== "file-restore-ready" || injected) return;
+      await expect(fs.lstat(file.canonical)).rejects.toMatchObject({code:"ENOENT"});
+      expect((await fs.lstat(staged)).nlink).toBe(1);
       if (race === "staged file") {
-        // Keep both links to the original inode while a foreign file takes its old name.
         await fs.rename(staged, moved);
         await fs.writeFile(staged, foreign, { flag: "wx" });
       } else if (race === "owner marker") {
@@ -538,14 +536,12 @@ test.each(["staged file", "owner marker", "lease"])(
     const error = await tick().catch(error => error);
     expect(injected).toBe(true);
     expect(await fs.readFile(staged)).toEqual(race === "staged file" ? foreign : file.bytes);
-    const original = await fs.lstat(file.canonical);
-    expect(original.nlink).toBe(2);
-    expect((await fs.lstat(race === "staged file" ? moved : staged)).ino).toBe(original.ino);
+    await expect(fs.lstat(file.canonical)).rejects.toMatchObject({code:"ENOENT"});
+    const saved = race === "staged file" ? moved : staged;
+    expect((await fs.lstat(saved)).nlink).toBe(1);
+    expect(await fs.readFile(saved)).toEqual(file.bytes);
     if (race === "owner marker") expect(await fs.readFile(marker, "utf8")).toBe(owner);
-    for (const entry of f.files) {
-      expect(await fs.readFile(entry.canonical)).toEqual(entry.bytes);
-      expect(await fs.readFile(entry.seed)).toEqual(entry.bytes);
-    }
+    for (const entry of f.files) expect(await fs.readFile(entry.seed)).toEqual(entry.bytes);
     expect(error).toBeInstanceOf(Error);
     expect(f.repo.jobs.getJobStatus(jobId)).not.toBe("succeeded");
     expect(f.repo.tvRetention.eviction(plan.id)!.finishedAt).toBeNull();

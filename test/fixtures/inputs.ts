@@ -426,6 +426,7 @@ export function forRecoveryService({
     contentLoss: {
       inventory: contentLoss.inventory.bind(contentLoss),
       plan: contentLoss.plan.bind(contentLoss),
+      authorize: contentLoss.authorize.bind(contentLoss),
       invalidate: contentLoss.invalidate.bind(contentLoss),
     },
     retention: { get: retention.get.bind(retention) },

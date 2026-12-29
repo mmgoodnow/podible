@@ -1,6 +1,7 @@
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { fixture } from "../fixtures/pressure";
 import { assertAssemblyReplay } from "../architecture/lifecycle-assembly-replay";
+import { DOWNLOAD_LIMIT_MS } from "@podible/engine/observation";
 import { scenario } from "../architecture/lifecycle-library";
 import { calls, completeTransfer, sourceRow, type Offering } from "../architecture/lifecycle-client";
 import { worker } from "../architecture/lifecycle-probes";
@@ -242,7 +243,10 @@ test("exhausted stalled packs hand off once to smaller missing-only searches", a
   expect(published()).toEqual(original);
   const before = app.count("search");
   await app.present([first,stalled,...backups]);
-  const later = Date.now()+86_400_000;
+  // The retry search advanced the worker clock before the pack
+  // started. Measure the hard limit from the actual add receipt.
+  const [receipt]=app.sql("SELECT event->>'$.receipt.at' FROM lifecycle_engine_events WHERE event->>'$.receipt.intent' LIKE '%:add' ORDER BY rowid DESC LIMIT 1");
+  const later=Date.parse(String(receipt![0]))+DOWNLOAD_LIMIT_MS+1;
   await worker(f.root,"finish",later);
   const handoff = attempts();
   const searches = app.count("search");

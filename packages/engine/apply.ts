@@ -32,6 +32,7 @@ export function change(s: Facts, c: Change): Facts {
     case "sweep": return { ...s, sweep: c };
     case "admit": return { ...s, allocation: c.allocation };
     case "save-page": return { ...s, pages: put(s.pages ?? [], c.page, byId) };
+    case "recover-items": return { ...s, recovery: c };
     case "record-view": return { ...s, views: put(s.views ?? [], c.view, v => v.target) };
     case "assign": {
       const { kind, ...assignment } = c;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { linkSync, lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, readlinkSync, realpathSync, symlinkSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { migrationSourceSchema } from "./admin-migration";
@@ -64,6 +64,15 @@ function regular(name: string) {
 }
 function sameFile(a: ManifestFile["identity"], b: ManifestFile["identity"] | null) {
   return !!b && same(a, b) && a.bytes === b.bytes && a.changed === b.changed;
+}
+// Inspect the directory entry itself. A missing source must not hide a
+// dangling rehearsal link, and rollback never needs to follow its target.
+function stagedLink(staged: string, expected: string) {
+  const entry = lstatSync(staged, { throwIfNoEntry: false });
+  if (!entry) return false;
+  if (!entry.isSymbolicLink() || readlinkSync(staged) !== expected)
+    fail("An unexpected file or link occupies the rehearsal directory. It was left alone.");
+  return true;
 }
 function privateDirectory(name: string) {
   try { mkdirSync(name, { mode: 0o700 }); }
@@ -135,8 +144,6 @@ export async function prepareRehearsal(d: Prepare, input: z.infer<typeof rehears
       const suffix = path.extname(sourcePath).toLowerCase(), snapshot = regular(sourcePath);
       if (!snapshot || snapshot.bytes !== item.size || !extension.test(suffix))
         return fail("A provider file is missing, has a size mismatch, or is not a supported media file.");
-      if (snapshot.device !== destinationDirectory.device)
-        fail("This title is on another filesystem. The rehearsal does not copy media or move the source.");
       if (paths.has(sourcePath)) fail("The source returned the same file path more than once.");
       paths.add(sourcePath);
       const members = byFile.get(item.id) ?? [];
@@ -175,27 +182,19 @@ export function advanceRehearsal(d: Advance, { action }: AdvanceInput): Status {
       if (!rollback || lstatSync(stage, { throwIfNoEntry: false })) {
         privateDirectory(base);
         privateDirectory(stage);
-        const retained = path.join(stage, "retained");
-        if (rollback) privateDirectory(retained);
         const cursor = rollback ? "rollbackCursor" : "stageCursor";
         for (const item of op.files.slice(op[cursor],op[cursor] + batchSize)) {
           const staged = path.join(stage,item.name);
-          const existing = regular(staged);
+          if (!inside(op.sourceRoot,item.sourcePath) || path.resolve(item.sourcePath) !== item.sourcePath)
+            fail("A planned file is outside the approved legacy directory.");
+          const existing = stagedLink(staged,item.sourcePath);
           if (rollback) {
-            if (existing) {
-              if (!same(item.identity, existing)) fail("An unexpected file occupies the rehearsal directory. It was left alone.");
-              const backup = path.join(retained,item.name);
-              const prior = regular(backup);
-              if (!prior) linkSync(staged,backup);
-              const saved = regular(backup);
-              if (!saved || !same(existing,saved)) fail("A retained link could not be verified. The staged link was left alone.");
-              unlinkSync(staged);
-            }
+            if (existing) unlinkSync(staged);
           } else {
-            if (!inside(op.sourceRoot,item.sourcePath) || !sameFile(item.identity,regular(item.sourcePath)))
+            if (!sameFile(item.identity,regular(item.sourcePath)))
               fail("A source file changed since the plan. Roll back and rescan before using this title.");
-            if (!existing) linkSync(item.sourcePath,staged);
-            if (!sameFile(item.identity,regular(staged)))
+            if (!existing) symlinkSync(item.sourcePath,staged);
+            if (!stagedLink(staged,item.sourcePath) || !sameFile(item.identity,regular(item.sourcePath)))
               fail("The staged file did not match the saved source identity. No source file was changed.");
           }
           op[cursor]++;

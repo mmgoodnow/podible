@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
-import { link } from "node:fs/promises";
+import { adoptManagedObject, managedObjectRoot, readManagedObject, resolveManagedSource } from "../../media/managed-object";
 import path from "node:path";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { sql, typedAll, typedGet } from "@podible/database";
@@ -67,9 +67,12 @@ function objectFor(file: File) {
 }
 
 function checkObject(source: File, object: string) {
-  const a = lstatSync(source.pathRef, { bigint: true }), b = lstatSync(object, { bigint: true });
-  if (!b.isFile() || a.dev !== b.dev || a.ino !== b.ino || b.size !== BigInt(source.bytes) ||
-      realpathSync(path.dirname(object)) !== path.dirname(object)) throw Error("Video object identity changed");
+  const root = managedObjectRoot(object);
+  if (source.pathRef!==object && resolveManagedSource(root,source.pathRef)!==object)
+    throw Error("Video object identity changed");
+  if (readManagedObject(root,object,{id:objectFor(source).id,sizeBytes:source.bytes})?.presence!=="present")
+    throw Error("Missing managed video object");
+  fileIdentity(source,object);
 }
 
 function privateVersion(db: Database, request: LibraryRequest, item: string) {
@@ -191,7 +194,10 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
     guard.current();
     for (const source of new Map(prepared.map(m => [m.file.id, m])).values()) {
       const target = path.join(contentRoot, objectFor(source.file).relativePath);
-      await link(source.file.pathRef, target).catch(error => { if (error.code !== "EEXIST") throw error; });
+      if (source.file.pathRef!==target) {
+        await adoptManagedObject({ contentRoot, source:source.file.pathRef, ...objectFor(source.file),
+          check:()=>{ guard.current(); fileIdentity(source.file); } });
+      }
       checkObject(source.file, target);
     }
     checkObject(file, object);

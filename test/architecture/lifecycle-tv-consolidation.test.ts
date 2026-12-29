@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { copyFile, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { fixture } from "../fixtures/pressure";
@@ -126,7 +126,10 @@ test("RSS consolidates three 1080p episode transfers into one verified season pa
     return dev + ":" + ino;
   };
   const shared = new Set(await Promise.all(before.map(copy => identity(object(copy)))));
-  for (const path of checks[0].layout) expect(shared.has(await identity(path))).toBe(false);
+  for (const path of checks[0].layout) {
+    expect((await lstat(path)).isSymbolicLink()).toBe(true);
+    expect(shared.has(await identity(path))).toBe(true);
+  }
   expect(after.map(row => row.hash)).toEqual([hash, hash, hash]);
   expect(new Set(after.map(row => row.transfer)).size).toBe(1);
   expect(new Set(after.map(row => row.owner)).size).toBe(1);
@@ -363,15 +366,14 @@ test("A same-size pack that fails local piece verification never starts or displ
   const { app, before, poll, assertPlayback } = await season(f, "tv-consolidation-mismatch");
   const row = pack("A Work S01 1080p", [0, 1, 2]);
   await poll(row, "WrongBytes", "crash");
-  // Damage only the private copy after dispatch. The client has accepted
-  // a read-only add, so a failed recheck must never authorize new writes.
+  // A client mismatch must never authorize writing to the original file.
+  // Report a failed client check without mutating the shared playback object.
   const record = JSON.parse(await readFile(join(f.root,sourceRow(f.root,row).infoHash+".json"),"utf8"));
   expect(record.seedOnly).toBe(true);
   const file = record.layout[0];
   expect((await stat(file)).nlink).toBe(1);
-  const different = await readFile(file);
-  different[different.length - 1] = different.at(-1)! ^ 1;
-  await writeFile(file,different);
+  expect((await lstat(file)).isSymbolicLink()).toBe(true);
+  await writeFile(join(f.root,sourceRow(f.root,row).infoHash+".mismatch"),"");
   await app.run();
   const checks = calls(f.root).filter(call => call.kind === "prefill").map(call => JSON.parse(call.subject));
   expect(checks).toEqual([expect.objectContaining({hash:sourceRow(f.root, row).infoHash,

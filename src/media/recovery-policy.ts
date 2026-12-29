@@ -45,6 +45,7 @@ type Projection = {
 // a transaction, or a way to queue work.
 type RecoveryPolicy = {
   projection?: Projection;
+  address(row:{item:string; target:number|null}):RecoveryTarget;
   mount: "movies" | "tv" | "objects";
   root(settings: RecoverySettings | null, contentRoot: string): string;
   matches(key: RecoveryTarget, member: Member): boolean;
@@ -56,6 +57,7 @@ type RecoveryPolicy = {
 };
 
 const objects = {
+  address:({item}:{item:string})=>({namespace:"item" as const,id:item}),
   mount: "objects", observe: observeFinalizedFile, inventoryId: (id:string) => id, eligible: () => true,
 } as const;
 const managed = {
@@ -83,6 +85,7 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
     },
   },
   movie: {
+    address:({item})=>({namespace:"movie-target",id:item.slice("movie:".length)}),
     ...managed, mount: "movies", root: settings => settings?.movies.managedRoot ?? "",
     matches: (key, m) => m.format === "movie" && m.item === "movie:" + key.id,
     eligible: () => true,
@@ -101,6 +104,7 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
     encode: key => [{kind:"movie", targetId:Number(key.id), reason:"recovery"}],
   },
   tv: {
+    address:({target})=>({namespace:"tv-target",id:String(target)}),
     ...managed, mount: "tv", root: settings => settings?.tv.managedRoot ?? "",
     matches: (key, m) => m.format === "tv" && !!m.episode && m.item === "tv:" + key.id + ":" + m.episode,
     eligible: m => !!m.air && Date.parse(m.air) <= Date.now(),
@@ -126,7 +130,7 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
     },
   },
   ordered: {
-    ...objects, root: (_, contentRoot) => contentRoot,
+    ...objects, root: (settings, contentRoot) => contentRoot || (settings ? path.join(settings.libraryRoot, ".podible", "content") : ""),
     matches: (_, m) => m.episode === null,
     encode(_, {family,claims}, needed) {
       const batches = new Map<string, {userId:number; itemIds:string[]}>();

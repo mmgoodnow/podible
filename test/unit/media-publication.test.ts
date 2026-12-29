@@ -79,13 +79,20 @@ test("an equal-sized replacement or symlink during review cannot inherit the ori
 });
 
 test("repair needs surviving bytes and replacement needs independent evidence of missing demand", () => {
-  expect(publicationRepair({content:"unknown",view:"missing",missingDemand:true})).toBe("blocked");
-  expect(publicationRepair({content:"missing",view:"conflict",missingDemand:true})).toBe("blocked");
-  expect(publicationRepair({content:"missing",view:"missing",missingDemand:false})).toBe("none");
-  expect(publicationRepair({content:"missing",view:"missing",missingDemand:true})).toBe("queue-acquisition");
-  expect(publicationRepair({content:"present",view:"missing",missingDemand:true})).toBe("repair-view");
-  expect(publicationRepair({content:"present",view:"present",missingDemand:true})).toBe("queue-acquisition");
-  expect(publicationRepair({content:"present",view:"present",missingDemand:false})).toBe("none");
+  const check=(content:"present"|"missing"|"unknown",view:"present"|"missing"|"conflict",wanted=true)=>
+    publicationRepair({target:"group",revision:"revision",mount:"verified",blocked:false,wanted:true,content,view,
+      coverage:{missing:content==="missing"?["a"]:[],members:[
+        {item:"withdrawn",wanted:false,eligible:true,files:["a"],version:"old"},
+        {item:"still wanted",wanted,eligible:true,files:["a"],version:"old"},
+        {item:"intact",wanted:true,eligible:true,files:["b"],version:"good"},
+      ]}});
+  expect(check("unknown","missing")).toBe("unverified");
+  expect(check("missing","conflict")).toBe("conflict");
+  expect(check("missing","missing",false)).toBe("protected");
+  expect(check("missing","missing")).toMatchObject({kind:"recover-items",items:["still wanted"],
+    selections:[{item:"withdrawn",version:"old"},{item:"still wanted",version:"old"}]});
+  expect(check("present","missing")).toBe("repair");
+  expect(check("present","present")).toBe("duplicate");
 });
 
 test.each(["intact","selection","path","conflict","absent","gone","lost lease","changed under lock"])(

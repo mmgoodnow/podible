@@ -1,3 +1,4 @@
+import { resolveManagedSource } from "./managed-object";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -141,10 +142,8 @@ async function prepare(input: PrepareInput | (Inspection & {allowCreate:false; p
     let existing = await stat(canonical);
     if (!existing && !plan.ready) {
       const prefill = input.prefill?.get(file.path);
-      if (prefill) {
-        if (prefill.size !== file.size) throw new Error("Prefill does not match the canonical reservation size");
-        await prefillReuseFile(prefill, canonical, active);
-      } else {
+      if (prefill && prefill.size !== file.size) throw new Error("Prefill does not match the canonical reservation size");
+      if (!prefill || !await prefillReuseFile(prefill, canonical, active)) {
         // Plex may run under a different UID; publication must remain readable.
         const handle = await fs.open(canonical, "wx", 0o644);
         try { await handle.chmod(0o644); await handle.sync(); } finally { await handle.close(); }
@@ -197,6 +196,8 @@ async function resolveMember(contentRoot: string, sourceRoot: string, plan: Cano
         throw new Error("Canonical download link was replaced");
     }
   }
+  if (!plan && (await fs.lstat(sourcePath)).isSymbolicLink())
+    canonical = resolveManagedSource(contentRoot,sourcePath);
   const found = await fs.lstat(canonical, { bigint: true });
   if (!found.isFile() || found.isSymbolicLink() || await fs.realpath(path.dirname(canonical)) !== path.dirname(canonical) ||
     (expectedSize !== undefined && found.size !== BigInt(expectedSize)) ||

@@ -47,17 +47,6 @@ export function versionDownloads(db: Database, versionId: string) {
     SELECT DISTINCT ${sql.raw(originColumns)} FROM ${sql.raw(videoOrigins)} o WHERE o.version_id=${versionId} ORDER BY o.id`);
 }
 
-export function lostFileDownloads(db: Database, namespace: "movie-target" | "tv-target", targetId: number) {
-  return typedAll(db, sql<{ offer_key: string; native_id: string }>`
-    SELECT DISTINCT o.offer_key,o.native_id FROM media_content_losses l
-    JOIN ${sql.raw(videoFiles)} o ON o.file_id='managed:' || l.file_id
-      AND o.item_id GLOB CASE WHEN l.namespace='movie-target' THEN 'movie:' || l.target_id
-        ELSE 'tv:' || l.target_id || ':*' END
-    JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id AND a.status='finished'
-    WHERE l.namespace=${namespace} AND l.target_id=${targetId}
-    ORDER BY offer_key,o.native_id LIMIT 100`);
-}
-
 type Binding = Pick<TorrentRecord,"id"|"client_id"|"native_id"|"location_json"> & { file_id: string };
 
 // Preview and execution must agree on every file, including when the active

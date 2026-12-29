@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { fixture } from "../fixtures/pressure";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { writeBookRelease } from "../../src/db/lifecycle/book-attempts";
@@ -14,7 +14,8 @@ test("A local selection survives restart, publishes the chosen bytes and creates
   await app.present([]);
   await app.tones(2);
   const bookId = f.repo.catalog.createBook({ title: "Low Tide", author: "Reed", addedByUserId: f.user.id }).id;
-  const path = join(f.root, "part2.m4b");
+  const path = join(f.root, "books", "part2.m4b");
+  await rename(join(f.root,"part2.m4b"),path);
   const { jobId, release } = await app.rpc("import.manual", { bookId, mediaType: "audio", path: f.root, selectedPaths: [path] });
   expect(f.repo.jobs.getJob(jobId)?.type).toBe("local_files");
   await app.run();

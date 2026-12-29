@@ -90,10 +90,14 @@ export function consumeAssignments(db: Database, commit: Commit) {
 export function commitEvent(db: Database, input: Input, facts: Facts, decision: Decision, next: Facts, grant: PublishGrant, project: (commit:Commit)=>void) {
   if (!db.inTransaction) throw Error("Unfenced engine decision");
   const bytes = JSON.stringify(decision);
+  // A pending publication receipt can outlive the last viewer. Capture the
+  // audience with its decision so replay never consults today's recipients.
+  const audience = facts.importGrant && input.event.kind==="receipt" && input.event.receipt.result.kind==="publication"
+    ? sql`, facts=json_set(coalesce(facts,'{}'),'$.audience',json(${JSON.stringify(facts.demands)}))` : sql``;
   // Only standalone inputs need a replay projection. A stream of related
   // observations already carries its initial facts and ordered deltas.
   const row = typedGet(db, sql<{id:number;owner:string|null;sourceJobId:number|null;target:string|null}>`
-    UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN acquisition_id IS NULL THEN ${JSON.stringify(facts)} END
+    UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN acquisition_id IS NULL THEN ${JSON.stringify(facts)} END${audience}
     WHERE event_id=${input.id} AND at=${input.at} AND event=${JSON.stringify(input.event)} AND decision IS NULL
     RETURNING id,acquisition_id AS owner,source_job_id AS sourceJobId,target`);
   if (!row) throw Error("Stale engine decision");

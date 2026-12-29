@@ -209,7 +209,7 @@ export function external(root:string, mode:string, connect?:(client:ReturnType<t
         }
         // A read-only link can be offered immediately. An ordinary private
         // prefill still needs the client's separate piece verification.
-        const optimistic=seedOnly && layout.length>0 && layout.every(file=>lstatSync(file).isSymbolicLink());
+        const optimistic=seedOnly && !location.relativePath.startsWith("release-") && layout.length>0 && layout.every(file=>lstatSync(file).isSymbolicLink());
         const registrationDigest=createHash("sha256").update(JSON.stringify([ref,location,process.pid])).digest("hex");
         writeFileSync(join(root,infoHash+".json"),JSON.stringify({ref,location,registrationDigest,
           ...(mode==="crash-paused-add" && {paused:true}),
@@ -270,7 +270,7 @@ export function external(root:string, mode:string, connect?:(client:ReturnType<t
           if(expected!==row.layout[index])throw Error("Changed verification layout");
           return readFileSync(expected);
         }));
-        row.verified=bytes.equals(release.data);
+        row.verified=bytes.equals(release.data) && !existsSync(join(root,ref.nativeId+".mismatch"));
         record(root,"prefill",JSON.stringify({hash:ref.nativeId,bytes:bytes.length,downloaded:0,verified:row.verified,layout:row.layout}));
         writeFileSync(entry,JSON.stringify(row));
       },

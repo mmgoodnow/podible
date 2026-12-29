@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { provenFiles } from "@podible/lifecycle/store";
 import { LostLease } from "../../src/runtime/lease";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
+import {assertAssemblyReplay} from "../architecture/lifecycle-assembly-replay";
 import {threeVolumes,recording as fixture} from "../fixtures/three-volumes";
 
 test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
@@ -72,11 +73,86 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     }
     expect(published()).toEqual(proofs);
     expect(f.client.adds).toEqual([f.hashes[0]!]);
+    if (scenario==="manual") {
+      const {journals}=await assertAssemblyReplay(f.db);
+      expect(journals).toMatchObject([{adds:1,delivered:0,activated:["ebook:"+f.book.id]}]);
+      expect(f.db.query("SELECT facts->'$.audience' FROM lifecycle_engine_events WHERE event->>'$.receipt.result.kind'='publication'").values())
+        .toEqual([["[]"]]);
+    }
   });
 
-test.each(["matching","reversed"])("a manual release group publishes only in the selected order after restart: %s", async order => {
+test.each(["before admission","before first turn","while downloading"])(
+  "an independent selection publishes without inventing a viewer after withdrawal %s", async timing => {
+    using f = threeVolumes();
+    if (timing==="before admission") expect(f.withdraw()).toBe(true);
+    const {acquisitionId}=f.queue([0]);
+    if (timing==="before first turn") expect(f.withdraw()).toBe(true);
+    f.reopen();
+    expect(await f.tick()).toBe(true);
+    if (timing==="while downloading") expect(f.withdraw()).toBe(true);
+    else expect(f.db.query("SELECT facts->'$.demands' FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0")
+      .values(acquisitionId)).toEqual([["[]"]]);
+    f.complete(0);
+    f.reopen();
+    f.due(0);
+    expect(await f.tick()).toBe(true);
+    expect(f.op(0).status).toBe("done");
+    const {journals}=await assertAssemblyReplay(f.db);
+    expect(journals).toMatchObject([{adds:1,delivered:0,activated:["ebook:"+f.book.id]}]);
+    expect(f.repo.assets.editions(f.book.id).ebook).toBeDefined();
+    expect(f.searches).toBe(0);
+    expect(f.client.adds).toEqual([f.hashes[0]!]);
+  });
+
+test("an independent import settles a pending notice after its viewer withdraws",async ()=>{
+  using f = threeVolumes();
+  await f.one(0,"manual");
+  f.complete(0);
+  f.due(0);
+  f.db.exec(`CREATE TEMP TRIGGER interrupt_notice BEFORE INSERT ON app_state
+    WHEN NEW.key GLOB 'notifications:delivery:v1:*' BEGIN SELECT raise(ABORT,'outbox interrupted'); END`);
+  await expect(f.tick()).rejects.toThrow("outbox interrupted");
+  const edition=f.repo.assets.editions(f.book.id).ebook?.manifestation.id;
+  expect(edition).toBeDefined();
+  f.reopen();
+  expect(f.withdraw()).toBe(true);
+  f.expireBackoff(0);
+  expect(await f.tick()).toBe(true);
+  expect(f.op(0).status).toBe("done");
+  expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(edition);
+  expect(f.db.query("SELECT 1 FROM app_state WHERE key GLOB 'notifications:delivery:v1:*'").values()).toEqual([]);
+  const {journals}=await assertAssemblyReplay(f.db);
+  expect(journals).toMatchObject([{adds:1,delivered:0,activated:["ebook:"+f.book.id]}]);
+});
+
+test.each(["authority","selection"])("an independent import cannot inherit changed %s after restart",async fault=>{
+  using f = threeVolumes();
+  const {acquisitionId}=await f.one(0,"manual");
+  expect(f.withdraw()).toBe(true);
+  f.complete(0);
+  f.reopen();
+  f.due(0);
+  if (fault==="authority") {
+    expect(f.db.run("UPDATE lifecycle_acquisitions SET authority='request' WHERE id=?",[acquisitionId]).changes).toBe(1);
+  } else {
+    const {decision}=f.db.query<{decision:string},[string]>("SELECT decision_json AS decision FROM lifecycle_acquisitions WHERE id=?").get(acquisitionId)!;
+    const saved=JSON.parse(decision);
+    const previous=f.repo.rankings.read(saved.fixedSelection) as {acquisitionId:string};
+    const other={...previous,selectionNote:"another choice"};
+    const replacement=f.db.transaction(()=>f.repo.rankings.save(other))();
+    expect(f.db.run("UPDATE lifecycle_acquisitions SET decision_json=json_set(decision_json,'$.fixedSelection',?) WHERE id=?",[replacement,acquisitionId]).changes).toBe(1);
+  }
+  await expect(f.tick()).rejects.toThrow(fault==="authority" ? "Missing independent import authority" : "selection changed");
+  expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+  expect(f.searches).toBe(0);
+  expect(f.client.adds).toEqual([f.hashes[0]!]);
+});
+
+test.each(["matching","reversed","withdrawn matching","withdrawn reversed"])("a manual release group publishes only in the selected order after restart: %s", async order => {
   using f = fixture();
-  f.queue(order==="matching" ? [0,1,2] : [2,1,0]);
+  const reversed=order.endsWith("reversed");
+  f.queue(reversed ? [2,1,0] : [0,1,2]);
+  if (order.startsWith("withdrawn")) expect(f.withdraw()).toBe(true);
   await f.tick();
   f.expectGroup();
   for (const i of [2,0,1]) {
@@ -84,13 +160,13 @@ test.each(["matching","reversed"])("a manual release group publishes only in the
     f.complete(i);
     f.reopen();
     expect(f.signal(i)).toBe(1);
-    if (i===1 && order==="reversed") await expect(f.tick()).rejects.toThrow("Acquisition unresolved: pin");
+    if (i===1 && reversed) await expect(f.tick()).rejects.toThrow("Acquisition unresolved: pin");
     else expect(await f.tick()).toBe(true);
   }
   expect(f.searches).toBe(0);
   f.expectGroup();
   const edition = f.repo.assets.editions(f.book.id).audio;
-  if (order==="reversed") {
+  if (reversed) {
     expect(edition).toBeNull();
     expect(f.db.query("SELECT 1 FROM lifecycle_publications WHERE status='active'").values()).toEqual([]);
   } else {
