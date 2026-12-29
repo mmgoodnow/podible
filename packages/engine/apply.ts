@@ -28,6 +28,8 @@ export function change(s: Facts, c: Change): Facts {
       const { kind, ...candidate } = c;
       return { ...s, reuseCandidates: put(s.reuseCandidates ?? [], candidate, r => r.release) };
     }
+    case "preview-sweep": return s;
+    case "sweep": return { ...s, sweep: c };
     case "admit": return { ...s, allocation: c.allocation };
     case "save-page": return { ...s, pages: put(s.pages ?? [], c.page, byId) };
     case "record-view": return { ...s, views: put(s.views ?? [], c.view, v => v.target) };
@@ -80,7 +82,10 @@ type Applied<S> = S extends Slice ? Slice : Facts;
 export function apply<S extends Facts>(s: S, decision: Decision): Applied<S> {
   if (decision.guards.some(g => !s.guards.some(r =>
     g.scope === r.scope && g.id === r.id && g.revision === r.revision))) throw Error("Stale decision");
-  const next = decision.changes.reduce<Facts>(change, s);
+  // A sweep is scoped to a single decision, including a negative decision
+  // on revalidation. A preview cannot appear as a committed authorization.
+  const { sweep: _, ...before } = s;
+  const next = decision.changes.reduce<Facts>(change, before);
   return { ...next,
     intents: decision.effects.reduce((rows, intent) => put(rows, intent, byId), next.intents),
     wakes: decision.wakes.reduce((rows, wake) => put(rows, wake, byId), next.wakes) } as Applied<S>;

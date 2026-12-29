@@ -1,3 +1,4 @@
+import { displacement, nextDisplaced } from "@podible/lifecycle/retirement";
 import type { Database } from "bun:sqlite";
 import { ActivityReads } from "../../activity-reads";
 import { claimAcquisitionLatency, readAcquisitionEventTime } from "../../db/acquisition-latency";
@@ -40,3 +41,6 @@ export function acquisitionLatency(db: Database, jobs: LibraryStore) {
     readAcquisitionEventTime: readAcquisitionEventTime.bind(null, db),
   };
 }
+
+export const readDisplacement = (db: Database) => displacement.bind(null,db);
+export const readNextDisplaced = (db: Database) => nextDisplaced.bind(null,db);

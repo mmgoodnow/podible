@@ -1,5 +1,6 @@
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
+import { awaitingRegistration } from "@podible/lifecycle/engine-decision";
 import type { journal } from "@podible/lifecycle/engine-journal";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
@@ -8,7 +9,7 @@ import type { BatchKey, Catalog, Listing, ListingReading, Profile, Terms } from 
 import type { Defect, Demand, Event, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { providers, type SearchHold } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
-import type { SequenceExtent } from "@podible/engine/values/engine";
+import type { Restoration, SequenceExtent } from "@podible/engine/values/engine";
 
 import { requestChange, restore, some, type FeedOffer, type Session, type Setup } from "./session";
 
@@ -20,6 +21,8 @@ export type Media = {
   demands: Demand[];
   defects?: Defect[];
   active: Version[];
+  restored?: readonly Restoration[];
+  withdrawn?: Demand[];
   files?: File[];
   inspections?: Inspection[];
   extents?: SequenceExtent[];
@@ -80,7 +83,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     readers?: readonly Registration[];
     store:ReturnType<typeof journal>;
     media:Media;
-    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects">;
+    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn">;
     blocked(key:string, infoHash:string|null):boolean;
   }):Promise<Execution> {
   const defects=media.defects ?? [];
@@ -89,7 +92,13 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   const saved=store.read();
   const minimumFree=settings.retention.minimumFreeBytes;
   const prior=saved.length ? restore(id,saved) : undefined;
-  const audience=prior && requestChange(prior,media.demands);
+  const { withdrawn } = media;
+  if (withdrawn && (!prior?.last || media.demands.length ||
+      (!awaitingRegistration(prior.last) && !prior.state.acquisitions.some(a => a.phase==="withdrawn")) ||
+      !prior.state.demands.length || prior.state.demands.some(d => !withdrawn.some(w =>
+        w.id===d.id && w.generation===d.generation && w.actor===d.actor && w.source===d.source && w.item===d.item))))
+    throw Error("Unverified registration withdrawal");
+  const audience=!withdrawn && prior && requestChange(prior,media.demands);
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
@@ -105,7 +114,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     // An unsolicited listing already supplies the evidence an acquisition would
     // otherwise search for. Save it with the original grant, before reading it.
     const delivery=pending();
-    const incoming=(delivery.length ? delivery : retained(initial)).slice(0,initial.policy.maxBatch);
+    const incoming=media.restored ? [] : (delivery.length ? delivery : retained(initial)).slice(0,initial.policy.maxBatch);
     const batch=incoming.length ? await feedObservation(incoming,initial,undefined,{
       io,blocked,minimumFree,check:turn.check,
     }) : undefined;
@@ -115,7 +124,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         const reading=cached(batch.event.input.key);
         store.append(0,{...batch.event,...(reading && {reading})},{...initial,feed:batch.facts});
       }
-      else store.append(0,{kind:"requested",demand:some(initial.demands)[0]},initial);
+      else store.append(0,{kind:"requested",demand:some(initial.demands)[0],restored:media.restored},initial);
     });
   }
   let session=restore(id,store.read(prior?.turn),prior);
@@ -128,6 +137,8 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     const latest=current();
     const alreadyActivated=state.acquisitions.some(a=>a.phase==="satisfied");
     if (latest.catalog.revision!==setup.catalog.revision ||
+        JSON.stringify(latest.withdrawn)!==JSON.stringify(withdrawn) ||
+        (session.input.event.kind==="requested" && JSON.stringify(latest.restored)!==JSON.stringify(session.input.event.restored)) ||
         (!alreadyActivated && (JSON.stringify(latest.active)!==JSON.stringify(setup.active) ||
           JSON.stringify(latest.inspections ?? [])!==JSON.stringify(setup.inspections ?? []) ||
           JSON.stringify(latest.files ?? [])!==JSON.stringify(setup.files ?? []) ||
@@ -178,11 +189,16 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         check();
         media.notify(event.receipt.result.notice);
       }
+      if (withdrawn) {
+        if (event.kind!=="receipt") throw Error("Expected a registration receipt");
+        event={...event,withdrawn};
+      }
       append(event,observation?.facts,observation?.metainfo);
     },
     async observe(action) {
+      if (withdrawn && action.kind!=="reconcile") throw Error("Only registration reconciliation is allowed");
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
-      const boundary={io,check,blocked,readers,minimumFree,searchHold,currentFeed,restored:prior?.turn===session.turn,
+      const boundary={io,check,blocked,readers,minimumFree,searchHold,currentFeed,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
         publish:media.publish,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },
@@ -201,6 +217,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       return true;
     },
     finish() {
+      if (withdrawn && session.state.acquisitions.some(a=>a.phase==="withdrawn")) return {to:"cancelled"};
       const completed=session.state.acquisitions.find(a=>a.phase==="satisfied");
       if (!completed)
         throw Error("Acquisition unresolved: "+session.last?.reasons.map(r=>r.reason).join(","));

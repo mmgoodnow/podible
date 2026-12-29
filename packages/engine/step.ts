@@ -7,6 +7,7 @@ import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
 import { alternatives } from "./reuse-candidates";
 import { confirmsReuse, reusePlan, reuseRefusal } from "./reuse";
+import { markAndSweep } from "./reachability";
 import { reserveItems } from "./demand";
 
 export { apply } from "./apply";
@@ -101,6 +102,19 @@ export function step(state: Facts, input: Input): Decision {
     record({ kind: "set-reuse", request });
     return finish({ kind: "reuse-metadata", release, revision });
   }
+  if (event.kind === "collect") {
+    const { graph } = event;
+    const guarded = s.guards.some(g => g.scope === "owners" && g.id === "collection" && g.revision === graph.revision);
+    const result = guarded && markAndSweep(event, input.at);
+    if (!result) why(input.id, guarded ? "unverified" : "stale");
+    else {
+      record(result.sweep);
+      if (result.next) wakes.push({ id: identity("retention", graph.revision), why: "retention",
+        subject: "collection", at: result.next });
+      if (result.protected.length) why(input.id, "protected", result.protected);
+    }
+    return finish();
+  }
   if (event.kind === "reserve-items") {
     const allocation = reserveItems(event.request, Date.parse(input.at));
     record({ kind: "admit", allocation });
@@ -150,6 +164,15 @@ export function step(state: Facts, input: Input): Decision {
       } else why(action.release, "conflict");
       return finish();
     }
+    if (event.withdrawn) {
+      const proof = event.withdrawn;
+      if ((action.kind !== "add" && action.kind !== "reconcile") || !s.demands.length ||
+          s.demands.some(d => !proof.some(w => w.state === "withdrawn" && w.id === d.id && w.item === d.item &&
+            w.generation === d.generation && w.actor === d.actor && w.source === d.source)))
+        throw Error("Unverified registration withdrawal");
+      for (const d of s.demands) if (d.state !== "withdrawn")
+        record({kind:"set-demand",demand:{...d,state:"withdrawn"}});
+    }
     const observations = receiptChanges(s, action, result);
     record({ kind: "record-receipt", receipt });
     for (const c of observations) record(c);
@@ -170,6 +193,15 @@ export function step(state: Facts, input: Input): Decision {
         setAttempt({ ...a, phase: "unknown" });
       why(action.release, "uncertain-effect", [receipt.intent]);
       return finish({ kind: "reconcile", original: receipt.intent, placement: action.placement });
+    }
+    if (event.withdrawn) {
+      if (action.kind !== "reconcile" || result.kind !== "transfer" ||
+          !observations.some(c => c.kind === "set-attempt" && c.attempt.phase === "receiving"))
+        throw Error("Unresolved withdrawn registration");
+      for (const a of s.acquisitions) if (a.phase === "open" || a.phase === "waiting")
+        setAcquisition({ ...a, phase: "withdrawn", revision: input.id });
+      why(result.value.release, "cancelled", [result.value.id]);
+      return finish();
     }
     // A byte mismatch can only be reported by a preflight which performed
     // no client or filesystem mutation. Reconsider the full proposal and
@@ -246,6 +278,22 @@ export function step(state: Facts, input: Input): Decision {
     !claims.some(c => c.item === item) && (!arrival || s.searches.some(r => r.items.includes(item)) ||
       s.acquisitions.some(a => (a.phase === "open" || a.phase === "waiting") && a.items.includes(item))))
     .sort(compareId);
+  if (event.kind === "requested" && event.restored) {
+    // Recovery of the same playback satisfies the waiting initial request.
+    // It grants no replacement, new transfer or second availability notice.
+    const { restored } = event;
+    if (!items.length || items.length !== restored.length || s.acquisitions.length || s.intents.length ||
+        s.versions.length || wanted.some(d => d.pin) || items.some(item => !restored.some(r =>
+          r.item === item && r.version && r.eviction && !s.defects.some(d => d.item === item && d.version === r.version)))) {
+      why(input.id, "unverified");
+      return finish();
+    }
+    setAcquisition({ id: identity("acquisition", catalog.work, input.id), revision: input.id,
+      phase: "satisfied", reason: "obtain", items: nonempty(items),
+      remaining: { inspections: policy.maxInspections, alternatives: policy.maxAttempts, assistance: 0 } });
+    for (const row of restored) why(row.item, "satisfied", [row.version, row.eviction]);
+    return finish();
+  }
   if (arrival) {
     const key = arrival.key;
     if (key.work !== catalog.work || key.catalog !== catalog.revision) {

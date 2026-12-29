@@ -1,3 +1,5 @@
+import { engineRetirement, withdrawnRegistration } from "../../src/runtime/persistence/engine-retirement";
+import { displacement } from "@podible/lifecycle/retirement";
 import { videoProgress, videoSamples } from "../../src/runtime/persistence/video";
 import { familyIdentity } from "@podible/application/formats";
 import type { FamilyRegistration } from "../../src/media/formats";
@@ -673,7 +675,7 @@ export function forTorrentCache(s: TestStores) {
 }
 
 export function forTorrentRetirement({
-  settings, bookTorrents, movies, jobs, registrations, testRequests, readTorrentRetirementConsumers, tv, retention, crossSeed, reuse, readStewardshipInventory, readStewardshipTitles,
+  db, settings, bookTorrents, movies, jobs, registrations, testRequests, readTorrentRetirementConsumers, tv, retention, crossSeed, reuse, readStewardshipInventory, readStewardshipTitles,
 }: TestStores) {
   return {
     getJsonState: settings.getJsonState.bind(settings),
@@ -695,6 +697,9 @@ export function forTorrentRetirement({
     },
     testRequests: { historicalLinks: testRequests.historicalLinks.bind(testRequests) },
     readTorrentRetirementConsumers,
+    engineRetirement: engineRetirement(db),
+    withdrawnRegistration: withdrawnRegistration(db),
+    displacement: displacement.bind(null,db),
     tv: {
       acquisition: tv.acquisition.bind(tv),
       versionDownloads: tv.versionDownloads.bind(tv),
@@ -706,7 +711,6 @@ export function forTorrentRetirement({
       wantedEpisodeIds: tv.wantedEpisodeIds.bind(tv),
       version: tv.version.bind(tv),
       activeEpisodes: tv.activeEpisodes.bind(tv),
-      packRetirementNomination: tv.packRetirementNomination.bind(tv),
     },
     retention: { get: retention.get.bind(retention) },
     crossSeed: { registrationOwner: crossSeed.registrationOwner.bind(crossSeed) },

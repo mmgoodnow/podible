@@ -22,7 +22,7 @@ export function reuseReading(batches: readonly BatchIndex[], reading: ListingRea
   return { kind: "save-reading", reading: { ...reading, key: { ...reading.key, input: batch.key } } };
 }
 
-export function observation(event: Exclude<Event, { kind: "receipt" | "reserve-items" | "reuse" | "reuse-candidates" }>): Change {
+export function observation(event: Exclude<Event, { kind: "receipt" | "collect" | "reserve-items" | "reuse" | "reuse-candidates" }>): Change {
   switch (event.kind) {
     case "arrived": return { kind: "save-page", page: event.page };
     case "view-observed": {

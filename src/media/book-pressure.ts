@@ -104,11 +104,11 @@ function fingerprint(value:unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-function current(ctx:Context,source:HoldingEvidence,plan:Plan,root:string,expected="family" in plan ? plan.fingerprint : undefined) {
+function current(ctx:Context,source:HoldingEvidence,plan:Plan,root:string,committed:boolean,expected="family" in plan ? plan.fingerprint : undefined) {
   const { retention: { journal } } = ctx;
   for (const row of members(plan))
     if (ctx.usage(row.item,plan.version).latest!==row.latest) throw Error("Usage changed");
-  const holding = ctx.retention.holding(source.family,plan.version,"book" in plan ? plan : undefined);
+  const holding = ctx.retention.holding(source.family,plan.version,"book" in plan ? plan : undefined,committed);
   if (!holding || (expected!==undefined && fingerprint(holding)!==expected)) throw Error("Removal inventory changed");
   if ("family" in plan) {
     if (plan.members[0]?.item!==plan.item || plan.members[0].intentRevision!==plan.intentRevision ||
@@ -147,7 +147,7 @@ export function holdingPolicy(ctx:Context,id:string,adapters:RetentionAdapters,
         throw Error("Selection changed");
     }
     if (ctx.retention.removals.read(id,schema,key)?.finishedAt!==null) throw Error("Removal completed");
-    return current(ctx,source,plan,contentRoot);
+    return current(ctx,source,plan,contentRoot,true);
   };
   const ids = rows.map(r=>r.item);
   let witness:Awaited<ReturnType<typeof seedWitness>>|undefined;
@@ -300,7 +300,7 @@ export function holdings(ctx:Context,source:HoldingEvidence,adapters:RetentionAd
             ctx.reserveHolding(plan,rows.map(row=>({...row,version})),()=>{
               ctx.active();
               if (mount(ctx,source).contentId!==contentId) throw Error("Mount changed");
-              current(ctx,source,plan,contentRoot,snapshot);
+              current(ctx,source,plan,contentRoot,false,snapshot);
               witness?.verify();
               for (const file of files) {
                 const name = path.join(contentRoot,file.relativePath);

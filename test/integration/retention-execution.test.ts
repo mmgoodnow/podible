@@ -292,6 +292,83 @@ for (const missing of ["key", "inventory", "membership"]) test(`movie retention 
   expect(result.detail?.observation.presence).toBe("unknown");
 });
 
+test("file collection journals only the detached sweep and rechecks a late seed at the unlink fence", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  const file = "managed:" + movie.fileId;
+  const decisions = () => f.db.query(`SELECT
+    event ->> '$.release' IS NULL, event ->> '$.graph.complete', decision ->> '$.changes[0].kind',
+    decision ->> '$.changes[0].resources[0].id',
+    (event ->> '$.graph.revision')=(decision ->> '$.changes[0].revision')
+    FROM lifecycle_engine_events WHERE event ->> '$.kind'='collect'`).values();
+  expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(true);
+  expect(decisions()).toEqual([]);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), {
+    targetId: movie.requested.targetId, expectedRevision: 1, reason: "Late registration",
+  }, f.adapters);
+  expect(decisions()).toEqual([[1,1,"sweep",file,1]]);
+  f.repo.retention.assertEviction(queued.evictionId);
+  const registration = new TorrentRecordsRepo(f.db).reserve({ clientId, nativeId: "e".repeat(40) },
+    { rootId: "movies", relativePath: "late" }, "late");
+  f.db.transaction(() => new InventoryStore(f.db).recordSeed("torrent:" + registration.id,registration.id,
+    randomUUID(),new Date().toISOString(),[{key:movie.fileId,id:file,mayArriveLater:true}]))();
+  let dispatched = false;
+  expect(() => f.repo.retention.withEvictionFence(queued.evictionId, () => { dispatched = true; })).toThrow(/shared/);
+  expect(dispatched).toBe(false);
+  expect(decisions()).toHaveLength(1);
+  expect((await fs.stat(movie.canonical)).size).toBe(5000);
+});
+
+for (const damage of ["alias","dangling publication","unlisted membership"] as const)
+test(`a file sweep protects a late ${damage} after the original selection is detached`, async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  const item = "movie:"+movie.requested.targetId, version = "movie:"+movie.versionId;
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), {
+    targetId: movie.requested.targetId, expectedRevision: 1, reason: "New ownership evidence",
+  }, f.adapters);
+  const file = "managed:"+movie.fileId;
+  if (damage==="alias") {
+    f.db.run("INSERT INTO lifecycle_files SELECT 'foreign',path,size_bytes FROM lifecycle_files WHERE id=?",[file]);
+  } else if (damage==="dangling publication") {
+    f.db.exec("PRAGMA foreign_keys=OFF");
+    f.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status) VALUES('foreign',?,'active')",[version]);
+    f.db.exec("PRAGMA foreign_keys=ON");
+  } else {
+    f.db.transaction(() => new VersionStore(f.db).record({id:"other-version",acquisitionId:null,
+      createdAt:new Date().toISOString(),items:[{itemId:item,files:[{id:file,sequence:0}]}]}))();
+  }
+  let dispatched = false;
+  expect(() => f.repo.retention.withEvictionFence(queued.evictionId, () => { dispatched = true; })).toThrow(/shared/);
+  expect(dispatched).toBe(false);
+  expect((await fs.stat(movie.canonical)).size).toBe(5000);
+});
+
+test("ownership overflow rolls back detachment, scheduling and the sweep journal together", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  const item = "movie:"+movie.requested.targetId;
+  // Add claims between the hypothetical preview and the committed sweep.
+  // Each claim is old enough for pressure policy. The full graph is too big.
+  f.db.exec(`CREATE TRIGGER overflow_after_reservation AFTER INSERT ON lifecycle_evictions BEGIN
+    INSERT INTO lifecycle_requests(id,source,created_at)
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5001)
+      SELECT 'bulk:'||i,'library','2000-01-01T00:00:00.000Z' FROM n;
+    INSERT INTO lifecycle_request_items(id,item_id)
+      SELECT id,'movie:'||NEW.resource_id FROM lifecycle_requests WHERE id GLOB 'bulk:*';
+  END`);
+  const operations = () => f.db.query("SELECT id FROM operations ORDER BY id").values();
+  const before = operations();
+  await expect(queueMovieEviction(forQueueMovieEviction(f.repo), {
+    targetId:movie.requested.targetId,expectedRevision:1,reason:"Bounded snapshot",
+  },f.adapters)).rejects.toThrow(/ownership changed/);
+  expect(operations()).toEqual(before);
+  expect(f.repo.retention.journal.selection(item)?.version).toBe("movie:"+movie.versionId);
+  expect(f.db.query("SELECT id FROM lifecycle_evictions").values()).toEqual([]);
+  expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE event ->> '$.kind'='collect'").values()).toEqual([]);
+  expect((await fs.stat(movie.canonical)).size).toBe(5000);
+});
+
 test("retention protects a movie used by an additional seed", async () => {
   await using f = await fixture();
   const movie = await f.add(1);

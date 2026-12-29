@@ -78,7 +78,7 @@ export async function packFixture() {
   }
   const old = [await version([[episodeIds[0]!]]), await version([[episodeIds[1]!]])];
   const pack = await version(episodeIds.map(id => [id]), true);
-  expect(repo.tv.packRetirementNomination(targetId, pack.versionId)?.superseded).toHaveLength(2);
+  expect(db.query("SELECT key FROM app_state WHERE key LIKE 'tv-pack-retirement:%'").all()).toEqual([]);
   const pinnedPaths = [
     ...[...old, pack].flatMap(item => item.files.map(file => path.join(roots.contentRoot, file.relativePath))),
     ...[...old, pack].flatMap(item => item.record.files.map(file => path.join(item.record.downloadDir, file.name))),
@@ -121,7 +121,7 @@ export async function packFixture() {
   let owned: ReturnType<typeof claimMaintenance> | undefined;
   const context = (owner = repo) => (owned ??= claimMaintenance(owner, job.id))(owner);
   const locator = (index = 0) => ({ source: "screen" as const, clientId, infoHash: old[index]!.ref.nativeId,
-    packNomination: { targetId, packVersionId: pack.versionId }, operationId: randomUUID() });
+    replacement: "tv:" + pack.versionId, operationId: randomUUID() });
   const execute = (options: TorrentRetirementAdapters = {}, input = locator()) =>
     new TorrentRetirement(forTorrentRetirement(repo), { ...adapters, ...options }).execute(context(), job, input);
   return { root, dbPath, db, repo, roots, old, pack, job, context, locator, execute, adapters, records, targetId, requestId, episodeIds, removes,

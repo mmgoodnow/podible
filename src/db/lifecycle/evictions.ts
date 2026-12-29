@@ -1,6 +1,6 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { VersionStore } from "@podible/lifecycle/store";
+import { EvictionStore } from "@podible/lifecycle/evictions";
 import { hasOpenBookAcquisition } from "./demand";
 
 // Retaining version history must not make an evicted file readable again.
@@ -37,6 +37,6 @@ export class BookRemovalInventory {
       .select("l.id").where("f.item_id", "=", item).where("f.version_id", "=", version)
       .where(sql<boolean>`l.path IN (SELECT value FROM json_each(${JSON.stringify(paths)}))`)).map(row=>row.id);
     if (present.length!==paths.length) return false;
-    return new VersionStore(this.db).restore([{item,version,publisher}],present).has(item);
+    return new EvictionStore(this.db).restore([{item,version,publisher}],present).has(item);
   }
 }

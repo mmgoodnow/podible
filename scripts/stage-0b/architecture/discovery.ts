@@ -10,6 +10,7 @@ const binding = "src/worker/bindings/discovery.ts";
 const admission = "src/db/lifecycle/admission-evidence.ts";
 const journal = "packages/lifecycle/engine-journal.ts";
 const step = "packages/engine/step.ts";
+const collector = "packages/engine/reachability.ts";
 const host = "src/worker/lifecycle/host.ts";
 const session = "src/worker/lifecycle/session.ts";
 const gateway = "packages/lifecycle/engine-decision.ts";
@@ -32,7 +33,7 @@ const layout = "src/media/reuse-plan.ts";
 const required = new Map([
   [route, [intake, matching, targets, reservation, journal, gateway, seed]],
   [intake, [journal]], [binding, [intake]], ["src/http.ts", [intake]],
-  [allocation,[gateway]], [dispatcher,[lifecycle]], [scheduling,[reservation]], [step,[demand, seedDecision, candidates]],
+  [allocation,[gateway]], [dispatcher,[lifecycle]], [scheduling,[reservation]], [step,[demand, seedDecision, candidates, collector]],
   [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, driver, host, seedAdapter, seedStore, seed, scheduling]],
   [seed, [gateway, seedStore]], [driver, [gateway]],
   [seedDecision, [matcher]], [candidates, [matcher]], [layout, [matcher]],
@@ -65,6 +66,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
         (dep === matcher && file !== layout && !file.startsWith("packages/engine/")) ||
         (dep === seedStore && ![lifecycle, seed].includes(file)) ||
         (dep === seedAdapter && file !== lifecycle) ||
+        (dep === collector && file !== step) ||
         (dep === step && ![gateway, session].includes(file)) ||
         (privateDecisions.test(dep) && !file.startsWith("packages/engine/")) ||
         (([admission, reservation, binding, gateway, "src/worker/indexer-feeds.ts"].includes(file) ||
@@ -238,7 +240,7 @@ export function checkDiscoveryControls() {
     [admission, "packages/video/quality.ts"], [host, "packages/engine/offer.ts"],
     [host, "packages/engine/plans.ts"], [route, "packages/engine/consolidation.ts"], [route, "packages/engine/quality.ts"],
     [seed, seedDecision], [host, candidates], [seed, matcher], [route, seedStore], [route, seedAdapter],
-    [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
+    [route, collector], [gateway, collector], [seedDecision, collector], [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
     const graph = new Map(edges).set(from, new Set([...(edges.get(from) ?? []), to]));
     assert.deepEqual(discoveryViolations(files, graph), [from + " -> " + to]);
   }

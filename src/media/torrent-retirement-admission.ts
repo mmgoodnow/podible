@@ -13,7 +13,7 @@ import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFe
 type OrphanFence = Parameters<typeof findBinding>[0] & Pick<LibraryStore, "getJobStatus" | "transaction"> & {
   registrations: Pick<RegistrationJournal, "state" | "claim" | "finish">;
   testRequests: Pick<TestRequests, "historicalLinks">;
-  readTorrentRetirementConsumers(binding: RetirementBinding, history?: Parameters<typeof readConsumerCount>[2]): ReturnType<typeof readConsumerCount>;
+  readTorrentRetirementConsumers(binding: RetirementBinding, history?: Parameters<typeof readConsumerCount>[2], claim?: boolean): ReturnType<typeof readConsumerCount>;
 };
 
 type AdmissionRepo = { registrations: Pick<RegistrationJournal, "review"> };
@@ -27,17 +27,19 @@ export function createOrphanRetirementFence(repo: OrphanFence, options: {
   globalMaintenanceHeld: () => boolean;
   readIdentityDigest?: () => string;
   testItem?: import("./torrent-retirement-types").TestItem;
-  retainedTvHistory?: (binding: RetirementBinding) => { digest: string; history: NonNullable<RetirementBinding["packHistory"]> };
+  displacement?: (binding: RetirementBinding) => { digest: string; history: NonNullable<RetirementBinding["displaced"]> };
 }): TorrentRetirementFence {
   const refFor = (binding: RetirementBinding) => ({ clientId: binding.clientId, infoHash: binding.hash });
-  const inspect = (binding: RetirementBinding): RetirementConsumerSnapshot => {
+  const inspect = (binding: RetirementBinding, claim = false): RetirementConsumerSnapshot => {
     const ref = refFor(binding), current = repo.registrations.state(managedRegistration.parse(ref)), settings = repo.readSettings();
     const actual = findBinding(repo, { ...ref, source: binding.media === "books" ? "books" : "screen" });
-    const retainedHistory = options.retainedTvHistory?.(binding);
+    const retainedHistory = options.displacement?.(binding);
     const test = options.testItem;
     const testHistory = test && repo.testRequests.historicalLinks(test.kind, test.itemId, binding);
-    const domains = repo.readTorrentRetirementConsumers({ ...binding, packHistory: retainedHistory?.history },testHistory);
-    let complete = domains.complete, activeAcquisitions = 0;
+    const domains = repo.readTorrentRetirementConsumers({ ...binding, displaced: retainedHistory?.history },testHistory,claim);
+    // A complete inventory can still describe a protected registration.
+    // Keep its exact consumer count separate from the engine’s grant.
+    let complete = domains.complete && domains.released === true, activeAcquisitions = 0;
     for (const id of domains.jobIds) {
       try {
         const status = repo.getJobStatus(id);
@@ -48,14 +50,14 @@ export function createOrphanRetirementFence(repo: OrphanFence, options: {
     let identityDigest: string | null = null;
     try { identityDigest = options.readIdentityDigest?.() ?? retirementDigest(readTransmissionIdentity()); } catch { /* Unknown identity never authorizes a claim. */ }
     const configurationDigest = retirementDigest([settings?.libraryRoot, settings?.movies.managedRoot, settings?.tv.managedRoot, identityDigest]);
-    if (retainedHistory && (test || binding.media !== "tv")) complete = false;
+    if (retainedHistory && (test || binding.media === "books")) complete = false;
     return { completeInventory: !!identityDigest && !!actual && complete,
       domainBindings: domains.count, activeConsumers: current.users.length, activeAcquisitions, activePublications: domains.activePublications,
       bindingDigest: actual?.bindingDigest ?? "", configurationDigest,
       revision: retirementDigest([actual?.bindingDigest, domains, activeAcquisitions, current.useRevision, configurationDigest, ...(retainedHistory ? [retainedHistory.digest] : [])]) };
   };
-  function verify(binding: RetirementBinding, expected: RetirementConsumerSnapshot, message: string) {
-    const actual = inspect(binding);
+  function verify(binding: RetirementBinding, expected: RetirementConsumerSnapshot, message: string, claim = false) {
+    const actual = inspect(binding,claim);
     if (!options.globalMaintenanceHeld() || !unusedRegistration(binding.bindingDigest, actual) ||
         retirementDigest(actual) !== retirementDigest(expected)) throw new Error(message);
     return actual;
@@ -65,7 +67,7 @@ export function createOrphanRetirementFence(repo: OrphanFence, options: {
     claim(binding, operationId, expected) {
       return repo.transaction(() => {
         const ref = refFor(binding);
-        const snapshot = verify(binding, expected, "Global orphan retirement claim no longer has complete zero-use proof");
+        const snapshot = verify(binding, expected, "Global orphan retirement claim no longer has complete zero-use proof",true);
         const {id,generation} = repo.registrations.claim(ref,{operationId,bindingDigest:binding.bindingDigest,
           configurationDigest:snapshot.configurationDigest,consumerRevision:retirementDigest(snapshot.revision)});
         return {id,generation};

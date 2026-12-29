@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { z } from "zod";
+import { VersionStore } from "./versions";
 
 const receipt = z.looseObject({
   outcome:z.enum(["evicted","superseded"]),
@@ -83,6 +84,51 @@ export class EvictionStore {
       id: plan.id, namespace: key.namespace, resource_id: key.id, plan_json: JSON.stringify(plan),
       job_id: jobId, created_at: plan.createdAt,
     }));
+  }
+
+  // A temporary detachment must preserve the publisher that proved playback.
+  // The version's producer may differ from that publisher.
+  detached(eviction: string, item: string, version: string, publisher: string | null) {
+    if (!this.db.inTransaction) throw Error("Detachment requires a cleanup transaction");
+    typedRun(this.db, dbSql.insertInto("lifecycle_events").values({
+      item_id: item, event: "detached", reference: JSON.stringify({ eviction, version, publisher }),
+      occurred_at: new Date().toISOString(),
+    }));
+  }
+
+  // Restoration is generic. The pending eviction alone owns the proof that
+  // an initial writer can be satisfied by the very same publication.
+  restore(rows: readonly {item:string; version:string; publisher?:string|null}[], present: readonly string[],
+    fence?: {scope:string;revision:number}) {
+    if (!this.db.inTransaction) throw Error("Restoration requires a cleanup transaction");
+    this.beforeWrite();
+    const members = rows.map(({item,version,publisher}) => {
+      const detached = typedAll(this.db, sql<{ eviction: string; publisher: string | null }>`
+        WITH detached AS MATERIALIZED (
+          SELECT reference FROM lifecycle_events WHERE item_id=${item} AND event='detached'
+        )
+        SELECT e.id AS eviction, h.reference ->> '$.publisher' AS publisher
+        FROM detached h JOIN lifecycle_evictions e ON e.id=(h.reference ->> '$.eviction')
+        WHERE e.finished_at IS NULL AND (h.reference ->> '$.version')=${version} LIMIT 2`);
+      const prior = detached[0];
+      if (detached.length > 1 || (prior && publisher !== undefined && publisher !== prior.publisher))
+        throw Error("Ambiguous restoration publisher");
+      return {item, version, publisher:prior ? prior.publisher : publisher, prior};
+    });
+    const selected = new VersionStore(this.db).restore(members, present, fence);
+    for (const {item,version,prior} of members) {
+      if (prior && selected.has(item)) {
+        // Only a writer already waiting for this exact selection can be
+        // satisfied by its return. Never use restoration as an upgrade grant.
+        typedRun(this.db, sql`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+          SELECT m.item_id,'restored',json_object('eviction',${prior.eviction},'version',${version},
+            'publisher',${prior.publisher},'writer',a.id),${new Date().toISOString()}
+          FROM lifecycle_acquisition_items m JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
+          WHERE m.item_id=${item} AND m.reserved=1 AND a.status='open' AND a.reason='initial'
+            AND a.authority='request' AND a.decision_json ->> '$.fixedSelection' IS NULL`);
+      }
+    }
+    return selected;
   }
 
   finish(id:string, evidence:

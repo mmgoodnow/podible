@@ -92,7 +92,7 @@ export type RetentionServiceAdapters = {
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
 type Inventory = ReturnType<typeof retentionInventory>;
 const fingerprint = (snapshot: Inventory) => JSON.stringify([
-  snapshot.target, snapshot.publicationConflict,
+  snapshot.target,
   snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, snapshot.files, snapshot.bookReferences, ...snapshot.tables,
 ]);
 
@@ -246,7 +246,6 @@ export class RetentionService {
         for (const rows of tables!.values()) {
           if (rows.some((row) => row.file_id === file.id)) shared = true;
         }
-        if (snapshot!.publicationConflict) shared = true;
         if (snapshot!.bookReferences.some((row) => row.path === actual.canonicalPath ||
             row.identity_path === actual.canonicalPath || row.source_path === actual.canonicalPath)) shared = true;
         detail.references = shared ? "shared" : views === null ? "unknown" : "verified-unshared";

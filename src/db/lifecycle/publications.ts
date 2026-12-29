@@ -3,6 +3,7 @@ import { assertPublicationLinks, checkSharedLinks, publicationSql } from "./publ
 import { requestReads } from "./request-reads";
 import { videoMembers } from "./video-members";
 import type { Database } from "bun:sqlite";
+import { EvictionStore } from "@podible/lifecycle/evictions";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 
@@ -169,7 +170,7 @@ export function restoreVideo(db:Database, family:Family, target:number, revision
   const inventory = typedAll(db, dbSql.selectFrom("managed_content_file_keys").select("inventory_id")
     .where(sql<boolean>`id IN (SELECT value FROM json_each(${JSON.stringify(present)}))`)
     .$narrowType<{ inventory_id: string }>()).map(row => row.inventory_id);
-  const restored = new VersionStore(db).restore(members,inventory,{scope,revision});
+  const restored = new EvictionStore(db).restore(members,inventory,{scope,revision});
   if (restored.size) checkSharedLinks(db,family,target);
   return rows.filter((_,i) => restored.has(members[i]!.item));
 }

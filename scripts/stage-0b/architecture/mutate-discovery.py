@@ -85,7 +85,7 @@ def main():
           if (input.event.kind==="arrived") turn={acquisitionId:db.query("SELECT id FROM lifecycle_acquisitions ORDER BY id LIMIT 1").get().id,turn:999};""",
                MIXED, "An arrival has no acquisition job")
         print("Blocked forcing acquisition ownership onto an arrival", flush=True)
-        call = "const decision=step(state,input);"
+        call = "const { decision, next } = evaluate(state, input);"
         mutate(folder, GATEWAY, call, """
           if (input.event.kind==="arrived")
             db.run("UPDATE lifecycle_engine_events SET decision=? WHERE event_id=?",

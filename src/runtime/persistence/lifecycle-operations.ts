@@ -69,6 +69,9 @@ export function lifecycleOperations(db: Database, familyIdentities: readonly Fam
     started(id: string) {
       return !!typedGet(db,sql`SELECT 1 FROM lifecycle_engine_events WHERE acquisition_id=${id} LIMIT 1`);
     },
+    cancel(id: string) {
+      attempts.finish(id, new Date().toISOString(), "cancelled");
+    },
     finish(id: string, handoff: boolean) {
       attempts.finish(id, new Date().toISOString());
       if (handoff) projectContinuation(db, { familyIdentities }, id);

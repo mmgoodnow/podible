@@ -1,10 +1,11 @@
+import { registrationRetirement } from "./registration-sweep";
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { orderedRegistration } from "@podible/engine/parts";
 import { feedBatches } from "@podible/engine/feed";
 import type { Database } from "bun:sqlite";
 import { AttemptStore, InventoryStore, DemandStore, LifecycleStore } from "@podible/lifecycle/store";
 import { inventory, persistedScope } from "./admission-scope";
-import { RetirementStore } from "@podible/lifecycle/retirement";
+import type { RetirementStore } from "@podible/lifecycle/retirement";
 import type { LibraryStore } from "../library-store";
 import { OperationStore } from "../operations";
 import { reuseWork } from "./acquisition-schedule";
@@ -26,7 +27,7 @@ export class ItemJobs {
   constructor(private db: Database, private jobs: Jobs, guard: () => void,
     private retention: RequestRestoration) {
     this.store = new LifecycleStore(db, undefined, guard);
-    this.retirement = new RetirementStore(db,guard);
+    this.retirement = registrationRetirement(db,guard);
   }
 
   // A returning request may find its predecessor's add before cancellation

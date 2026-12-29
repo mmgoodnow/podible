@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Registration } from "@podible/engine/values/family";
-import type { Demand, File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
+import type { File, Inspection, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import type { Listing } from "@podible/engine/values/evidence";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { attemptScope, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
@@ -10,7 +10,7 @@ import { adoptBookContent } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
 import { sealTransfers } from "./engine-sources";
 import { queueNotice, registerTransfer, resolveMembers, type LibraryTarget } from "./engine-library";
-import { previousExtents, reservations, retainedMedia } from "./engine-request";
+import { previousExtents, reservationAudience, reservations, retainedMedia } from "./engine-request";
 import { playbackRecord } from "../../db/lifecycle/playback-record";
 
 // The existing items transport grants a catalog work, never a destination
@@ -58,11 +58,7 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
     const catalog = entries[0]!.catalog;
     if (catalog.items.length !== 1 || rows.some(r => r.item !== catalog.items[0]!.id ||
         r.format !== catalog.items[0]!.format)) throw Error("Unreserved catalog item");
-    const demands: Demand[] = rows.map(row => {
-      if (!row.request || !row.created || !row.source || row.user === null) throw Error("Missing ordered demand");
-      return { id: JSON.stringify([row.request,row.item]), actor: String(row.user), source: row.source,
-        generation: Date.parse(row.created), item: row.item, purpose: "library", state: "wanted" };
-    });
+    const { demands, withdrawn } = reservationAudience(db, rows, { recovery: true, requireUser: true });
     const media = {files:[] as File[],inspections:[] as Inspection[]};
     const active: Version[] = [];
     if (first.active && first.publisher !== acquisitionId) {
@@ -85,7 +81,7 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
       })),media);
       active.push({...version,status:"active"});
     }
-    return { catalog, demands, active, ...media, format: first.format, acquisition: first.acquisition,
+    return { catalog, demands, withdrawn, active, ...media, format: first.format, acquisition: first.acquisition,
       extents: previousExtents(db, acquisitionId, [first.item]) };
   }
   const initial = current();

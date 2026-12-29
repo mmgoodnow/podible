@@ -4,7 +4,7 @@ import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publicat
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { bookReferences } from "./file-inventory";
-import { assertRetentionMembership, retentionFiles, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
+import { assertRetentionMembership, retentionFiles, retentionRelations, protectedObjects } from "../db/retention-relations";
 import { groupSeedOrigins, seedDownload } from "./retention";
 import { tvSeedBindings } from "../db/lifecycle/origins";
 import type { Database } from "bun:sqlite";
@@ -61,7 +61,8 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!typedGet(db, sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'`);
     const losses = hasLossTable && fileIds.length ? typedAll(db, dbSql.selectFrom("media_content_losses").select("file_id").where("file_id", "in", fileIds).limit(21)) : [];
-    const shared = new Set(sharedVersionFiles(db, fileIds, { tv: scope.targetId, episodes: ids }).map(row => row.file_id));
+    const shared = new Set(protectedObjects(db, fileIds,
+      selected.map(row=>({item:"tv:"+scope.targetId+":"+row.episode_id,version:"tv:"+row.version_id}))).map(row => row.file_id));
     let referencesKnown = true;
     for (const { name } of retentionRelations(db)) {
       if (["tv_version_files", "tv_version_file_episodes", "media_content_losses"].includes(name)) continue;

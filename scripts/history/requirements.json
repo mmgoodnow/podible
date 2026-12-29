@@ -48,6 +48,9 @@
     "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
     "remaining": "",
     "checks": [
+      "integration/withdrawn-registration.test.ts#a registered ordered destination settles an interrupted add after the last withdrawal",
+      "integration/withdrawn-registration.test.ts#movie withdrawal settles an unacknowledged add without publishing or resubmitting",
+      "integration/withdrawn-registration.test.ts#tv withdrawal settles an unacknowledged add without publishing or resubmitting",
       "integration/shared-release.test.ts#completion after partial withdrawal publishes for the remaining viewer without another add",
       "integration/shared-release.test.ts#a shared request survives an empty search and withdrawal, then resumes from RSS after restart",
       "integration/shared-release.test.ts#withdrawing the last viewer from a parked search prevents RSS downloads and notices",
@@ -64,6 +67,7 @@
     "requirement": "If someone requests the item again, keep it if it’s still there. If cleanup has already removed it, restore it through the usual request process. Check for new requests before removal.",
     "remaining": "",
     "checks": [
+      "unit/publication-authority.test.ts#cleanup restores only complete items into a vacant, unchanged publication scope",
       "integration/retention-execution.test.ts#a stale cleanup cannot outlive newer shared demand across restart",
       "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
       "integration/shared-demand-books.test.ts#evicting audio suppresses only audio until a repeat request, without losing membership",
@@ -820,6 +824,9 @@
     "requirement": "Withdrawing a request, hiding an item from the library, removing a torrent from Transmission and deleting the files are four different actions. For example, a movie can disappear from Plex and still need to stay on disk for seeding.",
     "remaining": "",
     "checks": [
+      "integration/retire-upgraded-source.test.ts#engine upgrade and withdrawal retire only unmarked registrations (withdrawn)",
+      "integration/retire-upgraded-source.test.ts#engine upgrade and withdrawal retire only unmarked registrations (renewed after reservation)",
+      "unit/mark-and-sweep.test.ts#collection marks shared dependencies in one direction and collects only unrooted cycles",
       "integration/tv-pack-retirement.test.ts#at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history",
       "integration/test-request-retirement.test.ts#test cleanup and direct book deletion both preserve a shared publication without a torrent origin"
     ],
@@ -834,6 +841,13 @@
     "requirement": "Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.",
     "remaining": "",
     "checks": [
+      "integration/retention-execution.test.ts#movie cleanup rechecks acquisition ownership: unlinked",
+      "integration/retention-execution.test.ts#ownership overflow rolls back detachment, scheduling and the sweep journal together",
+      "integration/retention-execution.test.ts#file collection journals only the detached sweep and rechecks a late seed at the unlink fence",
+      "integration/retention-execution.test.ts#a file sweep protects a late dangling publication after the original selection is detached",
+      "integration/retention-execution.test.ts#a file sweep protects a late unlisted membership after the original selection is detached",
+      "unit/mark-and-sweep.test.ts#missing ownership, truncated graphs, invalid clocks and stale grants never authorize a sweep",
+      "unit/mark-and-sweep.test.ts#grace uses a retention wake, elapsed wall time cannot satisfy a seed commitment",
       "integration/operation-upgrade.test.ts#retention sees a live acquisition past a historical receipt and the attempt's finish time",
       "integration/retention-execution.test.ts#a finished movie's direct writer still protects the test request and transfer past a terminal receipt",
       "integration/retention-execution.test.ts#an edition remains protected between acquisition finish and its direct writer closing",
@@ -854,6 +868,8 @@
     "requirement": "Clean up one device at a time and measure free space after each removal. Count shared files only once. Just before deleting anything, confirm it’s still the same file, no other copy or active job needs it and all seeding commitments are met. After a crash, check what’s already gone before continuing.",
     "remaining": "",
     "checks": [
+      "integration/retention-execution.test.ts#a file sweep protects a late alias after the original selection is detached",
+      "unit/mark-and-sweep.test.ts#only committed collection reservations write replayable evidence through the decision gateway",
       "integration/pressure-allocation.test.ts#a new link during allocation proof blocks removal before reservation",
       "integration/pressure-allocation.test.ts#a new link after preview blocks removal before reservation",
       "integration/retention-execution.test.ts#pressure ranks inspected low-watch/old-watch targets, preserves seeds and measures free space before stopping",
@@ -874,6 +890,7 @@
     "requirement": "All media types participate in automatic cleanup. Each reports use, such as a watch or book download. When space is tight, one collector compares eligible items on the same device by distinct requesters, frequency and recency of use, bytes actually freed, difficulty of replacing the copy and what else we could seed with that space. Keep request history after removal. Only an explicit new request brings the item back.",
     "remaining": "",
     "checks": [
+      "unit/mark-and-sweep.test.ts#only a preview may drop demand and no preview releases another owner",
       "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
       "integration/tv-retention-pressure.test.ts#TV pressure scans bounded whole targets, ranks low plays/old watch, and rechecks space before queueing"
     ],
@@ -915,6 +932,8 @@
     "requirement": "If a tracker repeatedly confirms it no longer lists a torrent, Podible may remove that torrent from Transmission when policy allows. Leave its files alone. A timeout or a missing label isn’t enough. If the removal reply gets lost, check the client before trying again.",
     "remaining": "",
     "checks": [
+      "unit/torrent-retirement.test.ts#an item removal and a producer cannot both own a client registration across restart",
+      "unit/lifecycle-file-proofs.test.ts#late binding uses the exact held claim, never a mutable movie receipt",
       "unit/torrent-retirement.test.ts#default orphan fence retires only the daemon record, with durable intent before I/O and a non-expiring re-add tombstone",
       "integration/cross-seed-monitor.test.ts#restart reconciles a lost remove acknowledgement without another removal",
       "integration/cross-seed-monitor.test.ts#tracker errors never blacklist or remove optimistic candidates"

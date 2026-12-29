@@ -26,8 +26,6 @@ import { backdropUrlSchema } from "../media/tmdb-artwork";
 import { NotificationsRepo } from "../notifications/repo";
 import { TV_SEASON_PACK_PROMOTION_MAX_TARGETS, TV_SEASON_PACK_PROMOTION_PILOT } from "./season-promotion-pilot";
 import type { TorrentRecord } from "@podible/lifecycle/registration";
-import { tvSeasonPromotionSchema } from "./season-promotion";
-import { readTvNominationJson, tvPackRetirementNominationKey, tvPackRetirementNominationSchema, tvPackRetirementSource } from "./pack-retirement-nominations";
 import {
   tvCatalogEntrySchema, tvContentFileSchema, tvPosterUrlSchema, tvStages,
   type TvAcquisition, type TvActiveEpisode, type TvCatalogEntry,
@@ -825,12 +823,6 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       throw new Error("Cannot publish a TV file from a confirmed defective release");
   }
 
-  packRetirementNomination(targetId: number, packVersionId: number) {
-    const row = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", tvPackRetirementNominationKey(targetId, packVersionId)));
-    const parsed = tvPackRetirementNominationSchema.safeParse(readTvNominationJson(row?.value_json ?? null));
-    return parsed.success && parsed.data.targetId === targetId && parsed.data.pack.versionId === packVersionId ? parsed.data : null;
-  }
-
   private publicationFiles(versionIds: number[]) {
     const rows = typedAll(this.db, sql<{ version_id: number; id: string; size_bytes: number; episode_id: number | null }>`SELECT vf.version_id,vf.file_id AS id,vf.size_bytes,vf.episode_id FROM ${sql.raw(videoFileMembers(this.db,"tv"))} vf
       WHERE vf.version_id IN (SELECT value FROM json_each(${json(versionIds)})) ORDER BY vf.version_id,vf.sequence,vf.episode_id`);
@@ -843,62 +835,6 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       if (row.episode_id !== null) file.episodeIds.push(row.episode_id);
     }
     return versions;
-  }
-
-  private recordPackRetirementNomination(targetId: number, version: TvVersion, expectedRevision: number,
-    previous: TvActiveEpisode[], previousFiles: ReadonlyMap<number, TvPublicationFile[]>) {
-    const acquisition = this.acquisition(version.acquisitionId);
-    if (acquisition?.reason !== "upgrade" || acquisition.request_id === null) return;
-    const decision = z.object({ seasonPromotion: tvSeasonPromotionSchema }).safeParse(readTvNominationJson(acquisition.decision_json));
-    if (!decision.success) return;
-    const { season, revision, fingerprint, episodeIds } = decision.data.seasonPromotion;
-    if (revision !== expectedRevision || json(ids(episodeIds)) !== json(version.episodeIds) || episodeIds.length !== version.episodeIds.length) return;
-    const roster = typedAll(this.db, dbSql.selectFrom("tv_episode_numbering").select("episode_id")
-      .where("entry_id", "=", version.entryId).where("season", "=", season).where("scheme", "=", "tvdb:aired")
-      .orderBy("episode_id").limit(65));
-    if (json(roster.map(row => row.episode_id)) !== json(version.episodeIds)) return;
-    const wanted = new Set(episodeIds);
-    const replaced = previous.filter(row => wanted.has(row.episode_id));
-    if (replaced.length !== wanted.size || new Set(replaced.map(row => row.version_id)).size < 2) return;
-    const singles = replaced.filter(row => {
-      const files = previousFiles.get(row.version_id);
-      return files?.length === 1 && files[0]!.episodeIds.length === 1 && files[0]!.episodeIds[0] === row.episode_id;
-    });
-    if (!singles.length) return;
-    // Read exact source bindings for the bounded season cohort, not all snatches for each acquisition.
-    const bindings = typedAll(this.db, sql<TorrentRecord & { version_id: number; acquisition_id: number; facts_json: string }>`SELECT v.id AS version_id,h.acquisition_id,v.facts_json,${sql.raw(originColumns)}
-      FROM tv_version_keys v
-      JOIN ${sql.raw(versionHistory("tv"))} h ON v.id=h.version_id
-      JOIN ${sql.raw(videoOrigins)} o ON o.version_id=h.storage_id AND o.acquisition_id='tv:' || h.acquisition_id
-      WHERE v.id IN (SELECT value FROM json_each(${json([version.id, ...singles.map(row => row.version_id)])}))`);
-    const byVersion = new Map(bindings.map(binding => [binding.version_id, binding]));
-    const packBinding = byVersion.get(version.id);
-    const pack = packBinding && tvPackRetirementSource(version, packBinding);
-    if (!pack) return;
-
-    const candidates = singles.flatMap(row => {
-      const binding = byVersion.get(row.version_id);
-      if (!binding) return [];
-      const proof = tvPackRetirementSource({ id: row.version_id, acquisitionId: binding.acquisition_id,
-        facts: readTvNominationJson(binding.facts_json), files: previousFiles.get(row.version_id)! }, binding);
-      return proof && proof.clientId === pack.clientId && proof.torrentId !== pack.torrentId ? [proof] : [];
-    });
-    const counts = new Map<number, number>();
-    for (const candidate of candidates) counts.set(candidate.torrentId, (counts.get(candidate.torrentId) ?? 0) + 1);
-    const superseded = candidates.filter(candidate => counts.get(candidate.torrentId) === 1);
-    if (!superseded.length) return;
-
-    const receipt = tvPackRetirementNominationSchema.safeParse({
-      targetId, requestId: acquisition.request_id, publishedRevision: expectedRevision + 1, season,
-      promotionFingerprint: fingerprint, episodeIds: version.episodeIds,
-      pack, superseded,
-    });
-    if (!receipt.success) return;
-    typedRun(this.db, dbSql.insertInto("app_state").values({
-      key: tvPackRetirementNominationKey(targetId, version.id), value_json: json(receipt.data),
-      updated_at: new Date().toISOString(),
-    })
-      .onConflict(oc => oc.column("key").doNothing()));
   }
 
   promotePublication(targetId: number, versionId: number, expectedRevision: number, options: { plexVerified?: true; verifiedSeasonPack?: true; verified:readonly string[] }): void {
@@ -930,7 +866,6 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       if (options.plexVerified) {
         new NotificationsRepo(this.db, this.beforeWrite).tvPublished(targetId, expectedRevision + 1,
           version.episodeIds.filter(id => first.has(`tv:${targetId}:${id}`)));
-        if (options.verifiedSeasonPack) this.recordPackRetirementNomination(targetId, version, expectedRevision, active, previousFiles);
       }
     });
   }

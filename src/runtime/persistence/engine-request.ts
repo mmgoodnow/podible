@@ -3,11 +3,11 @@ import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
 import { playbackRecord } from "../../db/lifecycle/playback-record";
-import { attemptDemand, reservationManifest } from "@podible/lifecycle/store";
+import { attemptDemand, incompleteClaims, reservationManifest } from "@podible/lifecycle/store";
 import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality";
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
-import type { Change, Defect, Demand, File, Inspection, SequenceExtent, Version } from "@podible/engine/values/engine";
+import type { Change, Defect, Demand, File, Inspection, Restoration, SequenceExtent, Version } from "@podible/engine/values/engine";
 import { titleTerms } from "../../media/lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
@@ -246,28 +246,86 @@ export function reportedDefects(db: Database, items: readonly string[]): Defect[
       AND c.value ->> '$.kind'='record-defect' ORDER BY e.id`).map(row => JSON.parse(row.value) as Defect);
 }
 
-export function readRequest(db: Database, acquisitionId: string) {
-  const claims = reservations(db, acquisitionId);
-  const { acquisition, work, format: stored } = required(claims)[0];
-  if (claims.some(row => row.work !== work || row.format !== stored)) throw Error("Mismatched acquisition scope");
+// A successful eviction rollback records the waiting writer, exact version
+// and original publisher. This proves restored playback only, never a grant
+// to upgrade an unsupported publication or to replace a different selection.
+function restoredSelections(db: Database, acquisition: string, ids: string[]) {
+  const rows = typedAll(db,sql<Restoration>`
+    WITH restored AS MATERIALIZED (
+      SELECT h.item_id, h.reference AS proof FROM lifecycle_acquisition_items m
+      JOIN lifecycle_events h ON h.item_id=m.item_id
+      WHERE m.acquisition_id=${acquisition} AND m.reserved=1 AND h.event='restored'
+    )
+    SELECT p.item_id AS item,p.version_id AS version,p.publisher_id AS publisher,e.id AS eviction
+    FROM restored h JOIN lifecycle_publications p ON p.item_id=h.item_id AND p.status='active'
+    JOIN lifecycle_evictions e ON e.id=(h.proof ->> '$.eviction')
+    JOIN lifecycle_acquisitions a ON a.id=(h.proof ->> '$.writer')
+    WHERE a.id=${acquisition} AND a.reason='initial' AND a.authority='request'
+      AND (h.proof ->> '$.version')=p.version_id AND (h.proof ->> '$.publisher') IS p.publisher_id
+      AND e.finished_at IS NOT NULL AND (e.result_json ->> '$.outcome')='superseded'
+      AND (a.decision_json ->> '$.fixedSelection') IS NULL
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_engine_events j WHERE j.acquisition_id=a.id
+        AND (j.turn<>0 OR json_type(j.event,'$.restored') IS NOT 'array'))
+    ORDER BY p.item_id`);
+  return rows.length === ids.length && rows.every((r,i) => r.item === ids[i]) ? rows : undefined;
+}
+
+// Missing claims, suspensions and expired authority are not a withdrawal.
+// Establish positive history for every reserved item. The host must still
+// match the exact previous claimants and a committed registration intent.
+function withdrawnClaims(db: Database, acquisition: string, items: string[], requireUser: boolean): Demand[] | undefined {
+  const history = typedAll(db,sql<{ request:string; item:string; user:number|null; source:string; created:string;
+    withdrawn:string|null; incomplete:number }>`
+    SELECT d.id AS request,m.item_id AS item,d.user_id AS user,d.source,d.created_at AS created,
+      d.withdrawn_at AS withdrawn,${sql.raw(incompleteClaims)} AS incomplete
+    FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.reserved=1
+    LEFT JOIN lifecycle_demands d ON d.item_id=m.item_id AND (a.required_request_id IS NULL OR d.id=a.required_request_id)
+    WHERE a.id=${acquisition} AND a.status='open' AND a.authority='request'
+      AND a.reservation_manifest=${sql.raw(reservationManifest)}
+    ORDER BY m.item_id,d.id`);
+  if (!items.every(id => history.some(d => d.item===id)) || history.some(d => !d.withdrawn || d.incomplete || (requireUser && d.user === null)))
+    return;
+  return history.map(row => ({ id:JSON.stringify([row.request,row.item]), item:row.item,
+    actor:row.user === null ? row.request : String(row.user), source:row.source, generation:Date.parse(row.created),
+    purpose:"library", state:"withdrawn" }));
+}
+
+export function reservationAudience(db: Database, claims: Row[], options: {
+  recovery: boolean; requireUser?: boolean; pin?: typeof selectionPin;
+}) {
+  const { acquisition } = required(claims)[0];
+  if (options.requireUser && claims.some(row => row.request !== null &&
+      (!row.request || !row.created || !row.source || row.user === null)))
+    throw Error("Missing ordered demand");
   const demands: Demand[] = claims.flatMap(row => row.request && row.created && row.source ? [{
     id: JSON.stringify([row.request, row.item]), actor: row.user === null ? row.request : String(row.user),
     source: row.source, generation: Date.parse(row.created), item: row.item,
-    purpose: "library", state: "wanted", ...selectionPin(db, row.item),
+    purpose: "library", state: "wanted", ...options.pin?.(db, row.item),
   }] : []);
   const ids = [...new Set(claims.map(row => row.item))];
-  if (ids.some(id => !demands.some(d => d.item === id))) throw Error("Missing live demand for a reserved item");
+  const withdrawn = options.recovery && !demands.length ? withdrawnClaims(db, acquisition, ids, !!options.requireUser) : undefined;
+  if (!withdrawn && ids.some(id => !demands.some(d => d.item === id))) throw Error("Missing live demand for a reserved item");
+  return { demands, withdrawn, ids };
+}
+
+export function readRequest(db: Database, acquisitionId: string, recovery = false) {
+  const claims = reservations(db, acquisitionId);
+  const { acquisition, work, format: stored } = required(claims)[0];
+  if (claims.some(row => row.work !== work || row.format !== stored)) throw Error("Mismatched acquisition scope");
+  const { demands, withdrawn, ids } = reservationAudience(db, claims, { recovery, pin: selectionPin });
   const performance = bookPerformance(db, acquisitionId, work, stored, ids);
   const retained: Retained[] = [];
   const media: ActiveMedia = { files: [], inspections: [] };
-  const active = ids.flatMap(item => {
+  const restored = claims.every(c => c.active) ? restoredSelections(db, acquisition, ids) : undefined;
+  const active = restored ? [] : ids.flatMap(item => {
     const row = claims.find(c => c.item === item)!;
     return row.active && row.publisher !== acquisition ? [activeVersion(db, row, retained, undefined, media)] : [];
   });
   const files = media.files;
   const extents = previousExtents(db, acquisitionId, ids);
   const manifestation = retained.length ? Number(claims[0]!.active!.split(":")[1]) : null;
-  return { acquisition, demands, active, files, inspections: media.inspections, extents, retained, manifestation,
+  return { acquisition, demands, withdrawn, active, restored, files, inspections: media.inspections, extents, retained, manifestation,
     defects: reportedDefects(db, ids),
     publisher: claims[0]!.publisher, performance: performance?.request,
     ...projectCatalog(db, work, stored, ids, performance?.identity) };

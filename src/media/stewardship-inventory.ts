@@ -1,25 +1,18 @@
-import { dbSql, sql, typedAll, typedGet } from "@podible/database";
+import { sql, typedAll, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { stewardshipSources, bookContext, readStewardshipAttention } from "./stewardship-attention-query";
 import type { StewardshipStatus } from "./torrent-stewardship-types";
-import { tvPackRetirementNominationPrefix as nominationPrefix } from "../tv/pack-retirement-nominations";
 
 const schema = z.object({ source: z.enum(["all", "books", "screen"]), offset: z.number().int().nonnegative().safe(), limit: z.number().int().min(1).max(50),
-  attention: z.object({ clientId: z.string().nullable(), now: z.iso.datetime(), libraryRoot: z.string().nullable(), movieRoot: z.string().nullable(), tvRoot: z.string().nullable() }).strict().optional(),
-  packRetirementAtOrAfter: z.string().max(128).optional() }).strict();
+  attention: z.object({ clientId: z.string().nullable(), now: z.iso.datetime(), libraryRoot: z.string().nullable(), movieRoot: z.string().nullable(), tvRoot: z.string().nullable() }).strict().optional() }).strict();
 export type StewardshipInventoryInput = z.input<typeof schema>;
 export type StewardshipInventoryPage = { rows: { source: "books" | "screen"; row: Record<string, unknown>; historyJson?: string; projectionVerified?: boolean }[];
-  total: number; summary?: NonNullable<StewardshipStatus["summary"]>; packNominationKeys?: string[] };
+  total: number; summary?: NonNullable<StewardshipStatus["summary"]> };
 
 /** A single bounded raw page across domain adapters, not a second torrent ownership store. */
 export function readStewardshipInventory(db: Database, input: StewardshipInventoryInput): StewardshipInventoryPage {
   const parsed = schema.parse(input), { source, offset, limit } = parsed;
-  if (parsed.packRetirementAtOrAfter !== undefined) {
-    const keys = typedAll(db, dbSql.selectFrom("app_state").select("key").where("key", ">", nominationPrefix).where("key", "<", nominationPrefix + "~")
-      .where("key", ">=", parsed.packRetirementAtOrAfter).where(sql<number>`length(key)`, "<", 128).orderBy("key").limit(limit)).map(row => row.key!);
-    return { rows: [], total: keys.length, packNominationKeys: keys };
-  }
   if (parsed.attention) return readStewardshipAttention(db, parsed, parsed.attention);
   const sources = stewardshipSources(db);
   const counts = typedGet(db, sql<{ books: number; screen: number }>`SELECT (SELECT COUNT(*) FROM ${sql.raw(sources.books)}) AS books,

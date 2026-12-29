@@ -112,7 +112,7 @@ export function queueNotice(db: Database, request: LibraryTarget, notice: Notice
 }
 
 export function library(db: Database, acquisitionId: string, settings: AppSettings, clients: VideoClients = {}, check: () => void) {
-  const request = readRequest(db, acquisitionId);
+  const request = readRequest(db, acquisitionId, true);
   const { catalog, demands, active, format, files, inspections, extents, defects } = request;
   const inspection = request.book ? undefined : videoInspection(clients, check);
   const projection: LibraryTarget = {
@@ -134,7 +134,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
   };
   return {
     catalog, demands, active, format, files, inspections, extents, defects,
-    profile: request.profile, readProperties: inspection?.readProperties,
+    withdrawn: request.withdrawn, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,
     conflictingRegistration(key: string, hash: string) {
       return !!projection.book && conflictingBookSource(db, acquisitionId, projection.book.kind, key, hash);
     },

@@ -6,6 +6,7 @@ import { link,unlink } from "node:fs/promises";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { addEdition,fixture } from "../fixtures/pressure";
 import { moviesRouter } from "../../src/rpc/movies-router";
+import { videoProviders, videoClock } from "../fixtures/video-providers";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 import { movieViewEntries } from "../../src/movies/publication";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
@@ -45,7 +46,9 @@ test("repeated requests through the app restore a staged movie or acquire one mi
     await using f = await fixture();
     const movie = await f.add(101);
     const services = createFixtureMovieServices(f.settings.movies.managedRoot);
-    services.addOffer("replacement",1920);
+    services.addOffer("replacement",1920,false,undefined,[movie.movie.title,movie.movie.year,"1080p WEB"].join(" "));
+    using providers = videoProviders({ movie: services.services });
+    using clock = videoClock(f.db);
     const tick = ()=>operationDispatcher({...f.context,retentionAdapters:f.adapters,movieServices:services.services})();
     let writer:number|undefined;
     async function request() {
@@ -67,7 +70,7 @@ test("repeated requests through the app restore a staged movie or acquire one mi
     const run = "acquisition:movie:" + writer;
     const operation = () => f.repo.operations.get(run);
     for(let i=0;i<10 && operation()?.status!=="done";i++) {
-      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+      clock.advance(f.db);
       await tick();
     }
     expect(operation()?.status,boundary+": "+operation()?.failure).toBe("done");
@@ -75,6 +78,12 @@ test("repeated requests through the app restore a staged movie or acquire one mi
     expect(active).not.toBeNull();
     expect(active===movie.versionId).toBe(boundary==="file-staged");
     expect(services.stats.snatches).toBe(boundary==="file-staged"?0:1);
+    if (boundary === "file-staged") {
+      expect(services.stats.searches).toBe(0);
+      expect(f.db.query(`SELECT event ->> '$.restored[0].version', decision ->> '$.changes[#-1].acquisition.phase'
+        FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0`).values("movie:" + writer))
+        .toEqual([["movie:" + movie.versionId, "satisfied"]]);
+    }
     expect(await Bun.file(movie.seed).exists()).toBe(true);
   }
 });

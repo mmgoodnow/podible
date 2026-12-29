@@ -33,7 +33,9 @@ export function retentionClaims(db: Database, scope: { movie: number } | { serie
       LEFT JOIN lifecycle_acquisitions a ON a.id=k.id
       LEFT JOIN operation_receipts j ON j.acquisition_id=k.id
       LEFT JOIN operations direct ON direct.id='acquisition:'||k.id
-      WHERE (j.id IS NULL AND direct.id IS NULL AND a.finished_at IS NULL)
+      WHERE (j.id IS NULL AND direct.id IS NULL AND (a.finished_at IS NULL OR
+           EXISTS (SELECT 1 FROM lifecycle_versions WHERE acquisition_id=k.id) OR
+           EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE acquisition_id=k.id)))
          OR j.status IN ('ready','running','waiting')
          OR (direct.id IS NOT NULL AND (
            direct.status IN ('ready','running','waiting') OR direct.kind IS NOT 'acquisition'

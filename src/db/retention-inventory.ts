@@ -1,6 +1,6 @@
 import { typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { moviePublicationConflict, movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, sharedVersionFiles } from "./retention-relations";
+import { movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, protectedObjects } from "./retention-relations";
 import { bookPathClaims } from "./lifecycle/files";
 import { retentionClaims } from "./lifecycle/retention-claims";
 import { videoMembership } from "./lifecycle/video-members";
@@ -17,7 +17,6 @@ export function retentionInventory(db: Database, targetId: number, root: string)
     const target = retentionMovieTarget(db, targetId);
     const ownedVersionIds = movieVersionsForTarget(db, targetId);
     const versions = target.active_version_id === null ? ownedVersionIds : [...ownedVersionIds, target.active_version_id];
-    const publicationConflict = moviePublicationConflict(db, targetId, versions);
     const scope = sql`WITH files(id) AS (
       SELECT file_id FROM ${sql.raw(members)} WHERE version_id IN (SELECT value FROM json_each(${JSON.stringify(versions)}))
     )`;
@@ -35,11 +34,12 @@ export function retentionInventory(db: Database, targetId: number, root: string)
       WHERE path IN paths OR identity_path IN paths OR source_path IN paths
       ORDER BY id LIMIT 5001`);
     if (bookReferences.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-    const shared = sharedVersionFiles(db, files.map(file => file.id), { movie: targetId, ownedVersionIds });
+    const shared = protectedObjects(db, files.map(file => file.id),
+      ownedVersionIds.map(id=>({item:"movie:"+targetId,version:"movie:"+id})));
     if (shared.length) tables.set("lifecycle_version_files", shared);
     const associations = typedAll(db, sql<{file_id:string;version_id:number}>`${scope} SELECT DISTINCT file_id,version_id FROM ${sql.raw(members)}
        WHERE file_id IN files ORDER BY file_id,version_id LIMIT 5001`);
     if (associations.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-    return { target, publicationConflict, tables, files, ownedVersionIds, associations, bookReferences, claims: retentionClaims(db, { movie: targetId }) };
+    return { target, tables, files, ownedVersionIds, associations, bookReferences, claims: retentionClaims(db, { movie: targetId }) };
   })();
 }

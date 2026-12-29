@@ -81,7 +81,8 @@ export class TvRetentionRepo {
     const members = videoMembership(this.db);
     if (retired) assertRetentionMembership(this.db,"tv",[...new Set(plan.selected.map(row => row.versionId))]);
     assertRetentionIdle(inventory.claims);
-    assertRemovalSet(this.db, plan, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) },
+    assertRemovalSet(this.db, plan, { movie:false, committed:retired,
+      owners:plan.selected.map(row=>({item:"tv:"+plan.scope.targetId+":"+row.episodeId,version:"tv:"+row.versionId})) },
       ["tv_version_files", "tv_version_file_episodes", "media_content_losses", "movie_version_files"]);
     const bindings = tvSeedBindings(this.db, plan.files.map(file => file.id));
     if (JSON.stringify(groupSeedOrigins(bindings).map(seedDownload)) !== JSON.stringify(plan.downloads))

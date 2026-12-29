@@ -1,9 +1,10 @@
+import { engineRetirement, withdrawnRegistration } from "../../runtime/persistence/engine-retirement";
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
 import { assets, bookTorrents, catalog, testRequests } from "../../runtime/persistence/books";
 import { itemJobs as orderedJobs, operations } from "../../runtime/persistence/operations";
 import { contentLoss, registrations as registrationJournal, retention as retentionStore, tvRetention } from "../../runtime/persistence/lifecycle";
-import { readStewardshipInventory, readTorrentRetirementConsumers, retentionInventory, setStewardshipBindingProof } from "../../runtime/persistence/queries";
+import { readStewardshipInventory, readNextDisplaced, readDisplacement, readTorrentRetirementConsumers, retentionInventory, setStewardshipBindingProof } from "../../runtime/persistence/queries";
 import { crossSeed, releaseHealth, reuse, trackerAnnounces, transferMetrics } from "../../runtime/persistence/transfers";
 import { movies as filmStore, tv as seriesStore } from "../../runtime/persistence/video";
 import { z } from "zod";
@@ -29,8 +30,7 @@ import { guardedDaemon, retireDaemonRecord, scopedSeedClient } from "../../media
 import {
   privateRetirementDaemon, daemonRemovalProof,
 } from "../../media/torrent-retirement-transmission";
-import { packPlayback, type PackStorage } from "../../tv/pack-retirement";
-import { nextPackRetirementCandidate } from "../../tv/pack-retirement-discovery";
+import { packPlayback, type PackStorage } from "../../tv/retirement-proof";
 import { viewReads } from "./library";
 import { bookViewEntries } from "../../library/book-storage";
 import type { ItemServices } from "../../media/item-family";
@@ -295,6 +295,9 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
   const inventory = {
     transaction: turn.transaction,
     readTorrentRetirementConsumers: readTorrentRetirementConsumers(db),
+    engineRetirement: engineRetirement(db),
+    withdrawnRegistration: withdrawnRegistration(db),
+    displacement: readDisplacement(db),
     ...methods(repository, "getJobStatus"),
     readStewardshipInventory: readStewardshipInventory(db),
     reuseTorrent: reuse(db, repository).reuseTorrent,
@@ -314,7 +317,7 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
     bookTorrents: methods(bookTorrents(db, guard), "get"),
     movies: methods(filmStore(db, guard), "torrent"),
     testRequests: methods(testRequests(db, repository), "historicalLinks"),
-    tv: methods(seriesStore(db, guard), "packRetirementNomination", "target", "publicationAcquisitionId",
+    tv: methods(seriesStore(db, guard), "target", "publicationAcquisitionId",
       "requestById", "wantedEpisodeIds", "entry", "activeEpisodes", "version", "acquisition", "downloadBindings", "versionDownloads"),
     retention: methods(retentionStore(db, guard), "get"),
     crossSeed: methods(crossSeed(db, guard), "registrationOwner"),
@@ -326,6 +329,7 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
   const service = new TorrentRetirement(inventory, {
     daemon, now,
     fence: overrides.fence && methods(overrides.fence, "inspect", "assert", "claim", "finish"),
+    movieLibrary: overrides.movieLibrary && { verify: provider(turn, (entry, files) => overrides.movieLibrary!.verify(entry, files)) },
     packLibrary: overrides.packLibrary && { verify: provider(turn, (entry, files) => overrides.packLibrary!.verify(entry, files)) },
     readIdentityDigest: overrides.readIdentityDigest && (() => overrides.readIdentityDigest!()),
     afterCheckpoint: overrides.afterCheckpoint && provider(turn, stage => overrides.afterCheckpoint!(stage)),
@@ -392,12 +396,13 @@ function collection(db: Database, repository: LibraryStore, services: Providers,
         active();
         return daemonRemovalProof(binding, await review.daemon.read(binding), now());
       },
-      pack: () => nextPackRetirementCandidate({
-        transaction: turn.transaction,
-        readStewardshipInventory: inventory,
-        ...methods(config, "getJsonState", "setJsonState"),
-        tv: methods(review.inventory.tv, "packRetirementNomination"),
-      }, review.daemon.clientId),
+      replacement: () => turn.transaction(() => {
+        const key = "retirement-displacement-cursor";
+        const cursor = config.getJsonState<number>(key);
+        const next = readNextDisplaced(db)(review.daemon.clientId, Number.isSafeInteger(cursor) ? cursor! : 0);
+        config.setJsonState(key, next?.cursor ?? 0);
+        return next && { source:"screen" as const, clientId:next.clientId, infoHash:next.infoHash, replacement:next.replacement };
+      }),
       bindings: batch => stewardshipBindingPage(review.inventory, batch.source, batch.offset, 50, review.daemon.clientId).bindings,
     },
   };

@@ -3,10 +3,11 @@ import { removalIntent, removalProofSchema } from "@podible/lifecycle/registrati
 import { rootIds } from "./managed-roots";
 
 import type { TvLibrary } from "../tv/publication";
-import type { RetirementDaemon } from "./torrent-retirement-transmission";
+import type { RetirementDaemon, RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 
 export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon?: RetirementDaemon | null;
   now?: () => number; readIdentityDigest?: () => string;
+  movieLibrary?: Pick<import("../movies/publication").MovieLibrary,"verify">;
   packLibrary?: Pick<TvLibrary, "verify">;
   afterCheckpoint?: (stage: "intent-committed" | "dispatch-committed" | "remove-returned") => Promise<void> };
 
@@ -27,10 +28,11 @@ export const retirementEvidenceSchema = z.object({
   allTrackersExplicitlyUnregistered: z.boolean(), samples: z.array(retirementSampleSchema).max(3),
 });
 export type RetirementEvidence = z.infer<typeof retirementEvidenceSchema>;
-export const packRetirementLocatorSchema = z.strictObject({
+const packRetirementLocatorSchema = z.strictObject({
   targetId: z.number().int().positive().safe(), packVersionId: z.number().int().positive().safe(),
 });
-export type PackRetirementLocator = z.infer<typeof packRetirementLocatorSchema>;
+export const replacementSchema = z.string().min(1);
+const sourceProofSchema = z.strictObject({ anchorDigest: digest, seedSeconds: count });
 export const testItemSchema = z.strictObject({ kind: z.enum(["book", "movie", "tv"]), itemId: z.number().int().positive().safe() });
 export type TestItem = z.infer<typeof testItemSchema>;
 export const retirementIntentSchema = z.object({
@@ -45,8 +47,12 @@ export const retirementIntentSchema = z.object({
   jobId: z.number().int().positive().safe(), executionKey: z.string().min(1),
   testItem: testItemSchema.optional(),
   testSeedSeconds: count.optional(),
+  replacement: replacementSchema.optional(),
+  withdrawnWork: z.string().min(1).optional(),
+  sourceProof: sourceProofSchema.optional(),
+  // Only for reconciliation of removals issued by earlier builds.
   packNomination: packRetirementLocatorSchema.optional(),
-  packProof: z.strictObject({ anchorDigest: digest, seedSeconds: count }).optional(),
+  packProof: sourceProofSchema.optional(),
 });
 export type RetirementIntent = z.infer<typeof retirementIntentSchema>;
 export const retirementIntentViewSchema = retirementIntentSchema.pick({
@@ -68,7 +74,7 @@ export type RetirementIntentView = z.infer<typeof retirementIntentViewSchema>;
 export type RetirementBinding = {
   key: string; media: "books" | "movies" | "tv"; label: string; hash: string;
   clientId: string; directory: string; root: string; rootToken: string | null; bindingDigest: string;
-  packHistory?: { candidateVersionId: number; candidateAcquisitionId: number; packVersionId: number };
+  displaced?: { versionId: string; acquisitionId: string; replacement?: string; withdrawnWork?:string };
 };
 export type RetirementConsumerSnapshot = {
   completeInventory: boolean; domainBindings: number; activeConsumers: number; activeAcquisitions: number; activePublications: number;
@@ -82,3 +88,11 @@ export interface TorrentRetirementFence {
   assert(binding: RetirementBinding, operationId: string, claim: RetirementClaim, expected: RetirementConsumerSnapshot): void;
   finish(binding: RetirementBinding, operationId: string, claim: RetirementClaim, outcome: "retired" | "aborted-before-dispatch"): void;
 }
+
+
+export type RegistrationProof = {
+  digest: string;
+  candidate(snapshot: RetirementDaemonSnapshot): NonNullable<RetirementDaemonSnapshot["record"]>;
+  verify(candidate: RetirementDaemonSnapshot, daemon: RetirementDaemon, active: () => void): Promise<string>;
+  verifyAnchor(candidate: RetirementDaemonSnapshot, daemon: RetirementDaemon, active: () => void): Promise<string>;
+};

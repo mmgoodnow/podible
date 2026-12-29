@@ -1,11 +1,18 @@
 import { sql, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { apply, step } from "@podible/engine/step";
+import { apply, emptySlice, step } from "@podible/engine/step";
 import { rememberReading } from "./engine-readings";
-import type { Facts, Input, Decision, Action, Receipt, Event } from "@podible/engine/values/engine";
+import type { Facts, Input, Decision, Action, Receipt, Event, OwnershipGraph, ResourceRef } from "@podible/engine/values/engine";
 import { appendEvent, commitEvent, recorded, type Commit, type Origin } from "./engine-journal";
 
-export { emptySlice } from "@podible/engine/step";
+export { emptySlice };
+
+// Previews and committed observations reduce exactly the same facts. Only
+// the caller holding the write transaction may project the resulting state.
+function evaluate(state: Facts, input: Input) {
+  const decision=step(state,input);
+  return { decision, next: apply(state, decision) };
+}
 
 // One append, decision and projection boundary for every observation.
 // A duplicate input may inspect its original decision but cannot project
@@ -16,11 +23,36 @@ export function decide(db: Database, state: Facts, input: Input,
   const existing = recorded(db,input);
   if (existing?.decision) return existing.decision;
   if (!existing) appendEvent(db,input,origin);
-  const decision=step(state,input);
-  const next=apply(state,decision);
+  const { decision, next } = evaluate(state, input);
   commitEvent(db,input,state,decision,commit=>project?.(decision,next,commit));
   rememberReading(db,input);
   return decision;
+}
+
+// Read-only eligibility checks and pressure previews must not grow the
+// journal. Reserve the exact removal through decide in the writer transaction.
+function collection(graph: OwnershipGraph, candidates: readonly ResourceRef[], at: string,
+  mode: { db: Database } | { release?: readonly ResourceRef[] }) {
+  const state = emptySlice([{ scope: "owners", id: "collection", revision: graph.revision }]);
+  const release = "release" in mode ? mode.release : undefined;
+  const input: Input = { id: "db" in mode ? "sweep:" + crypto.randomUUID() : "collection", at,
+    event: { kind: "collect", graph, candidates, ...(release && { release }) } };
+  const decision = "db" in mode ? decide(mode.db, state, input) : evaluate(state, input).decision;
+  const change = decision.changes[0];
+  if (change?.kind !== (release ? "preview-sweep" : "sweep") || change.revision !== graph.revision) return [];
+  return change.resources;
+}
+
+export function previewSweep(graph: OwnershipGraph, candidates: readonly ResourceRef[], release: readonly ResourceRef[], at: string) {
+  return collection(graph, candidates, at, { release });
+}
+
+export function sweep(graph: OwnershipGraph, candidates: readonly ResourceRef[], at: string) {
+  return collection(graph, candidates, at, {});
+}
+
+export function authorizeSweep(db: Database, graph: OwnershipGraph, candidates: readonly ResourceRef[], at: string) {
+  return collection(graph, candidates, at, { db });
 }
 
 // Standalone work stores its pre-decision facts so the next receipt can
@@ -40,6 +72,13 @@ export function lastDecision(db:Database,target:string) {
 // Keep the committed instruction private to this gateway.
 export function awaitingEffect(decision: Decision) {
   return decision.effects.length > 0;
+}
+
+// Withdrawal can only narrow authority to settling a previously committed
+// add. It cannot grant another submission or any form of publication.
+export function awaitingRegistration(decision: Decision) {
+  const action = decision.effects[0]?.action;
+  return decision.effects.length === 1 && (action?.kind === "add" || action?.kind === "reconcile");
 }
 
 type Observation = {result:Receipt["result"]};

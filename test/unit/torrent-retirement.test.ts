@@ -1,3 +1,4 @@
+import { registrationRetirement } from "../../src/db/lifecycle/registration-sweep";
 import {
   forMovieAdmission, forSettingsRead, forStateRead, forStateWrite, forTorrentRetirement,
 } from "../fixtures/inputs";
@@ -22,7 +23,6 @@ import { openDatabase } from "../../src/db";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { assertTorrentDatabaseWritable, TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { InventoryStore, LifecycleStore } from "@podible/lifecycle/store";
-import { RetirementStore } from "@podible/lifecycle/retirement";
 import { testStores, type TestStores } from "../fixtures/stores";
 
 function recoveryTurn(repo: TestStores) {
@@ -35,6 +35,7 @@ test("an item removal and a producer cannot both own a client registration acros
   const release = {id:"r",provider:"fixture",externalId:"r"};
   const s = await retirementFixture({ converted: true, offerKey: release.id });
   try {
+    const original = s.repo.bookTorrents.get(s.ref.infoHash)!;
     const lifecycle = new LifecycleStore(s.db,() => "2000-01-01T00:00:00.000Z");
     lifecycle.request({ id:"request",userId:1,workId:"album",family:"fixture",items:[{id:"a",format:"part",policyKey:"default"}] });
     lifecycle.begin({id:"attempt",reason:"initial",itemIds:["a"]});
@@ -46,10 +47,14 @@ test("an item removal and a producer cannot both own a client registration acros
       items:[{itemId:"a",files:[{id:"file",path:"sample",sizeBytes:1}]}]});
     lifecycle.activate("v",["a"]);
     lifecycle.withdraw("request",1);
-    const store = new RetirementStore(s.db);
+    const store = registrationRetirement(s.db);
     const authorize = () => ({registration:"a".repeat(64),trackers:"b".repeat(64),seedSeconds:30*86400,announcedAt:[100]});
-    const token = s.repo.jobs.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()));
     const daemonIdentityDigest = retirementDigest(retirementFixtureSecret);
+    // The fixture's former book still owns this registration, even though
+    // the album is now the only consumer and no producer is active.
+    expect(store.removal("album",transfer,"op").plan(authorize(),daemonIdentityDigest)).toBeNull();
+    s.repo.jobs.transaction(() => new InventoryStore(s.db).claimCustody(transfer.id,"album","book:" + original.book_id));
+    const token = s.repo.jobs.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()));
     expect(store.removal("album",transfer,"op").plan(authorize(),daemonIdentityDigest)).toBeNull();
     s.repo.jobs.transaction(() => s.repo.registrations.release(s.ref,token));
     const turn = store.removal("album",transfer,"op");
@@ -61,7 +66,7 @@ test("an item removal and a producer cannot both own a client registration acros
     expect(() => repo.registrations.assertNoPendingRetirements()).toThrow("unresolved");
     expect(() => repo.jobs.transaction(() => repo.registrations.admit(s.ref,randomUUID()))).toThrow("retiring");
     expect(() => assertTorrentDatabaseWritable(reopened,s.ref)).toThrow("retiring");
-    const resumed = new RetirementStore(reopened).removal("album",transfer,"op");
+    const resumed = registrationRetirement(reopened).removal("album",transfer,"op");
     expect(resumed.prior?.daemonIdentityDigest).toBe(daemonIdentityDigest);
     resumed.advance(resumed.prior!,"retired","absent");
     expect(() => s.repo.registrations.assertNoPendingRetirements()).not.toThrow();

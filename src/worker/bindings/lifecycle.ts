@@ -72,6 +72,11 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
       return admitted.yieldToReady();
     }, polls);
     if (next.to === "waiting" && polls) return () => polls.park(next);
+    if (next.to === "cancelled" && work.kind === "acquisition") return () => {
+      session.check();
+      queue.cancel(work.id);
+      return next;
+    };
     if (next.to !== "done" && next.to !== "handoff") return next;
     return () => {
       if (work.kind === "acquisition") queue.finish(work.id, next.to === "handoff");
@@ -88,7 +93,7 @@ function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
   const pending=()=>pendingFeed(db,acquisitionId);
   const output = family.adapter === "ordered"
     ? orderedLibrary(db, acquisitionId, settings, family.family, readers, turn.check)
-    : { media: library(db,acquisitionId,settings,clients,turn.check), current: () => readRequest(db,acquisitionId) };
+    : { media: library(db,acquisitionId,settings,clients,turn.check), current: () => readRequest(db,acquisitionId,true) };
   return acquisitionSession(acquisitionId,turn,settings,{
     store:journal(db,acquisitionId),
     searchHold:searchCooldown(db,claim,turn.check),

@@ -1,10 +1,11 @@
+import { engineRetirement, withdrawnRegistration } from "../persistence/engine-retirement";
 import { stateReads, stewardshipReads } from "./shared-inputs";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
 import type { LibraryStore } from "../../db/library-store";
 import { bookTorrents, testRequests } from "../persistence/books";
 import { registrations, retention } from "../persistence/lifecycle";
-import { readTorrentRetirementConsumers } from "../persistence/queries";
+import { readDisplacement, readTorrentRetirementConsumers } from "../persistence/queries";
 import { crossSeed, reuse } from "../persistence/transfers";
 import { movies, tv } from "../persistence/video";
 import type { output } from "zod";
@@ -20,6 +21,9 @@ export function bindings(db: Database, jobs: LibraryStore, adapters: TorrentReti
     ...methods(jobs, "transaction", "getJobStatus"),
     ...stateReads(db),
     readTorrentRetirementConsumers: readTorrentRetirementConsumers(db),
+    engineRetirement: engineRetirement(db),
+    withdrawnRegistration: withdrawnRegistration(db),
+    displacement: readDisplacement(db),
     ...stewardshipReads(db),
     reuseTorrent: reuse(db, jobs).reuseTorrent,
     registrations: methods(registrations(db, jobs.writeFence(db)), "state", "claim", "finish", "review", "intent", "pendingIntents",
@@ -27,7 +31,7 @@ export function bindings(db: Database, jobs: LibraryStore, adapters: TorrentReti
     bookTorrents: methods(bookTorrents(db), "get"),
     testRequests: methods(testRequests(db, jobs), "historicalLinks"),
     movies: methods(movies(db), "torrent"),
-    tv: methods(tv(db), "packRetirementNomination", "target", "publicationAcquisitionId", "requestById",
+    tv: methods(tv(db), "target", "publicationAcquisitionId", "requestById",
         "wantedEpisodeIds", "entry", "activeEpisodes", "version", "acquisition", "downloadBindings",
         "versionDownloads"),
     retention: methods(retention(db), "get"),

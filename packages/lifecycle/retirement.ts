@@ -67,6 +67,53 @@ export function maintenanceCandidate(db: Database, ref: RegistrationRef) {
     SELECT * FROM candidates WHERE NOT seeded`);
 }
 
+// A sweep visits one historical origin per maintenance turn, independently
+// of the daemon observation page. The cursor is a hint, never a grant.
+export function nextDisplaced(db: Database, clientId: string, after: number) {
+  return typedGet(db, sql<{ cursor:number; clientId:string; infoHash:string; replacement:string }>`
+    SELECT t.registration_id AS cursor, t.client_id AS clientId, t.native_id AS infoHash, p.version_id AS replacement
+    FROM lifecycle_transfers t JOIN lifecycle_version_origins o ON o.transfer_id=t.id
+    JOIN lifecycle_version_items m ON m.version_id=o.version_id
+    JOIN lifecycle_publications p ON p.item_id=m.item_id AND p.status='active' AND p.version_id<>o.version_id
+    WHERE t.client_id=${clientId} AND t.registration_id>${after}
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_publications live WHERE live.version_id=o.version_id)
+    ORDER BY t.registration_id,p.version_id LIMIT 1`);
+}
+
+function verifiedOrigin(db:Database,version: string,clientId:string) {
+  const rows = typedAll(db, sql<{ acquisitionId:string; transferId:string; clientId:string; infoHash:string }>`
+    SELECT o.acquisition_id acquisitionId, o.transfer_id transferId, t.client_id clientId, t.native_id infoHash
+    FROM lifecycle_version_origins o JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
+    JOIN lifecycle_transfers t ON t.id=o.transfer_id
+    WHERE o.version_id=${version} AND a.status='finished' AND ${knownRegistration}
+      AND EXISTS (SELECT 1 FROM (${sql.raw(versionsWithOrigins)}) v WHERE v.version_id=o.version_id)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins x WHERE x.version_id=o.version_id AND x.part<>o.part)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files x WHERE x.transfer_id=t.id)
+    LIMIT 2`);
+  const items = typedAll(db, sql<{ item:string; active:string|null; publisher:string|null }>`
+    SELECT m.item_id item,p.version_id active,p.publisher_id publisher FROM lifecycle_version_items m
+    LEFT JOIN lifecycle_publications p ON p.item_id=m.item_id AND p.status='active'
+    WHERE m.version_id=${version} ORDER BY m.item_id LIMIT 257`);
+  if (rows.length !== 1 || rows[0]!.clientId !== clientId || !items.length || items.length>256) return null;
+  return { versionId: version,...rows[0]!,items };
+}
+
+// Exactly one finished, attributed registration on each side. Every former
+// item must still be covered, and every member of the replacement verified
+// and active. Split or partially migrated versions wait for stronger proof.
+export function displacement(db: Database, ref: RegistrationRef, replacement: string) {
+  const candidate = maintenanceCandidate(db,ref);
+  if (!candidate || candidate.origins !== 1) return null;
+  const origin = typedGet(db, dbSql.selectFrom("lifecycle_version_origins")
+    .select("version_id").where("transfer_id","=",candidate.id))!;
+  if (origin.version_id === replacement) return null;
+  const previous = verifiedOrigin(db,origin.version_id,ref.clientId), current = verifiedOrigin(db,replacement,ref.clientId);
+  if (!previous || !current || current.transferId===previous.transferId ||
+      current.items.some(m=>m.active!==replacement) ||
+      previous.items.some(m=>m.active!==replacement || !current.items.some(selected=>selected.item===m.item))) return null;
+  return {previous,current};
+}
+
 // Attachment is not ownership. Prove each attempted item from that exact
 // registration, then expand to consumers of its files (including other
 // policies and seed registrations). Never filter away a foreign sibling.
@@ -97,7 +144,6 @@ const qualification = sql`sources AS (
       WHERE a.status IS NOT 'finished' OR NOT EXISTS (
         SELECT 1 FROM lifecycle_acquisition_items i WHERE i.acquisition_id=b.acquisition_id)
     UNION ALL SELECT id FROM sources WHERE file_id IS NULL
-    UNION ALL SELECT v.id FROM versions v JOIN lifecycle_publication_intents p USING(version_id)
     UNION ALL
     SELECT b.id FROM bindings b WHERE NOT EXISTS (
       SELECT 1 FROM lifecycle_transfers t WHERE t.id=b.transfer_id AND ${knownRegistration})
@@ -163,13 +209,7 @@ const qualification = sql`sources AS (
       WHERE i.acquisition_id=s.acquisition_id AND f.file_id=s.file_id
     )
     UNION ALL
-    SELECT m.id FROM members m LEFT JOIN lifecycle_items i ON i.id=m.item_id
-    WHERE i.id IS NULL
-      OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=m.item_id AND status='staged')
-      OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items ai JOIN lifecycle_acquisitions a ON a.id=ai.acquisition_id
-        WHERE ai.item_id=m.item_id AND a.status='open')
-      OR EXISTS (SELECT 1 FROM lifecycle_demands d WHERE d.item_id=m.item_id AND d.withdrawn_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM exemptions e WHERE e.replacement IS NOT NULL OR e.request=d.id))
+    SELECT m.id FROM members m LEFT JOIN lifecycle_items i ON i.id=m.item_id WHERE i.id IS NULL
   ), qualified AS (
     SELECT * FROM candidates WHERE id NOT IN (SELECT id FROM unsafe)
   )`;
@@ -191,7 +231,7 @@ export function exclusiveRequestInventory(db: Database, request: string, transfe
 
 export type WithdrawalHistory = { acquisitionIds: string[]; requestId: string; withdrawn: boolean };
 type History =
-  | { acquisitionId: string; versionId: string }
+  | { acquisitionId: string; versionId: string; withdrawnWork?:string }
   | WithdrawalHistory;
 
 // Displacement can leave one historical version. Withdrawal can leave all
@@ -204,7 +244,7 @@ export function retainedHistory(db: Database, transfer: string, history: History
   const request = displaced ? null : history.requestId;
   return typedGet(db, sql<{attempts: string; versions: string}>`
     ${oneRegistration(transfer)}, exemptions AS (
-      SELECT value acquisition_id,${version} replacement,${request} request FROM json_each(${JSON.stringify(attempts)})
+      SELECT value acquisition_id,${request} request FROM json_each(${JSON.stringify(attempts)})
     ), ${qualification},
     conflicts AS (
       SELECT 1 FROM bindings b WHERE b.transfer_id<>${transfer} OR b.acquisition_id NOT IN (SELECT acquisition_id FROM exemptions)
@@ -213,7 +253,7 @@ export function retainedHistory(db: Database, transfer: string, history: History
         WHERE (${version} IS NOT NULL AND v.version_id<>${version})
           OR NOT EXISTS (SELECT 1 FROM sources s WHERE s.version_id=v.version_id)
           OR EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.version_id
-            AND (${Number(displaced || history.withdrawn)} OR p.status='staged'))
+            AND (${Number(displaced ? !history.withdrawnWork : history.withdrawn)} OR p.status='staged'))
       UNION ALL SELECT 1 FROM versions v JOIN lifecycle_version_items i USING(version_id)
         LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
         LEFT JOIN sources s USING(version_id,item_id,file_id)
@@ -238,8 +278,8 @@ const eligible = (workId: string, transferId: string | null) => sql<Registration
     UNION SELECT s.transfer_id FROM lifecycle_items i JOIN lifecycle_version_files v ON v.item_id=i.id
     JOIN lifecycle_seed_files s USING(file_id)
     WHERE i.work_id=${workId} AND (${transferId} IS NULL OR s.transfer_id=${transferId})
-  ), ${inventory}, exemptions(acquisition_id,replacement,request) AS (
-    SELECT NULL,NULL,NULL WHERE 0
+  ), ${inventory}, exemptions(acquisition_id,request) AS (
+    SELECT NULL,NULL WHERE 0
   ), ${qualification}
   SELECT c.id,c.clientId,c.nativeId,m.item_id FROM qualified c JOIN members m USING(id)
   WHERE (c.origins>0)<>c.seeded AND NOT EXISTS (SELECT 1 FROM members x JOIN lifecycle_items i ON i.id=x.item_id
@@ -248,7 +288,8 @@ const eligible = (workId: string, transferId: string | null) => sql<Registration
 /** Retire the client registration only. Preserve files, publications and
  * provenance even after the caller has verified external removal. */
 export class RetirementStore {
-  constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
+  constructor(private readonly db: Database, private readonly released: (transfer: string, claim: boolean) => boolean,
+    private readonly beforeWrite: () => void = () => {}) {}
 
   private coverage(workId: string, transferId: string | null) {
     const rows = typedAll(this.db, eligible(workId, transferId));
@@ -263,6 +304,16 @@ export class RetirementStore {
       const due = registrationGraceEnd(items.map(id => histories.get(id)!));
       return due === null ? [] : [{transfer,items,due}];
     });
+  }
+
+  withdrawnOrigin(workId:string, ref:RegistrationRef) {
+    const transfer = maintenanceCandidate(this.db,ref);
+    if (!transfer || transfer.origins!==1) return null;
+    const [current] = this.coverage(workId,transfer.id);
+    if (!current || current.due>Date.now()) return null;
+    const row = typedGet(this.db,dbSql.selectFrom("lifecycle_version_origins")
+      .select("version_id").where("transfer_id","=",transfer.id));
+    return row && verifiedOrigin(this.db,row.version_id,ref.clientId);
   }
 
   // Periodic maintenance repairs missed wakes, not just jobs with a live
@@ -290,7 +341,8 @@ export class RetirementStore {
     const journal = new RegistrationJournal(this.db);
     // A producer or a different pending removal defers the job, not
     // completes it. Only confirmed retirement is a terminal exclusion.
-    return this.coverage(workId,null).filter(({transfer}) => journal.review(reference(transfer)).status !== "retired")
+    return this.coverage(workId,null).filter(({transfer,due}) => journal.review(reference(transfer)).status !== "retired"
+      && (due>Date.now() || this.released(transfer.id,false)))
       .map(({transfer,due}) => ({transfer,due}));
   }
 
@@ -326,18 +378,19 @@ export class RetirementStore {
     const prior = journal.intent(id,itemContract);
     if (prior && (prior.clientId !== ref.clientId || prior.infoHash !== ref.infoHash))
       throw new Error("Retirement registration changed");
-    const eligibleItems = () => {
+    const eligibleItems = (claim = false) => {
       const [current] = this.coverage(workId,transfer.id);
       if (!current || current.transfer.clientId !== ref.clientId || current.transfer.nativeId !== ref.infoHash) return null;
-      return current.due <= Date.now() ? current.items : null;
+      return current.due <= Date.now() && this.released(transfer.id,claim) ? current.items : null;
     };
     const eligible = (intent:ItemIntent) => journalDigest(eligibleItems()) === journalDigest(intent.itemIds);
     return {
       prior,eligible,
       plan:(proof:Proof,daemonIdentityDigest:string) => journal.plan(itemContract,proof,() => {
         this.beforeWrite();
-        const itemIds = eligibleItems();
-        if (!itemIds || journal.review(ref).status !== "idle") return null;
+        if (journal.review(ref).status !== "idle") return null;
+        const itemIds = eligibleItems(true);
+        if (!itemIds) return null;
         const binding = {...ref,command,itemIds,daemonIdentityDigest};
         const claim = journal.claim(ref,{operationId:id,...revisions(binding)});
         const at = now();

@@ -18,6 +18,7 @@ import { downloadDirectory } from "../../media/storage-paths";
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
 type Boundary = {
+  withdrawn?: boolean;
   readers?: readonly Registration[];
   searchHold?: SearchHold;
   restored?: boolean;
@@ -198,9 +199,8 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const seedOnly = "protection" in selected ? selected.protection === "read-only" :
         "access" in selected && typeof selected.access==="object" && selected.access.kind === "read-only";
       const conflict = {result:{kind:"invalid",reason:"conflict"}} as const;
+      if (original?.kind==="add" && original.expected.revision!==meta.infoHash) throw Error("Unverified transfer");
       if (action.kind==="add") {
-        if (action.expected.revision!==meta.infoHash)
-          throw Error("Unverified transfer");
         if (blocked()) throw Error("Release no longer eligible");
         // A pre-existing registration cannot establish our authority.
         try {
@@ -242,14 +242,14 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         throw Error("Transfer identity or destination mismatch");
       assertReadable(row);
       let mismatch=false;
-      if (seedOnly) {
+      if (seedOnly && !boundary.withdrawn) {
         await assertPrivateLayout(directory,meta.files);
         const seed=await verifySeed(io.client,row,meta.size,meta.files,action.kind!=="observe-transfer",check,blocked);
         check();
         if (!seed) return conflict;
         if (seed==="piece-mismatch") mismatch=true;
         else row=seed;
-      } else if (!row.complete && row.state==="inactive" && action.kind!=="observe-transfer") {
+      } else if (!boundary.withdrawn && !row.complete && row.state==="inactive" && action.kind!=="observe-transfer") {
         check();
         if (!blocked()) await io.client.resume(ref);
       }

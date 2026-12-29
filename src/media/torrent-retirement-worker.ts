@@ -6,7 +6,6 @@ import type { Binding } from "./torrent-stewardship";
 import type { TorrentRetirement, RetirementLocator } from "./torrent-retirement";
 import type { TestRequests, TestRequest } from "./test-requests";
 import type { daemonRemovalProof } from "./torrent-retirement-transmission";
-import type { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
 import { withRegistrationLock } from "./torrent-use";
 
 type Operation = Parameters<TorrentRetirement["execute"]>[2];
@@ -43,7 +42,7 @@ type Sweep = {
     retired(ref: RegistrationRef): boolean;
     seedFloor(binding: Binding): number;
     observe(binding: Binding): Promise<ReturnType<typeof daemonRemovalProof>>;
-    pack(): ReturnType<typeof nextPackRetirementCandidate>;
+    replacement(): (RetirementLocator & { replacement:string }) | undefined | null;
     bindings(batch: Batch): Binding[];
   };
 };
@@ -83,8 +82,8 @@ function inventory(ctx:ItemRetirement, pass?:RetirementPass, wake?:Wake, sweep?:
     };
   }
   const pending = [];
-  if (candidates) for (const {operationId,source,clientId,infoHash,testItem,packNomination} of candidates.pending())
-    pending.push(review({source,clientId,infoHash,testItem,packNomination},"",operationId));
+  if (candidates) for (const {operationId,source,clientId,infoHash,testItem,replacement,withdrawnWork,packNomination} of candidates.pending())
+    pending.push(review({source,clientId,infoHash,testItem,replacement,withdrawnWork,packNomination},"",operationId));
   if (sealed) for (const row of sealed.unfinished())
     if (!wake || wake.workId===row.workId)
       pending.push(review(row,"",row.operationId));
@@ -99,7 +98,7 @@ function inventory(ctx:ItemRetirement, pass?:RetirementPass, wake?:Wake, sweep?:
       if (sealed?.registered(family)) {
         for (const row of ctx.reviews(workId))
           yield review({workId,...row},"transfer:"+row.transfer.id);
-      } else if (wake && managed) {
+      } else if (managed) {
         // A withdrawal nominates a registration, never an exception to
         // the managed library's remaining file and consumer checks.
         for (const {transfer:{clientId,nativeId:infoHash},due} of ctx.reviews(workId)) {
@@ -107,7 +106,10 @@ function inventory(ctx:ItemRetirement, pass?:RetirementPass, wake?:Wake, sweep?:
           for (const source of ["books","screen"] as const) {
             const locator = {source,clientId,infoHash};
             const binding = managed.find(locator);
-            if (binding && managed.eligible(binding,pass!.now()))
+            if (!binding) continue;
+            if (source==="screen")
+              yield {...review({...locator,withdrawnWork:workId},"binding:"+binding.key),due};
+            else if (managed.eligible(binding,pass!.now()))
               yield {...review(locator,"binding:"+binding.key),due};
           }
         }
@@ -152,12 +154,12 @@ function inventory(ctx:ItemRetirement, pass?:RetirementPass, wake?:Wake, sweep?:
     }),
     () => {
       const pending = candidates.pending();
-      if (pending.length >= 5 || pending.filter(intent => intent.packNomination).length >= 2) return [];
-      const candidate = candidates.pack();
+      if (pending.length >= 5 || pending.filter(intent => intent.replacement || intent.packNomination).length >= 2) return [];
+      const candidate = candidates.replacement();
       if (!candidate) return [];
       return [{
-        ...review(candidate,"pack:" + candidate.infoHash),
-        deferred:deferred("Pack retirement was deferred; no broader removal will be attempted."),
+        ...review(candidate,"displaced:" + candidate.infoHash),
+        deferred:deferred("Registration retirement was deferred; no broader removal will be attempted."),
       }];
     },
     function* bindings() {

@@ -141,6 +141,29 @@ export type Guard = {
 export type Resource = {
   device: Id, availableBytes?: number, reservedBytes: number, online: boolean
 }
+// A bounded dependency closure. An edge says its source needs its target
+// now. Provenance and completed operations do not keep their inputs alive.
+export type ResourceRef = {
+  kind: "acquisition" | "item" | "version" | "publication" | "transfer" | "file"
+  id: Id
+}
+export type OwnershipGraph = {
+  revision: Revision
+  complete: boolean
+  nodes: readonly (ResourceRef & { managed?: boolean })[]
+  edges: readonly { from: ResourceRef, to: ResourceRef }[]
+  roots: readonly {
+    resource: ResourceRef
+    reason: "demand" | "retained" | "writer" | "publication" | "playback" | "seeding" |
+      "grace" | "unresolved" | "foreign" | "independent"
+    until?: Instant
+  }[]
+}
+export type Sweep = {
+  kind: "sweep" | "preview-sweep"
+  revision: Revision
+  resources: readonly ResourceRef[]
+}
 export type Ownership = {
   file: Id, versions: readonly Id[], transfers: readonly Id[], writers: readonly Id[]
   unresolved: boolean, protectedUntil?: Instant
@@ -249,14 +272,18 @@ export type Allocation = {
   release: readonly { id: Id, items: readonly Id[], finish: boolean }[]
   start: readonly (readonly Id[])[]
 }
+export type Restoration = { item: Id; version: Id; eviction: Id; publisher: Id | null }
+
 export type Event =
+  | { kind: "collect", graph: OwnershipGraph, candidates: readonly ResourceRef[], release?: readonly ResourceRef[] }
   | { kind: "reuse", request: ReuseRequest }
   | { kind: "reuse-candidates", keys: readonly BatchKey[], policy: ReusePolicy, limit?: number,
       known?: readonly { release: Id, provider?: Id, identity?: Id, registered?: boolean, blocked?: boolean, selected?: boolean }[] }
   | { kind: "reserve-items", request: ReservationRequest }
   | { kind: "arrived", page: Page }
   | ({ kind: "view-observed" } & ViewObservation)
-  | { kind: "requested" | "withdrawn", demand: Demand }
+  | { kind: "requested", demand: Demand, restored?: readonly Restoration[] }
+  | { kind: "withdrawn", demand: Demand }
   | { kind: "catalog", catalog: CatalogIndex }
   | { kind: "policy", policy: Policy }
   | { kind: "batch", input: BatchIndex, reading?: ListingReading }
@@ -265,7 +292,7 @@ export type Event =
   | { kind: "capacity", resource: Resource }
   | { kind: "transfer-changed", transfer: Transfer }
   | { kind: "defect", defect: Defect }
-  | { kind: "receipt", receipt: Receipt }
+  | { kind: "receipt", receipt: Receipt, withdrawn?: readonly Demand[] }
   | { kind: "due", wake: Wake, signal?: "transfer" }
 export type Reason =
   | "satisfied" | "joined" | "reserved"
@@ -278,6 +305,7 @@ export type Reason =
 
 export interface Facts {
   allocation?: Allocation
+  sweep?: Sweep
   guards: Some<Guard>
   reuse?: readonly ReuseRequest[]
   reuseCandidates?: readonly ReuseCandidate[]
@@ -316,6 +344,7 @@ export interface Slice extends Facts {
   policy: Policy
 }
 export type Change =
+  | Sweep
   | ({ kind: "queue-reuse" } & ReuseCandidate)
   | { kind: "set-reuse", request: ReuseRequest }
   | { kind: "admit", allocation: Allocation }
