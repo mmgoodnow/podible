@@ -1,5 +1,5 @@
 import { forRequestTvSelection, forScreenWithdrawal } from "../fixtures/inputs";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { requesterCount } from "@podible/engine/demand";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
@@ -11,6 +11,9 @@ import { requestTvSelection } from "../../src/tv/service";
 import { join } from "node:path";
 import { stat } from "node:fs/promises";
 import { movieLibrary } from "../fixtures/movie-library";
+import { fixtureMovie } from "../fixtures/movie-services";
+import { rpcContext, rpcToken } from "../fixtures/rpc";
+import { moviesRouter } from "../../src/rpc/movies-router";
 import { pendingDeliveries, addressFor } from "../fixtures/notifications";
 
 test("last withdrawal leaves a running download to finish silently across restart", async () => {
@@ -46,6 +49,49 @@ test("last withdrawal leaves a running download to finish silently across restar
     expect(pendingDeliveries(db)).toEqual([]);
     expect(s.fixture.stats).toMatchObject({searches:1,snatches:1,removals:0,quiesces:0});
   } finally {await s.close();}
+});
+
+test("a new viewer inherits a running download after final withdrawal and restart without another search or client command", async () => {
+  const s = await movieLibrary();
+  try {
+    using ports = s.providers();
+    const { client } = s.fixture.services;
+    using add = spyOn(client, "ensureAdded");
+    using resume = spyOn(client, "resume");
+    const offer = s.fixture.addOffer("in-progress", 1920, true);
+    s.enqueue();
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    const { ref } = s.fixture.downloads.get(offer.infoHash!)!;
+    expect((await client.inspect(ref)).state).toBe("downloading");
+    withdrawMediaRequest(forScreenWithdrawal(s.repo), "movies", s.request.requestId);
+    s.fixture.clearOffers();
+
+    using db = openDatabase(join(s.root, "app.sqlite"));
+    const repo = testStores(db);
+    const tick = operationDispatcher({ ...s.context, db, getSettings: () => repo.settings.ensureSettings() });
+    const viewer = rpcContext(repo, rpcToken(repo, "reader"), { movieServices: s.fixture.services });
+    const { request } = await viewer.execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId });
+    expect(request.targetId).toBe(s.request.targetId);
+    expect(request.id).not.toBe(s.request.requestId);
+    const before = s.fixture.downloads.get(ref.nativeId)!.polls;
+    for (let i = 0; i < 5 && s.fixture.downloads.get(ref.nativeId)!.polls === before; i++)
+      if (!await tick()) break;
+    expect(s.fixture.downloads.get(ref.nativeId)!.polls).toBeGreaterThan(before);
+    expect(repo.movies.target(request.targetId)?.active_version_id).toBeNull();
+
+    // Finish the original transfer. The indexer no longer lists it.
+    s.fixture.addOffer("in-progress", 1920, false);
+    s.fixture.clearOffers();
+    repo.operations.signalTransfers();
+    for (let i = 0; i < 5 && !repo.movies.target(request.targetId)?.active_version_id; i++)
+      if (!await tick()) break;
+    expect(repo.movies.target(request.targetId)?.active_version_id).toBeNumber();
+    expect(repo.movies.requestById(s.request.requestId)?.withdrawn_at).toBeString();
+    expect(repo.movies.requestById(request.id)?.withdrawn_at).toBeNull();
+    expect(s.fixture.stats).toMatchObject({ searches: 1, snatches: 1, removals: 0, quiesces: 0, scans: 1 });
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(resume).toHaveBeenCalledTimes(1);
+  } finally { await s.close(); }
 });
 
 test("Direct and synced seasons survive a partial sync and either withdrawal counts the viewer once", async () => {

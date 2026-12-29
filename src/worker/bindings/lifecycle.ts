@@ -114,6 +114,7 @@ function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
     ? orderedLibrary(db, acquisitionId, settings, family.family, readers, turn.check)
     : { media: library(db,acquisitionId,settings,clients,turn.check), current: () => readRequest(db,acquisitionId,true) };
   return acquisitionSession(acquisitionId,turn,settings,{
+    returning:JSON.parse(claim.state_json ?? "{}")?.returning,
     store:journal(db,acquisitionId),online,access:transferAccess(db,acquisitionId,turn.check),
     searchHold:searchCooldown(db,claim,turn.check),
     currentFeed:currentFeedOffer.bind(null,db),

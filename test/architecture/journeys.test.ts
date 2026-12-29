@@ -9,7 +9,8 @@ import { assertAssemblyReplay } from "./lifecycle-assembly-replay";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { dispatchUntil, prepareUpgrade } from "./upgrade";
 import * as engine from "@podible/engine/step";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
+import { requestGrace } from "@podible/engine/retention";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as library from "../../src/library/service";
 import { join, resolve } from "node:path";
@@ -115,13 +116,19 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
     expect(files()).toEqual(before);
     state.seconds = minimum;
     await pass();
-    expect(repo.testRequests.pending().map(test=>test.phase)).toEqual(["withdrawn"]);
-    if (media !== "books") await reconcileWithdrawal(repo, media, client.id, false);
+    if (media==="books") {
+      expect(repo.testRequests.pending().map(test=>test.phase)).toEqual(["released"]);
+      expect(inventory(f).files.map(([item])=>item)).toEqual(items);
+    } else {
+      expect(repo.testRequests.pending().map(test=>test.phase)).toEqual(["withdrawn"]);
+      await reconcileWithdrawal(repo, media, client.id, false);
+    }
     expect(state.removed).toEqual([]);
     expect(remove).not.toHaveBeenCalled();
     read.mockClear();
     retire.mockClear();
-    await pass();
+    if (media==="books") setSystemTime(Date.now()+requestGrace+5000);
+    try { await pass(); } finally { if (media==="books") setSystemTime(); }
     expect(state.removed).toEqual([nativeId]);
     const binding = retire.mock.calls[0]![1];
     expect(read.mock.calls.filter(([candidate]) => candidate === binding).length).toBeGreaterThanOrEqual(2);
@@ -129,8 +136,15 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
     expect(remove.mock.calls[0]![0]).toBe(binding);
     expect(state.absent).toBe(1);
     expect(repo.registrations.review({clientId:client.id,infoHash:nativeId}).status).toBe("retired");
+    if (media==="books") {
+      await f.reopen();
+      await pass();
+      expect(f.repo.testRequests.pending().map(test=>test.phase)).toEqual(["withdrawn"]);
+      expect(inventory(f).files).toEqual([]);
+    }
     await pass();
-    expect(repo.testRequests.pending()).toEqual([]);
+    expect(f.repo.testRequests.pending()).toEqual([]);
+    expect(() => f.repo.registrations.assertWritable({clientId:client.id,infoHash:nativeId})).toThrow("admission is blocked");
   }
   expect(retire).toHaveBeenCalledTimes(1);
   const result = retire.mock.results[0]!;
@@ -141,7 +155,7 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
   expect(binding).toMatchObject({clientId:client.id,hash:nativeId});
   expect(members.every(({path})=>path.startsWith(binding.directory+"/"))).toBe(true);
   expect(files()).toEqual(before);
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 function expectBookWriter(f:Host, writer:number, hashes:string[]) {

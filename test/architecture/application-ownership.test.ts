@@ -192,6 +192,13 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
     });
 });
 
+function extendedEntry() {
+  const entry = fixtureTvEntry();
+  entry.episodes.push({ key: "tvdb:7005", title: "New", airDate: "2020-01-01", runtimeMinutes: 24,
+    numbering: [{ scheme: "tvdb:aired", season: 1, episode: 4, absolute: null, source: "fixture" }] });
+  return entry;
+}
+
 async function interruptSync(withdraw: "viewer" | "linked") {
   await using f = await fixture();
   const ingress = tvIngress(f);
@@ -236,12 +243,7 @@ async function interruptSync(withdraw: "viewer" | "linked") {
   if (withdraw === "linked") {
     // Refresh may extend this origin's history, but the new aired episode
     // must not reactivate it or widen the surviving viewer's scope.
-    ingress.services.tvSyncServices.catalog.resolveSeerr = async () => {
-      const entry = fixtureTvEntry();
-      entry.episodes.push({ key: "tvdb:7005", title: "New", airDate: "2020-01-01", runtimeMinutes: 24,
-        numbering: [{ scheme: "tvdb:aired", season: 1, episode: 4, absolute: null, source: "fixture" }] });
-      return entry;
-    };
+    ingress.services.tvSyncServices.catalog.resolveSeerr = async () => extendedEntry();
   }
   await publishOnce(f, ingress, jobId, syncId);
   expect(owner.trace).toEqual([
@@ -265,4 +267,53 @@ async function interruptSync(withdraw: "viewer" | "linked") {
 test("A1.3 replay admission and lose sync without cancelling shared work or downloading twice", async () => {
   await interruptSync("viewer");
   await interruptSync("linked");
+});
+
+test("A new catalog member cannot duplicate a lost add or widen its grant across restarts", async () => {
+  await using f = await fixture();
+  const ingress = tvIngress(f);
+  using catalog = spyOn(configuredTvCatalog(f.settings), "resolve").mockImplementation(async () => fixtureTvEntry());
+  const { request } = await ingress.rpc("request", "viewer", selection);
+  const client = ingress.media.services.client;
+  const add = client.ensureAdded.bind(client);
+  client.ensureAdded = async input => {
+    await add(input);
+    f.repo.tv.upsertEntry(extendedEntry());
+    throw Error("Interrupted after registration");
+  };
+  const { services, media } = ingress;
+  await expect(dispatchUntil(f, services, () => false)).rejects.toThrow("Interrupted after registration");
+  await f.reopen();
+  await dispatchUntil(f, services, () => tvOperations(f.repo)[0]?.[1] === "waiting");
+  expect(media.sourceAdds).toBe(1);
+  expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisition_transfers").values()).toEqual([[1]]);
+  await f.reopen();
+  await dispatchUntil(f, services, () => tvOperations(f.repo)[0]?.[1] === "done");
+  expect(media.sourceAdds).toBe(1);
+  expect(f.repo.tv.requestedEpisodes(request.requestId).map(ep => ep.key)).toEqual(season);
+  expect(f.repo.tv.activeEpisodes(request.targetId).map(ep => ep.episode_id))
+    .toEqual([f.repo.tv.requestedEpisodeIds(request.requestId)[0]]);
+});
+
+for (const change of ["release eligibility", "the quality profile"]) test(
+  "A catalog extension that also changes " + change + " fences the next client write", async () => {
+  await using f = await fixture();
+  const ingress = tvIngress(f);
+  using catalog = spyOn(configuredTvCatalog(f.settings), "resolve").mockImplementation(async () => fixtureTvEntry());
+  await ingress.rpc("request", "viewer", selection);
+  const { services, media } = ingress;
+  const fetch = services.tvServices.fetchMetainfo;
+  services.tvServices.fetchMetainfo = async offer => {
+    const bytes = await fetch(offer);
+    const entry = extendedEntry();
+    if (change === "release eligibility") entry.episodes.find(ep => ep.key === season[0])!.airDate = "2099-01-01";
+    else f.db.run("UPDATE tv_target_keys SET policy_json=?", [JSON.stringify({
+      ...f.settings.movies.qualityPolicy, tiers: [{ resolution: 2160, source: "bluray" }],
+    })]);
+    f.repo.tv.upsertEntry(entry);
+    return bytes;
+  };
+  await expect(dispatchUntil(f, services, () => false)).rejects.toThrow("Request changed before effect");
+  expect(media.sourceAdds).toBe(0);
+  expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisition_transfers").values()).toEqual([[0]]);
 });

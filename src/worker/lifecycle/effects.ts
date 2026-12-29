@@ -355,6 +355,9 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           (!seedOnly && row.seedOnly && action.kind!=="seal-transfer") || (row.sizeBytes!==null && row.sizeBytes!==meta.size) ||
           ("registration" in selected && selected.registration && selected.registration!==row.registrationDigest))
         throw Error("Transfer identity or destination mismatch");
+      const returning = "returning" in selected && selected.returning;
+      if (returning && (!selected.registration || row.sizeBytes!==meta.size ||
+          !boundary.access?.exclusive(selected,io.rootId))) throw Error("Returning transfer ownership changed");
       // A lost add has no committed registration yet. Never adopt
       // a broken client row as the starting point for recovery.
       if (action.kind==="reconcile" && original?.kind==="add") {
@@ -443,9 +446,10 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         io.client.sealDownload && row.complete && (row.state==="seeding" || row.state==="inactive");
       const complete=!storage && !seal && !row.integrityError && !mismatch && row.complete && row.state==="seeding" && !(inquiry && seedOnly);
       const stopped=row.state==="inactive" && (denied || (inquiry && (seedOnly || !row.complete)) ||
-        (action.kind==="observe-transfer" && "state" in selected && selected.state==="checking" && !row.complete));
+        (action.kind==="observe-transfer" && "state" in selected && (selected.state==="checking" || selected.returning) && !row.complete));
       const value:Transfer={ id:"torrent:"+ref.clientId+":"+ref.nativeId, release, placement,
         ...(complete && row.completedAt && {completedAt:row.completedAt}),
+        ...(returning && stopped && {returning:true}),
         identity:meta.infoHash, ...(prefilled && {prefilled:true}), ...(row.registrationDigest && {registration:row.registrationDigest}), ...(seal && {seal:true}),
         authority:"managed",bindings:existing,protection:row.seedOnly?"read-only":"isolated-writes",
         state:mismatch || row.integrityError || row.errorKind==="unknown" ? "error" : storage?"moving":

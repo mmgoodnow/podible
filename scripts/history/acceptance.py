@@ -96,9 +96,11 @@ def behavioral(tree):
     pattern = "|".join(sorted({re.escape(key.split("#", 1)[1]) for key in checks}))
     with tempfile.TemporaryDirectory() as tmp:
         xml = Path(tmp) / "results.xml"
+        # The full suite now takes nearly 15 minutes. Leave headroom for
+        # additional scenarios without changing individual test deadlines.
         proc = subprocess.run(["bun", "test", "--isolate", "--reporter=junit",
                                "--reporter-outfile=" + str(xml), "-t", pattern, *files],
-                              cwd=ROOT, timeout=900)
+                              cwd=ROOT, timeout=1200)
         results = outcomes(xml, checks)
     if checkout() != tree:
         raise RuntimeError("Checkout changed during acceptance; no result recorded")

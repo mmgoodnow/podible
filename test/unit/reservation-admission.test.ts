@@ -43,6 +43,23 @@ test("the reducer distinguishes available, future, unsettled and replaceable ite
     release:[{id:"failed",items:["d"],finish:false}]});
 });
 
+test("only an exact vacant roster can restart retained transfers after final withdrawal", () => {
+  const state=emptySlice([{scope:"owners",id:"work",revision:"1"}]);
+  const retained={id:"transfer-owner",state:"cancelled" as const,outstanding:true,retained:true,
+    items:["a","b"],footprint:["a","b"]};
+  const request:ReservationRequest={work:"work",reason:"initial",intent:"ensure",
+    members:[{id:"a",active:null},{id:"b",active:null}],owners:[retained]};
+  const run=(delta:Partial<ReservationRequest>)=>apply(state,step(state,{id:"event",at:"2026-01-01",
+    event:{kind:"reserve-items",request:{...request,...delta}}})).allocation!;
+  expect(run({})).toMatchObject({joined:["transfer-owner"],resume:[{id:"transfer-owner",action:"restart"}],start:[]});
+  expect(run({members:[{id:"a",active:null}]}).resume).toEqual([]);
+  expect(run({members:[{id:"a",active:null},{id:"b",active:"ready"}]}).resume).toEqual([]);
+  expect(run({reason:"upgrade"}).resume).toEqual([]);
+  expect(run({owners:[{...retained,retained:false}]}).resume).toEqual([]);
+  expect(run({owners:[retained,{id:"live",items:["b"],footprint:["b"],state:"live",outstanding:true}]}))
+    .toMatchObject({joined:["live"],resume:[],start:[["a"]]});
+});
+
 test("one request can join an existing batch, retry a publisher and need a new item", () => {
   expect(planAdmission([1,2,3,4], [
     {job: 1, items: [1,2], writers: [live]},

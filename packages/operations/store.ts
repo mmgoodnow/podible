@@ -281,6 +281,17 @@ export class Operations {
     });
   }
 
+  restartCancelled(kind: string, id: string, state: Json) {
+    return this.rows.write(() => {
+      if (this.get(id)?.kind !== kind) return false;
+      const now = this.clock();
+      return this.rows.update({ id, statuses:["cancelled"] }, {
+        status:"ready", due_ms:now, updated_ms:now, failures:0, failure:null,
+        state_json:this.policy.encodeState(state),
+      }) === 1;
+    });
+  }
+
   retryFailed(kind: string, id: string) {
     return this.rows.write(() => {
       const row = this.get(id);

@@ -313,11 +313,15 @@ export class InventoryStore {
     if (!db.inTransaction) throw new Error("Inventory writes require a transaction");
   }
 
-  private writable(transferId: string) {
+  private writable(transferId: string, change: "admit" | "detach" = "admit") {
     const ref = typedGet(this.db, dbSql.selectFrom("lifecycle_transfers").select(["client_id as clientId", "native_id as infoHash"])
       .where("id", "=", transferId));
     if (!ref) throw new Error("Unknown transfer");
-    new RegistrationJournal(this.db).assertWritable(ref);
+    const journal = new RegistrationJournal(this.db);
+    // A confirmed removal permanently bars new users. It must still
+    // permit forgetting an old consumer without clearing the tombstone.
+    if (change === "detach" && journal.review(ref).status === "retired") return;
+    journal.assertWritable(ref);
   }
 
   register({ id, clientId, nativeId }: { id: string; clientId: string; nativeId: string }, mode: "managed" | "external" = "managed") {
@@ -398,7 +402,7 @@ export class InventoryStore {
       .innerJoin("lifecycle_transfers as t", "t.id", "x.transfer_id")
       .select(["t.id", sql<number | null>`t.consumer_manifest = ${sql.raw(consumerManifest)}`.as("intact")])
       .where("x.acquisition_id", "=", acquisitionId));
-    for (const row of affected) this.writable(row.id);
+    for (const row of affected) this.writable(row.id, "detach");
     typedRun(this.db, dbSql.deleteFrom("lifecycle_acquisition_transfers")
       .where("acquisition_id", "=", acquisitionId));
     for (const row of affected)

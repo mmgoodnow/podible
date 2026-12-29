@@ -1,4 +1,4 @@
-import { sameGrant, sameImport } from "@podible/engine/demand";
+import { preservesCatalogScope, sameGrant, sameImport } from "@podible/engine/demand";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
 import { awaitingEffect, awaitingRegistration } from "@podible/lifecycle/engine-decision";
@@ -89,7 +89,8 @@ async function observe(action: Parameters<typeof execute>[0], session: Session,
 }
 
 export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:AppSettings,
-  { store, media, current, online, access, blocked: globallyBlocked, readers, pending, watch, cached, retained, forwardSaved, searchHold, currentFeed }:Incoming & {
+  { store, media, current, returning, online, access, blocked: globallyBlocked, readers, pending, watch, cached, retained, forwardSaved, searchHold, currentFeed }:Incoming & {
+    returning?:number;
     online?():Promise<boolean>;
     access:Parameters<typeof execute>[2]["access"];
     searchHold: SearchHold;
@@ -99,7 +100,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     readers?: readonly Registration[];
     store:ReturnType<typeof journal>;
     media:Media;
-    current():Pick<Media,"catalog"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn"|"released"|"importGrant">;
+    current():Pick<Media,"catalog"|"profile"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn"|"released"|"importGrant">;
     blocked(key:string, infoHash:string|null):boolean;
   }):Promise<Execution> {
   const defects=media.defects ?? [];
@@ -121,7 +122,8 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   const settling=prior?.last && awaitingRegistration(prior.last);
   const completed=prior?.state.acquisitions.some(a=>a.phase==="satisfied");
   const observed = [...media.demands,...(media.released ?? [])];
-  const audience=!importGrant && !withdrawn && !settling && !completed && prior && requestChange(prior,observed);
+  const restart = returning!==undefined && prior?.turn===returning;
+  const audience=!importGrant && !withdrawn && !settling && !completed && prior && requestChange(prior,observed,restart);
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
@@ -152,6 +154,13 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       }
       else store.append(0,{kind:"requested",demand:some(initial.demands)[0],restored:media.restored},initial);
     });
+  } else if (restart) {
+    const wake=prior.state.wakes.find(w=>w.why==="transfer-poll");
+    if (!wake || !audience) throw Error("Returning reservation changed");
+    turn.transaction(()=>{
+      turn.check();
+      store.append(prior.turn+1,{kind:"due",wake,signal:"transfer",returning:true},audience);
+    });
   } else if (prior?.last && !awaitingEffect(prior.last) && !withdrawn && !audience) {
     // New evidence has its own durable turn even if the last decision
     // would otherwise close the reservation immediately on restart.
@@ -166,6 +175,19 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   // A repair can join a live acquisition after its initial observation.
   // Every report already has its own committed decision in the journal.
   session.state={...session.state,defects};
+  // The reading keys must keep their actual revision, even after an unrelated
+  // addition to the catalog. Apply the same fence to a recovered add receipt.
+  let compatibleRevision: string | undefined;
+  function authorizedCatalog({catalog, profile}: Pick<Media, "catalog" | "profile">) {
+    if (catalog.revision === initial.catalog.revision || catalog.revision === compatibleRevision)
+      return initial.catalog.revision;
+    const sameProfile = profile
+      ? initial.policy.profiles.every(p => JSON.stringify(p.profile) === JSON.stringify(profile))
+      : initial.policy.revision === "default:" + initial.schema;
+    if (!sameProfile || !preservesCatalogScope(initial.catalog, catalog)) return catalog.revision;
+    compatibleRevision = catalog.revision;
+    return initial.catalog.revision;
+  }
   function check(pending?:Action) {
     turn.check();
     const {state,setup}=session;
@@ -185,7 +207,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         JSON.stringify(old.pin)!==JSON.stringify(d.pin)));
       throw Error(changed ? "Request changed before effect: selection changed" : "Request changed before effect");
     }
-    if (latest.catalog.revision!==setup.catalog.revision ||
+    if (authorizedCatalog(latest)!==setup.catalog.revision ||
         JSON.stringify(latest.withdrawn)!==JSON.stringify(withdrawn) ||
         (event.kind==="requested" && JSON.stringify(latest.restored)!==JSON.stringify(event.restored)) ||
         JSON.stringify(latest.defects ?? [])!==JSON.stringify(defects))
@@ -303,7 +325,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         if (latest.withdrawn) event={...event,withdrawn:latest.withdrawn};
         else if (event.receipt.result.kind==="transfer") {
           const maximumBytes=media.maximumBytes?.();
-          event={...event,registration:{demands:[...latest.demands,...(latest.released ?? [])],catalog:latest.catalog.revision,
+          event={...event,registration:{demands:[...latest.demands,...(latest.released ?? [])],catalog:authorizedCatalog(latest),
             ...(latest.importGrant && {importGrant:latest.importGrant}),
             ...(maximumBytes!=null && {maximumBytes})}};
         }

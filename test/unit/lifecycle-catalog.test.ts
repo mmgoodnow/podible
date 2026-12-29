@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { preservesCatalogScope } from "@podible/engine/demand";
 import type { Catalog } from "@podible/engine/values/evidence";
 import { createPodibleFetchHandler } from "../../src/http";
 import { lifecycleIdentities } from "../../src/runtime/lifecycle-catalog";
@@ -29,6 +30,25 @@ test("season membership includes future and unrequested episodes without grantin
   expect(inSeason).toHaveLength(1);
   expect([...(inSeason![0]!.items)].sort()).toEqual(ids.sort());
   expect(read()).toEqual(after);
+});
+
+test("unrelated roster growth preserves prior numbering, identities and complete pack evidence", async () => {
+  await using f = await fixture();
+  const entry = fixtureTvEntry();
+  const original = f.repo.tv.upsertEntry({ ...entry, episodes: entry.episodes.slice(1, 3) });
+  const items = original.episodes.map(ep => "tv:47:" + ep.id);
+  const read = (ids: string[]) => projectCatalog(f.db, "tv:" + original.id, "tv", ids).catalog;
+  const one = read(items.slice(0, 1)), both = read(items);
+  f.repo.tv.upsertEntry(entry);
+  const expanded = read(items.slice(0, 1));
+  expect(preservesCatalogScope(one, expanded)).toBe(true);
+  expect(preservesCatalogScope(both, read(items))).toBe(false);
+  expect(preservesCatalogScope(one, read(items))).toBe(false);
+  const table = expanded.numbers[0]!;
+  const changed = (rows: typeof table.rows) => ({ ...expanded, numbers: [{ ...table, rows }] });
+  expect(preservesCatalogScope(one, changed(table.rows.filter(r => r.subject !== one.items[0]!.subject)))).toBe(false);
+  expect(preservesCatalogScope(one, changed([...table.rows, { label: "s01e01", subject: "tvdb:7003" }]))).toBe(false);
+  expect(preservesCatalogScope(one, { ...expanded, groups: [{ ...expanded.groups[0], names: ["Other"] }] })).toBe(false);
 });
 
 test("static additions cannot reuse a format, storage family, work, or cross-family item", () => {

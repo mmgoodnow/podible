@@ -35,7 +35,10 @@ export function videoScope(db:Database,kind:Video, targetId:number, requestId?:n
     if (!row.valid) throw Error("Missing acquisition reservation or authorization");
     aliases.set(row.attempt,row.id);
   }
-  return {aliases,projections,
+  const retainedKey = (attempt:string) => typedGet(db,sql<{id:number}>`SELECT k.id
+    FROM ${sql.table(kind+"_attempt_keys")} k JOIN lifecycle_acquisitions a ON a.id=${kind+":"}||k.id
+    WHERE k.target_id=${targetId} AND a.id=${attempt} AND ${validMembership}`)?.id;
+  return {aliases,projections,retainedKey,
     request:kind==="tv" && requestId!=null ? "tv:"+requestId : undefined,unscoped,exclude};
 }
 

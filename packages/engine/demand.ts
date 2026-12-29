@@ -1,5 +1,6 @@
 import { eligibility } from "./values/preference";
 import type { Allocation, Demand, ImportGrant, ReservationRequest, Slice } from "./values/engine";
+import type { Catalog, Source } from "./values/evidence";
 import type { LibraryItemRef } from "./item";
 import { requestGraceEnd } from "./retention";
 
@@ -7,6 +8,33 @@ export function sameImport(before: ImportGrant | undefined, after: ImportGrant |
   return !!before && !!after && before.owner === after.owner && before.item === after.item &&
     before.selection === after.selection && before.releases.length === after.releases.length &&
     before.releases.every((id,position) => id === after.releases[position]);
+}
+
+// Existing readings are pinned to their original catalog. New subjects outside
+// the reservation can coexist with them only if all prior evidence still means
+// the same thing, including ambiguous labels and previously complete groups.
+export function preservesCatalogScope(before: Catalog, after: Catalog) {
+  if (after.subjects.length <= before.subjects.length) return false;
+  const known = new Set(before.subjects.map(s => s.id));
+  const reserved = new Set(before.items.map(i => i.id));
+  const members = new Set([...reserved, ...(before.itemSets?.flatMap(g => g.items) ?? [])]);
+  const complete = new Set(before.itemSets?.filter(g => g.items.length > 1 && g.items.every(i => reserved.has(i))).map(g => g.id));
+  const label = (value: string) => /^\d+$/.test(value) ? String(Number(value)) : value.toUpperCase();
+  const labels = new Set(before.numbers.flatMap(t => t.rows.map(r => label(r.label))));
+  function scope(c: Catalog) {
+    const origin = (source: Source) => source.revision === c.revision ? source.provider : source;
+    return JSON.stringify([
+      c.work, c.items, c.searches, c.subjects.filter(s => known.has(s.id)),
+      c.groups.map(({ source, subjects, ...group }) => [origin(source), group, subjects.filter(id => known.has(id))]),
+      c.numbers.map(({ source, rows, ...table }) => [origin(source), table,
+        rows.filter(r => known.has(r.subject) || labels.has(label(r.label)))]),
+      c.itemSets?.flatMap(g => {
+        const items = complete.has(g.id) ? g.items : g.items.filter(id => members.has(id));
+        return items.length ? [[g.id, items]] : [];
+      }) ?? [],
+    ]);
+  }
+  return scope(before) === scope(after);
 }
 
 // Changes to the audience are independent of changes to the grant. A
@@ -31,12 +59,21 @@ export function sameGrant(before: readonly Demand[], after: readonly Demand[], r
 // A parked writer can observe a changing subset of its sealed reservation.
 // Every retained item still needs a surviving grant. Neither pins nor a new
 // authority can be inherited from a claimant who withdrew.
-export function canRefreshDemand(s: Slice, observed: readonly Demand[], boundary: "parked" | "start" | "publication" | "registration") {
+export function canRefreshDemand(s: Slice, observed: readonly Demand[], boundary: "parked" | "start" | "publication" | "registration" | "returning") {
   const before = s.demands.filter(d => d.state === "wanted");
   if (boundary === "parked" && !s.wakes.length) return false;
   const after = observed.filter(d => d.state === "wanted");
   const absent = observed.filter(d => d.state === "withdrawn");
   if (observed.length !== after.length + absent.length || new Set(observed.map(d=>d.id)).size !== observed.length) return false;
+  // Only a fresh reservation of the same unpinned roster may replace
+  // every claimant. An ordinary audience change still requires overlap.
+  if (boundary === "returning") {
+    const items = new Set(before.map(d=>d.item));
+    return !!items.size && !s.importGrant && !s.versions.length && !s.publications.length &&
+      !absent.length && [...before,...after].every(d=>d.purpose==="library" && !d.pin && items.has(d.item)) &&
+      after.length>0 && new Set(after.map(d=>d.item)).size===items.size &&
+      s.wakes.some(w=>w.why==="transfer-poll") && s.wakes.every(w=>w.why==="transfer-poll");
+  }
   if (sameGrant(before,after,boundary !== "publication" && boundary !== "registration")) return true;
   if ((boundary !== "parked" && boundary !== "registration") ||
       s.publications.length || s.versions.some(v => v.status === "private")) return false;
@@ -219,7 +256,11 @@ export function reserveItems(request: ReservationRequest, at: number): Allocatio
   const {satisfied, deferred, wholeRoster} = admissionEligibility(members, intent, reason, at);
   const excluded = new Set(deferred);
   const eligible = [...groups.keys()].filter(id => !excluded.has(id));
-  const plan = planAdmission<string, string, string>(prior ? [] : eligible, owners.map(o => ({
+  const candidates = owners.filter(o=>!o.retained || (reason==="initial" && !search && !prior &&
+    o.state==="cancelled" && o.outstanding && o.footprint.length===o.items.length &&
+    o.footprint.every(id=>o.items.includes(id) && eligible.includes(id) && !members.find(m=>m.id===id)?.active) &&
+    !owners.some(other=>other!==o && ownsReservation(other) && other.footprint.some(id=>o.footprint.includes(id)))));
+  const plan = planAdmission<string, string, string>(prior ? [] : eligible, candidates.map(o => ({
     job: o.id, items: o.items, footprint: o.footprint, writers: [o],
   })), satisfied);
   if (prior) plan.joined.push(prior);

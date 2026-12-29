@@ -29,6 +29,7 @@
     "remaining": "",
     "checks": [
       "integration/shared-demand-movies.test.ts#Seerr and direct movie requests withdraw independently and replay never restores withdrawn demand",
+      "architecture/application-ownership.test.ts#A1.3 replay admission and lose sync without cancelling shared work or downloading twice",
       "integration/shared-demand-tv.test.ts#Seerr extends the original TV demand without renewing a withdrawn request"
     ],
     "proof": ["acceptance/demand.test.ts#Direct and synced seasons survive a partial sync and either withdrawal counts the viewer once"]
@@ -88,12 +89,20 @@
     "remaining": "",
     "checks": [
       "unit/publication-authority.test.ts#cleanup restores only complete items into a vacant, unchanged publication scope",
+      "integration/media-completion.test.ts#returning demand resumes an externally paused book after withdrawal and eleven minutes of downtime",
+      "integration/media-completion.test.ts#returning demand refuses a registration when ownership is unverified",
+      "integration/media-completion.test.ts#returning demand refuses a registration when ownership is replaced",
+      "integration/media-completion.test.ts#returning demand refuses a registration when ownership is conflicting",
+      "unit/reservation-admission.test.ts#only an exact vacant roster can restart retained transfers after final withdrawal",
       "integration/retention-execution.test.ts#a stale cleanup cannot outlive newer shared demand across restart",
       "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
       "integration/shared-demand-books.test.ts#evicting audio suppresses only audio until a repeat request, without losing membership",
       "integration/lifecycle-versions.test.ts#use belongs to the served edition and counts days rather than range requests"
     ],
-    "proof": ["acceptance/pressure.test.ts#repeated requests through the app restore a staged movie or acquire one missing copy"]
+    "proof": [
+      "acceptance/pressure.test.ts#repeated requests through the app restore a staged movie or acquire one missing copy",
+      "acceptance/demand.test.ts#a new viewer inherits a running download after final withdrawal and restart without another search or client command"
+    ]
   },
   {
     "id": "D06",
@@ -514,6 +523,9 @@
     "remaining": "",
     "checks": [
       "acceptance/replacement.test.ts#an accepted manual transfer is reconciled but never started after its selection changes",
+      "architecture/application-ownership.test.ts#A catalog extension that also changes release eligibility fences the next client write",
+      "architecture/application-ownership.test.ts#A catalog extension that also changes the quality profile fences the next client write",
+      "unit/lifecycle-catalog.test.ts#unrelated roster growth preserves prior numbering, identities and complete pack evidence",
       "unit/lifecycle-feed.test.ts#a parked request accepts an additional viewer on a retry but never a changed grant",
       "unit/reservation-admission.test.ts#the reducer distinguishes available, future, unsettled and replaceable items before reserving",
       "unit/lifecycle-consider.test.ts#An empty scope cannot claim a release and irrelevant retained rows cannot suppress a due search",
@@ -563,6 +575,7 @@
     "remaining": "",
     "checks": [
       "integration/transfer-evidence.test.ts#a second listing cannot adopt a moved client registration",
+      "architecture/application-ownership.test.ts#A new catalog member cannot duplicate a lost add or widen its grant across restarts",
       "integration/transfer-manager.test.ts#seed-only mode reaches the client and changed metainfo is rejected before add",
       "architecture/coverage.test.ts#a lost start reply can admit another reader without adding or starting the torrent twice",
       "unit/lifecycle-step.test.ts#a reconciled registration needs a current grant before starting",
@@ -1053,6 +1066,9 @@
     "remaining": "",
     "checks": [
       "integration/test-request-retirement.test.ts#TV metadata refresh preserves the marker; an explicit re-request adopts the season",
+      "architecture/journeys.test.ts#book: protect seeding obligations and retire only the eligible torrent record",
+      "acceptance/retirement.test.ts#returning demand adopts a released test book across restart",
+      "acceptance/retirement.test.ts#changed source files block test book retirement after the seed minimum",
       "integration/test-request-retirement.test.ts#withdrawn requests finish after restart without a secondary index for the settled removal",
       "integration/test-request-retirement.test.ts#a second item's binding blocks retirement even after 30 seed days",
       "integration/test-request-retirement.test.ts#test cleanup and direct book deletion both preserve a shared publication without a torrent origin"

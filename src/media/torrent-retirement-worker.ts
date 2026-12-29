@@ -131,18 +131,26 @@ function inventory(ctx:ItemRetirement, pass?:RetirementPass, wake?:Wake, sweep?:
           active();
           const registrations = tests.inventory(test);
           if (!registrations) return null;
-          const members = registrations.map(({clientId, hash}) => {
+          const members = [];
+          for (const {clientId, hash} of registrations) {
             const locator = { source, clientId, infoHash:hash } as const;
             const binding = managed.find(locator);
             if (!binding || clientId !== managed.clientId || binding.media !== ({book:"books",movie:"movies",tv:"tv"})[kind])
               throw Error("Test registration ownership changed");
-            return {
+            // Deleting the catalog entry forgets the sealed publication.
+            // Let ordinary withdrawal retire its sources while the full
+            // proof is still available, then finish test cleanup.
+            if (binding.requiresPublication) {
+              if (!candidates.retired(locator)) return null;
+              continue;
+            }
+            members.push({
               ...review({...locator,testItem:{kind,itemId}},"test:" + binding.key), deferred:failed,
               retired:() => candidates.retired(locator),
               seedFloor:() => candidates.seedFloor(binding),
               observe: () => candidates.observe(binding),
-            };
-          });
+            });
+          }
           return {
             members,
             transaction(effect) { active(); tests.transaction(effect); },

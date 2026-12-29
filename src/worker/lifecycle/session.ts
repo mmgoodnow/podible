@@ -23,15 +23,15 @@ export type Discovery = {
 };
 // Parked work and transfer starts retain a claimant per grant. A pending publication can
 // follow an equivalent new audience with exactly the same scope and pins.
-export function requestChange(session: Pick<Session,"state"|"last">, demands: Demand[]) {
+export function requestChange(session: Pick<Session,"state"|"last">, demands: Demand[], returning=false) {
   const previous = session.state.demands.filter(d=>d.state==="wanted");
   const wanted = demands.filter(d=>d.state==="wanted");
-  if (previous.length===wanted.length && sameGrant(previous,wanted) &&
+  if (!returning && previous.length===wanted.length && sameGrant(previous,wanted) &&
       previous.every(d=>wanted.some(current=>current.id===d.id))) return;
   const {last,state}=session;
   const boundary = !last ? undefined : awaitingPublication(last) ? "publication" :
     awaitingStart(last) ? "start" : !awaitingEffect(last) ? "parked" : undefined;
-  if (!boundary || !canRefreshDemand(state,demands,boundary)) throw Error("Request changed before effect");
+  if (!boundary || (returning && boundary!=="parked") || !canRefreshDemand(state,demands,returning ? "returning" : boundary)) throw Error("Request changed before effect");
   return { demands };
 }
 
@@ -91,7 +91,7 @@ export function restore(id:string, rows:Row[], prior?:Session): Session {
       if (last && awaitingPublication(last) ? result?.kind!=="publication" :
           last && awaitingStart(last) ? result?.kind!=="transfer" : event.kind !== "batch" && event.kind !== "due")
         throw Error("Invalid request observation");
-      const change = requestChange({ state, last }, facts.demands);
+      const change = requestChange({ state, last }, facts.demands, event.kind==="due" && event.returning);
       if (change) state = { ...state, ...change };
     }
     if (event.kind==="batch" || result?.kind==="discovery" || (result?.kind==="transfer" && facts?.offers)) {

@@ -114,6 +114,7 @@ export type Placement = {
 }
 export type Binding = { index: number, file: Id, revision: Revision }
 export type Transfer = {
+  returning?: true
   completedAt?: Instant
   identity?: Id
   registration?: Id
@@ -312,6 +313,7 @@ export type ReservationRequest = {
     id: Id, items: readonly Id[], footprint: readonly Id[]
     state: "live" | "failed" | "complete" | "cancelled" | "archived"
     outstanding: boolean
+    retained?: boolean
   }[]
   search?: Id
   prior?: Id
@@ -347,7 +349,7 @@ export type Event =
   | { kind: "defect", defect: Defect }
   | { kind: "receipt", receipt: Receipt, withdrawn?: readonly Demand[]
       registration?: { demands: readonly Demand[], catalog: Revision, maximumBytes?: number, importGrant?: ImportGrant } }
-  | { kind: "due", wake: Wake, signal?: "transfer" | "publication" }
+  | { kind: "due", wake: Wake, signal?: "transfer" | "publication", returning?: true }
 export type Reason =
   | "satisfied" | "joined" | "reserved"
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"

@@ -1,7 +1,8 @@
 import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { forMovieAdmission, forStateRead } from "../fixtures/inputs";
-import { expect,test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { expect,setSystemTime,test } from "bun:test";
+import { requestGrace } from "@podible/engine/retention";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { WorkerHost } from "../fixtures/native-worker";
 import type { TestStores } from "../fixtures/stores";
@@ -9,7 +10,10 @@ import { readRetirementEvidence } from "../../src/media/torrent-retirement-evide
 import { retirementFixture } from "../fixtures/torrent-retirement";
 import { packFixture } from "../fixtures/pack-retirement";
 import { publishSharedVersion } from "../fixtures/shared-version";
-import { fixture } from "../fixtures/pressure";
+import { clientId, fixture } from "../fixtures/pressure";
+import { interruptVerifiedPublication, testBookJourney } from "../fixtures/journeys";
+import { maintenanceJourney } from "../fixtures/journey-retirement";
+import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
 import { fixtureMovie,createFixtureMovieServices } from "../fixtures/movie-services";
 import { queueMovieAcquisition } from "../../src/movies/service";
 
@@ -79,6 +83,42 @@ test("abandoning a test book releases the claim but cleanup waits for actual see
     expect(f.removeCount()).toBe(1);
     expect(await readFile(f.retainedFile,"utf8")).toBe("seed data must survive");
   } finally {await f.close();}
+});
+
+for (const adopt of [true,false]) test(adopt
+  ? "returning demand adopts a released test book across restart"
+  : "changed source files block test book retirement after the seed minimum", async () => {
+  await using f = await fixture();
+  using interrupted = interruptVerifiedPublication(f);
+  const {client,nativeId} = await testBookJourney(f,clientId);
+  const {state,pass} = await maintenanceJourney(f,client,nativeId,"books");
+  await pass();
+  const [receipt] = f.repo.testRequests.pending();
+  expect(receipt?.phase).toBe("released");
+  await f.reopen();
+  const bookId = receipt!.itemId;
+  if (adopt) {
+    f.repo.catalog.recordRequest(bookId,f.user.id);
+    expect(f.repo.testRequests.pending()).toEqual([]);
+  } else {
+    // Keep the path, daemon, membership and size. Only the inspected file changed.
+    const [file] = await client.files({clientId:client.id,nativeId});
+    const bytes = await readFile(file!.path);
+    await rename(file!.path,file!.path+".old");
+    await writeFile(file!.path,Buffer.alloc(bytes.length,42));
+  }
+  state.seconds = MINIMUM_SEED_SECONDS;
+  state.reads.length = 0;
+  setSystemTime(Date.now()+requestGrace+5000);
+  try { await pass(); await pass(); } finally { setSystemTime(); }
+  if (!adopt) {
+    expect(state.reads).toContain(MINIMUM_SEED_SECONDS);
+    expect(f.repo.testRequests.pending()[0]?.phase).toBe("released");
+  }
+  expect(state.removed).toEqual([]);
+  expect(f.repo.registrations.review({clientId:client.id,infoHash:nativeId}).status).toBe("idle");
+  expect(f.repo.catalog.getBookRow(bookId)).not.toBeNull();
+  expect(f.repo.assets.editions(bookId).ebook).toBeTruthy();
 });
 
 test("maintenance retires only a displaced episode after 30 actual seed days",async()=>{

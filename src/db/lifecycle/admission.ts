@@ -50,7 +50,7 @@ export function admit(db:Database, command:AdmissionCommand, registry:Registry) 
       id, active:store.item(id).active,
       ...(eligibleAt!==undefined && {eligibleAt}), ...(playback!==undefined && {playback}), ...(group && {group}),
     }));
-    const writers = reservedAcquisitions(db, search ? [search] : members.map(m=>m.id), lookup);
+    const writers = reservedAcquisitions(db, search ? [search] : members.map(m=>m.id), lookup, reason==="initial" && !search);
     const request:ReservationRequest = {
       work:scope.workId,reason,members,
       ...(command.signal && {signal:command.signal}),
@@ -81,7 +81,10 @@ export function admit(db:Database, command:AdmissionCommand, registry:Registry) 
         if (grant.finish) attempts.finish(grant.id,at);
         else attempts.handoff(grant.id,[...grant.items]);
       }
-      for (const {id} of allocation.resume) scheduleAcquisition(db,id);
+      for (const {id,action} of allocation.resume) {
+        if (action==="restart") attempts.reopen(id,at);
+        scheduleAcquisition(db,id,action==="restart");
+      }
       const created = allocation.start.map(batch=>{
         const codec = scope.encode([...batch]);
         const {id,key,authority,itemIds} = codec.grant;

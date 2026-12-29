@@ -22,10 +22,18 @@ export const reuseWork: IndependentWork = {
   },
 };
 
-export function scheduleAcquisition(db: Database, acquisitionId: string) {
+export function scheduleAcquisition(db: Database, acquisitionId: string, restart = false) {
   if (!db.inTransaction || !acquisitionId) throw Error("Unfenced acquisition schedule");
   const ops = new OperationStore(db, () => {});
   const id = "acquisition:" + acquisitionId;
+  if (restart) {
+    const row=ops.get(id);
+    const cursor=JSON.parse(row?.state_json ?? "null");
+    if (!row || !acquisitionWork.accepts(row) || !Number.isSafeInteger(cursor?.turn) ||
+        !ops.restartCancelled(acquisitionWork.kind,id,{...cursor,returning:cursor.turn}))
+      throw Error("Cannot restart a withdrawn transfer");
+    return;
+  }
   if (ops.enqueue(id, acquisitionWork.kind, "run", {acquisitionId})) return;
   if (!ops.wake(id) && !ops.retryFailed(acquisitionWork.kind, id))
     throw Error("Cannot resume a closed acquisition");

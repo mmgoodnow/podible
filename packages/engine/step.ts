@@ -302,6 +302,16 @@ export function step(state: Facts, input: Input): Decision {
       // Notifications only advance the matching poll. Neither a transfer
       // completion nor a catalog update proves readiness.
       if (event.signal ? wake.why !== event.signal+"-poll" : wake.at > input.at) return finish();
+      if (event.returning) {
+        if (event.signal!=="transfer" || !scoped(s) || !canRefreshDemand(s,s.demands,"returning"))
+          throw Error("Unverified returning demand");
+        // Time without a claimant cannot count toward a stall. Re-observe
+        // each managed transfer before granting any control or publication.
+        for (const t of s.transfers) if (s.wakes.some(w=>w.why==="transfer-poll" && w.subject===t.id)) {
+          const {progress:_,...transfer}=t;
+          record({kind:"record-transfer",transfer:{...transfer,returning:true}});
+        }
+      }
     }
     record(observation(event));
     if (event.kind === "arrived") return finish({ kind: "lookup", page: event.page.id });
@@ -582,7 +592,7 @@ export function step(state: Facts, input: Input): Decision {
     if (!denied && !mismatch && (t.state !== "seeding" ||
         !expected.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)))) {
       if (t.state === "stopped" && event.kind === "receipt" && (event.registration ||
-            state.transfers.some(prior=>prior.id===t.id && prior.state==="checking") ||
+            state.transfers.some(prior=>prior.id===t.id && (prior.state==="checking" || prior.returning)) ||
             s.intents.some(i=>i.action.kind==="recheck-transfer" && i.action.transfer===t.id)) &&
           receipt?.kind === "transfer" && receipt.value.id === t.id && t.protection !== "unverified" &&
           s.admissions.some(a => a.release === release && a.approval === "granted"))
