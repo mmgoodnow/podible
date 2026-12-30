@@ -5,7 +5,6 @@ const selector = "packages/operations/scheduler.ts";
 const store = "packages/operations/store.ts";
 const queue = "src/runtime/persistence/lifecycle-operations.ts";
 const snapshot = "src/db/operation-schedule.ts";
-const sqlite = "src/db/operations.ts";
 const admission = "src/worker/operation-admission.ts";
 const dispatcher = "src/worker/operation-dispatcher.ts";
 const metrics = "src/worker/metrics-operation.ts";
@@ -13,15 +12,15 @@ const binding = "src/worker/bindings/lifecycle.ts";
 const invoker = "src/worker/invoker.ts";
 const driver = "src/worker/lifecycle/driver.ts";
 const required = new Map([
-  [store, [selector]], [sqlite, [snapshot]], [dispatcher, [admission, invoker, binding]], [binding, [driver, queue]],
+  [store, [selector]], [dispatcher, [admission, invoker, binding]], [binding, [driver, queue]],
   [admission, [snapshot, queue]], [metrics, [admission]],
 ]);
 const ownership = new Map([
-  [selector, [store]], [snapshot, [admission, sqlite]], [queue, [binding, admission]],
+  [selector, [store]], [snapshot, [admission]], [queue, [binding, admission]],
   [binding, [dispatcher]], [driver, [binding]], ["src/db/operation-upgrade.ts", ["src/db.ts"]],
 ]);
 
-// A raw claim remains useful in a store test. Worker paths, including timers,
+// Only worker admission may read the queue and claim a slot. All paths
 // must enter the same scheduler and use its reservation until I/O settles.
 export function schedulingViolations(files: Map<string, string>, graph: {edges: Graph; runtime: Graph}) {
   const errors: string[] = [];
@@ -35,7 +34,7 @@ export function schedulingViolations(files: Map<string, string>, graph: {edges: 
 
   const code = (file: string) => js.transformSync(files.get(file) ?? "");
   for (const [file, pattern] of [
-    [store, /new Scheduler\s*\(/g], [store, /\.scheduler\s*\(/g],
+    [store, /new Scheduler\s*\(/g],
     [admission, /\.scheduler\s*\(/g], [admission, /\.claim\s*\(/g],
     [dispatcher, /\bcreateWorkerAdmission\s*\(/g], [dispatcher, /\bbindLifecycle\s*\(/g],
     [dispatcher, /\bbindServices\s*\(/g], [binding, /\.yieldToReady\s*\(/g],
@@ -76,7 +75,7 @@ export function schedulingViolations(files: Map<string, string>, graph: {edges: 
     const text = code(file);
     if (/\b(?:FairAdmission|Reservations|claimJob|dueJobs|firstDue|runningAtOffset|preferLifecycle|acquisitionQueue|createAdmission)\b/.test(text) ||
         (file !== store && /\bnew Scheduler\b/.test(text)) ||
-        (![admission, store].includes(file) && /(?:\.scheduler\s*\(|\[\s*["']scheduler["']\s*\])/.test(text)) ||
+        (file !== admission && /(?:\.scheduler\s*\(|\[\s*["']scheduler["']\s*\])/.test(text)) ||
         (![metrics, admission].includes(file) && /\bclaimObservation\b/.test(text)) ||
         (![dispatcher, metrics].includes(file) && /\bexecuteOperation\b/.test(text)) ||
         (![admission, dispatcher].includes(file) && /\bcreateWorkerAdmission\b/.test(text)) ||
@@ -86,7 +85,7 @@ export function schedulingViolations(files: Map<string, string>, graph: {edges: 
       errors.push(file + " uses an unauthorized scheduling path");
     // Other domains have claim methods too (outbox, file ownership). Check
     // operation consumers as well as direct calls and aliases on the worker.
-    if ([store, admission].includes(file)) continue;
+    if (file === admission) continue;
     const direct = /(?:\.claim|\[\s*["']claim["']\s*\])\s*(?:\(|\.bind\b)|\{\s*claim\s*:\s*\w+\s*\}\s*=/.test(text);
     if (direct && (file.startsWith("src/worker/") || [queue, snapshot].includes(file) ||
         /\b(?:ops|scheduler|OperationStore|queue)\b|\boperations\s*[.(\[]|\/operations["\x27]/.test(text)))
@@ -100,7 +99,7 @@ export function checkSchedulingControls() {
   const graph = {edges:runtime,runtime};
   const files = new Map([
     [selector,"export class Scheduler { claim() {} }"],
-    [store,"export function create() { return new Scheduler(storage) } export function one() { return this.scheduler(read) }"],
+    [store,"export function create() { return new Scheduler(storage) }"],
     [admission,"export function poll() { return ops.scheduler(read, locks, 8).claim() }"],
     [dispatcher,"export async function start() { await executeOperation(db, ticket, run); return [createWorkerAdmission(), bindLifecycle(), bindServices()] }"],
     [metrics,"export function observe(db) { return executeOperation(db, claimObservation(db), run) }"],
@@ -113,8 +112,8 @@ export function checkSchedulingControls() {
   const side = "src/media/alternate.ts";
   for (const [file, bad] of [
     [selector,'if (row.kind === "acquisition") prefer(row)'], [selector,'if (id.startsWith("reuse:")) returnEarly()'],
-    [store,"rows.firstDue(kind)"], [sqlite,"rows.runningAtOffset(kind, 3)"],
-    [side,"operations.claim(kind, lease)"], [queue,"ops.claimJob(kind)"], [side,"ops.claim(kind, lease)"], [side,'ops["claim"](kind, lease)'],
+    [store,"rows.firstDue(kind)"], ["src/db/operations.ts","rows.runningAtOffset(kind, 3)"],
+    [store,"this.scheduler(read).claim()"], [side,"operations.claim(kind, lease)"], [queue,"ops.claimJob(kind)"], [side,"ops.claim(kind, lease)"], [side,'ops["claim"](kind, lease)'],
     [side,"const {claim: steal} = operations(db); steal(kind, lease)"], [side,"ops.scheduler(data).claim()"],
     [side,"bindServices(host, options)"], [side,"executeOperation(db, ticket, run)"],
     [side,"runJob(input)"], [invoker,"bindScheduledJobs(host)"], [side,"store.createJob(input)"],

@@ -1,6 +1,6 @@
 import { operationReceipts } from "@podible/database";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
-import { sourceOrigin, SourceStore } from "./contributions";
+import { SourceStore } from "./contributions";
 import { ReleaseStore } from "./releases";
 import type { Database } from "bun:sqlite";
 
@@ -106,32 +106,10 @@ export class AttemptStore {
     return row.authority;
   }
 
-  joinTransfer(owner:string, source:string, item:string, reference:string, at:string) {
-    if (!this.db.inTransaction) throw new Error("Expected transfer authorization transaction");
-    const result = typedRun(this.db, dbSql.insertInto("lifecycle_events")
-      .columns(["item_id", "event", "reference", "occurred_at"])
-      .expression(dbSql.selectFrom("lifecycle_acquisition_items as i")
-        .innerJoin("lifecycle_acquisition_items as s", "s.item_id", "i.item_id")
-        .select(eb => ["i.item_id", eb.val("manual-join").as("event"), eb.val(reference).as("reference"), eb.val(at).as("occurred_at")])
-        .where("s.acquisition_id", "=", sourceOrigin(this.db,source).acquisition_id)
-        .where("i.acquisition_id", "=", owner).where("i.reserved", "=", 1).where("i.item_id", "=", item)));
-    if (result.changes !== 1) throw new Error("Invalid download authorization");
-    new SourceStore(this.db).authorize(source,"independent");
-  }
-
   // A batch has one decision, visible in each participating item's history.
   // A job searching independently for several formats can narrow it to one.
   decision(id: string, choice: Decision, at: string, itemId: string | readonly string[] | null = null) {
     this.appendDecision(id,choice,at,itemId,false);
-  }
-
-  // A verified import can later be reported as the wrong file. Record
-  // rejection of that exact source without reopening selection on it.
-  rejectAttached(id: string, choice: Required<Pick<Decision,"releaseId"|"jobId"|"reason"|"action">>, at: string, itemId: string) {
-    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_acquisition_releases").select("acquisition_id")
-      .where("acquisition_id", "=", id).where("release_id", "=", choice.releaseId)))
-      throw new Error("Rejected release is not part of this acquisition");
-    this.appendDecision(id,choice,at,itemId,choice.reason === "wrong-file");
   }
 
   private appendDecision(id: string, choice: Decision, at: string, itemId: string | readonly string[] | null, allowFinished: boolean) {
@@ -333,15 +311,6 @@ export class AttemptStore {
     else if (typedGet(this.db, dbSql.selectFrom("lifecycle_acquisitions").select("id").where("id", "=", id)
       .where("status", "<>", "open")))
       this.reopen(id,at);
-  }
-
-  retrySource(release:string, at:string) {
-    const source = typedGet(this.db, dbSql.selectFrom("lifecycle_release_sources as s")
-      .innerJoin("lifecycle_acquisitions as a", "a.id", "s.acquisition_id")
-      .select(["s.phase", "a.status", "a.id"]).where("s.release_id", "=", release));
-    if (!source) throw Error("Missing release origin");
-    if (source.phase === "cancelled") this.sourceProgress(release,"snatched",null,at);
-    else if (source.id === release && source.phase === "failed" && source.status === "finished") this.reopen(release,at);
   }
 
   finish(id: string, at: string, status: "finished" | "cancelled" = "finished") {

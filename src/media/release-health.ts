@@ -1,4 +1,3 @@
-import { accepts } from "@podible/engine/values/preference";
 import type { IdentityStore } from "../db/identity-store";
 import type { LibraryStore } from "../db/library-store";
 import type { SettingsStore } from "../db/settings-store";
@@ -8,18 +7,15 @@ import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { TorrentRecordsRepo } from "../db/torrent-records";
 import { publicationSql } from "../db/lifecycle/publication-reads";
-import { attributedVideoVersions, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
-import { videoMembers } from "../db/lifecycle/video-members";
-import { videoHistory } from "../db/lifecycle/video-attempts";
+import { versionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction } from "../db-transaction";
-import { versionDownloads, videoOrigins } from "../db/lifecycle/origins";
-import { blockedFile, blockedOrigin } from "../db/lifecycle/release-evidence";
-import { assertEligible, blockedOffer, evidenceSchema, sourceSchema, stateKey, InventoryStore } from "@podible/lifecycle/store";
+import { videoOrigins } from "../db/lifecycle/origins";
+import { blockedFile } from "../db/lifecycle/release-evidence";
+import { assertEligible, blockedOffer, evidenceSchema, sourceSchema, stateKey } from "@podible/lifecycle/store";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { ReleaseOffer } from "../media/offers";
-import { videoFactsSchema, videoProfile, videoTerms } from "@podible/video/quality";
 
 const id = z.number().int().positive().safe();
 export const confirmedReleaseNukeSchema = z.object({
@@ -62,61 +58,6 @@ export class ReleaseHealthRepo {
     return blockedOffer(this.db,offer);
   }
 
-  /** Selection evidence narrows a multi-attempt acquisition to its actual imported release. */
-  versionSources(versionId: number): ReleaseHealthSource[] {
-    const origins = versionDownloads(this.db, "movie:" + id.parse(versionId));
-    return origins.map(releaseSource);
-  }
-
-  /** A successful version proves its source, not every transfer tried by that acquisition. */
-  importedMovieSources(targetId: number, fileIds: string[]): Set<number> {
-    const sources = new Set<number>();
-    if (!fileIds.length) return sources;
-    const versions = typedAll(this.db, sql<{ version: number }>`
-      SELECT DISTINCT v.version_id AS version FROM ${sql.raw(attributedVideoVersions(this.db, "movie"))} v
-      JOIN ${sql.raw(videoMembers(this.db, "movie"))} f USING(version_id)
-      JOIN ${sql.raw(videoHistory(this.db, "movie").attempts)} a ON a.id=v.acquisition_id
-      WHERE a.target_id=${targetId} AND a.finished_at IS NOT NULL AND f.file_id IN (SELECT value FROM json_each(${JSON.stringify(fileIds)}))
-    `);
-    for (const { version } of versions) {
-      const origins = this.versionSources(version);
-      if (origins.length === 1) sources.add(origins[0]!.id);
-    }
-    return sources;
-  }
-
-  bindMovieVersionSource(versionId: number, sourceTorrentId: number, importedOffer?: string): void {
-    this.db.transaction(() => this.pinMovieSource(versionId, sourceTorrentId, importedOffer)).immediate();
-  }
-
-  private pinMovieSource(versionId: number, sourceTorrentId: number, importedOffer?: string) {
-    const origin = typedGet(this.db, sql<{version:string;attempt:string;transfer:string;release:string}>`
-      SELECT v.id AS version,v.acquisition_id AS attempt,d.transfer_id AS transfer,'offer:' || t.offer_key AS release
-      FROM movie_version_keys k JOIN lifecycle_versions v ON v.id=k.version_id
-      JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=v.acquisition_id
-      JOIN lifecycle_transfers t ON t.id=d.transfer_id
-      WHERE k.id=${id.parse(versionId)} AND t.registration_id=${id.parse(sourceTorrentId)}`);
-    if (!origin) throw new Error("Movie source does not belong to the version acquisition");
-    this.beforeWrite();
-    const release = importedOffer === undefined ? origin.release : "offer:" + importedOffer;
-    const inventory = new InventoryStore(this.db);
-    if (release !== origin.release) inventory.pair(origin.attempt,origin.transfer,release);
-    inventory.source(origin.version,origin.attempt,origin.transfer,release);
-  }
-
-  currentMovieNuke(targetId: number): { versionId: number; acquisitionId: number; evidence: ReleaseHealthEvidence } | null {
-    const { movies } = publicationSql();
-    const target = typedGet(this.db, sql<{
-      active_version_id: number | null; acquisition_id: number | null;
-    }>`SELECT t.active_version_id,h.acquisition_id FROM ${sql.raw(movies)} t
-      JOIN ${sql.raw(versionHistory("movie"))} h ON h.version_id=t.active_version_id WHERE t.id=${id.parse(targetId)}`);
-    if (!target?.active_version_id) return null;
-    const sources = this.versionSources(target.active_version_id);
-    if (sources.length !== 1) return null;
-    const evidence = this.evidence(sources[0].id);
-    return evidence && target.acquisition_id ? { versionId: target.active_version_id, acquisitionId: target.acquisition_id, evidence } : null;
-  }
-
   assertEligible(key: string, infoHash: string) {
     assertEligible(this.db,key,infoHash);
   }
@@ -133,13 +74,6 @@ export class ReleaseHealthRepo {
 
   isLibraryFileBlocked(id:string) {
     return blockedFile(this.db,id);
-  }
-
-  isMovieVersionBlocked(versionId: number): boolean {
-    const sources = this.versionSources(versionId);
-    if (sources.length) return sources.some(source => this.evidence(source.id) ||
-      this.isOfferBlocked({ key: source.offerKey, infoHash: source.nativeId }));
-    return blockedOrigin(this.db, { versionId: "movie:" + versionId });
   }
 
   activeMovieTargets(torrentId: number) {
@@ -218,20 +152,4 @@ export function reportConfirmedReleaseNuke(repo: NukeReportStore, raw: Confirmed
     repo.setJsonState(reportKey(command.reportId), receipt);
     return { ...receipt, idempotent: false };
   });
-}
-
-
-/** Publication gate: normal upgrades remain normal; equal-tier replacement needs current nuke evidence. */
-export function canReplaceConfirmedNuke(db: Database, targetId: number, versionId: number): boolean {
-  const health = new ReleaseHealthRepo(db);
-  if (health.isMovieVersionBlocked(versionId))
-    throw new Error("A confirmed nuked release cannot be published");
-  const current = health.currentMovieNuke(targetId);
-  if (!current || current.versionId === versionId) return false;
-  const target = typedGet(db, sql<{ policy_json: string }>`SELECT policy_json FROM ${sql.raw(publicationSql().moviePolicies)} WHERE id=${targetId}`)!;
-  const query = (id: number) => typedGet(db, sql<{ facts_json: string }>`SELECT facts_json FROM ${sql.raw(videoVersionKeys(db,"movie"))} WHERE id=${id}`);
-  const facts = (id: number) => videoFactsSchema.parse(JSON.parse(query(id)!.facts_json));
-  if (!accepts(videoProfile(JSON.parse(target.policy_json)), videoTerms(facts(current.versionId)), videoTerms(facts(versionId)), true))
-    throw new Error("Replacement does not satisfy the active profile or would regress quality");
-  return true;
 }

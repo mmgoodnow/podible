@@ -1,3 +1,5 @@
+import { registerVideo, observeVideo, storeVideo, stageVideo, publishVideo, sealVideoSource } from "../fixtures/video-state";
+import { operationRow } from "../fixtures/operation-row";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { forCrossSeedPlan, forMovieAdmission, forStateWrite } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -47,10 +49,10 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   const ref = { clientId, nativeId: plan.infoHash }, location = { rootId: "tv", relativePath: "pack" };
   if (options.sealed !== false) await sealCanonicalDownload(contentRoot, sourceRoot, { id: clientId, sealDownload: async () => {} } as unknown as TorrentClient, ref);
   for (let i = 0; i < (options.oldTorrents ?? 0); i++)
-    repo.tv.bindDownload(acquisition.id, { clientId, nativeId: i.toString(16).padStart(40, "0") },
+    registerVideo(repo.tv, acquisition.id, { clientId, nativeId: i.toString(16).padStart(40, "0") },
       { rootId: "tv", relativePath: `older-${i}` }, `older-${i}`);
-  const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, "primary-offer");
-  repo.tv.observeDownload(torrentId, { ref, location, state: "inactive", complete: true, bytesDone: data.length,
+  const torrentId = registerVideo(repo.tv, acquisition.id, ref, location, "primary-offer");
+  observeVideo(repo.tv, torrentId, { ref, location, state: "inactive", complete: true, bytesDone: data.length,
     sizeBytes: data.length, message: null, downloadBytesPerSecond: 0, observedAt: new Date().toISOString() });
   const source = { ref, location, offerKey: "primary-offer", title: "Complete Pack", provider: "Original tracker",
     manifest: { infoHash: plan.infoHash, name: "Pack", size: data.length, files: await Promise.all(plan.files.map(async file => {
@@ -60,9 +62,10 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   async function publish() {
     const file = plan.files[0]!;
     const stored = await finalizeCanonicalDownloadFile(contentRoot, sourceRoot, path.join(sourceRoot, file.path), file.size);
-    const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true, source }, [{ ...stored!, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
-    repo.tv.stagePublication(requested.targetId, version, 0);
-    repo.tv.promotePublication(requested.targetId, version, 0, {
+    const version = storeVideo(repo.tv, acquisition.id, { identityVerified: true, source }, [{ ...stored!, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
+    sealVideoSource(db, "tv:" + version, torrentId, source.offerKey);
+    stageVideo(repo.tv, requested.targetId, version, 0);
+    publishVideo(repo.tv, requested.targetId, version, 0, {
       verified: ["tv:" + requested.targetId + ":" + requested.episodeIds[0]]
     });
   }
@@ -71,7 +74,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
     using journal = new Database(path.join(root,"execution.sqlite"));
     journal.exec("CREATE TABLE workflow_runs(id TEXT,workflow TEXT,input TEXT); CREATE TABLE workflow_steps(run_id TEXT,name TEXT,status TEXT,output TEXT)");
     const jobId = repo.jobs.acquisitionReceipt("tv:" + acquisition.id);
-    const run = repo.jobs.getJobExecution(jobId)!.run_id;
+    const run = operationRow(repo.db, jobId)!.id;
     journal.query("INSERT INTO workflow_runs VALUES(?,?,?)").run(run, "media-tv_acquire-v1", JSON.stringify({jobId}));
     journal.query("INSERT INTO workflow_steps VALUES(?,?,'completed',?)").run(run,"tv:attempt:999:source-evidence",JSON.stringify(source));
   }
@@ -162,19 +165,19 @@ test("published movie WEB quality is not parsed as a torrent file proof", async 
     for (const [i, file] of plan.files.entries()) await fs.writeFile(path.join(sourceRoot, file.path), ["AAAA", "BBBBB", "CCCCCC"][i]!);
     const ref = { clientId: plan.clientId, nativeId: plan.infoHash };
     const location = { rootId: "movies", relativePath: "movie" };
-    const torrentId = f.repo.movies.bindDownload(acquisition.id, ref, location, "movie-offer");
-    f.repo.movies.observeDownload(torrentId, { ref, location, complete: true, state: "seeding",
+    const torrentId = registerVideo(f.repo.movies, acquisition.id, ref, location, "movie-offer");
+    observeVideo(f.repo.movies, torrentId, { ref, location, complete: true, state: "seeding",
       bytesDone: 15, sizeBytes: 15, message: null, downloadBytesPerSecond: 0, observedAt: new Date().toISOString() });
     await sealCanonicalDownload(f.contentRoot, sourceRoot, { id: ref.clientId, sealDownload: async () => {} } as unknown as TorrentClient, ref);
     const first = plan.files[0]!;
     const finalized = (await finalizeCanonicalDownloadFile(f.contentRoot, sourceRoot, path.join(sourceRoot, first.path), first.size))!;
-    const version = f.repo.movies.recordVersion(acquisition.id, { ...fixtureFacts(), source: "web" }, [{ ...finalized, probe: {} }]);
+    const version = storeVideo(f.repo.movies, acquisition.id, { ...fixtureFacts(), source: "web" }, [{ ...finalized, probe: {} }]);
 
     const root = await captureReuseRoot({ rootPath: f.contentRoot, markerName: ".podible-content.json" });
     const inventory = () => completedCanonicalReuseSources({ repo: f.repo, scope, root,
       downloadRoot:f.downloadRoot, sizes:plan.files.map(file => file.size) });
     expect(await inventory()).toEqual([]); // Quality and an attachment do not prove the version's source.
-    f.repo.releaseHealth.bindMovieVersionSource(version, torrentId, "movie-offer");
+    sealVideoSource(f.repo.db, "movie:" + version, torrentId, "movie-offer");
     const sources = await inventory();
     expect(sources.map(file => file.size)).toEqual([first.size]); // No evidence for the other members.
   } finally { await f.close(); }
@@ -219,7 +222,7 @@ test("foreign ownership, other targets, changed client identities and escaped ro
     f.db.query(`UPDATE lifecycle_transfers SET location_json=? WHERE registration_id=?`)
       .run(JSON.stringify({ rootId: "tv", relativePath: "../foreign" }), f.torrentId);
     await expect(f.inventory()).rejects.toThrow("escaped");
-    expect(f.repo.crossSeed.sourceDownloads({ media: "tv", targetId: f.scope.targetId + 1 })).toEqual([]);
+    expect([...f.repo.crossSeed.sourceDownloadPages({ media: "tv", targetId: f.scope.targetId + 1 })].flat()).toEqual([]);
   } finally { await f.close(); }
 });
 

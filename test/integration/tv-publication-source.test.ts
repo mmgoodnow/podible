@@ -1,3 +1,4 @@
+import { sealVideoSource, registerVideo, storeVideo, finishVideo } from "../fixtures/video-state";
 import { forStateWrite } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -44,9 +45,9 @@ async function fixture() {
     const offerKey = `offer:${ref.nativeId}`;
     const location = { rootId: "tv" as const, relativePath: path.basename(sourceRoot) };
     // This attempt is never the recorded source, even when it is the only binding.
-    repo.tv.bindDownload(acquisition.key!, { clientId, nativeId: createHash("sha1").update(`${sourceRoot}-sibling`).digest("hex") },
+    registerVideo(repo.tv, acquisition.key!, { clientId, nativeId: createHash("sha1").update(`${sourceRoot}-sibling`).digest("hex") },
       { ...location, relativePath: `${location.relativePath}-sibling` }, "sibling-offer");
-    const torrentId = options.fault === "unbound" ? null : repo.tv.bindDownload(acquisition.key!, ref, location, offerKey);
+    const torrentId = options.fault === "unbound" ? null : registerVideo(repo.tv, acquisition.key!, ref, location, offerKey);
     const files = [], manifestFiles: TvSource["manifest"]["files"] = [];
     for (const [index, episodeIds] of coverage.entries()) {
       const name = `episode-${index + 1}.mkv`, sourcePath = path.join(sourceRoot, name);
@@ -62,9 +63,10 @@ async function fixture() {
       offerKey, title: "Fixture", provider: "fixture", manifest: { infoHash: ref.nativeId, name: "Fixture",
         size: manifestFiles.reduce((sum, file) => sum + file.size, 0), files: manifestFiles } };
     const plan = { files: coverage.map((episodeIds, index) => ({ fileIndex: options.fault === "wrong-index" ? 99 : index, episodeIds })) };
-    const versionId = repo.tv.recordVersion(acquisition.key!, { identityVerified: true, plan,
+    const versionId = storeVideo(repo.tv, acquisition.key!, { identityVerified: true, plan,
       ...(options.fault === "legacy" ? {} : { source }) }, files);
-    repo.tv.finishAcquisition(acquisition.key!);
+    if (torrentId && options.fault !== "legacy") sealVideoSource(repo.db, "tv:" + versionId, torrentId);
+    finishVideo(repo.tv, acquisition.key!);
     return { versionId, acquisitionId: acquisition.key!, torrentId, source, files };
   }
 

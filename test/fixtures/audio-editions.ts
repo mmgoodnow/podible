@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import { setSystemTime } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -63,7 +64,7 @@ export async function fixture(options: { badImport?: string; copies?: string[]; 
   const anonymous = appRouter.createCaller(rpcContext(repo, undefined, { bookTorrentClient: torrentClient }));
   const hash = (id:string) => parts[id]!.release.infoHash;
   const file = (id:string) => torrentClient.records.get(hash(id))!.files[0]!.path;
-  const op = (jobId:number) => repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
+  const op = (jobId:number) => repo.operations.get(operationRow(repo.db, jobId)!.id)!;
   const source = (jobId:number) => op(jobId).id.slice("acquisition:".length);
   const state = (jobId:number) => restore(source(jobId),journal(db,source(jobId)).read()).state;
   const inspected = (jobId:number,id:string) => state(jobId).inspections.some(i=>i.transfer==="torrent:"+torrentClient.id+":"+hash(id));

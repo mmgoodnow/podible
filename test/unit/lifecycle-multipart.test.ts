@@ -42,9 +42,9 @@ function fixture(through = 1, tracks = ["track"]) {
 test("a checkpoint cannot combine an attached release with another transfer from the same search", () => {
   using db = fixture();
   const jobs = testStores(db).itemJobs;
-  const crossed = {...parts[0]!, transfer:parts[1]!.transfer};
-  expect(() => jobs.assertSelection(acquisitionId,crossed)).toThrow("Mismatched selection checkpoint");
-  expect(() => jobs.assertPartPrefix(acquisitionId,[crossed],0)).toThrow("Mismatched selection checkpoint");
+  expect(() => jobs.store.stage({...stage, sources:undefined, transferId:parts[1]!.transfer.id}))
+    .toThrow("Unrelated staged source");
+  expect(jobs.store.item("track").staged).toBeNull();
 });
 
 test("restart never restores missing source pairs from event history", () => {
@@ -55,26 +55,22 @@ test("restart never restores missing source pairs from event history", () => {
   const witness = JSON.stringify([acquisitionId,first.transfer.id,first.release.id]);
   db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES('track','source-pair',?,'then')",[witness]);
   initializeApplication(db);
-  jobs.assertSelection(acquisitionId,first);
-  expect(() => jobs.assertSelection(acquisitionId,parts[1]!)).toThrow("Mismatched selection checkpoint");
+  expect(() => jobs.store.stage(stage)).toThrow("Unrelated staged source");
   expect(db.query("SELECT transfer_id,release_id FROM lifecycle_source_pairs").values())
     .toEqual([[first.transfer.id,first.release.id]]);
   db.exec("DELETE FROM lifecycle_source_pairs");
   initializeApplication(db);
-  expect(() => jobs.assertSelection(acquisitionId,first)).toThrow("Mismatched selection checkpoint");
+  expect(db.query("SELECT * FROM lifecycle_source_pairs").all()).toEqual([]);
   expect(jobs.store.history("track").filter(event => event.event === "source-pair")).toHaveLength(1);
 });
 
-test("pending registration authenticates exactly the attached prefix without another decision", () => {
+test("staging requires every attached part without another decision", () => {
   using db = fixture(0);
   const jobs = testStores(db).itemJobs;
-  jobs.assertPartPrefix(acquisitionId,parts,0);
-  for (const through of [-1,1,2,0.5])
-    expect(() => jobs.assertPartPrefix(acquisitionId,parts,through)).toThrow("Mismatched selection checkpoint");
   expect(() => jobs.store.stage(stage)).toThrow();
   jobs.store.attach({acquisitionId,...parts[1]!});
-  expect(() => jobs.assertPartPrefix(acquisitionId,parts,0)).toThrow("Mismatched selection checkpoint");
-  jobs.assertPartPrefix(acquisitionId,parts,1);
+  jobs.store.stage(stage);
+  expect(jobs.store.item("track").staged).toBeTruthy();
   expect(db.query("SELECT 1 FROM lifecycle_events WHERE event GLOB 'candidate-*'").all()).toEqual([]);
 });
 

@@ -9,6 +9,14 @@ export const audioReleases = [
 ].map((title, i) => ({ title, mediaType: "audio" as const, provider: "Fixture Indexer", guid: String(i), infoHash: null,
   seeders: 10, leechers: 1, sizeBytes: null, raw: {}, url: "https://provider.invalid/torrent" }));
 
+// Old inbox pages can still reference dispatch receipts from before engine decisions.
+export function archivedFeedReview({db}: TestStores, release: number, kind: string,
+  target: number, revision: string, receipt: number, note: string) {
+  db.run(`INSERT INTO release_considerations
+    (release_id,target_kind,target_id,target_revision,job_id,source_job_id,decision_note,created_at)
+    VALUES(?,?,?,?,?,?,?,?)`,[release,kind,target,revision,receipt,receipt,note,new Date().toISOString()]);
+}
+
 export function seedReceipt(book: number, releaseId: number) {
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), releaseId, scope: { media: "audio", targetId: book } });
   return { command, commandHash: crossSeedCommandHash(command), jobId: 1, createdAt: stamp };

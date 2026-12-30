@@ -1,3 +1,4 @@
+import { operationRow } from "../operation-row";
 import type { Database } from "bun:sqlite";
 import { appendFileSync, writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
@@ -29,7 +30,7 @@ export function initParts(db: Database) {
 // One owner per run. Siblings persist independently; the parent must drain
 // every in-flight write before surrendering its lease on failure.
 export function parts(db: Database, repo: TestStores, jobId: number, guard: () => void) {
-  const id = repo.jobs.getJobExecution(jobId)!.run_id;
+  const id = operationRow(repo.db, jobId)!.id;
   return {
     async map<T, U>(
       kind: "probe" | "adopt" | "boundary",

@@ -1,6 +1,7 @@
+import { bindSampleReads } from "../../src/runtime/rpc/streams";
+import { registerVideo } from "../fixtures/video-state";
 import {
   forBookDownloadClient, forMovieAdmission, forReadBookTransfers,
-  forTransferReads,
 } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
@@ -56,7 +57,7 @@ test("one book writer reports distinct registrations and drops a sample if any p
       sizeBytes:10*(position+1),downloadBytesPerSecond:1});
   }
   expect(repo.jobs.readBookActivity(bookId)).toMatchObject({activeDownload:true,activeAcquisition:true});
-  const sample = () => readTransfer(forTransferReads(repo),{media:"book",id:bookId},null,client);
+  const sample = () => readTransfer(bindSampleReads(repo.db, repo.jobs),{media:"book",id:bookId},null,client);
   expect(await sample()).toEqual({bytesDone:15,sizeBytes:60,bytesPerSecond:3,etaSeconds:25});
   const book = repo.catalog.getBook(bookId)!;
   const progress = await enrichLibraryBookProgress(book, id => readBookTransfers(forReadBookTransfers(repo), id, () => bookDownloadClient(forBookDownloadClient(repo), client)));
@@ -100,8 +101,8 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
     const clientId = "transmission:11111111-1111-4111-8111-111111111111", hash = "a".repeat(40);
     const directory = join(root, "downloads", "actual");
     await mkdir(directory, { recursive: true });
-    repo.movies.bindDownload(batch.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: "actual" }, "selected");
-    repo.movies.bindDownload(batch.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "movies", relativePath: "old" }, "old");
+    registerVideo(repo.movies, batch.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: "actual" }, "selected");
+    registerVideo(repo.movies, batch.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "movies", relativePath: "old" }, "old");
     repo.movies.decision(batch.id, { selection: { offerKey: "selected" } });
     repo.movies.event(request.targetId, batch.id, "fixture:download", "downloading", "Fixture");
     const scope = { media: "movie" as const, id: request.requestId };
@@ -121,7 +122,7 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
     }
     expect(calls).toBe(0);
     const alive = () => !!repo.identity.getSessionByTokenHash(hashSessionToken("transfer-owner"));
-    const reads = forTransferReads(repo);
+    const reads = bindSampleReads(repo.db, repo.jobs);
     const stream = transferSamples(reads, scope, alive, abort.signal, reader);
     const second = transferSamples(reads, scope, alive, abort.signal, reader);
     const zero = { sample: { bytesDone: 0, sizeBytes: 100, bytesPerSecond: 0, etaSeconds: null } };
@@ -133,7 +134,7 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
     expect(next[0].value).toEqual({ sample: { bytesDone: 62, sizeBytes: 100, bytesPerSecond: 2, etaSeconds: 19 } });
     expect(calls).toBe(2);
     expect(repo.operations.cancel("acquisition:movie:" + batch.id)).toBe(true);
-    expect(await readTransfer(forTransferReads(repo), scope, reader)).toBeNull();
+    expect(await readTransfer(bindSampleReads(repo.db, repo.jobs), scope, reader)).toBeNull();
     expect(calls).toBe(2);
     repo.jobs.transaction(() => { db.query("DELETE FROM sessions WHERE token_hash=?").run(hashSessionToken("transfer-owner")); });
     expect((await second.next()).done).toBe(true);

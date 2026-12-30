@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, requestFixtureSeasons, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -25,9 +26,9 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
     }, policy);
     const acquisition = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial").acquisition;
     const id = randomUUID();
-    const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {} }]);
+    const version = storeVideo(repo.movies, acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {} }]);
     publishFixtureMovie(repo.movies, requested.targetId, version, 0);
-    repo.movies.finishAcquisition(acquisition.id);
+    finishVideo(repo.movies, acquisition.id);
     const key = `published:${requested.targetId}:${version}`;
     repo.movies.event(requested.targetId, null, key, "available", "Verified in Plex and ready to watch");
     db.query("UPDATE movie_events SET created_at=? WHERE event_key=?").run(new Date(Date.now() - index * 86_400_000).toISOString(), key);
@@ -39,21 +40,21 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
   for (const [index, title] of tvTitles.entries()) {
     const entry = fixtureTvEntry();
     entry.episodes = entry.episodes.map(ep => ({ ...ep, key: ep.key.replace("700", String(800 + index)), airDate: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10) }));
-    const requested = repo.tv.requestSeasons(index === 0 ? reader.id : admin.id, {
+    const requested = requestFixtureSeasons(repo.tv, index === 0 ? reader.id : admin.id, {
       ...entry, key: `tvdb:${800 + index}`, tvdbId: 800 + index, tmdbId: 800 + index, title,
       posterUrl: `${art}${index + 7}.svg`,
     }, policy, [1]);
     const acquisition = repo.jobs.admit({ kind: "tv", requestId: requested.requestId, reason: "initial" }).primary!.acquisition;
     const id = randomUUID();
-    const version = repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
-    repo.tv.stagePublication(requested.targetId, version, 0);
-    repo.tv.promotePublication(requested.targetId, version, 0, {verified:["tv:"+requested.targetId+":"+requested.episodeIds[0]!]});
-    repo.tv.clearPublication(requested.targetId, version);
-    repo.tv.finishAcquisition(acquisition.key!);
+    const version = storeVideo(repo.tv, acquisition.key!, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
+    stageVideo(repo.tv, requested.targetId, version, 0);
+    publishVideo(repo.tv, requested.targetId, version, 0, {verified:["tv:"+requested.targetId+":"+requested.episodeIds[0]!]});
+    clearVideo(repo.tv, requested.targetId, version);
+    finishVideo(repo.tv, acquisition.key!);
     repo.tv.event(requested.targetId, null, `tv-published:${requested.targetId}:${version}`, "available", "Episode identity and file paths verified in Plex");
   }
-  repo.tv.requestSeasons(reader.id, { ...fixtureTvEntry(), key: "tvdb:900", tvdbId: 900, tmdbId: 900, title: "The Next Chapter" }, policy, [2]);
-  repo.tv.requestSeasons(admin.id, { ...fixtureTvEntry(), key: "tvdb:901", tvdbId: 901, tmdbId: 901, title: "Private unreleased TV" }, policy, [2]);
+  requestFixtureSeasons(repo.tv, reader.id, { ...fixtureTvEntry(), key: "tvdb:900", tvdbId: 900, tmdbId: 900, title: "The Next Chapter" }, policy, [2]);
+  requestFixtureSeasons(repo.tv, admin.id, { ...fixtureTvEntry(), key: "tvdb:901", tvdbId: 901, tmdbId: 901, title: "Private unreleased TV" }, policy, [2]);
   const handler = createPodibleFetchHandler(repo.db, Date.now());
   const fixture = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
   const origin = fixture.url.origin;
@@ -191,7 +192,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
         if (media === "movies") repo.movies.request(reader.id, {
           ...fixtureMovie, tmdbId: 610 + index, title: `Waiting movie ${index}`, posterUrl: `${art}6.svg`,
         }, policy);
-        else repo.tv.requestSeasons(reader.id, {
+        else requestFixtureSeasons(repo.tv, reader.id, {
           ...fixtureTvEntry(), key: `tvdb:${910 + index}`, tvdbId: 910 + index, tmdbId: 910 + index, title: `Waiting TV ${index}`,
         }, policy, [2]);
       };

@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { expect, expectTypeOf, test } from "bun:test";
 import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -202,7 +203,7 @@ test("withdrawal keeps shared demand and revokes a stale worker lease with the l
   const second=items.request(2,album.family,work);
   const id="acquisition:"+first.acquisitionId;
   const ops=operations(db);
-  const claim=ops.claimIndependent(acquisitionWork,id)!;
+  const claim=claimOperation(ops, acquisitionWork.kind, { ...acquisitionWork, id: id })!;
   expect(claim).toBeDefined();
   items.change(first.requestId,1,"withdraw");
   expect(ops.get(id)?.status).toBe("running");

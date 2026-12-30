@@ -1,10 +1,10 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { previous } from "../fixtures/operation-upgrade";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { openLibraryStore } from "../../src/runtime/persistence/operations";
 import { retentionClaims } from "../../src/db/lifecycle/retention-claims";
-import { publisherExecution } from "../../src/db/lifecycle/publications";
 import { BookRemovalInventory } from "../../src/db/lifecycle/evictions";
 
 function queued(db: Database, id: number, kind = "tv_sync", status = "ready", stage = "sync") {
@@ -31,13 +31,13 @@ test("operation upgrade keeps receipts, retry checkpoints and scheduled work acr
     payload_json:'{"manifestationId":12}'});
   expect(db.query("SELECT status,due_ms,lease FROM operations WHERE receipt=2").get())
     .toEqual({status:"running",due_ms:123456,lease:"hold"});
-  const first = store.getJobExecution(1);
+  const first = operationRow(db, 1);
   expect(store.retry(1).status).toBe("queued");
   expect(db.query("SELECT stage,state_json,wake_seq FROM operations WHERE receipt=1").get())
     .toEqual({stage:"transcribe",state_json:'{"page":5}',wake_seq:3});
   initializeApplication(db);
   const next = openLibraryStore(db);
-  expect(next.getJobExecution(1)).toEqual(first);
+  expect(operationRow(db, 1)).toEqual(first);
   expect(next.schedule({type:"chapter_analysis",idempotencyKey:"analysis:12"}).id).toBe(1);
   expect(next.schedule({type:"tv_sync"}).id).toBeGreaterThan(next.acquisitionReceipt("abc"));
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -59,7 +59,7 @@ test("startup retires only unfinished comparisons, preserving history and reques
     "cancelled","cancelled","cancelled","failed","succeeded","queued",
   ]);
   expect(() => store.retry(4)).toThrow("Historical");
-  expect(store.pendingJobs().map(job=>job.id)).toEqual([6]);
+  expect(store.listActivityJobs().filter(job => job.status === "queued" || job.status === "running").map(job=>job.id)).toEqual([6]);
 });
 
 for (const [name,invalid] of Object.entries({
@@ -86,7 +86,7 @@ for (const [name,invalid] of Object.entries({
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({foreign_keys:1});
 });
 
-test("retention and publication ownership stay conservative across service and direct operation states", () => {
+test("retention follows cancellation and retry of the library writer", () => {
   using db = openDatabase(":memory:");
   const repo = openLibraryStore(db);
   const inventory = new BookRemovalInventory(db);
@@ -98,14 +98,6 @@ test("retention and publication ownership stay conservative across service and d
   expect(claims().libraryWriter).toBe(false);
   expect(repo.retry(sync.id).status).toBe("queued");
   expect(claims().libraryWriter).toBe(true);
-  expect(publisherExecution(db,"movie",9)).toBeNull();
-  db.exec(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
-    VALUES('acquisition:movie:9','acquisition','run','{"acquisitionId":"movie:9"}','waiting',100,1)`);
-  expect(publisherExecution(db,"movie",9)).toBe(1);
-  db.exec("UPDATE operations SET status='done' WHERE kind='acquisition'");
-  expect(publisherExecution(db,"movie",9)).toBe(0);
-  db.exec(`UPDATE operations SET input_json='{"acquisitionId":"movie:99"}' WHERE kind='acquisition'`);
-  expect(publisherExecution(db,"movie",9)).toBeNull();
 });
 
 test("retention sees a live acquisition past a historical receipt and the attempt's finish time", () => {

@@ -3,7 +3,7 @@ import type { ReleaseHealthRepo } from "./release-health";
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { InventoryStore, provenConsumers } from "@podible/lifecycle/store";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -155,51 +155,6 @@ export class BookTorrentsRepo {
       throw new Error("Release does not match its book torrent intent");
 
     bindTransfer(this.db, "book", releaseId, binding.registrationId);
-    }).immediate();
-  }
-
-  reclaimOrphan(
-    expected: BookTorrentBinding,
-    bookId: number,
-  ): BookTorrentBinding {
-    return this.db.transaction(() => {
-      this.beforeWrite();
-      const binding = this.get(expected.info_hash);
-
-      if (binding) assertTorrentUseWritable(this.db, { clientId: binding.client_id, infoHash: binding.info_hash });
-      if (
-        !binding ||
-        binding.registrationId !== expected.registrationId ||
-        binding.transferId !== expected.transferId ||
-        binding.client_id !== expected.client_id ||
-        binding.root_path !== expected.root_path ||
-        binding.root_token !== expected.root_token ||
-        binding.book_id !== expected.book_id ||
-        binding.releaseIds.length !== 0 ||
-        (!provenConsumers(this.db,binding.client_id,binding.info_hash))
-      )
-        throw new Error(
-          "Orphan book torrent ownership changed during reclamation",
-        );
-      if (
-        typedGet(
-          this.db,
-          dbSql
-            .selectFrom("books")
-            .select("id")
-            .where("id", "=", binding.book_id),
-        )
-      )
-        throw new Error("Cannot reclaim a torrent from an existing book");
-      if (
-        !typedGet(
-          this.db,
-          dbSql.selectFrom("books").select("id").where("id", "=", bookId),
-        )
-      )
-        throw new Error("Cannot reclaim a torrent for a missing book");
-      new InventoryStore(this.db).claimCustody(binding.transferId, "book:" + bookId, "book:" + binding.book_id);
-      return this.get(binding.info_hash)!;
     }).immediate();
   }
 

@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import type { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
@@ -7,7 +8,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 // stay queued for assertions; this fixture owns no download providers.
 export async function dispatchSync(db: Database, host: Parameters<typeof operationDispatcher>[0], jobId: number) {
   const jobs = openLibraryStore(db);
-  const run = jobs.getJobExecution(jobId)!.run_id;
+  const run = operationRow(db, jobId)!.id;
   const held = db.query<{ id: string; due_ms: number }, [string]>(
     "SELECT id, due_ms FROM operations WHERE status='ready' AND id<>?",
   ).all(run);

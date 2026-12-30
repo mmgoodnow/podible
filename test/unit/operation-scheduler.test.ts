@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -123,9 +124,9 @@ test("asking the store for an exact id still counts the other connection's live 
   a.enqueue("left", 0);
   a.enqueue("right", 0);
   const limits = { leaseMs: 10, concurrency: 1 };
-  const first = a.ops.claim("amber", { ...limits, id: "left" })!;
-  expect(b.ops.claim("amber", { ...limits, id: "right" })).toBeNull();
+  const first = claimOperation(a.ops, "amber", { ...limits, id: "left" })!;
+  expect(claimOperation(b.ops, "amber", { ...limits, id: "right" })).toBeNull();
   now = 10;
-  expect(b.ops.claim("amber", { ...limits, id: "right" })?.id).toBe("right");
+  expect(claimOperation(b.ops, "amber", { ...limits, id: "right" })?.id).toBe("right");
   expect(a.ops.renew(first, 10)).toBe(false);
 });

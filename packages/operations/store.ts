@@ -66,7 +66,6 @@ export interface OperationRows {
   get(id: string): Operation | null;
   remove(id: string): void;
   insert(row: Pick<Operation, "id" | "kind" | "stage" | "input_json" | "due_ms" | "updated_ms"> & { status: "ready" }): void;
-  snapshot(now: number): readonly Pick<Operation, "id" | "kind" | "stage" | "input_json" | "status" | "due_ms">[];
   start(id: string, change: Pick<Claim, "lease" | "due_ms" | "updated_ms"> & { status: "running" }): void;
   update(where: Fence, change: Change): number;
   wake(id: string, now: number): number;
@@ -74,7 +73,6 @@ export interface OperationRows {
 
 export interface OperationPolicy {
   checkStage(id: string, kind: string, stage: string): void;
-  isIndependent(row: Pick<Operation, "kind">): boolean;
   encodeState(state: Json): string;
   manualRetryState?(row: Operation): Json | undefined;
   LostLease: new (message: string) => Error;
@@ -134,34 +132,6 @@ export class Operations {
     return { ...row, ...change };
   }
 
-  claimIndependent(work: IndependentWork, id?: string) {
-    return this.claim(work.kind, { ...work, id });
-  }
-
-  claim(kind: string, options: { leaseMs: number; concurrency: number; id?: string; accepts?: IndependentWork["accepts"] }): Claim | null {
-    const { id, concurrency, leaseMs } = options;
-    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1)
-      throw new Error("Invalid operation limits");
-    // Single-registration store clients use the same snapshot and selector.
-    // An exact-id request narrows contenders, never the live capacity count.
-    const { policy } = this;
-    const slot = this.scheduler(now => this.rows.snapshot(now).flatMap(row => {
-      if (row.kind !== kind || (row.due_ms <= now && id !== undefined && row.id !== id)) return [];
-      return [{
-        id: row.id, dueAt: row.due_ms, running: row.status === "running", lane: 0, priority: 0,
-        limits: [{ key: kind, max: concurrency }], resources: [], leaseMs,
-        get binding() {
-          if (options.accepts && (!policy.isIndependent(row) || !options.accepts(row)))
-            throw new Error("Invalid independent operation");
-          return row.id;
-        },
-      }];
-    }), new Set(), 1).claim();
-    if (!slot) return null;
-    slot.release();
-    return slot.claim;
-  }
-
   renew(claim: Claim, leaseMs: number) {
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error("Invalid lease");
     return this.rows.write(() => {
@@ -204,28 +174,6 @@ export class Operations {
       if (!current || current.lease !== claim.lease || current.due_ms <= this.clock())
         throw new this.policy.LostLease("Operation lease expired or revoked");
       return this.commit(current, apply(), claim.wake_seq, now => leaseFence(claim, now));
-    });
-  }
-
-  // A single client snapshot can advance several subscriptions. Never
-  // borrow a sibling's lease, consume its retry or mask a concurrent wake.
-  shareObservation(owner: Claim, observed: Operation, step: Extract<Transition,{to:"ready"|"waiting"}>) {
-    return this.rows.write(() => {
-      const leader = this.get(owner.id);
-      if (!leader || leader.status !== "running" || !owner.lease ||
-          leader.lease !== owner.lease || leader.due_ms <= this.clock())
-        throw new this.policy.LostLease("Observation lease expired or revoked");
-      const row = this.get(observed.id);
-      if (!row || row.id === owner.id || row.kind !== leader.kind || row.lease !== null ||
-          row.failures || (row.status !== "waiting" && (row.status !== "ready" || row.due_ms > this.clock())) ||
-          (Object.keys(row) as (keyof Operation)[]).some(key => row[key] !== observed[key])) return false;
-      if (step.to !== "ready" && step.to !== "waiting") throw new Error("Invalid observation transition");
-      const status = row.status;
-      this.commit(row,step,row.wake_seq,now => {
-        if (leader.due_ms <= now) throw new this.policy.LostLease("Observation lease expired");
-        return {id:row.id,statuses:[status]};
-      });
-      return true;
     });
   }
 

@@ -1,3 +1,4 @@
+import { InventoryStore } from "@podible/lifecycle/store";
 import { expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
@@ -12,10 +13,11 @@ test("a rejected assignment preserves only the original reservation and cannot r
   const transfer = {id:"opaque",clientId:"fixture",nativeId:"record"};
   const part = {transfer,release:{id:"selected",provider:"fixture",externalId:"disc"}};
   const location = {rootId:"items",relativePath:"transfer-record"};
-  repo.jobs.transaction(()=>jobs.reservePart(id,[part],0));
+  repo.jobs.transaction(()=>jobs.store.reserveSource({acquisitionId:id,...part}));
   const confirm = () => repo.jobs.transaction(()=>{
-    const registration = jobs.registerDownload(part,location);
-    jobs.confirmPart(id,part,0);
+    const registration = new InventoryStore(db).registerReservedTransfer(
+      transfer.id, transfer.clientId, transfer.nativeId, JSON.stringify(location), part.release.id);
+    jobs.store.attach({acquisitionId:id,...part});
     return registration;
   });
   db.exec(`CREATE TEMP TRIGGER refuse_pair BEFORE INSERT ON lifecycle_source_pairs
@@ -28,7 +30,7 @@ test("a rejected assignment preserves only the original reservation and cannot r
   db.exec("DROP TRIGGER refuse_pair");
   const registration = confirm();
   expect(confirm()).toBe(registration);
-  expect(()=>repo.jobs.transaction(()=>jobs.confirmPart(id,{transfer,release:{...part.release,id:"different"}},0)))
+  expect(()=>repo.jobs.transaction(()=>jobs.store.attach({acquisitionId:id,transfer,release:{...part.release,id:"different"}})))
     .toThrow("Transfer identity conflict");
   expect(()=>repo.transfers.reserve(transfer,location,"other",{ownership_tag:"different"})).toThrow("ownership");
   expect(repo.transfers.byId(registration)).toMatchObject({transfer_id:transfer.id,offer_key:part.release.id,ownership_tag:null});

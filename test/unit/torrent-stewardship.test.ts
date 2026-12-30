@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { hasRegisteredTransfers } from "../../src/runtime/persistence/queries";
 import { forTorrentStewardship } from "../fixtures/inputs";
 import { rpcContext } from "../fixtures/rpc";
@@ -352,7 +353,7 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
       await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Stewardship observation did not start"); await Bun.sleep(15);
     }
     expect(() => s.repo.jobs.cancel(job.id)).toThrow("reconcile");
-    s.db.query("UPDATE operations SET status='cancelled',lease=NULL WHERE id=?").run(s.repo.jobs.getJobExecution(job.id)!.run_id); await runtime.reconcile(); release();
+    s.db.query("UPDATE operations SET status='cancelled',lease=NULL WHERE id=?").run(operationRow(s.repo.db, job.id)!.id); await runtime.reconcile(); release();
     while (s.repo.jobs.getJob(job.id)?.status !== "cancelled") {
       await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Stewardship did not cancel"); await Bun.sleep(15);
     }

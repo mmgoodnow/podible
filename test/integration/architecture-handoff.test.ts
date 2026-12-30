@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { previous } from "../fixtures/operation-upgrade";
 import { initializeApplication } from "../../src/db";
@@ -34,12 +35,11 @@ test("the dispatcher reads detached history but only executes a fresh generation
   expect(repo.jobs.getJobStatus(1)).toBe("succeeded");
   expect(repo.jobs.getJob(2)).toMatchObject({ status: "failed", attempt_count: 7 });
   expect(repo.jobs.retry(2).status).toBe("queued");
-  expect(repo.jobs.jobExecutionGeneration(2)).toBe(1);
+  expect(operationRow(repo.db, 2)?.generation).toBe(1);
   expect(await tick()).toBe(true);
   expect(repo.jobs.getJobStatus(2)).toBe("succeeded");
   expect(db.query("SELECT status,generation FROM terminal_history WHERE job_id=2").get())
     .toEqual({ status: "failed", generation: 0 });
-  expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
   const fresh = testStores(db);
   expect(fresh.jobs.getJobStatus(2)).toBe("succeeded");
   db.exec("UPDATE terminal_history SET generation=99 WHERE job_id=1");

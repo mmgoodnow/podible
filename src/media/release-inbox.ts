@@ -87,28 +87,6 @@ export class ReleaseInboxRepo {
     private db: Database,
     private beforeWrite: () => void = () => {},
   ) {}
-  // One representative item supplies the catalog display for each candidate.
-  feedWorks(family: string) {
-    return typedAll(this.db, sql<{workId: string; itemId: string}>`
-      SELECT w.id workId, MIN(i.id) itemId FROM lifecycle_works w
-      JOIN lifecycle_items i ON i.work_id=w.id WHERE w.family=${family} GROUP BY w.id`);
-  }
-  retainItemOffer(family: string, clientId: string, provider: string, key: string, payload: string, now: string) {
-    return immediateTransaction(this.db, this.beforeWrite, () => {
-      const media = `items:${family}` as const;
-      const id = itemFeedId(family, clientId);
-      const feed = this.feed(id) ?? this.ensureFeed(id, family, media, now);
-      if (feed.media_type !== media || feed.provider !== family)
-        throw Error("Changed retained feed identity");
-      return this.retain(id, itemReleaseKey(provider, key), digest(payload), payload, now, false);
-    });
-  }
-  itemOffer(id:number,family:string) {
-    const row = typedGet(this.db, dbSql.selectFrom("release_inbox as i").innerJoin("indexer_feeds as f", "f.id", "i.feed_id")
-      .select(["i.payload_json", "i.content_key"]).where("i.id", "=", id).where("f.media_type", "=", "items:" + family));
-    if (!row || digest(row.payload_json)!==row.content_key) throw Error("Missing retained item offer");
-    return JSON.parse(row.payload_json) as unknown;
-  }
   ensureFeed(id: string, provider: string, media: FeedMedia, now: string) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       typedRun(this.db, dbSql.insertInto("indexer_feeds")
@@ -373,60 +351,6 @@ export class ReleaseInboxRepo {
         retry_at: failure.retryAt === null ? null : new Date(failure.retryAt).toISOString(),
         updated_at: now,
       }));
-    });
-  }
-  private consideration(releaseId: number, kind: string, targetId: number) {
-    return dbSql.selectFrom("release_considerations").select("job_id")
-      .where("release_id", "=", releaseId)
-      .where("target_kind", "=", kind)
-      .where("target_id", "=", targetId);
-  }
-  considered(releaseId: number, kind: string, targetId: number, revision: string) {
-    return typedGet(this.db, this.consideration(releaseId, kind, targetId).where("target_revision", "=", revision));
-  }
-  consideredForDispatch(releaseId: number, kind: string, targetId: number, sourceJobId: number) {
-    return typedGet(this.db, this.consideration(releaseId, kind, targetId).where("source_job_id", "=", sourceJobId));
-  }
-  /** Read retained matching evidence, independent of the acquisition's later outcome. */
-  consideredEntries(kind: string, targetId: number, limit = 1000) {
-    if (!Number.isSafeInteger(targetId) || targetId <= 0 ||
-        !Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
-      throw new Error("Invalid considered inbox lookup");
-    return typedAll(
-      this.db,
-      dbSql.selectFrom("release_inbox")
-        .innerJoin("release_considerations", "release_considerations.release_id", "release_inbox.id")
-        .selectAll("release_inbox")
-        .distinct()
-        .where("release_considerations.target_kind", "=", kind)
-        .where("release_considerations.target_id", "=", targetId)
-        .orderBy("release_inbox.id", "desc")
-        .limit(limit),
-    ).map(decode);
-  }
-  consider(
-    releaseId: number,
-    kind: string,
-    targetId: number,
-    revision: string,
-    jobId: number,
-    note: string,
-    sourceJobId = jobId,
-  ) {
-    immediateTransaction(this.db, this.beforeWrite, () => {
-      typedRun(
-        this.db,
-        dbSql.insertInto("release_considerations").values({
-          release_id: releaseId,
-          target_kind: kind,
-          target_id: targetId,
-          target_revision: revision,
-          job_id: jobId,
-          source_job_id: sourceJobId,
-          decision_note: note,
-          created_at: new Date().toISOString(),
-        }),
-      );
     });
   }
 }

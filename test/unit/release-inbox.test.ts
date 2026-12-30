@@ -166,60 +166,16 @@ test("feed failures preserve the successful boundary and gap; empty success clea
   }
 });
 
-test("considerations are revision-scoped, transactional, and respect execution fencing", () => {
+test("inbox writes roll back with the cursor and respect execution fencing", () => {
   const { db, repo } = setup();
   try {
     const inbox = repo.releaseInbox;
     inbox.ensureFeed("one", "Fixture", "movie", now);
     const [id] = inbox.ingest("one", [release], now);
-    const job = repo.jobs.schedule({
-      type: "movie_feed_match",
-      payload: { releaseIds: [id] },
-    });
-    inbox.consider(id!, "movie", 7, "policy:0", job.id, "Correct movie");
-    expect(inbox.considered(id!, "movie", 7, "policy:0")).toEqual({
-      job_id: job.id,
-    });
-    expect(inbox.consideredForDispatch(id!, "movie", 7, job.id)).toEqual({
-      job_id: job.id,
-    });
-    expect(inbox.considered(id!, "movie", 7, "policy:1")).toBeNull();
-    expect(() =>
-      inbox.consider(id!, "movie", 7, "policy:0", job.id, "duplicate"),
-    ).toThrow();
-    expect(() =>
-      inbox.consider(
-        id!,
-        "movie",
-        7,
-        "policy:1",
-        job.id,
-        "same causal dispatch",
-      ),
-    ).toThrow();
-    const nextSource = repo.jobs.schedule({
-      type: "movie_feed_match",
-      payload: { releaseIds: [id] },
-    });
-    expect(() =>
-      repo.jobs.transaction(() => {
-        inbox.consider(
-          id!,
-          "movie",
-          7,
-          "policy:1",
-          job.id,
-          "rolled back",
-          nextSource.id,
-        );
-        inbox.succeed("one", "uncommitted-head", null, now);
-        throw new Error("abort dispatch");
-      }),
-    ).toThrow("abort dispatch");
-    expect(inbox.considered(id!, "movie", 7, "policy:1")).toBeNull();
-    expect(
-      inbox.consideredForDispatch(id!, "movie", 7, nextSource.id),
-    ).toBeNull();
+    expect(() => repo.jobs.transaction(() => {
+      inbox.succeed("one", "uncommitted-head", null, now);
+      throw new Error("abort dispatch");
+    })).toThrow("abort dispatch");
     expect(inbox.feed("one")!.head_key).toBeNull();
     const fenced = storesForJobs(repo.db, repo.jobs.guarded(() => {
       throw new Error("stale execution");

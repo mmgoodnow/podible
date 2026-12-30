@@ -35,7 +35,7 @@ test("failed releases project shared progress and preserve the offer key", () =>
   releases.setStatus(created.id, "failed", "unavailable");
   const first = releases.get(created.id)!;
   expect(first).toMatchObject({ status: "failed", error: "unavailable", snatched_at: created.snatched_at });
-  expect(releases.byProviderGuid("fixture", "guid")).toEqual(first);
+  expect(releases.forBook(first.book_id).find(row => row.provider_guid === "guid")).toEqual(first);
   expect(db.query("SELECT * FROM book_offers").get()).toEqual({
     id: first.id, book_id: bookId, title: "Atlas",
     media_type: "ebook", info_hash: offer.infoHash.toLowerCase(), size_bytes: null, url: "fixture",
@@ -71,7 +71,7 @@ test("offer, shared attempt and progress use one guarded transaction", () => {
     expect(db.query("SELECT * FROM " + table).all()).toEqual([]);
   db.exec("DROP TRIGGER fail_progress");
   const row = releases.create({ ...input, status: "imported" });
-  expect(releases.byProviderGuid("fixture", "guid")).toEqual(row);
+  expect(releases.forBook(row.book_id).find(row => row.provider_guid === "guid")).toEqual(row);
   expect(db.query("SELECT * FROM lifecycle_acquisition_items").get())
     .toEqual({ acquisition_id: "book:" + row.id, item_id: "ebook:" + book.id, reserved: 1 });
   expect(db.query("SELECT * FROM lifecycle_acquisitions").get()).toMatchObject({

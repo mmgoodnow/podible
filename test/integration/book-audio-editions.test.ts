@@ -1,3 +1,4 @@
+import { storedEditionScore } from "../fixtures/book-publication";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import { forBuildManifestationChapters, forCrossSeedOffer } from "../fixtures/inputs";
 import { expect, test, setSystemTime } from "bun:test";
@@ -47,8 +48,8 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     expect(current.label).toBe("Narrated audiobook");
     const selected = () => f.db.query("SELECT version_id,publisher_id FROM lifecycle_publications WHERE status='active' AND item_id=?").values("audio:"+f.book.id);
     expect(selected()).toEqual([["book:"+current.manifestationId,f.source(narrated.jobId!)]]);
-    f.repo.assets.setManifestationPreference(current.manifestationId, 7);
-    expect(f.repo.assets.pruneEmptyManifestationIfUnreferenced(current.manifestationId)).toBe(false);
+    storedEditionScore(f.repo.assets, current.manifestationId, 7);
+    expect(f.repo.assets.getManifestation(current.manifestationId)).toBeTruthy();
     const hold = bookManualSelectionKey(f.book.id, "audio");
     f.repo.settings.setJsonState(hold, { selectedAt: "manual fixture" });
 

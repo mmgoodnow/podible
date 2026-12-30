@@ -1,6 +1,7 @@
+import { operationRow } from "./operation-row";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
+import { operations } from "../../src/runtime/persistence/operations";
 
 export type WorkerHost = Parameters<typeof operationDispatcher>[0];
 
@@ -8,7 +9,7 @@ export type WorkerHost = Parameters<typeof operationDispatcher>[0];
 // their own. Admission claims synchronously, before yielding to the operation.
 export async function tickJob(host: WorkerHost, jobId: number, options?: Parameters<typeof operationDispatcher>[1]) {
   const ops = operations(host.db);
-  const id = openLibraryStore(host.db).getJobExecution(jobId)?.run_id;
+  const id = operationRow(host.db, jobId)?.id;
   if (!id) throw Error("Missing execution for job " + jobId);
   const before = ops.get(id)!;
   const pending = operationDispatcher(host, options)();

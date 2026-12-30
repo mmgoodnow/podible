@@ -1,3 +1,4 @@
+import { claimOperation, operationRow } from "../fixtures/operation-row";
 import * as views from "../../src/runtime/persistence/engine-view";
 import { LibraryStore } from "../../src/db/library-store";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
@@ -29,7 +30,7 @@ test.each(["resolve", "reject"])("idle abort fences late %s and renews until the
   const { repo, ctx } = setup(db);
   const { activeLocks } = ctx;
   const job = repo.jobs.schedule({ type: "tv_reconcile", maxAttempts: 2 });
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
+  const id = operationRow(repo.db, job.id)!.id;
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   let settled = false;
@@ -76,7 +77,7 @@ test("phases, checkpoints and durable receipts extend the inactivity budget acro
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const job = repo.jobs.schedule({ type: "indexer_feed_sync" });
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
+  const id = operationRow(repo.db, job.id)!.id;
   const sources = ["first", "second"].map(name => ({ name, baseUrl: "https://" + name + ".invalid/api", apiKey: "fixture" }));
   let pages = 0;
   const tick = operationDispatcher({ ...ctx, async indexerFeedSources() {
@@ -110,7 +111,7 @@ test("polling scoped reads cannot hide a stalled handler or run its deferred com
   const requestId = crypto.randomUUID();
   const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
   expect(await operationDispatcher(ctx)()).toBe(true);
-  const id = repo.jobs.getJobExecution(jobId)!.run_id;
+  const id = operationRow(repo.db, jobId)!.id;
   expect(repo.operations.get(id)!.stage).toBe("providers");
   using scope = spyOn(LibraryStore.prototype, "guarded");
   const reads: number[] = [];
@@ -135,7 +136,7 @@ test("a late continuation cannot beat an overdue timer, but a timely scoped hand
   const requestId = crypto.randomUUID();
   const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
   expect(await operationDispatcher(ctx)()).toBe(true);
-  const id = repo.jobs.getJobExecution(jobId)!.run_id;
+  const id = operationRow(repo.db, jobId)!.id;
   for (const overdue of [true, false]) {
     if (!overdue)
       expect(db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready' AND failure='operation-stalled'", [id]).changes).toBe(1);
@@ -155,7 +156,7 @@ test("cooperative abort waits for cleanup, keeps the runtime reservation and res
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const job = repo.jobs.schedule({ type: "metadata_hydration" });
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
+  const id = operationRow(repo.db, job.id)!.id;
   const cleanup = Promise.withResolvers<void>();
   const aborted = Promise.withResolvers<unknown>();
   repo.catalog.createBook({ title: "Abort", author: "Fixture" });
@@ -200,7 +201,7 @@ test("a late disk probe cannot park or launch an acquisition after its deadline"
       const before = repo.operations.get(id)!;
       await Bun.sleep(340);
       const after = repo.operations.get(id)!;
-      const competing = repo.operations.claimIndependent(acquisitionWork, id);
+      const competing = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: id });
       fenced = signal.reason instanceof StepDeadlineError && competing === null &&
         before.lease !== null && after.lease === before.lease && after.due_ms > before.due_ms;
       return { state: "known", availableBytes: 0, totalBytes: 100, device: "test", filesystem: "test",

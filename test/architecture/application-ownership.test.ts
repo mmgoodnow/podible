@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, spyOn, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -143,7 +144,7 @@ async function publishOnce(f: TvHost, ingress: ReturnType<typeof tvIngress>, job
   expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisitions").values()).toEqual([[1]]);
   expect(f.db.query("SELECT COUNT(*) FROM lifecycle_acquisition_transfers").values()).toEqual([[1]]);
   // One new reservation and one join, never a new admission on either replay.
-  const acquisition = f.repo.jobs.getJobExecution(jobId)!.run_id.slice('acquisition:'.length);
+  const acquisition = operationRow(f.repo.db, jobId)!.id.slice('acquisition:'.length);
   expect(f.db.query(`SELECT reference ->> '$.receipt.primary.acquisition.id', reference ->> '$.receipt.primary.shared'
     FROM lifecycle_events WHERE event LIKE 'admission:%' ORDER BY 2`).values()).toEqual([[acquisition, 0], [acquisition, 1]]);
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -225,7 +226,7 @@ async function interruptSync(withdraw: "viewer" | "linked") {
     await expect(pending).rejects.toThrow("interrupted TV cursor");
   }
   const [original] = f.repo.tv.requests(ingress.viewer.id);
-  const run = f.repo.jobs.getJobExecution(syncId)!.run_id;
+  const run = operationRow(f.repo.db, syncId)!.id;
   expect(f.repo.operations.get(run)?.failures).toBe(1);
   await f.reopen();
   expect(f.repo.settings.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor });
@@ -253,7 +254,7 @@ async function interruptSync(withdraw: "viewer" | "linked") {
     ["seerr", [imported], [2, 1], [2, 1]],
   ]);
   expect(ingress.reads).toEqual([cursor, cursor]);
-  expect(f.repo.jobs.getJobExecution(syncId)!.run_id).toBe(run);
+  expect(operationRow(f.repo.db, syncId)!.id).toBe(run);
   expect(f.repo.settings.getJsonState<Feed>(ingress.feed)).toEqual({ baselineId: 40, cursor: through });
   expect(f.repo.tv.requestById(withdrawn)!.withdrawn_at).not.toBeNull();
   expect(f.repo.tv.origin(ingress.instance, 41)?.requestId).toBe(imported);

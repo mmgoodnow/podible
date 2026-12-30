@@ -1,3 +1,4 @@
+import { requestFixtureSeasons } from "../fixtures/video-state";
 import { recoveryOffers } from "../fixtures/recovery-offers";
 import { forBookAdmission } from "../fixtures/inputs";
 import { scenario, book } from "./lifecycle-library";
@@ -410,7 +411,7 @@ for (const family of journeys) test(family + ": recover a lost add and interrupt
     // A repeat of an already available season is valid at the admission
     // boundary even when the public selector hides the available season.
     if (!app.active().length) return app.rpc("tv.request", { tmdbId:70, seasonNumbers:[1] }, person);
-    const selected = repo.tv.requestSeasons(users[person]!, repo.tv.entries()[0]!, f.settings.movies.qualityPolicy, [1]);
+    const selected = requestFixtureSeasons(repo.tv, users[person]!, repo.tv.entries()[0]!, f.settings.movies.qualityPolicy, [1]);
     expect(repo.tv.missingEpisodes(selected.requestId)).toEqual([]);
     expect(repo.jobs.admit({ kind:"tv", requestId:selected.requestId, reason:"initial", seasons:true }).all).toEqual([]);
   }

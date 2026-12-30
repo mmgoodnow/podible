@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -106,7 +107,7 @@ test("native publications share one stream; reconnect wakes all but a timeline u
     [admitTv(pack), "plex:16"],
   ] as const) {
     const id = "acquisition:" + acquisition;
-    const claim = ops.claimIndependent(acquisitionWork, id)!;
+    const claim = claimOperation(ops, acquisitionWork.kind, { ...acquisitionWork, id: id })!;
     runs.push(id);
     ops.advance(claim, () => ({to:"waiting", stage:"run", deadline:Date.now()+60_000, state:{source}}));
     if (id === runs[0]) expect(ops.cancel(id)).toBe(true);

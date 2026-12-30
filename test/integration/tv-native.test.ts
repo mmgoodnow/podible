@@ -1,3 +1,4 @@
+import { registerVideo, observeVideo, storeVideo, finishVideo, stageVideo, publishVideo, clearVideo, requestFixtureSeasons } from "../fixtures/video-state";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { forRequestTvSelection } from "../fixtures/inputs";
 import { rpcContext, type RpcOptions } from "../fixtures/rpc";
@@ -112,9 +113,9 @@ test("request detail distinguishes stale speed from last reported bytes and excl
     const attach = (hash: string, observedAt: string, bytesDone: number) => {
       const ref = { clientId, nativeId: hash.repeat(40) };
       const location = { rootId: "tv", relativePath: "private-slot" };
-      const id = s.repo.tv.bindDownload(batches[0]!.id, ref, location, "private-offer");
-      s.repo.tv.bindDownload(batches[1]!.id, ref, location, "private-offer");
-      s.repo.tv.observeDownload(id, { ref, location, observedAt, bytesDone, sizeBytes: 1000,
+      const id = registerVideo(s.repo.tv, batches[0]!.id, ref, location, "private-offer");
+      registerVideo(s.repo.tv, batches[1]!.id, ref, location, "private-offer");
+      observeVideo(s.repo.tv, id, { ref, location, observedAt, bytesDone, sizeBytes: 1000,
         downloadBytesPerSecond: 50, state: "downloading", complete: false, message: "private tracker diagnostic" });
       return id;
     };
@@ -122,7 +123,9 @@ test("request detail distinguishes stale speed from last reported bytes and excl
     attach("a", new Date().toISOString(), 250);
     attach("b", new Date(Date.now() - 61_000).toISOString(), 999);
     const rejected = attach("c", new Date().toISOString(), 500);
-    for (const b of batches) s.repo.tv.recordEpisodeRejection(b.id, "old-attempt", rejected, "private-offer", []);
+    // An older installation may have rejected a transfer before progress was sampled.
+    for (const b of batches) s.repo.db.run(`INSERT INTO tv_acquisition_rejections
+      (acquisition_id,attempt_key,torrent_id,offer_key,episode_ids_json) VALUES(?,'old-attempt',?,'private-offer','[]')`, [b.id, rejected]);
     const detail = (await s.call("myRequest", { requestId: request.requestId }) as any).request;
     const expected = { bytesDone: 250, sizeBytes: 1000, bytesPerSecond: 50, etaSeconds: 15 };
     expect(detail.progress.download).toEqual(expected);
@@ -186,7 +189,7 @@ test("a publishing batch only marks the episodes actually in its version", async
     const batch = s.repo.tv.acquisitions(request.targetId)[0]!;
     const episodes = s.repo.tv.entry(request.entryId)!.episodes;
     const first = episodes.find(ep => ep.key === "tvdb:7001")!;
-    s.repo.tv.recordVersion(batch.id, { identityVerified: true }, [{
+    storeVideo(s.repo.tv, batch.id, { identityVerified: true }, [{
       id: randomUUID(), relativePath: "files/episode.mkv", sizeBytes: 5, probe: {}, episodeIds: [first.id],
     }]);
     s.repo.tv.event(request.targetId, batch.id, "publish-partial", "publishing", "Publishing selected file");
@@ -209,7 +212,7 @@ test("episode explanations use only exact batch scope and an episode retry stays
     const batch = s.repo.tv.acquisitions(request.targetId)[0]!;
     s.repo.tv.decision(batch.id, { batchEpisodeIds: [first!.id], blockedCode: "no-match" });
     s.repo.tv.event(request.targetId, batch.id, "blocked-example", "blocked", "private upstream diagnostics");
-    s.repo.tv.finishAcquisition(batch.id);
+    finishVideo(s.repo.tv, batch.id);
 
     const show = await s.ctx().execute(catalogRouter.routes.tvEntry, { entryId: request.entryId });
     const episodes = show.progress.seasons.find(season => season.seasonNumber === 1)!.episodes;
@@ -241,11 +244,11 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     const files = published.map(ep => ({
       id: randomUUID(), relativePath: `files/${ep.id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [ep.id],
     }));
-    const version = s.repo.tv.recordVersion(a.id, { identityVerified: true }, files);
-    s.repo.tv.stagePublication(request.targetId, version, 0);
-    s.repo.tv.promotePublication(request.targetId, version, 0, {verified:published.map(ep=>"tv:"+request.targetId+":"+ep.id)});
-    s.repo.tv.clearPublication(request.targetId, version);
-    s.repo.tv.finishAcquisition(a.id);
+    const version = storeVideo(s.repo.tv, a.id, { identityVerified: true }, files);
+    stageVideo(s.repo.tv, request.targetId, version, 0);
+    publishVideo(s.repo.tv, request.targetId, version, 0, {verified:published.map(ep=>"tv:"+request.targetId+":"+ep.id)});
+    clearVideo(s.repo.tv, request.targetId, version);
+    finishVideo(s.repo.tv, a.id);
     expect((await details()).showId).toBe(request.entryId);
     expect((await details()).seasons.filter((season: any) => season.number > 0)).toEqual([
       { number: 1, available: 1, requested: false }, { number: 2, available: 1, requested: false },
@@ -381,11 +384,11 @@ test("special selection verifies provider identity and queues only selected aire
       await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7010", "tvdb:7000"] }, user)).rejects.toThrow("already requested");
     }
     expect(s.count("lifecycle_requests")).toBe(1); expect(s.outbox()).toHaveLength(1);
-    const version = s.repo.tv.recordVersion(batches[0]!.id, { identityVerified: true }, [{
+    const version = storeVideo(s.repo.tv, batches[0]!.id, { identityVerified: true }, [{
       id: randomUUID(), relativePath: "files/special.mkv", sizeBytes: 5, probe: {}, episodeIds: [members[0]!.id],
     }]);
-    s.repo.tv.stagePublication(request.targetId, version, 0);
-    s.repo.tv.promotePublication(request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+members[0]!.id]});
+    stageVideo(s.repo.tv, request.targetId, version, 0);
+    publishVideo(s.repo.tv, request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+members[0]!.id]});
     expect((await details())[0]).toMatchObject({ available: true });
     await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] }, "two")).rejects.toThrow("already in Plex");
     const single = await s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7010"] }, "two") as any;
@@ -417,7 +420,7 @@ test("refresh follows a selected special by stable key without adding new specia
 test("legacy season-zero requests remain readable and cover their existing special episodes", async () => {
   const s = await setup();
   try {
-    const legacy = s.repo.tv.requestSeasons(s.repo.identity.getSessionByTokenHash(hashSessionToken("one"))!.user_id, s.fixture.entry(), s.repo.settings.ensureSettings().movies.qualityPolicy, [0]);
+    const legacy = requestFixtureSeasons(s.repo.tv, s.repo.identity.getSessionByTokenHash(hashSessionToken("one"))!.user_id, s.fixture.entry(), s.repo.settings.ensureSettings().movies.qualityPolicy, [0]);
     expect(await s.call("myRequest", { requestId: legacy.requestId })).toMatchObject({ request: { seasonNumbers: [0], specialEpisodeKeys: [] } });
     await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] }, "two")).rejects.toThrow("already requested");
     await s.call("withdraw", { requestId: legacy.requestId });

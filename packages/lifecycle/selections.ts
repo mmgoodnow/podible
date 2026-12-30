@@ -66,23 +66,6 @@ export class SelectionStore {
     return row ? JSON.parse(row.copy_json) : null;
   }
 
-  forSource(scope: Scope, acquisitionId: Identity, key: string): Copy[] {
-    // Retained packs can serve later acquisitions. Keep local matches first,
-    // then prefer the last recorded evidence per offer, as in the source list.
-    const local = this.get(scope.media, acquisitionId, key)?.copies ?? [];
-    if (local.some(c => c.scope.targetId !== scope.targetId))
-      throw new Error("Selected copies do not belong to this source and target");
-    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_selected_copies").select("copy_json")
-      .where("media", "=", scope.media).where("target_id", "=", String(scope.targetId))
-      .where("selected_key", "=", key).orderBy("sequence"));
-    const known = new Map(local.map(c => [c.offer.key, c]));
-    for (const row of rows) {
-      const copy: Copy = JSON.parse(row.copy_json);
-      known.set(copy.offer.key, copy);
-    }
-    return [...known.values()];
-  }
-
   remember(scope: Scope, acquisitionId: Identity, selected: Offer, alternatives: Offer[], review?: unknown): Group {
     for (const id of [scope.targetId,acquisitionId]) {
       if (typeof id==="number" ? !Number.isSafeInteger(id) || id<=0 : !id.trim()) throw Error("Invalid selection identity");

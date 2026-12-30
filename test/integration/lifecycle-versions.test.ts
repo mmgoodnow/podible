@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { videoAttempt, videoTarget } from "../fixtures/current-inventory";
 import { requests } from "../../src/db/lifecycle/demand";
 import { directSuspensions } from "@podible/lifecycle/schema";
@@ -50,19 +51,19 @@ function fixture(split = false) {
   const file = (id:string,sizeBytes:number) => ({id,relativePath:id+".mkv",sizeBytes,probe:{}});
   const facts = {identityVerified:true,cut:null,source:"web" as const,width:1920,height:1080,videoCodec:"h264",
     dynamicRange:null,audioLanguages:[],proper:null};
-  const movie = repo.movies.recordVersion(7,{...facts,width:1280,height:720},[{...file("1",100),relativePath:"movie.mkv"}]);
+  const movie = storeVideo(repo.movies, 7,{...facts,width:1280,height:720},[{...file("1",100),relativePath:"movie.mkv"}]);
   publishFixtureMovie(repo.movies,5,movie,0);
-  const show = repo.tv.recordVersion(7,{...facts,width:1280,height:720},[{...file("old",500),episodeIds:[10]}]);
+  const show = storeVideo(repo.tv, 7,{...facts,width:1280,height:720},[{...file("old",500),episodeIds:[10]}]);
   repo.jobs.transaction(() => {
     const versions = new VersionStore(db);
     versions.publish("movie:4","movie:"+movie);
     versions.publish("tv:4:10","tv:"+show);
   });
-  repo.movies.finishAcquisition(7);
-  repo.tv.finishAcquisition(7);
+  finishVideo(repo.movies, 7);
+  finishVideo(repo.tv, 7);
   for (const kind of ["movie","tv"] as const) videoAttempt(db,kind,4,8,"upgrade");
-  repo.movies.stagePublication(4,repo.movies.recordVersion(8,facts,[file("upgrade",200)]));
-  repo.tv.stagePublication(4,repo.tv.recordVersion(8,facts,[
+  stageVideo(repo.movies, 4,storeVideo(repo.movies, 8,facts,[file("upgrade",200)]));
+  stageVideo(repo.tv, 4,storeVideo(repo.tv, 8,facts,[
     {...file("pair",300),episodeIds:[10,11]}, {...file("part",400),episodeIds:[11]},
   ]));
   return db;
@@ -131,13 +132,13 @@ for (const scope of ["movie:4","tv:4"]) test("upgrade refuses an unproven pendin
 test("restart preserves fully promoted batches for acknowledgement without minting grants",()=>{
   using db = fixture();
   const repo = testStores(db);
-  repo.movies.selectVersion(4,2,0,{verified:["movie:4"]});
-  repo.tv.promotePublication(4,2,0,{verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
+  publishVideo(repo.movies, 4,2,0,{verified:["movie:4"]});
+  publishVideo(repo.tv, 4,2,0,{verified:["tv:4:10","tv:4:11"]});
   db.exec("DELETE FROM lifecycle_events WHERE event LIKE 'promotion:%'");
   initializeApplication(db);
   expect(db.query("SELECT 1 FROM lifecycle_events WHERE event LIKE 'promotion:%'").all()).toEqual([]);
-  repo.movies.clearPublication(4,2);
-  repo.tv.clearPublication(4,2);
+  clearVideo(repo.movies, 4,2);
+  clearVideo(repo.tv, 4,2);
   expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);
 });
 
@@ -164,18 +165,17 @@ test("mixed catalog reopens with only one writable request and attempt history",
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_targets','tv_targets','tv_active_episodes','media_torrents')`).all()).toEqual([]);
     const store = new LifecycleStore(db);
-    expect(() => repo.movies.selectVersion(4,2,1, {verified:["movie:4"]})).toThrow("changed during publication");
-    expect(() => repo.tv.promotePublication(4,2,1, {verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true})).toThrow("expected revision");
+    expect(() => publishVideo(repo.movies, 4,2,1, {verified:["movie:4"]})).toThrow("changed during publication");
+    expect(() => publishVideo(repo.tv, 4,2,1, {verified:["tv:4:10","tv:4:11"]})).toThrow("changed during publication");
     expect(store.item("movie:4")).toMatchObject({ active: "movie:1", staged: "movie:2" });
     expect(store.item("tv:4:10")).toMatchObject({ active: "tv:1", staged: "tv:2" });
-    repo.movies.selectVersion(4,2,0, {verified:["movie:4"]});
-    repo.tv.promotePublication(4,2,0, {verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
-    // Crash after selecting but before acknowledging. Repeating the selection
-    // must not change revisions or touch a second policy on the same movie.
-    repo.movies.selectVersion(4,2,0, {verified:["movie:4"]});
-    repo.tv.promotePublication(4,2,0, {verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
-    repo.movies.clearPublication(4,2);
-    repo.tv.clearPublication(4,2);
+    publishVideo(repo.movies, 4,2,0, {verified:["movie:4"]});
+    publishVideo(repo.tv, 4,2,0, {verified:["tv:4:10","tv:4:11"]});
+    // Stale retries cannot advance a revision or change another policy.
+    expect(() => publishVideo(repo.movies, 4,2,0, {verified:["movie:4"]})).toThrow("changed during publication");
+    expect(() => publishVideo(repo.tv, 4,2,0, {verified:["tv:4:10","tv:4:11"]})).toThrow("changed during publication");
+    clearVideo(repo.movies, 4,2);
+    clearVideo(repo.tv, 4,2);
     expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);
     expect(repo.movies.target(4)?.revision).toBe(1);
     expect(repo.tv.target(4)?.revision).toBe(1);
@@ -183,7 +183,7 @@ test("mixed catalog reopens with only one writable request and attempt history",
     expect(store.item("movie:5")).toMatchObject({ active: "movie:1", staged: null });
     for (const episode of [10,11])
       expect(store.item("tv:4:" + episode)).toMatchObject({ active: "tv:2", staged: null });
-    repo.tv.finishAcquisition(8);
+    finishVideo(repo.tv, 8);
     expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id='tv:8'").values()).toEqual([["finished"]]);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally { rmSync(directory, { recursive: true, force: true }); }

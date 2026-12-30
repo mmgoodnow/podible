@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -60,8 +61,8 @@ test("server starts durable media execution, serves its published asset, and dra
     child.kill("SIGTERM");
     const exit = await Promise.race([child.exited, Bun.sleep(5_000).then(() => -1)]);
     expect(exit).toBe(0);
-    const link = repo.jobs.getJobExecution(jobId)!;
-    expect(repo.operations.get(link.run_id)?.status).toBe("done");
+    const link = operationRow(repo.db, jobId)!;
+    expect(repo.operations.get(link.id)?.status).toBe("done");
     expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);
   } finally {
     child.kill("SIGKILL");

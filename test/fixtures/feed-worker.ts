@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import type { JobRow } from "../../src/app-types";
 import { operations, openLibraryStore } from "../../src/runtime/persistence/operations";
 import type { TestStores } from "./stores";
@@ -16,7 +17,7 @@ export function expireCurrentLease(repo: TestStores) {
 // for this tick. Restore their deadlines as soon as synchronous admission ends.
 export function discoveryTick(host: WorkerHost, jobId: number, options?: Parameters<typeof tickJob>[2]) {
   const { db } = host;
-  const run = openLibraryStore(db).getJobExecution(jobId)!.run_id;
+  const run = operationRow(db, jobId)!.id;
   const held = db.query<{id: string; due_ms: number}, [string]>(
     "SELECT id,due_ms FROM operations WHERE status IN ('waiting','ready') AND id<>?",
   ).all(run);
@@ -32,7 +33,7 @@ export function discoveryTick(host: WorkerHost, jobId: number, options?: Paramet
 
 export async function feedTask(host: WorkerHost, job: JobRow) {
   const { db } = host;
-  const run = openLibraryStore(db).getJobExecution(job.id)!.run_id;
+  const run = operationRow(db, job.id)!.id;
   const ops = operations(db);
   // Explicit redelivery simulates a lost acknowledgement. Keep the same batch
   // identity; durable retry and cooldown tests use the scheduler directly.

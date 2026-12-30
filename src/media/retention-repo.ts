@@ -144,10 +144,6 @@ export class RetentionRepo implements TransactionalRepository {
     return !!typedGet(this.db, dbSql.selectFrom("lifecycle_publications").select("item_id").where("status", "=", "active").limit(1));
   }
 
-  suspended(id: string) {
-    return !!typedGet(this.db, sql`SELECT 1 FROM lifecycle_suspensions WHERE item_id=${id} LIMIT 1`);
-  }
-
   evict(key: ResourceKey, change: RetentionChange): RetentionResource {
     return this.change(key, change, "evicted", "evicted");
   }
@@ -221,11 +217,6 @@ export class RetentionRepo implements TransactionalRepository {
   eviction(id: string): RetentionEviction | null {
     return this.removals.read(id,retentionEvictionPlanSchema,
       plan => ({namespace:"movie-target",id:String(plan.targetId)}));
-  }
-
-  evictions(jobId: number): RetentionEviction[] {
-    return this.removals.forJob(jobId).filter(row => row.namespace === "movie-target")
-      .map((row) => this.eviction(row.id)!);
   }
 
   retiredFileIds(targetId: number): string[] {

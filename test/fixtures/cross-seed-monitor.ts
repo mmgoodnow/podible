@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import { forStateWrite } from "./inputs";
 import { expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -85,7 +86,7 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
   let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   let inFlightJobId = 0;
   const collect = async () => {
-    const pending = inFlightJobId && repo.jobs.getJobExecution(inFlightJobId)!.run_id;
+    const pending = inFlightJobId && operationRow(repo.db, inFlightJobId)!.id;
     const before = pending ? repo.operations.get(pending) : null;
     runtime ??= await testWorker({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog() {},
       stewardshipAdapters: { connection: null, retirement: { daemon: null }, optimistic: { client: () => client } },

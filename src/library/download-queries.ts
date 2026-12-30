@@ -12,7 +12,7 @@ type DownloadRetry = {
   transaction(retry: () => JobRow | null): JobRow | null;
   getDownload(jobId?: number, contributionId?: number): DownloadView | null;
   getJob(jobId: number): JobRow | null;
-  acquisitionParts: { destination(job: JobRow, part: number): { contributionId: number } | null };
+  destination(job: JobRow, part: number): { contributionId: number } | null;
   retry(jobId: number): JobRow;
 };
 
@@ -59,7 +59,7 @@ export function retryDownload(store: DownloadRetry,
     const row = store.getDownload(jobId, contributionId);
     if (!row?.current || row.contribution_id === null || row.release_status === "imported") return null;
     const job = store.getJob(row.job_id)!;
-    if (store.acquisitionParts.destination(job, row.part)?.contributionId !== row.contribution_id) return null;
+    if (store.destination(job, row.part)?.contributionId !== row.contribution_id) return null;
     return store.retry(job.id);
   });
 }

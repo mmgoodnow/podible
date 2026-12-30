@@ -267,10 +267,10 @@ describe("books e2e", () => {
       expect(replay.result).toEqual(snatchAgainJson.result);
       expect(adds).toHaveBeenCalledTimes(2);
       expect([...bookTorrentClient.adds].sort()).toEqual([audioHash, ebookHash].sort());
-      expect(published.audio!.containers[0]!.source_release_id).toBe(repo.bookReleases.byInfoHash(audioHash)!.id);
+      expect(published.audio!.containers[0]!.source_release_id).toBe(repo.bookReleases.forBook(book.id).find(row => row.info_hash === audioHash)!.id);
       expect([...bookTorrentClient.resumes].sort()).toEqual([audioHash, ebookHash].sort());
       expect(repo.assets.listManifestationsByBook(book.id).filter(row => row.kind === "audio")).toHaveLength(1);
-      expect(published.ebookAsset!.source_release_id).toBe(repo.bookReleases.byInfoHash(ebookHash)!.id);
+      expect(published.ebookAsset!.source_release_id).toBe(repo.bookReleases.forBook(book.id).find(row => row.info_hash === ebookHash)!.id);
 
       const assetsRes = await fetchHandler(
         new Request(`http://localhost/assets?bookId=${book.id}`, {
@@ -325,7 +325,7 @@ describe("books e2e", () => {
       const owner="acquisition:"+pending.result.acquisitionId;
       await eventually(()=>repo.operations.get(owner),row=>row?.status==="waiting","waiting reconciliation owner");
       await finish(reconcileHash,await readFile(reconcileFile));
-      const completed=repo.bookReleases.byInfoHash(reconcileHash)!;
+      const completed=repo.bookReleases.forBook(book2.id).find(row => row.info_hash === reconcileHash)!;
       repo.bookReleases.setStatus(completed.id,"downloaded");
       expect(repo.assets.editions(book2.id).ebookAsset).toBeFalsy();
       const priorAdds=[...bookTorrentClient.adds];

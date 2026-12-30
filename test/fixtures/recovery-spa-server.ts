@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, requestFixtureSeasons } from "./video-state";
 import { forMovieAdmission, forStateWrite } from "./inputs";
 import { admittedJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -39,23 +40,23 @@ const canonical = path.join(contentRoot, relativePath);
 await fs.mkdir(path.dirname(canonical), { recursive: true });
 await fs.writeFile(canonical, "fixture canonical bytes");
 const before = await fs.stat(canonical);
-const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath, sizeBytes: before.size, probe: {} }]);
+const version = storeVideo(repo.movies, acquisition.id, fixtureFacts(), [{ id, relativePath, sizeBytes: before.size, probe: {} }]);
 publishFixtureMovie(repo.movies, requested.targetId, version, 0);
-repo.movies.finishAcquisition(acquisition.id);
+finishVideo(repo.movies, acquisition.id);
 const healthy = repo.movies.request(member.id, { ...fixtureMovie, tmdbId: 102, title: "Healthy owned movie" }, settings.movies.qualityPolicy);
 const oldAcquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), healthy.targetId, "initial"), { status: "succeeded" }).acquisition;
 const oldId = randomUUID();
-repo.movies.recordVersion(oldAcquisition.id, fixtureFacts(), [{ id: oldId, relativePath: `files/${oldId.slice(0, 2)}/${oldId}.mkv`, sizeBytes: 1, probe: {} }]);
-repo.movies.finishAcquisition(oldAcquisition.id);
+storeVideo(repo.movies, oldAcquisition.id, fixtureFacts(), [{ id: oldId, relativePath: `files/${oldId.slice(0, 2)}/${oldId}.mkv`, sizeBytes: 1, probe: {} }]);
+finishVideo(repo.movies, oldAcquisition.id);
 const healthyAcquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), healthy.targetId, "initial"), { status: "succeeded" }).acquisition;
 const healthyId = randomUUID(), healthyRelative = `files/${healthyId.slice(0, 2)}/${healthyId}.mkv`;
 const healthyCanonical = path.join(contentRoot, healthyRelative);
 await fs.mkdir(path.dirname(healthyCanonical), { recursive: true });
 await fs.writeFile(healthyCanonical, "healthy selected bytes");
 const healthyBefore = await fs.stat(healthyCanonical);
-const healthyVersion = repo.movies.recordVersion(healthyAcquisition.id, fixtureFacts(), [{ id: healthyId, relativePath: healthyRelative, sizeBytes: healthyBefore.size, probe: {} }]);
+const healthyVersion = storeVideo(repo.movies, healthyAcquisition.id, fixtureFacts(), [{ id: healthyId, relativePath: healthyRelative, sizeBytes: healthyBefore.size, probe: {} }]);
 publishFixtureMovie(repo.movies, healthy.targetId, healthyVersion, 0);
-repo.movies.finishAcquisition(healthyAcquisition.id);
+finishVideo(repo.movies, healthyAcquisition.id);
 await reconcileMovieView(repo.movies, roots);
 const view = path.join(roots.viewRoot, movieViewEntries(repo.movies, roots).find(entry => entry.contentPath === canonical)!.relativePath);
 const healthyView = path.join(roots.viewRoot, movieViewEntries(repo.movies, roots).find(entry => entry.contentPath === healthyCanonical)!.relativePath);
@@ -63,7 +64,7 @@ await fs.unlink(view);
 for (let index = 0; index < 19; index++) repo.movies.request(member.id, {
   ...fixtureMovie, tmdbId: 200 + index, title: index === 0 ? "Initial pending movie" : `Pending movie ${index}`,
 }, settings.movies.qualityPolicy);
-repo.tv.requestSeasons(member.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
+requestFixtureSeasons(repo.tv, member.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
 const handler = createPodibleFetchHandler(repo.db, Date.now());
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
   if (new URL(request.url).pathname === "/__fixture/stewardship")

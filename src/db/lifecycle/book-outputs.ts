@@ -84,8 +84,3 @@ export function bookOutput(db: Database, jobId: number, part:number) {
   return typedGet(db, sql<Selectable<DB["assets"]>>`
     SELECT a.* ${sql.raw(bookOutputJoin)} AND j.id=${jobId} AND a.contribution_id=d.id AND d.part=${part}`);
 }
-
-export function bookProducer(db: Database, assetId: number) {
-  return typedGet(db, sql<{id:number}>`
-    SELECT j.id ${sql.raw(bookOutputJoin)} AND a.id=${assetId} AND a.contribution_id=d.id`)?.id ?? null;
-}

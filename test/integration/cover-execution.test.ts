@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -33,7 +34,7 @@ test("SQLite cover retry after reopening reuses the paid image artifact", async 
     expect(repo.jobs.getJob(job.id)?.status).toBe("failed");
     expect(requests).toBe(1);
     expect(repo.catalog.getBookRow(book.id)?.cover_path).toBeNull();
-    const runId = repo.jobs.getJobExecution(job.id)!.run_id;
+    const runId = operationRow(repo.db, job.id)!.id;
     db.close();
     db = new Database(databasePath);
     repo = testStores(db);
@@ -41,7 +42,7 @@ test("SQLite cover retry after reopening reuses the paid image artifact", async 
     repo.jobs.retry(job.id);
     await generate();
     expect(repo.jobs.getJob(job.id)?.status).toBe("succeeded");
-    expect(repo.jobs.getJobExecution(job.id)?.run_id).toBe(runId);
+    expect(operationRow(repo.db, job.id)?.id).toBe(runId);
     expect(requests).toBe(1);
     expect(await readFile(repo.catalog.getBookRow(book.id)!.cover_path!, "utf8")).toBe("saved image");
   } finally {

@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -21,7 +22,7 @@ test("Activity lists live acquisitions and reports unreadable operation state", 
     for (const status of ["completed", "cancelled", "sleeping", "failed"] as const) {
       const job = repo.jobs.schedule({ type: "indexer_feed_sync" });
       jobs.set(status, job.id);
-      db.query("UPDATE operations SET status=? WHERE id=?").run(status === "completed" ? "done" : status === "sleeping" ? "waiting" : status,repo.jobs.getJobExecution(job.id)!.run_id);
+      db.query("UPDATE operations SET status=? WHERE id=?").run(status === "completed" ? "done" : status === "sleeping" ? "waiting" : status,operationRow(repo.db, job.id)!.id);
     }
     const token = rpcToken(repo, "admin");
     using readonly = new Database(filename, { readonly: true });

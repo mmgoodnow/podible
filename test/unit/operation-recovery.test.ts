@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { Operations } from "@podible/operations/store";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -38,8 +39,8 @@ test("claim holds the SQLite writer lock before the guard and a veto leaves the 
       expect(peer.get("one")?.status).toBe("ready");
       throw new Error("revoked");
     }, () => 100);
-    expect(() => guarded.claim("fixture", limits)).toThrow("revoked");
-    expect(peer.claim("fixture", limits)?.id).toBe("one");
+    expect(() => claimOperation(guarded, "fixture", limits)).toThrow("revoked");
+    expect(claimOperation(peer, "fixture", limits)?.id).toBe("one");
   });
 });
 
@@ -53,16 +54,16 @@ test.each(["during", "after"])("process killed %s advance: domain effects and le
     const ops = new OperationStore(db, () => {}, () => now);
     expect(ops).toBeInstanceOf(Operations);
     const effects = () => db.query("SELECT id FROM effects").all();
-    expect(ops.claim("fixture", limits)).toBeNull();
+    expect(claimOperation(ops, "fixture", limits)).toBeNull();
     now = 110;
     if (crash === "after") {
       expect(ops.get("one")).toMatchObject({ status: "done", lease: null, state_json: null });
-      expect(ops.claim("fixture", limits)).toBeNull();
+      expect(claimOperation(ops, "fixture", limits)).toBeNull();
     } else {
       expect(effects()).toEqual([]);
       const stale = ops.get("one")!;
       expect(stale).toMatchObject({ status: "running", stage: "publish", state_json: '{"cursor":1}', due_ms: 110 });
-      const claim = ops.claim("fixture", limits)!;
+      const claim = claimOperation(ops, "fixture", limits)!;
       expect(claim.lease).not.toBe(stale.lease);
       expect(claim).toMatchObject({ stage: "publish", state_json: '{"cursor":1}', failures: 0 });
       ops.advance(claim, () => {
@@ -80,18 +81,18 @@ test("expiry, failed retry and cancellation fence old owners without losing the 
   let now = 100;
   const ops = new OperationStore(db, () => {}, () => now);
   ops.enqueue("one", "fixture", "start", {});
-  const old = ops.claim("fixture", limits)!;
+  const old = claimOperation(ops, "fixture", limits)!;
   ops.checkpoint(old, { cursor: 1 }, "resume");
   now = old.due_ms;
   expect(ops.renew(old, 10)).toBe(false);
   expect(() => ops.checkpoint(old, {})).toThrow(LostLease);
-  const owner = ops.claim("fixture", limits)!;
+  const owner = claimOperation(ops, "fixture", limits)!;
   ops.checkpoint(owner, { cursor: 2 });
   expect(ops.advance(owner, () => ({ to: "retry", reason: "offline", limit: 1, at: 500 }))).toBe("failed");
   expect(ops.cancel("one")).toBe(false);
   expect(ops.retryFailed("other", "one")).toBe(false);
   expect(ops.retryFailed("fixture", "one")).toBe(true);
-  const retry = ops.claim("fixture", limits)!;
+  const retry = claimOperation(ops, "fixture", limits)!;
   expect(retry).toMatchObject({ stage: "resume", state_json: '{"cursor":2}', failures: 0, failure: null });
   expect(ops.retryFailed("fixture", "one")).toBe(false);
   expect(ops.cancel("one")).toBe(true);
@@ -108,7 +109,7 @@ test("a nested cancellation invalidates the final lease fence and rolls back the
   initializeApplication(db);
   const ops = new OperationStore(db, () => {}, () => 100);
   ops.enqueue("one", "fixture", "start", {});
-  const claim = ops.claim("fixture", limits)!;
+  const claim = claimOperation(ops, "fixture", limits)!;
   expect(() => ops.advance(claim, () => {
     ops.enqueue("two", "fixture", "start", {});
     ops.cancel(claim.id);

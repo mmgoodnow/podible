@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, stageVideo } from "../fixtures/video-state";
 import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
@@ -37,15 +38,15 @@ test.each(["fresh", "converted"] as const)("movie views give each profile distin
     for (const file of files) await writeFile(path.join(roots.contentRoot, file.relativePath), "movie");
     const start = (targetId: number) => queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
     const source = start(initial.targetId);
-    const versionId = movies.recordVersion(source.id, fixtureFacts(), files);
+    const versionId = storeVideo(movies, source.id, fixtureFacts(), files);
     publishFixtureMovie(movies, initial.targetId, versionId, 0);
-    movies.finishAcquisition(source.id);
+    finishVideo(movies, source.id);
 
     const { targetId } = movies.request(user.id, fixtureMovie, { ...policy, preferredCodecs: ["h264"] });
     expect(targetId).not.toBe(initial.targetId);
     const publisher = start(targetId);
     movies.decision(publisher.id, { reusedVersionId: versionId });
-    movies.stagePublication(targetId, versionId, publisher.id);
+    stageVideo(movies, targetId, versionId, publisher.id);
     const entries = movieViewEntries(movies, roots);
     expect(entries).toHaveLength(4);
     expect(new Set(entries.map(entry => entry.relativePath)).size).toBe(4);

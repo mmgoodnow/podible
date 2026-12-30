@@ -1,3 +1,4 @@
+import { registerVideo, stageVideo } from "../fixtures/video-state";
 import { forTorrentRetirement } from "../fixtures/inputs";
 import { promises as fs } from "node:fs";
 import { expect, test } from "bun:test";
@@ -106,10 +107,10 @@ test.each(["underage", "seed unknown", "candidate membership", "pack partial", "
       await fs.unlink(link); await fs.symlink(path.join(s.roots.contentRoot, s.pack.files[0]!.relativePath), link);
     }
     if (fault === "admission occupied") s.repo.jobs.transaction(() => s.repo.registrations.admit({ clientId: one.ref.clientId, infoHash: one.ref.nativeId }, randomUUID()));
-    if (fault === "other acquisition") s.repo.tv.bindDownload(s.pack.acquisitionId, one.ref, one.location, one.offerKey);
+    if (fault === "other acquisition") registerVideo(s.repo.tv, s.pack.acquisitionId, one.ref, one.location, one.offerKey);
     if (fault === "album asset") s.db.query("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)")
       .run(one.torrentId, 123, new Date().toISOString());
-    if (fault === "pending publication") s.repo.tv.stagePublication(s.targetId, one.versionId);
+    if (fault === "pending publication") stageVideo(s.repo.tv, s.targetId, one.versionId);
     if (fault === "pack writer") s.pack.record.fileStats[0]!.wanted = true;
     if (fault === "seed unknown") await expect(s.execute()).rejects.toThrow();
     else expect(await s.execute()).toMatchObject({ status: "blocked" });

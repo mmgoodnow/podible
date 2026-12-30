@@ -1,3 +1,4 @@
+import { registerVideo, movieVersionFor } from "../fixtures/video-state";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { videoClock } from "../fixtures/video-providers";
@@ -92,7 +93,7 @@ test("a second acquisition joining during the last stall check keeps the origina
           ...policy,preferredCodecs: ["h264"],
         });
         const other = queueMovieAcquisition(forMovieAdmission(repo),targetId,"initial").acquisition;
-        repo.movies.bindDownload(other.id,ref,original.location,first.key);
+        registerVideo(repo.movies, other.id,ref,original.location,first.key);
         joined = true;
       }
       return seen;
@@ -157,7 +158,7 @@ test("local fulfillment skips search but an upgrade still downloads and reuses s
     await tick();
     clock.advance();
     await tick();
-    const version = repo.movies.importedVersion(initial.id);
+    const version = movieVersionFor(repo.movies, initial.id);
     expect(version).toBeGreaterThan(0);
     const second = repo.movies.request(s.user.id, fixtureMovie, {
       ...policy, preferredCodecs: ["h264"],

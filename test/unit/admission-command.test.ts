@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { admitBookFormats } from "../../src/library/service";
@@ -98,8 +99,8 @@ test("raw item and selected reuse jobs cannot replace admission, even with a pla
   expect(job.type).toBe("torrent_stewardship_collect");
   const payload = JSON.parse(job.payload_json!);
   expect(payload).toEqual({operationId:expect.any(String)});
-  expect(repo.jobs.jobDedupeKey(job.id)).toBe(`retirement:${payload.operationId}:${workId}`);
-  const run = repo.jobs.getJobExecution(job.id)!.run_id;
+  expect(operationRow(repo.db, job.id)?.dedupe_key).toBe(`retirement:${payload.operationId}:${workId}`);
+  const run = operationRow(repo.db, job.id)!.id;
   const wake = repo.operations.get(run)!;
   expect(wake).toMatchObject({kind:job.type,stage:"maintain",status:"ready"});
   expect(JSON.parse(wake.input_json)).toEqual(payload);

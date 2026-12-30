@@ -31,19 +31,21 @@ export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: 
   for (let i = 0; i < rows.length;) {
     const first = rows[i]!;
     const episodeIds: number[] = [];
+    const activeItems: string[] = [];
     const coordinates: Array<{ season: number; episode: number }> = [];
     do {
       const row = rows[i++]!;
-      if (!row.staged && !row.selected)
+      if (!row.staged && !row.selected && !row.displaced)
         throw new Error("Cannot partially replace a combined episode file");
       if (row.season === null || row.episode === null)
         throw new Error("A verified TVDB aired mapping is required for this Plex view");
       coordinates.push({ season: row.season, episode: row.episode });
       episodeIds.push(row.episodeId);
+      if (!row.displaced) activeItems.push("tv:" + row.targetId + ":" + row.episodeId);
     } while (rows[i]?.targetId === first.targetId && rows[i]?.versionId === first.versionId && rows[i]?.fileId === first.fileId);
     coordinates.sort((a, b) => a.season - b.season || a.episode - b.episode);
     entries.push({ ...renderTvFileEntry(first, roots, first.targetId, first.versionId, first.relativePath, coordinates,episodeIds),
-      sizeBytes: first.sizeBytes, versionId:first.versionId, itemIds:episodeIds.map(id=>"tv:"+first.targetId+":"+id) });
+      sizeBytes: first.sizeBytes, versionId:first.versionId, itemIds:activeItems });
   }
   return entries;
 }

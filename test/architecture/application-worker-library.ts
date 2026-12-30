@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { forJobCreation } from "../fixtures/inputs";
 import { processLocalFiles } from "../../src/application/import";
 import { importRouter } from "../../src/rpc/import-router";
@@ -119,7 +120,7 @@ export async function libraryJobs(sweep: Sweep) {
     grants: { stage: "identify", inputs: fn, assertOperationActive: fn }, status: "ready", stage: "transcribe",
     inspect(d, check) { check(d.inputs(), { audio, text: null }, "chapter assets"); },
   });
-  const cursor = repo.operations.get(repo.jobs.getJobExecution(chapter.id)!.run_id!)!.state_json!;
+  const cursor = repo.operations.get(operationRow(repo.db, chapter.id)!.id!)!.state_json!;
   expect(JSON.parse(cursor)).toEqual({
     v: 1, fingerprint: await computeManifestationFingerprint(audio.containers), ebook: null, transcript: null, decisions: {},
   });

@@ -807,6 +807,7 @@
       "architecture/lifecycle-integration.test.ts#The incumbent remains readable until the replacement has an exact Plex proof",
       "integration/shared-release.test.ts#a double episode interrupted after destination verification is published once across restart",
       "integration/album-lifecycle.test.ts#an unverified upgrade finishes without publishing, leaving room for a future attempt",
+      "unit/lifecycle-video-versions.test.ts#two versions can replace a combined file only as a complete, atomic batch",
       "unit/media-publication.test.ts#losing ownership while verifying prevents selection"
     ],
     "proof": [
@@ -1033,7 +1034,7 @@
       "integration/operation-upgrade.test.ts#retention sees a live acquisition past a historical receipt and the attempt's finish time",
       "integration/retention-execution.test.ts#a finished movie's direct writer still protects the test request and transfer past a terminal receipt",
       "integration/retention-execution.test.ts#an edition remains protected between acquisition finish and its direct writer closing",
-      "integration/operation-upgrade.test.ts#retention and publication ownership stay conservative across service and direct operation states",
+      "integration/operation-upgrade.test.ts#retention follows cancellation and retry of the library writer",
       "integration/retention-execution.test.ts#an active audio acquisition protects the same book's ebook from cleanup",
       "integration/tv-retention-pressure.test.ts#healthy/unknown TV space is a read-only no-op without metadata audits or writes",
       "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",

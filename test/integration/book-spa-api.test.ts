@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { rpcContext } from "../fixtures/rpc";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { readBookSelection } from "../../src/media/book-selection";
@@ -374,7 +375,7 @@ test("a sleeping acquisition keeps its deadline and reservation without a job hi
   const data = await createBookSpaData();
   try {
     const { id } = data.repo.jobs.admit({kind:"book",bookId:data.book.id,formats:["audio"]}).primary!.acquisition;
-    const claim = data.repo.operations.claimIndependent(acquisitionWork,"acquisition:" + id)!;
+    const claim = claimOperation(data.repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:" + id })!;
     const deadline = Date.now() + 60_000;
     data.repo.operations.advance(claim, () => ({ to:"waiting", stage:"run", deadline }));
     expect(data.repo.operations.get(claim.id)).toMatchObject({status:"waiting",due_ms:deadline});

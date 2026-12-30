@@ -1,3 +1,4 @@
+import { storeVideo } from "./video-state";
 import { forMovieAdmission, forStateWrite } from "./inputs";
 import { finishFixtureVideo } from "./pressure";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -26,7 +27,7 @@ export async function fixture(cancelAcquisition=false) {
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
   const canonical = path.join(root, "objects", relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, original, { mode: 0o444 });
-  const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
+  const version = storeVideo(repo.movies, acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
   publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
   finishFixtureVideo(repo, "movie", acquisition.id, cancelAcquisition ? "cancelled" : "done");
   const command = crossSeedCommandSchema.parse({

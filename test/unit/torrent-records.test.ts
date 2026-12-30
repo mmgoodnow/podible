@@ -1,3 +1,4 @@
+import { registerVideo } from "../fixtures/video-state";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -99,8 +100,6 @@ test("book facade writes only the common identity and association, preserving pi
     expect(f.db.query("SELECT work_id FROM lifecycle_transfer_custody").values()).toEqual([["book:" + f.book.id]]);
     f.repo.catalog.deleteBook(f.book.id);
     expect(f.repo.bookTorrents.get(hash)).toEqual({ ...binding, releaseIds: [] });
-    const next = f.repo.catalog.createBook({ title: "Reclaimed", author: "Fixture" });
-    expect(f.repo.bookTorrents.reclaimOrphan(f.repo.bookTorrents.get(hash)!,next.id).book_id).toBe(next.id);
     expect(f.records.get(clientId,hash)).toEqual(record);
   } finally { f.db.close(); }
 });
@@ -124,17 +123,17 @@ test("all domain writers share ownership checks and keep conflicting acquisition
   try {
     const acq = screenAcquisitions(f.repo);
     f.repo.bookTorrents.reserve(f.reserve);
-    expect(() => f.repo.movies.bindDownload(acq.movie.id,{ clientId, nativeId: hash },{ rootId: "movies", relativePath: hash },"offer")).toThrow("another layout");
-    expect(() => f.repo.tv.bindDownload(acq.tv.id,{ clientId, nativeId: hash },{ rootId: "books", relativePath: hash },"offer")).toThrow("ownership_tag");
+    expect(() => registerVideo(f.repo.movies, acq.movie.id,{ clientId, nativeId: hash },{ rootId: "movies", relativePath: hash },"offer")).toThrow("another layout");
+    expect(() => registerVideo(f.repo.tv, acq.tv.id,{ clientId, nativeId: hash },{ rootId: "books", relativePath: hash },"offer")).toThrow("ownership_tag");
     expect(f.repo.movies.downloads(acq.movie.target_id)).toEqual([]);
     expect(f.repo.tv.downloads(acq.tv.target_id)).toEqual([]);
     const ref = { clientId, nativeId: "b".repeat(40) }, location = { rootId: "movies", relativePath: "pack" };
-    const id = f.repo.movies.bindDownload(acq.movie.id,ref,location,"first");
-    expect(f.repo.movies.bindDownload(acq.movie.id,ref,location,"retry")).toBe(id);
+    const id = registerVideo(f.repo.movies, acq.movie.id,ref,location,"first");
+    expect(registerVideo(f.repo.movies, acq.movie.id,ref,location,"retry")).toBe(id);
     expect(f.records.get(clientId,ref.nativeId)?.offer_key).toBe("first");
-    expect(() => f.repo.tv.bindDownload(acq.tv.id,ref,location,"offer")).toThrow("ownership_tag");
-    expect(() => f.repo.movies.bindDownload(999,ref,location,"offer")).toThrow("Unknown movie acquisition");
-    expect(() => f.repo.tv.bindDownload(999,ref,location,"offer")).toThrow("Unknown TV acquisition");
+    expect(() => registerVideo(f.repo.tv, acq.tv.id,ref,location,"offer")).toThrow("ownership_tag");
+    expect(() => registerVideo(f.repo.movies, 999,ref,location,"offer")).toThrow("FOREIGN KEY");
+    expect(() => registerVideo(f.repo.tv, 999,ref,location,"offer")).toThrow("ownership_tag");
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 2 });
   } finally { f.db.close(); }
 });
@@ -166,12 +165,12 @@ test("retired tombstones and execution fencing protect every shared/domain bindi
     const before = { ...JSON.parse(admission.get(key)!.value_json), users: [], retired: true };
     expect(f.db.run("UPDATE lifecycle_admissions SET value_json=? WHERE key=?", [JSON.stringify(before),key]).changes).toBe(1);
     expect(() => f.repo.bookTorrents.reserve(f.reserve)).toThrow(/retir/i);
-    expect(() => f.repo.movies.bindDownload(acq.movie.id,{ clientId, nativeId: hash },{ rootId: "movies", relativePath: hash },"offer")).toThrow(/retir/i);
-    expect(() => f.repo.tv.bindDownload(acq.tv.id,{ clientId, nativeId: hash },{ rootId: "tv", relativePath: hash },"offer")).toThrow(/retir/i);
+    expect(() => registerVideo(f.repo.movies, acq.movie.id,{ clientId, nativeId: hash },{ rootId: "movies", relativePath: hash },"offer")).toThrow(/retir/i);
+    expect(() => registerVideo(f.repo.tv, acq.tv.id,{ clientId, nativeId: hash },{ rootId: "tv", relativePath: hash },"offer")).toThrow(/retir/i);
     expect(JSON.parse(admission.get(key)!.value_json)).toEqual(before);
     const fenced = storesForJobs(f.repo.db, f.repo.jobs.guarded(() => { throw new Error("stale execution"); }));
     expect(() => fenced.bookTorrents.reserve({ ...f.reserve, infoHash: "b".repeat(40) })).toThrow("stale execution");
-    expect(() => fenced.movies.bindDownload(acq.movie.id,{ clientId, nativeId: "b".repeat(40) },{ rootId: "movies", relativePath: hash },"offer")).toThrow("stale execution");
+    expect(() => registerVideo(fenced.movies, acq.movie.id,{ clientId, nativeId: "b".repeat(40) },{ rootId: "movies", relativePath: hash },"offer")).toThrow("stale execution");
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 0 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfer_custody").get()).toEqual({ n: 0 });
   } finally { f.db.close(); }

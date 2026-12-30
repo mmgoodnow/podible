@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { readFileSync } from "node:fs";
 import {expect,spyOn,test} from "bun:test";
 import { join } from "node:path";
@@ -232,7 +233,7 @@ test.each(["registration","first","later"])("a wake racing the %s group read sur
       expect(f.signal(2)).toBe(1);
       expect(f.signal(2)).toBe(0);
       expect(f.op(0)).toMatchObject({lease,due_ms,status:"running"});
-      expect(f.repo.operations.claim(kind,{id,concurrency:4,leaseMs:30_000})).toBeNull();
+      expect(claimOperation(f.repo.operations, kind, {id,concurrency:4,leaseMs:30_000})).toBeNull();
     }
     return snapshot;
   });

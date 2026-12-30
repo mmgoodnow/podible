@@ -1,3 +1,5 @@
+import { storedEditionScore } from "../fixtures/book-publication";
+import { operationRow } from "../fixtures/operation-row";
 import { forChapterQueue, forTranscriptReads } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -37,7 +39,7 @@ test("worker transcribes a requested alternate with the active EPUB at execution
   const alternate = await add("alternate.mp3", "audio", -1);
   const stale = await add("wrong.epub", "ebook", 0);
   const job = await queueChapterAnalysisForManifestation(forChapterQueue(repo), bookId, alternate);
-  repo.assets.setManifestationPreference(stale, -1);
+  storedEditionScore(repo.assets, stale, -1);
   await add("current.epub", "ebook", 0);
   expect((await queueChapterAnalysisForManifestation(forChapterQueue(repo), bookId, alternate))?.id).toBe(job!.id);
   const reads: string[] = [];
@@ -118,7 +120,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
     });
     expect(overlap).toBe(true);
     expect([...calls].sort()).toEqual([0, 1]);
-    const runId = repo.jobs.getJobExecution(job.id)!.run_id;
+    const runId = operationRow(repo.db, job.id)!.id;
     expect(repo.operations.get(runId)?.stage).toBe("transcribe");
     await runtime.stop();
     runtime = undefined;
@@ -131,7 +133,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
     runtime = await start();
     await runtime.reconcile();
     await until(async () => repo.jobs.getJob(job.id)?.status === "succeeded");
-    expect(repo.jobs.getJobExecution(job.id)!.run_id).toBe(runId);
+    expect(operationRow(repo.db, job.id)!.id).toBe(runId);
     expect(calls.filter((index) => index === 0)).toHaveLength(1);
     expect(calls.filter((index) => index === 1)).toHaveLength(2);
     expect(repo.chapters.analysis(manifestation.id)?.status).toBe("succeeded");

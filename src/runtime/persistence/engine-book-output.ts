@@ -109,7 +109,7 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
   if (objects.length !== files.length) throw Error("Book proof does not cover every file");
   const now = new Date().toISOString();
   const bookId = request.workId, kind = request.stored === "audio" ? "audio" : "ebook";
-  const assets = new BookAssets(db, guard, () => true);
+  const assets = new BookAssets(db, guard);
   const storageItem = kind + ":" + bookId;
   const general = items.includes(storageItem);
   const performance = request.performance;

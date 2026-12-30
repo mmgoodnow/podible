@@ -1,4 +1,4 @@
-import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
+import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import { ReuseStore } from "@podible/lifecycle/reuse";
 import { fileBindings } from "../db/lifecycle/file-locations";
 import { videoMembership } from "../db/lifecycle/video-members";
@@ -432,9 +432,6 @@ export class CrossSeedRepo {
   filePages(scope: CrossSeedScope, sizes: number[]) {
     return new FileInventory(this.db).filePages(scope, sizes);
   }
-  sourceDownloads(scope: CrossSeedScope): TorrentRecord[] {
-    return [...this.sourceDownloadPages(scope)].flat();
-  }
   *sourceDownloadPages(scope: CrossSeedScope) {
     crossSeedScopeSchema.parse(scope);
     const media = scope.media;
@@ -454,26 +451,6 @@ export class CrossSeedRepo {
       if (rows.length < 128) return;
       cursor = rows.at(-1)!.id;
     }
-  }
-  saveTvProof(acquisitionId: number, jobId: number, attempt: string, source: {
-    ref: TorrentRef; location: DownloadLocation; manifest: { infoHash: string };
-  }) {
-    if (!/^tv:(attempt|reuse):\d+$/.test(attempt) || source.ref.nativeId !== source.manifest.infoHash)
-      throw new Error("Invalid TV source identity");
-    immediateTransaction(this.db, this.beforeWrite, () => {
-      const owner = typedGet(this.db, sql<{ id: number; generation: number }>`
-        SELECT t.registration_id AS id,j.execution_generation generation FROM operation_receipts j
-        JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.job_id=j.id JOIN ${sql.raw(sharedVideoTransfers("tv"))} d ON d.acquisition_id=a.id
-        JOIN lifecycle_transfers t ON d.torrent_id=t.registration_id WHERE j.id=${jobId} AND j.type='tv_acquire' AND a.id=${acquisitionId}
-        AND t.client_id=${source.ref.clientId} AND t.native_id=${source.ref.nativeId} AND t.ownership_tag='Podible TV'
-        AND json_extract(t.location_json,'$.rootId')='tv' AND json_extract(t.location_json,'$.relativePath')=${source.location.relativePath}`);
-      if (!owner || source.location.rootId !== "tv") throw new Error("TV evidence is not bound to this acquisition");
-      const key = `tv:download-proof:v1:${jobId}:${owner.generation}:${owner.id}:${attempt}`;
-      const encoded = JSON.stringify(source);
-      typedRun(this.db, dbSql.insertInto("app_state").orIgnore().values({ key, value_json: encoded, updated_at: new Date().toISOString() }));
-      if (!typedGet(this.db, dbSql.selectFrom("app_state").select("key").where("key", "=", key).where("value_json", "=", encoded)))
-        throw new Error("Conflicting TV source evidence");
-    });
   }
   *sourceProofs(scope: CrossSeedScope, torrentId: number) {
     crossSeedScopeSchema.parse(scope);

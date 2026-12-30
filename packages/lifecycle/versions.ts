@@ -181,19 +181,6 @@ export class VersionStore {
     return { scope, version:intent.version_id, revision:intent.expected_revision, items:rows.map(row => row.item_id), publisher:intent.publisher_id };
   }
 
-  recovery(scope: string, version: string) {
-    const batch = VersionStore.batch(this.db,scope,version);
-    if (!batch) return "gone";
-    const selected = typedGet(this.db, dbSql.selectFrom("lifecycle_publications as p")
-      .innerJoin("lifecycle_publications as active", join => join
-        .onRef("active.item_id", "=", "p.item_id").onRef("active.version_id", "=", "p.version_id"))
-      .select(eb => eb.fn.countAll<number>().as("n"))
-      .where("active.status", "=", "active").where("p.scope", "=", scope))!.n;
-    if (!selected) return "abort";
-    if (selected !== batch.items.length) throw new IncompletePublication(scope);
-    return "verify";
-  }
-
   clear(scope: string, version: string) {
     if (!VersionStore.batch(this.db,scope,version)) return;
     typedRun(this.db, dbSql.deleteFrom("lifecycle_publications").where("scope", "=", scope));
@@ -456,24 +443,6 @@ export class VersionStore {
           WHERE claimed.id=${item} AND backing.id=${storageItem} AND a.id=${writer} AND a.status='open'
             AND a.reservation_manifest=${sql.raw(reservationManifest)})`).changes)
       throw Error("Invalid recording coordinator");
-  }
-
-  // A later request can supply another part but cannot reparent the choice.
-  pinCoordinator(version:string, parent:number, writer:number) {
-    const result = typedRun(this.db, sql`UPDATE lifecycle_versions AS v SET coordinator_id=j.acquisition_id
-      FROM operation_receipts j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-      WHERE v.id=${version} AND j.id=${parent} AND a.status='open' AND v.coordinator_id IS NULL
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
-        AND (EXISTS (SELECT 1 FROM lifecycle_version_items i JOIN lifecycle_job_handoffs h USING(item_id)
-          WHERE i.version_id=v.id AND h.previous_job_id=j.id AND h.job_id=${writer})
-          OR (${writer}=j.id AND j.type='acquire' AND EXISTS (SELECT 1 FROM lifecycle_contributions d
-            JOIN lifecycle_release_sources r ON r.acquisition_id=d.acquisition_id AND r.release_id=d.release_id
-            JOIN lifecycle_source_pairs p ON p.acquisition_id=r.acquisition_id AND p.release_id=r.release_id
-              AND p.transfer_id=d.transfer_id
-            LEFT JOIN lifecycle_choices c ON c.version_id=v.id OR c.id=v.id
-            WHERE d.version_id=v.id AND d.job_id=j.id AND d.position=0
-              AND (c.owner_job_id=j.id OR c.id IS NULL))))`);
-    if (!result.changes) throw new Error("Invalid publication coordinator");
   }
 
   removeWork(workId: string) {

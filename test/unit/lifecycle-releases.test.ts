@@ -1,3 +1,4 @@
+import { storeVideo } from "../fixtures/video-state";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { bookInventory, videoTarget, videoAttempt } from "../fixtures/current-inventory";
@@ -49,7 +50,7 @@ test("book provider and mutable GUID live only on the shared release, not the bo
   expect(repo.get(1)).toEqual(first);
   expect(db.query("SELECT name FROM pragma_table_info('book_offers') WHERE name LIKE 'provider%'").all()).toEqual([]);
   const second = repo.create({ ...book, infoHash: "b".repeat(40) });
-  expect(repo.byProviderGuid("index", "guid")).toEqual(second);
+  expect(repo.forBook(7).find(row => row.provider_guid === "guid")).toEqual(second);
   expect(() => repo.create({ ...book, providerGuid: "other" })).toThrow();
   db.exec("UPDATE lifecycle_releases SET provider='updated', external_id=NULL WHERE id='book:1'");
   expect(repo.forBook(7)).toEqual([second, { ...first, provider: "updated", provider_guid: null }]);
@@ -105,22 +106,19 @@ function writeVideo(db: Database) {
     for (const id of [1,2]) bindTransfer(db, "movie", 4, id);
     recordVideoDecision(db, "movie", 4, decision);
   })();
-  tv.recordEpisodeRejection(6, "attempt", 1, "rejected", [1]);
-  tv.recordEpisodeRejection(6, "attempt", 1, "not-persisted", [1]);
-  tv.recordVersion(6, facts,
+  storeVideo(tv, 6, facts,
     [{ id: "f", relativePath: "path", sizeBytes: 10, episodeIds: [1], probe: {} }]);
   db.transaction(() => recordVideoDecision(db, "movie", 4, decision))();
 }
 
-test("video releases track reservations, bindings, decisions, TV rejections and facts", () => {
+test("video releases track reservations, bindings and decisions", () => {
   using live = setup();
   writeVideo(live);
   expect(snapshot(live).links).toEqual([
     ["movie:4","offer:published"],["movie:4","offer:shared"],
-    ["tv:6","offer:rejected"],["tv:6","offer:selected"],["tv:6","offer:shared"],
   ]);
-  expect(snapshot(live).releases).toEqual([["offer:published","unknown",null],["offer:rejected","unknown",null],
-    ["offer:reuse","unknown",null],["offer:selected","index",null],["offer:shared","unknown",null]]);
+  expect(snapshot(live).releases).toEqual([["offer:published","unknown",null],
+    ["offer:reuse","unknown",null],["offer:shared","one",null]]);
   live.transaction(() => {
     const decide = (json: string) => recordVideoDecision(live, "movie", 4, json);
     decide(JSON.stringify({ manualOffer: { key: "different", provider: "one" }, selection: { offerKey: "new" } }));
@@ -130,7 +128,7 @@ test("video releases track reservations, bindings, decisions, TV rejections and 
     decide("malformed");
     recordVideoDecision(live, "tv", 6, '{"selection":{"offerKey":"unused"}}');
   })();
-  expect(snapshot(live).releases).toEqual([["offer:rejected","unknown",null],["offer:reuse","unknown",null],
-    ["offer:selected","index",null],["offer:shared","two",null]]);
+  expect(snapshot(live).releases).toEqual([["offer:reuse","unknown",null],
+    ["offer:shared","unknown",null]]);
   expect(snapshot(live).links).toContainEqual(["movie:4","offer:shared"]);
 });

@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { videoProviders } from "../fixtures/video-providers";
 import { forScreenWithdrawal } from "../fixtures/inputs";
 import { expect } from "bun:test";
@@ -41,7 +42,7 @@ function fixture() {
       if (body.error) throw Error(body.error.message);
       return body.result;
     }
-    const operation = (job: number) => repo.operations.get(repo.jobs.getJobExecution(job)!.run_id)!;
+    const operation = (job: number) => repo.operations.get(operationRow(repo.db, job)!.id)!;
     function due(job: number) {
       expect(db.run("UPDATE operations SET due_ms=0 WHERE id=?", [operation(job).id]).changes).toBe(1);
     }

@@ -1,20 +1,17 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
-import { orderedRegistration } from "@podible/engine/parts";
 import type { Database } from "bun:sqlite";
-import { InventoryStore, DemandStore, LifecycleStore } from "@podible/lifecycle/store";
+import { DemandStore, LifecycleStore } from "@podible/lifecycle/store";
 import { inventory, persistedScope } from "./admission-scope";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import type { LibraryStore } from "../library-store";
 import { OperationStore } from "../operations";
 import { reuseWork } from "./acquisition-schedule";
 import type { RequestRestoration } from "../retention-relations";
-import type { DownloadLocation } from "@podible/engine/observation";
 import type { FileRecord, ItemScope, Work } from "@podible/engine/item";
 import { familyById, familyByStorage } from "@podible/application/formats";
-import type { ItemCommand, Selection } from "@podible/application/item-command";
+import type { ItemCommand } from "@podible/application/item-command";
 
-type Jobs = Pick<LibraryStore,"transaction" | "withdrawWork" | "admit" | "acquisitionParts" | "familyIdentities">;
-type OrderedChoice = {id:string; writer:number};
+type Jobs = Pick<LibraryStore,"transaction" | "withdrawWork" | "admit" | "familyIdentities">;
 
 /** Job identity and request membership are committed with the lifecycle
  * command. A caller cannot supply a user, file, transfer or attempt ID. */
@@ -23,14 +20,6 @@ export class ItemJobs {
   constructor(private db: Database, private jobs: Jobs, guard: () => void,
     private retention: RequestRestoration, readonly retirement: RetirementStore) {
     this.store = new LifecycleStore(db, undefined, guard);
-  }
-
-  assertDownload(acquisitionId:string, part:Selection, location:DownloadLocation) {
-    this.assertSelection(acquisitionId,part);
-    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_transfers").select("id").where("id", "=", part.transfer.id)
-      .where("registration_id", "is not", null).where("backend", "is", null).where("ownership_tag", "is", null)
-      .where("offer_key", "=", part.release.id).where("location_json", "=", JSON.stringify(location))))
-      throw Error("Unverified transfer ownership");
   }
 
   family(workId: string) {
@@ -98,58 +87,6 @@ export class ItemJobs {
     return typedAll(this.db, sql<FileRecord>`
       SELECT f.id,f.path,f.size_bytes AS sizeBytes FROM lifecycle_transfer_files x
       JOIN lifecycle_files f ON f.id=x.file_id WHERE x.transfer_id=${transferId}`);
-  }
-
-  assertSelection(id:string, part:Selection) {
-    this.assertPartPrefix(id,[part],0);
-  }
-
-  reservePart(acquisitionId: string, parts: readonly Selection[], position: number, ordered?: OrderedChoice) {
-    const {release,transfer} = parts[position]!;
-    if (ordered && position === 0) this.jobs.acquisitionParts.start({
-      id:ordered.id, owner:ordered.writer, offers:parts.map(part => part.release.id),
-    });
-    this.store.reserveSource({acquisitionId,release,transfer});
-  }
-
-  registerDownload({transfer,release}:Selection, location: DownloadLocation) {
-    return this.jobs.transaction(() => new InventoryStore(this.db).registerReservedTransfer(
-      transfer.id,transfer.clientId,transfer.nativeId,JSON.stringify(location),release.id));
-  }
-
-  confirmPart(acquisitionId:string, {release,transfer}:Selection, position:number, ordered?:OrderedChoice, phase?:"settle-add") {
-    this.jobs.acquisitionParts.attachSource({acquisitionId,release,transfer},position,ordered,phase);
-  }
-
-  registration(parts:readonly Selection[], ordered:OrderedChoice, confirmed:number) {
-    return orderedRegistration<null>({
-      writer:ordered.writer,offers:parts.map(part => part.release.id),confirmed,
-      read:() => this.jobs.acquisitionParts.get(ordered.id),
-      restore:() => null,
-      receipt:(_,i) => ({writer:ordered.writer,release:parts[i]!.release.id,transfer:parts[i]!.transfer.id}),
-    });
-  }
-
-  assertPartPrefix(id: string, parts: readonly Selection[], through: number, ordered?: OrderedChoice, pending = false) {
-    if (!Number.isSafeInteger(through) || through < 0 || through >= parts.length)
-      throw new Error("Mismatched selection checkpoint");
-    const identities = parts.map(({release:r,transfer:t}) => [t.id,t.clientId,t.nativeId,r.id,r.provider,r.externalId]);
-    const rows = typedAll(this.db, sql<{reserved:number;attached:number;paired:number}>`
-      SELECT t.id IS NOT NULL AND r.id IS NOT NULL AS reserved,
-        x.transfer_id IS NOT NULL AS attached, p.release_id IS NOT NULL AS paired
-      FROM json_each(${JSON.stringify(identities)}) i
-      LEFT JOIN lifecycle_transfers t ON t.id=i.value->>0 AND t.client_id=i.value->>1 AND t.native_id=i.value->>2
-      LEFT JOIN lifecycle_releases r ON r.id=i.value->>3 AND r.provider=i.value->>4 AND r.external_id=i.value->>5
-      LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=${id} AND x.transfer_id=i.value->>0
-      LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=${id} AND p.transfer_id=t.id AND p.release_id=r.id
-      ORDER BY i.key`);
-    // Only the final confirmation can precede its next (observation) checkpoint.
-    const confirmed = pending && !(through === parts.length-1 && rows[through]?.attached) ? through : through+1;
-    if (rows.length !== parts.length || !rows[through]?.reserved ||
-        rows.some((row,i) => i < confirmed ? !row.paired : row.attached))
-      throw new Error("Mismatched selection checkpoint");
-    if (ordered) this.registration(parts,ordered,confirmed);
-    return confirmed;
   }
 
   scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire",

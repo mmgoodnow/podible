@@ -1,3 +1,4 @@
+import { requestFixtureSeasons } from "../fixtures/video-state";
 import { expect, spyOn, test } from "bun:test";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import type { AppRouter } from "../../src/trpc";
@@ -14,7 +15,7 @@ test("typed HTTP catalog rails share publications, not private requests, and rej
     publishRailMovie(repo, db, admin.id, 900, "A shared movie", "2026-10-01T00:00:00Z");
     publishRailTv(repo, db, admin.id, 901, "A shared series", "2026-10-02T00:00:00Z", "2026-10-02");
     repo.movies.request(admin.id, { ...fixtureMovie, tmdbId: 902, title: "Private pending movie" }, repo.settings.ensureSettings().movies.qualityPolicy);
-    repo.tv.requestSeasons(admin.id, { ...fixtureTvEntry(), key: "tvdb:903", tmdbId: 903, tvdbId: 903, title: "Private pending TV" }, repo.settings.ensureSettings().movies.qualityPolicy, [2]);
+    requestFixtureSeasons(repo.tv, admin.id, { ...fixtureTvEntry(), key: "tvdb:903", tmdbId: 903, tvdbId: 903, title: "Private pending TV" }, repo.settings.ensureSettings().movies.qualityPolicy, [2]);
     const handle = createPodibleFetchHandler(repo.db, Date.now());
     const client = createTRPCClient<AppRouter>({ links: [httpLink({ url: "http://localhost/api/trpc", headers: { cookie: "podible_session=book-spa-reader" },
       fetch: async (url, init) => { const r = await handle(new Request(String(url), init)); return { ok: r.ok, status: r.status, headers: r.headers, json: () => r.json() }; } })] });

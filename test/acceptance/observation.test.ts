@@ -1,3 +1,4 @@
+import { movieVersionFor } from "../fixtures/video-state";
 import { videoClock } from "../fixtures/video-providers";
 import { expect, spyOn, test, setSystemTime } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -431,7 +432,7 @@ test("a missed wake during a move survives storage pressure, verification and wo
       const registered = repoRegistration()!;
       expect(registered).toMatchObject({client_id:ref.clientId,native_id:ref.nativeId});
       expect(JSON.parse(registered.location_json)).toEqual(finished.location);
-      expect(s.repo.movies.importedVersion(acquisition.id)).toBeNull();
+      expect(movieVersionFor(s.repo.movies, acquisition.id)).toBeNull();
     }
     await rename(partial,final);
     seen = {...finished,observedAt:seen.observedAt};

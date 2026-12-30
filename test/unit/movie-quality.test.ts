@@ -1,4 +1,4 @@
-import { accepts, describe } from "@podible/engine/values/preference";
+import { describe, eligibility, rate } from "@podible/engine/values/preference";
 import { expect, test } from "bun:test";
 import { policyForMovieVersion } from "@podible/movies/versions";
 import { defaultVideoQualityPolicy, publishedVideoTerms, resolutionTiers, type VideoFacts, type VideoQualityPolicy, videoFactsSchema, videoMeasurements, videoProfile, videoTerms } from "@podible/video/quality";
@@ -39,9 +39,7 @@ test("quality tiers handle cropped movie dimensions and language aliases", () =>
   expect(
     describe(videoProfile({ ...policy, audioLanguages: ["ru"] }), videoTerms({ ...facts, audioLanguages: ["rus"] })).eligibility,
   ).toBe("eligible");
-  expect(
-    accepts(videoProfile(policy), videoTerms(facts), videoTerms({ ...facts, width: 1920, height: 800 })),
-  ).toBe(true);
+
 });
 test("default policy automates valid films without inventing cut, language or HDR restrictions", () => {
   expect(describe(videoProfile(defaultVideoQualityPolicy), videoTerms({ ...facts, cut: null, dynamicRange: null, audioLanguages: [] })).eligibility).toBe("eligible");
@@ -58,7 +56,7 @@ test("wrong identity/cut/language, unknown facts and device incompatibility cann
     { width: 3840 },
   ]) {
     expect(
-      accepts(videoProfile(policy), videoTerms(facts), videoTerms({ ...facts, ...change, proper: true })),
+      eligibility(videoProfile(policy), videoTerms({ ...facts, ...change, proper: true })) === "eligible",
     ).toBe(false);
   }
   expect(
@@ -77,28 +75,19 @@ test("wrong identity/cut/language, unknown facts and device incompatibility cann
   ).toBe("needs-verification");
 });
 test("preference scores cannot beat a tier, ties do not churn, and policy changes reevaluate facts", () => {
-  const better = { ...facts, width: 1920, height: 800 };
-  expect(
-    accepts(videoProfile(policy), videoTerms(better), videoTerms({ ...facts, proper: true })),
-  ).toBe(false);
-  expect(accepts(videoProfile(policy), videoTerms(facts), videoTerms(facts))).toBe(false);
-  expect(
-    accepts(videoProfile(policy), videoTerms(facts), videoTerms({ ...facts, videoCodec: "hevc" })),
-  ).toBe(true);
-  expect(
-    accepts(videoProfile(policy), videoTerms(facts), videoTerms({ ...facts, proper: true })),
-  ).toBe(true);
-  expect(
-    accepts(videoProfile({ ...policy, audioLanguages: ["es"] }), videoTerms(facts), videoTerms({
-      ...facts,
-      audioLanguages: ["spa"],
-    })),
-  ).toBe(true);
+  const rank = (changes: Partial<VideoFacts>) => rate(videoProfile(policy), videoTerms({ ...facts, ...changes })).rank;
+  expect(rank({ width: 1920, height: 800 })).toBeGreaterThan(rank({ proper: true }));
+  expect(rank({ videoCodec: "hevc" })).toBeGreaterThan(rank({}));
+  expect(rank({ proper: true })).toBeGreaterThan(rank({}));
+  const spanish = videoProfile({ ...policy, audioLanguages: ["es"] });
+  expect(eligibility(spanish, videoTerms(facts))).toBe("ineligible");
+  expect(eligibility(spanish, videoTerms({ ...facts, audioLanguages: ["spa"] }))).toBe("eligible");
 });
+
 test("older policies cannot turn off preference for an otherwise eligible proper", () => {
-  const legacyPolicy = { ...policy, preferProper: false };
-  expect(accepts(videoProfile(legacyPolicy), videoTerms(facts), videoTerms({ ...facts, proper: true }))).toBe(true);
-  expect(accepts(videoProfile(legacyPolicy), videoTerms(facts), videoTerms({ ...facts, proper: true, cut: "director" }))).toBe(false);
+  const profile = videoProfile({ ...policy, preferProper: false });
+  expect(rate(profile, videoTerms({ ...facts, proper: true })).rank).toBeGreaterThan(rate(profile, videoTerms(facts)).rank);
+  expect(eligibility(profile, videoTerms({ ...facts, proper: true, cut: "director" }))).toBe("ineligible");
 });
 
 test("an unknown source is allowed for default or resolution-only requests while hard requirements remain binding", () => {
@@ -123,9 +112,7 @@ test("the default puts unknown at the bottom of each resolution", () => {
   const web = videoTerms({ ...facts, width: 1920, source: "web" });
   const bluray = videoTerms({ ...facts, width: 1920, source: "bluray" });
   for (const [before, after] of [[lower, unknown], [unknown, web], [web, bluray]] as const) {
-    expect(accepts(profile, before, after)).toBe(true);
-    expect(accepts(profile, after, before)).toBe(false);
-    expect(accepts(profile, after, after)).toBe(false);
+    expect(rate(profile, after).rank).toBeGreaterThan(rate(profile, before).rank);
   }
   for (const source of ["cam", "dvd", "hdtv"] as const)
     expect(describe(profile, videoTerms({ ...facts, width: 1920, source })).eligibility).toBe("ineligible");
@@ -161,8 +148,8 @@ test("only the saved ordering decides whether unlabeled 1080p beats WEB at eithe
     for (const preferNamed of [true, false]) {
       const tiers = preferNamed ? [unknown, label] : [label, unknown];
       const profile = videoProfile({ ...defaultVideoQualityPolicy, tiers });
-      expect(accepts(profile, unlabeled, named)).toBe(preferNamed);
-      expect(accepts(profile, named, unlabeled)).toBe(!preferNamed);
+      const difference = rate(profile, named).rank - rate(profile, unlabeled).rank;
+      expect(Math.sign(difference)).toBe(preferNamed ? 1 : -1);
     }
   }
 });
@@ -170,7 +157,7 @@ test("only the saved ordering decides whether unlabeled 1080p beats WEB at eithe
 test("an unlabeled tier admits no excluded named source and is never a probe fact", () => {
   const unknown = { ...facts, width: 1920, source: null };
   const profile = videoProfile({ ...defaultVideoQualityPolicy, tiers: [{ source: "unknown", resolution: 1080 }] });
-  expect(accepts(profile, null, videoTerms(unknown))).toBe(true);
+  expect(eligibility(profile, videoTerms(unknown))).toBe("eligible");
   expect(videoTerms(unknown)).toContainEqual(["unlabeled-resolution", "1080p"]);
   expect(videoTerms(unknown).some(([field]) => field === "source")).toBe(false);
   expect(videoMeasurements(unknown).some(([field]) => field.includes("unlabeled") || field.includes("source"))).toBe(false);
@@ -178,8 +165,8 @@ test("an unlabeled tier admits no excluded named source and is never a probe fac
   for (const source of ["hdtv", "web", "bluray", "cam", "dvd"] as const)
     expect(describe(profile, videoTerms({ ...unknown, source })).eligibility).toBe("ineligible");
   const onlyWeb = videoProfile({ ...defaultVideoQualityPolicy, tiers: [{ source: "web", resolution: 1080 }] });
-  expect(accepts(onlyWeb, null, videoTerms(unknown))).toBe(false);
-  expect(accepts(onlyWeb, null, videoTerms({ ...unknown, source: "web" }))).toBe(true);
+  expect(eligibility(onlyWeb, videoTerms(unknown))).not.toBe("eligible");
+  expect(eligibility(onlyWeb, videoTerms({ ...unknown, source: "web" }))).toBe("eligible");
 });
 
 test("a requested resolution preserves its exact source order and exclusions", () => {
@@ -193,6 +180,6 @@ test("a requested resolution preserves its exact source order and exclusions", (
   expect(policyForMovieVersion(configured, { resolution: 2160 }).tiers)
     .toEqual((["web", "bluray", "unknown"] as const).map(source => ({ source, resolution: 2160 })));
   const terms = (source: VideoFacts["source"]) => videoTerms({ ...facts, width: 1920, source });
-  expect(accepts(videoProfile(high), terms("web"), terms(null))).toBe(true);
-  expect(accepts(videoProfile(high), null, terms("bluray"))).toBe(false);
+  expect(rate(videoProfile(high), terms(null)).rank).toBeGreaterThan(rate(videoProfile(high), terms("web")).rank);
+  expect(eligibility(videoProfile(high), terms("bluray"))).not.toBe("eligible");
 });

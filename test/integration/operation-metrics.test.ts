@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { Worker } from "node:worker_threads";
@@ -16,7 +17,7 @@ test("oldest queue age starts at eligibility, including due waits and expired le
   expect(age()).toBe(0);
   function add(status: string, due: number) {
     const job = repo.jobs.schedule({ type: "metadata_hydration" });
-    const id = repo.jobs.getJobExecution(job.id)!.run_id;
+    const id = operationRow(repo.db, job.id)!.id;
     db.query("UPDATE operations SET status=?, due_ms=?, lease=? WHERE id=?")
       .run(status, now + due, status === "running" ? "owner" : null, id);
     return id;

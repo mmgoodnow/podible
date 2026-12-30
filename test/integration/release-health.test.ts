@@ -1,6 +1,7 @@
+import { sealVideoSource, stageVideo } from "../fixtures/video-state";
 import { registrations } from "../../src/runtime/lifecycle-readers";
 import { videoClock, videoProviders } from "../fixtures/video-providers";
-import { accepts } from "@podible/engine/values/preference";
+import { eligibility, rate } from "@podible/engine/values/preference";
 import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { videoProfile, videoTerms } from "@podible/video/quality";
@@ -20,7 +21,7 @@ import { feedTask } from "../fixtures/feed-worker";
 import type { ReleaseOffer } from "../../src/media/offers";
 import { defaultVideoQualityPolicy, type VideoQualityPolicy } from "@podible/video/quality";
 import {
-  canReplaceConfirmedNuke, reportConfirmedReleaseNuke,
+  reportConfirmedReleaseNuke,
 } from "../../src/media/release-health";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 
@@ -123,7 +124,7 @@ test("RSS repairs an unresolved nuke after an empty search without touching unre
     const report = s.report(old.source.id);
     await s.run(report.replacements[0].acquisitionId);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
-    expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).not.toBeNull();
+    expect(s.repo.releaseHealth.activeMovieTargets(old.source.id).map(row => row.targetId)).toContain(s.request.targetId);
     expect(s.repo.movies.acquisition(report.replacements[0].acquisitionId)?.finished_at).not.toBeNull();
     const searches = s.fixture.stats.searches;
     const probes = s.fixture.stats.probes;
@@ -144,7 +145,7 @@ test("RSS repairs an unresolved nuke after an empty search without touching unre
     };
     await s.run(recovery.id);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).not.toBe(old.versionId);
-    expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
+    expect(s.repo.releaseHealth.activeMovieTargets(old.source.id)).toEqual([]);
     expect(s.repo.movies.target(unrelated.request.targetId)?.active_version_id).toBe(unrelated.versionId);
     expect(s.repo.movies.acquisitions(unrelated.request.targetId)).toHaveLength(unrelatedAcquisitions);
     expect(s.fixture.stats.searches).toBe(searches);
@@ -522,9 +523,9 @@ test("unregistered tracker telemetry is not a confirmed nuke or an equal-tier pu
     const old = await s.initial();
     s.db.query("UPDATE lifecycle_transfers SET observation_json=? WHERE registration_id=?")
       .run(JSON.stringify({ state: "seeding", message: "Unregistered torrent" }), old.source.id);
-    expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
+    expect(s.repo.releaseHealth.evidence(old.source.id)).toBeNull();
     expect(s.repo.releaseHealth.isOfferBlocked(old.offer)).toBe(false);
-    expect(canReplaceConfirmedNuke(s.db, s.request.targetId, old.versionId)).toBe(false);
+
     const before = s.fixture.stats.snatches;
     s.fixture.addOffer("equal", 1920);
     const acquisition = queueMovieAcquisition(forMovieAdmission(s.repo), s.request.targetId, "upgrade").acquisition;
@@ -541,7 +542,7 @@ test("reporting a failed earlier attempt does not misidentify the successfully i
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
     expect(failed).toBeDefined();
     expect(s.report(failed.id).replacements).toEqual([]);
-    expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
+
     expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(false);
     expect(s.report(old.source.id).replacements).toHaveLength(1);
   } finally { await s.close(); }
@@ -558,7 +559,7 @@ test("a confirmed hash on another client blocks movie bytes without granting rep
     const source = s.repo.reuse.reuseTorrent({ clientId: alias.client_id, nativeId: alias.info_hash })!;
     expect(s.report(source.id).replacements).toEqual([]);
     expect(s.repo.releaseHealth.isContentFileBlocked(file.id)).toBe(true);
-    expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
+
     s.fixture.addOffer("same-quality",1920);
     await s.run(queueMovieAcquisition(forMovieAdmission(s.repo),s.request.targetId,"upgrade").acquisition.id);
     expect(s.fixture.stats.snatches).toBe(1);
@@ -573,8 +574,8 @@ test("version source is pinned independently of mutable acquisition decisions", 
     const acquisition = s.repo.movies.acquisitions(s.request.targetId)[0];
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
     s.repo.movies.decision(acquisition.id, { selection: { offerKey: failed.offer_key } });
-    expect(s.repo.releaseHealth.versionSources(old.versionId).map((source) => source.id)).toEqual([old.source.id]);
-    expect(() => s.repo.releaseHealth.bindMovieVersionSource(old.versionId, failed.id)).toThrow("another pinned source");
+    expect(s.repo.movies.versionDownloads(old.versionId).map((source) => source.id)).toEqual([old.source.id]);
+    expect(() => sealVideoSource(s.repo.db, "movie:" + old.versionId, failed.id)).toThrow("another pinned source");
     expect(s.report(failed.id).replacements).toEqual([]);
     expect(s.report(old.source.id).replacements).toHaveLength(1);
   } finally { await s.close(); }
@@ -592,11 +593,11 @@ test("a held source outside the acquisition can block publication but cannot aut
     expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", [version]).changes).toBe(1);
     s.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",
       [version, held.client_id, held.info_hash]);
-    expect(s.repo.releaseHealth.isMovieVersionBlocked(old.versionId)).toBe(false);
+    expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(false);
     expect(s.report(source.id).replacements).toEqual([]);
-    expect(s.repo.releaseHealth.versionSources(old.versionId)).toEqual([]);
+    expect(s.repo.movies.versionDownloads(old.versionId)).toEqual([]);
     expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(true);
-    expect(() => canReplaceConfirmedNuke(s.db, s.request.targetId, old.versionId)).toThrow("nuked release");
+    expect(() => stageVideo(s.repo.movies, s.request.targetId, old.versionId)).toThrow("confirmed defective");
   } finally { await s.close(); }
 });
 
@@ -607,11 +608,11 @@ test("ambiguous movie lineage cannot reuse possibly nuked bytes or grant an equa
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
     // The acquisition tried both downloads but has no proved origin for this version.
     expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", ["movie:" + old.versionId]).changes).toBe(1);
-    expect(s.repo.releaseHealth.versionSources(old.versionId)).toEqual([]);
+    expect(s.repo.movies.versionDownloads(old.versionId)).toEqual([]);
     expect(s.report(failed.id).replacements).toEqual([]);
-    expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
+
     expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(true);
-    expect(() => canReplaceConfirmedNuke(s.db, s.request.targetId, old.versionId)).toThrow("nuked release");
+    expect(() => stageVideo(s.repo.movies, s.request.targetId, old.versionId)).toThrow("confirmed defective");
   } finally { await s.close(); }
 });
 
@@ -653,10 +654,11 @@ test("enqueue failure rolls back trusted evidence and report receipt rather than
 test("replacement policy does not use nuke evidence to waive quality or identity constraints", () => {
   const policy = { ...defaultVideoQualityPolicy, cut: "theatrical", audioLanguages: ["en"] };
   const current = fixtureFacts(1920);
-  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms(fixtureFacts(1920)), true)).toBe(true);
-  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms(fixtureFacts(1280)), true)).toBe(false);
-  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms({ ...current, identityVerified: false }), true)).toBe(false);
-  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms({ ...current, cut: "extended" }), true)).toBe(false);
-  expect(accepts(videoProfile(policy), videoTerms(current), videoTerms({ ...current, audioLanguages: ["spa"] }), true)).toBe(false);
-  expect(accepts(videoProfile(policy), videoTerms({ ...current, proper: true }), videoTerms(current), true)).toBe(false);
+  const profile = videoProfile(policy);
+  const score = (facts: typeof current) => rate(profile, videoTerms(facts)).rank;
+  expect(score(fixtureFacts(1920))).toBe(score(current));
+  expect(score(fixtureFacts(1280))).toBeLessThan(score(current));
+  expect(score({ ...current, proper:true })).toBeGreaterThan(score(current));
+  for (const change of [{ identityVerified:false }, { cut:"extended" }, { audioLanguages:["spa"] }])
+    expect(eligibility(profile, videoTerms({ ...current, ...change }))).not.toBe("eligible");
 });

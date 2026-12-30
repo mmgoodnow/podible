@@ -1,3 +1,4 @@
+import { storedEditionScore } from "../fixtures/book-publication";
 import {
   forChapterInputs, forChapterQueue,
   forPreferredAudioManifestationsForBooks,
@@ -42,15 +43,15 @@ test("higher-scored M4B and EPUB additions preserve the selected MP3 and PDF unt
   const m4b = edition(20), epub = edition(30, "ebook");
   add(m4b, 0, "audio/mp4");
   const epubAsset = add(epub, 0, "application/epub+zip");
-  repo.assets.setManifestationPreference(epub, 100);
-  repo.assets.setManifestationPreference(m4b, 100);
+  storedEditionScore(repo.assets, epub, 100);
+  storedEditionScore(repo.assets, m4b, 100);
   expect(playback().audio?.manifestationId).toBe(mp3);
   expect(playback().ebook?.assetId).toBe(pdfAsset);
   activate(m4b, mp3);
   activate(epub, pdf);
   expect(playback().audio?.manifestationId).toBe(m4b);
   expect(playback().ebook?.assetId).toBe(epubAsset);
-  repo.assets.setManifestationPreference(m4b, -1);
+  storedEditionScore(repo.assets, m4b, -1);
   expect(repo.assets.editions(bookId).audio).toBeNull();
   expect(playback().ebook?.assetId).toBe(epubAsset);
 });
@@ -139,7 +140,7 @@ test("playback rejects missing parts, unsupported ebooks and damaged version lin
   expect(playback().audioOptions.map(a => a.manifestationId)).toEqual([selected]);
   expect(playback().ebook).toBeNull();
   expect(repo.transferMetrics.publishedCounts()).toMatchObject({ books: 1, ebooks: 0, audiobooks: 1 });
-  repo.assets.setManifestationPreference(selected, -1);
+  storedEditionScore(repo.assets, selected, -1);
   expect(repo.catalog.getBook(bookId)?.audioStatus).not.toBe("imported");
   expect(playback().audio).toBeNull();
   expect(playback().audioOptions.map(a => a.manifestationId)).toEqual([selected]);

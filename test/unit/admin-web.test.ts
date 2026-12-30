@@ -1,3 +1,5 @@
+import { registerVideo, observeVideo, finishVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
+import { claimOperation, operationRow } from "../fixtures/operation-row";
 import {
   forMovieAdmission, forMovieRequestView, forStateWrite, forBookAdmission,
 } from "../fixtures/inputs";
@@ -72,7 +74,7 @@ async function fixture() {
   };
   const ctx = (options: RpcOptions = {}, store = repo) => rpcContext(store, token, { startTime: NOW, providers, ...options });
   const setLifecycle = (jobId: number, patch: Partial<JobLifecycle>) => {
-    const key = repo.jobs.getJobExecution(jobId)?.run_id ?? `fixture:${jobId}`;
+    const key = operationRow(repo.db, jobId)?.id ?? `fixture:${jobId}`;
     const value = { status: "queued" as const, error: null, attempt_count: 0, next_run_at: null, updated_at: new Date(now).toISOString(), ...lifecycle.get(key), ...patch };
     lifecycle.set(key, value);
     setJob(repo.jobs, jobId, value);
@@ -124,8 +126,8 @@ async function managedSource(f: Fixture, acquisitionId: number, media: "movie" |
   await fs.mkdir(directory, { recursive: true });
   const repo = media === "movie" ? f.repo.movies : f.repo.tv;
   const ref = { clientId, nativeId: hash };
-  const id = repo.bindDownload(acquisitionId, ref, location, `offer:${hash}`);
-  repo.observeDownload(id, { ref, location, state: "downloading", complete: false, bytesDone: 0, sizeBytes: 100,
+  const id = registerVideo(repo, acquisitionId, ref, location, `offer:${hash}`);
+  observeVideo(repo, id, { ref, location, state: "downloading", complete: false, bytesDone: 0, sizeBytes: 100,
     downloadBytesPerSecond: 0, message: `Torrent engine reported a tracker or storage error ${secretUrl}`, observedAt: new Date(NOW - 600_000).toISOString() });
   return { id, directory, hash, location };
 }
@@ -156,7 +158,6 @@ describe("admin web authorization and metadata", () => {
       await expect(rpcContext(f.repo, reader, { providers: f.providers }).execute(method, input)).rejects.toMatchObject({ code: -32003 });
     }
     expect(f.fetches()).toBe(0);
-    expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     expect(f.router.routes.users.readOnly).toBe(true);
     expect(f.router.routes.migrationPlan.readOnly).toBe(true);
     expect(f.router.routes.plexServers.readOnly).toBe(true);
@@ -338,8 +339,8 @@ describe("operational facts from the execution authority", () => {
     const failed = f.job({ type: "local_files", bookId: book.id }, { status: "failed", error: `bad import ${secretUrl}`, attempt_count: 2 });
     const retry = f.job({ type: "metadata_hydration" }, { status: "queued", next_run_at: wake, error: `HTTP 503 ${secretUrl}`, attempt_count: 1 });
     const movie = downloadingMovie(f, 101);
-    const torrentId = f.repo.movies.bindDownload(movie.acquisition.id, { clientId: "private-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "owned" }, "offer");
-    f.repo.movies.observeDownload(torrentId, { ref: { clientId: "private-client", nativeId: "a".repeat(40) }, location: { rootId: "movies", relativePath: "owned" },
+    const torrentId = registerVideo(f.repo.movies, movie.acquisition.id, { clientId: "private-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "owned" }, "offer");
+    observeVideo(f.repo.movies, torrentId, { ref: { clientId: "private-client", nativeId: "a".repeat(40) }, location: { rootId: "movies", relativePath: "owned" },
       state: "downloading", complete: false, bytesDone: 40, sizeBytes: 100, downloadBytesPerSecond: 5, message: secretUrl, observedAt: new Date(NOW).toISOString() });
     f.repo.releaseInbox.ensureFeed("feed", `Provider ${secretUrl}`, "movie", new Date(NOW).toISOString());
     f.repo.releaseInbox.fail("feed", { provider: "Provider", kind: "unavailable", status: 429, retryAt: NOW + 120_000, message: `HTTP 429 ${secretUrl}` }, new Date(NOW).toISOString());
@@ -371,7 +372,7 @@ describe("operational facts from the execution authority", () => {
     await fs.mkdir(path.dirname(filename), { recursive: true });
     await fs.writeFile(filename, bytes);
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
-    const run = f.repo.jobs.getJobExecution(jobId)!.run_id;
+    const run = operationRow(f.repo.db, jobId)!.id;
     const views: AdminWebOps[] = [];
     using ports = io.ports();
     const adopt = storage.adoptBookContent;
@@ -420,7 +421,7 @@ describe("operational facts from the execution authority", () => {
     const blocked = movieAcquisition(f, 207, "succeeded");
     f.repo.movies.decision(blocked.acquisition.id, { selection: { offerKey: null } });
     f.repo.movies.event(blocked.targetId, blocked.acquisition.id, "capacity", "blocked", "Not enough space");
-    f.repo.movies.finishAcquisition(blocked.acquisition.id);
+    finishVideo(f.repo.movies, blocked.acquisition.id);
     expect(movieRequestView(forMovieRequestView(f.repo), blocked.requestId)).toMatchObject({ state: "blocked", stage: "blocked", download: null });
     expect((await f.ctx().execute(f.router.routes.ops, {})).summary.waiting).toBe(0);
   });
@@ -428,11 +429,11 @@ describe("operational facts from the execution authority", () => {
   test("available movies, completed no-match waits, withdrawals and superseded failures are not incidents", async () => {
     await using f = await fixture();
     const waiting = movieAcquisition(f, 201, "succeeded");
-    f.repo.movies.finishAcquisition(waiting.acquisition.id);
+    finishVideo(f.repo.movies, waiting.acquisition.id);
     f.repo.movies.event(waiting.targetId, waiting.acquisition.id, "waiting", "waiting", "No matching release; waiting for RSS");
     const available = movieAcquisition(f, 202, "failed");
     f.setLifecycle(f.repo.jobs.acquisitionReceipt("movie:" + available.acquisition.id), { status: "failed", error: "Publication retry failed" });
-    const version = f.repo.movies.recordVersion(available.acquisition.id, { identityVerified: true, cut: "theatrical", source: "web", width: 1920,
+    const version = storeVideo(f.repo.movies, available.acquisition.id, { identityVerified: true, cut: "theatrical", source: "web", width: 1920,
       height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false },
     [{ id: randomUUID(), relativePath: "files/available.mkv", sizeBytes: 10, probe: {} }]);
     publishFixtureMovie(f.repo.movies, available.targetId, version, 0);
@@ -474,7 +475,7 @@ describe("operational facts from the execution authority", () => {
     const movie = downloadingMovie(f, 405);
     const selected = await managedSource(f, movie.acquisition.id, "movie", "1".repeat(40), "selected");
     const old = await managedSource(f, movie.acquisition.id, "movie", "2".repeat(40), "old");
-    f.repo.movies.observeDownload(selected.id, {
+    observeVideo(f.repo.movies, selected.id, {
       ref: { clientId: privateClientId, nativeId: selected.hash }, location: selected.location,
       state: "downloading", complete: false, bytesDone: 40, sizeBytes: 100,
       downloadBytesPerSecond: 5, message: null, observedAt: new Date(NOW).toISOString(),
@@ -578,7 +579,7 @@ describe("operational facts from the execution authority", () => {
   test("live inventory stops at its global binding budget without choosing a newest source or issuing unbounded reads", async () => {
     await using f = await fixture();
     const movie = downloadingMovie(f, 405);
-    for (let n = 0; n < 101; n++) f.repo.movies.bindDownload(movie.acquisition.id,
+    for (let n = 0; n < 101; n++) registerVideo(f.repo.movies, movie.acquisition.id,
       { clientId: privateClientId, nativeId: n.toString(16).padStart(40, "0") }, { rootId: "movies", relativePath: `source-${n}` }, `offer-${n}`);
     const inventory = liveInventory(f, []);
     const result = await inventory.read();
@@ -600,7 +601,7 @@ describe("operational facts from the execution authority", () => {
       const { acquisition } = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!);
       f.setLifecycle(f.repo.jobs.acquisitionReceipt("tv:" + acquisition.id), { status: n === 301 ? "running" : "succeeded" });
       if (n === 301) currentEntryId = request.entryId;
-      if (n === 302) f.repo.tv.finishAcquisition(acquisition.id);
+      if (n === 302) finishVideo(f.repo.tv, acquisition.id);
       else {
         const source = await managedSource(f, acquisition.id, "tv", "b".repeat(40), "owned");
         rows.push(liveTorrent(source.hash, source.directory, { labels: ["Podible TV"] }));
@@ -636,9 +637,9 @@ describe("operational facts from the execution authority", () => {
     expect(result.downloads).toHaveLength(1);
     expect(result.downloads[0]).toMatchObject({ stage: "downloading", state: "downloading", job: { id: f.repo.jobs.acquisitionReceipt("tv:" + batches[0]!.id) }, sizeBytes: 100 });
     const fileId = randomUUID();
-    const version = f.repo.tv.recordVersion(batches[1]!.id, { identityVerified: true }, [{ id: fileId,
+    const version = storeVideo(f.repo.tv, batches[1]!.id, { identityVerified: true }, [{ id: fileId,
       relativePath: `files/${fileId}.mkv`, sizeBytes: 100, probe: {}, episodeIds: [members[1]!.id] }]);
-    f.repo.tv.stagePublication(request.targetId, version);
+    stageVideo(f.repo.tv, request.targetId, version);
     f.repo.tv.event(request.targetId, batches[2]!.id, "parallel:queued-publication", "publishing", "Waiting for publication");
     const staged = await liveInventory(f, [liveTorrent(source.hash, source.directory, { labels: ["Podible TV"] })]).read();
     expect(staged.activeAcquisitions.find(w => w.job.id === f.repo.jobs.acquisitionReceipt("tv:" + batches[1]!.id))?.stage).toBe("publishing");
@@ -659,11 +660,11 @@ describe("operational facts from the execution authority", () => {
       f.setLifecycle(f.repo.jobs.acquisitionReceipt("tv:" + acquisition.id), { status: "running" });
       if (published) {
         const fileId = randomUUID();
-        const version = f.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId}.mkv`,
+        const version = storeVideo(f.repo.tv, acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId}.mkv`,
           sizeBytes: 10, probe: {}, episodeIds: [request.episodeIds[0]!] }]);
-        f.repo.tv.stagePublication(request.targetId, version, 0);
-        f.repo.tv.promotePublication(request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
-        f.repo.tv.clearPublication(request.targetId, version);
+        stageVideo(f.repo.tv, request.targetId, version, 0);
+        publishVideo(f.repo.tv, request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
+        clearVideo(f.repo.tv, request.targetId, version);
       }
       cases.push({ jobId: f.repo.jobs.acquisitionReceipt("tv:" + acquisition.id), requestId: request.requestId, entryId: request.entryId, owner, published,
         href: owner || published ? `/tv/library/${request.entryId}` : null });
@@ -730,7 +731,7 @@ describe("operational facts from the execution authority", () => {
     await fs.writeFile(source, silentMp3());
     const {jobId} = await f.ctx().execute(importRouter.routes.manual,
       {bookId:book.id, mediaType:"audio", path:source}, "import.manual");
-    const claim = f.repo.operations.claim("local_files",{concurrency:1,leaseMs:60_000})!;
+    const claim = claimOperation(f.repo.operations, "local_files", {concurrency:1,leaseMs:60_000})!;
     f.repo.operations.advance(claim, () => ({to:"retry",limit:2,at:Date.now()+60_000,reason:"Old retry error"}));
     expect(f.repo.jobs.getJob(jobId)?.next_run_at).not.toBeNull();
     f.repo.jobs.cancel(jobId);
@@ -790,7 +791,7 @@ describe("operational facts from the execution authority", () => {
     const {id} = f.repo.jobs.admit({kind:"book",bookId:book.id,formats:["audio"]}).primary!.acquisition;
     let result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ title: book.title, stage: "Finding audiobook editions" });
-    const claim = f.repo.operations.claimIndependent(acquisitionWork,"acquisition:"+id)!;
+    const claim = claimOperation(f.repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:"+id })!;
     f.repo.operations.advance(claim, () => ({to:"waiting",stage:"run",deadline:Date.now()+60_000}));
     result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ stage: "Waiting for providers before retrying the audiobook search.",
@@ -825,7 +826,7 @@ describe("bounded transactional full-library refresh", () => {
     expect(results.filter((result) => !result.shared)).toHaveLength(1);
     const first = results[0]!.jobId;
     expect(f.repo.jobs.getJob(first)!.max_attempts).toBe(2);
-    expect(f.repo.jobs.pendingJobs()).toHaveLength(1);
+    expect(f.repo.jobs.listActivityJobs().filter(job => job.status === "queued" || job.status === "running")).toHaveLength(1);
     f.setLifecycle(first, { status: "succeeded" });
     const next = await f.ctx().execute(f.router.routes.refresh, {});
     expect(next.shared).toBe(false);
@@ -876,7 +877,7 @@ test("Activity preserves stopped legacy checks without reviving a retired dispat
   const kind = "dispatch-selected-copies", id = kind + ":" + "a".repeat(64);
   const stop = (key: string, type: string) => {
     store.enqueue(key, type, "enqueue", { scope: { media: "audio", targetId: book.id }, acquisitionId: 1, selectedKey: secretUrl });
-    const claim = store.claim(type, { leaseMs: 10000, concurrency: 1 })!;
+    const claim = claimOperation(store, type, { leaseMs: 10000, concurrency: 1 })!;
     store.advance(claim, () => ({ to: "retry", limit: 1, at: Date.now(), reason: providerKey }));
   };
   stop(id, kind);
@@ -895,5 +896,4 @@ test("Activity preserves stopped legacy checks without reviving a retired dispat
   expect(incidents[0]!.detail).toContain("backfill");
   expect(store.get(id)).toMatchObject({ stage: "enqueue", status: "failed", failures: 1 });
   expect(store.get(other)?.status).toBe("failed");
-  expect(f.repo.jobs.listExecutionJobs().every(job => f.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
 });

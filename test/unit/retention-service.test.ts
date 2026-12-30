@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, registerVideo, sealVideoSource } from "../fixtures/video-state";
 import {
   forAllowRecovery, forEnsurePresentIntent, forMovieAdmission, forRetentionService, forStateWrite,
 } from "../fixtures/inputs";
@@ -60,9 +61,9 @@ async function fixture({ untracked = false, multipart = false }: { untracked?: b
     await fs.writeFile(path.join(contentRoot, relativePath), Buffer.alloc(8192, 66));
     files.push({ id, relativePath, sizeBytes: 8192, probe: {} });
   }
-  const versionId = repo.movies.recordVersion(acquisition.id, facts, files);
+  const versionId = storeVideo(repo.movies, acquisition.id, facts, files);
   publishFixtureMovie(repo.movies, requested.targetId, versionId, 0);
-  repo.movies.finishAcquisition(acquisition.id);
+  finishVideo(repo.movies, acquisition.id);
   expect(db.query("UPDATE operations SET status='done' WHERE receipt=?").run(repo.jobs.acquisitionReceipt("movie:"+acquisition.id)).changes).toBe(1);
   const key = { namespace: "movie-target", id: String(requested.targetId) };
   const adapters: RetentionServiceAdapters = { transmission: null };
@@ -77,8 +78,8 @@ async function bindSeed(f: Fixture, input: { createFile?: boolean; seconds?: num
   const seedDirectory = path.join(f.settings.movies.managedRoot, "downloads", hash);
   await fs.mkdir(seedDirectory, { recursive: true });
   if (input.createFile !== false) await fs.copyFile(f.objectPath, path.join(seedDirectory, "movie.mkv"));
-  const downloadId = f.repo.movies.bindDownload(f.acquisition.id, { clientId: input.client ?? clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, "owned-offer");
-  f.repo.releaseHealth.bindMovieVersionSource(f.versionId, downloadId);
+  const downloadId = registerVideo(f.repo.movies, f.acquisition.id, { clientId: input.client ?? clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, "owned-offer");
+  sealVideoSource(f.repo.db, "movie:" + f.versionId, downloadId);
   const calls: string[] = [];
   f.adapters.transmission = { clientId, rpc: { async call(method, args) {
     calls.push(method);
@@ -306,8 +307,8 @@ describe("retention service conservative storage evidence", () => {
     const objectPath = path.join(f.contentRoot, relativePath);
     await fs.mkdir(path.dirname(objectPath), { recursive: true });
     await fs.link(f.objectPath, objectPath);
-    f.repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 8192, probe: {} }]);
-    f.repo.movies.finishAcquisition(acquisition.id);
+    storeVideo(f.repo.movies, acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 8192, probe: {} }]);
+    finishVideo(f.repo.movies, acquisition.id);
     expect(f.db.query("UPDATE operations SET status='done' WHERE receipt=?").run(f.repo.jobs.acquisitionReceipt("movie:"+acquisition.id)).changes).toBe(1);
     const result = await f.service().audit(f.key);
     expect(result.files).toHaveLength(2);

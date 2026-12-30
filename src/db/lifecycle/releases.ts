@@ -34,11 +34,6 @@ export function reserveRelease(db: Database, offerKey: string, acquisition?:stri
   if (acquisition) store.attach(acquisition,id);
 }
 
-export function recordTvRejectionRelease(db: Database, acquisitionId: number, offerKey: string) {
-
-  reserveRelease(db,offerKey,"tv:"+acquisitionId);
-}
-
 // Re-read only the attempts linked to this key. 'unknown' may mean no
 // provider or conflicting providers; a retry must not break a tie.
 function refreshProvider(db: Database, store: ReleaseStore, id: string) {
@@ -77,18 +72,5 @@ export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: n
       if (!reservation?.bound) store.retractSelection(acquisition,release_id,!!reservation);
     }
     refreshProvider(db, store, release_id);
-  }
-}
-
-export function recordTvVersionReleases(db: Database, acquisitionId: number, factsJson: string) {
-
-  const store = new ReleaseStore(db);
-  const acquisition = "tv:" + acquisitionId;
-  const keys = typedAll(db, sql<{ key: string }>`
-    WITH tv_facts(acquisition_id,body) AS (VALUES(${acquisition},${factsJson})), evidence AS (${sql.raw(tvEvidence)})
-    SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`);
-  for (const { key } of keys) {
-    reserveRelease(db,key,acquisition);
-    refreshProvider(db, store, "offer:" + key);
   }
 }

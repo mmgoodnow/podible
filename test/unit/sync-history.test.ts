@@ -1,3 +1,4 @@
+import { claimOperation, operationRow } from "../fixtures/operation-row";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
@@ -9,8 +10,8 @@ function fixture(db: Database) {
   const repo = testStores(db);
   function schedule(key: string, type: ServiceKind = "tv_sync", payload?: object, status = "done") {
     const { id } = repo.jobs.schedule({ type, payload, idempotencyKey: key });
-    const run = repo.jobs.getJobExecution(id)!.run_id;
-    const claim = repo.operations.claim(type, { id: run, concurrency: 1, leaseMs: 10000 })!;
+    const run = operationRow(repo.db, id)!.id;
+    const claim = claimOperation(repo.operations, type, { id: run, concurrency: 1, leaseMs: 10000 })!;
     repo.operations.advance(claim, () => status === "done" ? { to: "done" }
       : { to: "retry", reason: "fixture", limit: 1, at: Date.now() });
     return { id, run };
@@ -32,11 +33,11 @@ test("expire only old, successful, payload-free native syncs in bounded pages", 
   const retry = repo.jobs.schedule({ type: "tv_sync", idempotencyKey: "tv-native:55" });
   repo.jobs.cancel(retry.id);
   repo.jobs.retry(retry.id);
-  const claim = repo.operations.claim("tv_sync", {
-    id: repo.jobs.getJobExecution(retry.id)!.run_id, concurrency: 1, leaseMs: 10000,
+  const claim = claimOperation(repo.operations, "tv_sync", {
+    id: operationRow(repo.db, retry.id)!.id, concurrency: 1, leaseMs: 10000,
   })!;
   repo.operations.advance(claim, () => ({ to: "done" }));
-  expect(repo.jobs.jobExecutionGeneration(retry.id)).toBe(1);
+  expect(operationRow(repo.db, retry.id)?.generation).toBe(1);
   const cutoff = Date.now() + 100;
   db.query("UPDATE operations SET updated_ms=? WHERE id=?").run(cutoff, keep.at(-1)!.run);
   const active = repo.jobs.schedule({ type: "tv_sync", idempotencyKey: "tv-native:53" });
@@ -45,7 +46,7 @@ test("expire only old, successful, payload-free native syncs in bounded pages", 
   expect(repo.operations.pruneSyncHistory(cutoff)).toBe(0);
   for (const { id, run } of syncs) {
     expect(repo.jobs.getJob(id)).toBeNull();
-    expect(repo.jobs.getJobExecution(id)).toBeNull();
+    expect(operationRow(repo.db, id)).toBeNull();
     expect(repo.operations.get(run)).toBeNull();
   }
   const fresh = testStores(db);

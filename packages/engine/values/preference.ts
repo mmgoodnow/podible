@@ -51,17 +51,3 @@ export function describe(profile: Profile, terms: Terms) {
   }));
   return { ...requirements(profile, terms), tier, rank, preferenceScore: rank % 2 ** profile.prefer.length, breakdown };
 }
-
-export function compare(profile: Profile, previous: Terms, candidate: Terms): "unknown" | "better" | "equal" | "worse" {
-  const from = eligibility(profile, previous), to = eligibility(profile, candidate);
-  if (to !== "eligible" || from === "needs-verification") return "unknown";
-  if (from === "ineligible") return "better";
-  const before = rate(profile, previous).rank, after = rate(profile, candidate).rank;
-  return before === after ? "equal" : before > after ? "worse" : "better";
-}
-
-export function accepts(profile: Profile, previous: Terms | null, candidate: Terms, repair = false) {
-  if (!previous) return eligibility(profile, candidate) === "eligible";
-  const change = compare(profile, previous, candidate);
-  return change === "better" || (repair && change === "equal");
-}

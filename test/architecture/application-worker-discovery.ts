@@ -78,7 +78,7 @@ async function indexerAndMovie(sweep: Sweep) {
   const { releaseIds: [id] }: { releaseIds: [number] } = JSON.parse(job.payload_json!);
   expect(repo.releaseInbox.entries([id])[0]!.result.url).toContain(secret);
   await checkDelivery(sweep, f, "movie_feed_match", job.id, id, "movie");
-  expect(repo.movies.currentAcquisition(targetId)).toBeTruthy();
+  expect(repo.movies.latestAcquisition(targetId)).toBeTruthy();
 }
 
 async function checkDelivery(sweep: Sweep, f: Fixture, kind: "movie_feed_match" | "tv_feed_match" | "book_feed_match",

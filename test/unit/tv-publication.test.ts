@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { forStateWrite } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
@@ -48,8 +49,8 @@ async function setup() {
       const stored = await adoptContentFile({ contentRoot: roots.contentRoot, sourceRoot, sourcePath, fileId, expectedSize: bytes.length });
       files.push({ ...stored, probe: { verified: true }, episodeIds });
     }
-    const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files);
-    repo.tv.finishAcquisition(acquisition.id);
+    const versionId = storeVideo(repo.tv, acquisition.id, { identityVerified: true }, files);
+    finishVideo(repo.tv, acquisition.id);
     return versionId;
   };
   return { root, roots, db, repo, request, makeVersion, close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
@@ -59,9 +60,9 @@ function selectFixture(s: Awaited<ReturnType<typeof setup>>, version: number) {
   const { targetId } = s.request;
   const ids = s.repo.tv.version(version)!.episodeIds;
   const revision = s.repo.tv.target(targetId)!.revision;
-  s.repo.tv.stagePublication(targetId, version);
-  s.repo.tv.promotePublication(targetId, version, revision, { verified: ids.map(id => "tv:" + targetId + ":" + id) });
-  s.repo.tv.clearPublication(targetId, version);
+  stageVideo(s.repo.tv, targetId, version);
+  publishVideo(s.repo.tv, targetId, version, revision, { verified: ids.map(id => "tv:" + targetId + ":" + id) });
+  clearVideo(s.repo.tv, targetId, version);
 }
 
 test("TV view enumeration uses one data query and keeps staged files separate from recovery scope", async () => {
@@ -71,7 +72,7 @@ test("TV view enumeration uses one data query and keeps staged files separate fr
     const old = await s.makeVersion([[one!, two!]]);
     selectFixture(s, old);
     const pending = await s.makeVersion([[three!]]);
-    s.repo.tv.stagePublication(s.request.targetId, pending);
+    stageVideo(s.repo.tv, s.request.targetId, pending);
     const original = s.db.query.bind(s.db);
     const queries: string[] = [];
     s.db.query = ((...args: Parameters<Database["query"]>) => { queries.push(args[0]); return original(...args); }) as Database["query"];
@@ -100,7 +101,7 @@ test("withdrawal cannot turn a combined file into a single episode", async () =>
   try {
     const [one,two] = s.request.episodeIds;
     const version = await s.makeVersion([[one!,two!]]);
-    expect(() => s.repo.tv.stagePublication(s.request.targetId,version,undefined,[two!])).toThrow("combined episode");
+    expect(() => stageVideo(s.repo.tv, s.request.targetId,version,undefined,[two!])).toThrow("combined episode");
     expect(s.repo.tv.publications()).toEqual([]);
     expect(tvViewEntries(s.repo.tv,s.roots)).toEqual([]);
   } finally { await s.close(); }
@@ -202,7 +203,7 @@ test("multi-episode view rejects partial replacement and safely replaces complet
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: one, version_id: old }, { episode_id: two, version_id: old }]);
     expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(1);
     expect(await fs.realpath(oldLink)).toBe(original.contentPath);
-    s.repo.tv.abortPublication(s.request.targetId, partial);
+    clearVideo(s.repo.tv, s.request.targetId, partial);
     await reconcileTvView(s.repo.tv, s.roots);
     expect(tvViewEntries(s.repo.tv, s.roots)).toHaveLength(1);
     const complete = await s.makeVersion([[one], [two]]);
@@ -225,11 +226,11 @@ test("noncontiguous and cross-season multi-episode projections fail closed befor
     await reconcileTvView(s.repo.tv, s.roots);
     for (const coverage of [[one, three], [one, four]]) {
       const id = await s.makeVersion([coverage]);
-      s.repo.tv.stagePublication(s.request.targetId, id);
+      stageVideo(s.repo.tv, s.request.targetId, id);
       await expect(reconcileTvView(s.repo.tv, s.roots))
         .rejects.toThrow("contiguous provider episodes");
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: one, version_id: old }]);
-      s.repo.tv.abortPublication(s.request.targetId, id);
+      clearVideo(s.repo.tv, s.request.targetId, id);
     }
     expect(tvViewEntries(s.repo.tv, s.roots)).toEqual(before);
     expect(await fs.realpath(path.join(s.roots.viewRoot, before[0]!.relativePath))).toBe(before[0]!.contentPath);

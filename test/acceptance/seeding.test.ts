@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { expect, spyOn, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -55,7 +56,7 @@ test("saved search, RSS and rescan share one live add in either order", async ()
     expect(saved?.origin).toBe("acquisition-search");
     // The add reached the client, but the worker lost the reply. Keep
     // recovery leased while both competing discovery routes run.
-    const lease=f.repo.operations.claimIndependent(reuseWork,"reuse:"+saved!.command.operationId);
+    const lease=claimOperation(f.repo.operations, reuseWork.kind, { ...reuseWork, id: "reuse:"+saved!.command.operationId });
     expect(lease).not.toBeNull();
     expect(saved!.outcome).toBeUndefined();
     const selected=saved!.advertisedHash===app.hash(mirror) ? alternative : original;

@@ -1,3 +1,4 @@
+import { finishVideo, registerVideo, observeVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
 import { forMovieAdmission } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { storedTvAttempt, seedJob, admittedJob } from "./jobs";
@@ -27,7 +28,7 @@ import { safeReturnPath } from "../../src/redirects";
 import { seedTransferMetricsFixture } from "./transfer-metrics";
 import { seedActivityHistory } from "./ops-scale";
 import { seedTvCrossSeed } from "./tv-cross-seed";
-import { makeReleaseFeedFixture } from "./release-feed";
+import { archivedFeedReview, makeReleaseFeedFixture } from "./release-feed";
 
 const root = await fs.realpath(
   await fs.mkdtemp(path.join(os.tmpdir(), "movie-spa-")),
@@ -109,7 +110,7 @@ if (process.env.ADMIN_FIXTURE) {
   const waiting = repo.movies.request(viewer.id, { ...fixtureMovie, tmdbId: 202, title: "Fixture Waiting For Offers" }, settings.movies.qualityPolicy);
   const acquisition = admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), waiting.targetId, "initial"), { status: "succeeded" }).acquisition;
   repo.movies.event(waiting.targetId, acquisition.id, "admin-browser-waiting", "waiting", "No suitable release yet; monitoring feed offers automatically");
-  repo.movies.finishAcquisition(acquisition.id);
+  finishVideo(repo.movies, acquisition.id);
   repo.releaseInbox.ensureFeed("admin-fixture-feed", "Fixture provider", "movie", new Date().toISOString());
   repo.releaseInbox.fail("admin-fixture-feed", { provider: "Fixture provider", kind: "unavailable", status: 429,
     retryAt: Date.now() + 180_000, message: "HTTP 429 cooldown; provider retry data recorded" }, new Date().toISOString());
@@ -120,7 +121,7 @@ if (process.env.ADMIN_FIXTURE) {
     guid: `movie-${i + 1}`, mediaType: "movie" as const, infoHash: null, seeders: 1, leechers: 0, sizeBytes: null, raw: {},
   }));
   const [inboxTv] = repo.releaseInbox.ingest("admin-fixture-tv", [{ ...fixtureReleases[0]!, title: "Fixture TV release", guid: "tv-release", mediaType: "tv" }], new Date().toISOString());
-  repo.releaseInbox.consider(inboxTv!, "tv", 1, "fixture", failed.id, "Test consideration");
+  archivedFeedReview(repo, inboxTv!, "tv", 1, "fixture", failed.id, "Test consideration");
   repo.releaseInbox.ingest("admin-fixture-feed", fixtureReleases, new Date().toISOString());
   const feed = makeReleaseFeedFixture(repo);
   feed.recordSeed(feed.first, ["fixture-file"], "2026-11-14T20:01:00.000Z");
@@ -130,7 +131,7 @@ if (process.env.ADMIN_FIXTURE) {
   const { acquisition: upgrade } = repo.jobs.admit({ kind: "book", bookId: feed.book, formats: ["audio"], reason: "upgrade" }).primary!;
   const receipt = repo.jobs.acquisitionReceipt(upgrade.id);
   db.run("UPDATE operations SET status='done' WHERE receipt=?", [receipt]);
-  repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", receipt, "Fixture upgrade candidate");
+  archivedFeedReview(repo, feed.pending, "book:audio", feed.book, "feed-labels", receipt, "Fixture upgrade candidate");
   repo.releaseInbox.ensureFeed("admin-fixture-gap", "History provider", "movie", new Date().toISOString());
   repo.releaseInbox.succeed("admin-fixture-gap", "fixture-head", "Earlier history could not be verified", new Date().toISOString());
   seedTransferMetricsFixture(repo, feed, downloadBook.id);
@@ -179,7 +180,7 @@ if (process.env.TV_FIXTURE) {
     const location = { rootId: "tv", relativePath: "fixture-download" };
     const directory = path.join(settings.tv.managedRoot, "downloads", location.relativePath);
     await fs.mkdir(directory, { recursive: true });
-    const torrentId = repo.tv.bindDownload(batch.key!, ref, location, "fixture-transfer");
+    const torrentId = registerVideo(repo.tv, batch.key!, ref, location, "fixture-transfer");
     repo.tv.event(withGaps.targetId, batch.key!, "tv-browser-downloading", "downloading", "Downloading fixture release");
     let downloadedGiB = 0;
     acquisitionTransmission = { clientId: ref.clientId, rpc: { async call(method, args) {
@@ -188,7 +189,7 @@ if (process.env.TV_FIXTURE) {
         leftUntilDone: (8 - downloadedGiB) * 1024 ** 3, sizeWhenDone: 8 * 1024 ** 3,
         rateDownload: downloadedGiB ? 2 * 1024 ** 2 : 0, error: 0, errorString: "" }] };
     } } };
-    repo.tv.observeDownload(torrentId, { ref, location, state: "downloading", complete: false,
+    observeVideo(repo.tv, torrentId, { ref, location, state: "downloading", complete: false,
       bytesDone: 0, sizeBytes: 8 * 1024 ** 3, downloadBytesPerSecond: 0,
       message: null, observedAt: new Date().toISOString() });
     advanceTvFixture = gib => { downloadedGiB = gib; };
@@ -198,14 +199,14 @@ if (process.env.TV_FIXTURE) {
     { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, color_transfer: "bt709" },
     { codec_type: "audio", tags: { language: "jpn" } },
   ] };
-  const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{
+  const version = storeVideo(repo.tv, acquisition.id, { identityVerified: true }, [{
     id: "tv-browser-content", relativePath: "files/tv-browser-native.mkv", sizeBytes: 10, probe, episodeIds: [native.episodeIds[0]!],
   }]);
   // Synthetic persisted coverage, not a transfer or real Plex publication assertion.
-  repo.tv.stagePublication(native.targetId, version, 0);
-  repo.tv.promotePublication(native.targetId, version, 0, {verified:["tv:"+native.targetId+":"+native.episodeIds[0]!]});
-  repo.tv.clearPublication(native.targetId, version);
-  repo.tv.finishAcquisition(acquisition.id);
+  stageVideo(repo.tv, native.targetId, version, 0);
+  publishVideo(repo.tv, native.targetId, version, 0, {verified:["tv:"+native.targetId+":"+native.episodeIds[0]!]});
+  clearVideo(repo.tv, native.targetId, version);
+  finishVideo(repo.tv, acquisition.id);
   seedTvCrossSeed(repo, native.targetId, "Fixture Sequel 01 WEB", ["tv-browser-content"]);
   repo.tv.decision(acquisition.id, { plan: { files: [{ name: "native-selected-file.mkv", episodeIds: [native.episodeIds[0]!] }] }, reason: "Fixture first episode available; future intent retained" });
   repo.tv.event(native.targetId, acquisition.id, "tv-browser-event", "retained", "One native episode available; future episode intent retained");

@@ -1,3 +1,4 @@
+import { BookVersions } from "../../src/db/lifecycle/book-versions";
 import { historicalBookDispatch } from "./historical-reuse";
 import { forBookViewEntries, forScheduleBookCopies } from "./inputs";
 import type { TestStores } from "./stores";
@@ -24,4 +25,14 @@ export function publication(repo:TestStores, release:ReleaseRow, root:string):Pa
     approveCopies:()=>{historicalBookDispatch(forScheduleBookCopies(repo),release);},
     reconcileView:async asset=>{await reconcileBookView(forBookViewEntries(repo),root,undefined,asset);},
   };
+}
+
+// Arrange legacy scores for read-side and withdrawal tests. This does not
+// choose a successor. The publication store decides what remains visible.
+export function storedEditionScore(repo: import("../../src/library/book-assets").BookAssets, id: number, score: number) {
+  const db = repo["db"];
+  db.transaction(() => {
+    db.run("UPDATE manifestation_keys SET preferred_score=? WHERE id=?", [score, id]);
+    new BookVersions(db).refresh(repo.getManifestation(id)!);
+  })();
 }

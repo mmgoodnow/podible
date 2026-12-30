@@ -1,9 +1,9 @@
+import { storeVideo, sealVideoSource } from "../fixtures/video-state";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { AttemptStore, LifecycleStore, InventoryStore } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { recordVideoDecision } from "../../src/db/lifecycle/video-attempts";
-import { ReleaseHealthRepo } from "../../src/media/release-health";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { openDatabase } from "../../src/db";
 import { bookInventory, videoAttempt, videoTarget } from "../fixtures/current-inventory";
@@ -14,8 +14,6 @@ import { TvRepo } from "../../src/tv/repo";
 import { BookReleases } from "../../src/library/book-releases";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { recordTvVersion } from "../../src/db/lifecycle/video-versions";
-import { bindTvSource } from "../../src/db/lifecycle/file-proofs";
-import { finishVideoAttempt } from "../../src/db/lifecycle/video-attempts";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
 import { BookVersions } from "../../src/db/lifecycle/book-versions";
 import { fileOrigins, versionDownloads } from "../../src/db/lifecycle/origins";
@@ -56,14 +54,14 @@ function movie(downloads: number[] = [], files = ["film"]) {
     for (const id of downloads) bindTransfer(db,"movie",4,id);
   })();
   const movies = new MovieRepo(db, () => {});
-  expect(movies.recordVersion(4,fixtureFacts(),files.map(content))).toBe(1);
+  expect(storeVideo(movies, 4,fixtureFacts(),files.map(content))).toBe(1);
   return db;
 }
 
 function lostMovie(files: string[]) {
   const db = movie([1,2],files);
-  new ReleaseHealthRepo(db).bindMovieVersionSource(1,1);
-  db.transaction(() => finishVideoAttempt(db,"movie",4,"finished"))();
+  sealVideoSource(db, "movie:1",1);
+  db.transaction(() => new AttemptStore(db).finish("movie:4","then"))();
   db.exec("INSERT INTO media_content_losses VALUES('film','movie-target',1,'lost','now')");
   return db;
 }
@@ -75,14 +73,13 @@ const consumers = (db: Database) => readConsumerCount(db,{
 
 test("a new movie records both source links or neither, without a mutable app-state pin", () => {
   using db = movie([1,2]);
-  const repo = new ReleaseHealthRepo(db);
   db.exec(`CREATE TRIGGER stop_pin BEFORE INSERT ON lifecycle_version_origins BEGIN SELECT RAISE(ABORT,'stop pin'); END`);
-  expect(() => repo.bindMovieVersionSource(1,1)).toThrow("stop pin");
+  expect(() => sealVideoSource(db, "movie:1",1)).toThrow("stop pin");
   expect(links(db)).toEqual([]);
   db.exec("DROP TRIGGER stop_pin");
-  repo.bindMovieVersionSource(1,1);
-  repo.bindMovieVersionSource(1,1);
-  expect(() => repo.bindMovieVersionSource(1,2)).toThrow("another pinned source");
+  sealVideoSource(db, "movie:1",1);
+  sealVideoSource(db, "movie:1",1);
+  expect(() => sealVideoSource(db, "movie:1",2)).toThrow("another pinned source");
   expect(links(db)).toEqual([["torrent:1","managed:film"]]);
   expect(db.query("SELECT version_id,acquisition_id,transfer_id,release_id,part FROM lifecycle_version_origins").values())
     .toEqual([["movie:1","movie:4","torrent:1","offer:key",0]]);
@@ -91,15 +88,14 @@ test("a new movie records both source links or neither, without a mutable app-st
 
 test("the movie import pins the selected offer even when the registration started under another key", () => {
   using db = movie([1]);
-  const repo = new ReleaseHealthRepo(db);
   db.transaction(() => {
     recordVideoDecision(db,"movie",4,JSON.stringify({
       selection:{offerKey:"second"},publication:{versionId:1,acquisitionId:4,downloadId:1,offerKey:"second"},
     }));
-    repo.bindMovieVersionSource(1,1,"second");
+    sealVideoSource(db, "movie:1",1,"second");
     recordVideoDecision(db,"movie",4,"{}");
   })();
-  expect(repo.versionSources(1)).toMatchObject([{id:1,offerKey:"second"}]);
+  expect(versionDownloads(db,"movie:1")).toMatchObject([{id:1,offer_key:"second"}]);
   expect(fileOrigins(db,["film"])).toMatchObject([{id:1,offer_key:"second"}]);
   expect(db.query("SELECT offer_key FROM lifecycle_transfers WHERE registration_id=1").values()).toEqual([["key"]]);
 });
@@ -108,7 +104,8 @@ test("late binding uses the exact held claim, never a mutable movie receipt", ()
   using db = movie();
   db.transaction(() => {
     recordVideoDecision(db,"movie",4,JSON.stringify({publication:{acquisitionId:4,versionId:1,downloadId:1}}));
-    new InventoryStore(db).holdSource("movie:1",{client:"a",native:"aa",transfer:"torrent:1",release:"offer:key"});
+    db.run(`INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer,expected_release)
+      VALUES('movie:1','a','aa','torrent:1','offer:key')`);
   })();
   db.run("UPDATE lifecycle_acquisitions SET decision_json=json_set(decision_json,'$.publication.downloadId',2) WHERE id='movie:4'");
   expect(consumers(db).complete).toBe(false);
@@ -171,7 +168,7 @@ test.each([
 
 test("retracting a seed cannot remove a finished reuse obligation", () => {
   using db = movie([1]);
-  new ReleaseHealthRepo(db).bindMovieVersionSource(1,1);
+  sealVideoSource(db, "movie:1",1);
   publishFixtureMovie(new MovieRepo(db, () => {}),1,1,0);
   seed(db,3,"film");
   const store = new LifecycleStore(db);
@@ -202,14 +199,14 @@ test("retracting a seed cannot remove a finished reuse obligation", () => {
 
 test("neither attached alternatives nor mutable catalog receipts replace recorded origins", () => {
   using db = movie([1,2],["shared","movie"]);
-  new ReleaseHealthRepo(db).bindMovieVersionSource(1,1);
+  sealVideoSource(db, "movie:1",1);
   const shows = tvCatalog(db);
   db.transaction(() => {
     bindTransfer(db,"tv",6,1);
     // Existing shared inventory, not a new TV import of a movie-owned file.
     const facts = JSON.stringify(tvFacts);
     const id = recordTvVersion(db,shows.target(1)!,6,facts,"now",[{...content("shared"),episodeIds:[10]}]);
-    bindTvSource(db,id,6,facts);
+    new InventoryStore(db).source("tv:" + id, "tv:6", "torrent:1", "offer:key");
   })();
   seed(db,3,"shared");
   seed(db,1,"movie","original-seed");
@@ -255,7 +252,9 @@ function tvCatalog(db: Database) {
 
 function unboundTv(key = "key") {
   const db = inventoryDb(key);
-  expect(tvCatalog(db).recordVersion(6,tvFacts,[{...content("episode"),episodeIds:[10]}])).toBe(1);
+  expect(storeVideo(tvCatalog(db), 6,tvFacts,[{...content("episode"),episodeIds:[10]}])).toBe(1);
+  db.run(`INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer,expected_release)
+    VALUES('tv:1','a','aa','torrent:1',?)`, [key ? "offer:" + key : null]);
   return db;
 }
 
@@ -282,7 +281,7 @@ test("unbound source references block retirement but cannot be reused until the 
 
 test("changing a book component requires exact evidence and removes only stale links", () => {
   using db = bookInventory(inventoryDb());
-  const assets = new BookAssets(db, () => {}, () => false);
+  const assets = new BookAssets(db, () => {});
   const release = new BookReleases(db, () => {}).create({bookId:7,provider:"index",title:"A",
     mediaType:"audio",infoHash:"AA",url:"url",status:"imported"});
   const edition = assets.addManifestation({bookId:7,kind:"audio"});
@@ -299,7 +298,7 @@ test("changing a book component requires exact evidence and removes only stale l
   const reuse = ["torrent:3","asset:1"];
   expect(links(db)).toEqual([reuse]);
   db.transaction(() => {
-    const assets = new BookAssets(db, () => {}, () => false);
+    const assets = new BookAssets(db, () => {});
     const edition = assets.getManifestation(1)!;
     const versions = new BookVersions(db);
     versions.editContainer(edition,assets.getAsset(1)!,{remove:["asset:1"]});
@@ -314,7 +313,7 @@ test("changing a book component requires exact evidence and removes only stale l
     new RegistrationJournal(db).claim({clientId:"a",infoHash:"aa"},{
       operationId:crypto.randomUUID(),bindingDigest:"b",configurationDigest:"c",consumerRevision:"1",
     });
-    expect(() => new BookAssets(db, () => {}, () => false).addAsset({
+    expect(() => new BookAssets(db, () => {}).addAsset({
       bookId:7,kind:"single",mime:"audio/mpeg",totalSize:10,sourceReleaseId:1,manifestationId:1,
       sequenceInManifestation:2,files:[{path:"part2.mp3",size:10,start:0,end:9,durationMs:100}],
     })).toThrow("retiring or retired");

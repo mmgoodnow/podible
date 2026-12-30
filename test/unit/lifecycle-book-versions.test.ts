@@ -1,11 +1,12 @@
+import { storedEditionScore } from "../fixtures/book-publication";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { bookInventory } from "../fixtures/current-inventory";
 import { BookAssets } from "../../src/library/book-assets";
 import { BookReleases } from "../../src/library/book-releases";
 
-function start(db: Database, hasActiveWork = (_id: number) => false) {
-  return new BookAssets(db, () => {}, hasActiveWork);
+function start(db: Database) {
+  return new BookAssets(db, () => {});
 }
 
 const file = (path: string, start = 0) => ({ path, start, end: start + 10, size: 10, durationMs: 50 });
@@ -39,12 +40,12 @@ test("edition facts and keys survive preference changes across playable editions
   db.run("UPDATE lifecycle_versions SET created_at='changed' WHERE id='book:1'");
   expect(assets.getManifestation(1)?.created_at).toBe("changed");
   expect(active(db)).toEqual([["audio:7", "book:1"], ["ebook:7", "book:5"]]);
-  assets.setManifestationPreference(6, 1);
+  storedEditionScore(assets, 6, 1);
   // Score changes are metadata. Only an explicit publication may switch editions.
   expect(assets.getManifestation(6)?.preferred_score).toBe(1);
   expect(active(db)).toEqual([["audio:7", "book:1"], ["ebook:7", "book:5"]]);
-  assets.setManifestationPreference(6, -1);
-  assets.setManifestationPreference(5, -1);
+  storedEditionScore(assets, 6, -1);
+  storedEditionScore(assets, 5, -1);
   expect(active(db)).toEqual([["audio:7", "book:1"]]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
@@ -58,7 +59,7 @@ test("publication excludes empty editions and non-downloadable singleton ebooks"
   assets.addAsset(input(1,"playable"));
   assets.addAsset(input(3,"unsupported","application/octet-stream"));
   expect(active(db)).toEqual([["audio:7", "book:1"]]);
-  assets.setManifestationPreference(1, -1);
+  storedEditionScore(assets, 1, -1);
   expect(active(db)).toEqual([]);
   assets.addAsset(input(2, "replacement"));
   expect(active(db)).toEqual([["audio:7", "book:2"]]);
@@ -66,17 +67,15 @@ test("publication excludes empty editions and non-downloadable singleton ebooks"
 
 test("container changes reorder files and preserve per-file sources without replacing the active edition", () => {
   using db = bookInventory();
-  let busy = false;
-  const assets = start(db, () => busy);
+  const assets = start(db);
   const release = new BookReleases(db, () => {}).create({ bookId: 7, provider: "fixture", title: "Atlas",
     mediaType: "audio", infoHash: "a".repeat(40), url: "fixture" });
   const ebook = assets.addManifestation({ bookId: 7, kind: "ebook" });
   expect(() => assets.addAsset({ ...input(ebook.id, "wrong", "application/pdf"), sourceReleaseId: release.id }))
     .toThrow("does not match book or format");
-  expect(assets.pruneEmptyManifestationIfUnreferenced(ebook.id)).toBe(true);
   const audio = { bookId: 7, kind: "audio" } as const;
   const incumbent = assets.addManifestation(audio);
-  const other = assets.addAsset(input(incumbent.id, "other", "audio/mp4"));
+  assets.addAsset(input(incumbent.id, "other", "audio/mp4"));
   const parts = assets.ensureManifestation("parts", audio);
   expect(assets.ensureManifestation("parts", audio).id).toBe(parts.id);
   const version = "book:" + parts.id;
@@ -95,7 +94,6 @@ test("container changes reorder files and preserve per-file sources without repl
   db.exec(`CREATE TEMP TRIGGER preserve_member BEFORE DELETE ON lifecycle_version_files
     WHEN OLD.version_id='${version}' AND OLD.file_id=(SELECT id FROM lifecycle_files WHERE path='third')
     BEGIN SELECT RAISE(ABORT,'rewrote untouched member'); END`);
-  expect(assets.pruneEmptyManifestationIfUnreferenced(parts.id)).toBe(false);
   const pair = assets.addAsset({ ...input(parts.id, "first"), kind: "multi", totalSize: 20,
     files: [file("second", 10), file("first")] });
   expect(source()).toBeNull();
@@ -105,36 +103,18 @@ test("container changes reorder files and preserve per-file sources without repl
     { path: "third", sequence: 2, acquisition_id: "book:" + release.id },
   ]);
   expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
-  expect(assets.deleteAsset(pair.id)).toBe(true);
-  db.exec("DROP TRIGGER preserve_member");
-  expect(files()).toEqual([{ path: "third", sequence: 0, acquisition_id: "book:" + release.id }]);
-  expect(source()).toBe("book:" + release.id);
-  expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
-  assets.setManifestationPreference(parts.id, 1);
-  expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
-  busy = true;
-  expect(assets.deleteAsset(third.id)).toBe(true);
-  expect(source()).toBeNull();
-  expect(files()).toEqual([]);
-  expect(assets.getManifestation(parts.id)).toMatchObject({ total_size: 0, duration_ms: null });
-  expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
-  busy = false;
-  expect(assets.pruneEmptyManifestationIfUnreferenced(parts.id)).toBe(true);
-  expect(assets.getManifestation(parts.id)).toBeNull();
-  expect(source()).toBeUndefined();
-  expect(assets.deleteAsset(other.id)).toBe(true);
-  expect(active(db)).toEqual([]);
-  expect(db.query("SELECT * FROM lifecycle_version_items").all()).toEqual([]);
+  expect(assets.getAssetFiles(pair.id)).toHaveLength(2);
+  expect(assets.getAssetFiles(third.id)).toHaveLength(1);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("publication failure rolls back claims, preference changes and cascading asset deletion", () => {
+test("publication failure rolls back file and version claims", () => {
   using db = bookInventory();
   const assets = start(db);
   const audio = { bookId: 7, kind: "audio" } as const;
   const first = assets.addManifestation(audio);
   const second = assets.addManifestation({ ...audio, preferredScore: 1 });
-  const firstAsset = assets.addAsset(input(first.id, "first"));
+  assets.addAsset(input(first.id, "first"));
   assets.addAsset(input(second.id, "second"));
   expect(active(db)).toEqual([["audio:7", "book:" + first.id]]);
   const snapshot = () => ({
@@ -152,10 +132,6 @@ test("publication failure rolls back claims, preference changes and cascading as
       BEGIN SELECT RAISE(ABORT,'publication blocked'); END;
   `);
   expect(() => assets.addAsset({...input(first.id, "third"), sequenceInManifestation:1})).toThrow("publication blocked");
-  expect(snapshot()).toEqual(before);
-  expect(() => assets.setManifestationPreference(first.id, -1)).toThrow("publication blocked");
-  expect(snapshot()).toEqual(before);
-  expect(() => assets.deleteAsset(firstAsset.id)).toThrow("publication blocked");
   expect(snapshot()).toEqual(before);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });

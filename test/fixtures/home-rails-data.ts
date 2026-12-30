@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, requestFixtureSeasons, stageVideo, publishVideo, clearVideo } from "./video-state";
 import { forMovieAdmission } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
@@ -11,8 +12,8 @@ export function publishRailMovie(repo: TestStores, db: Database, userId: number,
   const request = repo.movies.request(userId, { ...fixtureMovie, tmdbId, title, posterUrl: `https://image.tmdb.org/t/p/w342/${tmdbId}.jpg` }, repo.settings.ensureSettings().movies.qualityPolicy);
   const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
   const fileId = randomUUID();
-  const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
-  publishFixtureMovie(repo.movies, request.targetId, version, 0); repo.movies.finishAcquisition(acquisition.id);
+  const version = storeVideo(repo.movies, acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
+  publishFixtureMovie(repo.movies, request.targetId, version, 0); finishVideo(repo.movies, acquisition.id);
   const key = `published:${request.targetId}:${version}`;
   repo.movies.event(request.targetId, null, key, "available", "Verified in Plex and ready to watch");
   db.query("UPDATE movie_events SET created_at=? WHERE event_key=?").run(date, key);
@@ -22,14 +23,14 @@ export function publishRailMovie(repo: TestStores, db: Database, userId: number,
 export function publishRailTv(repo: TestStores, db: Database, userId: number, externalId: number, title: string, date: string, airDate: string | null) {
   const entry = fixtureTvEntry();
   entry.episodes = entry.episodes.map(ep => ({ ...ep, key: ep.key.replace("700", String(externalId)), airDate }));
-  const request = repo.tv.requestSeasons(userId, { ...entry, key: `tvdb:${externalId}`, tmdbId: externalId, tvdbId: externalId, title,
+  const request = requestFixtureSeasons(repo.tv, userId, { ...entry, key: `tvdb:${externalId}`, tmdbId: externalId, tvdbId: externalId, title,
     posterUrl: `https://image.tmdb.org/t/p/w342/${externalId}.jpg` }, repo.settings.ensureSettings().movies.qualityPolicy, [1]);
   const acquisition = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
   const fileId = randomUUID();
-  const version = repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, [{ id: fileId,
+  const version = storeVideo(repo.tv, acquisition.key!, { identityVerified: true }, [{ id: fileId,
     relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [request.episodeIds[0]!] }]);
-  repo.tv.stagePublication(request.targetId, version, 0); repo.tv.promotePublication(request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
-  repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.key!);
+  stageVideo(repo.tv, request.targetId, version, 0); publishVideo(repo.tv, request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
+  clearVideo(repo.tv, request.targetId, version); finishVideo(repo.tv, acquisition.key!);
   const key = `tv-published:${request.targetId}:${version}`;
   repo.tv.event(request.targetId, null, key, "available", "Episode identity and file paths verified in Plex");
   db.query("UPDATE tv_events SET created_at=? WHERE event_key=?").run(date, key);

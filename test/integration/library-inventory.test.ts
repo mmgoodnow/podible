@@ -1,3 +1,4 @@
+import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { forMovieAdmission, forReadLibraryInventory } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -42,7 +43,7 @@ async function fixture() {
   const movie = (files: Awaited<ReturnType<typeof file>>[], active = true) => {
     const request = repo.movies.request(user.id, { ...fixtureMovie, tmdbId: Math.floor(Math.random() * 1_000_000) + 1 }, defaultVideoQualityPolicy);
     const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
-    const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), files.map(f => ({ id: randomUUID(), relativePath: f.relativePath, sizeBytes: f.size, probe: {} })));
+    const version = storeVideo(repo.movies, acquisition.id, fixtureFacts(), files.map(f => ({ id: randomUUID(), relativePath: f.relativePath, sizeBytes: f.size, probe: {} })));
     if (active) publishFixtureMovie(repo.movies, request.targetId, version, 0);
     return { request, version };
   };
@@ -69,9 +70,9 @@ test("library inventory counts only available publications, rolls up formats, an
         airDate: "2020-01-01", runtimeMinutes: 20, numbering: [{ scheme: "tvdb:aired", season: n === 3 ? 2 : 1, episode: n, absolute: n, source: "fixture" }] })) };
     const request = f.repo.tv.request(f.user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map(ep => ep.key));
     const acquisition = f.repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
-    const version = f.repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, [{ id: randomUUID(), relativePath: tv.relativePath, sizeBytes: tv.size, probe: {}, episodeIds: request.episodeIds.slice(0, 2) }]);
-    f.repo.tv.stagePublication(request.targetId, version);
-    f.repo.tv.promotePublication(request.targetId, version, 0, {verified:request.episodeIds.slice(0,2).map(id=>"tv:"+request.targetId+":"+id)}); f.repo.tv.clearPublication(request.targetId, version);
+    const version = storeVideo(f.repo.tv, acquisition.key!, { identityVerified: true }, [{ id: randomUUID(), relativePath: tv.relativePath, sizeBytes: tv.size, probe: {}, episodeIds: request.episodeIds.slice(0, 2) }]);
+    stageVideo(f.repo.tv, request.targetId, version);
+    publishVideo(f.repo.tv, request.targetId, version, 0, {verified:request.episodeIds.slice(0,2).map(id=>"tv:"+request.targetId+":"+id)}); clearVideo(f.repo.tv, request.targetId, version);
     await fs.symlink(tv.path, path.join(f.root, "plex-view.mkv")); // Derived views add no payload bytes.
     await fs.writeFile(path.join(f.roots.tv, "unregistered-download.mkv"), Buffer.alloc(9999));
     const inventory = libraryInventorySchema.parse(await readLibraryInventory(forReadLibraryInventory(f.repo)));

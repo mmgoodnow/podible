@@ -1,18 +1,16 @@
-import { accepts, describe } from "@podible/engine/values/preference";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { FamilyIdentity } from "@podible/application/formats";
-import { assertPublicationLinks, availableMovies, checkSharedLinks, movieAvailability, publicationSql } from "../db/lifecycle/publication-reads";
-import { videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
+import { availableMovies, checkSharedLinks, movieAvailability, publicationSql } from "../db/lifecycle/publication-reads";
+import { videoFiles } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { requests } from "../db/lifecycle/demand";
-import { publicationScope, promoteVideo, stagePublication, clearPublication } from "../db/lifecycle/publications";
-import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
-import { previewVideo, recordVideoDecision, videoAttempts } from "../db/lifecycle/video-attempts";
+import { publicationScope } from "../db/lifecycle/publications";
+import { attributedVideoVersions, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { recordVideoDecision, videoAttempts } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "@podible/application/video-attempt";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
-import { claimManagedFile } from "../media/file-inventory";
 import { keepRequestedItem } from "@podible/lifecycle/test-demands";
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -31,10 +29,7 @@ import {
   type VideoFacts,
   type VideoQualityPolicy,
 } from "@podible/video/quality";
-import { videoProfile, videoTerms } from "@podible/video/quality";
 import { RetentionRepo } from "../media/retention-repo";
-import { assertVersionContentAvailable } from "../media/version-content";
-import { canReplaceConfirmedNuke } from "../media/release-health";
 
 export type MovieTarget = {
   policy_key: string;
@@ -48,7 +43,7 @@ export type MovieAvailability = Pick<MovieTarget, "id" | "movie_id" | "policy_js
 export type MovieAcquisition = VideoAttempt<"movie">;
 export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   constructor(db: Database, beforeWrite: () => void) {
-    super(db, beforeWrite, "movie", "movie", "Podible Movies", movieStages);
+    super(db, beforeWrite, "movie", "movie", movieStages);
   }
   upsertMovie(input: CatalogMovie): Movie {
     const metadata = catalogMovieSchema.parse(input);
@@ -112,12 +107,6 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   hasTargets(): boolean {
     return Boolean(typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(publicationSql().moviePolicies)} LIMIT 1`));
   }
-  publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
-    return (typedAll(this.db, sql<{ id: number; facts_json: string }>`SELECT DISTINCT active_version_id AS id,facts_json
-      FROM ${movieAvailability(this.db)} WHERE movie_id=${movieId} AND active_version_id IS NOT NULL
-      ORDER BY active_version_id`))
-      .map(row => ({ id: row.id, facts: videoFactsSchema.parse(JSON.parse(row.facts_json)) }));
-  }
   request(userId: number, movie: CatalogMovie, rawPolicy: VideoQualityPolicy,
     origin?: {instance:string; externalRequestId:number}) {
     const policy = videoQualityPolicySchema.parse(rawPolicy);
@@ -152,11 +141,6 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     return typedAll(this.db, sql<{ id: number }>`SELECT r.id FROM movies m
       JOIN ${sql.raw(publicationSql().moviePolicies)} t ON t.movie_id=m.id JOIN ${sql.raw(requestReads.movie)} r ON r.target_id=t.id
       WHERE m.tmdb_id=${tmdbId} AND r.user_id=${userId} ORDER BY r.id DESC`);
-  }
-  canAccessTarget(userId: number, targetId: number): boolean {
-    return Boolean(
-      typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(requestReads.movie)} WHERE user_id=${userId} AND target_id=${targetId}`),
-    );
   }
   requestById(id: number) {
     return typedGet(this.db, sql<{
@@ -215,22 +199,8 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     if (!Array.isArray(offers)) return null;
     return releaseOfferSchema.safeParse(offers[index]).data ?? null;
   }
-  abortPublication(targetId: number, versionId: number): void {
-    this.transaction(() => {
-      if (this.target(targetId)?.active_version_id === versionId)
-        throw new Error("Cannot abort an active version");
-      clearPublication(this.db, "movie", targetId, versionId);
-    });
-  }
-  importedVersion(acquisitionId: number) {
-    return typedGet(this.db, sql<{ version_id: number }>`SELECT version_id FROM ${sql.raw(versionHistory("movie"))} WHERE acquisition_id=${acquisitionId}`)?.version_id ?? null;
-  }
   latestAcquisition(targetId: number): MovieAcquisition | null {
     return videoAttempts(this.db,"movie",{targetId,latest:true})[0] ?? null;
-  }
-
-  currentAcquisition(targetId: number) {
-    return previewVideo(this.db,"movie",targetId,null).joined[0];
   }
   latestTransferStage(targetId: number, acquisitionId: number): MovieStage | undefined {
     return typedGet(this.db, dbSql.selectFrom("movie_events").select("stage").$narrowType<{ stage: MovieStage }>()
@@ -258,79 +228,5 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
       facts: videoFactsSchema.parse(JSON.parse(row.facts_json)),
       files: videoFiles(this.db,"movie",id),
     };
-  }
-  recordVersion(
-    acquisitionId: number,
-    rawFacts: VideoFacts,
-    files: {
-      id: string;
-      relativePath: string;
-      sizeBytes: number;
-      probe: unknown;
-    }[],
-  ): number {
-    const facts = videoFactsSchema.parse(rawFacts);
-    if (!files.length) throw new Error("A movie version needs content files");
-    return this.transaction(() => {
-      const acquisition = this.acquisition(acquisitionId);
-      const target = acquisition && this.target(acquisition.target_id);
-      if (!target) throw new Error("Unknown acquisition");
-      const prior = this.importedVersion(acquisitionId);
-      if (prior !== null) return verifyRecordedVersion(this.db,"movie",this.version(prior),facts,files);
-      const now = new Date().toISOString();
-      for (const file of files) claimManagedFile(this.db, file, now);
-      return recordMovieVersion(this.db, target, acquisitionId, JSON.stringify(facts), now, files);
-    });
-  }
-  private versionMovieId(versionId: number) {
-    return typedGet(this.db, sql<{ movie_id: number }>`SELECT v.movie_id FROM ${sql.raw(videoVersionKeys(this.db,"movie"))} v
-        JOIN ${sql.raw(attributedVideoVersions(this.db,"movie"))} h ON h.version_id=v.id WHERE v.id=${versionId}`)?.movie_id;
-  }
-  private publicationQuality(target:NonNullable<ReturnType<MovieRepo["target"]>>, versionId:number) {
-    const policy = videoQualityPolicySchema.parse(JSON.parse(target.policy_json));
-    const version = this.version(versionId)!;
-    if (describe(videoProfile(policy), videoTerms(version.facts)).eligibility !== "eligible")
-      throw new Error("Version does not satisfy quality policy");
-    const repair = canReplaceConfirmedNuke(this.db, target.id, versionId);
-    const active = target.active_version_id;
-    return !active || active===versionId || repair || accepts(videoProfile(policy), videoTerms(this.version(active)!.facts), videoTerms(version.facts));
-  }
-
-  selectVersion(
-    targetId: number,
-    versionId: number,
-    expectedRevision: number,
-    options: { verified:readonly string[] },
-  ): void {
-    this.transaction(() => {
-      assertPublicationLinks(this.db,"movie",targetId);
-      assertVersionContentAvailable(this.db, "movie", versionId);
-      const target = this.target(targetId);
-      if (!target || this.versionMovieId(versionId) !== target.movie_id)
-        throw new Error("Version belongs to another movie");
-      if (target.active_version_id === versionId) return;
-      promoteVideo(this.db,"movie",targetId,versionId,expectedRevision,
-        ["movie:"+targetId],options.verified,this.publicationQuality(target,versionId));
-
-    });
-  }
-  stagePublication(targetId: number, versionId: number, publisherId?: number): void {
-    this.transaction(() => {
-      assertPublicationLinks(this.db,"movie",targetId);
-      assertVersionContentAvailable(this.db, "movie", versionId);
-      const target = this.target(targetId);
-      const version = this.version(versionId);
-      if (!target || !version || this.versionMovieId(versionId) !== target.movie_id)
-        throw new Error("Invalid movie publication identity");
-      if (!this.publicationQuality(target,versionId)) throw new Error("Replacement is not an upgrade");
-      stagePublication(this.db, "movie", targetId, versionId, target.revision, undefined, publisherId);
-    });
-  }
-  clearPublication(targetId: number, versionId: number): void {
-    this.transaction(() => {
-      if (this.target(targetId)?.active_version_id !== versionId)
-        throw new Error("Cannot retire an unpromoted publication");
-      clearPublication(this.db, "movie", targetId, versionId);
-    });
   }
 }

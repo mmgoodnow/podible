@@ -1,28 +1,15 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { assertPublicationLinks, checkSharedLinks, publicationSql } from "./publication-reads";
 import { requestReads } from "./request-reads";
-import { videoMembers } from "./video-members";
+import { attributedVideoVersions } from "./video-versions";
+import { blockedFile } from "./release-evidence";
+import { sharedPlaybackLink, videoMembers } from "./video-members";
 import type { Database } from "bun:sqlite";
 import { EvictionStore } from "@podible/lifecycle/evictions";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 
 type Family = "movie" | "tv";
-
-export function publisherExecution(db: Database, family: Family, owner: number) {
-  const acquisition = family + ":" + owner;
-  // A malformed or missing identity is inconclusive. Never take over an
-  // unresolved publication based on another acquisition's completion.
-  const writers = typedAll(db, sql<{live:number|null}>`
-    SELECT CASE WHEN kind='acquisition' AND stage='run' AND input_json->>'$.acquisitionId'=${acquisition}
-      THEN status IN ('ready','running','waiting') END AS live
-    FROM operations WHERE id=${"acquisition:" + acquisition}
-    UNION ALL
-    SELECT CASE WHEN j.type=${family + "_acquire"} AND json_extract(j.payload_json,'$.acquisitionId') IS ${owner}
-      THEN j.status IN ('ready','running','waiting') END AS live FROM operation_receipts j
-    WHERE j.acquisition_id=${acquisition} LIMIT 2`);
-  return writers.length === 1 ? writers[0]!.live : null;
-}
 
 export function publicationOwner(db: Database, family: Family, target: number) {
   const scope = family + ":" + target;
@@ -41,23 +28,6 @@ export function publicationOwner(db: Database, family: Family, target: number) {
 }
 
 export type PendingPublication = { target_id:number; version_id:number; expected_revision:number };
-
-// Re-read the fence and its exact execution together, including retries.
-// Never infer abandonment from a timestamp or an unrelated queued job.
-export function publicationRecovery(db: Database, family: Family, row: PendingPublication) {
-  const {target_id:target,version_id:version,expected_revision:revision} = row;
-  const scope = family + ":" + target;
-  if (!typedGet(db, sql`SELECT 1 FROM ${sql.raw(pendingPublications(db,family))}
-      WHERE target_id=${target} AND version_id=${version} AND expected_revision=${revision}`)) return "gone";
-  const owner = publicationOwner(db,family,target);
-
-  if (owner != null) {
-    const live = publisherExecution(db,family,owner);
-    if (live === null) throw new IncompletePublication(scope);
-    if (live) return "wait";
-  }
-  return new VersionStore(db).recovery(scope,family + ":" + version);
-}
 
 // Only a migration may infer a batch from its staged rows. Reject missing,
 // orphaned or mixed-version groups rather than resuming the wrong release.
@@ -109,10 +79,44 @@ function publicationItems(db: Database, family: Family, target: number, version:
     .select("v.item_id").where("v.version_id", "=", version).where("i.target_id", "=", target)).map(row => row.item_id);
 }
 
+// The published view must still describe the files that were approved.
+// Check the underlying rows again when Plex verification returns.
+function publicationFiles(db: Database, family: Family, target: number, version: number) {
+  assertPublicationLinks(db, family, target);
+  if (!typedGet(db, sql`SELECT 1 FROM ${sql.raw(attributedVideoVersions(db, family))} WHERE version_id=${version}`))
+    throw Error("Incomplete video recording evidence");
+  const files = typedAll(db, sql<{file_id:string; lost:number}>`
+    SELECT DISTINCT f.file_id, EXISTS (SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id) AS lost
+    FROM ${sql.raw(videoMembers(db,family))} f WHERE f.version_id=${version}`);
+  if (!files.length || files.some(file => file.lost)) throw Error("Missing or confirmed missing video content");
+  if (files.some(file => blockedFile(db,"managed:" + file.file_id))) throw Error("Cannot publish a confirmed defective file");
+}
+
+// A new link must cover the whole file. An incumbent can keep serving a
+// sibling through its verified link, or be replaced in full by the batch.
+function assertWholeFiles(db: Database, scope: string, items: readonly string[], incoming?: string) {
+  const members = JSON.stringify(items);
+  const splits = typedAll(db, sql<{version:string; item:string; sibling:string}>`
+    WITH batch AS (SELECT value AS item FROM json_each(${members}))
+    SELECT DISTINCT f.version_id AS version, b.item AS item, sibling.item_id AS sibling
+    FROM batch b JOIN lifecycle_version_files f ON f.item_id=b.item
+    JOIN lifecycle_version_files sibling ON sibling.version_id=f.version_id AND sibling.file_id=f.file_id
+    WHERE ${incoming ? sql`f.version_id=${incoming}` : sql`EXISTS (
+      SELECT 1 FROM lifecycle_publications p WHERE p.status='active'
+      AND p.item_id=b.item AND p.version_id=f.version_id) AND EXISTS (
+      SELECT 1 FROM lifecycle_publications s WHERE s.status='active'
+      AND s.item_id=sibling.item_id AND s.version_id=f.version_id)`}
+      AND sibling.item_id GLOB ${scope + ":*"} AND sibling.item_id NOT IN (SELECT item FROM batch)`);
+  if (splits.some(row => incoming || !sharedPlaybackLink(db,row.version,row.item,row.sibling)))
+    throw Error("Cannot partially invalidate a combined episode file");
+}
+
 export function stagePublication(db: Database, family: Family, target: number, id: number, revision: number,
   selected?: readonly string[], publisherId?: number, expectedRevision?: number) {
   const scope = family + ":" + target;
   const version = family + ":" + id;
+  publicationFiles(db, family, target, id);
+  if (selected) assertWholeFiles(db, scope, selected, version);
   const store = new VersionStore(db);
   const publisher = publisherId === undefined ? null : family + ":" + publisherId;
   const replay = store.isPublicationReplay(scope,version,selected,publisher,expectedRevision);
@@ -132,12 +136,6 @@ export function stagePublication(db: Database, family: Family, target: number, i
   checkSharedLinks(db,family,target);
 }
 
-export function stagedEpisodes(db: Database, version: number) {
-  return typedAll(db, dbSql.selectFrom("lifecycle_publications as p").innerJoin("lifecycle_tv_items as i", "i.item_id", "p.item_id")
-    .select("i.episode_id as episode").where("p.version_id", "=", "tv:" + version)
-    .where("p.status", "=", "staged").orderBy("i.episode_id")).map(row => row.episode);
-}
-
 export function clearPublication(db: Database, family: Family, target: number, id: number) {
   const scope = family + ":" + target;
   const version = family + ":" + id;
@@ -149,11 +147,29 @@ export function clearMovie(db:Database, target:number, revision:number) {
   return new VersionStore(db).deselect(scope,revision,scope);
 }
 
+export function publishVideoBatch(db: Database, family: Family, target: number,
+  groups: ReadonlyMap<number, readonly string[]>, publisher: number) {
+  if (!db.inTransaction) throw Error("Publication requires an activation transaction");
+  // Verify the entire plan before moving any pointer. A season may combine
+  // an existing pack, separate singles and newly acquired episodes.
+  const scope = family + ":" + target;
+  const replacing = Array.from(groups.values()).flat();
+  for (const [storage,items] of groups) {
+    const fence = typedGet(db, sql<{ revision: number }>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${scope}`);
+    if (!fence) throw Error("Unknown publication scope");
+    stagePublication(db, family, target, storage, fence.revision, items, publisher);
+    promoteVideo(db, family, target, storage, fence.revision, items, items, replacing);
+    clearPublication(db, family, target, storage);
+  }
+}
+
 export function promoteVideo(db:Database, family:Family, target:number, version:number, revision:number,
-  wanted:readonly string[], verified:readonly string[], approved:boolean) {
+  wanted:readonly string[], verified:readonly string[], batch:readonly string[]=wanted) {
+  publicationFiles(db, family, target, version);
+  assertWholeFiles(db, family + ":" + target, batch);
   const scope = family + ":" + target;
   const first = new VersionStore(db).promote({
-    version:family+":"+version,wanted,verified,quality:approved ? "replacement" : "denied",
+    version:family+":"+version,wanted,verified,quality:"replacement",
     fence:{scope,revision},
   });
   if (!first) throw Error("Selection changed during publication");

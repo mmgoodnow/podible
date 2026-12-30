@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { forMovieRequestView } from "../fixtures/inputs";
 import { pollIndexers, feedTask, discoveryTick, type FeedHost } from "../fixtures/feed-worker";
 import { expect, spyOn, test } from "bun:test";
@@ -142,7 +143,7 @@ async function setup() {
     until(async () => {
       await runtime?.reconcile();
       const failed = repo
-        .jobs.listExecutionJobs()
+        .jobs.listActivityJobs()
         .find((job) => job.status === "failed");
       if (failed)
         throw new Error(`Job ${failed.id} (${failed.type}): ${failed.error}`);
@@ -154,7 +155,7 @@ async function setup() {
     const job = repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await done(job.id);
     await wait(() =>
-      repo.jobs.listExecutionJobs().every((job) => job.status === "succeeded"),
+      repo.jobs.listActivityJobs().every(job => job.type === "acquisition"),
     );
     return job;
   };
@@ -440,7 +441,7 @@ test("committed anchors survive a later provider failure and restart without dup
     const sync = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await until(async () => { await runtime.reconcile(); return s.repo.jobs.getJob(sync.id)?.status === "failed"; });
     expect(failedAfterCommit).toBe(true);
-    const runId = s.repo.jobs.getJobExecution(sync.id)!.run_id;
+    const runId = operationRow(s.repo.db, sync.id)!.id;
     const committed = s.repo.releaseInbox.feed(feedId)!;
     expect(committed.gap_note).toBeNull();
     expect(JSON.parse(committed.boundary_json!)).toEqual(fresh.slice(0, 5).map(feedReleaseKey));
@@ -460,7 +461,7 @@ test("committed anchors survive a later provider failure and restart without dup
     await s.start();
     repo.jobs.retry(sync.id);
     await s.done(sync.id);
-    expect(repo.jobs.getJobExecution(sync.id)!.run_id).toBe(runId);
+    expect(operationRow(repo.db, sync.id)!.id).toBe(runId);
     expect(networkReads).toBe(0);
     expect(repo.releaseInbox.feed(feedId)).toEqual(committed);
     expect(s.count("release_inbox")).toBe(count);
@@ -743,7 +744,7 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
     const runtime = await s.start();
     const job = s.repo.jobs.schedule({ type: "indexer_feed_sync", maxAttempts: 1 });
     await until(async () => { await runtime.reconcile(); return s.repo.jobs.getJob(job.id)?.status === "failed"; });
-    const runId = s.repo.jobs.getJobExecution(job.id)!.run_id;
+    const runId = operationRow(s.repo.db, job.id)!.id;
     const failed = s.repo.operations.get(runId);
     expect(failed?.status).toBe("failed");
     expect(s.repo.releaseInbox.feed(feedId)).toEqual(before);
@@ -764,7 +765,7 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
     await s.start();
     s.repo.jobs.retry(job.id);
     await s.done(job.id);
-    expect(s.repo.jobs.jobExecutionGeneration(job.id)).toBe(0);
+    expect(operationRow(s.repo.db, job.id)?.generation).toBe(0);
     const blocked = s.repo.releaseInbox.feed(feedId)!;
     expect(blocked.head_key).toBe(before.head_key);
     expect(blocked.boundary_json).toBe(before.boundary_json);
@@ -1027,7 +1028,7 @@ test("an RSS upgrade received during publication waits for its owner then promot
     const original = movie.target().active_version_id!;
     expect(original).toBeNumber();
     expect(pending).toBeDefined();
-    const operation = s.repo.jobs.getJobExecution(pending!.source)!.run_id;
+    const operation = operationRow(s.repo.db, pending!.source)!.id;
     s.repo.operations.wake(operation);
     expect(await feedTask(s.context,pending!.receipt)).toBe("done");
     const deliveries = movie.deliveries();

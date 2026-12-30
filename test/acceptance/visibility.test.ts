@@ -1,3 +1,4 @@
+import { archivedFeedReview } from "../fixtures/release-feed";
 import { videoProviders } from "../fixtures/video-providers";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { rpcContext } from "../fixtures/rpc";
@@ -36,7 +37,7 @@ test("the feed explains a rejected pack without blaming another listing reviewed
   const {acquisition}=storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery", episodes: request.episodeIds }).primary!);
   const job=repo.jobs.acquisitionReceipt("tv:"+acquisition.id);
 
-  repo.releaseInbox.consider(second!,"tv",request.targetId,"1",job,"private");
+  archivedFeedReview(repo, second!,"tv",request.targetId,"1",job,"private");
   repo.jobs.schedule({type:"tv_feed_match",payload:{releaseIds:[first,second]}});
   await operationDispatcher({...f.context,tvServices:tv.services})();
   await operationDispatcher({...f.context,tvServices:tv.services})();

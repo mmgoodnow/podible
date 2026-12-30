@@ -1,3 +1,4 @@
+import { operationRow } from "../operation-row";
 import { Database } from "bun:sqlite";
 import path from "node:path";
 import * as objects from "../../../src/media/managed-object";
@@ -61,7 +62,7 @@ let tick: () => Promise<unknown>;
   if (previous) repo.operations.signalTransfers();
   tick = async () => {
     const advanced = await next();
-    const id = repo.jobs.getJobExecution(jobId)!.run_id;
+    const id = operationRow(repo.db, jobId)!.id;
     if (repo.operations.get(id)?.status === "waiting") await run.checkpoint("transfer");
     return advanced;
   };

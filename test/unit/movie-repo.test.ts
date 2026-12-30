@@ -1,3 +1,4 @@
+import { storeVideo, publishVideo } from "../fixtures/video-state";
 import { forMovieAdmission, forScreenWithdrawal } from "../fixtures/inputs";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
@@ -42,7 +43,7 @@ test("movie requests share compatible targets, retain user ownership and enqueue
     expect(repo.movies.request(users[0]!.id, movie, policy).requestId).toBe(
       first.requestId,
     );
-    expect(repo.movies.canAccessTarget(999, first.targetId)).toBe(false);
+    expect(repo.movies.requests(999).some(row => row.targetId === first.targetId)).toBe(false);
     expect(repo.movies.requests(users[1]!.id)).toHaveLength(1);
     expect(
       repo.movies.request(users[0]!.id, movie, { ...policy, cut: "extended" })
@@ -118,7 +119,7 @@ test("movie writes respect execution fencing, version identity and publication r
       audioLanguages: ["en"],
       proper: false,
     };
-    const id = repo.movies.recordVersion(a.id, facts, [
+    const id = storeVideo(repo.movies, a.id, facts, [
       {
         id: "file-a",
         relativePath: "objects/a.mkv",
@@ -126,23 +127,9 @@ test("movie writes respect execution fencing, version identity and publication r
         probe: {},
       },
     ]);
-    expect(() => repo.movies.recordVersion(a.id, facts, [])).toThrow(
-      "needs content files",
-    );
-    expect(
-      repo.movies.recordVersion(a.id, facts, [
-        {
-          id: "file-a",
-          relativePath: "objects/a.mkv",
-          sizeBytes: 100,
-          probe: {},
-        },
-      ]),
-    ).toBe(id);
-    expect(() => repo.movies.selectVersion(target.targetId, id, 0, {verified:["movie:"+target.targetId]})).toThrow("changed during publication");
+    expect(() => publishVideo(repo.movies, target.targetId, id, 0, {verified:["movie:"+target.targetId]})).toThrow("changed during publication");
     expect(repo.movies.target(target.targetId)).toMatchObject({ active_version_id: null, revision: 0 });
     publishFixtureMovie(repo.movies, target.targetId, id, 0);
-    repo.movies.selectVersion(target.targetId, id, 0, {verified:["movie:"+target.targetId]});
     expect(repo.movies.target(target.targetId)?.revision).toBe(1);
     expect(repo.movies.target(target.targetId)?.active_version_id).toBe(id);
     expect(repo.movies.version(id)?.files[0]?.id).toBe("file-a");
@@ -151,8 +138,8 @@ test("movie writes respect execution fencing, version identity and publication r
       { ...movie, tmdbId: 43 },
       policy,
     );
-    expect(() => repo.movies.selectVersion(other.targetId, id, 0, {verified:["movie:"+other.targetId]})).toThrow(
-      "another movie",
+    expect(() => publishVideo(repo.movies, other.targetId, id, 0, {verified:["movie:"+other.targetId]})).toThrow(
+      "changed during publication",
     );
     const fenced = storesForJobs(repo.db, repo.jobs.guarded(() => {
       throw new Error("stale owner");

@@ -79,8 +79,7 @@ test("the worker upgrade from revision 61 preserves saved alternatives and their
     const store = new SelectionStore(upgraded);
     expect(store.get(scope.media, 47, selected.key)).toEqual(saved.first);
     expect(store.get(scope.media, 48, selected.key)).toEqual(saved.later);
-    expect(store.forSource(scope, 49, selected.key)).toEqual([...saved.first.copies, ...saved.later.copies]);
-    expect(store.forSource(scope, 48, selected.key)).toEqual([...saved.later.copies, ...saved.first.copies]);
+    for (const copy of [...saved.first.copies, ...saved.later.copies]) expect(store.copy(copy.id)).toEqual(copy);
     expect(upgraded.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

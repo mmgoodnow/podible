@@ -4,7 +4,6 @@ import { admit, type AdmissionCommand } from "./lifecycle/admission";
 import type { WithdrawalPlan } from "@podible/engine/demand";
 import { assertPositiveInt } from "./positive-id";
 import { reservedAcquisitions } from "./lifecycle/reservations";
-import { AcquisitionParts } from "./lifecycle/parts";
 import { consumerManifest } from "@podible/lifecycle/store";
 import { bookRegistrationSql } from "./lifecycle/transfer-links";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdraw-operations";
@@ -86,16 +85,6 @@ export class LibraryStore {
       return this.getJob(receipt)!;
     });
   }
-
-  getJobExecution(id: number) {
-    return typedGet(this.db, dbSql.selectFrom("operations").select("id as run_id").where("receipt","=",id));
-  }
-  jobExecutionGeneration(id: number) {
-    return typedGet(this.db, dbSql.selectFrom("operations").select("generation").where("receipt","=",id))?.generation ?? null;
-  }
-  jobDedupeKey(id: number) {
-    return typedGet(this.db, dbSql.selectFrom("operations").select("dedupe_key").where("receipt","=",id))?.dedupe_key ?? null;
-  }
   getJobStatuses(ids: number[]): Map<number, JobStatus> {
     if (!ids.length) return new Map();
     const rows = typedAll(this.db, sql<{receipt:number;status:string}>`SELECT receipt,status FROM operations
@@ -149,18 +138,12 @@ export class LibraryStore {
     return new Map(this.jobRows(this.jobQuery(true).where(sql<boolean>`j.id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`))
       .map(job => [job.id, job]));
   }
-  listExecutionJobs(): JobRow[] {
-    return this.jobRows(this.jobQuery().where("j.type","in",serviceKinds).where("j.status","!=","done").orderBy("j.id"));
-  }
   listActivityJobs(): JobRow[] {
     return this.jobRows(this.jobQuery(true).where(eb => eb.or([
       eb("j.type","in",[...serviceKinds,"acquisition"]),
       eb.and([eb("j.type","=","torrent_reuse"),eb("j.status","=","failed")]),
     ]))
       .where("j.status","in",["ready","running","waiting","failed"]).orderBy("j.id"));
-  }
-  pendingJobs() {
-    return this.listActivityJobs().filter(job => job.status === "queued" || job.status === "running");
   }
   listRecentJobs(limit = 25): JobRow[] {
     return this.jobRows(this.jobQuery(true).orderBy("j.id", "desc").limit(Math.max(1, Math.trunc(limit))));
@@ -183,7 +166,6 @@ export class LibraryStore {
       .where(sql<boolean>`CAST(json_extract(j.payload_json,'$.manifestationId') AS INTEGER)=${id}`)
       .orderBy("j.id","desc").limit(1))[0] ?? null;
   }
-  get acquisitionParts() { return new AcquisitionParts(this.db,this.beforeWrite); }
   activeBookDownloads(scope?: number | number[]) {
     return typedAll(this.db, sql<{
       job_id:number; release_id:number; book_id:number; media_type:BookFormat; info_hash:string; registration_id:number;
@@ -220,13 +202,6 @@ export class LibraryStore {
     const keys = new Map(formats.map(format=>[format+":"+bookId,format]));
     return reservedAcquisitions(this.db,[...keys.keys()]).filter(row=>row.occupied && row.items.length)
       .map(({owner,items,specific})=>({acquisition:owner.id,items:items.map(id=>keys.get(id)!),specific}));
-  }
-  hasEditionWork(id:number) {
-    return !!typedGet(this.db,sql`SELECT 1 FROM operations o
-      WHERE o.status IN ('ready','running','waiting','failed') AND (
-        (o.status<>'failed' AND o.kind NOT IN ('download','import') AND CAST(o.input_json->>'$.manifestationId' AS INTEGER)=${id})
-        OR (o.kind<>'download' AND EXISTS(SELECT 1 FROM lifecycle_contributions d
-          WHERE d.job_id=o.receipt AND d.version_id=${"book:"+id}))) LIMIT 1`);
   }
   latestDiscovery(bookId:number, policy:string) {
     return typedGet(this.db, this.discoveries().select("o.receipt")

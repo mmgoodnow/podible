@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { forTranscriptReads } from "../fixtures/inputs";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -43,7 +44,7 @@ async function fixture() {
     payload: { manifestationId: manifestation.id, ebookAssetId: ebook.id } });
   const ctx = { db: repo.db, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} };
   await tickJob(ctx, job.id);
-  expect(repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)?.stage).toBe("transcribe");
+  expect(repo.operations.get(operationRow(repo.db, job.id)!.id)?.stage).toBe("transcribe");
   const advance = (chapterDeps: Partial<ChapterAnalysisDeps>, current = repo) =>
     tickJob({ ...ctx, db: current.db, chapterDeps }, job.id);
   return { root, db, dbPath, repo, manifestation, job, advance };
@@ -80,7 +81,7 @@ describe("durable chapter pipeline", () => {
       try {
         const repo = testStores(reopened);
         if (interruption === "chunk") await f.advance(deps, repo);
-        const pending = repo.operations.get(repo.jobs.getJobExecution(f.job.id)!.run_id)!;
+        const pending = repo.operations.get(operationRow(repo.db, f.job.id)!.id)!;
         expect(pending.stage).toBe("curate");
         expect(JSON.parse(pending.state_json!).transcript).toBe(repo.chapters.transcript(f.manifestation.id)?.transcript_path);
         expect(pending.state_json).not.toContain('"words":');
@@ -142,7 +143,7 @@ describe("durable chapter pipeline", () => {
     try {
       await f.advance(deps);
       await expect(f.advance(deps)).rejects.toThrow("lost exclusive ownership");
-      const state = f.repo.operations.get(f.repo.jobs.getJobExecution(f.job.id)!.run_id)!.state_json!;
+      const state = f.repo.operations.get(operationRow(f.repo.db, f.job.id)!.id)!.state_json!;
       expect(Object.values(JSON.parse(state).decisions)).toEqual([{ accepted: true, node: 1 }]);
       expect(state.length).toBeLessThan(1000);
       expect(state).not.toContain("large transcript");

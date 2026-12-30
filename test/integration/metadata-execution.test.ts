@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -51,7 +52,7 @@ test("SQLite metadata failures preserve independent book progress and replay com
     expect(repo.catalog.getBookRow(secondMissing.id)?.openlibrary_hydrated_at).toBeNull();
     const callsBeforeRetry = foundDetails;
     expect(callsBeforeRetry).toBeGreaterThan(0);
-    const runId = repo.jobs.getJobExecution(job.id)!.run_id;
+    const runId = operationRow(repo.db, job.id)!.id;
     await runtime.stop();
     fixed = true;
     repo.jobs.retry(job.id);
@@ -59,7 +60,7 @@ test("SQLite metadata failures preserve independent book progress and replay com
     await until("succeeded");
     expect(repo.catalog.getBookRow(missing.id)?.description).toBe("Metadata is available.");
     expect(repo.catalog.getBookRow(secondMissing.id)?.description).toBe("Metadata is available.");
-    expect(repo.jobs.getJobExecution(job.id)?.run_id).toBe(runId);
+    expect(operationRow(repo.db, job.id)?.id).toBe(runId);
     expect(foundDetails).toBe(callsBeforeRetry);
   } finally {
     await runtime.stop();

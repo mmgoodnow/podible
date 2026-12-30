@@ -1,3 +1,5 @@
+import { writerDestination } from "../../src/db/lifecycle/writer-destinations";
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { archivedImport } from "../fixtures/archived-book";
 import type { Database } from "bun:sqlite";
@@ -35,7 +37,7 @@ test("book outputs: only recorded producers survive restart regardless of import
   const unknown = [add("manual"),add("missing","import:9999"),add("wrong","import:"+other),
     add("noncanonical","import:0"+newer)];
   // Historical state only: the old job already finished with a committed file.
-  const run = repo.jobs.getJobExecution(direct)!.run_id;
+  const run = operationRow(repo.db, direct)!.id;
   db.run("UPDATE operations SET kind='download' WHERE id=?", [run]);
   // Removing the old keys cannot erase a claim, nor can adding one create it.
   db.run("UPDATE assets SET import_key=NULL");
@@ -46,11 +48,9 @@ test("book outputs: only recorded producers survive restart regardless of import
     .toEqual([[child,first],[direct,second]]);
   for (const [producer,asset] of [[child,first],[direct,second]] as const) {
     expect(repo.assets.findAssetByProducer(producer)?.id).toBe(asset);
-    expect(repo.assets.producerForAsset(asset)).toBe(producer);
     expect(reviewProducer(db,job(),[asset])).toBe(producer);
   }
   expect(reviewProducer(db,job(),[first,second])).toBeUndefined();
-  for (const id of unknown) expect(repo.assets.producerForAsset(id)).toBeNull();
   for (const id of [parent,newer,other]) expect(repo.assets.findAssetByProducer(id)).toBeNull();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
@@ -70,8 +70,6 @@ test("one operation can commit separate contributions and retry them out of orde
   expect(repo.assets.addAsset(first)).toEqual(a);
   expect(repo.assets.addAsset(second)).toEqual(b);
   expect(repo.assets.findAssetByProducer(producerJobId,1)?.id).toBe(b.id);
-  expect(repo.assets.producerForAsset(a.id)).toBe(producerJobId);
-  expect(repo.assets.producerForAsset(b.id)).toBe(producerJobId);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -81,14 +79,13 @@ test("removing a transfer preserves its contribution but revokes permission to w
   const producerJobId = job();
   const asset = repo.assets.addAsset({...input("file"),producerJobId});
   const writer = repo.jobs.getJob(producerJobId)!;
-  const grant = repo.jobs.acquisitionParts.destination(writer)!;
+  const grant = writerDestination(db,writer)!;
   db.exec("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('old','client','hash')");
   db.run("UPDATE lifecycle_contributions SET transfer_id='old' WHERE id=?", [grant.contributionId]);
   db.run("DELETE FROM lifecycle_transfers WHERE id='old'");
   initializeApplication(db);
-  expect(repo.assets.producerForAsset(asset.id)).toBe(producerJobId);
   expect(repo.assets.findAssetByProducer(producerJobId)?.id).toBe(asset.id);
-  expect(repo.jobs.acquisitionParts.destination(writer)).toBeNull();
+  expect(writerDestination(db,writer)).toBeNull();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -110,12 +107,10 @@ test("book outputs: import commits once with its asset and files", () => {
   expect(repo.assets.addAsset(write).id).toBe(asset.id);
   expect(() => repo.assets.addAsset({...write,sequenceInManifestation:1})).toThrow("Import identity reused");
   expect(repo.assets.findAssetByProducer(producerJobId)?.id).toBe(asset.id);
-  expect(repo.assets.producerForAsset(asset.id)).toBe(producerJobId);
   db.run("UPDATE assets SET import_key=NULL");
   expect(() => repo.assets.addAsset({...input("second"),producerJobId})).toThrow();
   expect(repo.assets.findAssetByProducer(producerJobId)?.id).toBe(asset.id);
   const fake = repo.assets.addAsset({...input("fake"),importKey:"import:"+producerJobId});
-  expect(repo.assets.producerForAsset(fake.id)).toBeNull();
   expect(() => repo.assets.addAsset(write)).toThrow("Import identity reused");
   db.run("DELETE FROM assets WHERE id=?",[asset.id]);
   expect(repo.assets.findAssetByProducer(producerJobId)).toBeNull();

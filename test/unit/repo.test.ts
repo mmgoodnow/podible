@@ -1,3 +1,4 @@
+import { claimOperation, operationRow } from "../fixtures/operation-row";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
@@ -9,7 +10,6 @@ import { initializeApplication } from "../../src/db";
 import { storesForJobs, testStores, type TestStores } from "../fixtures/stores";
 import { buildLibraryPlayback } from "../../src/application/playback";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
-import { queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { importRouter } from "../../src/rpc/import-router";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { silentMp3 } from "../mocks/book-torrent";
@@ -41,7 +41,7 @@ describe("books repo", () => {
       const {id} = repo.jobs.admit({kind:"book",bookId:book.id,formats:["audio"]}).primary!.acquisition;
       const run = "acquisition:" + id;
       if (status !== "ready") {
-        const claim = repo.operations.claimIndependent(acquisitionWork,run)!;
+        const claim = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
         if (status === "waiting") repo.operations.advance(claim, () => ({to:"waiting",stage:"run",deadline:Date.now()+60_000}));
         if (status === "failed") repo.operations.advance(claim, () => ({to:"retry",limit:1,reason:"offline",at:Date.now()}));
       }
@@ -54,7 +54,7 @@ describe("books repo", () => {
       } else {
         expect(repo.catalog.deleteBook(book.id)).toBe(true);
         expect(testStores(db).operations.get(run)?.status).toBe("cancelled");
-        expect(repo.operations.claimIndependent(acquisitionWork,run)).toBeNull();
+        expect(claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })).toBeNull();
       }
     } finally { db.close(); }
   });
@@ -93,8 +93,7 @@ describe("books repo", () => {
       const input = { bookId: book.id, provider: "source", providerGuid: "guid", title: "Work",
         mediaType: "audio" as const, infoHash: "A".repeat(40), url: "fixture" };
       const row = releases.create(input);
-      expect(releases.byInfoHash(" " + input.infoHash.toLowerCase())).toEqual(row);
-      expect(releases.byProviderGuid(input.provider, "guid")).toEqual(row);
+      expect(releases.forBook(row.book_id)).toContainEqual(row);
       expect(() => repo.jobs.transaction(() => {
         releases.setStatus(row.id, "downloaded");
         expect(repo.bookReleases.downloadedWithoutAssets()).toHaveLength(1);
@@ -149,15 +148,15 @@ describe("books repo", () => {
     const { db, repo } = setupRepo();
 
     const running = repo.jobs.schedule({type:"metadata_hydration"});
-    const claim = repo.operations.claim("metadata_hydration",{concurrency:1,leaseMs:60_000})!;
+    const claim = claimOperation(repo.operations, "metadata_hydration", {concurrency:1,leaseMs:60_000})!;
     const first = repo.jobs.schedule({type:"tv_sync"});
     const second = repo.jobs.schedule({type:"movie_dual_write_sync"});
 
     const reopened = testStores(db);
-    expect(reopened.jobs.listExecutionJobs().map(job => job.id)).toEqual([running.id, first.id, second.id]);
+    expect(reopened.jobs.listActivityJobs().map(job => job.id)).toEqual([running.id, first.id, second.id]);
     expect(reopened.jobs.getJob(running.id)?.status).toBe("running");
     expect(reopened.operations.get(claim.id)?.lease).toBe(claim.lease);
-    expect(reopened.jobs.getJobExecution(running.id)?.run_id).toBe(claim.id);
+    expect(operationRow(reopened.db, running.id)?.id).toBe(claim.id);
 
     db.close();
   });
@@ -237,7 +236,7 @@ describe("books repo", () => {
     const book = repo.catalog.createBook({title:"Retry",author:"Fixture"});
     const {jobId, release} = await queueLocalAudio(repo,book.id);
     const original = repo.jobs.getJob(jobId)!;
-    const first = repo.operations.claim("local_files",{concurrency:1,leaseMs:60_000})!;
+    const first = claimOperation(repo.operations, "local_files", {concurrency:1,leaseMs:60_000})!;
     expect(JSON.parse(first.input_json).infoHash).toBe(release.info_hash);
     repo.operations.advance(first, () => ({to:"retry",reason:"temporary socket error",limit:1,at:Date.now()}));
     expect(repo.jobs.getJob(jobId)).toMatchObject({status:"failed",error:"temporary socket error",attempt_count:1});
@@ -245,12 +244,12 @@ describe("books repo", () => {
     const retried = reopened.jobs.retry(jobId);
     expect(retried).toMatchObject({id:jobId, status:"queued", error:null, attempt_count:0, payload_json:original.payload_json});
     expect(reopened.jobs.retry(jobId)).toEqual(retried);
-    expect(reopened.jobs.pendingJobs()).toEqual([retried]);
+    expect(reopened.jobs.listActivityJobs().filter(job => job.status === "queued" || job.status === "running")).toEqual([retried]);
     expect(reopened.bookReleases.get(release.id)).toEqual(release);
-    const next = reopened.operations.claim("local_files",{concurrency:2,leaseMs:60_000})!;
+    const next = claimOperation(reopened.operations, "local_files", {concurrency:2,leaseMs:60_000})!;
     expect(next).toMatchObject({id:first.id,stage:first.stage,input_json:first.input_json,state_json:first.state_json});
     expect(next.lease).not.toBe(first.lease);
-    expect(reopened.operations.claim("local_files",{concurrency:2,leaseMs:60_000})).toBeNull();
+    expect(claimOperation(reopened.operations, "local_files", {concurrency:2,leaseMs:60_000})).toBeNull();
 
     db.close();
   });
@@ -359,13 +358,13 @@ describe("books repo", () => {
     db.close();
   });
 
-  test("deletes book with cascade and only selects exclusive artifacts", async () => {
+  test("deleting a book cascades while preserving another book and its work", async () => {
     const { db, repo } = setupRepo();
 
     const book1 = repo.catalog.createBook({ title: "Book One", author: "Author" });
     const book2 = repo.catalog.createBook({ title: "Book Two", author: "Author" });
     const {release,jobId} = await queueLocalAudio(repo,book1.id);
-    const run = repo.jobs.getJobExecution(jobId)!.run_id;
+    const run = operationRow(repo.db, jobId)!.id;
     expect(repo.operations.get(run)).toMatchObject({kind:"local_files",status:"ready"});
 
     const bookOneManifestation = repo.assets.addManifestation({ bookId: book1.id, kind: "audio" });
@@ -417,15 +416,9 @@ describe("books repo", () => {
     repo.catalog.updateBookMetadata(book2.id, { coverPath: "/tmp/cover-shared.jpg" });
     const unrelated = repo.jobs.schedule({ type:"cover_generation", bookId:book2.id });
 
-    const artifacts = repo.catalog.getBookDeleteArtifacts(book1.id);
-    expect(artifacts.assetPaths).toContain("/tmp/book-one-only.mp3");
-    expect(artifacts.assetPaths).not.toContain("/tmp/shared.mp3");
-    expect(artifacts.transcriptPaths).toEqual([]);
-    expect(artifacts.coverPath).toBeNull();
-
     const deleted = repo.catalog.deleteBook(book1.id);
     expect(deleted).toBe(true);
-    expect(repo.catalog.getBookDeleteArtifacts(book2.id).coverPath).toBe("/tmp/cover-shared.jpg");
+    expect(repo.catalog.getBookRow(book2.id)?.cover_path).toBe("/tmp/cover-shared.jpg");
     expect(repo.catalog.getBook(book1.id)).toBeNull();
     expect(repo.bookReleases.get(release.id)).toBeNull();
     expect(repo.jobs.getJob(jobId)).toBeNull();
@@ -499,98 +492,6 @@ describe("books repo", () => {
     const bundle = repo.assets.getManifestationWithContainers(manifestation.id);
     expect(bundle?.containers.length).toBe(2);
     expect(bundle?.containers[0]!.files.length).toBe(1);
-    db.close();
-  });
-
-  test("deleteAsset removes an empty manifestation", () => {
-    const { db, repo } = setupRepo();
-    const book = repo.catalog.createBook({ title: "Delete Me", author: "A" });
-    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
-    const asset = repo.assets.addAsset({
-      bookId: book.id,
-      kind: "single",
-      mime: "audio/mp4",
-      totalSize: 100,
-      durationMs: 1000,
-      manifestationId: manifestation.id,
-      files: [{ path: "/tmp/delete-me.m4b", size: 100, start: 0, end: 99, durationMs: 1000 }]
-    });
-    expect(asset.manifestation_id).not.toBeNull();
-
-    expect(repo.assets.deleteAsset(asset.id)).toBe(true);
-
-    expect(repo.assets.getAsset(asset.id)).toBeNull();
-    expect(repo.assets.getManifestation(asset.manifestation_id!)).toBeNull();
-    expect(repo.assets.listManifestationsByBook(book.id)).toEqual([]);
-    db.close();
-  });
-
-  test("deleteAsset recomputes non-empty manifestation aggregates", () => {
-    const { db, repo } = setupRepo();
-    const book = repo.catalog.createBook({ title: "Multi-part Book", author: "A" });
-    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Two parts" });
-    const part1 = repo.assets.addAsset({
-      bookId: book.id,
-      kind: "single",
-      mime: "audio/mpeg",
-      totalSize: 1000,
-      durationMs: 30 * 60_000,
-      manifestationId: manifestation.id,
-      sequenceInManifestation: 0,
-      files: [{ path: "/tmp/two-parts-1.mp3", size: 1000, start: 0, end: 999, durationMs: 30 * 60_000 }]
-    });
-    const part2 = repo.assets.addAsset({
-      bookId: book.id,
-      kind: "single",
-      mime: "audio/mpeg",
-      totalSize: 2000,
-      durationMs: 45 * 60_000,
-      manifestationId: manifestation.id,
-      sequenceInManifestation: 1,
-      files: [{ path: "/tmp/two-parts-2.mp3", size: 2000, start: 0, end: 1999, durationMs: 45 * 60_000 }]
-    });
-
-    expect(repo.assets.deleteAsset(part1.id)).toBe(true);
-
-    const refreshed = repo.assets.getManifestation(manifestation.id);
-    expect(refreshed).not.toBeNull();
-    expect(refreshed?.duration_ms).toBe(45 * 60_000);
-    expect(refreshed?.total_size).toBe(2000);
-    expect(repo.assets.listAssetsByManifestation(manifestation.id).map((asset) => asset.id)).toEqual([part2.id]);
-    db.close();
-  });
-
-  test("deleteAsset keeps an empty manifestation until its chapter analysis releases it", async () => {
-    const { db, repo } = setupRepo();
-    const book = repo.catalog.createBook({ title: "Pending Import", author: "A" });
-    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Pending grouped edition" });
-    const asset = repo.assets.addAsset({
-      bookId: book.id,
-      kind: "single",
-      mime: "audio/mpeg",
-      totalSize: 1000,
-      durationMs: 30 * 60_000,
-      manifestationId: manifestation.id,
-      sequenceInManifestation: 0,
-      files: [{ path: "/tmp/pending-part.mp3", size: 1000, start: 0, end: 999, durationMs: 30 * 60_000 }]
-    });
-    const analysis = await queueChapterAnalysisForManifestation({
-      assets:repo.assets, schedule:repo.jobs.schedule.bind(repo.jobs),
-      findQueuedOrRunningJobByManifestation:repo.jobs.findQueuedOrRunningJobByManifestation.bind(repo.jobs),
-    },book.id,manifestation.id);
-    expect(analysis?.status).toBe("queued");
-
-    expect(repo.assets.deleteAsset(asset.id)).toBe(true);
-
-    const refreshed = repo.assets.getManifestation(manifestation.id);
-    expect(refreshed).not.toBeNull();
-    expect(refreshed?.duration_ms).toBeNull();
-    expect(refreshed?.total_size).toBe(0);
-    expect(repo.assets.listAssetsByManifestation(manifestation.id)).toEqual([]);
-    expect(repo.assets.pruneEmptyManifestationIfUnreferenced(manifestation.id)).toBe(false);
-    repo.jobs.cancel(analysis!.id);
-    expect(repo.assets.pruneEmptyManifestationIfUnreferenced(manifestation.id)).toBe(true);
-    expect(repo.assets.getManifestation(manifestation.id)).toBeNull();
     db.close();
   });
 

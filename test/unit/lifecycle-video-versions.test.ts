@@ -1,13 +1,15 @@
+import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import type { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import * as database from "@podible/database";
-import { VersionStore } from "@podible/lifecycle/store";
+import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { openDatabase } from "../../src/db";
 import { DemandStore } from "@podible/lifecycle/store";
 import { videoTarget, videoAttempt } from "../fixtures/current-inventory";
 import { versionHistory } from "../../src/db/lifecycle/video-versions";
+import { publishVideoBatch } from "../../src/db/lifecycle/publications";
 import { assertPublicationLinks } from "../../src/db/lifecycle/publication-reads";
 import { assertRetentionMembership } from "../../src/db/retention-relations";
 import { FileInventory } from "../../src/media/file-inventory";
@@ -55,11 +57,11 @@ function start(db: Database) {
 test("shared movie files and overlapping TV coverage survive partial publication without version views", () => {
   using db = fixture();
   const { movies, tv } = start(db);
-  const movie = movies.recordVersion(5,movieFacts,[file("film")]);
-  const show = tv.recordVersion(5,facts,pack);
+  const movie = storeVideo(movies, 5,movieFacts,[file("film")]);
+  const show = storeVideo(tv, 5,facts,pack);
   publishFixtureMovie(movies,4,movie,0);
-  movies.stagePublication(3,movie);
-  tv.stagePublication(8,show);
+  stageVideo(movies, 3,movie);
+  stageVideo(tv, 8,show);
   db.transaction(() => new VersionStore(db).publish("tv:8:11","tv:" + show))();
   expect(movies.version(movie)).toEqual({ id: movie, facts: movieFacts, files: [file("film")] });
   expect(tv.version(show)).toEqual({ id: show, entryId: 7, targetId: 8, acquisitionId: 5, facts, files: pack, episodeIds: [11, 12] });
@@ -68,18 +70,18 @@ test("shared movie files and overlapping TV coverage survive partial publication
   expect(db.query("SELECT item_id FROM lifecycle_version_files WHERE file_id='managed:film' ORDER BY 1").values())
     .toEqual([["movie:3"], ["movie:4"]]);
   expect(tv.activeEpisodes(8)).toEqual([{ episode_id: 11, version_id: show }]);
-  expect(() => db.transaction(() => new VersionStore(db).recovery("tv:8","tv:" + show))()).toThrow("Incomplete staged publication");
+  expect(VersionStore.batch(db,"tv:8","tv:" + show)?.items.sort()).toEqual(["tv:8:11","tv:8:12"]);
   expect(db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged' ORDER BY 1").values())
     .toEqual([["movie:3"], ["tv:8:11"], ["tv:8:12"]]);
-  expect(movies.recordVersion(6, facts, [file("upgrade")])).toBeGreaterThan(movie);
+  expect(storeVideo(movies, 6, facts, [file("upgrade")])).toBeGreaterThan(movie);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 test("recording evidence is required for publication and reuse, not ownership by the destination policy", () => {
   using db = fixture();
   const { movies, tv } = start(db);
-  const movie = movies.recordVersion(5,movieFacts,[file("film")]);
-  const show = tv.recordVersion(5,facts,pack);
+  const movie = storeVideo(movies, 5,movieFacts,[file("film")]);
+  const show = storeVideo(tv, 5,facts,pack);
   publishFixtureMovie(movies, 3, movie, 0);
   const inventory = new FileInventory(db);
   const reusable = () => [
@@ -87,7 +89,7 @@ test("recording evidence is required for publication and reuse, not ownership by
     inventory.hasFiles({media:"tv",targetId:8}),
   ];
   expect(reusable()).toEqual([true,true]);
-  expect(movies.publishedVersionsForMovie(2)).toHaveLength(1);
+  expect(movies.targets().filter(row => row.movie_id === 2 && row.active_version_id !== null && movies.version(row.active_version_id))).toHaveLength(1);
   for (const [movieSource,tvSource] of [[null,null],["tv:6","movie:6"],["movie:6","tv:6"]] as const) {
     db.exec("SAVEPOINT damage");
     db.run("UPDATE lifecycle_versions SET acquisition_id=? WHERE id=?",[movieSource,"movie:" + movie]);
@@ -95,15 +97,11 @@ test("recording evidence is required for publication and reuse, not ownership by
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(movies.version(movie)).toBeNull();
     expect(tv.version(show)).toBeNull();
-    expect(movies.publishedVersionsForMovie(2)).toEqual([]);
+    expect(movies.targets().filter(row => row.movie_id === 2 && row.active_version_id !== null && movies.version(row.active_version_id))).toEqual([]);
     expect(reusable()).toEqual([false,false]);
-    if (movieSource === "movie:6") {
-      expect(() => movies.recordVersion(6,movieFacts,[file("film")])).toThrow("conflicting acquisition evidence");
-      expect(() => tv.recordVersion(6,facts,pack)).toThrow("conflicting acquisition evidence");
-    }
-    expect(() => movies.stagePublication(4,movie)).toThrow("Invalid movie publication identity");
-    expect(() => movies.selectVersion(4,movie,0, {verified:["movie:4"]})).toThrow("Version belongs to another movie");
-    expect(() => tv.stagePublication(8,show)).toThrow();
+    expect(() => stageVideo(movies, 4,movie)).toThrow("Incomplete video recording evidence");
+    expect(() => publishVideo(movies, 4,movie,0, {verified:["movie:4"]})).toThrow("Incomplete video recording evidence");
+    expect(() => stageVideo(tv, 8,show)).toThrow();
     expect(movies.target(4)?.revision).toBe(0);
     db.exec("ROLLBACK TO damage; RELEASE damage");
   }
@@ -122,10 +120,10 @@ test("single-show availability seeks the entry's policies and then only their ep
   videoTarget(db,"tv",9,10,"hd");
   videoAttempt(db,"tv",10,7);
   function publish(target: number, attempt: number, episode: number) {
-    const version = tv.recordVersion(attempt,facts,[{...file("episode-" + episode),episodeIds:[episode]}]);
-    tv.stagePublication(target,version);
-    tv.promotePublication(target,version,0,{verified:[`tv:${target}:${episode}`]});
-    tv.clearPublication(target,version);
+    const version = storeVideo(tv, attempt,facts,[{...file("episode-" + episode),episodeIds:[episode]}]);
+    stageVideo(tv, target,version);
+    publishVideo(tv, target,version,0,{verified:[`tv:${target}:${episode}`]});
+    clearVideo(tv, target,version);
   }
   publish(10,7,13);
   expect(tv.publishedEpisodeIds(9)).toEqual([13]);
@@ -171,17 +169,17 @@ test("acquisition and policy lookups seek individual versions rather than scanni
 test("losing staged pack members never grants a smaller promotion or clears the cleanup hold", () => {
   using db = fixture();
   const { tv } = start(db);
-  const show = tv.recordVersion(5,facts,[
+  const show = storeVideo(tv, 5,facts,[
     {...file("one"),episodeIds:[11]}, {...file("two"),episodeIds:[12]},
   ]);
-  tv.stagePublication(8,show);
+  stageVideo(tv, 8,show);
   db.run("DELETE FROM lifecycle_publications WHERE item_id='tv:8:12'");
-  expect(() => tv.promotePublication(8,show,0, {verified:["tv:8:11","tv:8:12"]})).toThrow("Incomplete staged publication");
+  expect(() => publishVideo(tv, 8,show,0, {verified:["tv:8:11","tv:8:12"]})).toThrow("Incomplete staged publication");
   expect(tv.target(8)?.revision).toBe(0);
   expect(tv.activeEpisodes(8)).toEqual([]);
   db.run("DELETE FROM lifecycle_publications");
   expect(tv.publications()).toMatchObject([{target_id:8,version_id:show}]);
-  expect(() => tv.abortPublication(8,show)).toThrow("Incomplete staged publication");
+  expect(() => clearVideo(tv, 8,show)).toThrow("Incomplete staged publication");
   expect(drainBlocker(db)).toBe("publication or cleanup");
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
@@ -191,15 +189,11 @@ test("recording uses shared membership, sources and timestamps without adding de
   db.exec("DELETE FROM tv_entry_episodes WHERE episode_id=12");
   const { movies, tv } = start(db);
   db.exec("INSERT INTO tv_entry_episodes VALUES(7,12)");
-  const movie = movies.recordVersion(5, facts, [file("film")]);
-  const show = tv.recordVersion(5, facts, pack);
-  expect(movies.recordVersion(5, facts, [file("film")])).toBe(movie);
-  const importReceipt = { ...file("film"), sha256:"not a stored version field" };
-  expect(movies.recordVersion(5, facts, [importReceipt])).toBe(movie);
-  expect(() => movies.recordVersion(5, facts, [file("other")])).toThrow("different verified version");
-  expect(() => movies.recordVersion(5, facts, [{...file("film"),sizeBytes:999}])).toThrow("different verified version");
-  expect(tv.recordVersion(5, facts, pack)).toBe(show);
-  expect(() => tv.recordVersion(5, facts, pack.slice(1))).toThrow("different verified version");
+  const movie = storeVideo(movies, 5, facts, [file("film")]);
+  const show = storeVideo(tv, 5, facts, pack);
+  expect(movies.version(movie)?.files).toEqual([file("film")]);
+  expect(() => storeVideo(movies, 5, facts, [file("other")])).toThrow("UNIQUE");
+  expect(() => storeVideo(tv, 5, facts, pack.slice(1))).toThrow("UNIQUE");
   expect(tv.version(show)?.files).toEqual(pack);
   expect(db.query(`SELECT version_id,item_id,file_id,sequence,acquisition_id FROM lifecycle_version_files
     JOIN lifecycle_file_sources USING(version_id,item_id,file_id) ORDER BY 1,2,4`).values()).toEqual([
@@ -221,19 +215,43 @@ test("recording uses shared membership, sources and timestamps without adding de
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("two versions can replace a combined file only as a complete, atomic batch", () => {
+  using db = fixture();
+  const { tv } = start(db);
+  videoAttempt(db,"tv",8,7,"upgrade");
+  const old = storeVideo(tv,5,facts,[pack[0]!]);
+  const first = storeVideo(tv,6,facts,[{...file("first"),episodeIds:[11]}]);
+  const second = storeVideo(tv,7,facts,[{...file("second"),episodeIds:[12]}]);
+  const publish = (groups: Map<number, string[]>, owner = 6) =>
+    db.transaction(() => publishVideoBatch(db,"tv",8,groups,owner))();
+  publish(new Map([[old,["tv:8:11","tv:8:12"]]]),5);
+  const before = tv.activeEpisodes(8);
+  expect(before).toEqual([{episode_id:11,version_id:old},{episode_id:12,version_id:old}]);
+  const groups = new Map([[first,["tv:8:11"]]]);
+  expect(() => publish(groups)).toThrow("Cannot partially invalidate");
+  groups.set(second,["tv:8:12"]);
+  expect(() => publish(groups)).toThrow("Missing publication authority");
+  expect(tv.activeEpisodes(8)).toEqual(before);
+  expect(tv.publications()).toEqual([]);
+  new AttemptStore(db).cover("tv:6",["tv:8:12"],"evidence");
+  publish(groups);
+  expect(tv.activeEpisodes(8)).toEqual([{episode_id:11,version_id:first},{episode_id:12,version_id:second}]);
+});
+
 test("reselecting one episode without a publisher does not give its original pack permission to repair it", () => {
   using db = fixture();
   const { tv } = start(db);
-  const id = tv.recordVersion(5,facts,pack);
-  const attempt = tv.acquisition(5)!;
-  tv.stagePublication(8,id);
-  expect(tv.publishedItems(attempt)).toEqual([]);
-  tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]});
-  expect(tv.publishedItems(attempt).map(item => item.episodeId)).toEqual([11,12]);
+  const id = storeVideo(tv, 5,facts,pack);
+  const owners = () => db.query<{item_id:string; publisher_id:string|null}, []>(
+    "SELECT item_id,publisher_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id"
+  ).all().map(row => [row.item_id,row.publisher_id]);
+  stageVideo(tv, 8,id);
+  expect(owners()).toEqual([]);
+  publishVideo(tv, 8,id,0, {verified:["tv:8:11","tv:8:12"]});
+  expect(owners()).toEqual([["tv:8:11","tv:5"],["tv:8:12","tv:5"]]);
   db.transaction(() => new VersionStore(db).publish("tv:8:12","tv:" + id))();
   expect(tv.activeEpisodes(8)).toHaveLength(2);
-  expect(tv.publishedItems(attempt)).toEqual([{itemId:"tv:8:11",episodeId:11,versionId:id}]);
-  expect(tv.publishedItems(tv.acquisition(6)!)).toEqual([]);
+  expect(owners()).toEqual([["tv:8:11","tv:5"],["tv:8:12",null]]);
 });
 
 test("a second policy sharing an episode does not change the recording policy's pack", () => {
@@ -244,32 +262,30 @@ test("a second policy sharing an episode does not change the recording policy's 
     db.exec("INSERT INTO lifecycle_tv_items(item_id,target_id,entry_id,episode_id) VALUES('tv:9:11',9,7,11)");
   })();
   const { tv } = start(db);
-  const id = tv.recordVersion(5,facts,pack);
+  const id = storeVideo(tv, 5,facts,pack);
   db.transaction(() => new VersionStore(db).share("tv:" + id,"tv:8:11","tv:9:11"))();
   expect(tv.version(id)?.files).toEqual(pack);
-  expect(tv.recordVersion(5,facts,pack)).toBe(id);
-  tv.stagePublication(8,id);
+  stageVideo(tv, 8,id);
   expect(db.query("SELECT item_id FROM lifecycle_publications ORDER BY 1").values()).toEqual([["tv:8:11"],["tv:8:12"]]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("lost pack membership cannot pass replay, staging or promotion with partial coverage", () => {
+test("lost pack membership cannot pass staging or promotion with partial coverage", () => {
   using db = fixture();
   const { tv, movies } = start(db);
-  const id = tv.recordVersion(5,facts,pack);
-  const movie = movies.recordVersion(5,facts,[file("film")]);
+  const id = storeVideo(tv, 5,facts,pack);
+  const movie = storeVideo(movies, 5,facts,[file("film")]);
   db.transaction(() => new VersionStore(db).share("movie:" + movie,"movie:3","movie:4"))();
   db.run("DELETE FROM lifecycle_version_files WHERE item_id='movie:3'");
-  expect(() => movies.recordVersion(5,facts,[file("film")])).toThrow("Incomplete version membership");
+  expect(() => stageVideo(movies, 3,movie)).toThrow("Incomplete version membership");
   const damage = () => db.run("DELETE FROM lifecycle_version_files WHERE item_id='tv:8:12' AND file_id='managed:double'");
   db.exec("SAVEPOINT before_loss");
   damage();
-  expect(() => tv.recordVersion(5,facts,[{...file("double"),episodeIds:[11]},pack[1]!])).toThrow("Incomplete version membership");
-  expect(() => tv.stagePublication(8,id)).toThrow("Incomplete version membership");
+  expect(() => stageVideo(tv, 8,id)).toThrow("Incomplete version membership");
   db.exec("ROLLBACK TO before_loss; RELEASE before_loss");
-  tv.stagePublication(8,id);
+  stageVideo(tv, 8,id);
   damage();
-  expect(() => tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]})).toThrow("Incomplete version membership");
+  expect(() => publishVideo(tv, 8,id,0, {verified:["tv:8:11","tv:8:12"]})).toThrow("Incomplete version membership");
   expect(tv.activeEpisodes(8)).toEqual([]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
@@ -277,12 +293,12 @@ test("lost pack membership cannot pass replay, staging or promotion with partial
 test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pack into a smaller publication or seed", missing => {
   using db = fixture();
   const { tv } = start(db);
-  const id = tv.recordVersion(5,facts,pack);
+  const id = storeVideo(tv, 5,facts,pack);
   const inventory = new FileInventory(db);
   const scope = {media:"tv", targetId:8} as const;
   expect(inventory.files(scope,[100])).toHaveLength(2);
   assertRetentionMembership(db,"tv",[id]);
-  tv.stagePublication(8,id);
+  stageVideo(tv, 8,id);
   if (missing === "episode") {
     db.run("DELETE FROM lifecycle_tv_items WHERE item_id='tv:8:12'");
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -296,24 +312,24 @@ test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pac
   expect(inventory.files(scope,[100])).toEqual([]);
   expect(tv.version(id)).toBeNull();
   expect(() => assertRetentionMembership(db,"tv",[id])).toThrow(/membership is incomplete/);
-  expect(() => tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]})).toThrow();
+  expect(() => publishVideo(tv, 8,id,0, {verified:["tv:8:11","tv:8:12"]})).toThrow();
   expect(tv.activeEpisodes(8)).toEqual([]);
-  expect(() => tv.abortPublication(9,id)).toThrow(/another target/);
+  clearVideo(tv, 9,id);
   expect(tv.publications()).toHaveLength(1);
-  tv.abortPublication(8,id);
+  clearVideo(tv, 8,id);
   expect(tv.publications()).toEqual([]);
-  expect(() => tv.stagePublication(8,id)).toThrow();
+  expect(() => stageVideo(tv, 8,id)).toThrow();
 });
 
 test("a mismatched item policy rolls back staging and direct selection before either becomes visible", () => {
   using db = fixture();
   const { movies, tv } = start(db);
-  const film = movies.recordVersion(5,movieFacts,[file("original")]);
-  const show = tv.recordVersion(5,facts,pack);
+  const film = storeVideo(movies, 5,movieFacts,[file("original")]);
+  const show = storeVideo(tv, 5,facts,pack);
   db.run("UPDATE lifecycle_items SET policy_key='other' WHERE id IN ('movie:3','tv:8:12')");
-  expect(() => movies.stagePublication(3,film)).toThrow("Incomplete publication links");
-  expect(() => movies.selectVersion(3,film,0, {verified:["movie:"+3]})).toThrow("Scope changed during publication");
-  expect(() => tv.stagePublication(8,show)).toThrow("Incomplete publication links");
+  expect(() => stageVideo(movies, 3,film)).toThrow("Incomplete publication links");
+  expect(() => publishVideo(movies, 3,film,0, {verified:["movie:"+3]})).toThrow("Scope changed during publication");
+  expect(() => stageVideo(tv, 8,show)).toThrow("Incomplete publication links");
   expect(movies.target(3)?.revision).toBe(0);
   expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
   expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);
@@ -322,13 +338,13 @@ test("a mismatched item policy rolls back staging and direct selection before ei
 test("a hidden active movie cannot be overwritten as an empty slot or block an independent policy", () => {
   using db = fixture();
   const { movies } = start(db);
-  const old = movies.recordVersion(5,movieFacts,[file("original")]);
-  const next = movies.recordVersion(6,movieFacts,[file("upgrade")]);
+  const old = storeVideo(movies, 5,movieFacts,[file("original")]);
+  const next = storeVideo(movies, 6,movieFacts,[file("upgrade")]);
   publishFixtureMovie(movies, 3, old, 0);
   db.run("DELETE FROM movie_version_keys WHERE id=?",[old]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(movies.target(3)?.active_version_id).toBeNull();
-  expect(() => movies.selectVersion(3,next,1, {verified:["movie:"+3]})).toThrow("Incomplete publication links");
+  expect(() => publishVideo(movies, 3,next,1, {verified:["movie:"+3]})).toThrow("Incomplete publication links");
   expect(movies.target(3)?.revision).toBe(1);
   publishFixtureMovie(movies, 4, next, 0);
   expect(db.query("SELECT item_id,version_id FROM lifecycle_publications ORDER BY item_id").values())
@@ -338,30 +354,31 @@ test("a hidden active movie cannot be overwritten as an empty slot or block an i
 test("missing active episode identity blocks replacement even when the new pack only covers a visible episode", () => {
   using db = fixture();
   const { tv } = start(db);
-  const old = tv.recordVersion(5,facts,pack);
-  const next = tv.recordVersion(6,facts,[{...file("upgrade"),episodeIds:[11]}]);
-  tv.stagePublication(8,old);
-  tv.promotePublication(8,old,0, {verified:["tv:8:11","tv:8:12"]});
-  tv.clearPublication(8,old);
+  const old = storeVideo(tv, 5,facts,pack);
+  const next = storeVideo(tv, 6,facts,[{...file("upgrade"),episodeIds:[11]}]);
+  stageVideo(tv, 8,old);
+  publishVideo(tv, 8,old,0, {verified:["tv:8:11","tv:8:12"]});
+  clearVideo(tv, 8,old);
   assertPublicationLinks(db,"tv",8);
   db.run("DELETE FROM lifecycle_tv_items WHERE item_id='tv:8:12'");
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(tv.activeEpisodes(8)).toEqual([{episode_id:11,version_id:old}]);
   expect(() => tv.publicationViewRows()).toThrow("Incomplete publication links");
-  expect(() => tv.stagePublication(8,next)).toThrow("Incomplete publication links");
+  expect(() => stageVideo(tv, 8,next)).toThrow("Incomplete publication links");
   expect(tv.publications()).toEqual([]);
   expect(tv.target(8)?.revision).toBe(1);
 });
 
-test("a lost episode mapping cannot make an active version abortable", () => {
+test("a lost episode mapping leaves the staged publication intact", () => {
   using db = fixture();
   const { tv } = start(db);
-  const id = tv.recordVersion(5,facts,pack);
-  tv.stagePublication(8,id);
-  tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]});
+  const id = storeVideo(tv, 5,facts,pack);
+  stageVideo(tv, 8,id);
+  publishVideo(tv, 8,id,0, {verified:["tv:8:11","tv:8:12"]});
   db.run("DELETE FROM lifecycle_tv_items WHERE target_id=8");
   expect(tv.activeEpisodes(8)).toEqual([]);
-  expect(() => tv.abortPublication(8,id)).toThrow("Cannot abort an active TV version");
+  expect(() => assertPublicationLinks(db,"tv",8)).toThrow("Incomplete publication links");
+  expect(VersionStore.batch(db,"tv:8","tv:" + id)?.items.sort()).toEqual(["tv:8:11","tv:8:12"]);
   expect(tv.publications()).toHaveLength(1);
 });
 
@@ -370,8 +387,8 @@ test("a failed shared version write rolls back numeric keys, inventory and cover
   const { movies, tv } = start(db);
   db.exec(`CREATE TEMP TRIGGER fail_source BEFORE INSERT ON lifecycle_file_sources
     BEGIN SELECT RAISE(ABORT,'blocked source'); END`);
-  expect(() => movies.recordVersion(5, facts, [file("film")])).toThrow("blocked source");
-  expect(() => tv.recordVersion(5, facts, pack)).toThrow("blocked source");
+  expect(() => storeVideo(movies, 5, facts, [file("film")])).toThrow("blocked source");
+  expect(() => storeVideo(tv, 5, facts, pack)).toThrow("blocked source");
   for (const table of ["movie_version_keys", "tv_version_keys", "managed_content_file_keys", "lifecycle_files",
     "lifecycle_versions", "lifecycle_version_items", "lifecycle_version_files"]) {
     expect(db.query("SELECT * FROM " + table).all()).toEqual([]);

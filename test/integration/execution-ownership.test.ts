@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import * as openLibrary from "../../src/library/openlibrary";
@@ -34,7 +35,7 @@ test("a cancelled writer stays fenced after the same operation is retried", asyn
   const repo = testStores(db);
   const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
   const receipt = repo.jobs.schedule({ type: "metadata_hydration" });
-  const id = repo.jobs.getJobExecution(receipt.id)!.run_id;
+  const id = operationRow(repo.db, receipt.id)!.id;
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   using scopes = spyOn(LibraryStore.prototype, "guarded");
   using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
@@ -118,7 +119,7 @@ test("failure notifications cannot mutate authoritative execution status or atte
   const runtime = await testWorker({ db: repo.db, getSettings: () => defaultSettings(), onLog() {} });
   try {
     await runtime.reconcile();
-    const id = repo.jobs.getJobExecution(job.id)!.run_id;
+    const id = operationRow(repo.db, job.id)!.id;
     await runtime.stop();
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(repo.operations.get(id)?.status).toBe("failed");

@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -34,7 +35,7 @@ test("real Bun worker sees the same SQLite history as the main thread", async ()
   const legacy = testStores(db);
   legacy.settings.ensureSettings();
   const old = legacy.jobs.schedule({ type: "metadata_hydration" });
-  db.query("UPDATE operations SET status='failed',failure='historical',failures=3 WHERE id=?").run(legacy.jobs.getJobExecution(old.id)!.run_id);
+  db.query("UPDATE operations SET status='failed',failure='historical',failures=3 WHERE id=?").run(operationRow(legacy.db, old.id)!.id);
   const worker = new BackgroundWorker({ databasePath, entrypoint });
   try {
     await worker.start();
@@ -44,8 +45,7 @@ test("real Bun worker sees the same SQLite history as the main thread", async ()
     const job = repo.jobs.schedule({ type: "metadata_hydration" });
     await until(() => repo.jobs.getJob(job.id)?.status === "succeeded");
     expect(repo.settings.getJsonState<boolean>(`finished:${job.id}`)).toBe(true);
-    expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
-    expect(repo.jobs.getJobExecution(job.id)?.run_id).toBeTruthy();
+    expect(operationRow(repo.db, job.id)?.id).toBeTruthy();
     expect((db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout).toBe(2000);
   } finally { await worker.stop(); db.close(); await rm(root, { recursive: true, force: true }); }
 });
@@ -73,25 +73,25 @@ for (const op of ["cpu", "lock"]) test(`real HTTP stays responsive during worker
 test("abnormal worker exit preserves checkpoint, run/job/generation identity and recovers after confirmed replacement", () => fixture(async f => {
   const job = f.repo.jobs.schedule({ type: "metadata_hydration", payload: { op: "crash" } });
   await until(() => f.worker.state === "failed");
-  const original = f.repo.jobs.getJobExecution(job.id)!;
-  const generation = f.repo.jobs.jobExecutionGeneration(job.id);
+  const original = operationRow(f.repo.db, job.id)!;
+  const generation = operationRow(f.repo.db, job.id)?.generation;
   expect(f.repo.settings.getJsonState<boolean>(`checkpoint:${job.id}`)).toBe(true);
-  const lease = f.repo.operations.get(original.run_id)!;
+  const lease = f.repo.operations.get(original.id)!;
   expect(lease.status).toBe("running");
   expect(lease.lease).not.toBeNull();
   await f.worker.restart();
   // The fixture's 4.5s lease nearly fills Bun's 5s deadline on its own.
   // Prove replacement didn't steal it, then simulate expiry on this run only.
-  expect(f.repo.operations.get(original.run_id)?.lease).toBe(lease.lease);
+  expect(f.repo.operations.get(original.id)?.lease).toBe(lease.lease);
   expect(f.repo.settings.getJsonState<boolean>(`finished:${job.id}`)).not.toBe(true);
   const now = Date.now();
   expect(f.db.run(`UPDATE operations SET due_ms=? WHERE id=? AND status='running'
-    AND lease=? AND due_ms>?`, [now-1,original.run_id,lease.lease,now]).changes).toBe(1);
+    AND lease=? AND due_ms>?`, [now-1,original.id,lease.lease,now]).changes).toBe(1);
   await until(() => f.repo.jobs.getJob(job.id)?.status === "succeeded");
-  expect(f.repo.jobs.getJobExecution(job.id)?.run_id).toBe(original.run_id);
-  expect(f.repo.jobs.jobExecutionGeneration(job.id)).toBe(generation);
+  expect(operationRow(f.repo.db, job.id)?.id).toBe(original.id);
+  expect(operationRow(f.repo.db, job.id)?.generation).toBe(generation);
   expect(f.repo.settings.getJsonState<boolean>(`finished:${job.id}`)).toBe(true);
-  expect(f.repo.operations.get(original.run_id)?.status).toBe("done");
+  expect(f.repo.operations.get(original.id)?.status).toBe("done");
 }));
 
 test("single-flight lifecycle refuses a second owner, replaces only after exit, and stops within deadlines", () => fixture(async f => {
@@ -121,15 +121,15 @@ test("cancel then retry keeps the operation and only the new generation publishe
   const payload = { op: "wait", ms: 400 };
   const job = f.repo.jobs.schedule({ type: "metadata_hydration", payload });
   await until(() => f.repo.settings.getJsonState(`entered:${job.id}`) === true);
-  const id = f.repo.jobs.getJobExecution(job.id)!.run_id;
-  const generation = f.repo.jobs.jobExecutionGeneration(job.id)!;
+  const id = operationRow(f.repo.db, job.id)!.id;
+  const generation = operationRow(f.repo.db, job.id)?.generation!;
   const original = f.repo.operations.get(id)!;
   expect(original).toMatchObject({ status: "running", lease: expect.any(String) });
 
   f.repo.jobs.cancel(job.id);
   expect(f.repo.operations.get(id)).toMatchObject({ status: "cancelled", lease: null });
   f.repo.jobs.retry(job.id);
-  expect(f.repo.jobs.jobExecutionGeneration(job.id)).toBe(generation + 1);
+  expect(operationRow(f.repo.db, job.id)?.generation).toBe(generation + 1);
   await until(() => f.repo.operations.get(id)?.status === "running");
   const replacement = f.repo.operations.get(id)!;
   expect(replacement.lease).toBeString();
@@ -137,7 +137,7 @@ test("cancel then retry keeps the operation and only the new generation publishe
   expect(JSON.parse(replacement.input_json)).toEqual(payload);
 
   await until(() => f.repo.jobs.getJobStatus(job.id) === "succeeded");
-  expect(f.repo.jobs.getJobExecution(job.id)?.run_id).toBe(id);
+  expect(operationRow(f.repo.db, job.id)?.id).toBe(id);
   expect(f.repo.operations.get(id)).toMatchObject({ status: "done", lease: null, failures: 0 });
   // The fixture records the generation captured by each provider call at the
   // moment the real metadata update reaches SQLite.
@@ -280,7 +280,6 @@ test("converted API and worker restart without a journal even with the periodic 
     const repo = testStores(db);
     repo.settings.ensureSettings();
     const job = repo.jobs.schedule({ type: "metadata_hydration" });
-    expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     await worker.start();
     await until(() => repo.jobs.getJobStatus(job.id) === "succeeded");
     await until(() => !!repo.operations.get("periodic:transfer-metrics"));
@@ -292,7 +291,6 @@ test("converted API and worker restart without a journal even with the periodic 
     await worker.stop();
     const waiting = second.jobs.schedule({ type: "metadata_hydration" });
     expect(repo.jobs.listActivityJobs().map(row => row.id)).toEqual([waiting.id]);
-    expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);
     db.exec("DELETE FROM operation_cutover");
     expect(() => testStores(db)).toThrow("Invalid operation cutover");

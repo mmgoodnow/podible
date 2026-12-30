@@ -1,6 +1,5 @@
 import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
 import { transferSubscribers, waitingForRelease } from "./lifecycle/transfer-signals";
-import { operationSnapshot } from "./operation-schedule";
 import { isServiceStage, isServiceKind, serviceKinds, servicePolicy, type ServiceKind } from "../service-operations";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
 import { bookAcquisitions } from "./lifecycle/demand";
@@ -28,7 +27,6 @@ const policy: OperationPolicy = {
   checkStage(_id, kind, stage) {
     if (isServiceKind(kind) && !isServiceStage(kind, stage)) throw new Error("Invalid service stage");
   },
-  isIndependent: row => !isServiceKind(row.kind),
   encodeState: state => JSON.stringify(z.json().parse(state)),
   manualRetryState(row) {
     // Explicit retry renews the verification budget, not the staged version.
@@ -57,7 +55,6 @@ function operationRows(db: Database, guard: () => void): OperationRows {
     get: id => typedGet(db, dbSql.selectFrom("operations").selectAll().where("id", "=", id)),
     remove: id => typedRun(db, dbSql.deleteFrom("operations").where("id", "=", id)),
     insert: row => typedRun(db, dbSql.insertInto("operations").values(row)),
-    snapshot: now => operationSnapshot(db, now),
     start(id, change) {
       if (!typedRun(db, currentOperation(id).set(change)).changes)
         throw new LostLease("Operation no longer exists");

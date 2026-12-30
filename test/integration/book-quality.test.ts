@@ -1,3 +1,4 @@
+import { storedEditionScore } from "../fixtures/book-publication";
 import {
   forQueueAudioEditionRequest, forQueueBookSelection, forReadAudioEditionStatus,
 } from "../fixtures/inputs";
@@ -157,10 +158,10 @@ test("defective stored contributions cannot return through retry or fallback", a
     const first = await f.add(alternate.id, "audio/mpeg");
     f.block(first.source_release_id!);
     const current = () => repo.assets.editions(book.id).audio?.manifestation.id;
-    expect(() => repo.assets.setManifestationPreference(alternate.id, 2)).toThrow("confirmed defective");
+    expect(repo.assets.isManifestationBlocked(alternate.id)).toBe(true);
     expect(current()).toBe(old.id);
     // Withdrawing the active version no longer attempts to promote the alternate.
-    repo.assets.setManifestationPreference(old.id, -1);
+    storedEditionScore(repo.assets, old.id, -1);
     expect(current()).toBeUndefined();
     repo.bookReleases.setStatus(first.source_release_id!, "failed");
     expect(() => repo.bookReleases.setStatus(first.source_release_id!, "imported")).toThrow("confirmed defective");
@@ -196,7 +197,7 @@ test.each([1, 2])("unfinished alternate stays hidden across restart with %i part
     const current = f.manifestation();
     await f.add(current.id,"audio/mpeg");
     const alternate = f.manifestation();
-    f.repo.assets.setManifestationPreference(alternate.id,-1);
+    storedEditionScore(f.repo.assets, alternate.id, -1);
     await f.add(alternate.id,"audio/mpeg");
     const candidate = f.pending(mode);
     await f.add(candidate.id,"audio/mp4");
@@ -277,7 +278,7 @@ test.each(["selection","writer","order","destination"])("multipart audio reuse n
     const inventory = () => f.repo.crossSeed.files(scope,sizes);
     const before = inventory();
     expect(before).toHaveLength(2);
-    expect(f.repo.crossSeed.sourceDownloads(scope)).toHaveLength(3);
+    expect([...f.repo.crossSeed.sourceDownloadPages(scope)].flat()).toHaveLength(3);
     if (fault === "selection") expect(f.db.run("DELETE FROM lifecycle_choices WHERE version_id=?", [version]).changes).toBe(1);
     if (fault === "writer") expect(f.db.run(
       "UPDATE lifecycle_choice_parts SET writer_acquisition_id=? WHERE choice_id=? AND position=1",
@@ -291,7 +292,7 @@ test.each(["selection","writer","order","destination"])("multipart audio reuse n
     await f.reopen();
     expect(() => files()).toThrow("Missing active files or origins");
     expect(inventory()).toEqual([]);
-    expect(f.repo.crossSeed.sourceDownloads(scope)).toHaveLength(1); // The original download remains available.
+    expect([...f.repo.crossSeed.sourceDownloadPages(scope)].flat()).toHaveLength(1); // The original download remains available.
     expect(f.db.query("SELECT version_id FROM lifecycle_publications WHERE item_id=? AND status='active'")
       .values(item)).toEqual([[version]]);
     const selected = f.repo.assets.editions(id).audio;
@@ -343,7 +344,7 @@ test("a failed published ebook is withdrawn without selecting a fallback or rest
     const primary = f.manifestation(), asset = await f.add(primary.id, "application/pdf");
     const alternate = f.manifestation();
     await f.add(alternate.id, "application/epub+zip");
-    f.repo.assets.setManifestationPreference(alternate.id, 10);
+    storedEditionScore(f.repo.assets, alternate.id, 10);
     expect(f.chosen()).toBe(primary.id);
     f.db.exec(`CREATE TEMP TRIGGER prevent_withdrawal BEFORE DELETE ON lifecycle_publications
       BEGIN SELECT RAISE(ABORT,'blocked withdrawal'); END;`);

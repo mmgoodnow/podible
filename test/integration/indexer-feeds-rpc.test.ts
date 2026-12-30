@@ -7,7 +7,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { indexerFailure } from "@podible/application/providers";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { indexerFeedsRouter } from "../../src/rpc/indexer-feeds-router";
-import { makeReleaseFeedFixture, stamp } from "../fixtures/release-feed";
+import { archivedFeedReview, makeReleaseFeedFixture, stamp } from "../fixtures/release-feed";
 
 test("RSS controls and coverage are admin-only and never expose feed credentials or payloads", async () => {
   using db = new Database(":memory:");
@@ -136,7 +136,7 @@ test("release feed reads are admin-only and expose only safe display fields and 
   for (const revision of ["v1", "v2"]) {
     const receipt = db.run("INSERT INTO operations(id,kind,stage,status,input_json,created_at,due_ms,updated_ms) VALUES (?,'acquire','archived','done',?,?,0,0)",
       ["history:upgrade:"+revision, JSON.stringify({secret:"private-job-payload", considerUpgrade:true}), now]);
-    repo.releaseInbox.consider(routed!, "book:audio", book.id, revision, Number(receipt.lastInsertRowid), "private-matcher-note");
+    archivedFeedReview(repo, routed!, "book:audio", book.id, revision, Number(receipt.lastInsertRowid), "private-matcher-note");
   }
 
   const expected = {

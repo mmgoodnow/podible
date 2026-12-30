@@ -334,7 +334,6 @@ for (const mode of modes) {
         if (rollback) s.convert();
         const repo = testStores(s.db);
         expect(repo.operations.get("acquisition:movie:"+upgrade.acquisition!.id)?.id).toBe(run);
-        expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
         expect(await Bun.file(path.join(s.root, "execution.sqlite")).exists()).toBe(false);
         const better = repo.movies.target(request.targetId)!.active_version_id!;
         expect(better).not.toBe(oldId);

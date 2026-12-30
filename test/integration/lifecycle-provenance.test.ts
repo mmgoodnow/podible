@@ -1,6 +1,7 @@
+import { clearVideo, publishVideo, registerVideo, sealVideoSource, stageVideo, storeVideo } from "../fixtures/video-state";
 import { fileOrigins } from "../../src/db/lifecycle/origins";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, readFileSync } from "node:fs";
+import { copyFileSync } from "node:fs";
 import { mkdtempDisposable } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -42,19 +43,20 @@ function pack(db: Database) {
     return { id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 100, probe: {}, episodeIds: [episodeId] };
   });
 
-  function adopt(index: number, offerKey: string, evidence: object = {}) {
+  function adopt(index: number, offerKey: string) {
     const file = files[index]!;
     const { acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: file.episodeIds }).primary!);
-    const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
-    const source = { ref, location, offerKey, manifest, title: "Pack", provider: "fixture", ...evidence };
-    const versionId = repo.tv.recordVersion(acquisition.id, {
+    const torrentId = registerVideo(repo.tv, acquisition.id, ref, location, offerKey);
+    const source = { ref, location, offerKey, manifest, title: "Pack", provider: "fixture" };
+    const versionId = storeVideo(repo.tv, acquisition.id, {
       identityVerified: true, selectedOfferKey: offerKey, source,
       plan: { files: [{ fileIndex: index, episodeIds: file.episodeIds }] },
     }, [file]);
+    sealVideoSource(db, "tv:" + versionId, torrentId, offerKey);
     const revision = repo.tv.target(targetId)!.revision;
-    repo.tv.stagePublication(targetId, versionId, revision);
-    repo.tv.promotePublication(targetId, versionId, revision, {verified:file.episodeIds.map(id=>"tv:"+targetId+":"+id)});
-    repo.tv.clearPublication(targetId, versionId);
+    stageVideo(repo.tv, targetId, versionId, revision);
+    publishVideo(repo.tv, targetId, versionId, revision, {verified:file.episodeIds.map(id=>"tv:"+targetId+":"+id)});
+    clearVideo(repo.tv, targetId, versionId);
     finishFixtureVideo(repo, "tv", acquisition.id);
     return { versionId, torrentId, acquisitionId: acquisition.id };
   }
@@ -98,8 +100,8 @@ test("a second TV offer for the same registration retains its own source and los
   expect(second.torrentId).toBe(first.torrentId);
   expect(db.query("SELECT offer_key FROM lifecycle_transfers WHERE registration_id IS NOT NULL").values()).toEqual([["first"]]);
   expect(db.query("SELECT * FROM lifecycle_origin_holds").all()).toEqual([]);
-  expect(f.repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key)))
-    .toEqual([["second"], ["first"]]);
+  expect(f.repo.tv.activeEpisodes(f.targetId).map(row => f.repo.tv.versionDownloads(row.version_id).map(d => d.offer_key)))
+    .toEqual([["first"], ["second"]]);
   expect(fileOrigins(db,[f.files[1]!.id])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   f.repo.contentLoss.invalidate(f.key, 2, [f.files[1]!.id], crypto.randomUUID());
   expect(fileOrigins(db,[f.files[1]!.id])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
@@ -118,7 +120,9 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
     const cwd = archivedWorker(61);
     // Build this same pack twice, with different offer aliases, using the
     // preceding installation's own stores and acquisition dispatcher.
-    const source = readFileSync(import.meta.path,"utf8");
+    // Keep the input pinned to the last fixture written for the old stores.
+    const source = execFileSync("git", ["show",
+      "f4cd16670f361d569663870006494990db08d6d4:test/integration/lifecycle-provenance.test.ts"], {encoding:"utf8"});
     const builder = source.slice(source.indexOf("function pack("),source.indexOf("\ntest("));
     const script = `
       import { openDatabase } from "./src/db";
@@ -148,23 +152,11 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
   expect(db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values()).toEqual([[late,"torrent:" + mirror]]);
   const inventory = readTvRetentionInventory(db, { targetId: f.targetId, scheme: "tvdb:aired", seasonNumber: 1 });
   expect(inventory.files.find(file => file.id === late)?.references).toBe("shared");
-  expect(repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key))).toEqual([["second"],["first"]]);
+  expect(repo.tv.activeEpisodes(f.targetId).map(row => repo.tv.versionDownloads(row.version_id).map(d => d.offer_key))).toEqual([["first"],["second"]]);
   expect(fileOrigins(db,[late])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   repo.contentLoss.invalidate(f.key, 2, [late], crypto.randomUUID());
   expect(fileOrigins(db,[late])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
-
-test.each(["hash", "offer", "location", "original offer", "original location"])("contradictory TV %s evidence blocks reuse", fault => {
-  using db = openDatabase(":memory:");
-  const f = pack(db);
-  f.adopt(0, "first");
-  const second = f.adopt(1, fault === "original location" ? "first" : "second",
-    fault === "original offer" ? { offerKey: "first" }
-    : fault === "hash" ? { manifest: { ...f.manifest, infoHash: "c".repeat(40) } }
-    : fault === "offer" ? { offerKey: "unrelated" } : { location: { rootId: "tv", relativePath: "elsewhere" } });
-  expect(f.repo.tv.versionDownloads(second.versionId)).toEqual([]);
-  expect(db.query("SELECT version_id FROM lifecycle_origin_holds").values()).toEqual([["tv:" + second.versionId]]);
 });
 
 test("an adopted TV alias needs its own pair after restart even if the original offer remains", () => {

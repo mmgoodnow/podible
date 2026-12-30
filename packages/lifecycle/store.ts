@@ -1,7 +1,6 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { reservationAction } from "@podible/engine/demand";
 import { DemandStore, type ClaimInput } from "./demand";
 import { AttemptStore, attemptScope } from "./attempts";
 import { InventoryStore, provenFiles, reservedOrigins } from "./inventory";
@@ -179,16 +178,6 @@ export class LifecycleStore {
     const scope = new AttemptStore(this.db).scope(id);
     equalCoverage(scope.map(item => item.id),batch.items);
     return {version:versionId,wanted:scope.filter(item => item.wanted).map(item => item.id)};
-  }
-  cancelStaged(id: string, versionId: string) {
-    this.transaction(at => {
-      const attempts = new AttemptStore(this.db);
-      this.assertStaged(id,versionId);
-      if (reservationAction(attempts.reservation(id)) !== "settle")
-        throw new Error("Publication cancellation no longer authorized");
-      new VersionStore(this.db).close(attemptScope(id),versionId);
-      attempts.finish(id,at,"cancelled");
-    });
   }
   private open(id: string, transferId?: string) {
     const members = new AttemptStore(this.db).scope(id);

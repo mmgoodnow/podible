@@ -1,3 +1,5 @@
+import { storeVideo, stageVideo, registerVideo } from "../fixtures/video-state";
+import { operationRow } from "../fixtures/operation-row";
 import { registrationRetirement } from "../../src/media/registration-sweep";
 import {
   forMovieAdmission, forSettingsRead, forStateRead, forStateWrite, forTorrentRetirement,
@@ -189,19 +191,17 @@ test("a contradictory pending source vetoes a maintenance nomination, including 
   } finally { await s.close(); }
 });
 
-test("a transfer consumer with no matching catalog key prevents retirement and reassignment", async () => {
+test("a transfer consumer with no matching catalog key prevents retirement", async () => {
   const s = await retirementFixture();
   try {
     expect(readConsumerCount(s.db,s.binding)).toMatchObject({complete:true,count:0});
     const previous = s.repo.bookTorrents.get(s.binding.hash)!;
-    const next = s.repo.catalog.createBook({ title: "Replacement", author: "Fixture" });
     s.db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('book:900','initial','open','now')");
     s.db.run(`INSERT INTO lifecycle_acquisition_transfers SELECT 'book:900',id
       FROM lifecycle_transfers WHERE client_id=? AND native_id=?`,[s.binding.clientId,s.binding.hash]);
     expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(readConsumerCount(s.db,s.binding).complete).toBe(false);
     expect(s.service.preview().items[0]?.eligible).toBe(false);
-    expect(() => s.repo.bookTorrents.reclaimOrphan(previous, next.id)).toThrow("unknown consumer");
     s.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id='book:900'");
     expect(s.repo.bookTorrents.get(s.binding.hash)).toEqual(previous);
     expect(s.removeCount()).toBe(0);
@@ -308,7 +308,7 @@ test("durable claim blocks producer admission and settings writes; safe pre-disp
     expect(service.intent(operationId)?.phase).toBe("planned"); expect(s.removeCount()).toBe(0);
     expect(() => s.repo.jobs.cancel(s.job.id)).toThrow("reconcile");
     // A prior release could still have persisted a cancelled maintenance run.
-    expect(s.repo.operations.cancel(s.repo.jobs.getJobExecution(s.job.id)!.run_id)).toBe(true);
+    expect(s.repo.operations.cancel(operationRow(s.repo.db, s.job.id)!.id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);
     const { ctx, job } = recoveryTurn(s.repo);
     expect(await s.service.execute(ctx, job, { ...s.locator, operationId })).toMatchObject({ status: "aborted" });
@@ -526,7 +526,7 @@ test("crash/cancellation after dispatch intent never opens admission or resends 
     expect(s.removeCount()).toBe(0); expect(crashing.intent(operationId)?.phase).toBe("dispatching");
     expect(() => s.repo.jobs.cancel(s.job.id)).toThrow("reconcile");
     // A prior release could still have persisted a cancelled maintenance run.
-    expect(s.repo.operations.cancel(s.repo.jobs.getJobExecution(s.job.id)!.run_id)).toBe(true);
+    expect(s.repo.operations.cancel(operationRow(s.repo.db, s.job.id)!.id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);
     const { ctx, job } = recoveryTurn(s.repo);
     expect(await s.service.execute(ctx, job, { ...s.locator, operationId })).toMatchObject({ status: "pending" });
@@ -666,12 +666,12 @@ test("targeted orphan consumer SQL ignores more than 2000 unrelated links/assets
     insertFile("/unrelated/consumer", path.join(screen.directory, "wanted.mkv"));
     expect(readConsumerCount(s.db, screen).count).toBe(1);
     const id = randomUUID();
-    const version = s.repo.movies.recordVersion(acquisition.id, { identityVerified: true, source: "web", cut: "theatrical",
+    const version = storeVideo(s.repo.movies, acquisition.id, { identityVerified: true, source: "web", cut: "theatrical",
       width: 1920, height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false },
       [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 1, probe: {} }]);
-    s.repo.movies.stagePublication(target.targetId, version);
+    stageVideo(s.repo.movies, target.targetId, version);
     expect(readConsumerCount(s.db, screen).activePublications).toBe(0);
-    expect(s.repo.movies.bindDownload(acquisition.id, ref, location, "orphan")).toBe(row.id);
+    expect(registerVideo(s.repo.movies, acquisition.id, ref, location, "orphan")).toBe(row.id);
     expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(readConsumerCount(s.db, screen)).toMatchObject({ complete: true, activePublications: 1 });
     expect(readConsumerCount(s.db, screen).count).toBeGreaterThan(1);

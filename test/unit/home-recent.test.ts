@@ -1,3 +1,4 @@
+import { requestFixtureSeasons } from "../fixtures/video-state";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
@@ -97,7 +98,7 @@ test("upcoming rail shows only the viewer's dated, unfulfilled requests in the n
   repo.movies.request(viewer.id, { ...movie, tmdbId: 103, releaseDate: "2026-12-06" }, policy);
   const entry = fixtureTvEntry();
   entry.episodes[2]!.airDate = "2026-11-05";
-  repo.tv.requestSeasons(viewer.id, entry, policy, [1]);
+  requestFixtureSeasons(repo.tv, viewer.id, entry, policy, [1]);
   const result = readHomeRecent(db, { userId: viewer.id, now: "2026-11-04T00:00:00Z" });
   expect(result.upcoming.map(item => [item.kind, item.title, item.date])).toEqual([
     ["tv", entry.title, "2026-11-05"], ["movie", "Upcoming movie", "2026-11-06"],

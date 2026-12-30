@@ -1,3 +1,4 @@
+import { requestFixtureSeasons, registerVideo, storeVideo, sealVideoSource, finishVideo } from "../fixtures/video-state";
 import { forMovieAdmission, forRequestTvSelection } from "../fixtures/inputs";
 import { storedTvAttempt, admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -193,7 +194,7 @@ for (const kind of ["movie", "tv"] as const) {
       const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tester", username: "Tester", isAdmin: true });
       const policy = settings.movies.qualityPolicy;
       const request = kind === "movie" ? repo.movies.request(user.id, fixtureMovie, policy)
-        : repo.tv.requestSeasons(user.id, fixtureTvEntry(), policy, [1]);
+        : requestFixtureSeasons(repo.tv, user.id, fixtureTvEntry(), policy, [1]);
       const { targetId, requestId } = request;
       if (kind === "tv") repo.retention.request({ namespace: "tv-target", id: String(targetId) }, { expectedRevision: 0, reason: "Test" });
       repo.jobs.transaction(() => repo.testRequests.mark(kind, targetId, requestId, user.id));
@@ -203,21 +204,21 @@ for (const kind of ["movie", "tv"] as const) {
         const a = kind === "movie" ? admittedJob(repo.jobs, queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial"), { status: "succeeded" }).acquisition
           : admittedJob(repo.jobs, storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: "initial", episodes: repo.tv.wantedEpisodeIds(requestId) }).primary!),
             { status: "succeeded" }).acquisition;
-        const torrent = repo[media].bindDownload(a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
+        const torrent = registerVideo(repo[media], a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
         if (kind === "movie" && name === "b" && (scenario === "converted" || movieFaults.includes(scenario))) {
           const files = [crypto.randomUUID(),crypto.randomUUID()].map(id => ({
             id,relativePath:`files/${id.slice(0,2)}/${id}.mkv`,sizeBytes:11,probe:{},
           }));
-          const version = repo.movies.recordVersion(a.id,fixtureFacts(),files);
+          const version = storeVideo(repo.movies, a.id,fixtureFacts(),files);
           publishFixtureMovie(repo.movies, targetId, version, repo.movies.target(targetId)!.revision);
-          if (scenario !== "missing origin") repo.releaseHealth.bindMovieVersionSource(version,torrent);
+          if (scenario !== "missing origin") sealVideoSource(repo.db, "movie:" + version,torrent);
           const file = "managed:" + files[1]!.id;
           if (scenario === "shared seed")
             f.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id) VALUES('torrent:1',?)",[file]);
           if (scenario === "missing file") f.db.run("DELETE FROM lifecycle_version_files WHERE file_id=?",[file]);
           expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
         }
-        repo[media].finishAcquisition(a.id);
+        finishVideo(repo[media], a.id);
         if (name === "c" && scenario === "live writer") {
           const job = repo.jobs.schedule({type:"metadata_hydration"});
           f.db.run("UPDATE operations SET acquisition_id=? WHERE receipt=?",[kind + ":" + a.id,job.id]);

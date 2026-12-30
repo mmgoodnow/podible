@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { OperationDeferred } from "@podible/operations/store";
 import { StoragePressure } from "../../src/media/download-capacity";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
@@ -51,8 +52,8 @@ test("a fresh database always uses SQLite operations; pre-handoff work is never 
   expect(db.query("SELECT version FROM operation_cutover").values()).toEqual([[1]]);
   const current = testStores(db);
   const job = current.jobs.schedule({ type: "metadata_hydration" });
-  const link = current.jobs.getJobExecution(job.id)!;
-  expect(current.operations.get(link.run_id)?.status).toBe("ready");
+  const link = operationRow(current.db, job.id)!;
+  expect(current.operations.get(link.id)?.status).toBe("ready");
   expect(testStores(db).jobs.listActivityJobs().map(row => row.id)).toEqual([job.id]);
 });
 
@@ -61,7 +62,7 @@ test.each(["unregistered", "missing receipt timestamp", "wrong stage", "independ
     using db = new Database(":memory:");
     const { repo } = setup(db);
     const job = repo.jobs.schedule({ type: "metadata_hydration" });
-    const id = repo.jobs.getJobExecution(job.id)!.run_id;
+    const id = operationRow(repo.db, job.id)!.id;
     if (fault === "unregistered") db.exec("UPDATE operations SET kind='unregistered'");
     if (fault === "missing receipt timestamp") db.exec("UPDATE operations SET created_at=NULL");
     if (fault === "wrong stage") db.exec("UPDATE operations SET stage='observe-transfer'");
@@ -269,7 +270,7 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
   let stopping = false;
   const tick = operationDispatcher({ ...ctx, shouldStop: () => stopping });
   for (const type of ["unknown", "download"]) expect(() => repo.jobs.schedule({ type: type as never })).toThrow();
-  expect(repo.jobs.listExecutionJobs()).toEqual([]);
+  expect(repo.jobs.listActivityJobs()).toEqual([]);
   const movie = repo.jobs.schedule({ type: "movie_reconcile" });
   const tv = repo.jobs.schedule({ type: "tv_reconcile" });
   const metadata = repo.jobs.schedule({ type: "metadata_hydration" });
@@ -288,7 +289,6 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
     expect(await tick()).toBe(true);
     expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   }
-  expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
   expect(await tick()).toBe(false);
 });
 
@@ -324,7 +324,7 @@ test("an operation cannot be redirected to another binding during admission", as
     using db = new Database(":memory:");
     const {ctx,repo} = setup(db);
     const job = repo.jobs.schedule({type:"metadata_hydration"});
-    const id = repo.jobs.getJobExecution(job.id)!.run_id;
+    const id = operationRow(repo.db, job.id)!.id;
     // Switch the operation kind just as SQLite grants the original lease.
     db.exec(`CREATE TRIGGER misroute AFTER UPDATE OF status ON operations
       WHEN NEW.status='running' BEGIN UPDATE operations SET kind='${kind}' WHERE receipt=${job.id}; END`);
@@ -375,7 +375,7 @@ test("a cooldown and a storage wait survive restart without changing the retry b
     using db = new Database(file);
     const { repo } = setup(db);
     const receipt = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 2 });
-    id = repo.jobs.getJobExecution(receipt.id)!.run_id;
+    id = operationRow(repo.db, receipt.id)!.id;
   }
   const first = new Error("genuine first failure");
   const last = new Error("genuine last failure");
@@ -425,7 +425,7 @@ test("retiring a job handler preserves completed history but cannot hide unfinis
   using db = new Database(":memory:");
   const {repo} = setup(db);
   const job = repo.jobs.schedule({type:"retention_cleanup"});
-  const original = repo.jobs.getJobExecution(job.id)!.run_id!;
+  const original = operationRow(repo.db, job.id)!.id!;
   const retired = original;
   db.run("UPDATE operations SET kind='retired' WHERE receipt=?", [job.id]);
   expect(() => testStores(db)).toThrow("Unconverted");
@@ -511,7 +511,7 @@ test("ownership loss aborts cooperative I/O without retrying a cancelled job", a
   const { repo, ctx } = setup(db);
   repo.catalog.createBook({ title: "Cancellation", author: "Fixture" });
   const job = repo.jobs.schedule({ type: "metadata_hydration" });
-  const id = repo.jobs.getJobExecution(job.id)!.run_id;
+  const id = operationRow(repo.db, job.id)!.id;
   let aborted = false;
   using provider = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
     const signal = currentEffects()!.signal;
@@ -537,14 +537,13 @@ test("a scheduled start survives reopen, duplicate enqueue and unrelated wakes",
   const reopened = testStores(db);
   const tick = operationDispatcher({ db: reopened.db, getSettings: () => reopened.settings.ensureSettings() });
   expect(reopened.jobs.schedule(request).id).toBe(job.id);
-  const id = reopened.jobs.getJobExecution(job.id)!.run_id;
+  const id = operationRow(reopened.db, job.id)!.id;
   reopened.operations.wake(id);
   expect(await tick()).toBe(false);
   expect(reopened.jobs.getJob(job.id)?.next_run_at).toBe(nextRunAt);
   db.query("UPDATE operations SET due_ms=? WHERE id=?").run(Date.now(), id);
   expect(await tick()).toBe(true);
   expect(reopened.jobs.getJobStatus(job.id)).toBe("succeeded");
-  expect(reopened.jobs.listExecutionJobs().every(job => reopened.jobs.getJobExecution(job.id) !== null)).toBe(true);
   expect(() => reopened.jobs.schedule({ type: "metadata_hydration", nextRunAt: "never" })).toThrow("schedule");
   expect(db.query("SELECT id FROM operation_receipts").all()).toEqual([{ id: job.id }]);
 });

@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { forBookAdmission, forQueueBookSelection } from "../fixtures/inputs";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { Database } from "bun:sqlite";
@@ -194,7 +195,7 @@ test("restart does not repair unreadable book jobs or redirect their checkpoints
   using worker = openDatabase(f.file);
   expect(()=>testStores(worker)).toThrow("Unconverted operation acquisition/run prevents SQLite worker startup");
   for (const attempt of [audio,ebook])
-    expect(() => repo.operations.claimIndependent(acquisitionWork,"acquisition:"+attempt)).toThrow("Invalid independent operation");
+    expect(() => claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:"+attempt })).toThrow("Invalid independent operation");
   expect(()=>admitBookFormats(forBookAdmission(repo),id)).toThrow("Incomplete acquisition authorization");
   expect(worker.query("SELECT * FROM operations ORDER BY id").all()).toEqual(before);
 });
@@ -231,7 +232,7 @@ test.each(["cooldown","retry"])("another reader joins without bypassing an exist
   const { repo,id,second } = readers(db);
   const attempt = admitBookFormats(forBookAdmission(repo),id,["audio"]).acquisitionId!;
   const run = "acquisition:"+attempt;
-  const claim = repo.operations.claimIndependent(acquisitionWork,run)!;
+  const claim = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
   const deadline = Date.now() + 60_000;
   repo.operations.advance(claim,() => reason === "cooldown"
     ? {to:"waiting",stage:"run",deadline}
@@ -250,7 +251,7 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   expect(persistedScope(db,search,{}).items.map(item=>item.id)).toEqual(["ebook:"+id]);
   expect(() => persistedScope(db,search,{workId:"book:"+(id+1)})).toThrow(/mismatched acquisition coverage/i);
   const run = "acquisition:"+search;
-  const claim = () => repo.operations.claimIndependent(acquisitionWork,run)!;
+  const claim = () => claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
   const first = claim();
   repo.operations.advance(first,() => ({ to:"retry",reason:"fixture",limit:1,at:Date.now() }));
   expect(repo.jobs.bookReservations(id,["ebook"])).toEqual([]);
@@ -316,10 +317,10 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   const { repo,id } = readers(db);
   const [audio,ebook] = admitBookFormats(forBookAdmission(repo),id,["audio","ebook"]).acquisitionIds;
   const run = "acquisition:"+ebook;
-  const initial = repo.operations.claimIndependent(acquisitionWork,run)!;
+  const initial = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
   const state = {v:1,book:id};
   repo.operations.checkpoint(initial,state);
-  const finished = repo.operations.claimIndependent(acquisitionWork,"acquisition:"+audio)!;
+  const finished = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:"+audio })!;
   repo.operations.advance(finished,()=>{
     new AttemptStore(db).finish(audio!,new Date().toISOString());
     return {to:"done"};
@@ -327,7 +328,7 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   repo.operations.advance(initial,() => ({to:"retry",reason:"fixture",limit:3,at:Date.now()}));
   using worker = openDatabase(f.file);
   const next = testStores(worker);
-  const claim = next.operations.claimIndependent(acquisitionWork,run)!;
+  const claim = claimOperation(next.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
   expect(JSON.parse(claim.state_json!)).toEqual(state);
   expect(next.jobs.bookReservations(id,["audio"])).toEqual([]);
   expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe(ebook);
@@ -336,7 +337,7 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   next.operations.advance(claim,() => ({to:"retry",reason:"fixture",limit:1,at:Date.now()}));
   next.jobs.transaction(()=>scheduleAcquisition(worker,ebook!));
   expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe(ebook);
-  const retry = next.operations.claimIndependent(acquisitionWork,run)!;
+  const retry = claimOperation(next.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
   expect(persistedScope(worker,ebook!,{}).items.map(item=>item.format)).toEqual(["ebook"]);
   next.operations.checkpoint(retry,{...state,completed:true});
   expect(admitBookFormats(forBookAdmission(next),id,["ebook"]).acquisitionId).toBe(ebook);

@@ -1,3 +1,4 @@
+import { storedEditionScore } from "../fixtures/book-publication";
 import { forBuildManifestationChapters, forTranscriptReads } from "../fixtures/inputs";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
@@ -168,9 +169,7 @@ describe("manifestation selection", () => {
     f.add(original);
     f.add(other);
     const third = f.add(f.edition());
-    f.repo.assets.setManifestationPreference(other, 1000);
-    expect(f.selected()?.manifestation.id).toBe(original);
-    expect(f.repo.assets.deleteAsset(third)).toBe(true);
+    storedEditionScore(f.repo.assets, other, 1000);
     expect(f.selected()?.manifestation.id).toBe(original);
   });
 

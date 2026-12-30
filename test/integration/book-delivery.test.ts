@@ -1,3 +1,4 @@
+import { storedEditionScore } from "../fixtures/book-publication";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -80,7 +81,7 @@ test("retained editions remain directly playable and access is attributed to the
   using f = delivery();
   const oldAudio = f.add("audio", "original reading");
   const oldEbook = f.add("ebook", "original text");
-  for (const { id } of [oldAudio, oldEbook]) f.repo.assets.setManifestationPreference(id, -1);
+  for (const { id } of [oldAudio, oldEbook]) storedEditionScore(f.repo.assets, id, -1);
   const audio = f.add("audio", "new reading");
   const ebook = f.add("ebook", "new text");
   expect(await (await f.get("/feed.json")).json()).toMatchObject({ items: [{ attachments: [{ url: audio.url }] }] });

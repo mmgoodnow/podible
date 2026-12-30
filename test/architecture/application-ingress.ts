@@ -1,3 +1,5 @@
+import { registerVideo } from "../fixtures/video-state";
+import { operationRow } from "../fixtures/operation-row";
 import { forMovieAdmission } from "../fixtures/inputs";
 import { expect, spyOn, type Mock } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
@@ -78,7 +80,7 @@ async function fixture(root: string, db: ReturnType<typeof openDatabase>) {
   function bindTransfer() {
     const request = repo.movies.request(owner.user_id, fixtureMovie, settings.movies.qualityPolicy);
     const batch = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
-    repo.movies.bindDownload(batch.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: "film" }, "selected");
+    registerVideo(repo.movies, batch.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: "film" }, "selected");
     repo.movies.event(request.targetId, batch.id, "fixture:download", "downloading", "Fixture");
     return acquisitionTransferPath + "?" + new URLSearchParams({ input: JSON.stringify({ media: "movie", id: request.requestId }) });
   }
@@ -267,7 +269,7 @@ async function scheduled(replay: boolean) {
     expect(admissions.mock.results.slice(before).map(result => result.type)).toEqual(["return", "return"]);
     expect(finished()).toBe(true);
     for (const kind of kinds) expect(repo.jobs.listJobsByType(kind)).toHaveLength(expected);
-    return kinds.map(kind => repo.jobs.listJobsByType(kind).map(job => [job.id, repo.jobs.getJobExecution(job.id)!.run_id]));
+    return kinds.map(kind => repo.jobs.listJobsByType(kind).map(job => [job.id, operationRow(repo.db, job.id)!.id]));
   }
   try {
     {

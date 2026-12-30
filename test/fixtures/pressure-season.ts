@@ -1,3 +1,4 @@
+import { storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
 import { finishFixtureVideo } from "./pressure";
 import type { TestStores } from "./stores";
 import { randomUUID } from "node:crypto";
@@ -9,8 +10,8 @@ export function pressureSeason(repo: TestStores, user: { id: number }, number: n
       runtimeMinutes: 20, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null }] }] }, settings.movies.qualityPolicy, [`tvdb:${number}001`]);
   const { acquisition: a, shared } = repo.jobs.admit({ kind: "tv", requestId: requested.requestId, reason: "initial" }).primary!;
   if (shared) throw Error("Expected a newly admitted TV acquisition");
-  const id = randomUUID(), version = repo.tv.recordVersion(a.key!, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 1, probe: {}, episodeIds: requested.episodeIds }]);
-  repo.tv.stagePublication(requested.targetId, version, 0); repo.tv.promotePublication(requested.targetId, version, 0, {verified:requested.episodeIds.map(id=>"tv:"+requested.targetId+":"+id)}); repo.tv.clearPublication(requested.targetId, version);
+  const id = randomUUID(), version = storeVideo(repo.tv, a.key!, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 1, probe: {}, episodeIds: requested.episodeIds }]);
+  stageVideo(repo.tv, requested.targetId, version, 0); publishVideo(repo.tv, requested.targetId, version, 0, {verified:requested.episodeIds.map(id=>"tv:"+requested.targetId+":"+id)}); clearVideo(repo.tv, requested.targetId, version);
   finishFixtureVideo(repo, "tv", a.key!);
   return { targetId: requested.targetId, scheme: "tvdb:aired", seasonNumber: 1 };
 }

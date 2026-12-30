@@ -1,12 +1,11 @@
+import { movieVersionFor } from "../fixtures/video-state";
 import { videoClock } from "../fixtures/video-providers";
-import { accepts } from "@podible/engine/values/preference";
 import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
-import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
-import { defaultVideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
+import { fixtureMovie } from "../fixtures/movie-services";
 import { issuesRouter } from "../../src/rpc/issues-router";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { reportConfirmedReleaseNuke } from "../../src/media/release-health";
@@ -51,7 +50,6 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     expect(repo.releaseHealth.evidence(source.id)).toBeNull();
     expect(repo.movies.acquisitions(targetId)).toHaveLength(1);
     fixture.addOffer("replacement",1920);
-    expect(accepts(videoProfile(defaultVideoQualityPolicy), videoTerms({...fixtureFacts(),width:null,height:null}), videoTerms(fixtureFacts(1920)))).toBe(false);
     s.enqueue("upgrade");
     await tick();
     expect(fixture.stats.snatches).toBe(1);
@@ -68,7 +66,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     expect(repo.screenIssues.inbox({limit:10}).reports[0]?.copy).toEqual(copy);
     expect(reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(repo),command,admin.id).idempotent).toBe(true);
     expect(selected()).toBe(repaired);
-    expect(repo.releaseHealth.currentMovieNuke(targetId)).toBeNull();
+    expect(repo.releaseHealth.activeMovieTargets(source.id)).toEqual([]);
   } finally {await s.close();}
 });
 
@@ -192,7 +190,7 @@ test("concurrent upgrades join one publication and a manual choice cannot displa
     await tick();
     expect(raced).toBe(true);
     const winner=incumbent();
-    expect(winner.active_version_id).toBe(repo.movies.importedVersion(upgrade.id));
+    expect(winner.active_version_id).toBe(movieVersionFor(repo.movies, upgrade.id));
     expect(winner.revision).toBe(previous.revision+1);
     expect(repo.movies.downloads(targetId,upgrade.id).map(row=>row.native_id)).toEqual([better.infoHash!]);
     fixture.services.library.verify=verify;
@@ -200,6 +198,16 @@ test("concurrent upgrades join one publication and a manual choice cannot displa
     await tick();
     expect(incumbent()).toEqual(winner);
     expect(fixture.stats.snatches).toBe(2);
-    expect(()=>repo.movies.stagePublication(targetId,previous.active_version_id!)).toThrow("not an upgrade");
+    // A fresh search with only a downgrade must leave the winner in place.
+    fixture.clearOffers();
+    fixture.addOffer("lower",1280);
+    const searches = fixture.stats.searches;
+    queueMovieAcquisition(forMovieAdmission(repo),targetId,"upgrade");
+    clock.advance();
+    await tick();
+    expect(fixture.stats.searches).toBe(searches+1);
+    expect(fixture.stats.snatches).toBe(2);
+    expect(incumbent()).toEqual(winner);
+    expect(repo.movies.publications()).toEqual([]);
   } finally {await s.close();}
 });

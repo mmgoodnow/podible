@@ -1,3 +1,4 @@
+import { sealVideoSource, registerVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
 import { storedTvAttempt } from "./jobs";
 import { forStateWrite, forTorrentRetirement } from "./inputs";
 import { promises as fs } from "node:fs";
@@ -53,7 +54,7 @@ export async function packFixture() {
     const { acquisition } = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId, reason: replacement ? "upgrade" : "initial" }).primary!);
     const expectedRevision = revision();
     if (replacement) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: expectedRevision, fingerprint: "a".repeat(64), episodeIds } });
-    const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
+    const torrentId = registerVideo(repo.tv, acquisition.id, ref, location, offerKey);
     await prepareCanonicalDownload({ contentRoot: roots.contentRoot, sourceRoot: directory, metainfo, clientId, allowCreate: true });
     for (const file of payloads) await fs.writeFile(path.join(directory, name, file.name), file.data);
     const client = { id: clientId, sealDownload: async () => {}, files: async () => manifest.files.map((file, index) => ({ index, path: path.join(directory, file.path) })) } as unknown as TorrentClient;
@@ -65,14 +66,15 @@ export async function packFixture() {
     const files = await Promise.all(coverage.map(async (episodeIds, index) => ({ episodeIds, probe: {}, ...(await adoptContentFile({
       contentRoot: roots.contentRoot, sourceRoot: directory, sourcePath: members[index]!.path, fileId: randomUUID(), expectedSize: manifest.files[index]!.size,
     })) })));
-    const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true, source,
+    const versionId = storeVideo(repo.tv, acquisition.id, { identityVerified: true, source,
       plan: { files: coverage.map((episodeIds, fileIndex) => ({ fileIndex, episodeIds })) } }, files);
+    sealVideoSource(repo.db, "tv:" + versionId, torrentId);
     // Retirement starts with a previously verified selection.
-    repo.tv.stagePublication(targetId, versionId, expectedRevision);
-    repo.tv.promotePublication(targetId, versionId, expectedRevision, {
-      verified: coverage.flat().map(id => "tv:" + targetId + ":" + id), verifiedSeasonPack: replacement || undefined,
+    stageVideo(repo.tv, targetId, versionId, expectedRevision);
+    publishVideo(repo.tv, targetId, versionId, expectedRevision, {
+      verified: coverage.flat().map(id => "tv:" + targetId + ":" + id),
     });
-    repo.tv.clearPublication(targetId, versionId);
+    clearVideo(repo.tv, targetId, versionId);
     await reconcileTvView(repo.tv, roots);
     finishFixtureVideo(repo, "tv", acquisition.id);
     const record = { id: torrentId + 100, hashString: ref.nativeId, downloadDir: directory, labels: ["Podible TV", "Podible Seed Only"],

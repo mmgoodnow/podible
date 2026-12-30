@@ -5,7 +5,6 @@ import type { LibraryStore } from "../db/library-store";
 import { keepRequestedItem } from "@podible/lifecycle/test-demands";
 import { bookFormats } from "@podible/application/formats";
 import type { RequestRestoration } from "../db/retention-relations";
-import { bookPathClaims } from "../db/lifecycle/files";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
 import type { Claim } from "@podible/engine/demand";
@@ -14,7 +13,6 @@ import type { IdentityStore } from "../db/identity-store";
 import type { BookAssets } from "./book-assets";
 import { BookReleases } from "./book-releases";
 import { Database } from "bun:sqlite";
-import path from "node:path";
 import { nowIso } from "../db";
 import { pseudoProgressForBook } from "./progress";
 import { deriveBookStatus, deriveMediaStatus, MediaStatus } from "./status";
@@ -325,48 +323,6 @@ export class BookCatalog {
 
   hasActiveBookWork(bookId: number): boolean {
     return this.activeWork(bookId);
-  }
-
-  /**
-   * Returns filesystem artifacts owned exclusively by a single book so callers
-   * can safely delete files after DB cascade delete.
-   */
-  getBookDeleteArtifacts(bookId: number): {
-    assetPaths: string[];
-    transcriptPaths: string[];
-    coverPath: string | null;
-  } {
-    assertPositiveInt(bookId);
-    const claims = bookPathClaims(this.db);
-    const assetPaths = typedAll(this.db, sql<{ path: string }>`SELECT DISTINCT af.path AS path
-         FROM ${sql.raw(claims)} af
-         INNER JOIN assets a ON a.id = af.asset_id
-         WHERE a.book_id = ${bookId}
-           AND NOT EXISTS (
-             SELECT 1
-             FROM ${sql.raw(claims)} af2
-             INNER JOIN assets a2 ON a2.id = af2.asset_id
-             WHERE (af2.path = af.path OR af2.identity_path = af.path OR af2.source_path = af.path)
-               AND a2.book_id <> ${bookId}
-           )`);
-    const transcriptPaths = typedAll(this.db, dbSql.selectFrom("manifestation_transcripts as mt")
-      .innerJoin("manifestation_keys as m", "m.id", "mt.manifestation_id")
-      .distinct().select("mt.transcript_path as path").where("m.book_id", "=", bookId)
-      .where("mt.transcript_path", "is not", null).where("mt.transcript_path", "!=", "")
-      .$narrowType<{ path: string }>());
-
-    const book = this.getBookRow(bookId);
-    let coverPath: string | null = null;
-    if (book?.cover_path) {
-      const shared = typedGet(this.db, dbSql.selectFrom("books").select("id").where("id", "!=", bookId).where("cover_path", "=", book.cover_path).limit(1));
-      if (!shared) coverPath = book.cover_path;
-    }
-
-    return {
-      assetPaths: assetPaths.map((row) => row.path),
-      transcriptPaths: transcriptPaths.map((row) => row.path),
-      coverPath
-    };
   }
 
   deleteBook(bookId: number): boolean {

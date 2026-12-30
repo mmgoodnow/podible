@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { forTranscriptReads } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -87,7 +88,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     using db = new Database(path.join(root, "app.sqlite"));
     const repo = testStores(db);
     const jobId = repo.settings.getJsonState<number>("pilot-job")!;
-    const runId = repo.jobs.getJobExecution(jobId)!.run_id;
+    const runId = operationRow(repo.db, jobId)!.id;
     const job = repo.jobs.getJob(jobId)!;
     const { manifestationId, acquisitionId } = JSON.parse(job.payload_json!);
     const before = events();
@@ -95,7 +96,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     if (tv) {
       const target = repo.tv.acquisition(Number(acquisitionId.slice(3)))!.target_id;
       expect(repo.tv.activeEpisodes(target)).toHaveLength(0);
-      expect(repo.tv.versionSources(target)).toHaveLength(0);
+      expect(db.query("SELECT id FROM tv_version_keys WHERE target_id=?").all(target)).toHaveLength(0);
       expect(repo.tv.downloads(target)).toHaveLength(fault === "adding" ? 0 : 1);
       if (fault === "adding") {
         const op = repo.operations.get(runId)!;
@@ -153,7 +154,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         expect(["ready","failed"]).toContain(stopped.status);
         expect(stopped.failures).toBeGreaterThan(0);
         if (changeMember !== "owner") expect(stopped.failure).toBe("publication-failed");
-        expect(repo.tv.versionSources(target)).toHaveLength(0);
+        expect(db.query("SELECT id FROM tv_version_keys WHERE target_id=?").all(target)).toHaveLength(0);
         expect(events().filter(e => e.startsWith("verify:"))).toEqual([]);
         if (changeMember === "same-size")
           expect(events().filter(e => e === "probe:0")).toHaveLength(1);
@@ -174,18 +175,17 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     expect(repo.jobs.getJobStatus(jobId)).toBe("succeeded");
     if (engine === "sqlite") {
       expect(repo.operations.get(runId)?.state_json).toBeNull();
-      expect(repo.jobs.listExecutionJobs().every(job => repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     }
-    expect(repo.jobs.getJobExecution(jobId)?.run_id).toBe(runId);
+    expect(operationRow(repo.db, jobId)?.id).toBe(runId);
     const after = events();
     if (tv) {
       const target = repo.tv.acquisition(Number(acquisitionId.slice(3)))!.target_id;
       expect(repo.tv.activeEpisodes(target)).toHaveLength(8);
       expect(repo.tv.downloads(target)).toHaveLength(1);
       expect(repo.tv.publications()).toHaveLength(0);
-      const versions = repo.tv.versionSources(target);
-      expect(versions).toHaveLength(1);
-      const files = versions[0]!.version.files;
+      const versions = new Set(repo.tv.activeEpisodes(target).map(row => row.version_id));
+      expect(versions.size).toBe(1);
+      const files = repo.tv.version([...versions][0]!)!.files;
       expect(new Set(files.map((f) => f.id)).size).toBe(8);
       const contents = await Promise.all(
         files.map((f) => readFile(path.join(root, "objects", f.relativePath), "utf8")),

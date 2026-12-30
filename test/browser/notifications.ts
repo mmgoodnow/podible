@@ -1,3 +1,4 @@
+import { storeVideo } from "../fixtures/video-state";
 import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import assert from "node:assert/strict";
@@ -33,7 +34,7 @@ try {
   await initializeManagedContent(roots.contentRoot);
   await writeFile(path.join(roots.contentRoot, "movie.mkv"), "movie", { mode: 0o444 });
   const acquisition = queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
-  const versionId = repo.movies.recordVersion(acquisition.id, { identityVerified: true, cut: "theatrical", source: "web",
+  const versionId = storeVideo(repo.movies, acquisition.id, { identityVerified: true, cut: "theatrical", source: "web",
     width: 1920, height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false },
     [{ id: "notification-movie", relativePath: "movie.mkv", sizeBytes: 5, probe: {} }]);
   const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { acquisitionEvents: events });

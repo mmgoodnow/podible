@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
@@ -15,7 +16,7 @@ test("only an expired disposable observation stops blocking handoff and exclusiv
   const repo = testStores(db);
   const ops = repo.operations;
   ops.enqueue(metricsId, metricsWork.kind, "observe", { v: 1 });
-  expect(ops.claimIndependent(metricsWork, metricsId)).not.toBeNull();
+  expect(claimOperation(ops, metricsWork.kind, { ...metricsWork, id: metricsId })).not.toBeNull();
   expect(drainBlocker(db)).toBe("operations");
   const job = repo.jobs.schedule({ type: "tv_reconcile" });
   const host = { db: repo.db, getSettings: () => repo.settings.ensureSettings() };

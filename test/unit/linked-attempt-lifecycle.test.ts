@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { forBookAdmission, forMovieAdmission, forScreenWithdrawal } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
@@ -52,7 +53,7 @@ for (const family of ["book","movie","tv","unscoped","registered"]) {
     withdraw();
     const restarted = testStores(db);
     expect(restarted.jobs.getJobStatus(receipt)).toBe("cancelled");
-    expect(restarted.operations.claimIndependent(acquisitionWork,id)).toBeNull();
+    expect(claimOperation(restarted.operations, acquisitionWork.kind, { ...acquisitionWork, id: id })).toBeNull();
     expect(db.query("SELECT id,status FROM lifecycle_acquisitions").values()).toEqual([[acquisition,"cancelled"]]);
     expect(db.query("SELECT id FROM lifecycle_demands WHERE withdrawn_at IS NULL").all()).toEqual([]);
     expect(db.query("SELECT id FROM lifecycle_transfers").all()).toEqual([]);

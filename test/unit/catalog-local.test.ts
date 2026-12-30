@@ -1,3 +1,4 @@
+import { storeVideo, requestFixtureSeasons, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { forMovieAdmission } from "../fixtures/inputs";
 import { storedTvAttempt } from "../fixtures/jobs";
@@ -25,7 +26,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
     if (publish) {
       const acquisition = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, "initial").acquisition;
       const fileId = randomUUID();
-      const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
+      const version = storeVideo(repo.movies, acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
       publishFixtureMovie(repo.movies, requested.targetId, version, 0);
       finishFixtureVideo(repo, "movie", acquisition.id);
     }
@@ -35,16 +36,16 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   addMovie(13, "Shared Second Movie", true);
   const posterUrl = "https://artworks.thetvdb.com/banners/posters/700.jpg";
   const backdropUrl = "https://image.tmdb.org/t/p/w1280/wide.jpg";
-  const tv = repo.tv.requestSeasons(owner.id, { ...fixtureTvEntry(), posterUrl, backdropUrl }, settings.movies.qualityPolicy, [1]);
+  const tv = requestFixtureSeasons(repo.tv, owner.id, { ...fixtureTvEntry(), posterUrl, backdropUrl }, settings.movies.qualityPolicy, [1]);
   repo.tv.upsertEntry({ ...fixtureTvEntry(), posterUrl });
   const acquisition = storedTvAttempt(repo, repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial" }).primary!).acquisition;
   const fileId = randomUUID();
-  const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [tv.episodeIds[0]!] }]);
-  repo.tv.stagePublication(tv.targetId, version, 0);
-  repo.tv.promotePublication(tv.targetId, version, 0, {verified:["tv:"+tv.targetId+":"+tv.episodeIds[0]!]});
-  repo.tv.clearPublication(tv.targetId, version);
+  const version = storeVideo(repo.tv, acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [tv.episodeIds[0]!] }]);
+  stageVideo(repo.tv, tv.targetId, version, 0);
+  publishVideo(repo.tv, tv.targetId, version, 0, {verified:["tv:"+tv.targetId+":"+tv.episodeIds[0]!]});
+  clearVideo(repo.tv, tv.targetId, version);
   finishFixtureVideo(repo, "tv", acquisition.id);
-  repo.tv.requestSeasons(owner.id, { ...fixtureTvEntry(), key: "tvdb:800", tvdbId: 800, tmdbId: 80, title: "Private pending TV" }, settings.movies.qualityPolicy, [2]);
+  requestFixtureSeasons(repo.tv, owner.id, { ...fixtureTvEntry(), key: "tvdb:800", tvdbId: 800, tmdbId: 80, title: "Private pending TV" }, settings.movies.qualityPolicy, [2]);
   const handle = createPodibleFetchHandler(repo.db, Date.now());
   async function rpc(method: string, params = {}, signedIn = true) {
     return (await (await handle(new Request("http://localhost/rpc", { method: "POST", headers: {

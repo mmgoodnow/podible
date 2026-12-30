@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { forBookAdmission } from "../fixtures/inputs";
 import { admitBookFormats } from "../../src/library/service";
 import { Database } from "bun:sqlite";
@@ -56,7 +57,7 @@ test("only-provider downtime queues both media with one upstream request, and re
       const id = jobIds[i]!;
       expect(f.repo.operations.get("acquisition:"+acquisitionIds[i])).toMatchObject({status:"waiting", failures:0});
       expect(f.repo.jobs.jobWaits([id]).get(id)).toContainEqual({reason:"provider-search",media});
-      f.repo.operations.cancel(f.repo.jobs.getJobExecution(id)!.run_id);
+      f.repo.operations.cancel(operationRow(f.repo.db, id)!.id);
     }
     expect(f.context.activeLocks.size).toBe(0);
     await runtime.reconcile();

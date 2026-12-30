@@ -135,9 +135,3 @@ export function recordVideoDecision(db: Database, kind: Video, id: number, decis
   store.saveDecision(attempt,decisionJson,kind === "tv" ? episodeIds?.map(ep => `tv:${row.target_id}:${ep}`) : undefined);
   if (kind === "movie") recordDecisionReleases(db,kind,id,decisionJson);
 }
-
-export function finishVideoAttempt(db: Database, kind: Video, id: number, status: "finished" | "cancelled"): void {
-  const { store } = storage(db, kind);
-  const at = new Date().toISOString();
-  store.finish(`${kind}:${id}`, at, status);
-}

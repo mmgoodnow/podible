@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { readFile, rename, writeFile } from "node:fs/promises";
@@ -92,7 +93,7 @@ test("Reconciliation reports ownerless downloads and wakes the right acquisition
     info_hash:"b".repeat(40), url:"", size_bytes:bytes.length,
   }, "downloaded", new Date().toISOString(), "initial", owner));
   const run = "acquisition:" + owner;
-  const claim = repo.operations.claimIndependent(acquisitionWork,run)!;
+  const claim = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
   const later = Date.now() + 3_600_000;
   repo.operations.advance(claim, () => ({to:"waiting", stage:"run", deadline:later}));
   const before = app.sql("SELECT id FROM lifecycle_acquisitions ORDER BY id");

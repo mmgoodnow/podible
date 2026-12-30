@@ -1,3 +1,4 @@
+import { publishVideo, registerVideo, sealVideoSource, stageVideo, storeVideo } from "../fixtures/video-state";
 import { fileOrigins } from "../../src/db/lifecycle/origins";
 import { inspectDownloadMembers } from "../../src/media/download-members";
 import { finishFixtureVideo } from "../fixtures/pressure";
@@ -31,14 +32,18 @@ async function fixture() {
   const source = tvSourceSchema.parse({ ref: { clientId: "fixture-client", nativeId: inspectMetainfo(metainfo).infoHash },
     location: { rootId: "tv", relativePath: "owned-pack" }, offerKey: "verified-season", title: "Fixture season pack", provider: "Fixture",
     manifest: inspectMetainfo(metainfo) });
-  const bind = (hash: string, offerKey: string) => repo.tv.bindDownload(acquisition.id,
+  const bind = (hash: string, offerKey: string) => registerVideo(repo.tv, acquisition.id,
     { clientId: "fixture-client", nativeId: hash }, { rootId: "tv", relativePath: "owned-pack" }, offerKey);
-  bind(source.ref.nativeId, source.offerKey);
-  const record = (withSource: boolean) => repo.tv.recordVersion(acquisition.id, {
+  const registration = bind(source.ref.nativeId, source.offerKey);
+  function record(withSource: boolean) {
+    const version = storeVideo(repo.tv, acquisition.id, {
     identityVerified: true, releaseTitle: source.title, provider: source.provider,
     plan: { files: [{ fileIndex: 0, episodeIds: [request.episodeIds[0]] }] },
     ...(withSource ? { source } : {}),
   }, [{ id: "verified-0", relativePath: "files/0.mkv", sizeBytes: 1, probe: {}, episodeIds: [request.episodeIds[0]!] }]);
+    if (withSource) sealVideoSource(db, "tv:" + version, registration);
+    return version;
+  }
   return { root, db, repo, request, acquisition, source, bind, record,
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
@@ -57,10 +62,10 @@ test.each([true, false])("TV file defects respect exact origins and block ambigu
     expect(blocked()).toBe(false);
     report(failed);
     expect(blocked()).toBe(!withSource);
-    if (withSource) f.repo.tv.stagePublication(f.request.targetId, version);
+    if (withSource) stageVideo(f.repo.tv, f.request.targetId, version);
     report(actual.id);
     expect(blocked()).toBe(true);
-    if (withSource) expect(() => f.repo.tv.promotePublication(f.request.targetId, version,
+    if (withSource) expect(() => publishVideo(f.repo.tv, f.request.targetId, version,
       f.repo.tv.target(f.request.targetId)!.revision, {verified:f.request.episodeIds.map(id=>"tv:"+f.request.targetId+":"+id)})).toThrow("confirmed defective");
     expect(f.repo.tv.activeEpisodes(f.request.targetId)).toEqual([]);
   } finally { await f.close(); }

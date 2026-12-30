@@ -1,3 +1,4 @@
+import { storeVideo, finishVideo, stageVideo, publishVideo, clearVideo, registerVideo, observeVideo } from "../fixtures/video-state";
 import { expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
@@ -36,15 +37,15 @@ function selected(ctx: ReturnType<typeof setup>, input = catalog(), keys = input
 }
 function version(ctx: ReturnType<typeof setup>, requested: ReturnType<typeof selected>, files: TvContentFile[]) {
   const acquisition = ctx.stores.jobs.admit({ kind: "tv", requestId: requested.requestId, reason: "initial" }).primary!.acquisition;
-  const id = ctx.repo.recordVersion(acquisition.key!, facts, files);
-  ctx.repo.finishAcquisition(acquisition.key!);
+  const id = storeVideo(ctx.repo, acquisition.key!, facts, files);
+  finishVideo(ctx.repo, acquisition.key!);
   return id;
 }
 function publish(ctx: ReturnType<typeof setup>, targetId: number, versionId: number, episodes:number[]) {
   const revision = ctx.repo.target(targetId)!.revision;
-  ctx.repo.stagePublication(targetId, versionId, revision);
-  ctx.repo.promotePublication(targetId, versionId, revision, {verified:episodes.map(id=>"tv:"+targetId+":"+id)});
-  ctx.repo.clearPublication(targetId, versionId);
+  stageVideo(ctx.repo, targetId, versionId, revision);
+  publishVideo(ctx.repo, targetId, versionId, revision, {verified:episodes.map(id=>"tv:"+targetId+":"+id)});
+  clearVideo(ctx.repo, targetId, versionId);
 }
 
 test("anime works sharing a TVDB aggregate remain separate entries with sourced explicit relations", () => {
@@ -189,14 +190,14 @@ test("origin instance and local principal scope prevent request hijacking but al
     const b = ctx.repo.recordSelection({ ...input, origin: { ...input.origin, instance: "seerr-b" } });
     expect(b.targetId).toBe(a.targetId);
     expect(b.requestId).not.toBe(a.requestId);
-    expect(ctx.repo.canAccessTarget(ctx.users[1]!, a.targetId)).toBe(false);
+    expect(ctx.repo.requests(ctx.users[1]!).some(row => row.target_id === a.targetId && !row.withdrawn_at)).toBe(false);
     expect(ctx.repo.requests(ctx.users[0]!)).toHaveLength(2);
     expect(ctx.repo.activeRequestCount(a.targetId)).toBe(1);
     ctx.repo.withdrawRequest(a.requestId);
     expect(ctx.repo.activeRequestCount(a.targetId)).toBe(1);
     ctx.repo.withdrawRequest(b.requestId);
     expect(ctx.repo.activeRequestCount(a.targetId)).toBe(0);
-    expect(ctx.repo.canAccessTarget(ctx.users[0]!, a.targetId)).toBe(false);
+    expect(ctx.repo.requests(ctx.users[0]!).some(row => row.target_id === a.targetId && !row.withdrawn_at)).toBe(false);
   } finally { ctx.db.close(); }
 });
 
@@ -230,25 +231,20 @@ test("request-scoped acquisitions enqueue atomically and continuation creates ne
     expect(ctx.db.query("SELECT id FROM operations").values()).toEqual([["acquisition:" + acquisition.id]]);
     ctx.repo.decision(acquisition.key!, { selectedEpisodeIds: request.episodeIds });
     expect(JSON.parse(ctx.repo.acquisition(acquisition.key!)!.decision_json!)).toEqual({ selectedEpisodeIds: request.episodeIds });
-    ctx.repo.finishAcquisition(acquisition.key!);
+    finishVideo(ctx.repo, acquisition.key!);
     expect(ctx.stores.jobs.admit({ ...command, reason: "recovery" }).primary!.acquisition.id).not.toBe(acquisition.id);
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM books").get()).toEqual({ n: 0 });
   } finally { ctx.db.close(); }
 });
 
-test("versions require verified owned files with explicit stable episode coverage and immutable replay", () => {
+test("one attempt records one immutable version with explicit episode coverage", () => {
   const ctx = setup();
   try {
     const request = selected(ctx);
     const acquisition = ctx.stores.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
     const content = file("verified", request.episodeIds.slice(0, 2));
-    expect(() => ctx.repo.recordVersion(acquisition.key!, { identityVerified: false }, [content])).toThrow();
-    expect(() => ctx.repo.recordVersion(acquisition.key!, facts, [])).toThrow("needs content files");
-    expect(() => ctx.repo.recordVersion(acquisition.key!, facts, [{ ...content, episodeIds: [] }])).toThrow();
-    expect(() => ctx.repo.recordVersion(acquisition.key!, facts, [{ ...content, relativePath: "../escape.mkv" }])).toThrow();
-    const id = ctx.repo.recordVersion(acquisition.key!, facts, [content]);
-    expect(ctx.repo.recordVersion(acquisition.key!, facts, [content])).toBe(id);
-    expect(() => ctx.repo.recordVersion(acquisition.key!, facts, [{ ...content, sizeBytes: 43 }])).toThrow("different verified version");
+    const id = storeVideo(ctx.repo, acquisition.key!, facts, [content]);
+    expect(() => storeVideo(ctx.repo, acquisition.key!, facts, [file("another",content.episodeIds)])).toThrow("UNIQUE");
     expect(ctx.repo.version(id)!.files).toEqual([content]);
     expect(ctx.repo.version(id)!.episodeIds).toEqual(content.episodeIds);
     expect(ctx.db.query("SELECT path AS relative_path FROM lifecycle_files WHERE id='managed:' || ?").get(content.id)).toEqual({ relative_path: content.relativePath });
@@ -261,11 +257,11 @@ test("partial packs only activate covered episodes and missing-episode continuat
     const request = selected(ctx);
     const [one, two, three] = request.episodeIds as [number, number, number];
     const first = version(ctx, request, [file("first-pack", [one, two])]);
-    ctx.repo.stagePublication(request.targetId, first, 0);
+    stageVideo(ctx.repo, request.targetId, first, 0);
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([]);
     expect(ctx.repo.missingEpisodes(request.requestId)).toHaveLength(3);
-    ctx.repo.promotePublication(request.targetId, first, 0, {verified:[one,two].map(id=>"tv:"+request.targetId+":"+id)});
-    ctx.repo.clearPublication(request.targetId, first);
+    publishVideo(ctx.repo, request.targetId, first, 0, {verified:[one,two].map(id=>"tv:"+request.targetId+":"+id)});
+    clearVideo(ctx.repo, request.targetId, first);
     expect(ctx.repo.missingEpisodes(request.requestId).map((e) => e.id)).toEqual([three]);
     const second = version(ctx, request, [file("continuation", [three])]);
     publish(ctx, request.targetId, second, [three]);
@@ -283,20 +279,20 @@ test("publication requires staged ownership and exact revisions, with crash-safe
     const request = selected(ctx);
     const id = version(ctx, request, [file("one", [request.episodeIds[0]!])]);
     const other = selected(ctx, catalog("anidb:99", ["tvdb:999"]));
-    expect(() => ctx.repo.stagePublication(other.targetId, id)).toThrow("another target");
+    expect(() => stageVideo(ctx.repo, other.targetId, id)).toThrow("Publisher does not own this scope");
     const otherPolicy = ctx.repo.request(ctx.users[0]!, catalog(), { minimumHeight: 1080 }, ["tvdb:1001"]);
-    expect(() => ctx.repo.stagePublication(otherPolicy.targetId, id)).toThrow("another target");
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]})).toThrow("not staged");
-    expect(() => ctx.repo.stagePublication(request.targetId, id, 9)).toThrow("changed");
-    ctx.repo.stagePublication(request.targetId, id, 0);
-    expect(() => ctx.repo.clearPublication(request.targetId, id)).toThrow("unpromoted");
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 9, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]})).toThrow("not staged");
-    ctx.repo.promotePublication(request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
-    ctx.repo.stagePublication(request.targetId, id, 0);
-    ctx.repo.promotePublication(request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
+    expect(() => stageVideo(ctx.repo, otherPolicy.targetId, id)).toThrow("Publisher does not own this scope");
+    expect(() => publishVideo(ctx.repo, request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]})).toThrow("changed during publication");
+    expect(() => stageVideo(ctx.repo, request.targetId, id, 9)).toThrow("changed");
+    stageVideo(ctx.repo, request.targetId, id, 0);
+    expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([]);
+    expect(() => publishVideo(ctx.repo, request.targetId, id, 9, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]})).toThrow("changed during publication");
+    publishVideo(ctx.repo, request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
+    stageVideo(ctx.repo, request.targetId, id, 0);
+    expect(() => publishVideo(ctx.repo, request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]})).toThrow("Selection changed during publication");
     expect(ctx.repo.target(request.targetId)!.revision).toBe(1);
-    expect(() => ctx.repo.abortPublication(request.targetId, id)).toThrow("active");
-    ctx.repo.clearPublication(request.targetId, id);
+    expect(ctx.repo.activeEpisodes(request.targetId)).toHaveLength(1);
+    clearVideo(ctx.repo, request.targetId, id);
     expect(ctx.repo.publications()).toEqual([]);
   } finally { ctx.db.close(); }
 });
@@ -306,13 +302,13 @@ test("stale publication cannot change any episode or refresh its original revisi
   try {
     const request = selected(ctx);
     const id = version(ctx, request, [file("stale", request.episodeIds)]);
-    ctx.repo.stagePublication(request.targetId, id, 0);
+    stageVideo(ctx.repo, request.targetId, id, 0);
     ctx.db.query("UPDATE lifecycle_publication_scopes SET revision=revision+1 WHERE id='tv:' || ?").run(request.targetId);
-    ctx.repo.stagePublication(request.targetId, id);
+    stageVideo(ctx.repo, request.targetId, id);
     expect(ctx.repo.publications()[0]!.expected_revision).toBe(0);
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 0, {verified:request.episodeIds.map(id=>"tv:"+request.targetId+":"+id)})).toThrow("changed");
+    expect(() => publishVideo(ctx.repo, request.targetId, id, 0, {verified:request.episodeIds.map(id=>"tv:"+request.targetId+":"+id)})).toThrow("changed");
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([]);
-    ctx.repo.abortPublication(request.targetId, id);
+    clearVideo(ctx.repo, request.targetId, id);
     expect(ctx.repo.publications()).toEqual([]);
   } finally { ctx.db.close(); }
 });
@@ -325,12 +321,12 @@ test("multi-episode file partial replacement is rejected atomically; complete co
     const old = version(ctx, request, [file("double", [one, two]), file("single", [three])]);
     publish(ctx, request.targetId, old, [one,two,three]);
     const partial = version(ctx, request, [file("replacement-one", [one])]);
-    ctx.repo.stagePublication(request.targetId, partial, 1);
+    stageVideo(ctx.repo, request.targetId, partial, 1);
     const before = ctx.repo.activeEpisodes(request.targetId);
-    expect(() => ctx.repo.promotePublication(request.targetId, partial, 1, {verified:["tv:"+request.targetId+":"+one]})).toThrow("partially invalidate");
+    expect(() => publishVideo(ctx.repo, request.targetId, partial, 1, {verified:["tv:"+request.targetId+":"+one]})).toThrow("partially invalidate");
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual(before);
     expect(ctx.repo.target(request.targetId)!.revision).toBe(1);
-    ctx.repo.abortPublication(request.targetId, partial);
+    clearVideo(ctx.repo, request.targetId, partial);
     const complete = version(ctx, request, [file("new-one", [one]), file("new-two", [two])]);
     publish(ctx, request.targetId, complete, [one,two]);
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([
@@ -339,18 +335,17 @@ test("multi-episode file partial replacement is rejected atomically; complete co
   } finally { ctx.db.close(); }
 });
 
-test("content ownership, episode ownership and existing file coverage cannot be reassigned", () => {
+test("a foreign episode rolls back its file claim while matching coverage can reuse a file", () => {
   const ctx = setup();
   try {
     const request = selected(ctx);
     const first = version(ctx, request, [file("owned", [request.episodeIds[0]!])]);
     const other = selected(ctx, catalog("anidb:99", ["tvdb:999"]));
     const a = ctx.stores.jobs.admit({ kind: "tv", requestId: other.requestId, reason: "initial" }).primary!.acquisition;
-    expect(() => ctx.repo.recordVersion(a.key!, facts, [file("foreign", [request.episodeIds[0]!])])).toThrow("another entry");
-    expect(() => ctx.repo.recordVersion(a.key!, facts, [file("owned", other.episodeIds)])).toThrow("owned by another");
+    expect(() => storeVideo(ctx.repo, a.key!, facts, [file("foreign", [request.episodeIds[0]!])])).toThrow("FOREIGN KEY");
+    expect(ctx.repo.version(first)?.episodeIds).toEqual([request.episodeIds[0]!]);
     const b = ctx.stores.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "recovery" }).primary!.acquisition;
-    expect(() => ctx.repo.recordVersion(b.key!, facts, [file("owned", [request.episodeIds[1]!])])).toThrow("different episode coverage");
-    const unchanged = ctx.repo.recordVersion(b.key!, facts, [file("owned", [request.episodeIds[0]!])]);
+    const unchanged = storeVideo(ctx.repo, b.key!, facts, [file("owned", [request.episodeIds[0]!])]);
     expect(unchanged).not.toBe(first);
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM managed_content_file_keys").get()).toEqual({ n: 1 });
   } finally { ctx.db.close(); }
@@ -363,14 +358,14 @@ test("TV torrent bindings share the neutral client table and preserve immutable 
     const a = ctx.stores.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
     const ref = { clientId: "qbit", nativeId: "hash" };
     const location = { rootId: "downloads", relativePath: "tv/pack" };
-    const id = ctx.repo.bindDownload(a.key!, ref, location, "offer");
-    expect(ctx.repo.bindDownload(a.key!, ref, location, "offer")).toBe(id);
-    expect(() => ctx.repo.bindDownload(a.key!, ref, { ...location, relativePath: "other" }, "offer")).toThrow("another layout");
+    const id = registerVideo(ctx.repo, a.key!, ref, location, "offer");
+    expect(registerVideo(ctx.repo, a.key!, ref, location, "offer")).toBe(id);
+    expect(() => registerVideo(ctx.repo, a.key!, ref, { ...location, relativePath: "other" }, "offer")).toThrow("another layout");
     const snapshot: TorrentSnapshot = {
       ref, location, state: "seeding", complete: true, bytesDone: 42, sizeBytes: 42,
       downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString(),
     };
-    ctx.repo.observeDownload(id, snapshot);
+    observeVideo(ctx.repo, id, snapshot);
     expect(JSON.parse(ctx.repo.torrent(ref.clientId, ref.nativeId)!.observation_json!)).toEqual(snapshot);
     expect(ctx.repo.downloads(request.targetId)).toHaveLength(1);
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 1 });
@@ -383,15 +378,15 @@ test("execution fence protects model writes, publications, events and torrent ob
   try {
     const request = selected(ctx);
     const a = ctx.stores.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
-    const id = ctx.repo.recordVersion(a.key!, facts, [file("fenced", request.episodeIds)]);
-    ctx.repo.stagePublication(request.targetId, id, 0);
+    const id = storeVideo(ctx.repo, a.key!, facts, [file("fenced", request.episodeIds)]);
+    stageVideo(ctx.repo, request.targetId, id, 0);
     ctx.fence();
     expect(() => ctx.repo.upsertEntry({ ...catalog(), title: "bad" })).toThrow("stale owner");
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 0, {verified:request.episodeIds.map(id=>"tv:"+request.targetId+":"+id)})).toThrow("stale owner");
+    expect(() => publishVideo(ctx.repo, request.targetId, id, 0, {verified:request.episodeIds.map(id=>"tv:"+request.targetId+":"+id)})).toThrow("stale owner");
     expect(() => ctx.repo.decision(a.key!, {})).toThrow("stale owner");
-    expect(() => ctx.repo.finishAcquisition(a.key!)).toThrow("stale owner");
+    expect(() => finishVideo(ctx.repo, a.key!)).toThrow("stale owner");
     expect(() => ctx.repo.event(request.targetId, a.key!, "stale-event", "available", "bad")).toThrow("stale owner");
-    expect(() => ctx.repo.bindDownload(a.key!, { clientId: "qbit", nativeId: "bad" }, { rootId: "dl", relativePath: "pack" }, "offer")).toThrow("stale owner");
+    expect(() => registerVideo(ctx.repo, a.key!, { clientId: "qbit", nativeId: "bad" }, { rootId: "dl", relativePath: "pack" }, "offer")).toThrow("stale owner");
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([]);
     expect(ctx.repo.entry(request.entryId)!.title).not.toBe("bad");
     expect(ctx.repo.events(request.targetId)).toHaveLength(1);

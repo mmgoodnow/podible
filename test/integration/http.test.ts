@@ -1,3 +1,5 @@
+import { claimOperation } from "../fixtures/operation-row";
+import { storedEditionScore } from "../fixtures/book-publication";
 import type { BookFormat } from "@podible/application/formats";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 import { forGetBookTranscriptStatus, forRenewPlexOwnerToken } from "../fixtures/inputs";
@@ -170,7 +172,7 @@ describe("podible http", () => {
       expect(history.length).toBeGreaterThan(0);
       expect(JSON.stringify(history)).not.toContain(torznab.baseUrl);
       expect(bookTorrentClient.adds).toEqual([hash]);
-      const release = repo.bookReleases.byInfoHash(hash)!;
+      const release = repo.bookReleases.forBook(book.id).find(row => row.info_hash === hash)!;
       expect(release).toMatchObject({ book_id: book.id, info_hash: hash, provider: params.provider, url: "" });
       expect(repo.db.query("SELECT acquisition_id FROM lifecycle_release_sources WHERE release_id=?").values("book:"+release.id))
         .toEqual([[result.result.acquisitionId]]);
@@ -304,10 +306,10 @@ describe("podible http", () => {
     expect(response.headers.get("content-disposition")).toContain("Carl%E2%80%99s%20Doomsday%20Scenario.epub");
     expect(await response.text()).toBe("epub bytes");
     expect(usage().days).toBe(1);
-    repo.assets.setManifestationPreference(manifestation.id,-2);
+    storedEditionScore(repo.assets, manifestation.id, -2);
     const download = () => fetchHandler(new Request(`http://localhost/ebook/${asset.id}`, { headers: { cookie } }));
     expect((await download()).status).toBe(404);
-    repo.assets.setManifestationPreference(manifestation.id,-1);
+    storedEditionScore(repo.assets, manifestation.id, -1);
     expect((await download()).status).toBe(200);
     db.close();
   });
@@ -673,7 +675,7 @@ describe("podible http", () => {
     repo.bookReleases.setStatus(failedRelease.id, "failed", "boom");
     const admitted = (bookId:number) => {
       const id = repo.jobs.admit({kind:"book",bookId, formats:["audio"]}).primary!.acquisition.id;
-      return repo.operations.claimIndependent(acquisitionWork,"acquisition:"+id)!;
+      return claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:"+id })!;
     };
     const runningJob = admitted(book.id);
     const failedJob = admitted(failed.id);

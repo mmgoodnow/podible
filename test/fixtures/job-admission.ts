@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import type { TestStores } from "./stores";
 import type { Database } from "bun:sqlite";
 import { workerStore } from "../../src/worker/connection";
@@ -21,7 +22,7 @@ export function admissionKeys({ db, jobs }: TestStores, receipt: number) {
   try {
     db.transaction(() => {
       const locks = new Set<string>();
-      const run = jobs.getJobExecution(receipt)!.run_id;
+      const run = operationRow(db, receipt)!.id;
       db.run("UPDATE operations SET due_ms=CASE WHEN id=? THEN 0 ELSE ? END WHERE status IN ('ready','waiting')",
         [run, Date.now()+3600000]);
       const slot = createWorkerAdmission(db, jobs.familyIdentities, locks)();

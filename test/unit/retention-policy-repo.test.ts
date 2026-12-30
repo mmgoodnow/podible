@@ -1,3 +1,4 @@
+import { storeVideo, registerVideo, sealVideoSource } from "../fixtures/video-state";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { forMovieAdmission, forStateWrite } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -28,7 +29,7 @@ async function fixture() {
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, Buffer.alloc(5000, 65));
   const facts = { identityVerified: true, source: "web" as const, cut: null, proper: false, width: 1280, height: 720,
     videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"] };
-  const versionId = repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 5000, probe: {} }]);
+  const versionId = storeVideo(repo.movies, acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 5000, probe: {} }]);
   publishFixtureMovie(repo.movies, request.targetId, versionId, 0); finishFixtureVideo(repo, "movie", acquisition.id);
   const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
   db.query("UPDATE lifecycle_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);
@@ -101,7 +102,7 @@ test("supersession retains only verified absence tombstones and never overwrites
   f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   const acquisition = queueMovieAcquisition(forMovieAdmission(f.repo), f.request.targetId, "recovery").acquisition;
   const id = randomUUID();
-  const newer = f.repo.movies.recordVersion(acquisition.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
+  const newer = storeVideo(f.repo.movies, acquisition.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
   publishFixtureMovie(f.repo.movies, f.request.targetId, newer, 2); finishFixtureVideo(f.repo, "movie", acquisition.id);
   await fs.unlink(f.canonical);
   f.supersede({ present: [], absent: [f.fileId] });
@@ -119,19 +120,19 @@ test("supersession cannot bless absent identities outside the immutable plan", a
 test("seed bindings include every removal-file origin but not other downloads attempted for the same version", async () => {
   await using f = await fixture();
   const first = f.repo.movies.acquisitions(f.request.targetId)[0]!;
-  const original = f.repo.movies.bindDownload(first.id, { clientId: "fixture-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "old-seed" }, "old-release");
-  f.repo.releaseHealth.bindMovieVersionSource(f.versionId, original);
+  const original = registerVideo(f.repo.movies, first.id, { clientId: "fixture-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "old-seed" }, "old-release");
+  sealVideoSource(f.repo.db, "movie:" + f.versionId, original);
   f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   const next = queueMovieAcquisition(forMovieAdmission(f.repo), f.request.targetId, "recovery").acquisition;
   const id = randomUUID();
-  const version = f.repo.movies.recordVersion(next.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
+  const version = storeVideo(f.repo.movies, next.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
   finishFixtureVideo(f.repo, "movie", next.id);
-  const bind = (hash: string) => f.repo.movies.bindDownload(next.id, { clientId: "fixture-client", nativeId: hash.repeat(40) },
+  const bind = (hash: string) => registerVideo(f.repo.movies, next.id, { clientId: "fixture-client", nativeId: hash.repeat(40) },
     { rootId: "movies", relativePath: `new-seed-${hash}` }, `new-release-${hash}`);
   bind("b");
   const source = bind("c");
   expect(f.repo.retention.seedDownloads(f.request.targetId, [id])).toEqual([]);
-  f.repo.releaseHealth.bindMovieVersionSource(version, source);
+  sealVideoSource(f.repo.db, "movie:" + version, source);
   const origins = (ids: string[]) => f.repo.retention.seedDownloads(f.request.targetId, ids).map(row => row.native_id).sort();
   expect(origins([id, id])).toEqual(["c".repeat(40)]);
   expect(origins([f.fileId, id])).toEqual(["a".repeat(40), "c".repeat(40)]);

@@ -1,7 +1,6 @@
+import { playbackRecord } from "./playback-record";
 import { typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { isDeepStrictEqual } from "node:util";
-import { assertVersionMembership } from "@podible/lifecycle/store";
 
 type Kind = "movie" | "tv";
 
@@ -33,6 +32,47 @@ export function tvFileGroup(db: Database, item: string) {
     JOIN lifecycle_tv_items origin ON origin.item_id=sibling.item_id
       AND origin.target_id=k.target_id AND origin.entry_id=t.entry_id
     WHERE p.item_id=${item} AND p.status='active' ORDER BY origin.episode_id`).map(r=>r.id);
+}
+
+// A combined Plex link can outlive one of its episode selections. Only
+// sealed receipts for that exact link and object can establish this.
+export function sharedPlaybackLink(db: Database, version: string, item: string, sibling: string) {
+  const rows = typedAll(db,sql<{item:string; publisher:string}>`
+    SELECT item_id AS item,publisher_id AS publisher FROM lifecycle_playback_records
+    WHERE version_id=${version} AND item_id IN (${item},${sibling})`);
+  if (rows.length !== 2) return false;
+  const [a,b] = rows.map(row => playbackRecord(db,{ active:version, ...row }).proof.output);
+  return !!a?.link && a.link === b?.link && !!a.object && a.object === b.object;
+}
+
+export function projectionKey(target: number, version: number, file: string) {
+  return JSON.stringify([target,version,file]);
+}
+
+// Keep the original episode range in the filename without giving the old
+// copy a claim on an episode that now plays from a different version.
+export function displacedEpisodes(db: Database, target?: number) {
+  const rows = typedAll(db,sql<{target:number; id:number; file:string; version:string; item:string; sibling:string; episode:number}>`
+    SELECT DISTINCT i.target_id AS target, k.id, l.path AS file, p.version_id AS version,
+      p.item_id AS item, s.item_id AS sibling, t.episode_id AS episode
+    FROM lifecycle_publications p JOIN lifecycle_tv_items i USING(item_id)
+    JOIN tv_version_keys k USING(version_id)
+    JOIN lifecycle_version_files f USING(item_id,version_id)
+    JOIN lifecycle_files l ON l.id=f.file_id
+    JOIN lifecycle_version_files s ON s.version_id=f.version_id AND s.file_id=f.file_id AND s.item_id<>f.item_id
+    JOIN lifecycle_tv_items t ON t.item_id=s.item_id AND t.target_id=i.target_id
+    JOIN lifecycle_publications replacement ON replacement.item_id=s.item_id AND replacement.status='active'
+    WHERE p.status='active' AND replacement.version_id<>p.version_id
+      AND (${target ?? null} IS NULL OR i.target_id=${target ?? null})`);
+  const displaced = new Map<string, Set<number>>();
+  for (const {target,id,file,version,item,sibling,episode} of rows) {
+    if (!sharedPlaybackLink(db,version,item,sibling)) throw Error("Cannot partially replace a combined episode file");
+    const key = projectionKey(target,id,file);
+    const ids = displaced.get(key) ?? new Set<number>();
+    ids.add(episode);
+    displaced.set(key,ids);
+  }
+  return displaced;
 }
 
 // One row per item using a file. Keep the catalog IDs at this boundary;
@@ -90,17 +130,4 @@ export function videoFiles(db: Database, kind: Kind, id: number) {
     }
   }
   return [...files.values()];
-}
-
-// Compare the persisted JSON meaning, not object key order. Array order
-// (especially the sequence of parts) is significant.
-export function verifyRecordedVersion(db: Database, kind: Kind, prior: { id: number; facts: unknown; files: Content[] } | null,
-  facts: unknown, files: (Content & { episodeIds?: number[] })[]) {
-  if (!prior) throw new Error("Recorded version has missing or conflicting acquisition evidence");
-  assertVersionMembership(db,kind + ":" + prior.id);
-  const stored = files.map(({id,relativePath,sizeBytes,probe,episodeIds}) =>
-    ({id,relativePath,sizeBytes,probe,episodeIds}));
-  if (!isDeepStrictEqual([prior.facts,prior.files],JSON.parse(JSON.stringify([facts,stored]))))
-    throw new Error("Acquisition already has a different verified version");
-  return prior.id;
 }

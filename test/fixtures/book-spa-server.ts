@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import assert from "node:assert/strict";
 import { createPodibleFetchHandler } from "../../src/http";
 import { tickJob } from "./native-worker";
@@ -111,7 +112,7 @@ if (requestedImport) {
   const job = repo.jobs.getJob(jobId);
   assert.ok(job?.type === "local_files" && job.book_id === data.book.id && job.status === "queued");
   assert.ok(job.release_id && repo.bookReleases.get(job.release_id)?.provider === "manual");
-  const execution = repo.jobs.getJobExecution(jobId);
+  const execution = operationRow(repo.db, jobId);
   assert.ok(execution);
   // Review and edition requests are also queued by this browser journey.
   // Schedule them later for this one admission, leaving live leases alone.
@@ -119,7 +120,7 @@ if (requestedImport) {
   const deferred = Date.now() + 60_000;
   const siblings = db.query<{id: string; due_ms: number}, [string, number]>(
     "SELECT id,due_ms FROM operations WHERE id<>? AND status IN ('waiting','ready') AND due_ms<?",
-  ).all(execution.run_id, deferred);
+  ).all(execution.id, deferred);
   try {
     for (const row of siblings) db.run("UPDATE operations SET due_ms=? WHERE id=?", [deferred, row.id]);
     await tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings() }, jobId);

@@ -1,6 +1,6 @@
 import { engineRetirement, withdrawnRegistration } from "../../src/runtime/persistence/engine-retirement";
 import { displacement } from "@podible/lifecycle/retirement";
-import { videoProgress, videoSamples } from "../../src/runtime/persistence/video";
+import { videoProgress } from "../../src/runtime/persistence/video";
 import { familyIdentity } from "@podible/application/formats";
 import type { FamilyRegistration } from "../../src/media/formats";
 import type { TestStores } from "./stores";
@@ -66,14 +66,6 @@ export function forCancelCrossSeedBackfill({ jobs, settings }: TestStores) {
   };
 }
 
-export function forCanWatchTransfer({ catalog, movies, tv }: TestStores) {
-  return {
-    catalog: { claims: catalog.claims.bind(catalog), getBookRow: catalog.getBookRow.bind(catalog) },
-    movies: { requestById: movies.requestById.bind(movies) },
-    tv: { publishedEpisodeIds: tv.publishedEpisodeIds.bind(tv), showRequests: tv.showRequests.bind(tv) },
-  };
-}
-
 export function forChapterInputs({ assets }: TestStores) {
   return {
     assets: {
@@ -94,25 +86,6 @@ export function forChapterQueue({ assets, jobs }: TestStores) {
 
 export function forCreateCoverRoutes({ catalog }: TestStores) {
   return { catalog: { getBookRow: catalog.getBookRow.bind(catalog) } };
-}
-
-export function forCreateOrphanRetirementFence({
-  settings, bookTorrents, movies, jobs, registrations, testRequests, readTorrentRetirementConsumers,
-}: TestStores) {
-  return {
-    readSettings: settings.readSettings.bind(settings),
-    bookTorrents: { stewardship: bookTorrents.stewardship.bind(bookTorrents) },
-    movies: { torrent: movies.torrent.bind(movies) },
-    transaction: jobs.transaction.bind(jobs),
-    getJobStatus: jobs.getJobStatus.bind(jobs),
-    registrations: {
-      state: registrations.state.bind(registrations),
-      claim: registrations.claim.bind(registrations),
-      finish: registrations.finish.bind(registrations),
-    },
-    testRequests: { historicalLinks: testRequests.historicalLinks.bind(testRequests) },
-    readTorrentRetirementConsumers,
-  };
 }
 
 export function forCrossSeedBackfillStatus({ settings, jobs }: TestStores) {
@@ -153,32 +126,6 @@ export function forEnsurePresentIntent({ jobs, retention }: TestStores) {
   };
 }
 
-export function forFinalizeAudioEdition({ jobs, assets, bookReleases }: TestStores) {
-  const parts = jobs.acquisitionParts;
-  return {
-    getJob: jobs.getJob.bind(jobs),
-    acquisitionParts: {
-      source: parts.source.bind(parts),
-      destination: parts.destination.bind(parts),
-    },
-    assets: {
-      producerForAsset: assets.producerForAsset.bind(assets),
-      editionPublisher: assets.editionPublisher.bind(assets),
-      getAssetFiles: assets.getAssetFiles.bind(assets),
-      isManifestationBlocked: assets.isManifestationBlocked.bind(assets),
-      getManifestation: assets.getManifestation.bind(assets),
-      stageSelection: assets.stageSelection.bind(assets),
-      settleSelection: assets.settleSelection.bind(assets),
-      editions: assets.editions.bind(assets),
-      listAssetsByManifestation: assets.listAssetsByManifestation.bind(assets),
-    },
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-    discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    transaction: jobs.transaction.bind(jobs),
-    latestDiscovery: jobs.latestDiscovery.bind(jobs),
-  };
-}
-
 export function forGetBookTranscriptStatus({ assets, jobs, chapters }: TestStores) {
   return {
     assets: { editions: assets.editions.bind(assets), getAssetFiles: assets.getAssetFiles.bind(assets) },
@@ -194,10 +141,6 @@ export function forHttpSession({ identity }: TestStores) {
       touchSessionWithoutWaiting: identity.touchSessionWithoutWaiting.bind(identity),
     },
   };
-}
-
-export function forIdleTorrentUseRevision({ registrations }: TestStores) {
-  return { registrations: { review: registrations.review.bind(registrations) } };
 }
 
 export function forInspectRetentionCandidate(s: TestStores) {
@@ -299,14 +242,6 @@ export function forQueuePeriodicJob({ jobs }: TestStores) {
   };
 }
 
-export function forQueueSelectedCrossSeeds(s: TestStores) {
-  const queue = forQueueCrossSeed(s);
-  return {
-    ...queue,
-    selections: { ...queue.selections, forSource: s.selections.forSource.bind(s.selections) },
-  };
-}
-
 export function forQueueStaleMetadataHydration({ catalog, jobs }: TestStores) {
   return {
     catalog: { listBooksWithStaleOpenLibraryMetadata: catalog.listBooksWithStaleOpenLibraryMetadata.bind(catalog) },
@@ -345,10 +280,6 @@ export function forReadLibraryInventory({ settings, catalog, assets, movies, tv 
       activeEpisodes: tv.activeEpisodes.bind(tv),
     },
   };
-}
-
-export function forReadSelection({ selections }: TestStores) {
-  return { selections: { get: selections.get.bind(selections) } };
 }
 
 export function forReconcileBookStorage({ catalog, assets }: TestStores) {
@@ -529,20 +460,6 @@ export function forSettingsRead({ settings }: TestStores) {
   return { readSettings: settings.readSettings.bind(settings) };
 }
 
-export function forSourcePolicy({ jobs, releaseHealth }: TestStores) {
-  return {
-    transaction: jobs.transaction.bind(jobs),
-    releaseHealth: { isOfferBlocked: releaseHealth.isOfferBlocked.bind(releaseHealth) },
-  };
-}
-
-export function forStageAudioEdition({ jobs, assets }: TestStores) {
-  return {
-    discoveryDecision: jobs.discoveryDecision.bind(jobs),
-    assets: { getManifestation: assets.getManifestation.bind(assets) },
-  };
-}
-
 export function forStartCrossSeedBackfill({ jobs, settings }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),
@@ -652,27 +569,6 @@ export function forTranscriptReads({ assets, chapters }: TestStores) {
   return {
     assets: { getManifestationWithContainers: assets.getManifestationWithContainers.bind(assets) },
     chapters: { transcript: chapters.transcript.bind(chapters) },
-  };
-}
-
-export function forTransferReads({ db, jobs, bookTorrents, bookReleases, releaseHealth, settings, movies, tv }: TestStores) {
-  return {
-    activeBookDownloads: jobs.activeBookDownloads.bind(jobs),
-    bookTorrents: { get: bookTorrents.get.bind(bookTorrents), members: bookTorrents.members.bind(bookTorrents) },
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-    releaseHealth: { assertEligible: releaseHealth.assertEligible.bind(releaseHealth) },
-    progress: (format: "movie" | "tv", ids: number[]) => videoSamples(db, format, ids),
-    readSettings: settings.readSettings.bind(settings),
-    movies: {
-      downloads: movies.downloads.bind(movies),
-      requestById: movies.requestById.bind(movies),
-      latestAcquisition: movies.latestAcquisition.bind(movies),
-      latestTransferStage: movies.latestTransferStage.bind(movies),
-    },
-    tv: {
-      showDownloadingAcquisitions: tv.showDownloadingAcquisitions.bind(tv),
-      downloadBindings: tv.downloadBindings.bind(tv),
-    },
   };
 }
 

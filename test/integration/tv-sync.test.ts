@@ -1,3 +1,5 @@
+import { finishVideo } from "../fixtures/video-state";
+import { operationRow } from "../fixtures/operation-row";
 import { forStateRead } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -535,7 +537,7 @@ test("selected TVDB seasons fan out to separate anime origins with stable IDs an
     expect(s.nativeOutbox()).toHaveLength(2);
     for (const origin of origins)
       for (const acquisition of s.repo.tv.acquisitions(s.repo.tv.requestById(origin.requestId)!.target_id))
-        s.repo.tv.finishAcquisition(acquisition.id);
+        finishVideo(s.repo.tv, acquisition.id);
     await s.sync();
     await s.sync();
     expect(s.repo.tv.origins(s.instance, 101)).toEqual(origins);
@@ -637,7 +639,7 @@ test("SQLite retries a failed durable TV cursor after crosswalk/fanout without r
     runtime = await testWorker(s.context);
     await until("failed");
     expect(s.repo.jobs.getJob(job.id)?.error).toBe("tv_sync-failed");
-    const runId = s.repo.jobs.getJobExecution(job.id)!.run_id;
+    const runId = operationRow(s.repo.db, job.id)!.id;
     const origins = s.repo.tv.origins(s.instance, 101);
     expect(origins).toHaveLength(2);
     expect(s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)).toEqual(before);
@@ -648,7 +650,7 @@ test("SQLite retries a failed durable TV cursor after crosswalk/fanout without r
     s.repo.jobs.retry(job.id);
     runtime = await testWorker(s.context);
     await until("succeeded");
-    expect(s.repo.jobs.getJobExecution(job.id)!.run_id).toBe(runId);
+    expect(operationRow(s.repo.db, job.id)!.id).toBe(runId);
     expect(s.repo.tv.origins(s.instance, 101)).toEqual(origins);
     expect(s.calls.catalogs).toEqual([101, 101, 101]);
     expect(s.calls.enrich).toBe(3);
@@ -672,7 +674,7 @@ test("a changed historical approval expands existing and newly approved seasons 
     const selectedIds = s.repo.tv.requestedEpisodeIds(origin.requestId);
     expect(selectedIds).toHaveLength(1);
     expect(s.repo.tv.requestedEpisodes(origin.requestId)[0]!.key).toBe("tvdb:101");
-    for (const acquisition of s.repo.tv.acquisitions(targetId)) s.repo.tv.finishAcquisition(acquisition.id);
+    for (const acquisition of s.repo.tv.acquisitions(targetId)) finishVideo(s.repo.tv, acquisition.id);
     const before = s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)!;
     const reordered = catalog();
     reordered.episodes.reverse();
@@ -736,7 +738,7 @@ test("empty sync skips historical origins; targeted backfill expands only change
     const firstIds = old.map((origin) => s.repo.tv.requestedEpisodeIds(origin.requestId)[0]!);
     expect(old.map((origin) => s.repo.tv.requestedEpisodeIds(origin.requestId).length)).toEqual([1, 1, 10]);
     for (const target of targets)
-      for (const acquisition of s.repo.tv.acquisitions(target)) s.repo.tv.finishAcquisition(acquisition.id);
+      for (const acquisition of s.repo.tv.acquisitions(target)) finishVideo(s.repo.tv, acquisition.id);
     expect(s.calls.requests).toEqual(ids);
     expect(s.nativeOutbox()).toHaveLength(3);
     expanded = true;
@@ -852,7 +854,7 @@ test("generic TV requests include whole approved seasons beyond 50 episodes and 
     expect(initial.some((ep) => ep.key === "tvdb:301")).toBe(false);
     expect(initial.filter((ep) => !ep.airDate || Date.parse(ep.airDate) > Date.now())).toHaveLength(4);
     const initialIds = new Map(initial.map((ep) => [ep.key, ep.id]));
-    for (const acquisition of s.repo.tv.acquisitions(s.repo.tv.requestById(origin.requestId)!.target_id)) s.repo.tv.finishAcquisition(acquisition.id);
+    for (const acquisition of s.repo.tv.acquisitions(s.repo.tv.requestById(origin.requestId)!.target_id)) finishVideo(s.repo.tv, acquisition.id);
     entry.episodes.push({ key: "tvdb:10063", title: "Upcoming episode", airDate: "2099-01-01", runtimeMinutes: 24,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: 63, absolute: 63, source: "tvdb:307375:aired" }] });
     entry.episodes.push({ key: "tvdb:302", title: "Not approved", airDate: "2016-01-01", runtimeMinutes: 24,
@@ -888,7 +890,7 @@ test("intentionally evicted origins accept new approved membership without resto
     await s.sync();
     const origin = s.repo.tv.origins(s.instance, 101)[0]!;
     const targetId = s.repo.tv.requestById(origin.requestId)!.target_id;
-    for (const acquisition of s.repo.tv.acquisitions(targetId)) s.repo.tv.finishAcquisition(acquisition.id);
+    for (const acquisition of s.repo.tv.acquisitions(targetId)) finishVideo(s.repo.tv, acquisition.id);
     const key = { namespace: "tv-target", id: String(targetId) };
     s.repo.retention.evict(key, { expectedRevision: s.repo.retention.get(key)!.revision, reason: "Intentionally remove requested TV" });
     s.setCatalog(catalog());

@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import { expect, spyOn } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { JobRow } from "../../src/app-types";
@@ -12,7 +13,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 export async function libraryTask(db: Database, repo: TestStores, job: JobRow,
   options: { chapterDeps?: Partial<ChapterAnalysisDeps>; coverDeps?: Partial<CoverGenerationDeps> } = {},
   onLog: (message: string) => void = () => {}) {
-  const run = repo.jobs.getJobExecution(job.id)!.run_id;
+  const run = operationRow(repo.db, job.id)!.id;
   const other = db.query<{ id: string; due_ms: number }, [string]>(
     "SELECT id, due_ms FROM operations WHERE status = 'ready' AND id <> ?",
   ).all(run);

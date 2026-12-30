@@ -16,9 +16,9 @@ export function setJob(repo: LibraryStore, id: number, state: Partial<JobLifecyc
   const row = { ...repo.getJob(id)!, ...state };
   const status = row.status === "succeeded" ? "done" : row.status === "queued" ? "ready" : row.status;
   const now = Date.parse(row.updated_at);
-  repo["db"].query("UPDATE operations SET status=?,lease=?,due_ms=?,updated_ms=?,failure=?,failures=? WHERE id=?")
+  repo["db"].query("UPDATE operations SET status=?,lease=?,due_ms=?,updated_ms=?,failure=?,failures=? WHERE receipt=?")
     .run(status, status === "running" ? "fixture" : null, row.next_run_at ? Date.parse(row.next_run_at) : now, now,
-      row.error, Math.max(0,row.attempt_count - Number(["running","done"].includes(status))), repo.getJobExecution(id)!.run_id);
+      row.error, Math.max(0,row.attempt_count - Number(["running","done"].includes(status))), id);
   return repo.getJob(id)!;
 }
 

@@ -4,7 +4,7 @@ import { assertPositiveInt } from "../db/positive-id";
 import { PublicationReviews } from "@podible/lifecycle/publication-reviews";
 import { InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
-import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
+import { bookOutput, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
 import { availableVersion, bookPublicationGuard, isBookEditionBlocked, readBookEditions, selectedRecording } from "../db/lifecycle/book-editions";
 import { NotificationOutbox } from "../notifications/outbox";
 import { z } from "zod";
@@ -60,8 +60,7 @@ function edition(row: Omit<ManifestationRow, "kind"> & { kind: string }): Manife
 export class BookAssets {
   get reviews() { return new PublicationReviews(this.db, this.beforeWrite); }
 
-  constructor(private readonly db: Database, private readonly beforeWrite: () => void,
-    private readonly hasActiveWork: (id: number) => boolean) {}
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void) {}
 
   private writeManifestation<T>(write: (versions: BookVersions) => T): T {
     return this.db.transaction(() => {
@@ -175,11 +174,6 @@ export class BookAssets {
     return row && assetRow(row);
   }
 
-  producerForAsset(assetId: number): number | null {
-    assertPositiveInt(assetId);
-    return bookProducer(this.db, assetId);
-  }
-
   editionPublisher(input: Parameters<typeof editionPublisher>[1]) {
     return editionPublisher(this.db,input);
   }
@@ -271,20 +265,6 @@ export class BookAssets {
     });
   }
 
-  setManifestationPreference(manifestationId: number, score: number): void {
-    this.writeManifestation(versions => {
-      assertPositiveInt(manifestationId);
-      const manifestation = this.getManifestation(manifestationId);
-      if (!manifestation) throw new Error("Manifestation not found");
-      if (score > manifestation.preferred_score && this.isManifestationBlocked(manifestationId))
-        throw new Error("Book contains a confirmed defective release");
-      const publication = bookPublicationGuard(this.db, manifestation.book_id, manifestation.kind);
-      this.preference(manifestationId,score);
-      versions.refresh(manifestation);
-      publication.verify();
-    });
-  }
-
   ensureManifestation(key: string, input: AddManifestationInput): ManifestationRow {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const saved = typedGet(this.db, dbSql.selectFrom(editionRows(this.db)).selectAll().where("acquisition_key", "=", key));
@@ -340,42 +320,11 @@ export class BookAssets {
     if (edition.preferred_score >= 0) versions.refresh(edition, added);
   }
 
-  pruneEmptyManifestationIfUnreferenced(manifestationId: number): boolean {
-    return this.writeManifestation(versions => {
-      assertPositiveInt(manifestationId);
-      const manifestation = this.getManifestation(manifestationId);
-      if (!manifestation) return false;
-      if (typedGet(this.db, dbSql.selectFrom("assets").select("id").where("manifestation_id", "=", manifestationId).limit(1)) ||
-          this.hasActiveWork(manifestationId)) {
-        return false;
-      }
-      versions.remove(manifestation);
-      return true;
-    });
-  }
-
   getAsset(assetId: number): AssetRow | null {
     assertPositiveInt(assetId);
     const row = typedGet(this.db, dbSql.selectFrom("assets").selectAll().where("id", "=", assetId)
       .where(sql<boolean>`(manifestation_id IS NULL OR ${sql.raw(availableVersion("'book:' || manifestation_id"))})`));
     return row && assetRow(row);
-  }
-
-  deleteAsset(assetId: number): boolean {
-    assertPositiveInt(assetId);
-    return this.writeManifestation(versions => {
-      const asset = this.getAsset(assetId);
-      if (!asset) return false;
-      const edition = asset.manifestation_id && this.getManifestation(asset.manifestation_id);
-      const publication = edition && bookPublicationGuard(this.db, edition.book_id, edition.kind);
-      if (edition) versions.editContainer(edition, asset, {
-        remove: this.getAssetFiles(assetId).map(file => "asset:" + file.id),
-      });
-      const result = typedRun(this.db, dbSql.deleteFrom("assets").where("id", "=", assetId));
-      if (edition && !this.pruneEmptyManifestationIfUnreferenced(edition.id)) this.updateEdition(edition, versions);
-      if (publication) publication.verify();
-      return Number(result.changes) > 0;
-    });
   }
 
   getAssetWithFiles(assetId: number): { asset: AssetRow; files: AssetFileRow[] } | null {

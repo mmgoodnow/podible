@@ -1,3 +1,4 @@
+import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { forMovieAdmission, forRecoveryService, forStateWrite } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
@@ -89,8 +90,8 @@ async function fixture(distinctIds = false) {
       await fs.writeFile(member, "verified fixture bytes");
       files.push({ ...file, id, relativePath });
     }
-    const versionId = kind === "movies" ? repo.movies.recordVersion(acquisition.id, movieFacts, files)
-      : repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files.map(member => ({ ...member, episodeIds: requestedTv.episodeIds })));
+    const versionId = kind === "movies" ? storeVideo(repo.movies, acquisition.id, movieFacts, files)
+      : storeVideo(repo.tv, acquisition.id, { identityVerified: true }, files.map(member => ({ ...member, episodeIds: requestedTv.episodeIds })));
     if (kind === "movies") {
       if (selected) publishFixtureMovie(repo.movies, request.targetId, versionId, repo.movies.target(request.targetId)!.revision);
       finishFixtureVideo(repo, "movie", acquisition.id);
@@ -98,8 +99,8 @@ async function fixture(distinctIds = false) {
     } else {
       if (selected) {
         const revision = repo.tv.target(request.targetId)!.revision;
-        repo.tv.stagePublication(request.targetId, versionId, revision); repo.tv.promotePublication(request.targetId, versionId, revision, {verified:requestedTv.episodeIds.map(id=>"tv:"+request.targetId+":"+id)});
-        repo.tv.clearPublication(request.targetId, versionId);
+        stageVideo(repo.tv, request.targetId, versionId, revision); publishVideo(repo.tv, request.targetId, versionId, revision, {verified:requestedTv.episodeIds.map(id=>"tv:"+request.targetId+":"+id)});
+        clearVideo(repo.tv, request.targetId, versionId);
       }
       finishFixtureVideo(repo, "tv", acquisition.id);
       if (selected) await reconcileTvView(repo.tv, tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath));
@@ -234,11 +235,11 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     expect(f.service.recover(command)).toEqual(result);
     if (kind === "tv") {
       expect(f.repo.tv.missingEpisodes(f.requestedTv.requestId)).toHaveLength(2);
-      expect(() => f.repo.tv.stagePublication(f.requestedTv.targetId, version.versionId)).toThrow("confirmed missing");
+      expect(() => stageVideo(f.repo.tv, f.requestedTv.targetId, version.versionId)).toThrow("confirmed missing");
     } else {
       expect(f.repo.movies.target(f.requestedMovie.targetId)!.active_version_id).toBeNull();
-      expect(() => f.repo.movies.selectVersion(f.requestedMovie.targetId, version.versionId, 2, {verified:["movie:"+f.requestedMovie.targetId]})).toThrow("confirmed missing");
-      expect(() => f.repo.movies.stagePublication(f.requestedMovie.targetId, version.versionId)).toThrow("confirmed missing");
+      expect(() => publishVideo(f.repo.movies, f.requestedMovie.targetId, version.versionId, 2, {verified:["movie:"+f.requestedMovie.targetId]})).toThrow("confirmed missing");
+      expect(() => stageVideo(f.repo.movies, f.requestedMovie.targetId, version.versionId)).toThrow("confirmed missing");
     }
     const replacements = acquisitionIds(f.db, kind)
       .filter(id => id !== version.acquisitionId);

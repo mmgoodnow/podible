@@ -98,23 +98,6 @@ export function publicationSql() {
   };
 }
 
-type PublishedItem = { itemId:string; versionId:number; episodeId:number|null };
-
-export function publishedItems(db: Database, family: "movie" | "tv", attempt: {id:number; target_id:number}) {
-  const {movies,episodes} = publicationSql();
-  assertPublicationLinks(db,family,attempt.target_id);
-  const selected = family === "movie"
-    ? sql`SELECT 'movie:' || id AS item_id, active_version_id AS version_id, NULL AS episode_id FROM ${sql.raw(movies)} WHERE id=${attempt.target_id}`
-    : sql`SELECT 'tv:' || target_id || ':' || episode_id AS item_id, version_id, episode_id FROM ${sql.raw(episodes)} WHERE target_id=${attempt.target_id}`;
-  const ownership = sql`JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
-        AND p.version_id=${family + ":"} || s.version_id AND p.publisher_id=${family + ":"} || a.id`;
-  const rows = typedAll(db, sql<PublishedItem>`
-    SELECT s.item_id AS itemId,s.version_id AS versionId,s.episode_id AS episodeId
-    FROM (${selected}) s JOIN ${sql.table(family + "_attempt_keys")} a ON a.id=${attempt.id} AND a.target_id=${attempt.target_id}
-    ${ownership} ORDER BY s.episode_id`);
-  return rows;
-}
-
 // A missing catalog link can hide an active version from presentation. Never
 // use its apparent absence as permission to retire, replace or repair it.
 export function assertPublicationLinks(db: Database, family: "movie" | "tv", targetId: number) {

@@ -138,7 +138,7 @@ test("book scopes enforce retained media, release association, deletion fencing,
     expect(selectedCopyOffer(forSelectedCopyOffer(f.repo), f.scope, group.copies[0]!.id)).toEqual(copy);
     expect(() => selectedCopyOffer(forSelectedCopyOffer(f.repo), { ...f.scope, media: "audio" }, group.copies[0]!.id)).toThrow("another target");
     expect(() => crossSeedOffer(forCrossSeedOffer(f.repo), { ...f.command, scope: { ...f.scope, media: "audio" } })).toThrow("media type");
-    expect(f.repo.selections.forSource(f.scope, release.id, selected.key)).toEqual(group.copies);
+    expect(f.repo.selections.get(f.scope.media, release.id, selected.key)?.copies).toEqual(group.copies);
     expect(f.repo.selections.remember(f.scope, release.id, selected, [copy])).toEqual(group);
     const revision = f.repo.crossSeed.contentRevision(f.scope);
     const file = f.repo.assets.getAssetFiles(f.asset.id)[0]!;

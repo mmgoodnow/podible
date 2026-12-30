@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { forRequestTvSelection, forScreenWithdrawal } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { requesterCount } from "@podible/engine/demand";
@@ -132,7 +133,7 @@ test("Direct and synced seasons survive a partial sync and either withdrawal cou
     withdrawMediaRequest(forScreenWithdrawal(repo),"tv",claims().find(c => c.source === remove)!.requestId!);
     expect(claims().map(c => c.source)).toEqual([remove === "direct" ? "seerr" : "direct"]);
     outage = false;
-    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.jobs.getJobExecution(job.id)!.run_id]);
+    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[operationRow(repo.db, job.id)!.id]);
     expect(await tick()).toBe(true);
     expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
     expect(claims()).toHaveLength(2);

@@ -1,3 +1,4 @@
+import { finishVideo } from "../fixtures/video-state";
 import { readRequest } from "../../src/runtime/persistence/engine-request";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { storedTvAttempt } from "../fixtures/jobs";
@@ -240,8 +241,8 @@ test("TV decisions add only proven batch coverage and replay without duplicate e
   expect(() => repo.tv.decision(id, { batchEpisodeIds: [episodeIds[1]!, 99999] })).toThrow();
   expect(repo.tv.acquisition(id)?.decision_json).toBe(JSON.stringify(batch));
   expect(coverage()).toEqual([[`tv:${targetId}:${episodeIds[0]}`]]);
-  repo.tv.finishAcquisition(id);
-  repo.tv.finishAcquisition(id);
+  finishVideo(repo.tv, id);
+  finishVideo(repo.tv, id);
   expect(db.query("SELECT event FROM lifecycle_events WHERE reference=? AND event IN ('initial','finished') ORDER BY sequence")
     .values(`tv:${id}`)).toEqual([["initial"], ["finished"]]);
 });

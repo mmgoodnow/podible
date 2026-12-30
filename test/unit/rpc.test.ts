@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { reportImportIssue } from "../../src/application/library";
 import { fixture as libraryFixture } from "../fixtures/pressure";
 import { scenario } from "../architecture/lifecycle-library";
@@ -399,7 +400,7 @@ describe("json-rpc handler", () => {
     expect(result.result.items[0].id).toBe(book.id);
     expect(result.result.items[0].status).toBe("error");
 
-    const claim = repo.operations.claimIndependent(acquisitionWork, "acquisition:" + id)!;
+    const claim = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:" + id })!;
     repo.operations.advance(claim, () => {
       new AttemptStore(db).finish(id, new Date().toISOString());
       return {to:"done"};
@@ -566,7 +567,7 @@ describe("json-rpc handler", () => {
         params: { jobId: failed.id },
       });
       expect(retried.result.job.id).toBe(failed.id);
-      expect(repo.jobs.pendingJobs()).toMatchObject([{ id: failed.id }]);
+      expect(repo.jobs.listActivityJobs().filter(job => job.status === "queued" || job.status === "running")).toMatchObject([{ id: failed.id }]);
       await until("succeeded");
       expect(lookup).toHaveBeenCalledTimes(2);
 

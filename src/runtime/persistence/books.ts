@@ -1,3 +1,4 @@
+import { writerDestination } from "../../db/lifecycle/writer-destinations";
 import type { Database } from "bun:sqlite";
 import type { LibraryStore } from "../../db/library-store";
 import { BookAssets } from "../../library/book-assets";
@@ -24,7 +25,7 @@ export function chapters(db: Database, beforeWrite: () => void = () => {}) {
 }
 
 export function assets(db: Database, jobs: LibraryStore) {
-  return new BookAssets(db, jobs.writeFence(db), jobs.hasEditionWork.bind(jobs));
+  return new BookAssets(db, jobs.writeFence(db));
 }
 
 export function catalog(db: Database, jobs: LibraryStore) {
@@ -46,7 +47,7 @@ export function downloads(db: Database, jobs: LibraryStore) {
     transaction: jobs.transaction.bind(jobs),
     getDownload: get,
     getJob: jobs.getJob.bind(jobs),
-    acquisitionParts: jobs.acquisitionParts,
+    destination: writerDestination.bind(null, db),
     retry: jobs.retry.bind(jobs),
   });
   return { listDownloads: list, getDownload: get, retryDownload: retry };

@@ -1,3 +1,4 @@
+import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { expect, test } from "bun:test";
 import { storedTvAttempt } from "../fixtures/jobs";
@@ -47,12 +48,12 @@ async function fixture(action: (f: Fixture) => Promise<void> | void) {
 }
 function publish(f: Fixture, episodeIds: number[]) {
   const a = storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.requested.requestId, reason: "initial" }).primary!).acquisition;
-  const versionId = f.repo.tv.recordVersion(a.id, { identityVerified: true, source: "web" }, [{ id: `content-${a.id}`,
+  const versionId = storeVideo(f.repo.tv, a.id, { identityVerified: true, source: "web" }, [{ id: `content-${a.id}`,
     relativePath: `files/${a.id}.mkv`, sizeBytes: 42, probe: { streams: [] }, episodeIds }]);
   const revision = f.repo.tv.target(f.requested.targetId)!.revision;
-  f.repo.tv.stagePublication(f.requested.targetId, versionId, revision);
-  f.repo.tv.promotePublication(f.requested.targetId, versionId, revision, {verified:episodeIds.map(id=>"tv:"+f.requested.targetId+":"+id)});
-  f.repo.tv.clearPublication(f.requested.targetId, versionId);
+  stageVideo(f.repo.tv, f.requested.targetId, versionId, revision);
+  publishVideo(f.repo.tv, f.requested.targetId, versionId, revision, {verified:episodeIds.map(id=>"tv:"+f.requested.targetId+":"+id)});
+  clearVideo(f.repo.tv, f.requested.targetId, versionId);
   finishFixtureVideo(f.repo, "tv", a.id);
   return a.id;
 }

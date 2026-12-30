@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -125,7 +126,7 @@ test("reconciliation wakes the owning acquisition after lost acknowledgements wi
   expect(original).toEqual([[expect.any(String),owner,"ebook:"+book.id]]);
   for (const lose of [true,true,false]) {
     // Park the same owner again so every retry must deliver a real wake.
-    const claim = repo.operations.claimIndependent(acquisitionWork,run)!;
+    const claim = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
     const later = Date.now() + 3_600_000;
     repo.operations.advance(claim, () => ({to:"waiting",stage:"run",deadline:later}));
     if (lose) await loseLibraryReply(db, repo, job);

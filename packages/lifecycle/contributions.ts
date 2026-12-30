@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
-import { fingerprint, RankingStore } from "./rankings";
+import { dbSql, typedGet, typedRun, sql } from "@podible/database";
 
 // A slot reserves a place in an ordered choice. A destination is the
 // immutable grant to one writer, including after that slot is reassigned.
@@ -131,74 +130,3 @@ export function grantDestination(db:Database, grant:{
 
 // A single unplaced output can carry approval through restart. Derive its
 // item and owner from the grant, never from the candidate's media metadata.
-type Pending = {
-  item:string; acquisitionId:string; part:number; release:string; transfer:string; contribution:number;
-};
-function pendingDestination(db:Database, writer:number, contribution:number) {
-  const rows = typedAll(db, sql<Pending>`
-    SELECT i.item_id AS item,j.acquisition_id AS acquisitionId,d.part,d.release_id AS release,
-      d.transfer_id AS transfer,d.id AS contribution
-    FROM lifecycle_contributions d JOIN operation_receipts j ON j.id=d.job_id
-    JOIN lifecycle_release_sources s ON s.acquisition_id=d.acquisition_id AND s.release_id=d.release_id
-    JOIN lifecycle_source_pairs p ON p.acquisition_id=s.acquisition_id AND p.release_id=s.release_id
-      AND p.transfer_id=d.transfer_id
-    JOIN lifecycle_acquisition_items i ON i.acquisition_id=s.acquisition_id
-    JOIN lifecycle_acquisition_items owner ON owner.acquisition_id=j.acquisition_id AND owner.item_id=i.item_id
-    WHERE d.id=${contribution} AND j.id=${writer} AND d.purpose='allocate' AND d.version_id IS NULL
-      AND j.type='acquire' AND s.reason='upgrade' AND NOT EXISTS (
-        SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id AND release_id=d.release_id)
-    LIMIT 2`);
-  return rows.length === 1 ? rows[0] : undefined;
-}
-
-function writableDestination(db:Database, writer:number, contribution:number) {
-  if (!db.inTransaction) throw Error("Writer placement requires a transaction");
-  const grant = pendingDestination(db,writer,contribution);
-  if (!grant || !typedGet(db, dbSql.selectFrom("lifecycle_acquisitions as a")
-    .innerJoin("lifecycle_acquisition_items as i", "i.acquisition_id", "a.id").select("a.id")
-    .where("a.id", "=", grant.acquisitionId).where("a.status", "=", "open")
-    .where("i.item_id", "=", grant.item).where("i.reserved", "=", 1))) throw Error("Missing reserved destination");
-  return grant;
-}
-
-function approval(db:Database, grant:Pending) {
-  const rows = typedAll(db, dbSql.selectFrom("lifecycle_events as e")
-    .innerJoin("lifecycle_rankings as r", "r.ranking_id", "e.reference").select(["e.reference", "r.plan_json"])
-    .where("e.item_id", "=", grant.item).where("e.event", "=", "upgrade-approved")
-    .where(sql<string>`json_extract(r.plan_json,'$.acquisitionId')`, "=", grant.acquisitionId)
-    .where(sql<number>`json_extract(r.plan_json,'$.contribution')`, "=", grant.contribution).limit(2));
-  if (!rows.length) return null;
-  const {reference,plan_json} = rows[0]!;
-  const plan = JSON.parse(plan_json);
-  if (rows.length !== 1 || !plan?.candidate || fingerprint(plan) !== reference ||
-      plan.part !== grant.part || plan.release !== grant.release || plan.transfer !== grant.transfer)
-    throw Error("Conflicting destination approval");
-  return {reference,candidate:plan.candidate as unknown};
-}
-
-export function destinationApproval(db:Database, writer:number, contribution:number) {
-  const grant = pendingDestination(db,writer,contribution);
-  return grant && approval(db,grant);
-}
-
-export function approveDestination(db:Database, writer:number, contribution:number, candidate:unknown) {
-  const grant = writableDestination(db,writer,contribution);
-  if (!candidate || approval(db,grant)) throw Error("Invalid destination approval");
-  const {item,...binding} = grant;
-  const plan = {...binding,candidate};
-  const reference = new RankingStore(db).save(plan);
-  typedRun(db, dbSql.insertInto("lifecycle_events")
-    .values({ item_id: item, event: "upgrade-approved", reference, occurred_at: new Date().toISOString() }));
-}
-
-export function placeDestination(db:Database, writer:number, contribution:number, version:string, reference:string) {
-  const grant = writableDestination(db,writer,contribution);
-  if (!reference || approval(db,grant)?.reference !== reference ||
-      typedRun(db, sql`UPDATE lifecycle_contributions SET version_id=${version},position=0,purpose='selection'
-        WHERE id=${contribution} AND job_id=${writer} AND purpose='allocate' AND version_id IS NULL
-          AND EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=${version} AND item_id=${grant.item})
-          AND NOT EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=${version} AND item_id<>${grant.item})
-          AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE id=${version} OR version_id=${version})
-          AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions WHERE version_id=${version})`).changes !== 1)
-    throw Error("Invalid approved destination");
-}

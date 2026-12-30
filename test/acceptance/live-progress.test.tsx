@@ -1,4 +1,4 @@
-import { forCanWatchTransfer, forTransferReads } from "../fixtures/inputs";
+import { bindSampleReads, bindWatchReads } from "../../src/runtime/rpc/streams";
 import { expect, test, setSystemTime, spyOn } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -12,8 +12,8 @@ test("live multipart progress shares reads, distinguishes missing values and sto
   await f.start();
   expect(f.repo.jobs.readBookActivity(f.book.id)).toMatchObject({activeAcquisition:true,activeDownload:true});
   const scope = {media:"book" as const,id:f.book.id};
-  const authorization = forCanWatchTransfer(f.repo);
-  const reads = forTransferReads(f.repo);
+  const authorization = bindWatchReads(f.repo.db,f.repo.jobs);
+  const reads = bindSampleReads(f.repo.db,f.repo.jobs);
   const visible=()=>canWatchTransfer(authorization,f.reader.id,scope);
   expect(visible()).toBe(true);
   expect(canWatchTransfer(authorization,f.reader.id+1,scope)).toBe(false);

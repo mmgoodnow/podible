@@ -1,3 +1,5 @@
+import { claimOperation } from "../fixtures/operation-row";
+import { operationRow } from "../fixtures/operation-row";
 import { Database } from "bun:sqlite";
 import { expect, spyOn } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -44,8 +46,8 @@ export function fixture() {
 const hidden = [
   "db", "database", "sqlite", "stores", "sourceStore", "context", "ctx", "services", "host",
   "credentials", "password", "apiKey", "plexToken", "token", "getSettings", "updateSettings",
-  "getJsonState", "setJsonState", "schedule", "forExecution", "operations", "claim", "claimJob",
-  "claimIndependent", "renew", "advanceJob", "activeLocks", "lease", "dispatch", "runJobOperation",
+  "getJsonState", "setJsonState", "schedule", "forExecution", "operations", "scheduler", "claim", "claimJob",
+  "claim", "renew", "advanceJob", "activeLocks", "lease", "dispatch", "runJobOperation",
 ];
 
 function alias(value: object) {
@@ -53,7 +55,7 @@ function alias(value: object) {
     getSettings: TestStores["settings"]["ensureSettings"];
     getJsonState: TestStores["settings"]["getJsonState"];
     setJsonState: TestStores["settings"]["setJsonState"];
-    claimIndependent: TestStores["operations"]["claimIndependent"];
+    scheduler: TestStores["operations"]["scheduler"];
     operations: TestStores["operations"];
   };
 }
@@ -62,12 +64,12 @@ function attack(value: object, path: string) {
   const captured = alias(value);
   const steal = () => captured.getJsonState(key);
   const write = () => captured.setJsonState(key, "overwritten");
-  const issue = () => captured.claimIndependent(work, metricsId);
+  const issue = () => captured.scheduler(() => [], new Set(), 1);
   expect(() => captured.getSettings(), path).toThrow(TypeError);
   expect(steal, path).toThrow(TypeError);
   expect(write, path).toThrow(TypeError);
   expect(issue, path).toThrow(TypeError);
-  expect(() => captured.operations.claimIndependent(work, metricsId), path).toThrow(TypeError);
+  expect(() => captured.operations.scheduler(() => [], new Set(), 1), path).toThrow(TypeError);
   for (const name of hidden) {
     if (Reflect.has(captured, name) || Reflect.get(captured, name) !== undefined)
       throw Error(path + " exposes " + name);
@@ -139,7 +141,7 @@ function controls(repo: TestStores) {
   expect(store.getJsonState<string>(key)).toBe(secret);
   store.setJsonState(key, "overwritten");
   expect(repo.settings.getJsonState<string>(key)).toBe("overwritten");
-  const claim = alias(repo.operations).claimIndependent(work, metricsId)!;
+  const claim = claimOperation(repo.operations, work.kind, { ...work, id: metricsId })!;
   expect(claim.lease).toBeTruthy();
   expect(repo.operations.get(metricsId)?.lease).toBe(claim.lease);
   repo.operations.advance(claim, () => ({ to: "done" }));
@@ -213,7 +215,7 @@ export function workerSweep(hostile: boolean) {
     },
     async run<D>({ host, db, repo }: { host: WorkerHost; db: Database; repo: TestStores }, turn: Turn<D>) {
       const { kind, id } = turn;
-      const runId = repo.jobs.getJobExecution(id)!.run_id!;
+      const runId = operationRow(repo.db, id)!.id!;
       expect(repo.operations.get(runId), kind).toMatchObject({ kind, status: "ready", lease: null });
       if (hostile) {
         repo.settings.setJsonState(key, secret);

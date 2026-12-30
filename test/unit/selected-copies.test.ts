@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { SelectionStore } from "@podible/lifecycle/selections";
 
-test("selection migration preserves copy references and shared source order without retaining duplicate records", () => {
+test("selection migration preserves copy references and per-selection order without retaining duplicate records", () => {
   const file = historicalFixture();
   const scope = { media: "tv", targetId: 9 };
   const selected = { key: "pack", provider: "primary", infoHash: null };
@@ -40,11 +40,9 @@ test("selection migration preserves copy references and shared source order with
   const store = new SelectionStore(db);
   expect(store.get("tv", 1, "pack")).toEqual({ selected, review, copies: [a, c] });
   expect(store.copy(b.id)).toEqual(b);
-  expect(store.forSource(scope, 3, "pack")).toEqual([a, b, c]);
-  expect(store.forSource(scope, 2, "pack")).toEqual([b, a, c]);
-  expect(store.forSource({ ...scope, targetId: 10 }, 3, "pack")).toEqual([]);
+  expect(store.get("tv", 2, "pack")?.copies).toEqual([b]);
   expect(db.query("SELECT key FROM app_state").values()).toEqual([["unrelated:book:selection"]]);
   expect(() => store.remember(scope, 1, selected, [copy(1, "d").offer, { ...a.offer, provider: "changed" }]))
     .toThrow("Copy identity changed");
-  expect(store.forSource(scope, 3, "pack")).toEqual([a, b, c]);
+  expect(store.get("tv", 1, "pack")?.copies).toEqual([a, c]);
 });

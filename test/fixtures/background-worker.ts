@@ -1,3 +1,4 @@
+import { operationRow } from "./operation-row";
 import { openDatabase } from "../../src/db";
 import { spyOn } from "bun:test";
 import { testStores } from "./stores";
@@ -25,7 +26,7 @@ using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation
   const id = currentEffects()!.jobId;
   if (id === undefined) throw Error("Metadata hydration requires a job");
   const payload = JSON.parse(fixture.jobs.getJob(id)!.payload_json ?? "{}");
-  const generation = fixture.jobs.jobExecutionGeneration(id);
+  const generation = operationRow(fixture.db, id)?.generation;
   if (payload.op === "crash" && !fixture.settings.getJsonState(`crashed:${id}`)) {
     fixture.settings.setJsonState(`checkpoint:${id}`, true);
     fixture.settings.setJsonState(`crashed:${id}`, true);

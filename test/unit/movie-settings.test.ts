@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
@@ -44,7 +45,7 @@ test("movie maintenance does not require configuration when there are no native 
   try {
     const job = repo.jobs.schedule({ type: "movie_reconcile" });
     await tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings() }, job.id);
-    expect(repo.operations.get(repo.jobs.getJobExecution(job.id)!.run_id)?.status).toBe("done");
+    expect(repo.operations.get(operationRow(repo.db, job.id)!.id)?.status).toBe("done");
   } finally {
     db.close();
   }

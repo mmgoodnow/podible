@@ -25,7 +25,7 @@ export function bindWatchReads(db: Database, jobs: LibraryStore): WatchReads {
 
 // transferSamples coalesces concurrent provider reads by the identity of this binding.
 type SampleReads = Parameters<typeof transferSamples>[0];
-function bindSampleReads(db: Database, jobs: LibraryStore): SampleReads {
+export function bindSampleReads(db: Database, jobs: LibraryStore): SampleReads {
   const config = settings(db);
   return {
     ...downloadBindings(db),

@@ -1,3 +1,5 @@
+import { finishVideo } from "../fixtures/video-state";
+import { operationRow } from "../fixtures/operation-row";
 import { readTvClaims } from "../../src/db/lifecycle/publication-reads";
 import { forScreenWithdrawal } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
@@ -40,7 +42,7 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   expect(reservation?.namespace).toBe("tv-season");
   expect(f.repo.tvRetention.eviction(reservation!.id)?.finishedAt).toBeNull();
   f.repo.jobs.retry(parent.id);
-  const runId = f.repo.jobs.getJobExecution(parent.id)!.run_id;
+  const runId = operationRow(f.repo.db, parent.id)!.id;
   f.db.exec(`CREATE TRIGGER lose_cleanup_ack BEFORE UPDATE ON operations
     WHEN NEW.id='${runId}' AND NEW.status='done'
     BEGIN SELECT RAISE(ABORT,'Lost cleanup acknowledgment'); END`);
@@ -102,7 +104,7 @@ test("TV cleanup ignores completed history but guards a returning job", async ()
     for (let i = 0; i < 105; i++) {
       const { acquisition } = admittedJob(f.repo.jobs, storedTvAttempt(f.repo, f.repo.jobs.admit({ kind: "tv", requestId: f.request.requestId, reason: "initial" }).primary!), { status: "succeeded" });
       last = f.repo.jobs.acquisitionReceipt("tv:"+acquisition.id);
-      f.repo.tv.finishAcquisition(acquisition.id);
+      finishVideo(f.repo.tv, acquisition.id);
     }
     return last;
   })();
@@ -312,7 +314,7 @@ test("durable TV queue rolls back intent, selection, job/outbox and plan atomica
   f.db.exec("DROP TRIGGER reject_tv_eviction");
   const queued = await f.service().evict(command);
   expect(queued.status).toBe("queued"); expect(await f.service().evict(command)).toEqual(queued);
-  expect(f.repo.jobs.listJobsByType("retention_cleanup")).toHaveLength(1); expect(f.repo.jobs.pendingJobs()).toHaveLength(1);
+  expect(f.repo.jobs.listJobsByType("retention_cleanup")).toHaveLength(1); expect(f.repo.jobs.listActivityJobs().filter(job => job.status === "queued" || job.status === "running")).toHaveLength(1);
   expect(f.repo.retention.get(f.key)!.desiredPresence).toBe("present");
   expect(f.repo.retention.get(preview.key)!.desiredPresence).toBe("evicted"); expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual([]);
 });
@@ -382,11 +384,11 @@ for (const checkpoint of ["view-retired", "staging-created", "file-staged", "fil
     const runtime = await f.start(), queued = await f.queue();
     f.db.query("UPDATE operations SET max_attempts=1 WHERE receipt=?").run(queued.jobId!);
     await f.wait(queued.jobId!, "failed"); expect(interrupted).toBe(true);
-    const runId = f.repo.jobs.getJobExecution(queued.jobId!)!.run_id;
+    const runId = operationRow(f.repo.db, queued.jobId!)!.id;
     expect(f.repo.operations.get(runId)?.state_json).toBeTruthy();
     await f.stop(); delete f.adapters.afterCheckpoint; await f.start(); f.repo.jobs.retry(queued.jobId!);
     await f.wait(queued.jobId!, "succeeded");
-    expect(f.repo.jobs.getJobExecution(queued.jobId!)!.run_id).toBe(runId); expect(f.repo.tvRetention.eviction(queued.evictionId!)!.finishedAt).not.toBeNull();
+    expect(operationRow(f.repo.db, queued.jobId!)!.id).toBe(runId); expect(f.repo.tvRetention.eviction(queued.evictionId!)!.finishedAt).not.toBeNull();
     for (const file of f.files) { await expect(fs.lstat(file.canonical)).rejects.toMatchObject({ code: "ENOENT" }); expect(await fs.readFile(file.seed)).toEqual(file.bytes); }
     expect(f.repo.jobs.listJobsByType("retention_cleanup")).toHaveLength(1);
   }, integrationTimeoutMs + jobWaitMs);
@@ -507,7 +509,7 @@ test.each(["staged file", "owner marker", "lease"])(
     const queued = await f.queue();
     const jobId = queued.jobId!;
     f.db.run("UPDATE operations SET max_attempts=1 WHERE receipt=?", [jobId]);
-    const runId = f.repo.jobs.getJobExecution(jobId)!.run_id;
+    const runId = operationRow(f.repo.db, jobId)!.id;
     const plan = f.repo.tvRetention.eviction(queued.evictionId!)!.plan;
     const file = f.files.find(entry => entry.id === plan.files[0]!.id)!;
     const staging = path.join(f.roots.contentRoot, ".podible-tv-retention");

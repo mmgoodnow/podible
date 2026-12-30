@@ -1,3 +1,5 @@
+import { storeVideo, finishVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
+import { claimOperation, operationRow } from "../fixtures/operation-row";
 import { historicalSeed } from "../fixtures/historical-reuse";
 import { forBookAdmission, forCancelCrossSeedBackfill, forCrossSeedBackfillStatus, forMovieAdmission, forQueueCrossSeed, forStartCrossSeedBackfill } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -61,28 +63,28 @@ async function fixture() {
     const request = repo.movies.request(user.id, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
     const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
     const id = randomUUID();
-    const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} }]);
-    publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision); repo.movies.finishAcquisition(acquisition.id);
+    const version = storeVideo(repo.movies, acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} }]);
+    publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision); finishVideo(repo.movies, acquisition.id);
   };
   const tv = (key: number) => {
     const request = repo.tv.request(user.id, { key: `tvdb:${key}`, tvdbId: key, tmdbId: null, title: "Same Series", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: `tvdb:${key}1`, title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
         numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.settings.ensureSettings().movies.qualityPolicy, [`tvdb:${key}1`]);
     const acquisition = repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial" }).primary!.acquisition;
-    const id = randomUUID(), version = repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {}, episodeIds: request.episodeIds }]);
+    const id = randomUUID(), version = storeVideo(repo.tv, acquisition.key!, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {}, episodeIds: request.episodeIds }]);
     const revision = repo.tv.target(request.targetId)!.revision;
-    repo.tv.stagePublication(request.targetId, version, revision);
-    repo.tv.promotePublication(request.targetId, version, revision, {
+    stageVideo(repo.tv, request.targetId, version, revision);
+    publishVideo(repo.tv, request.targetId, version, revision, {
       verified: request.episodeIds.map(id => "tv:" + request.targetId + ":" + id)
     });
-    repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.key!);
+    clearVideo(repo.tv, request.targetId, version); finishVideo(repo.tv, acquisition.key!);
     return request.targetId;
   };
   async function run(requestId: string, adapters: CrossSeedBackfillAdapters) {
     const { jobId } = startCrossSeedBackfill(forStartCrossSeedBackfill(repo), { requestId });
     for (;;) {
       await discoveryTick(ctx, jobId, {backfill: adapters});
-      const op = repo.operations.get(repo.jobs.getJobExecution(jobId)!.run_id)!;
+      const op = repo.operations.get(operationRow(repo.db, jobId)!.id)!;
       expect(op.lease).toBeNull();
       if (op.status !== "ready") return repo.jobs.getJobStatus(jobId);
     }
@@ -329,9 +331,9 @@ test("retry keeps the original scope snapshot and refreshes failed searches in t
     await expect(f.run(id, adapters)).resolves.toBe("failed");
     f.book("audio", "Added after snapshot");
     const { jobId } = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
-    const runId = f.repo.jobs.getJobExecution(jobId)!.run_id;
+    const runId = operationRow(f.repo.db, jobId)!.id;
     f.repo.jobs.retry(jobId); fixed = true;
-    expect(f.repo.jobs.getJobExecution(jobId)!.run_id).toBe(runId);
+    expect(operationRow(f.repo.db, jobId)!.id).toBe(runId);
     expect(JSON.parse(f.repo.operations.get(runId)!.state_json!)).toMatchObject({ round: 2 });
     await f.run(id, adapters);
     const status = crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id });
@@ -381,7 +383,7 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
       const deadline = Date.now() + 8000;
       while (!await check()) {
         if (Date.now() > deadline) {
-          const link = f.repo.jobs.getJobExecution(request.jobId), execution = link ? f.repo.operations.get(link.run_id) : null;
+          const link = operationRow(f.repo.db, request.jobId), execution = link ? f.repo.operations.get(link.id) : null;
           throw new Error("Backfill runtime timed out: " + JSON.stringify({ job: f.repo.jobs.getJob(request.jobId), progress: crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id }),
             stage: execution?.stage }));
         }
@@ -390,15 +392,15 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
     };
     runtime = await start(); await runtime.reconcile();
     await until(async () => {
-      const link = f.repo.jobs.getJobExecution(request.jobId);
+      const link = operationRow(f.repo.db, request.jobId);
       return crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id }).status === "waiting" && !!link &&
-        (f.repo.operations.get(link.run_id))?.status === "waiting";
+        (f.repo.operations.get(link.id))?.status === "waiting";
     });
-    const link = f.repo.jobs.getJobExecution(request.jobId)!;
+    const link = operationRow(f.repo.db, request.jobId)!;
     expect(brokenCalls).toBe(1);
     await runtime.stop(); await f.library.reopen(); runtime = await start(); await runtime.reconcile();
     await until(() => f.repo.jobs.getJobStatus(request.jobId) === "failed");
-    expect(f.repo.jobs.getJobExecution(request.jobId)?.run_id).toBe(link.run_id);
+    expect(operationRow(f.repo.db, request.jobId)?.id).toBe(link.id);
     expect(crossSeedBackfillStatus(forCrossSeedBackfillStatus(f.repo), { requestId: id })).toMatchObject({ queued: 1, errors: 1, status: "failed" });
     const healthyBeforeRetry = healthyCalls;
     fixed = true; f.repo.jobs.retry(request.jobId);
@@ -424,8 +426,8 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
     expect(f.repo.settings.getJsonState(key(requestId))).toMatchObject({ requestId, jobId, status: "waiting", scanned: 1, total: 2 });
     const progress = [0,1].map(i => f.repo.settings.getJsonState<{providers:{status:string}[]}>(targetKey(requestId,i)));
     expect(progress.flatMap(p => p!.providers.map(r => r.status)).sort()).toEqual(["completed","waiting"]);
-    const id = f.repo.jobs.getJobExecution(jobId)!.run_id, ops = f.repo.operations;
-    const claim = () => ops.claim("torrent_reuse_backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
+    const id = operationRow(f.repo.db, jobId)!.id, ops = f.repo.operations;
+    const claim = () => claimOperation(ops, "torrent_reuse_backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
     const calls: string[] = [];
     const deadline = Date.now() + 60_000;
     const work = discoveryTick(f.ctx, jobId, { backfill: { sources, gateway: gateway(async (_, _query, media) => {

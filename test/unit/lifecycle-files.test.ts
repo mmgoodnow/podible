@@ -12,7 +12,7 @@ const file = { path: "/old/one", sourcePath: "/seed/one", size: 10, start: 0, en
 const video = { id: "video", relativePath: "video.mkv", sizeBytes: 99, probe: { width: 720 } };
 
 function start(db: Database) {
-  const assets = new BookAssets(db, () => {}, () => false);
+  const assets = new BookAssets(db, () => {});
   assets.addManifestation({bookId:7,kind:"audio"});
   const input = { bookId: 7, manifestationId: 1, kind: "single" as const, mime: "audio/mpeg",
     totalSize: file.size, files: [file] };
@@ -61,7 +61,7 @@ test("book claims refresh proofs, preserve deleted IDs and clean up both direct 
     inventory.recordSeed(transfer,torrent.id,"seed","then",
       [{key:"book-file:" + deletedId,id:"asset:" + deletedId,mayArriveLater:true}]);
   })();
-  expect(assets.deleteAsset(deleted.id)).toBe(true);
+  expect(db.run("DELETE FROM assets WHERE id=?", [deleted.id]).changes).toBe(1);
   const proofs = () => db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files ORDER BY file_id").values();
   const replacement = assets.addAsset(input);
   expect(assets.getAssetFiles(replacement.id)[0]!.id).toBeGreaterThan(deletedId);
@@ -77,7 +77,7 @@ test("book claims refresh proofs, preserve deleted IDs and clean up both direct 
   expect(proofs()).toEqual([[transfer, "asset:" + id]]);
   db.run("DELETE FROM asset_file_keys WHERE asset_id=?", [replacement.id]);
   expect(db.query("SELECT id FROM lifecycle_files").values()).toEqual([["asset:" + id]]);
-  expect(assets.deleteAsset(bound.id)).toBe(true);
+  expect(db.run("DELETE FROM assets WHERE id=?", [bound.id]).changes).toBe(1);
   expect(proofs()).toEqual([]);
   expect(db.query("SELECT * FROM lifecycle_files").all()).toEqual([]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);

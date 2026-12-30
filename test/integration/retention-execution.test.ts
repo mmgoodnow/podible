@@ -1,3 +1,4 @@
+import { claimOperation, operationRow } from "../fixtures/operation-row";
 import {
   forBookViewEntries, forInspectRetentionCandidate, forMovieAdmission, forQueueMovieEviction,
   forStateWrite,
@@ -37,6 +38,11 @@ import { clientId, fixture, addEdition } from "../fixtures/pressure";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { acquisitionWork } from "../../src/db/lifecycle/acquisition-schedule";
 
+function movieEvictions({retention}: TestStores, jobId: number) {
+  return retention.removals.forJob(jobId).filter(row => row.namespace === "movie-target")
+    .map(row => retention.eviction(row.id)!);
+}
+
 test("a finished movie's direct writer still protects the test request and transfer past a terminal receipt", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
@@ -49,7 +55,7 @@ test("a finished movie's direct writer still protects the test request and trans
   f.db.query(`INSERT INTO operations(id,kind,stage,status,input_json,acquisition_id,created_at,due_ms,updated_ms)
     VALUES('old:movie','movie_acquire','archived','done','null',?,'now',0,0)`).run(owner);
   f.db.query("UPDATE operations SET status='ready',due_ms=0 WHERE id=? AND acquisition_id IS NULL").run(run);
-  const lease = f.repo.operations.claimIndependent(acquisitionWork, run)!;
+  const lease = claimOperation(f.repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run })!;
   expect(lease).toBeTruthy();
   const consumers = () => readConsumerCount(f.db, {
     media:"movies", key:"movie", label:"Movie", clientId, hash:movie.hash, directory:path.dirname(movie.seed),
@@ -72,7 +78,7 @@ test("an edition remains protected between acquisition finish and its direct wri
   const holding = () => f.repo.retention.holding("books",version,{item,book:book.id});
   expect(holding()).toBeDefined();
   const owner = f.repo.jobs.admit({kind:"book",bookId:book.id,formats:["ebook"],reason:"recovery"}).primary!.acquisition.id;
-  const lease = f.repo.operations.claimIndependent(acquisitionWork,"acquisition:"+owner)!;
+  const lease = claimOperation(f.repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:"+owner })!;
   expect(lease).toBeTruthy();
   f.repo.jobs.transaction(() => new AttemptStore(f.db).finish(owner,new Date().toISOString()));
   expect(holding()).toBeUndefined();
@@ -413,7 +419,7 @@ test("retention preview is dry-run and healthy pressure loops do no candidate or
     after() { expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(changes); },
   });
   expect(f.watchCalls).toBe(calls); expect(f.rpcCalls).toHaveLength(rpc);
-  expect(f.repo.retention.evictions(job.id)).toEqual([]);
+  expect(movieEvictions(f.repo, job.id)).toEqual([]);
   expect(await fs.readFile(movie.canonical)).toEqual(await fs.readFile(movie.seed));
 });
 
@@ -438,7 +444,7 @@ test.each(["movie", "tv"])("shared disk chooses only the less popular %s and lea
     await runCleanup(f.repo, job.id, f.adapters, { observeDisk: f.adapters.observeDisk });
     expect(audit).toHaveBeenCalledTimes(1);
     expect(evict).toHaveBeenCalledTimes(winner === "tv" ? 1 : 0);
-    expect(f.repo.retention.evictions(job.id)).toHaveLength(winner === "movie" ? 1 : 0);
+    expect(movieEvictions(f.repo, job.id)).toHaveLength(winner === "movie" ? 1 : 0);
     expect(f.repo.retention.get(movie.key)?.desiredPresence).toBe(winner === "tv" ? "present" : "evicted");
   } finally {
     audit.mockRestore();
@@ -452,7 +458,7 @@ test("pressure leaves test requests to their seed-time retirement policy", async
   f.repo.jobs.transaction(() => f.repo.testRequests.mark("movie", movie.requested.targetId, movie.requested.requestId, f.user.id));
   const job = f.repo.jobs.schedule({ type: "retention_cleanup" });
   await runCleanup(f.repo, job.id, f.adapters);
-  expect(f.repo.retention.evictions(job.id)).toEqual([]);
+  expect(movieEvictions(f.repo, job.id)).toEqual([]);
   expect(f.repo.retention.get(movie.key)?.desiredPresence).toBe("present");
 });
 
@@ -472,7 +478,7 @@ test("pressure ranks inspected low-watch/old-watch targets, preserves seeds and 
   f.adapters.afterCheckpoint = async (name) => { if (name === "file-unlinked") f.setAvailable(DEFAULT_RETENTION_POLICY.minimumFreeBytes + 123); };
   const job = f.repo.jobs.schedule({ type: "retention_cleanup", payload: {} });
   await runCleanup(f.repo, job.id, f.adapters);
-  const plans = f.repo.retention.evictions(job.id);
+  const plans = movieEvictions(f.repo, job.id);
   expect(plans).toHaveLength(1); expect(plans[0]!.plan.targetId).toBe(oldest.requested.targetId);
   expect(plans[0]!.result).toMatchObject({ observedAvailableDeltaBytes: DEFAULT_RETENTION_POLICY.minimumFreeBytes + 123, attributedFreedBytes: null });
   await expect(fs.lstat(oldest.canonical)).rejects.toMatchObject({ code: "ENOENT" });
@@ -548,7 +554,7 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
     await until("failed");
     expect(f.repo.jobs.listActivityJobs().some(job => job.status === "failed")).toBe(true);
     expect(f.repo.retention.get(movie.key)!.actualPresence).not.toBe("missing");
-    const runId = f.repo.jobs.getJobExecution(queued.jobId)!.run_id;
+    const runId = operationRow(f.repo.db, queued.jobId)!.id;
     const receipts = f.repo.operations.get(runId)?.state_json;
     expect(receipts).toBeTruthy();
     if (checkpoint.startsWith("staging-")) {
@@ -559,7 +565,7 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
     f.repo.jobs.retry(queued.jobId); runtime = await start(); await runtime.reconcile();
     await until("succeeded");
     expect(f.repo.retention.eviction(queued.evictionId)!.finishedAt).not.toBeNull();
-    expect(f.repo.retention.evictions(queued.jobId)).toHaveLength(1);
+    expect(movieEvictions(f.repo, queued.jobId)).toHaveLength(1);
     expect(f.repo.retention.events(movie.key).filter((event) => event.action === "evicted")).toHaveLength(1);
     expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "evicted", actualPresence: "missing" });
     for (const file of movie.files) await expect(fs.lstat(file.canonical)).rejects.toMatchObject({ code: "ENOENT" });
@@ -755,11 +761,11 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
   try {
     await until("failed");
     expect(f.repo.jobs.getJob(job.id)!.error).toBe("retention_cleanup-failed");
-    const plan = f.repo.retention.evictions(job.id)[0]!;
+    const plan = movieEvictions(f.repo, job.id)[0]!;
     expect(plan).toBeDefined();
     await runtime.stop(); await f.reopen();
     f.repo.jobs.retry(job.id); runtime = await start(); await until("succeeded");
-    expect(f.repo.retention.evictions(job.id)).toHaveLength(1);
+    expect(movieEvictions(f.repo, job.id)).toHaveLength(1);
     expect(f.repo.retention.eviction(plan.id)!.finishedAt).not.toBeNull();
     expect(f.repo.retention.events(movie.key).filter((event) => event.action === "evicted")).toHaveLength(1);
     if (checkpoint === "demand-superseded") {
@@ -810,13 +816,13 @@ test("pressure stops on an unknown or changed device and measures once across a 
   staged = false;
   await expect(tick()).rejects.toThrow("Cannot measure free space");
   expect(removed).toBe(1);
-  expect(f.repo.retention.evictions(job.id)[0]?.finishedAt).toBeNull();
+  expect(movieEvictions(f.repo, job.id)[0]?.finishedAt).toBeNull();
   await retry();
   final = true;
   expect(await tick()).toBe(true);
   expect(f.repo.jobs.getJobStatus(job.id)).toBe("succeeded");
   expect(removed).toBe(1);
-  const plans = f.repo.retention.evictions(job.id);
+  const plans = movieEvictions(f.repo, job.id);
   expect(plans).toHaveLength(1);
   expect(plans[0]!.result).toMatchObject({observedAvailableDeltaBytes:4096,attributedFreedBytes:null});
   expect(await fs.readFile(other.canonical)).toEqual(await fs.readFile(other.seed));
@@ -863,7 +869,7 @@ test("movie eviction cannot publish staging after lease loss at staging-initiali
   const { evictionId, jobId } = await queueMovieEviction(forQueueMovieEviction(f.repo), {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Staging lease fence",
   }, f.adapters);
-  const runId = f.repo.jobs.getJobExecution(jobId)!.run_id;
+  const runId = operationRow(f.repo.db, jobId)!.id;
   f.adapters.afterCheckpoint = async name => {
     if (name === "staging-initialized") f.repo.operations.cancel(runId);
   };
@@ -883,7 +889,7 @@ test.each(["bytes", "inode", "hardlink", "proof", "missing-proof", "mount", "see
   if (kind === "bytes") await fs.writeFile(staged, Buffer.alloc(5000, 99));
   if (kind === "inode") { const original = await fs.readFile(staged); await fs.rename(staged, `${staged}.original`); await fs.writeFile(staged, original); }
   if (kind === "hardlink") await fs.link(staged, path.join(f.root, "foreign-link.mkv"));
-  const id = f.repo.jobs.getJobExecution(queued.jobId)!.run_id;
+  const id = operationRow(f.repo.db, queued.jobId)!.id;
   const state = JSON.parse(f.repo.operations.get(id)!.state_json!);
   const proof = `retention:${queued.evictionId}:proof:${movie.fileId}`;
   expect(state.proofs[proof]).toBeDefined();
@@ -943,7 +949,7 @@ test.each(["staged replacement", "owner swap", "lost lease"])("movie supersessio
       await fs.writeFile(marker + ".new", otherOwner, { flag: "wx" });
       await fs.rename(marker + ".new", marker);
     } else {
-      f.repo.operations.cancel(f.repo.jobs.getJobExecution(queued.jobId)!.run_id);
+      f.repo.operations.cancel(operationRow(f.repo.db, queued.jobId)!.id);
     }
     injected = true;
   };

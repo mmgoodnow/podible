@@ -418,14 +418,6 @@ export class InventoryStore {
         .whereRef("s.acquisition_id", "=", "o.acquisition_id").whereRef("s.part", "=", "o.part")))));
   }
 
-  holdSource(version: string, ref: {client:string|null;native:string|null;transfer:string|null;release:string|null}) {
-    if (ref.client === null && ref.native === null) return;
-    typedRun(this.db, dbSql.insertInto("lifecycle_origin_holds").values({
-        version_id: version, client_id: ref.client, native_id: ref.native,
-        expected_transfer: ref.transfer, expected_release: ref.transfer ? ref.release : null,
-      }));
-  }
-
   source(version: string, acquisition: string, transfer: string, release: string, part=0) {
     assertVersionMembership(this.db,version);
     if (typedGet(this.db, dbSql.selectFrom("lifecycle_release_sources").select("release_id")

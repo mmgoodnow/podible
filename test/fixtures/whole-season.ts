@@ -1,3 +1,5 @@
+import { sealVideoSource, registerVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
+import { operationRow } from "./operation-row";
 import { forStateWrite, forTvRetentionService } from "./inputs";
 import { finishFixtureVideo } from "./pressure";
 import { expect } from "bun:test";
@@ -49,15 +51,16 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, bytes); await fs.copyFile(canonical, seed);
     files.push({ id, relativePath, sizeBytes: bytes.length, probe: {}, episodeIds, canonical, seed, name, bytes });
   }
-  repo.tv.bindDownload(acquisition.key!, { clientId, nativeId: torrentHash }, { rootId: "tv", relativePath: "season-pack" }, "verified-season-pack");
-  const versionId = repo.tv.recordVersion(acquisition.key!, { identityVerified: true,
+  const registration = registerVideo(repo.tv, acquisition.key!, { clientId, nativeId: torrentHash }, { rootId: "tv", relativePath: "season-pack" }, "verified-season-pack");
+  const versionId = storeVideo(repo.tv, acquisition.key!, { identityVerified: true,
     source: { ref: { clientId, nativeId: torrentHash }, offerKey: "verified-season-pack" } },
     files.map(({ id, relativePath, sizeBytes, probe, episodeIds }) => ({ id, relativePath, sizeBytes, probe, episodeIds })));
-  repo.tv.stagePublication(request.targetId, versionId, 0);
-  repo.tv.promotePublication(request.targetId, versionId, 0, {
+  sealVideoSource(db, "tv:" + versionId, registration);
+  stageVideo(repo.tv, request.targetId, versionId, 0);
+  publishVideo(repo.tv, request.targetId, versionId, 0, {
     verified:files.flatMap(file=>file.episodeIds.map(id=>"tv:"+request.targetId+":"+id)),
   });
-  repo.tv.clearPublication(request.targetId, versionId);
+  clearVideo(repo.tv, request.targetId, versionId);
   finishFixtureVideo(repo, "tv", acquisition.key!);
   // Plex cannot render a combined file across seasons. Audit the selected file directly.
   if (!options.crossSeasonFile) await reconcileTvView(repo.tv, roots);
@@ -114,7 +117,7 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
       const job = repo.jobs.getJob(jobId);
       if (job?.status === expected) return;
       if (!job || job.status === "succeeded" || job.status === "failed" || job.status === "cancelled" || performance.now() >= deadline) {
-        const runId = repo.jobs.getJobExecution(jobId)?.run_id;
+        const runId = operationRow(repo.db, jobId)?.id;
         const run = runId ? repo.operations.get(runId) : undefined;
         throw new Error(`TV retention job ${jobId}: expected ${expected}, got ${job?.status ?? "missing"}; ` +
           `error=${job?.error ?? "none"}; operation=${run?.status ?? "missing"}`);

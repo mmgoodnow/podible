@@ -1,3 +1,6 @@
+import { realpathSync } from "node:fs";
+import { join } from "node:path";
+import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { expect, spyOn, test } from "bun:test";
 import * as engine from "@podible/engine/step";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
@@ -34,7 +37,8 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
   const media = mode === "movie" ? mode : "tv";
   const entry = fixtureTvEntry();
   entry.episodes[2]!.airDate="2020-01-02";
-  for (const episode of entry.episodes.slice(1,3)) {
+  if (mode==="double episode") entry.episodes[3]!.airDate="2020-01-03";
+  for (const episode of entry.episodes.slice(1,mode==="double episode" ? 4 : 3)) {
     episode.identity={stability:"provider",source:"verified-catalog"};
     episode.refs=[{provider:"tvdb",id:episode.key.split(":")[1]!,source:"verified-catalog"}];
   }
@@ -63,6 +67,8 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     const ports = media==="movie" ? film : tv;
     await f.run();
     await drainDeliveries(repo,2);
+    const roots = tvRoots(f.root,"/plex/tv");
+    const combined = mode === "double episode" ? tvViewEntries(repo.tv,roots)[0]! : undefined;
     const original = (await api.list(subject)).copies![0]!;
     const other = sibling && (await api.list(sibling)).copies![0]!;
     if (sibling) {
@@ -122,6 +128,20 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     expect((await api.file(subject,original.key)).error?.code).toBe(-32000);
     expect(ports.stats.snatches).toBe(2);
     expect(pendingDeliveries(db)).toEqual([]);
+    if (combined) {
+      // A later publication rebuilds the whole view. The sibling still uses
+      // the original double-episode path, but it is the only remaining owner.
+      const keys = ["tvdb:7003"];
+      const next = repo.tv.request(viewer.id,entry,policy,keys);
+      tv.addRelease("third",keys);
+      repo.jobs.admit({kind:"tv",requestId:next.requestId,reason:"initial",episodes:next.episodeIds});
+      await f.run();
+      const view = tvViewEntries(repo.tv,roots);
+      expect(view).toHaveLength(3);
+      expect(view.find(e => e.relativePath === combined.relativePath)?.itemIds).toEqual([combined.itemIds![1]!]);
+      expect(realpathSync(join(roots.viewRoot,combined.relativePath))).toBe(combined.contentPath);
+      expect((await api.list(sibling!)).copies).toEqual([other!]);
+    }
   } finally { await f.close(); }
 },30000);
 

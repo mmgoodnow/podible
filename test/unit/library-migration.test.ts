@@ -1,5 +1,5 @@
+import { storeVideo, stageVideo, publishVideo } from "../fixtures/video-state";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { videoTarget, videoAttempt } from "../fixtures/current-inventory";
@@ -121,15 +121,15 @@ test("coverage selects the real TMDB and unscoped TVDB IDs and counts distinct a
   const repo = testStores(db);
   videoTarget(db,"movie",1,1,"policy");
   videoAttempt(db,"movie",1,1);
-  const film = repo.movies.recordVersion(1,fixtureFacts(),[{id:"film",relativePath:"film.mkv",sizeBytes:99,probe:{}}]);
+  const film = storeVideo(repo.movies, 1,fixtureFacts(),[{id:"film",relativePath:"film.mkv",sizeBytes:99,probe:{}}]);
   publishFixtureMovie(repo.movies,1,film,0);
   for (const id of [1,2]) {
     videoTarget(db,"tv",1,id,"policy-" + id);
     videoAttempt(db,"tv",id,id);
-    const version = repo.tv.recordVersion(id,{identityVerified:true},
+    const version = storeVideo(repo.tv, id,{identityVerified:true},
       [{id:"ep",relativePath:"ep.mkv",sizeBytes:99,probe:{},episodeIds:[1]}]);
-    repo.tv.stagePublication(id,version);
-    repo.tv.promotePublication(id,version,0, {verified:["tv:"+id+":"+1]});
+    stageVideo(repo.tv, id,version);
+    publishVideo(repo.tv, id,version,0, {verified:["tv:"+id+":"+1]});
   }
   expect(readMigrationCoverage(db, "radarr", [10, 11, 99])).toEqual([
     { catalogId: 10, candidates: 1, recordedFiles: 1 }, { catalogId: 11, candidates: 1, recordedFiles: 0 },

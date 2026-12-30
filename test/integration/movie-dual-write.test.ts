@@ -1,3 +1,4 @@
+import { operationRow } from "../fixtures/operation-row";
 import { videoProviders } from "../fixtures/video-providers";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -446,7 +447,7 @@ for (const checkpoint of ["seerr:metadata:101", "seerr:import:101"]) {
           throw new Error("Seerr process fixture did not checkpoint");
         await Bun.sleep(10);
       }
-      const runId = s.repo.jobs.getJobExecution(job.id)!.run_id;
+      const runId = operationRow(s.repo.db, job.id)!.id;
       first.kill("SIGKILL");
       await first.exited;
       expect(s.count("movie_request_origins")).toBe(
@@ -460,7 +461,7 @@ for (const checkpoint of ["seerr:metadata:101", "seerr:import:101"]) {
       expect(exit).toBe(0);
       expect(await new Response(second.stderr).text()).toBe("");
       expect(s.repo.jobs.getJob(job.id)?.status).toBe("succeeded");
-      expect(s.repo.jobs.getJobExecution(job.id)?.run_id).toBe(runId);
+      expect(operationRow(s.repo.db, job.id)?.id).toBe(runId);
       expect(s.count("movie_request_origins")).toBe(1);
       expect(s.count("movie_request_keys")).toBe(1);
       expect(s.count("movie_attempt_keys")).toBe(1);

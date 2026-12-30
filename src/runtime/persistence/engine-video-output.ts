@@ -16,7 +16,8 @@ import { factsFromVideoProbe, videoProbeSchema, type VideoProbe } from "@podible
 import { observedTransfer, playbackRecord } from "../../db/lifecycle/playback-record";
 import { publicationLatency } from "./queries";
 import { measurePublicationPhase, measureView, recordPublicationLatency, recordPublicationPhase, recordViewLatency } from "../../media/acquisition-latency";
-import { stagePublication, promoteVideo, clearPublication } from "../../db/lifecycle/publications";
+import { displacedEpisodes, projectionKey } from "../../db/lifecycle/video-members";
+import { publishVideoBatch } from "../../db/lifecycle/publications";
 import { recordMovieVersion, recordTvVersion } from "../../db/lifecycle/video-versions";
 import { claimManagedFile } from "../../media/file-inventory";
 import { reconcileLibraryView } from "../../media/library-view";
@@ -190,19 +191,21 @@ export function videoView(db: Database, family: "movie" | "tv", contentRoot: str
   const movies = new MovieRepo(db, readOnly), tv = new TvRepo(db, readOnly);
   const groups = new Map<string, typeof rows>();
   for (const row of rows) {
-    const key = JSON.stringify([row.item.split(":")[1], row.id, row.file]);
+    const key = projectionKey(Number(row.item.split(":")[1]),row.id,row.file);
     const group = groups.get(key) ?? [];
     group.push(row);
     groups.set(key, group);
   }
-  return Array.from(groups.values(), group => {
+  const displaced = family === "tv" && !retired ? displacedEpisodes(db) : undefined;
+  return Array.from(groups, ([key,group]) => {
     const { item, work, id, file, sizeBytes, sequence } = group[0]!;
     const target = Number(item.split(":")[1]), workId = Number(work.split(":")[1]);
     const extension = path.extname(file);
     const entry = family === "tv" ? tv.entry(workId) : null;
-    const coordinates = group.map(row => Number(row.item.split(":")[2]));
-    const episodes = entry?.episodes.filter(e => coordinates.includes(e.id)) ?? [];
-    if (entry && episodes.length !== group.length) throw Error("TV publication lost episode mapping");
+    const coordinates = new Set(group.map(row => Number(row.item.split(":")[2])));
+    for (const episode of displaced?.get(key) ?? []) coordinates.add(episode);
+    const episodes = entry?.episodes.filter(e => coordinates.has(e.id)) ?? [];
+    if (entry && episodes.length !== coordinates.size) throw Error("TV publication lost episode mapping");
     const relativePath = entry
       ? tvLink(entry, target, id, episodes.map(tvdbAiredNumber).sort((a,b) => a.season-b.season || a.episode-b.episode), extension)
       : movieLink(movies.movie(workId)!, target, id, sequence, extension);
@@ -364,19 +367,10 @@ export function activateVideo(db: Database, request: LibraryRequest,
     items.push(version.item);
     groups.set(proof.id,items);
   }
-  // Verify the entire plan before moving any pointer. A season may combine
-  // an existing pack, separate singles and newly acquired episodes.
-  const scope = family + ":" + request.target;
-  for (const [storage,items] of groups) {
-    const fence = typedGet(db, sql<{ revision: number }>`SELECT revision FROM lifecycle_publication_scopes WHERE id=${scope}`);
-    if (!fence) throw Error("Unknown publication scope");
-    stagePublication(db, family, request.target, storage, fence.revision, items, Number(request.acquisition.split(":")[1]));
-    promoteVideo(db, family, request.target, storage, fence.revision, items, items, true);
-    clearPublication(db, family, request.target, storage);
-  }
+  const acquisitionId = Number(request.acquisition.split(":")[1]);
+  publishVideoBatch(db, family, request.target, groups, acquisitionId);
   // The activation and the one observation per acquisition commit together.
   // All contributors must have finished. Unknown timestamps stay unknown.
-  const acquisitionId = Number(request.acquisition.split(":")[1]);
   const events = request.movie ? new MovieRepo(db, guard) : new TvRepo(db, guard);
   const publicationEvent = (request.movie ? "" : "tv-") + "published:" + request.target + ":" + id;
   events.event(request.target, acquisitionId, publicationEvent, "available", "Verified in Plex");

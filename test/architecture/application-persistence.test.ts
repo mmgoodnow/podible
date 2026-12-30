@@ -1,3 +1,4 @@
+import { claimOperation, operationRow } from "../fixtures/operation-row";
 import type { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { openDatabase } from "../../src/db";
@@ -120,7 +121,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
       },
     })(), () => compete(movie, "disk"))).toBe(true);
     expect(disks).toEqual(["known"]);
-    expect(repo.operations.get(repo.jobs.getJobExecution(movie)!.run_id)).toMatchObject({ status: "waiting", lease: null });
+    expect(repo.operations.get(operationRow(repo.db, movie)!.id)).toMatchObject({ status: "waiting", lease: null });
     expect(f.fixture.stats.searches).toBe(0);
 
     const sync = repo.jobs.schedule({ type: "movie_dual_write_sync" });
@@ -144,7 +145,7 @@ test("A3.2 let another writer commit while the worker waits outside its transact
       const commands = invocation.commands();
       peer.transaction(() => {
         expect(identity.getUserById(f.user.id)?.id).toBe(f.user.id);
-        expect(reader.jobExecutionGeneration(sync.id)).toBe(0);
+        expect(operationRow(db, sync.id)?.generation).toBe(0);
         expect(commands.feed()?.cursor).toBe(baseline.createdAt);
       }).immediate();
     })).toBe(true);
@@ -175,7 +176,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
       settings.movies.seerr.url = url;
       repo.settings.updateSettings(settings);
       const job = repo.jobs.schedule({ type: "movie_dual_write_sync" });
-      const id = repo.jobs.getJobExecution(job.id)!.run_id;
+      const id = operationRow(repo.db, job.id)!.id;
       const { source, calls } = createFixtureSeerrSource([baseline]);
       using invocation = observeSync();
       using scope = spyOn(LibraryStore.prototype, "guarded");
@@ -222,7 +223,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
         })).toThrow("rollback live handles");
         if (fault === "takeover") {
           peer.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
-          const winner = operations.claim(job.type, { id, leaseMs: 90_000, concurrency: 1 })!;
+          const winner = claimOperation(operations, job.type, { id, leaseMs: 90_000, concurrency: 1 })!;
           expect(winner.lease).not.toBe(claim.lease);
           operations.checkpoint(winner, { winner: true });
         } else if (fault === "cancel") {

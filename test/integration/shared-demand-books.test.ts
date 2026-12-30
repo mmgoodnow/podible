@@ -1,3 +1,4 @@
+import { claimOperation } from "../fixtures/operation-row";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -179,7 +180,7 @@ test("last withdrawal closes only the requesting acquisition and leaves the runn
 
   const observer = repo.catalog.createBook({title:"Collected works",author:"Reed",addedByUserId:other.id});
   const {id} = repo.jobs.admit({kind:"book",bookId:observer.id,formats:["ebook"]}).primary!.acquisition;
-  const claim = repo.operations.claimIndependent(acquisitionWork,"acquisition:" + id)!;
+  const claim = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: "acquisition:" + id })!;
   repo.operations.advance(claim,()=>({to:"waiting",stage:before.stage,
     deadline:Date.now()+60_000,state:JSON.parse(before.state_json!)}));
   const unrelated = () => repo.operations.get("acquisition:" + id)!;

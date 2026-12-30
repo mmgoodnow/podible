@@ -1,3 +1,4 @@
+import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -39,13 +40,13 @@ function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequest
   const files = episodeIds.map(episode => ({
     id: "file-" + episode, relativePath: "private/" + episode + ".mkv", sizeBytes: 5, probe: {}, episodeIds: [episode],
   }));
-  const version = s.repo.tv.recordVersion(acquisition.key!, { identityVerified: true }, files);
+  const version = storeVideo(s.repo.tv, acquisition.key!, { identityVerified: true }, files);
   finishFixtureVideo(s.repo,"tv",acquisition.key!);
   return (episode: number) => s.repo.jobs.transaction(() => {
     const revision = s.repo.tv.target(targetId)!.revision;
-    s.repo.tv.stagePublication(targetId,version,revision,[episode]);
-    s.repo.tv.promotePublication(targetId,version,revision, {verified:["tv:"+targetId+":"+episode]});
-    s.repo.tv.clearPublication(targetId,version);
+    stageVideo(s.repo.tv, targetId,version,revision,[episode]);
+    publishVideo(s.repo.tv, targetId,version,revision, {verified:["tv:"+targetId+":"+episode]});
+    clearVideo(s.repo.tv, targetId,version);
   });
 }
 
@@ -176,15 +177,14 @@ test("report, job and enqueue command commit atomically; a missing agent does no
     expect((await s.trpc("create", report(), "one", true)).status).toBe(500);
     expect(s.db.query("SELECT id FROM screen_issues").all()).toEqual([]);
     expect(diagnosisJobs(s.repo)).toEqual([]);
-    expect(s.repo.jobs.listExecutionJobs().every(job => s.repo.jobs.getJobExecution(job.id) !== null)).toBe(true);
     s.db.exec("DROP TRIGGER reject_issue_enqueue");
 
     const saved = screenIssueSchema.parse((await s.rpc("create", report())).result);
     const [job] = diagnosisJobs(s.repo);
     expect(job).toMatchObject({ status: "queued", payload_json: JSON.stringify({ reportId: saved.id }) });
-    expect(s.repo.jobs.pendingJobs()).toMatchObject([{ id: job!.id }]);
+    expect(s.repo.jobs.listActivityJobs().filter(job => job.status === "queued" || job.status === "running")).toMatchObject([{ id: job!.id }]);
     expect((await s.rpc("diagnose", { reportId: saved.id }, "admin")).result).toEqual({ status: "job", jobId: job!.id });
-    expect(s.repo.jobs.pendingJobs()).toHaveLength(1);
+    expect(s.repo.jobs.listActivityJobs().filter(job => job.status === "queued" || job.status === "running")).toHaveLength(1);
     runtime = await startRuntime(s.repo);
     await runUntil(runtime, () => s.repo.jobs.getJob(job!.id)?.status === "failed");
     expect(s.repo.jobs.getJob(job!.id)).toMatchObject({ error: "screen_issue_diagnosis-failed", attempt_count: 1 });
@@ -265,7 +265,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     const repo = testStores(reopened);
     const ids = diagnosisJobs(repo).map(job => job.id);
     expect(ids).toHaveLength(2);
-    expect(repo.jobs.pendingJobs()).toHaveLength(2);
+    expect(repo.jobs.listActivityJobs().filter(job => job.status === "queued" || job.status === "running")).toHaveLength(2);
     runtime = await startRuntime(repo);
     await runUntil(runtime, () => ids.every(id => repo.jobs.getJob(id)?.status === "succeeded"));
     expect(inputs).toHaveLength(2);

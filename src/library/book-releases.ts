@@ -57,23 +57,6 @@ export class BookReleases {
     });
   }
 
-  forHash(infoHash: string) {
-    return typedAll(this.db, releases(this.db)
-      .where("info_hash", "=", hash(infoHash)).orderBy("id")).map(release);
-  }
-
-  byInfoHash(infoHash: string, media?: MediaType) {
-    const rows = this.forHash(infoHash).filter(row => !media || row.media_type === media);
-    if (rows.length > 1) throw new Error("A shared book transfer requires a format");
-    return rows[0] ?? null;
-  }
-
-  byProviderGuid(provider: string, guid: string) {
-    const row = typedGet(this.db, releases(this.db)
-      .where("provider", "=", provider).where("provider_guid", "=", guid).orderBy("id", "desc").limit(1));
-    return row && release(row);
-  }
-
   get(releaseId: number) {
     const row = typedGet(this.db, releases(this.db).where("id", "=", id(releaseId)));
     return row && release(row);

@@ -1,3 +1,5 @@
+import { finishVideo, storeVideo, registerVideo, sealVideoSource } from "./video-state";
+import { claimOperation, operationRow } from "./operation-row";
 import { forBookViewEntries, forMovieAdmission, forStateWrite } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
@@ -28,10 +30,10 @@ const facts = { identityVerified: true, cut: "theatrical", source: "web" as cons
 // admitted operation under its own lease, together with the owner record.
 export function finishFixtureVideo(repo: TestStores, media: "movie" | "tv", id: number, status: "done" | "cancelled" = "done") {
   const run = "acquisition:" + media + ":" + id;
-  const claim = repo.operations.claimIndependent(acquisitionWork, run);
+  const claim = claimOperation(repo.operations, acquisitionWork.kind, { ...acquisitionWork, id: run });
   if (!claim) throw Error("Missing newly admitted operation " + run);
   repo.operations.advance(claim, () => {
-    (media === "movie" ? repo.movies : repo.tv).finishAcquisition(id);
+    finishVideo((media === "movie" ? repo.movies : repo.tv), id);
     return { to: status };
   });
   expect(repo.operations.get(run)).toMatchObject({ kind: "acquisition", status, lease: null });
@@ -81,7 +83,7 @@ export async function fixture() {
       files.push({ fileId, relativePath, canonical });
     }
     const { fileId, relativePath, canonical } = files[0]!;
-    const versionId = repo.movies.recordVersion(acquisition.id, facts,
+    const versionId = storeVideo(repo.movies, acquisition.id, facts,
       files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
     publishFixtureMovie(repo.movies, requested.targetId, versionId, 0);
     finishFixtureVideo(repo, "movie", acquisition.id);
@@ -97,8 +99,8 @@ export async function fixture() {
       await fs.copyFile(file.canonical, path.join(seedRoot, name));
       seedFiles.push({ name, length: 5000, bytesCompleted: 5000 });
     }
-    const downloadId = repo.movies.bindDownload(acquisition.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, `offer-${number}`);
-    repo.releaseHealth.bindMovieVersionSource(versionId, downloadId);
+    const downloadId = registerVideo(repo.movies, acquisition.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, `offer-${number}`);
+    sealVideoSource(repo.db, "movie:" + versionId, downloadId);
     torrents.set(hash, { hashString: hash, downloadDir: seedRoot, labels: ["Podible Movies"], files: seedFiles,
       leftUntilDone: 0, secondsSeeding: 0, error: 0, status: 6 });
     watches.set(number, { state: "watched", coverage: "global-all-users", playCount,
@@ -139,9 +141,9 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
 // Domain-level retirement fault injection only. Job tests use the real dispatcher.
 export function claimMaintenance(repo: TestStores, jobId: number, signal?: AbortSignal) {
   const job = repo.jobs.getJob(jobId)!;
-  const id = repo.jobs.getJobExecution(jobId)!.run_id;
+  const id = operationRow(repo.db, jobId)!.id;
   if (!isServiceKind(job.type) || servicePolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
-  const claim = repo.operations.claim(job.type, { id, leaseMs: 60000, concurrency: 1 });
+  const claim = claimOperation(repo.operations, job.type, { id, leaseMs: 60000, concurrency: 1 });
   if (!claim || claim.stage !== servicePolicy[job.type].stage) throw new Error("Maintenance claim unavailable");
   return (owner = repo) => {
     const activeLocks = new Set(["*"]);
@@ -149,7 +151,7 @@ export function claimMaintenance(repo: TestStores, jobId: number, signal?: Abort
       if (expected !== jobId || !activeLocks.has("*")) throw Error("Missing global maintenance ownership");
       signal?.throwIfAborted();
       const row = owner.operations.get(id);
-      if (!row || row.lease !== claim.lease || row.due_ms <= Date.now() || owner.jobs.getJobExecution(jobId)?.run_id !== id)
+      if (!row || row.lease !== claim.lease || row.due_ms <= Date.now() || operationRow(owner.db, jobId)?.id !== id)
         throw new LostLease();
     };
     active(jobId);
