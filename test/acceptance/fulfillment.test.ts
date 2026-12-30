@@ -2,9 +2,8 @@ import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
-import { publishMovieVersion } from "../../src/movies/publication";
 import { deliverNextNotification } from "../../src/notifications/delivery";
-import { fixture, movie, verified, configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
+import { fixture, movie, configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 
 test("first availability and a separate 4K request notify once, upgrades and dry runs stay silent", async () => {
   const f = await fixture();
@@ -17,14 +16,17 @@ test("first availability and a separate 4K request notify once, upgrades and dry
     repo.movies.request(muted.id,movie,policy);
     repo.movies.request(owner.id,movie,policy);
     const publish = async (targetId:number, height:number, upgrade=false) => {
-      const {acquisition} = queueMovieAcquisition(forMovieAdmission(repo), targetId, upgrade ? "upgrade" : "initial");
-      const versionId = repo.movies.recordVersion(acquisition.id,{ identityVerified:true,cut:"theatrical",source:"web",
-        width:height*16/9,height,videoCodec:"h264",dynamicRange:"sdr",audioLanguages:["en"],proper:false },[await f.file()]);
-      const input = {repo:repo.movies,roots:f.roots,library:verified,targetId,versionId};
-      await publishMovieVersion(input);
-      await publishMovieVersion(input);
-      repo.movies.finishAcquisition(acquisition.id);
-      expect(repo.movies.target(targetId)?.active_version_id).toBe(versionId);
+      const prior = repo.movies.target(targetId)!.active_version_id;
+      const title = repo.movies.movie(repo.movies.target(targetId)!.movie_id)!;
+      f.film.clearOffers();
+      f.film.addOffer("release-"+targetId+"-"+height, height*16/9, false, undefined,
+        [title.title, title.year, height+"p", "WEB"].join(" "));
+      queueMovieAcquisition(forMovieAdmission(repo), targetId, upgrade ? "upgrade" : "initial");
+      await f.run();
+      const current = repo.movies.target(targetId)!.active_version_id;
+      expect(current).not.toBeNull();
+      expect(current).not.toBe(prior);
+      expect(repo.movies.version(current!)!.facts.height).toBe(height);
     };
     await publish(ordinary.targetId,720);
     expect((await drainDeliveries(repo,3)).emails.map(m => m.to[0]).sort()).toEqual([owner,other].map(addressFor).sort());
@@ -37,10 +39,10 @@ test("first availability and a separate 4K request notify once, upgrades and dry
     expect(emails[0]?.subject).toContain("4K");
 
     configureDelivery(repo,[owner],"dry-run");
-    await publish(repo.movies.request(owner.id,{...movie,tmdbId:407},policy).targetId,1080);
+    await publish(repo.movies.request(owner.id,{...movie,tmdbId:407,title:"Dry Run Film",originalTitle:"Dry Run Film"},policy).targetId,1080);
     configureDelivery(repo,[owner]);
     await drainDeliveries(repo,0);
-    const last = repo.movies.request(owner.id,{...movie,tmdbId:408},policy);
+    const last = repo.movies.request(owner.id,{...movie,tmdbId:408,title:"Last Film",originalTitle:"Last Film"},policy);
     await publish(last.targetId,1080);
     const jobs = () => db.query("SELECT * FROM operations ORDER BY id").all();
     const before = jobs();

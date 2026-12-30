@@ -1,4 +1,5 @@
 import { runEffect } from "@podible/lifecycle/engine-decision";
+import type { Commit } from "@podible/lifecycle/engine-journal";
 import type { Action, Decision, Event, Facts, Input, Receipt, Wake } from "@podible/engine/values/engine";
 import type { Transition } from "@podible/operations/store";
 import type { ExecutionTurn } from "../turn";
@@ -11,7 +12,7 @@ export type Execution = {
   publicationSource?:string;
   read():Frame;
   check(action?:Action):void;
-  project(decision:Decision,next:Facts):void;
+  project(decision:Decision,next:Facts,commit:Commit):void;
   reconcilePublicationChanges?():Promise<void>;
   append(event:Event,observation?:Observation):void;
   observe(action:Action):Promise<Observation>;

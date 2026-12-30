@@ -8,7 +8,7 @@ import { audioEditionLabels } from "@podible/books/performance";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { playbackRecord, refreshPlayback } from "../../db/lifecycle/playback-record";
-import { AttemptStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
+import { attemptScope, AttemptStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { File, Version, Publication } from "@podible/engine/values/engine";
 import { BookAssets } from "../../library/book-assets";
@@ -192,8 +192,16 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
       versions.share(destination,shared.item,item);
       versions.coverPolicy(destination,shared.item,item,request.acquisition);
     } else if (item !== storageItem) versions.share(destination,storageItem,item);
-    versions.publish(item, destination, request.acquisition);
   }
+  // The verified stream may serve both a named performance and the general
+  // slot. Fence and promote that entire grant together under the engine lock.
+  const scope = attemptScope(request.acquisition);
+  versions.ensureScope(scope);
+  versions.begin(scope, 0, now, destination, items, request.acquisition);
+  if (!versions.promote({ version: destination, wanted: items, verified: items,
+    quality: "replacement", fence: { scope, revision: 0 } }))
+    throw Error("Changed book publication");
+  versions.close(scope, destination);
   for (const {item,publisher,prior} of aliases) {
     if (!publisher || !prior || items.includes(item)) continue;
     versions.coverPolicy(destination,storageItem,item,publisher);

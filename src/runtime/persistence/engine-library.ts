@@ -9,6 +9,7 @@ import type { Catalog, Listing, Some } from "@podible/engine/values/evidence";
 import type { Binding, File, Notice, Publication, Transfer, Version } from "@podible/engine/values/engine";
 import { conflictingBookSource, writeBookRelease } from "../../db/lifecycle/book-attempts";
 import { observedTransfer } from "../../db/lifecycle/playback-record";
+import { NotificationsRepo } from "../../notifications/repo";
 import { NotificationOutbox } from "../../notifications/outbox";
 import { fileIdentity, localVersions, readRequest, reservations, type Origin, type Retained } from "./engine-request";
 import { activateBook, checkBook } from "./engine-book-output";
@@ -144,11 +145,28 @@ export function queueNotice(db: Database, request: LibraryTarget, notice: Notice
   guard: () => void, destination: "Plex" | "Podible") {
   guard();
   const userId = Number(notice.actor);
-  const claimant = reservations(db, request.acquisition).find(row => row.item === notice.item && row.publisher === request.acquisition &&
+  const published = reservations(db, request.acquisition).filter(row => row.publisher === request.acquisition);
+  const claimant = published.find(row => row.item === notice.item &&
       row.created && Date.parse(row.created) === notice.generation && (row.user === null ? row.request : String(row.user)) === notice.actor);
   if (!claimant?.request) throw Error("Notice outside the acquisition audience");
   const id = fingerprint([claimant.request, claimant.work, claimant.format, notice.actor, notice.generation,
     ...(request.book?.policy ? [request.book.policy] : [])]);
+  if (destination === "Plex") {
+    // Each receipt authorizes one direct recipient. A viewer who also
+    // watches the title consumes their watch with their own receipt.
+    const notifications = new NotificationsRepo(db, guard);
+    const direct = published.filter(row => row.source === "direct" && row.user !== null);
+    const requested = direct.filter(row => row.user === userId);
+    const audience = {
+      acquisition: request.acquisition,
+      recipient: requested.length ? { id, userId, items: new Set(requested.map(row => row.item)) } : undefined,
+      deferred: new Set(direct.filter(row => row.user !== userId).map(row => row.user!)),
+    };
+    const target = Number(notice.item.split(":")[1]);
+    if (request.rootId === "movies") return notifications.moviePublished(target, audience);
+    const episodes = new Set(published.map(row => Number(row.item.split(":")[2])));
+    return notifications.tvPublished(target, audience, [...episodes]);
+  }
   const title = request.title;
   new NotificationOutbox(db, guard).enqueue(id, { title, message: title + " is available" },
     Number.isSafeInteger(userId) ? [{ id, userId, title, episode: null }] : [],

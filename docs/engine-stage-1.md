@@ -20,8 +20,8 @@ STAGE1_CAPTURE="$PWD/tmp/proof/$tree" bun run acceptance:stage1
 bun test/architecture/lifecycle-mixed.ts
 ```
 
-The last command exposes the first unsupported route and currently exits
-with an error. Run `bun run acceptance` separately on the same staged tree.
+The last command checks a mixed library through the registered worker.
+Run `bun run acceptance` separately on the same staged tree.
 Keep both results. The focused checks alone cannot establish release readiness.
 
 ## What happened

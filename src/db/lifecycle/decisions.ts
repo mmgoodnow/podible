@@ -1,11 +1,7 @@
-import { operationReceipts } from "@podible/database";
-import { dbSql, typedGet, typedAll, sql } from "@podible/database";
-import { RejectedRelease, rejectionReasons } from "@podible/engine/rejections";
-import { CandidateHistory, type Choice, type CommittedRejection } from "@podible/engine/choices";
-import { AttemptStore } from "@podible/lifecycle/store";
+import { typedAll, sql } from "@podible/database";
+import { rejectionReasons } from "@podible/engine/rejections";
 import { decisionEvents, decisionOwner } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
-import { z } from "zod";
 import { decisionOutcome, decisionSummary, historyLimit, type DecisionSummary, type DecisionCount } from "@podible/application/decision-summary";
 
 // One write fans out to all reserved items. All copies carry the same
@@ -143,79 +139,5 @@ export function decisionCounts(db: Database, now: number): DecisionCount[] {
   return rows.flatMap(row => {
     const parsed = decisionOutcome.safeParse(row);
     return parsed.success ? [{ ...parsed.data, count:row.count }] : [];
-  });
-}
-
-const identity = z.object({
-  releaseId:z.string().min(1),transferId:z.string().min(1).optional(),
-  choiceId:z.string().min(1).optional(),part:z.number().int().nonnegative().optional(),
-});
-const rejected = identity.extend({
-  hash: z.string().min(1).optional(),
-  reason: z.enum(rejectionReasons),
-  action: z.enum(["next","stop"]),
-});
-
-const selected = identity.extend({
-  position: z.number().int().nonnegative(),
-  baseline: z.string().regex(/^[0-9a-f]{64}$/),
-  cursor: z.string().regex(/^[0-9a-f]{64}$/),
-  rankingId: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-});
-
-export function candidateHistory(db: Database, beforeWrite: () => void, jobId: number, id: string, item?: string) {
-  const attempts = new AttemptStore(db);
-  const check = () => {
-    if (!typedGet(db, dbSql.selectFrom(operationReceipts.as("j")).select("id").where("id", "=", jobId).where("acquisition_id", "=", id)))
-      throw new Error("Acquisition decision does not belong to this job");
-  };
-  check();
-  const previous: CommittedRejection[] = [];
-  let latest: Choice | undefined;
-  for (const {event,reference} of attempts.decisions(id,item)) {
-    const value = JSON.parse(reference);
-    const {releaseId,transferId} = identity.parse(value);
-    // A bound member names its exact catalog release. Unbound candidates
-    // use the offer namespace until a transfer is reserved.
-    if (!transferId && (!releaseId.startsWith("offer:") || releaseId.length === 6))
-      throw new Error("Mismatched selection checkpoint");
-    const key = transferId ? releaseId : releaseId.slice(6);
-    if (event === "candidate-selected" || transferId) {
-      if (event === "candidate-rejected" && latest && !latest.transferId)
-        throw new Error("Mismatched selection checkpoint");
-      const {releaseId:_,...row} = selected.parse(value);
-      latest = {key,...row};
-    }
-    if (event === "candidate-rejected") {
-      const row = rejected.parse(value);
-      // A stalled offer can acquire a new tail, never a new identity.
-      // Plain rejections carry no checkpoint, including historical rows.
-      if (!transferId && ["rankingId","cursor","position","baseline","choiceId","part"].some(field => field in value)) {
-        const receipt = selected.parse(value);
-        if (row.reason !== "stalled" || row.action !== "next" || !receipt.rankingId ||
-            !latest?.rankingId || latest.transferId || latest.key !== key ||
-            latest.position !== receipt.position || latest.baseline !== receipt.baseline ||
-            latest.choiceId !== receipt.choiceId || latest.part !== receipt.part ||
-            previous.some(entry => entry.offer.key === key))
-          throw new Error("Mismatched selection checkpoint");
-        latest = {...latest,rankingId:receipt.rankingId,cursor:receipt.cursor};
-      }
-      previous.push({offer:new RejectedRelease(row.reason,key,row.hash),action:row.action});
-    }
-  }
-  const write = (row: z.infer<typeof selected> | z.infer<typeof rejected>) => {
-    db.transaction(() => {
-      beforeWrite();
-      check();
-      attempts.decision(id,row,new Date().toISOString(),item);
-    }).immediate();
-  };
-  return new CandidateHistory(previous,latest,{
-    select: ({key,...choice}) => write(selected.parse({releaseId:choice.transferId ? key : "offer:"+key,...choice})),
-    reject: (offer,action,choice) => {
-      const releaseId = choice?.transferId ? offer.key : "offer:"+offer.key;
-      const cursor = choice && selected.parse({...choice,releaseId});
-      write({...cursor,...rejected.parse({releaseId,hash:offer.hash?.toLowerCase(),reason:offer.reason,action})});
-    },
   });
 }

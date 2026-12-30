@@ -14,7 +14,6 @@
     "./reuse-match": "./reuse-match.ts",
     "./step": "./step.ts",
     "./values/*": "./values/*.ts",
-    "./choices": "./choices.ts",
     "./parts": "./parts.ts",
     "./observation": "./observation.ts",
     "./activation": "./activation.ts"

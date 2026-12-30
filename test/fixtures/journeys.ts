@@ -2,12 +2,9 @@ import { videoClock, videoProviders } from "./video-providers";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { bookProviders, bookTorrent } from "./book-providers";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import * as lifecycle from "../../src/worker/lifecycle/providers";
-import { admitBookFormats } from "../../src/library/service";
-import { forBookAdmission, forBuildManifestationChapters, forQueueBookSelection } from "./inputs";
+import { forBuildManifestationChapters, forQueueBookSelection } from "./inputs";
 import { rpcContext, type RpcOptions } from "./rpc";
 import { expect, spyOn } from "bun:test";
-import { ProviderFailure } from "@podible/application/providers";
 import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -16,7 +13,6 @@ import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import { bookWebRouter } from "../../src/rpc/book-web-router";
 import { queueBookSelection } from "../../src/media/book-selection";
-import { itemsRouter } from "../../src/rpc/items-router";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
 import type { WorkerHost } from "./native-worker";
@@ -24,7 +20,6 @@ import * as journals from "@podible/lifecycle/engine-journal";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { album, albumClients, itemIds, offer } from "./album";
 import { releases } from "./audio-editions";
 import { createFixtureMovieServices, fixtureMovie } from "./movie-services";
 import type { fixture } from "./pressure";
@@ -49,94 +44,9 @@ export function bookClient(root:string, complete:Record<string,Buffer>, clientId
 }
 
 export function journeyClient(services: Partial<WorkerHost>): Pick<TorrentClient,"id" | "inspect" | "ensureAdded"> {
-  const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client ?? services.itemServices?.client;
+  const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client;
   if (!client) throw Error("Missing transfer client");
   return client;
-}
-
-export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pack" | "synthetic album", outage?:()=>void) {
-  const { repo, settings } = f;
-  let searches = 0;
-  const late = !!outage;
-  const available = <T>(offers:T[]) => {
-    searches++;
-    if (late && searches === 1) return offers.slice(0,1);
-    if (outage && searches === 2) {
-      outage();
-      throw new ProviderFailure("Indexer offline",1000,true);
-    }
-    return offers;
-  };
-  switch (family) {
-    case "movie": {
-      const movie = createFixtureMovieServices(settings.movies.managedRoot);
-      const failed = movie.addOffer("stalled", 1920, true).infoHash!;
-      const alternate = movie.addOffer("backup", 1280).infoHash!;
-      const search = movie.services.search;
-      movie.services.search = async (...args) => {
-        const batch = await search(...args);
-        return {...batch,offers:available(batch.offers)};
-      };
-      const services = { movieServices:movie.services };
-      const { request } = await caller(f, services).execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
-      return { services, failed, alternate, items:["movie:" + request.targetId], root:f.contentRoot,
-        bytes:[Buffer.from("synthetic movie bytes backup")] };
-    }
-    case "TV pack": {
-      const root = settings.tv.managedRoot = join(f.root, "tv");
-      settings.tv.plexViewPath = "/fixture/tv";
-      repo.settings.updateSettings(settings);
-      const catalog = fixtureTvCatalog();
-      const entry = catalog.entry();
-      entry.episodes = entry.episodes.filter(ep => ["tvdb:7001","tvdb:7002"].includes(ep.key)).map(ep => ({ ...ep, airDate:"2020-01-01" }));
-      catalog.setEntry(entry);
-      const keys = entry.episodes.map(ep => ep.key);
-      const tv = fixtureServices(root, undefined, entry);
-      const failed = tv.addRelease("stalled", keys, { stalled:true }).infoHash!;
-      const bytes = keys.map(key => Buffer.from("backup episode " + key));
-      const alternate = tv.addPack("backup", keys, { bytes }).infoHash;
-      const search = tv.services.search;
-      tv.services.search = async (...args) => {
-        const batch = await search(...args);
-        return {...batch,offers:available(batch.offers)};
-      };
-      const { request } = await caller(f, { providers: { tv: catalog } }).execute(tvRouter.routes.request, { tmdbId:70, seasonNumbers:[1] });
-      const items = repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
-      expect(items).toHaveLength(2);
-      return { services:{ tvServices:tv.services }, failed, alternate, items, root:join(root,"objects"), bytes };
-    }
-    case "synthetic album": {
-      const disc = albumClients(f.root);
-      const first = offer("stalled");
-      first.release.externalId = "original";
-      first.release.provider = "other";
-      disc.services.discover = async () => available([first, offer("original")]);
-      const services = { itemServices:disc.services };
-      await caller(f, services).execute(itemsRouter.routes.request, album);
-      return { services, failed:first.transfer.nativeId, alternate:offer("original").transfer.nativeId, items:itemIds, root:f.root,
-        bytes:itemIds.map(() => Buffer.alloc(disc.disc("original").sizeBytes,"original")) };
-    }
-    case "book": {
-      settings.libraryRoot = join(f.root,"books");
-      repo.settings.updateSettings(settings);
-      const bookId = repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke", addedByUserId:f.user.id }).id;
-      repo.catalog.recordRequest(bookId,f.user.id);
-      const payload = (name:string) => Buffer.from("%PDF-1.4\nPiranesi " + name);
-      const offers = ["first","backup"].map(name => bookTorrent("Piranesi Susanna Clarke English " + name + " PDF",
-        "Piranesi Susanna Clarke " + name + ".pdf",payload(name)));
-      const failed = offers[0]!.infoHash, alternate = offers[1]!.infoHash;
-      const client = bookClient(settings.libraryRoot,{[alternate]:payload("backup")});
-      const io = bookProviders(client,() => offers);
-      const bind = () => spyOn(lifecycle,"providers").mockImplementation((...args) => {
-        const provider = io.provider(...args);
-        return {...provider,search:async query => available(await provider.search(query))};
-      });
-      const { acquisitionId } = admitBookFormats(forBookAdmission(repo),bookId,["ebook"]);
-      if (!acquisitionId) throw Error("No book acquisition admitted");
-      return {services:{bookTorrentClient:client}, bind, io, writer:repo.jobs.acquisitionReceipt(acquisitionId),
-        failed, alternate, items:["ebook:"+bookId], root:settings.libraryRoot, bytes:[payload("backup")] };
-    }
-  }
 }
 
 function caller(f: Host, options: RpcOptions = {}) {
@@ -332,20 +242,4 @@ export async function tvJourney(f: Host, testClientId?:string) {
   for (const file of files)
     expect(await plexFile(root, "tv", file.serverPath)).toBe("synthetic whole episode " + file.episodes[0]!.key);
   return { nativeId, items, client:tv.services.client };
-}
-
-export async function albumJourney(f: Host) {
-  const disc = albumClients(f.root);
-  using published = spyOn(disc.services, "publish");
-  const services = { itemServices:disc.services };
-  const request = await caller(f, services).execute(itemsRouter.routes.request, album);
-  const sent = await recover(f, f.repo.jobs.acquisitionReceipt(request.acquisitionId!), services, itemIds, disc.services.client);
-  expect(published).toHaveBeenCalledTimes(1);
-  const { nativeId } = offer("original").transfer;
-  expect(sent).toEqual([nativeId]);
-  expect(disc.registrations).toEqual(["original"]);
-  const file = disc.disc("original");
-  expect([...disc.published.values()].flat()).toEqual(itemIds.map(itemId => ({ itemId, files:[file] })));
-  expect(await readFile(file.path)).toEqual(Buffer.alloc(file.sizeBytes, "original"));
-  return { nativeId, items:itemIds, client:disc.services.client, disc, requestId:request.requestId };
 }

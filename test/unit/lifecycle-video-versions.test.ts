@@ -4,7 +4,6 @@ import { expect, spyOn, test } from "bun:test";
 import * as database from "@podible/database";
 import { VersionStore } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { recoverPublications } from "../../src/media/publication";
 import { openDatabase } from "../../src/db";
 import { DemandStore } from "@podible/lifecycle/store";
 import { videoTarget, videoAttempt } from "../fixtures/current-inventory";
@@ -26,18 +25,6 @@ const pack = [
   { ...file("double"), episodeIds: [11, 12] },
   { ...file("part-two"), episodeIds: [12] },
 ];
-
-test("unavailable Plex cannot leave a later abandoned publication blocking new work", async () => {
-  const actions: string[] = [];
-  await expect(recoverPublications(["selected","abandoned"],async state => {
-    if (state === "selected") return async () => {
-      actions.push("verify");
-      throw new Error("Plex unavailable");
-    };
-    actions.push("abort");
-  },async () => {})).rejects.toThrow("Plex unavailable");
-  expect(actions).toEqual(["abort","verify"]);
-});
 
 function fixture() {
   const db = openDatabase(":memory:");

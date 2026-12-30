@@ -31,7 +31,7 @@ test.each(["fresh","converted"] as const)("Historical activity and metrics count
   const {job,acquisitionId:attempt} = reservePack(repo);
   const at = new Date(Date.now()-1000).toISOString();
   const store = new AttemptStore(db);
-  const choice = { releaseId:"offer:private-release", cursor:"c".repeat(64), position:0, baseline:"b".repeat(64) };
+  const choice = { releaseId:"offer:private-release" };
   repo.jobs.transaction(() => {
     for (let i=0;i<9;i++) store.decision(attempt,choice,at);
     store.decision(attempt,{releaseId:choice.releaseId,reason:"stalled",action:"next"},at);
@@ -71,5 +71,6 @@ test("historical pack rows coalesce and malformed evidence never becomes a label
     [reference,at,acquisitionId]);
   expect(repo.activityReads.decisions([job.id]).get(job.id)).toEqual([{at,outcome:"stop",reason:"coverage",items:8}]);
   expect(repo.activityReads.decisionCounts(Date.now())).toEqual([{outcome:"stop",reason:"coverage",count:1}]);
-  expect(new AttemptStore(db).decisions(acquisitionId).length).toBe(11);
+  expect(db.query(`SELECT count(DISTINCT reference) FROM lifecycle_events
+    WHERE event='candidate-rejected' AND json_valid(reference)`).values()).toEqual([[11]]);
 });

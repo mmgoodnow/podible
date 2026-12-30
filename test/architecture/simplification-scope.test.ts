@@ -8,6 +8,7 @@ import type { RecoveryResource, RecoveryResult } from "../../src/media/recovery-
 import { albumOffers, albumRegistration } from "../fixtures/album-family/lifecycle";
 import { fixture } from "../fixtures/pressure";
 import { part, requestAcrossFamilies, scenario } from "./lifecycle-library";
+import { worker } from "./lifecycle-probes";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
 
@@ -93,9 +94,16 @@ test("S1 content loss reopens book and ordered workers with recovery intent", as
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
     WHERE a.status='open' AND m.reserved=1 AND a.reason='recovery' ORDER BY m.item_id`).all();
   expect(queued.map(q=>q.item)).toEqual(items);
+  for (const {id} of queued) expect(f.repo.operations.get("acquisition:"+id)?.status).toBe("ready");
+  // Observe what each worker actually passed to the reducer after restart.
+  expect(await worker(f.root,"stop")).toBeNull();
   for (const {id,item} of queued) {
-    expect(f.repo.operations.get("acquisition:"+id)?.status).toBe("ready");
-    expect(readRequest(f.db,id).demands.map(d=>d.item)).toEqual([item]);
+    const row = f.db.query<{facts:string},[string]>(
+      "SELECT facts FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0").get(id);
+    expect(row, item).toBeDefined();
+    const setup: Setup = JSON.parse(row!.facts);
+    expect(setup.demands.map(d=>d.item)).toEqual([item]);
+    expect(setup.demands[0]!.actor).toBe(String(f.user.id));
   }
   expect(offline).not.toHaveBeenCalled();
 }, 30_000);

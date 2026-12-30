@@ -8,6 +8,11 @@ import { NotificationOutbox } from "./outbox";
 export type WatchTitle = { kind: "movie" | "tv"; tmdbId: number };
 type Watch = { userId: number; tv?: { entryId: number; episodeIds: number[] } };
 export type WatchStatus = "unavailable" | "eligible" | "watching";
+type Audience = {
+  acquisition: string;
+  recipient?: { id: string; userId: number; items: ReadonlySet<string> };
+  deferred: ReadonlySet<number>;
+};
 type WatchUpdate = { key: string; watch: Watch };
 const watchPrefix = ({ kind, tmdbId }: WatchTitle) => `notifications:watch:v1:${kind}:${tmdbId}:`;
 
@@ -88,23 +93,48 @@ export class NotificationsRepo {
       FROM json_each(${JSON.stringify(updates)}) AS changes WHERE s.key=json_extract(changes.value,'$.key')`);
   }
 
-  /** Called inside the Plex-verified promotion transaction when this target was unavailable. */
-  moviePublished(targetId: number, revision: number) {
+  // A request can be fulfilled by several acquisitions. Use the engine's
+  // request identity for its email, and the acquisition for watches and push.
+  private announce({ acquisition, recipient }: Audience, owner: { title: string; message: string },
+    items: { item: string; title: string; episode?: string; watchers: number[] }[], now: string) {
+    const recipients = new Map<number, string[]>();
+    for (const {item, watchers, episode} of items) {
+      const users = new Set(watchers);
+      if (recipient?.items.has(item)) users.add(recipient.userId);
+      for (const user of users) {
+        const episodes = recipients.get(user) ?? [];
+        if (episode) episodes.push(episode);
+        recipients.set(user, episodes);
+      }
+    }
+    const watchers = [];
+    for (const [userId, episodes] of recipients) {
+      const id = recipient?.userId === userId ? recipient.id : JSON.stringify([acquisition, userId]);
+      const email = { id, userId, title: items[0]!.title, episode: episodes.sort().join(", ") || null };
+      if (recipient?.userId === userId) this.delivery.enqueue(id, null, [email], now);
+      else watchers.push(email);
+    }
+    this.delivery.enqueue(acquisition, owner, watchers, now);
+  }
+
+  /** Consume watches in the same transaction as the verified notification receipt. */
+  moviePublished(targetId: number, audience: Audience) {
     const movie = typedGet(this.db, sql<{ tmdbId: number; title: string }>`SELECT m.tmdb_id AS tmdbId,
       json_extract(m.metadata_json,'$.title') ||
         coalesce(' (' || json_extract(t.policy_json,'$.cut') || ')','') ||
         CASE WHEN (SELECT min(json_extract(value,'$.resolution')) FROM json_each(t.policy_json,'$.tiers'))=2160
           THEN ' (4K)' ELSE '' END AS title FROM ${sql.raw(publicationSql().moviePolicies)} t
       JOIN movies m ON m.id=t.movie_id WHERE t.id=${targetId}`)!;
-    const watches = this.watches({ kind: "movie", tmdbId: movie.tmdbId });
+    const watches = this.watches({ kind: "movie", tmdbId: movie.tmdbId })
+      .filter(({watch}) => !audience.deferred.has(watch.userId));
     const now = new Date().toISOString();
-    this.delivery.fulfilled(`movie:${targetId}:${revision}`, { title: "Movie available in Plex", message: movie.title },
-      [{ item:"movie:" + targetId, title:movie.title, watchers:watches.map(w => w.watch.userId) }],"Plex",now);
+    this.announce(audience, { title: "Movie available in Plex", message: movie.title },
+      [{ item:"movie:" + targetId, title:movie.title, watchers:watches.map(w => w.watch.userId) }],now);
     this.consumeWatches(watches.map(w => w.key), [], now);
   }
 
   /** Match newly verified episodes to exact request membership and to explicit, entry-scoped watches. */
-  tvPublished(targetId: number, revision: number, episodeIds: number[]) {
+  tvPublished(targetId: number, audience: Audience, episodeIds: number[]) {
     if (!episodeIds.length) return;
     const ids = JSON.stringify(episodeIds);
     const entry = typedGet(this.db, sql<{ id: number; tmdbId: number | null; title: string }>`SELECT e.id,
@@ -126,7 +156,7 @@ export class NotificationsRepo {
     const now = new Date().toISOString();
     const remove: string[] = [], updates: WatchUpdate[] = [];
     for (const { key, watch } of entry.tmdbId ? this.watches({ kind: "tv", tmdbId: entry.tmdbId }) : []) {
-      if (watch.tv?.entryId !== entry.id) continue;
+      if (watch.tv?.entryId !== entry.id || audience.deferred.has(watch.userId)) continue;
       const remaining = watch.tv.episodeIds.filter(id => {
         const episode = byId.get(id);
         episode?.watchers.push(watch.userId);
@@ -139,9 +169,9 @@ export class NotificationsRepo {
       const episodes = [...byId.values()].map(ep => ep.episode).sort();
       const listed = episodes.slice(0, 5).join(", ");
       const more = episodes.length > 5 ? ` (+${episodes.length - 5} more)` : "";
-      this.delivery.fulfilled(`tv:${targetId}:${revision}`, {
+      this.announce(audience, {
         title: "TV available in Plex", message: `${entry.title}: ${listed}${more}`,
-      }, [...byId.values()], "Plex", now);
+      }, [...byId.values()], now);
     }
     this.consumeWatches(remove, updates, now);
   }

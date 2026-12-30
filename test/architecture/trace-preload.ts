@@ -11,14 +11,14 @@ let invocation = 0;
 type Frame = {site:string; id:number; guarded?:boolean};
 const frames = new AsyncLocalStorage<Frame[]>();
 const path = () => (frames.getStore() ?? []).map(frame=>frame.site);
-const generators = new AsyncLocalStorage<{site?:string}>();
+const driver = new AsyncLocalStorage<boolean>();
 Object.assign(globalThis, {
   architectureWrites(db:Database) {
     // The audit rows participate in the same SQLite savepoints as the writes.
     // Read before each reopen, never from a JS callback that survives rollback.
     const sqlite = db as Database & {function(name:string, callback:()=>string):void};
     sqlite.function("architecture_path",()=>JSON.stringify({
-      path:path(), driven:!!generators.getStore(),
+      path:path(), driven:!!driver.getStore(),
       guards:(frames.getStore() ?? []).map(f=>f.guarded ? f.id : null),
     }));
     db.exec("CREATE TEMP TABLE architecture_writes(effect TEXT, identity TEXT, evidence TEXT)");
@@ -56,12 +56,7 @@ Object.assign(globalThis, {
     if (caller) caller.guarded = true;
     return value;
   },
-  architectureGenerators: generators,
-  architectureYield: (site:string, value:unknown) => {
-    const active = generators.getStore();
-    if (active) active.site = site;
-    return value;
-  },
+  architectureDriver: driver,
   architectureCall: (site:string, run:()=>unknown) =>
     frames.run([...(frames.getStore() ?? []),{site,id:++invocation}],run),
 });
@@ -98,16 +93,6 @@ Bun.plugin({
             if (node.elseStatement) visit(node.elseStatement);
             return;
           }
-        }
-        // A yield* wrapper may adapt a result or inject a domain policy.
-        // Attribute the transition to the site actually emitting it.
-        if (ts.isYieldExpression(node) && !node.asteriskToken && node.expression) {
-          const {line,character} = ast!.getLineAndCharacterOfPosition(node.getStart());
-          const site = JSON.stringify(file+":"+(line+1)+":"+(character+1));
-          insert(node.expression.getStart(),"globalThis.architectureYield("+site+",");
-          visit(node.expression);
-          insert(node.expression.end,")");
-          return;
         }
         if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) ||
             ts.isMethodDeclaration(node) || ts.isArrowFunction(node)) && node.body) {

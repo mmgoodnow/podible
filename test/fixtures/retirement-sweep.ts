@@ -3,13 +3,14 @@ import type { Database } from "bun:sqlite";
 import type { TorrentRetirementAdapters } from "../../src/media/torrent-retirement";
 import type { TestStores } from "./stores";
 import { createFixtureMovieServices } from "./movie-services";
-import { tickJob } from "./native-worker";
+import { tickJob, type WorkerHost } from "./native-worker";
 import { dispatchSync } from "./sync-worker";
 import { fixtureServices as createFixtureTvServices } from "./tv-services";
 
 export async function retirementSweep({ db, repo }: { db: Database; repo: TestStores }, source: "books" | "screen",
   retirement: TorrentRetirementAdapters,
-  jobId = repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 }).id) {
+  jobId = repo.jobs.schedule({ type: "torrent_stewardship_collect", maxAttempts: 1 }).id,
+  lifecycleReaders?: WorkerHost["lifecycleReaders"]) {
   // Nominate the same inventory page on each pass. Only the retirement daemon
   // supplies observations here; the independent telemetry provider is offline.
   repo.settings.setJsonState("torrent-stewardship:v1:cursor", { source, offset: 0 });
@@ -18,7 +19,7 @@ export async function retirementSweep({ db, repo }: { db: Database; repo: TestSt
   // competing acquisitions) intact without contacting their providers.
   await dispatchSync(db, {
     db: repo.db, getSettings: () => repo.settings.ensureSettings(),
-    stewardshipAdapters: { connection: null, now: retirement.now, retirement },
+    lifecycleReaders, stewardshipAdapters: { connection: null, now: retirement.now, retirement },
   }, jobId);
 }
 

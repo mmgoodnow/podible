@@ -23,7 +23,6 @@ import { z } from "zod";
 import { assertVersionContentAvailable } from "../media/version-content";
 import { ReleaseHealthRepo } from "../media/release-health";
 import { backdropUrlSchema } from "../media/tmdb-artwork";
-import { NotificationsRepo } from "../notifications/repo";
 import { TV_SEASON_PACK_PROMOTION_MAX_TARGETS, TV_SEASON_PACK_PROMOTION_PILOT } from "./season-promotion-pilot";
 import type { TorrentRecord } from "@podible/lifecycle/registration";
 import {
@@ -837,7 +836,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
     return versions;
   }
 
-  promotePublication(targetId: number, versionId: number, expectedRevision: number, options: { plexVerified?: true; verifiedSeasonPack?: true; verified:readonly string[] }): void {
+  promotePublication(targetId: number, versionId: number, expectedRevision: number, options: { verifiedSeasonPack?: true; verified:readonly string[] }): void {
     this.transaction(() => {
       assertPublicationLinks(this.db,"tv",targetId);
       assertVersionContentAvailable(this.db, "tv", versionId);
@@ -860,13 +859,10 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
             throw new Error("TV promotion would partially invalidate an active multi-episode file");
         }
       }
-      const first = promoteVideo(this.db,"tv",targetId,versionId,expectedRevision,
+      promoteVideo(this.db,"tv",targetId,versionId,expectedRevision,
         version.episodeIds.map(id=>"tv:"+targetId+":"+id),options.verified,
         this.acquisition(version.acquisitionId)?.reason !== "upgrade" || !!options.verifiedSeasonPack);
-      if (options.plexVerified) {
-        new NotificationsRepo(this.db, this.beforeWrite).tvPublished(targetId, expectedRevision + 1,
-          version.episodeIds.filter(id => first.has(`tv:${targetId}:${id}`)));
-      }
+
     });
   }
 

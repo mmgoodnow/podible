@@ -150,6 +150,12 @@ if (mode === "fail-observed") {
     });
   }
 }
+// Abort just the transaction acknowledging the completed upgrade. The next
+// worker opens a different connection, so this trigger cannot fire twice.
+if (mode==="lose-upgrade-completion") db.exec(`CREATE TEMP TRIGGER lose_completion BEFORE UPDATE OF status ON operations
+  WHEN NEW.status='done' AND EXISTS (SELECT 1 FROM lifecycle_acquisitions a
+    WHERE a.reason='upgrade' AND NEW.id='acquisition:'||a.id)
+  BEGIN SELECT RAISE(ABORT,'Lost upgrade completion'); END`);
 const tick=operationDispatcher({db,getSettings,movieServices:movies,tvServices:tv,downloadNetworkAvailable:async()=>true,
   lifecycleReaders,...feedSource(root),
   modelProvider:{getModel(){record(root,"model","unexpected");throw Error("Forbidden model call")}}},

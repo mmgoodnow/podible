@@ -229,6 +229,9 @@ export function external(root:string, mode:string, connect?:(client:ReturnType<t
         record(root,"inspect-client",ref.nativeId);
         const {size}=inspectMetainfo(releases.get(ref.nativeId)!.meta);
         const row=JSON.parse(readFileSync(entry,"utf8"));
+        if(mode.startsWith("progress-") && ref.nativeId===mode.split("-")[1])
+          return {...row,state:"downloading",complete:false,bytesDone:Number(mode.split("-")[2]),
+            sizeBytes:size,downloadBytesPerSecond:1,message:null,observedAt:new Date().toISOString()};
         if(row.paused && !row.started) return {...row,state:"inactive",complete:false,bytesDone:0,
           sizeBytes:size,downloadBytesPerSecond:0,message:null,observedAt:new Date().toISOString()};
         if(row.optimistic) {

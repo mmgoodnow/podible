@@ -181,7 +181,19 @@ export function journal(db: Database, acquisitionId: string) {
     return typedAll(db, sql<Row>`SELECT event_id,turn,at,event,facts,metainfo,decision
       FROM lifecycle_engine_events WHERE acquisition_id=${acquisitionId} AND turn>${after} ORDER BY turn`);
   }
-  return {append,read};
+  // Only the projection of an interrupted publication may supply a fresh
+  // audience. Commit it alongside that exact decision for deterministic replay.
+  function publicationAudience(commit:Commit,demands:Facts["demands"]) {
+    const projection=active.get(commit);
+    if (!db.inTransaction || projection?.db!==db || projection.bytes!==JSON.stringify(commit.decision) ||
+        !typedRun(db,sql`UPDATE lifecycle_engine_events
+      SET facts=json_patch(coalesce(facts,'{}'),${JSON.stringify({demands})})
+      WHERE acquisition_id=${acquisitionId} AND event_id=${commit.id}
+        AND decision IS NOT NULL AND event->>'$.receipt.result.kind'='publication'
+        AND event->>'$.receipt.result.value.result.kind'='ready'`).changes)
+      throw Error("Stale publication audience");
+  }
+  return {append,read,publicationAudience};
 }
 
 export function forgetJournals(db:Database,attempts:readonly string[]) {

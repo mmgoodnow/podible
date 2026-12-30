@@ -119,7 +119,8 @@ test("A6.2 verify production startup paths against the enforced import graph", (
       ["server", "server.ts", ["src/http.ts", "src/runtime/rpc/dispatch.ts", "src/runtime/rpc/auth.ts", "src/application/auth.ts"]],
       ["worker", "src/runtime/worker-entry.ts", ["src/runtime/worker-bootstrap.ts", "src/worker/operation-dispatcher.ts",
         "src/worker/operation-admission.ts", "src/worker/bindings/library.ts", "src/worker/metadata-hydration.ts",
-        "src/worker/acquisition.ts", "src/worker/book-input.ts", "src/worker/video-input.ts", "src/worker/ordered-input.ts"]],
+        "src/worker/bindings/lifecycle.ts", "src/worker/lifecycle/driver.ts", "src/worker/lifecycle/host.ts",
+        "src/runtime/persistence/engine-library.ts", "src/runtime/persistence/engine-ordered-output.ts"]],
     ] as const) {
       const seen = trace[role];
       const paths = reachable(graph.runtime, [entry]);

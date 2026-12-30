@@ -3,7 +3,6 @@ import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { sourceOrigin, SourceStore } from "./contributions";
 import { ReleaseStore } from "./releases";
 import type { Database } from "bun:sqlite";
-import { decisionEvents, decisionOwner } from "./schema";
 
 import type { Authority, Reservation } from "@podible/engine/demand";
 export type { Authority };
@@ -13,8 +12,7 @@ export const attemptScope = (id:string) => "attempt:" + id;
 
 type Decision = {
   feed?: {entries:number[];kind:string;target:number};
-  releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
-  hash?: string; action?: "next" | "stop"; position?: number; baseline?: string; jobId?: number;
+  releaseId: string; reason?: string; action?: "next" | "stop"; jobId?: number;
 };
 
 // Evidence discovered after the handoff is not part of the reservation.
@@ -150,23 +148,6 @@ export class AttemptStore {
       .columns(["item_id", "event", "reference", "occurred_at"])
       .expression(items === null ? members : members.where(sql<boolean>`m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)}))`)));
     if (!result.changes || (items && result.changes!==items.length)) throw new Error("Decision requires a reserved item in an open acquisition");
-  }
-
-  decisions(id: string, itemId: string | null = null) {
-    // A batch choice must be identical for every reserved item. When a
-    // caller supplies an item, it has an independent ranking and budget.
-    const rows = typedAll(this.db, sql<{event:string;reference:string;members:number;expected:number}>`
-      WITH members AS (
-        SELECT item_id FROM lifecycle_acquisition_items
-        WHERE acquisition_id=${id} AND reserved=1 AND (${itemId} IS NULL OR item_id=${itemId})
-      )
-      SELECT e.event,e.reference,count(DISTINCT m.item_id) AS members,(SELECT count(*) FROM members) AS expected
-      FROM members m
-      JOIN lifecycle_events e ON e.item_id=m.item_id
-      WHERE ${sql.raw(decisionEvents)} AND (${sql.raw(decisionOwner)})=${id}
-      GROUP BY e.event,e.reference ORDER BY max(e.sequence)`);
-    if (rows.some(row => row.members !== row.expected)) throw new Error("Mismatched selection checkpoint");
-    return rows.map(({event,reference}) => ({event,reference}));
   }
 
   // Claims belong to the reserved items, not to every item in the same

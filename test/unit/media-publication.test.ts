@@ -1,4 +1,3 @@
-import { initializeManagedContent } from "../../src/media/library-view";
 import { test, expect, spyOn } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { Database } from "bun:sqlite";
@@ -6,7 +5,6 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { activateVerified, PublicationDemandChanged, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
-import { publishProjection, publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
 test("file mappings and claims commit or roll back as one change", () => {
@@ -383,16 +381,14 @@ test.each(["view","receipts"])("%s pins submitted evidence but fences the commit
     async retract() { throw Error("unexpected retraction"); },
     cancel() { throw Error("unexpected cancellation"); },
   } : undefined;
-  const commit = await publishProjection<number,void,()=>void>({
+  const commit = await prepareActivation<void,number>({
     batch:{scope:["one"],inventory:{seal,read:()=>seal}},
-    transaction:commit => commit,
-    current:()=>["one"],
-    evidence:()=>({value:++read,bindings:[{itemId:"one",identity:"path"}]}),
-    receipts,
-    async submit(value) { effects.push("submit:"+value); },
+    demand:{current:()=>["one"]},
+    bindings:()=>({value:++read,bindings:[{itemId:"one",identity:"path"}]}),
+    publisher:{receipts,async submit(_,value) { effects.push("submit:"+value); }},
     async scan(value) { effects.push("scan:"+value); },
     async verify(value) { effects.push("verify:"+value); return receipts ? ["one"] : true; },
-    failure:"not verified",
+    unverified(){ throw Error("not verified"); },
     promote() { effects.push("promote"); },
   });
   expect(read).toBeGreaterThan(1);
@@ -403,16 +399,18 @@ test.each(["view","receipts"])("%s pins submitted evidence but fences the commit
 
 test("narrowing a staged grant cannot hide an incomplete inventory",async()=>{
   const effects:string[] = [];
-  await expect(publishProjection({
-    batch:{scope:["kept"]},current:()=>["kept"],transaction:commit=>commit(),
-    receipts:{
-      scope:["kept","withdrawn"],submitted:async()=>["kept"],
-      async retract(){ effects.push("retract"); },cancel(){ effects.push("cancel"); },
+  await expect(prepareActivation({
+    batch:{scope:["kept"]},demand:{current:()=>["kept"]},
+    publisher:{
+      receipts:{
+        scope:["kept","withdrawn"],submitted:async()=>["kept"],
+        async retract(){ effects.push("retract"); },cancel(){ effects.push("cancel"); },
+      },
+      async submit(){ effects.push("submit"); },
     },
-    evidence:()=>({bindings:[{itemId:"kept",identity:"first"}],value:"partial"}),
-    async submit(){ effects.push("submit"); },
+    bindings:()=>({bindings:[{itemId:"kept",identity:"first"}],value:"partial"}),
     async verify(){ effects.push("verify"); return ["kept"]; },
-    promote(){ effects.push("promote"); },failure:"not verified",
+    promote(){ effects.push("promote"); },unverified(){ throw Error("not verified"); },
   })).rejects.toThrow("Incomplete staged publication inventory");
   expect(effects).toEqual([]);
 });
@@ -442,46 +440,4 @@ test("losing ownership while verifying prevents selection", async () => {
     unverified() {},
   })).rejects.toThrow("withdrawn");
   expect(promoted).toBe(false);
-});
-
-for (const media of ["movie", "tv"] as const) test(media + " pending verification keeps the old copy and skips cleanup", async () => {
-  const calls: string[] = [];
-  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"plex-view-")));
-  try {
-    const contentRoot = path.join(dir,"files"), viewRoot = path.join(dir,"view");
-    await initializeManagedContent(contentRoot);
-    const files = ["old","new"].map((name,i)=>({
-      relativePath:name,contentPath:path.join(contentRoot,name),sizeBytes:3,versionId:i+1,itemIds:["item"],
-    }));
-    for (const file of files) await fs.writeFile(file.contentPath,file.relativePath);
-    let selected = 1;
-    const attempt = (verified: boolean) => publishToPlex({
-      media,roots:{contentRoot,viewRoot,serverViewRoot:viewRoot},targetId:1,versionId:2,
-      repo:{
-        transaction:commit=>commit(),
-        publications:()=>[{target_id:1,version_id:2,expected_revision:7}],
-        clearPublication(){ calls.push("clear"); },
-      },
-      stage(){ calls.push("stage"); },
-      entries:()=>files.filter(file=>file.versionId>=selected),
-      onReconcile:()=>calls.push("view"),
-      evidence:()=>({value:"new",paths:["new"],bindings:[{itemId:"item",identity:"new"}]}),
-      async requestScan(name){ calls.push("scan:"+name); },
-      async verify(name){
-        expect(await fs.readFile(path.join(viewRoot,name),"utf8")).toBe("new");
-        calls.push("check:"+name);
-        return verified;
-      },
-      pendingIsExpected:true,failure:"pending",
-      promote(revision){ selected=2; calls.push("select:"+revision); },
-      complete(){ calls.push("ready"); },
-    });
-    expect(await attempt(false)).toBe(false);
-    expect(calls.splice(0)).toEqual(["stage","view","scan:new","check:new"]);
-    expect(await fs.readFile(path.join(viewRoot,"old"),"utf8")).toBe("old");
-    expect(await attempt(true)).toBe(true);
-    expect(calls).toEqual(["stage","view","scan:new","check:new","select:7","clear","ready","view"]);
-    await expect(fs.lstat(path.join(viewRoot,"old"))).rejects.toMatchObject({code:"ENOENT"});
-    expect(await fs.readFile(files[0]!.contentPath,"utf8")).toBe("old");
-  } finally { await fs.rm(dir,{recursive:true,force:true}); }
 });

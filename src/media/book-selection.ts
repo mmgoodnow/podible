@@ -1,13 +1,22 @@
-import type { RankingStore } from "@podible/lifecycle/rankings";
+import { fingerprint, type RankingStore } from "@podible/lifecycle/rankings";
 import type { LibraryStore } from "../db/library-store";
 import type { BookCatalog } from "../library/book-catalog";
 import type { BookAssets } from "../library/book-assets";
 import { z } from "zod";
-import { bookCandidate } from "./book-ranking";
-import { fingerprint } from "./ranking";
 import { bookFormats } from "@podible/application/formats";
 
 export const queuedSelection = z.object({acquisitionId:z.string().min(1),idempotent:z.boolean(),parts:z.int().positive()});
+
+const part = z.object({
+  mediaType: z.enum(["audio","ebook"]), title: z.string(), provider: z.string(),
+  url: z.string(), guid: z.string().nullable(), infoHash: z.string().nullable(),
+  sizeBytes: z.number().nullable(), seeders: z.number().nullable(), leechers: z.number().nullable(),
+  raw: z.record(z.string(), z.json()),
+});
+const bookCandidate = z.object({
+  manifestation:z.object({label:z.string().nullable(),editionNote:z.string().nullable(),language:z.string().nullable()}),
+  parts:z.array(part).min(1), matchingCopies:z.array(z.array(part)).optional(),
+});
 
 const selected = z.strictObject({
   acquisitionId:z.literal("manual-book"),

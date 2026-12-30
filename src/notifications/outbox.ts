@@ -74,7 +74,7 @@ export class NotificationOutbox {
     this.enqueue(identity,owner,notices,now,destination);
   }
 
-  enqueue(identity: string, ownerMessage: Message, notices: EmailNotice[], now: string, destination = "Plex") {
+  enqueue(identity: string, ownerMessage: Message | null, notices: EmailNotice[], now: string, destination = "Plex") {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const eventId = hash(identity), eventKey = prefix + "event:" + eventId;
       const settings = this.settings();
@@ -96,7 +96,7 @@ export class NotificationOutbox {
         } });
       }
       const owner = pushoverTarget(settings);
-      if (owner) jobs.push({ id: hash(["pushover", eventId]), job: {
+      if (owner && ownerMessage) jobs.push({ id: hash(["pushover", eventId]), job: {
         ...initial, channel: "pushover", binding: owner.binding, message: ownerMessage,
       } });
       if (jobs.length) typedRun(this.db, sql`INSERT INTO app_state(key,value_json,updated_at)

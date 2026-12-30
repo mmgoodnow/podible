@@ -1,3 +1,4 @@
+import { addressFor, configureDelivery, drainDeliveries, pendingDeliveries } from "../fixtures/notifications";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { mkdir, readFile, copyFile, writeFile } from "node:fs/promises";
@@ -143,6 +144,7 @@ test("The incumbent remains readable until the replacement has an exact Plex pro
   settings.torznab=[{name:"Fixture",baseUrl:"https://tracker.invalid/api"}];
   settings.movies.tmdbAccessToken="fixture";
   repo.settings.updateSettings(settings);
+  configureDelivery(repo,[f.user]);
   await prepare(root);
   const token=rpcToken(repo,f.user.id);
   const serve=createPodibleFetchHandler(db,Date.now(),null,{movieServices:createFixtureMovieServices(settings.movies.managedRoot).services});
@@ -159,6 +161,14 @@ test("The incumbent remains readable until the replacement has an exact Plex pro
   const widths=async()=> (await rpc("movies.get",movie)).availableCopies.map((copy:{width:number})=>copy.width);
   await worker(root,"baseline");
   expect(await widths()).toEqual([1280]);
+  // Direct email is deduplicated by request, the owner's push by acquisition.
+  // Drain both, then prove the upgrade creates neither another delivery nor a new event.
+  const {emails,pushes}=await drainDeliveries(repo,2);
+  expect(emails.map(email=>email.to)).toEqual([[addressFor(f.user)]]);
+  expect(pushes).toHaveLength(1);
+  const events=()=>query(db,"SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:event:%' ORDER BY key");
+  const baseline=events();
+  expect(baseline).toHaveLength(2);
   const old=calls(root).find(row=>row.kind==="plex")!.subject;
   const oldLink=join(settings.movies.managedRoot,"views/plex/movies",old.slice(settings.movies.plexViewPath.length));
   await rpc("requests.checkUpgrade",{requestId:request.id});
@@ -172,7 +182,8 @@ test("The incumbent remains readable until the replacement has an exact Plex pro
   expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(2);
   expect(await widths()).toEqual([1280]);
   expect((await readFile(oldLink)).equals(await readFile(join(root,"small.mkv")))).toBe(true);
-  expect(query(db,"SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:event:%'")).toHaveLength(1);
+  expect(pendingDeliveries(db)).toEqual([]);
+  expect(events()).toEqual(baseline);
   await Bun.sleep(5100);
   const verification=await stoppedCopy(db,root,"verification-stop");
   expect(verification.some(row=>row.kind==="step" && row.subject.startsWith(upgrade+":"))).toBe(true);
@@ -182,7 +193,8 @@ test("The incumbent remains readable until the replacement has an exact Plex pro
   expect(await widths()).toEqual([1920]);
   expect(acquisitions(db).find(a=>a.id===upgrade)?.status).toBe("finished");
   expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(2);
-  expect(query(db,"SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:event:%'")).toHaveLength(1);
+  expect(pendingDeliveries(db)).toEqual([]);
+  expect(events()).toEqual(baseline);
   expect(offline).not.toHaveBeenCalled();
   await capture(db,root,"upgrade",{request:request.id,halted,verification,oldLink,widths:await widths()});
 },30000);

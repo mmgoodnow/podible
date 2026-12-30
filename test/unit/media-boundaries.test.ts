@@ -46,7 +46,8 @@ test("engine decisions do not import format workflows or application storage", a
     "transfer-controls", "storage-paths", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
-    ...["step", "apply", "offer", "receipts", "parts", "observation", "choices", "item", "feed", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
+    ...Array.from(new Bun.Glob("**/*.ts").scanSync(path.join(src, "../packages/engine")),
+      file => "../packages/engine/" + file),
   ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
@@ -66,26 +67,25 @@ test("only inventory writes claims, the release store saves book releases and pu
     const tables = new Set(Array.from(source.matchAll(insert), match => match[1]!.toLowerCase()));
     if (tables.has("asset_file_keys") || tables.has("managed_content_file_keys") || tables.has("asset_files") || tables.has("managed_content_files")) claims.push(file);
     if (tables.has("book_offers") || tables.has("releases") || releaseUpdate.test(source)) releases.push(file);
-    if (/\.(?:stagePublication|selectVersion|promotePublication)\s*\(/.test(source)) promotions.push(file);
+    if (/\bactivateVideo\s*\(/.test(source)) promotions.push(file);
+    expect(source, file).not.toMatch(/\.(?:stagePublication|selectVersion|promotePublication)\s*\(|\b(?:publishToPlex|publishProjection|publishMovieVersion|publishTvVersion|recoverPublications)\b/);
   }
   expect(claims).toEqual(["media/file-inventory.ts"]);
   expect(releases).toEqual(["db/lifecycle/book-attempts.ts"]);
-  expect(promotions.sort()).toEqual(["movies/publication.ts", "tv/publication.ts"]);
-  for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
+  expect(promotions.sort()).toEqual(["runtime/persistence/engine-library.ts", "runtime/persistence/engine-video-output.ts"]);
   expect(await Bun.file(path.join(src,"library/quality-state.ts")).exists()).toBe(false);
   expect(await Bun.file(path.join(src,"library/audio-editions.ts")).text()).not.toMatch(/\b(?:activateSelection|activateVerified|promoteLocal)\s*\(/);
   const books = await Bun.file(path.join(src, "runtime/persistence/engine-library.ts")).text();
   expect(books).toContain("activateBook(");
-  for (const file of ["library/importer.ts", "library/scanner.ts", "media/publication.ts"])
+  for (const file of ["library/importer.ts", "library/scanner.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<[^\n]+>)?\(/);
-  expect(await Bun.file(path.join(src, "media/publication.ts")).text()).toContain("publishProjection");
   const driver = await Bun.file(path.join(src, "worker/lifecycle/driver.ts")).text();
   expect(driver).toContain("decide(state,input,work.project)");
   const gateway = await Bun.file(path.join(src, "../packages/lifecycle/engine-decision.ts")).text();
   expect(gateway).toMatch(/const decision=step\(state,input\);[\s\S]+commitEvent\(db,input,state,decision,next,grant,commit=>project\?\.\(decision,next,commit\)\)/);
   const host = await Bun.file(path.join(src, "worker/lifecycle/host.ts")).text();
-  const projection = host.match(/project\(decision,next\) \{([\s\S]*?)\n    \},/)?.[1];
-  for (const change of ["media.activate(", "media.register("]) {
+  const projection = host.match(/project\(decision,next,commit\) \{([\s\S]*?)\n    \},/)?.[1];
+  for (const change of ["media.activate(", "media.register(", "store.publicationAudience(commit,"]) {
     expect(projection).toContain(change);
     expect(host.split(change)).toHaveLength(2);
   }

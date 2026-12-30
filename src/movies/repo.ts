@@ -35,7 +35,6 @@ import { videoProfile, videoTerms } from "@podible/video/quality";
 import { RetentionRepo } from "../media/retention-repo";
 import { assertVersionContentAvailable } from "../media/version-content";
 import { canReplaceConfirmedNuke } from "../media/release-health";
-import { NotificationsRepo } from "../notifications/repo";
 
 export type MovieTarget = {
   policy_key: string;
@@ -301,7 +300,7 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     targetId: number,
     versionId: number,
     expectedRevision: number,
-    options: { plexVerified?: true; verified:readonly string[] },
+    options: { verified:readonly string[] },
   ): void {
     this.transaction(() => {
       assertPublicationLinks(this.db,"movie",targetId);
@@ -310,10 +309,9 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
       if (!target || this.versionMovieId(versionId) !== target.movie_id)
         throw new Error("Version belongs to another movie");
       if (target.active_version_id === versionId) return;
-      const first = promoteVideo(this.db,"movie",targetId,versionId,expectedRevision,
+      promoteVideo(this.db,"movie",targetId,versionId,expectedRevision,
         ["movie:"+targetId],options.verified,this.publicationQuality(target,versionId));
-      if (options.plexVerified && first.size)
-        new NotificationsRepo(this.db, this.beforeWrite).moviePublished(targetId, expectedRevision + 1);
+
     });
   }
   stagePublication(targetId: number, versionId: number, publisherId?: number): void {

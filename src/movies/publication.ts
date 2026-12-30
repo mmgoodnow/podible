@@ -1,11 +1,10 @@
 import { movieLink } from "@podible/movies/plex";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
-import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationRequest, type ViewRoots } from "../media/publication";
+import { contentFile, reconcileView, type ViewRoots } from "../media/publication";
 import type { PublishedViewEntry } from "../media/library-view";
 
 type MovieView = Pick<MovieRepo, "targets" | "publications" | "target" | "movie" | "version">;
-type MoviePublication = MovieView & Pick<MovieRepo, "stagePublication" | "selectVersion" | "clearPublication" | "event" | "transaction">;
 
 export interface MovieLibrary {
   scan(paths?: string[]): Promise<void>;
@@ -51,30 +50,4 @@ export function movieViewEntries(
 
 export function reconcileMovieView(repo:MovieView,roots:ViewRoots,active?:()=>void) {
   return reconcileView(roots,()=>movieViewEntries(repo,roots),active);
-}
-
-export function publishMovieVersion(input:PublicationRequest & {
-  library:MovieLibrary; publisherId?:number;
-} & ({repo:MoviePublication} | {repo:Omit<MoviePublication,"selectVersion">; recovery:NonNullable<PublicationRequest["recovery"]>})) {
-  const {repo,roots,library,targetId,versionId} = input;
-  return publishToPlex({
-    ...input,media:"movie",
-    stage:()=>repo.stagePublication(targetId,versionId,input.publisherId),
-    entries:()=>movieViewEntries(repo,roots),
-    evidence() {
-      const {movie,entries,files} = movieProjection(repo, roots, targetId, versionId);
-      const {projection,...proof} = plexEvidence(input,files,entries,(_,serverPath) => ({
-        value:serverPath,items:[{itemId:"movie:"+targetId,identity:String(movie.tmdbId)}],
-      }));
-      return {...proof,value:{movie,paths:projection}};
-    },
-    requestScan:({paths})=>library.scan(paths),
-    verify:({movie,paths})=>library.verify(movie,paths),
-    failure: "Plex has not verified the expected movie and content paths; previous version remains active",
-    promote(revision,verified) {
-      if (!("selectVersion" in repo)) throw Error("Recovery cannot select a movie version");
-      repo.selectVersion(targetId,versionId,revision,{plexVerified:true,verified});
-    },
-    complete:()=>repo.event(targetId,null,`published:${targetId}:${versionId}`,"available","Verified in Plex and ready to watch"),
-  });
 }

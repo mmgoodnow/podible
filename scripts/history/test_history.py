@@ -197,7 +197,7 @@ class ArchitectureTest(unittest.TestCase):
                 traced, traces = consolidation.trace_journeys(archived, out)
                 self.assertEqual(len(traces), 8)
                 self.assertTrue(all(state == "passed" for row in traced[:2] for state in row["states"].values()))
-                mutant = consolidation.execution_rows({}, journeys, traced, traces)
+                mutant = consolidation.execution_rows({}, journeys, traced, traces, archived=True)
                 dispatch = next(row for row in mutant if row["id"] == "CT01")
                 self.assertIs(dispatch["pass"], False)
                 self.assertIn("generators (synthetic album):", dispatch["detail"])
@@ -208,7 +208,7 @@ class ArchitectureTest(unittest.TestCase):
                 traced, traces = consolidation.trace_journeys(archived, out)
             self.assertEqual(len(traces), 8)
             self.assertTrue(all(state == "passed" for row in traced[:2] for state in row["states"].values()))
-            checks = {row["id"]: row for row in consolidation.execution_rows({}, [], traced, traces)}
+            checks = {row["id"]: row for row in consolidation.execution_rows({}, [], traced, traces, archived=True)}
             for i in range(1, 7):
                 row = checks[f"CT{i:02}"]
                 self.assertIs(row["pass"], True, row["detail"])
@@ -251,6 +251,26 @@ class ArchitectureTest(unittest.TestCase):
         admission["link"] = [dict(write, driven=False, guards=[None, 2, None])]
         with self.assertRaises(ValueError):
             consolidation.authority_paths(admission, "reserve")
+
+    def test_current_trace_requires_a_shared_reducer_inside_the_driver(self):
+        states = [{"states": dict.fromkeys(consolidation.ROUTES, "passed")}] * 2
+        traces = {(family, scenario): {
+            "drive": [{"path": ["dispatch"], "driven": True}],
+            "reduce": [{"path": ["driver", "step"], "driven": True}],
+        } for family in consolidation.ROUTES for scenario in ("saved", "late")}
+
+        def result():
+            rows = consolidation.execution_rows({}, [], states, traces)
+            return next(row for row in rows if row["id"] == "CT01")["pass"]
+
+        self.assertIs(result(), True)
+        recording = traces["synthetic album", "late"]
+        recording["reduce"][0]["driven"] = False
+        self.assertIs(result(), False)
+        recording["reduce"] = [{"path": ["driver", "alternate"], "driven": True}]
+        self.assertIs(result(), False)
+        recording.pop("reduce")
+        self.assertIs(result(), False)
 
     def test_unknown_execution_does_not_count_as_failure(self):
         checks = consolidation.execution_rows({}, [], [], {})

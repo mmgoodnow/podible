@@ -1,32 +1,27 @@
-import { forBookAdmission, forQueueBookSelection } from "../fixtures/inputs";
+import { forBookAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { join, resolve } from "node:path";
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { admitBookFormats } from "../../src/library/service";
 import { moviesRouter, movieRequestsRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
 import { itemsRouter } from "../../src/rpc/items-router";
-import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { queueBookSelection } from "../../src/media/book-selection";
-import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import type { DownloadLocation, TorrentSnapshot } from "../../src/media/torrent-client";
-import type { WorkerHost } from "../fixtures/native-worker";
 import { addEdition, fixture } from "../fixtures/pressure";
 import { fixture as wholeSeason } from "../fixtures/whole-season";
 import { bookProviders, bookTorrent } from "../fixtures/book-providers";
 import { bookClient, journeyClient } from "../fixtures/journeys";
-import { album, albumClients, itemIds, tracks, offer } from "../fixtures/album";
+import { acquiredRecording } from "./application-pressure";
+import { orderedAudio, recording, tone } from "../fixtures/ordered-journey";
+import { albumOffers } from "../fixtures/album-family/lifecycle";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { fixtureServices } from "../fixtures/tv-services";
-import { bookTorrentMetainfo } from "../mocks/book-torrent";
-import { startMockTorznab } from "../mocks/torznab";
-import { model } from "../fixtures/model";
-import { dispatchUntil as until, prepareUpgrade, type Family } from "./upgrade";
+import { worker } from "./lifecycle-probes";
+import { active as sources, dispatchUntil as until, prepareUpgrade, type Family } from "./upgrade";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
-type Ports = Partial<WorkerHost>;
 const families = ["book","movie","TV pack","synthetic album"] as const;
 
 function caller(f: Host, user: number, options: RpcOptions = {}) {
@@ -50,24 +45,6 @@ function season(f:Host) {
   const request = async (user: number) => (await caller(f, user, { providers: { tv: catalog } })
     .execute(routes.request, { tmdbId: 70, seasonNumbers: [1] })).request;
   return {keys,tv,request,routes,services:{tvServices:tv.services}};
-}
-
-function books(f:Host) {
-  const root = f.settings.libraryRoot = join(f.root,"books");
-  mkdirSync(root, { recursive:true });
-  const name = "Piranesi.pdf", bytes = Buffer.from("%PDF-1.4\nPiranesi");
-  const torrent = bookTorrentMetainfo(name,bytes);
-  const hash = infoHashFromTorrentBytes(torrent);
-  const indexer = startMockTorznab({results:[{title:"Piranesi Susanna Clarke English PDF",torrentId:"pdf",size:bytes.length,infoHash:hash}],torrents:{pdf:torrent}});
-  f.settings.torznab = [{name:"fixture",baseUrl:indexer.baseUrl,apiKey:"fixture"}];
-  f.settings.agents.apiKey = "fixture";
-  f.repo.settings.updateSettings(f.settings);
-  const bookId = f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id;
-  const client = bookClient(root,{[hash]:bytes});
-  const provider = model([{primaryQuery:"Piranesi Susanna Clarke",alternateQuery:null},
-    {selections:[{parts:[0]}],confidence:1,reason:"English PDF"},
-    {selectedIndices:[0],confidence:1,reason:"One PDF"}]).provider;
-  return {bookId,hash,bytes,services:{bookTorrentClient:client,modelProvider:provider},[Symbol.dispose]:indexer.stop};
 }
 
 function reservedOwner(f:Host,item:string) {
@@ -118,12 +95,11 @@ async function start(f:Host,family:Family) {
         join:request,withdraw:()=>caller(f, user).execute(routes.withdraw, {requestId:first.requestId})};
     }
     case "synthetic album": {
-      const disc = albumClients(f.root);
-      const services = {itemServices:disc.services};
-      const request = (id:number)=>caller(f, id, services).execute(itemsRouter.routes.request, album);
-      const first = await request(user);
-      return {acquisitionId:first.acquisitionId,services,items:itemIds,[Symbol.dispose]:noop,
-        join:request,withdraw:()=>caller(f, user, services).execute(itemsRouter.routes.withdraw, {requestId:first.requestId})};
+      const disc = recording(f);
+      const first = await disc.request();
+      const ports=disc.io.ports();
+      return {acquisitionId:first.acquisitionId,services:disc.services,items:disc.items,[Symbol.dispose]:()=>ports.mockRestore(),
+        join:disc.request,withdraw:()=>disc.rpc().execute(itemsRouter.routes.withdraw, {requestId:first.requestId})};
     }
   }
 }
@@ -221,98 +197,39 @@ for (const family of families) for (const shared of [true,false]) test(family + 
 
 for (const family of families) test(family+": recover an upgrade interrupted at durable job acknowledgement",async()=>{
   await using f = await fixture();
-  const {job,services,items,nativeId,root,replacement} = await prepareUpgrade(f,family,false);
-  const client = journeyClient(services);
-  const add = client.ensureAdded.bind(client);
-  const sends:string[] = [];
-  client.ensureAdded = async input=>{
-    const ref = await add(input);
-    sends.push(ref.nativeId);
-    return ref;
-  };
-  const run = f.repo.jobs.getJobExecution(job)!.run_id;
-  const visible = ()=>f.db.query<{item_id:string;version_id:string;path:string},[]>(`
-    SELECT p.item_id,p.version_id,f.path FROM lifecycle_publications p
-    JOIN lifecycle_version_files v USING(version_id,item_id)
-    JOIN lifecycle_files f ON f.id=v.file_id WHERE p.status='active' ORDER BY p.item_id`).all();
-  const old = visible();
-  expect(old.map(row=>row.item_id)).toEqual([...items].sort());
-  const contents = old.map(row=>readFileSync(resolve(root,row.path)));
-  // Abort only the selected operation's final transaction. The externally
-  // completed destination and the database survive; the temp trigger does not.
-  f.db.exec("CREATE TEMP TABLE interrupted_run(id TEXT PRIMARY KEY)");
-  f.db.run("INSERT INTO interrupted_run VALUES (?)",[run]);
-  f.db.exec(`CREATE TEMP TRIGGER lose_completion BEFORE UPDATE OF status ON operations
-    WHEN NEW.status='done' AND NEW.id IN (SELECT id FROM interrupted_run)
-    BEGIN SELECT RAISE(ABORT,'Lost upgrade completion'); END`);
-  const finish = ()=>until(f,services,()=>f.repo.jobs.getJobStatus(job)==="succeeded");
-  await expect(finish()).rejects.toThrow("Lost upgrade completion");
-  expect(sends).toEqual([nativeId]);
-  await f.reopen();
-  expect(f.repo.jobs.getJobExecution(job)!.run_id).toBe(run);
+  const {before,subjects,app,sends,verify,upgrade} = await prepareUpgrade(f,family);
+  await expect(worker(f.root,"lose-upgrade-completion")).rejects.toThrow("Lost upgrade completion");
+  expect(sends()).toHaveLength(1);
+  const run="acquisition:"+upgrade().id;
   expect(f.repo.operations.get(run)?.status).not.toBe("done");
-  const pending = visible();
-  expect(pending.map(row=>row.item_id)).toEqual([...items].sort());
-  const prior = new Set(old.map(row=>row.version_id));
-  const upgraded = pending.filter(row=>!prior.has(row.version_id));
-  expect([0,items.length]).toContain(upgraded.length);
-  for (const [i,row] of pending.entries()) {
-    const expected = upgraded.length ? replacement[items.indexOf(row.item_id)]! : contents[i]!;
-    expect(readFileSync(resolve(root,row.path)).equals(expected)).toBe(true);
-  }
-  await finish();
-  await f.reopen();
-  const after = visible();
-  expect(after.map(row=>row.item_id)).toEqual([...items].sort());
-  expect(new Set(after.map(row=>row.version_id)).size).toBe(1);
-  expect(prior.has(after[0]!.version_id)).toBe(false);
-  if (upgraded.length) expect(after).toEqual(upgraded);
-  for (const row of after) expect(readFileSync(resolve(root,row.path)).equals(replacement[items.indexOf(row.item_id)]!)).toBe(true);
-  expect(f.repo.operations.get(run)?.status).toBe("done");
-  expect(sends).toEqual([nativeId]);
-  expect(f.db.query("SELECT count(*) FROM lifecycle_versions").values()).toEqual([[prior.size+1]]);
-  expect(f.db.query("SELECT version_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
-  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-},15000);
-
-function multipartBook(f:Host) {
-  const root = f.settings.libraryRoot = join(f.root,"books");
-  mkdirSync(root, { recursive:true });
-  f.repo.settings.updateSettings(f.settings);
-  const bookId = f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id;
-  const contents:Record<string,Buffer> = {};
-  const parts = ["first","last"].map(guid=>{
-    const name = guid+".pdf";
-    const bytes = Buffer.from("%PDF-1.4\n"+guid);
-    const torrentBytes = bookTorrentMetainfo(name,bytes);
-    const infoHash = infoHashFromTorrentBytes(torrentBytes);
-    contents[infoHash] = bytes;
-    const source = {provider:"external",providerGuid:guid,url:"https://fixture.invalid/"+guid,infoHash};
-    f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
-    return {...source,guid,title:"Piranesi "+guid,mediaType:"ebook"};
-  });
-  const client = bookClient(root,contents);
-  const {acquisitionId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,parts,mediaType:"ebook"});
-  return {acquisitionId,services:{bookTorrentClient:client},items:["ebook:"+bookId],root,
-    hashes:parts.map(p=>p.infoHash),bytes:parts.map(p=>contents[p.infoHash]!)};
-}
-
-async function multipartAlbum(f:Host) {
-  const disc = albumClients(f.root);
-  const names = ["part-1","part-2"];
-  disc.services.discover = async ()=>[...names].reverse().map(offer);
-  disc.probes.inventory = files=>{
-    expect(files.map(file=>file.id).sort()).toEqual(names.map(name=>disc.disc(name).id).sort());
-  };
-  const services = {itemServices:disc.services};
-  const {acquisitionId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
-  return {acquisitionId:acquisitionId!,services,items:tracks.map(track=>track.id),root:f.root,
-    hashes:names.map(name=>offer(name).transfer.nativeId),bytes:names.map(name=>Buffer.alloc(4096,name))};
-}
+  const pending=sources(f);
+  expect(pending.map(row=>row.item_id)).toEqual(before.map(row=>row.item_id));
+  const changed=pending.filter((row,i)=>row.version_id!==before[i]!.version_id);
+  expect([0,subjects.length]).toContain(changed.length);
+  f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+  await app.run();
+  verify();
+  if (changed.length) expect(sources(f)).toEqual(pending);
+},30000);
 
 for (const family of ["book","synthetic album"]) test(family+": reconcile the second part and wait for the first before publishing",async()=>{
   await using f = await fixture();
-  const {services,acquisitionId,hashes,items,root,bytes} = family==="book" ? multipartBook(f) : await multipartAlbum(f);
+  const bytes = [tone(1),tone(2)];
+  const parts = albumOffers.map((album,i)=>{
+    const name = "Piranesi Susanna Clarke GraphicAudio Part "+(i+1)+" of 2";
+    const offer = family==="book" ? {title:name+" M4B",path:name+".m4b"} : album;
+    return bookTorrent(offer.title,offer.path,bytes[i]!);
+  });
+  const hashes = parts.map(p=>p.infoHash);
+  const audio = orderedAudio(f,()=>[...parts].reverse());
+  const {root,contents} = audio;
+  using ports = audio.io.ports();
+  hashes.forEach((hash,i)=>contents[hash]=bytes[i]!);
+  const bookId = family==="book" ? f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id : undefined;
+  const items = bookId ? ["audio:"+bookId] : audio.items;
+  const services = bookId ? {bookTorrentClient:audio.client} : audio.services;
+  const acquisitionId = bookId ? admitBookFormats(forBookAdmission(f.repo),bookId,["audio"]).acquisitionId! :
+    (await audio.request()).acquisitionId!;
   const client = journeyClient(services);
   const add = client.ensureAdded.bind(client), inspect = client.inspect.bind(client);
   const sends:string[] = [];
@@ -330,29 +247,27 @@ for (const family of ["book","synthetic album"]) test(family+": reconcile the se
       return {...row,state:"downloading",complete:false,bytesDone:1};
     return row;
   }
-  client.inspect = async (ref,files)=>progress(await inspect(ref,files));
-  const groupClient = (services as Ports).itemServices?.client;
-  if (groupClient?.inspectGroup) {
-    const batch = groupClient.inspectGroup.bind(groupClient);
-    groupClient.inspectGroup = async refs=>(await batch(refs)).map(row=>row && progress(row));
-  }
-  const reservations = ()=>hashes.map(infoHash=>f.repo.registrations.state({clientId:client.id,infoHash}).users.length);
+  // The mock mutates its snapshot on resume. A daemon reply is a point-in-time observation.
+  client.inspect = async (ref,files)=>progress({...await inspect(ref,files)});
+  const pending = () => f.db.query(`WITH latest AS (
+    SELECT decision->'$.effects[0].action' AS action FROM lifecycle_engine_events
+    WHERE acquisition_id=? ORDER BY turn DESC LIMIT 1)
+    SELECT action->>'$.expected.revision' FROM latest WHERE action->>'$.kind' IN ('add','reconcile')`).values(acquisitionId);
+  const registered=()=>f.db.query("SELECT native_id FROM lifecycle_transfers ORDER BY id").values().flat();
   await expect(until(f,services,()=>false)).rejects.toThrow("Lost second part");
   expect(sends).toEqual(hashes);
-  expect(reservations()).toEqual([0,1]);
+  expect(pending()).toEqual([[hashes[1]]]);
+  expect(registered()).toEqual([hashes[0]]);
   const run = "acquisition:"+acquisitionId;
   await f.reopen();
-  expect(reservations()).toEqual([0,1]);
+  expect(pending()).toEqual([[hashes[1]]]);
+  expect(registered()).toEqual([hashes[0]]);
   await until(f,services,()=>secondReady && f.repo.operations.get(run)?.status==="waiting");
-  expect(reservations()).toEqual([0,0]);
+  expect(pending()).toEqual([]);
+  expect(registered().sort()).toEqual([...hashes].sort());
   expect(active(f)).toEqual([]);
-  if (family==="book") {
-    const inspected = f.db.query(`SELECT DISTINCT t.native_id FROM lifecycle_engine_events e,
-      json_each(e.decision,'$.changes') c JOIN lifecycle_transfers t ON t.id=c.value->>'$.inspection.transfer'
-      WHERE e.acquisition_id=? AND c.value->>'$.kind'='record-inspection'`).values(acquisitionId);
-    expect(inspected).toEqual([[hashes[1]]]);
-    expect(f.repo.assets.editions(Number(items[0]!.split(":")[1])).ebook).toBeFalsy();
-  } else expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toEqual([]);
+  expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toEqual([]);
+  if (bookId) expect(f.repo.assets.editions(bookId).audio).toBeFalsy();
   await f.reopen();
   holdFirst = false;
   await until(f,services,()=>f.repo.operations.get(run)?.status==="done");
@@ -361,15 +276,12 @@ for (const family of ["book","synthetic album"]) test(family+": reconcile the se
   expect(sends).toEqual(hashes);
   expect(active(f)).toEqual([...items].sort());
   expect(f.db.query("SELECT count(DISTINCT version_id) FROM lifecycle_publications WHERE status='active'").values()).toEqual([[1]]);
-  expect(f.db.query(`SELECT c.owner_acquisition_id,p.position,p.writer_acquisition_id FROM lifecycle_choices c
-    JOIN lifecycle_choice_parts p ON p.choice_id=c.id WHERE c.version_id IN
-    (SELECT version_id FROM lifecycle_publications WHERE status='active') ORDER BY p.position`).values())
-    .toEqual(hashes.map((_,i)=>[acquisitionId,i,acquisitionId]));
   const origins = f.db.query<{item_id:string;native_id:string;path:string},[]>(`SELECT s.item_id,t.native_id,f.path
     FROM lifecycle_file_sources s JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
     JOIN lifecycle_files f ON f.id=s.file_id JOIN lifecycle_transfers t ON t.id=o.transfer_id
     JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.version_id=s.version_id AND p.status='active'
-    ORDER BY o.part`).all();
+    JOIN lifecycle_version_files v ON v.version_id=s.version_id AND v.item_id=s.item_id AND v.file_id=s.file_id
+    ORDER BY v.sequence`).all();
   expect(origins.map(row=>row.native_id)).toEqual(hashes);
   expect(origins.map(row=>row.item_id)).toEqual(hashes.map((_,i)=>items[i]??items[0]));
   expect(origins.map(row=>readFileSync(resolve(root,row.path)))).toEqual(bytes.map(b=>Buffer.from(b)));
@@ -406,94 +318,42 @@ test("TV pack"+partial,async()=>{
 
 test("synthetic album"+partial,async()=>{
   await using f = await fixture();
-  const disc = albumClients(f.root);
-  const services = {itemServices:disc.services};
-  disc.state.missingEncore = true;
-  const {acquisitionId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
-  await expect(until(f,services,()=>false)).rejects.toThrow("Publication not verified");
+  const last=albumOffers[1]!;
+  const bytes=tone(2);
+  const offer=bookTorrent(last.title,last.path,bytes);
+  const disc=orderedAudio(f,()=>[offer]);
+  disc.contents[offer.infoHash]=bytes;
+  using ports=disc.io.ports();
+  const {acquisitionId}=await disc.request();
+  await until(f,disc.services,()=>f.repo.operations.get("acquisition:"+acquisitionId)?.status==="waiting");
   await f.reopen();
   expect(active(f)).toEqual([]);
-  const submitted = [...disc.published.keys()];
-  expect(submitted).toHaveLength(1);
-  for (const item of itemIds) expect(owners(f,item)).toEqual([f.user.id]);
-  disc.state.missingEncore = false;
-  await until(f,services,()=>f.repo.operations.get("acquisition:"+acquisitionId)?.status==="done");
-  expect(active(f)).toEqual(itemIds);
-  expect([...disc.published.keys()]).toEqual(submitted);
-  expect(disc.registrations).toEqual(["original"]);
+  expect(owners(f,disc.items[0]!)).toEqual([f.user.id]);
+  expect(disc.io.searches).toBeGreaterThan(0);
+  expect(f.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
 });
 
 test("book"+partial,async()=>{
   await using f = await fixture();
-  using book = books(f);
-  const {bookId,services} = book;
+  const root=f.settings.libraryRoot=join(f.root,"books");
+  f.repo.settings.updateSettings(f.settings);
+  const bytes=Buffer.from("%PDF-1.4\nPiranesi");
+  const source=bookTorrent("Piranesi Susanna Clarke English PDF","Piranesi.pdf",bytes);
+  const bookId=f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke",addedByUserId:f.user.id}).id;
+  const client=bookClient(root,{[source.infoHash]:bytes});
+  const io=bookProviders(client,()=>[source]);
+  using ports=io.ports();
   const acquisitions = admitBookFormats(forBookAdmission(f.repo),bookId,["ebook","audio"]).acquisitionIds;
   expect(new Set(acquisitions).size).toBe(2);
-  await until(f,services,()=>!!f.repo.assets.editions(bookId).ebook);
+  const audio="acquisition:"+reservedOwner(f,"audio:"+bookId);
+  await until(f,{bookTorrentClient:client},()=>!!f.repo.assets.editions(bookId).ebook && f.repo.operations.get(audio)?.status==="waiting");
+  const original=f.repo.assets.editions(bookId).ebook!.manifestation.id;
   await f.reopen();
-  const original = f.repo.assets.editions(bookId).ebook!.manifestation.id;
-  const empty = startMockTorznab({results:[],torrents:{}});
-  try {
-    f.settings.torznab = [{name:"empty",baseUrl:empty.baseUrl,apiKey:"fixture"}];
-    f.repo.settings.updateSettings(f.settings);
-    const provider = model([{primaryQuery:"Piranesi audio",alternateQuery:null}]).provider;
-    await until(f,{...services,modelProvider:provider},()=>empty.searches.length>0);
-    await f.reopen();
-    expect(active(f)).toEqual(["ebook:"+bookId]);
-    expect(owners(f,"audio:"+bookId)).toEqual([f.user.id]);
-    expect(f.repo.assets.editions(bookId).ebook!.manifestation.id).toBe(original);
-    expect(f.db.query("SELECT native_id FROM lifecycle_transfers").values()).toEqual([[book.hash]]);
-  } finally { empty.stop(); }
+  expect(active(f)).toEqual(["ebook:"+bookId]);
+  expect(owners(f,"audio:"+bookId)).toEqual([f.user.id]);
+  expect(f.repo.assets.editions(bookId).ebook!.manifestation.id).toBe(original);
+  expect(f.db.query("SELECT native_id FROM lifecycle_transfers").values()).toEqual([[source.infoHash]]);
 });
-
-async function acquiredDisc(f:Host) {
-  const disc = albumClients(f.root);
-  const services = {itemServices:disc.services,retentionAdapters:f.adapters};
-  const request = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
-  await until(f,services,()=>f.repo.operations.get("acquisition:"+request.acquisitionId)?.status==="done");
-  const canonical = disc.disc("original").path;
-  const {nativeId,clientId} = offer("original").transfer;
-  const ref = {nativeId,clientId};
-  const [member] = await disc.services.client.files(ref);
-  const seed = member!.path;
-  const bytes = readFileSync(canonical);
-  expect(bytes).toEqual(Buffer.alloc(4096,"original"));
-  expect(active(f)).toEqual(itemIds);
-  expect(disc.published.size).toBe(1);
-  const version = [...disc.published.keys()][0]!;
-  for (const id of itemIds) {
-    expect(owners(f,id)).toEqual([f.user.id]);
-    const track = disc.published.get(version)!.find(row=>row.itemId===id)!;
-    expect(track.files).toHaveLength(1);
-    expect(readFileSync(track.files[0]!.path)).toEqual(bytes);
-    f.repo.itemJobs.store.accessed(id,version);
-    expect(f.repo.itemJobs.store.usage(id,version).days).toBe(1);
-  }
-  expect(lstatSync(seed).isSymbolicLink()).toBe(true);
-  expect(statSync(seed).ino).toBe(statSync(canonical).ino);
-
-  // A daemon view pointing back at the object is not an independent seed.
-  const now = Date.now()+91*86400000;
-  f.adapters.now = ()=>now;
-  const protectedJob = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
-  await until(f,services,()=>f.repo.jobs.getJobStatus(protectedJob.id)==="succeeded");
-  expect(f.db.query("SELECT id FROM lifecycle_evictions").values()).toEqual([]);
-  expect(active(f)).toEqual(itemIds);
-  expect(readFileSync(seed)).toEqual(bytes);
-  expect(disc.published.size).toBe(1);
-
-  // Model a client retaining an independent copy at its original location.
-  // Never write through the symlink or grant permission in the database.
-  copyFileSync(canonical,seed+".independent");
-  renameSync(seed+".independent",seed);
-  expect(lstatSync(seed).isFile()).toBe(true);
-  expect(statSync(seed).ino).not.toBe(statSync(canonical).ino);
-  expect(readFileSync(seed)).toEqual(bytes);
-  expect(await disc.services.client.inspect(ref)).toMatchObject({ref,complete:true});
-  disc.observations.length = 0;
-  disc.rpc.reads.length = 0;
-  return {disc,canonical,seed,ref,version};
-}
 
 // Start from owned holdings, not an artificial removal plan. The real collector
 // must audit the disk and any external seed before it can reserve the files.
@@ -503,14 +363,14 @@ for (const family of families) test(family+": reconcile interrupted disk cleanup
   if (tv) tv.adapters.observeDisk = f.adapters.observeDisk;
   const book = family==="book" ? await addEdition(f) : undefined;
   const movie = family==="movie" ? await f.add(42) : undefined;
-  const acquired = family==="synthetic album" ? await acquiredDisc(f) : undefined;
-  const files = tv?.files ?? (movie ? [movie] : acquired ? [acquired] : [{canonical:book!.file,seed:null}]);
+  const acquired = family==="synthetic album" ? await acquiredRecording(f,true) : undefined;
+  const files = tv?.files ?? (movie ? [movie] : acquired ? [{canonical:acquired.canonical.path,seed:acquired.seed}] : [{canonical:book!.file,seed:null}]);
   const seeds = files.flatMap(file=>file.seed ? [{path:file.seed,bytes:readFileSync(file.seed)}] : []);
   const claims = ()=>f.db.query("SELECT id,user_id,item_id FROM lifecycle_demands WHERE withdrawn_at IS NULL ORDER BY id,item_id").values();
   const before = claims();
   expect(before.length).toBeGreaterThan(0);
   const journal = ()=>f.db.query<{id:string;result_json:string|null},[]>("SELECT id,result_json FROM lifecycle_evictions").all();
-  const services = {retentionAdapters:f.adapters,tvRetentionAdapters:tv?.adapters,itemServices:acquired?.disc.services};
+  const services = {retentionAdapters:f.adapters,tvRetentionAdapters:tv?.adapters,lifecycleReaders:acquired?.services.lifecycleReaders};
   const job = f.repo.jobs.schedule({type:"retention_cleanup",maxAttempts:1});
   const interrupted = (step:string)=>{ if (step==="file-unlinked") throw Error("Interrupted cleanup"); };
   f.adapters.afterCheckpoint = interrupted;
@@ -536,14 +396,11 @@ for (const family of families) test(family+": reconcile interrupted disk cleanup
   for (const file of files) expect(await Bun.file(file.canonical).exists()).toBe(false);
   for (const seed of seeds) expect(readFileSync(seed.path)).toEqual(seed.bytes);
   if (acquired) {
-    const {disc,ref,version} = acquired;
-    expect(disc.observations.includes("original") || disc.rpc.reads.includes(ref.nativeId)).toBe(true);
-    for (const id of itemIds) expect(f.repo.itemJobs.store.usage(id,version).days).toBe(1);
-    expect(disc.published.size).toBe(0);
-    expect(disc.registrations).toEqual(["original"]);
-    expect(disc.removals).toEqual([]);
-    expect(disc.rpc.sends).toEqual([]);
-    expect(await disc.services.client.inspect(ref)).toMatchObject({ref,complete:true});
+    const {client,ref,version,items} = acquired;
+    for (const id of items) expect(f.repo.itemJobs.store.usage(id,version).days).toBe(1);
+    expect(client.adds).toEqual([ref.nativeId]);
+    expect(client.controls).toEqual([]);
+    expect(await client.inspect(ref)).toMatchObject({ref,complete:true});
     expect(f.db.query("SELECT client_id,native_id FROM lifecycle_transfers").values()).toEqual([[ref.clientId,ref.nativeId]]);
   } else if (family!=="book") {
     expect(seeds).toHaveLength(files.length);

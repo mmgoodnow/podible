@@ -401,23 +401,15 @@ interface PublicationFunctions {
   reconcileMovieView(repo: MovieRepo, roots: MovieViewRoots, assertActive?: () => void): Promise<{
     linked: number; removed: number; unchanged: number;
   }>;
-  publishMovieVersion(input: {
-    repo: MovieRepo;
-    roots: MovieViewRoots;
-    library: MovieLibrary;
-    targetId: TargetId;
-    versionId: VersionId;
-    assertActive?: () => void;
-    afterPromotion?: () => void | Promise<void>; // Failure-window test seam
-  }): Promise<void>;
+  publishVideo: typeof import("../src/runtime/persistence/engine-video-output").publishVideo;
+  activateVideo: typeof import("../src/runtime/persistence/engine-video-output").activateVideo;
 }
 ```
 
-Adoption makes independent readonly bytes, not writable hardlinks to seeding
-files. Reconciliation creates relative symlinks and removes obsolete owned
-presentation links, not their target content. Publication keeps old and pending
-views until Plex verifies identity and exact paths; only then does it promote
-the version and retire the old presentation link.
+The worker creates a private link and keeps the previous view playable while Plex
+verifies the exact identity and path. The engine authorizes activation once all
+required receipts are ready. Reconciliation removes superseded presentation
+links and preserves their managed content.
 
 ## 8. Persistence and Durable Execution (Implemented)
 

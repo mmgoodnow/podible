@@ -10,7 +10,7 @@ import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { initializeManagedContent } from "../../src/media/library-view";
-import { publishMovieVersion } from "../../src/movies/publication";
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { testStores } from "../fixtures/stores";
 import { AcquisitionEvents, acquisitionEventsPath } from "../../src/runtime/acquisition-events";
@@ -61,7 +61,8 @@ try {
   await watcher.getByText(/Subscribed to email alerts/).waitFor();
   await connected;
 
-  await publishMovieVersion({ repo: repo.movies, targetId, versionId, roots, library: { scan: async () => {}, verify: async () => true } });
+  publishFixtureMovie(repo.movies, targetId, versionId, 0);
+  repo.movies.transaction(() => repo.notifications.moviePublished(targetId, { acquisition: "movie:" + acquisition.id, deferred: new Set() }));
   events.notify();
   await watcher.getByRole("button", { name: "Stop watching" }).waitFor({ state: "detached" });
   await watcher.getByText("Available in Plex", { exact: true }).first().waitFor();

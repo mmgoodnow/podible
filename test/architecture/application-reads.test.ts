@@ -23,13 +23,13 @@ test("A5.1 keep 1080p playable across pages before and after separate 4K verific
   const incumbent = ["movie:" + hd.targetId, "movie:" + f.repo.movies.target(hd.targetId)!.active_version_id, "active"];
   expect(f.selections()).toEqual([incumbent]);
   const before = await moviePages(f, pair, false);
-  expect(before.ops.activeAcquisitions).toMatchObject([{ targetId: uhd.targetId, acquisition: { id: uhd.acquisition!.id } }]);
+  expect(before.ops.activeAcquisitions).toMatchObject([{ targetId: uhd.targetId, job: { id: uhd.acquisition!.id } }]);
   f.movie.addOffer("new-uhd", 3840);
   const observed: string[][] = [];
   f.movie.services.library.verify = async (movie, paths) => {
     expect(movie.tmdbId).toBe(hd.movie.tmdbId);
     observed.push(paths);
-    expect(f.selections()).toEqual([incumbent, ["movie:" + uhd.targetId, expect.any(String), "staged"]]);
+    expect(f.selections()).toEqual([incumbent]);
     expect((await moviePages(f, pair, false)).pending.stage).toBe("publishing");
     return true;
   };

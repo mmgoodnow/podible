@@ -163,44 +163,6 @@ export function destinationResult(bindings:readonly PublicationBinding[], observ
   return verified ? {status:"ready",bindings} : {status:"failed"};
 }
 
-export class PromotionRejected extends Error {}
-
-export type ProjectionStage = () => number | { selected: readonly string[] } | false;
-export type PublicationGuard = {
-  expectedRevision:number;
-  validate():void;
-  verifyRoster():Promise<boolean>;
-  onPromote?():void;
-};
-export type ProjectionMembers = {
-  label:string;
-  incomplete:string;
-  wanted?():number[]|undefined;
-  guard?:PublicationGuard;
-  revision():number;
-  complete():number[];
-  selected():number[];
-  staged():number[];
-  abort():void;
-  rescan():Promise<void>;
-  key(id:number):string;
-};
-
-// A destination with a revisioned projection reads and writes its fence
-// synchronously. Already-staged receipt publishers use their durable batch.
-export type ProjectionGrant<T,Result> = {
-  members?:ProjectionMembers;
-  pending(): "other" | number | undefined;
-  stage(revision?:number, ids?:number[]):void;
-  reserve(action:ProjectionStage):ReturnType<ProjectionStage>;
-  revision(value:number):void;
-  selected():Result;
-  cancelled:T;
-  blocked:Result;
-  withdrawn():void;
-  rollback():Promise<void>;
-};
-
 type Projection<E> = {bindings:readonly PublicationBinding[];value:E;seal?:string};
 export type Publication<T,E=void> = {
   seal?:string;
@@ -392,100 +354,17 @@ async function observe<T,E>(input: Publication<T,E>, batch: PublicationBatch | u
 }
 
 export async function activateVerified<T, Result = T, E=void>(input: Publication<T,E> & {
-  grant?:ProjectionGrant<T,Result>;
   transaction(commit: () => T): Result;
   handoff?(result:NoInfer<Result>):Promise<void>;
 }): Promise<Result> {
-  const { grant, batch, assertActive:active } = input;
-  const { members } = grant ?? {};
-  const { guard, wanted } = members ?? {};
-  let original:number[] | undefined;
-  let fenced = false;
-  async function handoff(result:Result) {
-    if (input.handoff) {
-      active?.();
-      await input.handoff(result);
-      active?.();
-    }
-    return result;
+  const commit = await prepareActivation(input);
+  const result = input.transaction(commit);
+  if (input.handoff) {
+    input.assertActive?.();
+    await input.handoff(result);
+    input.assertActive?.();
   }
-  try {
-    if (grant) {
-      fenced = true;
-      let completed!:Result;
-      const revision = grant.reserve(() => {
-        active?.();
-        const prior = grant.pending();
-        if (members && (guard || wanted)) {
-          if (batch && prior === "other") return false;
-          const selected = members.selected();
-          if (selected.length && (guard ? members.revision()===guard.expectedRevision+1 &&
-              members.complete().every(id=>selected.includes(id)) : prior===undefined)) {
-            const result = {selected:selected.map(members.key)};
-            if (batch) reconcileBatch(batch,result);
-            completed = grant.selected();
-            return result;
-          }
-          if (typeof prior==="number") original = members.staged();
-          guard?.validate();
-          const ids = guard ? undefined : wanted?.();
-          if (ids && !ids.length) throw new PublicationDemandChanged();
-          if (ids && original && !exactCoverage(original,ids)) {
-            if (selected.length) throw new Error("Cannot restage a selected version");
-            members.abort();
-          }
-          grant.stage(guard?.expectedRevision,ids);
-        } else grant.stage();
-        if (members) {
-          original = members.staged();
-          if (guard && !exactCoverage(original,members.complete()))
-            throw new PromotionRejected(members.incomplete);
-        }
-        const revision = grant.pending();
-        if (typeof revision!=="number") throw new Error("Missing staged publication");
-        return revision;
-      });
-      fenced = false;
-      if (revision===false) return grant.blocked;
-      if (typeof revision!=="number") return handoff(completed);
-      grant.revision(guard?.expectedRevision ?? revision);
-    }
-    const staged = original && members && original.map(members.key);
-    const commit = await prepareActivation(staged && members ? {
-      ...input, staged:{items:staged,label:members.label},
-      demand:wanted && !guard ? {current:()=>wanted()?.map(members.key) ?? staged} : undefined,
-      confirm:input.confirm && (async()=>{
-        fenced = true;
-        await input.confirm!();
-        fenced = false;
-      }),
-    } : input);
-    fenced = true;
-    const result = input.transaction(commit);
-    return handoff(result);
-  } catch (error) {
-    if (grant && members && (guard || wanted) && fenced) {
-      grant.reserve(()=>{
-        active?.();
-        if (original && typeof grant.pending()==="number" && !members.selected().length &&
-            exactCoverage(original,members.staged())) members.abort();
-        return false;
-      });
-      await grant.rollback();
-      await members.rescan();
-    }
-    if (grant && batch && wanted && error instanceof PublicationDemandChanged) {
-      const settled = input.transaction(()=>{
-        active?.();
-        if (wanted()?.length!==0) throw error;
-        reconcileBatch(batch,{withdrawn:true});
-        return grant.cancelled;
-      });
-      grant.withdrawn();
-      return settled;
-    }
-    throw error;
-  }
+  return result;
 }
 
 // Local files are already in place. Verify exactly the selection that

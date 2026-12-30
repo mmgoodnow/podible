@@ -1,4 +1,5 @@
-import { albumUpgrade } from "../fixtures/album-upgrade";
+import { active, prepareUpgrade } from "../architecture/upgrade";
+import { calls } from "../architecture/lifecycle-client";
 import { expect, spyOn, test } from "bun:test";
 import { familyIdentity, requireFamilyIdentity } from "@podible/application/formats";
 import type { Registration } from "@podible/engine/values/family";
@@ -6,16 +7,9 @@ import { familyById, familyByStorage, linkedFamilies, linkFamilies, orderedRegis
 import type { ItemFamily, OrderedEvidence } from "../../src/media/item-family";
 import { bindCatalogs, bindWorkerFamilies, workerRegistrations } from "../../src/runtime/family-host";
 import { registrations } from "../../src/worker/lifecycle/readers";
-import { join } from "node:path";
-import { writeFile } from "node:fs/promises";
-import * as openLibrary from "../../src/library/openlibrary";
-import { calls, presentFeed, sourceRow, type Offering } from "../architecture/lifecycle-client";
-import { book, scenario } from "../architecture/lifecycle-library";
 import { worker } from "../architecture/lifecycle-probes";
-import { fixtureMovie } from "../fixtures/movie-services";
-import { paperback } from "../fixtures/paperback";
 import { album, albumIntegrations, tracks, workId } from "../fixtures/album";
-import { albumRegistration, albumRequest } from "../fixtures/album-family/lifecycle";
+import { albumRegistration } from "../fixtures/album-family/lifecycle";
 import { bookJourney, interruptVerifiedPublication, movieJourney, tvJourney } from "../fixtures/journeys";
 import { fixture } from "../fixtures/pressure";
 
@@ -128,14 +122,6 @@ test("identity namespaces reject aliases, ambiguous names and forged worker inst
   expect(() => workerRegistrations({ ...worker, registrations: linkedFamilies.descriptors })).toThrow("Unregistered");
 });
 
-function active(f: Host) {
-  return f.db.query<{ item_id: string; version_id: string; native_id: string }, []>(`
-    SELECT p.item_id, p.version_id, t.native_id FROM lifecycle_publications p
-    JOIN lifecycle_file_sources s USING(item_id,version_id)
-    JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
-    JOIN lifecycle_transfers t ON t.id=o.transfer_id WHERE p.status='active' ORDER BY p.item_id`).all();
-}
-
 // Restart after a lost torrent registration reply and again after verified
 // publication, before the reducer can activate the new version.
 for (const [family, request] of [["book", bookJourney], ["movie", movieJourney], ["TV pack", tvJourney]] as const) {
@@ -150,60 +136,6 @@ for (const [family, request] of [["book", bookJourney], ["movie", movieJourney],
     expect(published.map(row => row.item_id)).toEqual([...items].sort());
     expect(published.every(row => row.native_id === nativeId)).toBe(true);
   }, 15000);
-}
-
-// Run the same boundary check after a real request and worker restart. The
-// book and video upgrades enter through RSS, the extra catalog through RPC.
-async function prepareUpgrade(f: Host, family: "book" | "movie" | "TV pack" | "synthetic album") {
-  const ordered = family === "synthetic album";
-  const app = await scenario(f, "reader-boundary", ordered);
-  const { root } = f;
-  const video = (title: string, media: "movie" | "tv", file: string): Offering =>
-    ({ title, media, file, path: title + ".mkv" });
-  let previous: Offering[];
-  let next: Offering;
-  let request: () => Promise<unknown>;
-  if (family === "book") {
-    const name = "Low Tide Reed English Edition 1 Translated by Robin";
-    await writeFile(join(root, "original.pdf"), paperback());
-    previous = [{ media: "ebook", file: "original.pdf", title: name + " PDF", path: name + ".pdf" }];
-    next = { media: "ebook", file: "book.epub", title: name + " EPUB", path: name + ".epub" };
-    request = () => app.rpc("library.create", { openLibraryKey: book.openLibraryKey });
-  } else if (family === "movie") {
-    previous = [video("A Fixture Film 2024 WEB 720p", "movie", "small.mkv")];
-    next = video("A Fixture Film 2024 1080p", "movie", "video.mkv");
-    request = () => app.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
-  } else if (family === "TV pack") {
-    previous = [1, 2, 3].map(index => video("A Work S01E0" + index + " 720p", "tv", "small.mkv"));
-    next = { media: "tv", title: "A Work S01 1080p", path: "A Work S01 1080p", file: "",
-      members: [3, 1, 2].map(index => ({ path: "A Work S01E0" + index + " 1080p.mkv", file: "video.mkv" })) };
-    request = () => app.rpc("tv.request", { tmdbId: 70, seasonNumbers: [1] });
-  } else {
-    const { original, upgrade } = await albumUpgrade(root, app);
-    previous = [original];
-    next = upgrade;
-    request = () => app.rpc("items.request", albumRequest);
-  }
-  await app.present(previous);
-  using lookup = spyOn(openLibrary, "resolveOpenLibraryCandidate").mockResolvedValue({
-    ...book, identifiers: { openlibrary: book.openLibraryKey }, series: [],
-  });
-  using metadata = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockResolvedValue(null);
-  const requested = await request();
-  await app.run("baseline");
-  const sources = previous.map(row => sourceRow(root, row).infoHash!);
-  const before = active(f);
-  const subjects = before.filter(row => sources.includes(row.native_id));
-  expect(subjects.map(row => row.native_id).sort()).toEqual(sources.sort());
-  await app.present([...previous.map(row => ({...row, visible: false})), { ...next, visible: ordered }]);
-  if (ordered) {
-    const { requestId } = requested as { requestId: number };
-    await app.rpc("items.upgrade", { requestId });
-  } else {
-    await presentFeed(root, next.media, [next]);
-    await app.rpc("indexerFeeds.sync", {});
-  }
-  return { before, subjects, nativeId: sourceRow(root, next).infoHash!, app };
 }
 
 for (const [family, format] of [

@@ -1,11 +1,10 @@
 import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import {
   mkdtemp,
   realpath,
-  mkdir,
   writeFile,
   readFile,
   readlink,
@@ -13,20 +12,18 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { initializeApplication } from "../../src/db";
 import { application } from "../fixtures/application";
 import { testStores } from "../fixtures/stores";
 import { initializeManagedContent } from "../../src/media/library-view";
 import {
   movieViewEntries,
-  publishMovieVersion,
   reconcileMovieView,
 } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/facts";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 
-test.each(["fresh", "converted"] as const)("movie publication checks only the staged profile's paths for a shared version (%s)", async storage => {
+test.each(["fresh", "converted"] as const)("movie views give each profile distinct links to its shared files (%s)", async storage => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "movie-profiles-")));
   try {
     using db = application(path.join(root, "app.sqlite"), storage);
@@ -41,184 +38,35 @@ test.each(["fresh", "converted"] as const)("movie publication checks only the st
     const start = (targetId: number) => queueMovieAcquisition(forMovieAdmission(repo), targetId, "initial").acquisition;
     const source = start(initial.targetId);
     const versionId = movies.recordVersion(source.id, fixtureFacts(), files);
-    await publishMovieVersion({ repo: movies, roots, targetId: initial.targetId, versionId,
-      library: { async scan() {}, async verify() { return true; } } });
+    publishFixtureMovie(movies, initial.targetId, versionId, 0);
     movies.finishAcquisition(source.id);
 
     const { targetId } = movies.request(user.id, fixtureMovie, { ...policy, preferredCodecs: ["h264"] });
     expect(targetId).not.toBe(initial.targetId);
     const publisher = start(targetId);
     movies.decision(publisher.id, { reusedVersionId: versionId });
-    const publish = (library: Parameters<typeof publishMovieVersion>[0]["library"]) => publishMovieVersion({
-      repo: movies, roots, targetId, versionId, publisherId: publisher.id, library, pendingIsExpected: true,
-    });
-    const prefix = (id: number) => `A Fixture Film (2024) {tmdb-101}/A Fixture Film - t${id}v${versionId}`;
-    const expected = [`/plex/${prefix(targetId)}.mkv`, `/plex/${prefix(targetId)} - pt2.mp4`];
-    const seen: string[][] = [];
-    expect(await publish({
-      async scan(paths) { seen.push(paths!); },
-      async verify(_, paths) { seen.push(paths); return false; },
-    })).toBe(false);
-    expect(seen).toEqual([expected, expected]);
-    expect(movieViewEntries(movies, roots)).toHaveLength(4);
-
-    // Both links are unchanged in the manifest. Only the staged link needs
-    // repair before Plex verification, even though they point at the same file.
-    const alias = path.join(roots.viewRoot, prefix(initial.targetId) + " - pt2.mp4");
-    const staged = path.join(roots.viewRoot, prefix(targetId) + " - pt2.mp4");
-    await rm(alias);
-    await rm(staged);
-    expect(await publish({
-      async scan(paths) { expect(paths).toEqual(expected); },
-      async verify(_, paths) {
-        expect(paths).toEqual(expected);
-        expect(await realpath(staged)).toBe(path.join(roots.contentRoot, "second.mp4"));
-        return true;
-      },
-    })).toBe(true);
-    await expect(readlink(alias)).rejects.toThrow("ENOENT");
+    movies.stagePublication(targetId, versionId, publisher.id);
+    const entries = movieViewEntries(movies, roots);
+    expect(entries).toHaveLength(4);
+    expect(new Set(entries.map(entry => entry.relativePath)).size).toBe(4);
+    expect(new Set(entries.map(entry => entry.contentPath)).size).toBe(2);
     await reconcileMovieView(movies, roots);
-    expect(await realpath(alias)).toBe(await realpath(staged));
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("movie upgrade keeps the old playable view until verified and recovers a crash after promotion", async () => {
-  const root = await realpath(
-    await mkdtemp(path.join(os.tmpdir(), "movie-publication-")),
-  );
-  const db = new Database(":memory:");
-  initializeApplication(db);
-  const repo = testStores(db);
-  const user = repo.identity.upsertUser({
-    provider: "local",
-    providerUserId: "publication",
-    username: "tester",
-    isAdmin: false,
-  });
-  const movie = {
-    tmdbId: 42,
-    title: "A / Movie",
-    originalTitle: "A Movie",
-    year: 2024,
-    overview: "",
-    originalLanguage: "en",
-    imdbId: null,
-    posterUrl: null,
-  };
-  const requested = repo.movies.request(user.id, movie, policy);
-  const roots = {
-    contentRoot: `${root}/objects`,
-    viewRoot: `${root}/view`,
-    serverViewRoot: "/data/view",
-  };
-  await initializeManagedContent(roots.contentRoot);
-  const version = async (n: number, width: number) => {
-    const acquisition = queueMovieAcquisition(forMovieAdmission(repo), requested.targetId, n === 1 ? "initial" : "upgrade").acquisition;
-    await mkdir(`${roots.contentRoot}/object-${n}`);
-    await writeFile(`${roots.contentRoot}/object-${n}/movie.mkv`, `movie ${n}`);
-    const id = repo.movies.recordVersion(
-      acquisition.id,
-      {
-        identityVerified: true,
-        cut: "theatrical",
-        source: "web",
-        width,
-        height: width === 1280 ? 720 : 1080,
-        videoCodec: "h264",
-        dynamicRange: "sdr",
-        audioLanguages: ["en"],
-        proper: false,
-      },
-      [
-        {
-          id: `file-${n}`,
-          relativePath: `object-${n}/movie.mkv`,
-          sizeBytes: 7,
-          probe: {},
-        },
-      ],
-    );
-    repo.movies.finishAcquisition(acquisition.id);
-    return id;
-  };
-  const library = { scan: async () => {}, verify: async () => true };
-  try {
-    const first = await version(1, 1280);
-    await publishMovieVersion({
-      repo: repo.movies,
-      roots,
-      library,
-      targetId: requested.targetId,
-      versionId: first,
-    });
-    const oldPath = movieViewEntries(repo.movies, roots)[0]!.relativePath;
-    const second = await version(2, 1920);
-    await expect(
-      publishMovieVersion({
-        repo: repo.movies,
-        roots,
-        library: { ...library, verify: async () => false },
-        targetId: requested.targetId,
-        versionId: second,
-      }),
-    ).rejects.toThrow("previous version remains active");
-    expect(repo.movies.target(requested.targetId)?.active_version_id).toBe(
-      first,
-    );
-    expect(await readFile(`${roots.viewRoot}/${oldPath}`, "utf8")).toBe(
-      "movie 1",
-    );
-    expect(movieViewEntries(repo.movies, roots)).toHaveLength(2);
-    // Older workers could commit selection and crash before clearing the intent.
-    const staged = repo.movies.publications()[0]!;
-    repo.movies.selectVersion(requested.targetId, second, staged.expected_revision, { plexVerified:true,verified:["movie:"+requested.targetId] });
-    expect(repo.movies.target(requested.targetId)?.active_version_id).toBe(
-      second,
-    );
-    expect(repo.movies.publications()).toHaveLength(1);
-    await publishMovieVersion({
-      repo: repo.movies,
-      roots,
-      library,
-      targetId: requested.targetId,
-      versionId: second,
-    });
-    expect(repo.movies.publications()).toHaveLength(0);
-    expect(movieViewEntries(repo.movies, roots)).toHaveLength(1);
-    await expect(readlink(`${roots.viewRoot}/${oldPath}`)).rejects.toThrow();
-    expect(
-      await readFile(`${roots.contentRoot}/object-1/movie.mkv`, "utf8"),
-    ).toBe("movie 1");
-    expect(
-      repo.movies
-        .events(requested.targetId)
-        .filter((event) => event.stage === "available"),
-    ).toHaveLength(2);
-    const equal = await version(3, 1920);
-    expect(() =>
-      repo.movies.stagePublication(requested.targetId, equal),
-    ).toThrow("not an upgrade");
-    repo.movies.upsertMovie({ ...movie, title: "Renamed" });
-    await reconcileMovieView(repo.movies, roots);
-    expect(
-      await readFile(
-        `${roots.viewRoot}/${movieViewEntries(repo.movies, roots)[0]!.relativePath}`,
-        "utf8",
-      ),
-    ).toBe("movie 2");
-    const remainingPath = path.join(roots.viewRoot, movieViewEntries(repo.movies, roots)[0]!.relativePath);
-    db.query("DELETE FROM lifecycle_publications WHERE status='active' AND item_id=?").run("movie:" + requested.targetId);
+    for (const entry of entries) {
+      const link = path.join(roots.viewRoot, entry.relativePath);
+      expect(await realpath(link)).toBe(entry.contentPath);
+    }
+    const old = entries.find(entry => entry.itemIds.includes("movie:" + initial.targetId))!;
+    const remainingPath = path.join(roots.viewRoot, old.relativePath);
+    db.query("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'").run("movie:" + initial.targetId);
     let checks = 0;
-    await expect(reconcileMovieView(repo.movies, roots, () => {
+    await expect(reconcileMovieView(movies, roots, () => {
       if (++checks > 1) throw new Error("cancelled cleanup");
     })).rejects.toThrow("cancelled cleanup");
-    expect(await readFile(remainingPath, "utf8")).toBe("movie 2");
-    await reconcileMovieView(repo.movies, roots);
+    expect(await readFile(remainingPath, "utf8")).toBe("movie");
+    await reconcileMovieView(movies, roots);
     await expect(readlink(remainingPath)).rejects.toThrow();
+    expect(await readFile(old.contentPath, "utf8")).toBe("movie");
   } finally {
-    db.close();
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { hasManualBookSelection, bookManualSelectionKey } from "../../src/library/quality-intent";
-import { rankedGroups } from "@podible/engine/choices";
 import { assignPart, completeParts, ownsPart, readPartSnapshot, resumeParts, submitParts } from "@podible/engine/parts";
 
 test("a group cannot resume a gap or substitute another transfer", () => {
@@ -42,14 +41,6 @@ test("publication rejects mixed writers and swapped transfers even with matching
   expect(completeParts({owner:1,slots:mixed},mixed,origins)).toBe(false);
   const swapped = outputs.map((output,i) => ({...output,transfer:slots[1-i]!.transfer}));
   expect(completeParts(choice,swapped,origins.map((origin,i) => ({...origin,transfer:swapped[i]!.transfer})))).toBe(false);
-});
-
-test("a group spends one position and a duplicate cannot shrink it into a partial choice", () => {
-  const choices = [["a","b"],["b","c"],["d"],["e"]];
-  const identities = (group:string[]) => group.map(key => ({key,transfer:key.toLowerCase()}));
-  expect(rankedGroups(choices,identities,1)).toEqual([["a","b"],["d"]]);
-  expect(() => rankedGroups([["a","A"]],identities)).toThrow("ambiguous");
-  expect(() => rankedGroups([[]],identities)).toThrow("Empty");
 });
 
 test("an interrupted choice must settle the pinned part before submitting more", async () => {

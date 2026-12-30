@@ -6,15 +6,14 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { initializeApplication, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { adoptContentFile } from "../../src/media/content-store";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { PlexTvLibrary } from "../../src/tv/plex";
-import { publishTvVersion, reconcileTvView, tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
+import { reconcileTvView, tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
 import type { TvCatalogEntry } from "../../src/tv/types";
-import { executionDiagnostics, withExecutionEffects } from "../../src/runtime/execution-effects";
 
 const catalog: TvCatalogEntry = {
   key: "anidb:11826", tvdbId: 307375, tmdbId: null, title: "Anime / Sequel", aliases: [], year: 2019, anime: true,
@@ -56,14 +55,21 @@ async function setup() {
   return { root, roots, db, repo, request, makeVersion, close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-const verifiedLibrary = { scan: async () => {}, verify: async () => true };
+function selectFixture(s: Awaited<ReturnType<typeof setup>>, version: number) {
+  const { targetId } = s.request;
+  const ids = s.repo.tv.version(version)!.episodeIds;
+  const revision = s.repo.tv.target(targetId)!.revision;
+  s.repo.tv.stagePublication(targetId, version);
+  s.repo.tv.promotePublication(targetId, version, revision, { verified: ids.map(id => "tv:" + targetId + ":" + id) });
+  s.repo.tv.clearPublication(targetId, version);
+}
 
 test("TV view enumeration uses one data query and keeps staged files separate from recovery scope", async () => {
   const s = await setup();
   try {
     const [one, two, three] = s.request.episodeIds;
     const old = await s.makeVersion([[one!, two!]]);
-    await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: old, library: verifiedLibrary });
+    selectFixture(s, old);
     const pending = await s.makeVersion([[three!]]);
     s.repo.tv.stagePublication(s.request.targetId, pending);
     const original = s.db.query.bind(s.db);
@@ -89,90 +95,6 @@ test("TV view enumeration uses one data query and keeps staged files separate fr
   } finally { await s.close(); }
 });
 
-test("a catalog rename cannot inherit Plex verification for the previous path", async () => {
-  const s = await setup();
-  try {
-    const {targetId,episodeIds:[first]} = s.request;
-    const versionId = await s.makeVersion([[first!]]);
-    const repo = s.repo.tv;
-    await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,library:{
-      async scan() {},
-      async verify(_,files) {
-        expect(files[0]!.serverPath).not.toContain("Renamed");
-        repo.upsertEntry({...catalog,title:"Renamed"});
-        return true;
-      },
-    }})).rejects.toThrow("Publication changed");
-    expect(repo.activeEpisodes(targetId)).toEqual([]);
-    expect(repo.publications()).toHaveLength(1);
-    await publishTvVersion({repo,roots:s.roots,targetId,versionId,library:{
-      async scan() {},
-      async verify(_,files) { return files.length === 1 && files[0]!.serverPath.includes("Renamed"); },
-    }});
-    expect(repo.activeEpisodes(targetId)).toEqual([{episode_id:first,version_id:versionId}]);
-  } finally { await s.close(); }
-});
-
-test("Plex verification cannot authorize a different episode restaged from the same pack", async () => {
-  const s = await setup();
-  try {
-    const { targetId,episodeIds } = s.request;
-    const [first,second] = episodeIds;
-    const versionId = await s.makeVersion([[first!],[second!]]);
-    const repo = s.repo.tv;
-    let wanted = first!;
-    await expect(publishTvVersion({ repo,roots:s.roots,targetId,versionId,wanted:() => [wanted],library:{
-      async scan() {},
-      async verify(_,files) {
-        expect(files.flatMap(f => f.episodes.map(e => e.id))).toEqual([first!]);
-        repo.abortPublication(targetId,versionId);
-        repo.stagePublication(targetId,versionId,0,[second!]);
-        wanted = second!;
-        return true;
-      },
-    }})).rejects.toThrow("Staged episodes changed during verification");
-    expect(repo.stagedVersion(versionId).episodeIds).toEqual([second!]);
-    expect(repo.activeEpisodes(targetId)).toEqual([]);
-    expect(repo.target(targetId)?.revision).toBe(0);
-  } finally { await s.close(); }
-});
-
-test("a replacement during reconciliation stays staged and is never sent for verification", async () => {
-  const s = await setup();
-  try {
-    const { targetId,episodeIds:[first,second] } = s.request;
-    const versionId = await s.makeVersion([[first!],[second!]]);
-    const repo = s.repo.tv;
-    let checked = false;
-    await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,wanted:() => [first!],
-      onReconcile() {
-        repo.abortPublication(targetId,versionId);
-        repo.stagePublication(targetId,versionId,0,[second!]);
-      },
-      library:{ async scan() {}, async verify() { checked = true; return true; } },
-    })).rejects.toThrow("Staged episodes changed during reconciliation");
-    expect(checked).toBe(false);
-    expect(repo.stagedVersion(versionId).episodeIds).toEqual([second!]);
-    expect(repo.activeEpisodes(targetId)).toEqual([]);
-  } finally { await s.close(); }
-});
-
-test("a staged subset cannot stand in for an approved full season", async () => {
-  const s = await setup();
-  try {
-    const { targetId,episodeIds:[first,second] } = s.request;
-    const versionId = await s.makeVersion([[first!],[second!]]);
-    const repo = s.repo.tv;
-    repo.stagePublication(targetId,versionId,0,[first!]);
-    initializeApplication(s.db);
-    await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,library:verifiedLibrary,
-      guard:{ expectedRevision:0, validate() {}, async verifyRoster() { return true; } },
-    })).rejects.toThrow("entire staged pack");
-    expect(repo.activeEpisodes(targetId)).toEqual([]);
-    expect(repo.target(targetId)?.revision).toBe(0);
-  } finally { await s.close(); }
-});
-
 test("withdrawal cannot turn a combined file into a single episode", async () => {
   const s = await setup();
   try {
@@ -182,28 +104,6 @@ test("withdrawal cannot turn a combined file into a single episode", async () =>
     expect(s.repo.tv.publications()).toEqual([]);
     expect(tvViewEntries(s.repo.tv,s.roots)).toEqual([]);
   } finally { await s.close(); }
-});
-
-test("publication diagnostics distinguish a real Plex verification wait from view reconciliation", async () => {
-  const s = await setup();
-  let release!: () => void, entered!: () => void;
-  const hold = new Promise<void>(resolve => { release = resolve; });
-  const verifying = new Promise<void>(resolve => { entered = resolve; });
-  let pending: Promise<void> | undefined;
-  try {
-    const versionId = await s.makeVersion([[s.request.episodeIds[0]!]]);
-    pending = withExecutionEffects({ jobId: 1, runId: "publication-fixture", stepName: "publish", signal: new AbortController().signal }, async () => {
-      await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId,
-        library: { scan: async () => {}, verify: async () => { entered(); await hold; return true; } } });
-      expect(executionDiagnostics().find(effect => effect.runId === "publication-fixture")?.phases.at(-1)?.name).toBe("publication:complete");
-    });
-    await verifying;
-    const phases = executionDiagnostics().find(effect => effect.runId === "publication-fixture")!.phases;
-    expect(phases.map(phase => phase.name)).toEqual(["publication:mutex-wait", "publication:stage", "publication:reconcile", "publication:scan", "publication:verify"]);
-    expect(phases.slice(0, -1).every(phase => phase.finishedAt !== undefined)).toBe(true);
-    expect(phases.at(-1)?.finishedAt).toBeUndefined();
-    release(); await pending;
-  } finally { release(); await pending; await s.close(); }
 });
 
 test("Plex TV requires exact episode GUID plus path, not matching anime/absolute or aired ordinals", async () => {
@@ -286,53 +186,19 @@ test("Plex TV narrows large shows by season but falls back when it cannot prove 
   } finally { await s.close(); }
 });
 
-test("publication replay after promotion keeps owned bytes and finishes exactly one available event", async () => {
-  const s = await setup();
-  try {
-    const [one] = s.request.episodeIds;
-    const old = await s.makeVersion([[one!]]);
-    await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: old, library: verifiedLibrary });
-    const oldView = tvViewEntries(s.repo.tv, s.roots)[0]!;
-    const oldLink = path.join(s.roots.viewRoot, oldView.relativePath);
-    const oldBytes = await fs.readFile(oldView.contentPath);
-    const next = await s.makeVersion([[one!]]);
-    let interrupted = false;
-    await expect(publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: next, library: verifiedLibrary,
-      assertActive: () => {
-        if (!interrupted && s.repo.tv.activeEpisodes(s.request.targetId).some((ep) => ep.version_id === next)) {
-          interrupted = true;
-          throw new Error("crash after TV promotion");
-        }
-      },
-    })).rejects.toThrow("crash after TV promotion");
-    expect(s.repo.tv.publications()).toHaveLength(1);
-    expect(await fs.readFile(oldLink)).toEqual(oldBytes);
-    await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: next, library: verifiedLibrary });
-    expect(s.repo.tv.publications()).toEqual([]);
-    expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(2);
-    const current = tvViewEntries(s.repo.tv, s.roots)[0]!;
-    expect((await fs.lstat(path.join(s.roots.viewRoot, current.relativePath))).isSymbolicLink()).toBe(true);
-    expect(await fs.realpath(path.join(s.roots.viewRoot, current.relativePath))).toBe(current.contentPath);
-    await expect(fs.lstat(oldLink)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await fs.readFile(oldView.contentPath)).toEqual(oldBytes);
-    expect(s.repo.tv.events(s.request.targetId).filter((event) => event.stage === "available")).toHaveLength(2);
-    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_version_keys").get()).toEqual({ n: 2 });
-  } finally { await s.close(); }
-});
-
 test("multi-episode view rejects partial replacement and safely replaces complete file coverage", async () => {
   const s = await setup();
   try {
     const [one, two] = s.request.episodeIds as [number, number];
     const old = await s.makeVersion([[one, two]]);
-    await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: old, library: verifiedLibrary });
+    selectFixture(s, old);
+    await reconcileTvView(s.repo.tv, s.roots);
     const original = tvViewEntries(s.repo.tv, s.roots)[0]!;
     expect(original.relativePath).toContain("Season 02/");
     expect(original.relativePath).toContain("S02E01-E02");
     const oldLink = path.join(s.roots.viewRoot, original.relativePath);
     const partial = await s.makeVersion([[one]]);
-    await expect(publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: partial, library: verifiedLibrary }))
-      .rejects.toThrow("partially invalidate");
+    expect(() => selectFixture(s, partial)).toThrow("partially invalidate");
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: one, version_id: old }, { episode_id: two, version_id: old }]);
     expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(1);
     expect(await fs.realpath(oldLink)).toBe(original.contentPath);
@@ -340,7 +206,8 @@ test("multi-episode view rejects partial replacement and safely replaces complet
     await reconcileTvView(s.repo.tv, s.roots);
     expect(tvViewEntries(s.repo.tv, s.roots)).toHaveLength(1);
     const complete = await s.makeVersion([[one], [two]]);
-    await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: complete, library: verifiedLibrary });
+    selectFixture(s, complete);
+    await reconcileTvView(s.repo.tv, s.roots);
     expect(s.repo.tv.activeEpisodes(s.request.targetId).every((ep) => ep.version_id === complete)).toBe(true);
     expect(tvViewEntries(s.repo.tv, s.roots)).toHaveLength(2);
     await expect(fs.lstat(oldLink)).rejects.toMatchObject({ code: "ENOENT" });
@@ -353,18 +220,17 @@ test("noncontiguous and cross-season multi-episode projections fail closed befor
   try {
     const [one, , three, four] = s.request.episodeIds as [number, number, number, number];
     const old = await s.makeVersion([[one]]);
-    await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: old, library: verifiedLibrary });
+    selectFixture(s, old);
     const before = tvViewEntries(s.repo.tv, s.roots);
-    let scans = 0;
-    const library = { scan: async () => { scans++; }, verify: async () => true };
+    await reconcileTvView(s.repo.tv, s.roots);
     for (const coverage of [[one, three], [one, four]]) {
       const id = await s.makeVersion([coverage]);
-      await expect(publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: id, library }))
+      s.repo.tv.stagePublication(s.request.targetId, id);
+      await expect(reconcileTvView(s.repo.tv, s.roots))
         .rejects.toThrow("contiguous provider episodes");
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: one, version_id: old }]);
       s.repo.tv.abortPublication(s.request.targetId, id);
     }
-    expect(scans).toBe(0);
     expect(tvViewEntries(s.repo.tv, s.roots)).toEqual(before);
     expect(await fs.realpath(path.join(s.roots.viewRoot, before[0]!.relativePath))).toBe(before[0]!.contentPath);
   } finally { await s.close(); }

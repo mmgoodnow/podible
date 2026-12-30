@@ -5,7 +5,7 @@ import { retention, tvRetention } from "../../runtime/persistence/lifecycle";
 import type { ModelProvider } from "@openai/agents-core";
 import { providerStep } from "@podible/application/providers";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { fingerprint } from "../../media/ranking";
+import { fingerprint } from "@podible/lifecycle/rankings";
 import type { LibraryStore } from "../../db/library-store";
 import { seerrDemand, seerrInstance } from "../../media/seerr";
 import { dualWritePayloadSchema, syncSeerrRequests } from "../../movies/dual-write";

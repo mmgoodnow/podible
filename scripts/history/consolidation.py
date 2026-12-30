@@ -102,7 +102,7 @@ AUTHORITIES = {
     "CT08": ("Durable activation of verified items", ("activate",)),
 }
 CONTROLS = {
-    "CT01": ("Dispatcher and emitting transition sites", ("drive", "generators")),
+    "CT01": ("Dispatcher and reducer call sites", ("drive", "reduce")),
     "CT02": ("Discovery controller", ("discover",)),
     "CT03": ("Stall replacement controller", ("replace",)),
     "CT04": ("Committed selection and client submission", ("select", "add")),
@@ -221,7 +221,7 @@ def authority_paths(trace, effect):
     return tuple(sorted(sites))
 
 
-def execution_rows(entries, journeys, traced, traces):
+def execution_rows(entries, journeys, traced, traces, *, archived=False):
     rows = []
     for n, family in enumerate(ROUTES, 1):
         key = f"EX{n:02}"
@@ -242,6 +242,9 @@ def execution_rows(entries, journeys, traced, traces):
     # Compare sets, not counts: a pack may have more members and a restart
     # more turns. Never pool the saved and fresh replacement paths.
     for key, (label, effects) in CONTROLS.items():
+        # The frozen mutation controls exercise the historical generator driver.
+        if archived and key == "CT01":
+            effects = ("drive", "generators")
         failed = missing = False
         detail = []
         for index, scenario in enumerate(("saved", "late")):
@@ -273,7 +276,7 @@ def execution_rows(entries, journeys, traced, traces):
                         # The caller issuing the decision/effect must be shared.
                         # Intermediate injectors and domain factories may differ.
                         observed[family] = tuple(sorted({p["path"][-1] for p in paths if p["path"]}))
-                        if any(not p["path"] or p["driven"] != (effect != "drive") for p in paths):
+                        if any(not p["path"] or p["driven"] != (not archived or effect != "drive") for p in paths):
                             failed = True
                             detail.append(f"{scenario} {family}: {effect} outside expected driver scope")
                     if not paths:
@@ -309,7 +312,7 @@ def execution(root=acceptance.ROOT):
     journeys = run_journeys(root)
     with tempfile.TemporaryDirectory() as tmp:
         traced, traces = trace_journeys(root, tmp)
-    rows = execution_rows({r["id"]: r for r in entries}, journeys, traced, traces)
+    rows = execution_rows({r["id"]: r for r in entries}, journeys, traced, traces, archived=root != acceptance.ROOT)
     for row, family in zip(rows, ROUTES):
         for scenario in ("saved", "late"):
             trace = traces.get((family, scenario), {})

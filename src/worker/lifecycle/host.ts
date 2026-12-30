@@ -123,6 +123,14 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   const completed=prior?.state.acquisitions.some(a=>a.phase==="satisfied");
   const observed = [...media.demands,...(media.released ?? [])];
   const restart = returning!==undefined && prior?.turn===returning;
+  // A crash can leave the ready receipt durable before its activation
+  // decision. Keep the original grant and require a surviving claimant
+  // for every item. The usual file, catalog and ownership checks still run.
+  const receipt=prior && !prior.last && prior.input.event.kind==="receipt" ? prior.input.event.receipt : undefined;
+  const refresh=prior && !importGrant && !withdrawn && !media.released?.length && !restart &&
+    receipt?.result.kind==="publication" && receipt.result.value.result.kind==="ready" &&
+    sameGrant(prior.state.demands,media.demands) && JSON.stringify(prior.state.demands)!==JSON.stringify(media.demands);
+  if (refresh) prior.state={...prior.state,demands:media.demands};
   const audience=!importGrant && !withdrawn && !settling && !completed && prior && requestChange(prior,observed,restart);
   let initial:Setup;
   if (prior) initial=prior.setup;
@@ -287,7 +295,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       }
       return session;
     },
-    project(decision,next) {
+    project(decision,next,commit) {
       const {state}=session;
       const batch:Parameters<Media["activate"]>[0]=[];
       for (const change of decision.changes) {
@@ -305,6 +313,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       }
       media.report?.(decision,state.attempts,session.discovery.listings,session.input.at);
       if (batch.length) media.activate(batch,next.files);
+      if (refresh && session.turn===prior.turn) store.publicationAudience(commit,state.demands);
       if (!next.catalog || !next.policy) throw Error("Lost acquisition scope");
       session={...session,last:decision,state:{...next,catalog:next.catalog,policy:next.policy}};
       if (batch.length) forwardSaved(session);

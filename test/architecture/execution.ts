@@ -46,6 +46,7 @@ async function exercise() {
     SELECT m.acquisition_id AS id,m.item_id AS item FROM lifecycle_acquisition_items m
       JOIN operations o ON o.id='acquisition:'||m.acquisition_id
       WHERE o.kind='acquisition' AND m.reserved=1`).all();
+  await app.run("crash");
   await app.run();
   assert.equal(offline.mock.calls.length, 0);
   const published = f.db.query<{ id: string; item: string; turns: number }, []>(`

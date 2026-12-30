@@ -1,13 +1,12 @@
+import { recoveryOffers } from "../fixtures/recovery-offers";
 import { forBookAdmission } from "../fixtures/inputs";
 import { scenario, book } from "./lifecycle-library";
 import { calls, sourceRow, type Offering } from "./lifecycle-client";
 import { albumRequest } from "../fixtures/album-family/lifecycle";
-import { journal } from "@podible/lifecycle/engine-journal";
 import type { Decision } from "@podible/engine/values/engine";
 import * as effects from "../../src/worker/lifecycle/effects";
 import { assertAssemblyReplay } from "./lifecycle-assembly-replay";
-import { rpcContext, rpcToken } from "../fixtures/rpc";
-import { dispatchUntil, prepareUpgrade } from "./upgrade";
+import { active, dispatchUntil, prepareUpgrade } from "./upgrade";
 import * as engine from "@podible/engine/step";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { requestGrace } from "@podible/engine/retention";
@@ -15,37 +14,35 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as library from "../../src/library/service";
 import { join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
-import { LostLease } from "../../src/runtime/lease";
 import type { WorkerHost } from "../fixtures/native-worker";
-import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { itemsRouter } from "../../src/rpc/items-router";
-import * as candidates from "@podible/engine/choices";
-import * as activation from "@podible/engine/activation";
-import * as observation from "@podible/engine/observation";
-import { currentEffects } from "../../src/runtime/execution-effects";
-import { album, tracks, workId } from "../fixtures/album";
+import * as engineJournal from "@podible/lifecycle/engine-journal";
+import * as driver from "../../src/worker/lifecycle/driver";
+import { recording } from "../fixtures/ordered-journey";
 import { fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
-import { interruptVerifiedPublication, albumJourney, bookJourney, journeyClient, movieJourney, recoveryOffers, testBookJourney, tvJourney } from "../fixtures/journeys";
+import { interruptVerifiedPublication, journeyClient, movieJourney, testBookJourney, tvJourney } from "../fixtures/journeys";
 import { maintenanceJourney } from "../fixtures/journey-retirement";
 import { reconcileWithdrawal } from "../fixtures/retirement-sweep";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
 import * as controls from "../../src/media/transfer-controls";
 import { writeFileSync } from "node:fs";
 
-const journeys = [
-  { family:"book", run:bookJourney },
-  { family:"movie", run:movieJourney },
-  { family:"TV pack", run:tvJourney },
-  { family:"synthetic album", run:albumJourney },
-] as const;
+const journeys = ["book","movie","TV pack","synthetic album"] as const;
 
 type Host = Awaited<ReturnType<typeof pressure.fixture>>;
 
-for (const {family} of journeys) test(family + ": protect seeding obligations and retire only the eligible torrent record", async () => {
+for (const family of journeys) test(family + ": protect seeding obligations and retire only the eligible torrent record", async () => {
   await using f = await pressure.fixture();
-  using destination = interruptVerifiedPublication(f);
-  const albumRun = family === "synthetic album" ? await albumJourney(f) : undefined;
+  using destination = family === "synthetic album" ? undefined : interruptVerifiedPublication(f);
+  const albumRun = family === "synthetic album" ? recording(f,pressure.clientId) : undefined;
+  let requestId;
+  if (albumRun) {
+    using ports = albumRun.io.ports();
+    const request=await albumRun.request();
+    requestId=request.requestId;
+    await dispatchUntil(f,albumRun.services,()=>f.repo.operations.get("acquisition:"+request.acquisitionId)?.status==="done");
+  }
   const acquired = albumRun ?? (family === "book" ? await testBookJourney(f,pressure.clientId)
     : family === "movie" ? await movieJourney(f,pressure.clientId)
     : await tvJourney(f,pressure.clientId));
@@ -65,42 +62,23 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
   expect(before.every(file=>file.bytes.length>0)).toBe(true);
   using retire = spyOn(controls,"retireDaemonRecord");
   if (albumRun) {
-    const {disc,requestId} = albumRun;
-    const services = { itemServices: disc.services };
-    using read = spyOn(disc.services.retirement, "read");
-    using remove = spyOn(disc.services.retirement, "removeRecord");
-    const { jobId } = await rpcContext(repo, rpcToken(repo, f.user.id), services)
-      .execute(itemsRouter.routes.withdraw, { requestId });
-    expect(jobId).toBeNumber();
-    const expired = new Date(Date.now()-(minimum+86400)*1000).toISOString();
-    expect(db.run("UPDATE lifecycle_requests SET withdrawn_at=? WHERE withdrawn_at IS NOT NULL",[expired]).changes).toBe(1);
-    disc.state.seedSeconds = minimum-1;
-    const tick = operationDispatcher({...f.context,...services});
-    repo.operations.signalTransfers();
-    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.jobs.getJobExecution(jobId!)!.run_id]);
-    expect(await tick()).toBe(true);
-    expect(disc.rpc.reads).toEqual([nativeId]);
-    expect(disc.rpc.sends).toEqual([]);
-    expect(retire).toHaveBeenCalledTimes(1);
-    expect(retire.mock.calls[0]![1]).toMatchObject({clientId:client.id,hash:nativeId});
-    expect(read.mock.calls[0]![0]).toBe(retire.mock.calls[0]![1]);
-    expect(remove).not.toHaveBeenCalled();
-    expect(disc.records.size).toBe(1);
-    expect(files()).toEqual(before);
-    retire.mockClear();
-    read.mockClear();
-    disc.state.seedSeconds = minimum;
-    await dispatchUntil(f,services,()=>repo.jobs.getJobStatus(jobId!)==="succeeded");
-    const binding = retire.mock.calls[0]![1];
-    expect(read.mock.calls[0]![0]).toBe(binding);
-    expect(remove).toHaveBeenCalledTimes(1);
-    expect(remove.mock.calls[0]![0]).toBe(binding);
-    expect(read.mock.calls.at(-1)![0]).toBe(binding);
-    expect(disc.removals).toEqual(["original"]);
-    expect(disc.records.size).toBe(0);
-    expect(disc.rpc.sends).toHaveLength(1);
-    expect(db.query("SELECT item_id FROM lifecycle_events WHERE event='retired' ORDER BY item_id").values().flat())
-      .toEqual([...items].sort());
+    await albumRun.rpc().execute(itemsRouter.routes.withdraw,{requestId:requestId!});
+    expect(db.query("SELECT id FROM lifecycle_demands WHERE withdrawn_at IS NULL").all()).toEqual([]);
+    const {state,pass,daemon}=await maintenanceJourney(f,client,nativeId,"books",albumRun.services.lifecycleReaders);
+    using remove=spyOn(daemon,"removeRecord");
+    setSystemTime(Date.now()+requestGrace+5000);
+    try {
+      await pass();
+      expect(state.reads).toContain(minimum-1);
+      expect(remove).not.toHaveBeenCalled();
+      expect(files()).toEqual(before);
+      retire.mockClear();
+      state.seconds=minimum;
+      await pass();
+      expect(state.removed).toEqual([nativeId]);
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(state.absent).toBe(1);
+    } finally { setSystemTime(); }
   } else {
     const media = family === "book" ? "books" : family === "movie" ? "movies" : "tv";
     const {state,pass,daemon} = await maintenanceJourney(f,client,nativeId,media);
@@ -158,22 +136,9 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-function expectBookWriter(f:Host, writer:number, hashes:string[]) {
-  expect(f.db.query("SELECT id FROM operations WHERE kind IN ('download','import')").all()).toEqual([]);
-  expect(f.repo.jobs.getJob(writer)).toMatchObject({type:"acquisition",status:"succeeded"});
-  const downloads = f.repo.downloads.listDownloads(writer);
-  expect(downloads.map(row=>row.info_hash)).toEqual(hashes);
-  for (const [index,row] of downloads.entries()) {
-    const output = f.repo.assets.findAssetByProducer(writer,row.part);
-    if (index === hashes.length-1)
-      expect(output).toMatchObject({source_release_id:row.release_id});
-    else expect(output).toBeNull();
-  }
-}
-
 // Restart during the first download, then again after the client accepts the alternate.
 
-for (const { family } of journeys) for (const late of [false,true]) test(family + (late
+for (const family of journeys) for (const late of [false,true]) test(family + (late
   ? ": discover a new replacement after a stall and recover its lost reply"
   : ": recover a stalled offer and reconcile the alternate after restart"), async () => {
   await using f = await pressure.fixture();
@@ -185,7 +150,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
       collect():{effect:string;identity:string;evidence:string}[];
       persisted():{effect:string;identities:string[]}[];
     };
-    architectureGenerators:AsyncLocalStorage<{site?:string}>;
+    architectureDriver:AsyncLocalStorage<boolean>;
   };
   const audit = () => process.env.PODIBLE_TRACE_DIR ? instrumentation.architectureWrites(f.db) : undefined;
   let observer = audit();
@@ -197,29 +162,47 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   }
   function trace(effect:string) {
     if (!process.env.PODIBLE_TRACE_DIR) return;
-    sequence.push(effect);
+    if (effect !== "drive" && effect !== "reduce") sequence.push(effect);
     const path = instrumentation.architecturePath();
     const routes = paths.get(effect) ?? new Set<string>();
-    const driven = instrumentation.architectureGenerators.getStore();
+    const driven = instrumentation.architectureDriver.getStore();
     routes.add(JSON.stringify({driven:!!driven,path}));
     paths.set(effect,routes);
   }
+  const drive = driver.driveLifecycle;
+  using drives = observer && spyOn(driver,"driveLifecycle").mockImplementation((...args) =>
+    instrumentation.architectureDriver.run(true,() => {
+      trace("drive");
+      return drive(...args);
+    }));
   const step = engine.step;
-  using searches = spyOn(engine, "step").mockImplementation((state, input) => {
-    const decision = step(state, input);
-    if (decision.effects.some(effect => effect.action.kind === "search")) trace("discover");
-    return decision;
+  using reductions = observer && spyOn(engine,"step").mockImplementation((state,input) => {
+    // Admission is synchronous with the request. Every subsequent acquisition
+    // transition must come through the worker's driver.
+    if (input.event.kind !== "reserve-items") trace("reduce");
+    return step(state,input);
   });
   let deferred = false;
-  const probing = new AsyncLocalStorage<boolean>();
-  const probe = candidates.replacementAvailable;
-  using probes = spyOn(candidates,"replacementAvailable").mockImplementation(input =>
-    probing.run(true,() => { trace("replace"); return probe(input); }));
-  const outage = () => {
-    expect(probing.getStore()).toBe(true);
-    deferred = true;
-  };
-  const { services:ports, failed, alternate, items, root, bytes, bind, io, writer } = await recoveryOffers(f, family, late ? outage : undefined);
+  const outage = () => { deferred = true; };
+  const { services:ports, failed, alternate, items, root, bytes, bind, io } = await recoveryOffers(f, family, late ? outage : undefined);
+  const promoted: string[][] = [];
+  const stalled: string[][] = [];
+  const commit = engineJournal.commitEvent;
+  using commits = spyOn(engineJournal,"commitEvent").mockImplementation((...args) => {
+    const [db,,,decision] = args;
+    commit(...args);
+    for (const reason of decision.reasons) if (reason.reason === "no-progress") {
+      stalled.push([...reason.evidence]);
+      trace("replace");
+    }
+    if (decision.effects.some(e => e.action.kind === "search")) trace("discover");
+    const activated = decision.changes.filter(c => c.kind === "activate");
+    if (activated.length) {
+      expect(db.inTransaction).toBe(true);
+      promoted.push(activated.map(c => c.item).sort());
+      trace("promote");
+    }
+  });
   using providers = bind?.();
   const services: Partial<WorkerHost> = ports;
   const client = journeyClient(services);
@@ -252,39 +235,23 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     }
     return result;
   });
-  const promoted: string[][] = [];
-  const activate = activation.activateVerified;
-  using publications = spyOn(activation,"activateVerified").mockImplementation(input =>
-    activate({
-      ...input,
-      promote(verified) {
-        expect(f.db.inTransaction).toBe(true);
-        const result = input.promote(verified);
-        trace("promote");
-        promoted.push([...verified].sort());
-        return result;
-      },
-    }));
   const adds: string[] = [];
   function accepted(id:string) {
     adds.push(id);
     if (id === alternate) throw Error("Lost alternate reply");
   }
-  let at = Date.now();
-  function stall<T extends observation.TransferObservation>(row:T) {
-    at += 11 * 60_000;
-    return { ...row, complete:false, state:"downloading" as const, bytesDone:0,
-      downloadBytesPerSecond:0, observedAt:new Date(at).toISOString() };
-  }
   const video = services.movieServices?.client ?? services.tvServices?.client;
-  // Video fixtures already advance their own stall clocks.
-  if (!video) {
-    const inspect = client.inspect.bind(client);
-    client.inspect = async (ref, files) => {
-      const row = await inspect(ref, files);
-      return ref.nativeId === failed && row.state !== "inactive" ? stall(row) : row;
-    };
-  }
+  // Drive the worker through the real stall window. Video clients report
+  // their own timestamps, which can start later than the scheduler clock.
+  let at = Date.now();
+  const inspect = client.inspect.bind(client);
+  client.inspect = async (ref, files) => {
+    const row = await inspect(ref, files);
+    if (ref.nativeId !== failed || row.state === "inactive") return row;
+    at = Math.max(at,Date.parse(row.observedAt)) + 11 * 60_000;
+    return { ...row, complete:false, state:"downloading", bytesDone:0,
+      downloadBytesPerSecond:0, observedAt:new Date(at).toISOString() };
+  };
   const add = client.ensureAdded.bind(client);
   client.ensureAdded = async input => {
     trace("add");
@@ -295,8 +262,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     accepted(ref.nativeId);
     return ref;
   };
-  using removal = spyOn((services.bookTorrentClient ?? video ?? services.itemServices!.client),"removeRecord");
-  using retirement = services.itemServices && spyOn(services.itemServices.retirement,"removeRecord");
+  using removal = spyOn(services.bookTorrentClient ?? video!,"removeRecord");
   using pause = video ? spyOn(video,"quiesce") : undefined;
   const waiting = () => f.db.query(`SELECT o.state_json FROM operations o
     JOIN lifecycle_acquisition_transfers x ON o.id='acquisition:' || x.acquisition_id
@@ -312,7 +278,16 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     expect(links).toHaveLength(1);
     expect(observer.collect().filter(row=>row.effect==="link").map(row=>JSON.parse(row.identity))).toEqual(links);
   }
-  expect(searches.mock.results.some(r => r.type === "return" && r.value.effects.some(e => e.action.kind === "search"))).toBe(true);
+  expect(commits.mock.calls.some(([, , , d]) => d.effects.some(e => e.action.kind === "search"))).toBe(true);
+  const {owner, original} = f.db.query<{owner:string;original:string}, [string]>(`SELECT x.acquisition_id AS owner,t.id AS original
+    FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON x.transfer_id=t.id
+    WHERE t.native_id=?`).get(failed)!;
+  const rejected = () => engineJournal.journal(f.db,owner).read().flatMap(row => {
+    if (!row.decision) return [];
+    const {changes} = JSON.parse(row.decision) as Decision;
+    return changes.flatMap(c => c.kind === "set-attempt" && c.attempt.phase === "rejected"
+      ? [[c.attempt.item,c.attempt.transfer,c.attempt.reason]] : []);
+  }).sort();
   const first = waiting();
   expect(adds).toEqual([failed]);
   expect(inventory(f).files).toEqual([]);
@@ -320,9 +295,10 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   expect(waiting()).toEqual(first);
   if (late) {
     await dispatchUntil(f,services,() => deferred);
+    expect(stalled).toEqual([[original]]);
     expect(waiting()).toHaveLength(1);
     expect(adds).toEqual([failed]);
-    expect(f.db.query("SELECT sequence FROM lifecycle_events WHERE event='candidate-rejected'").values()).toEqual([]);
+    expect(rejected()).toEqual([]);
     if (pause) expect(pause).not.toHaveBeenCalled();
     await reopen();
   }
@@ -330,33 +306,37 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   const run = () => dispatchUntil(f,services,() => inventory(f).files.length === items.length);
   await expect(run()).rejects.toThrow("Lost alternate reply");
   expect(adds).toEqual([failed,alternate]);
-  const holds = () => f.repo.registrations.state({clientId:client.id,infoHash:alternate}).users;
-  const revision = () => f.repo.registrations.state({clientId:client.id,infoHash:alternate}).useRevision;
-  const pendingRevision = revision();
-  const pendingHold = holds();
-  expect(pendingHold).toHaveLength(1);
+  expect(stalled).toEqual(late ? [[original],[original]] : [[original]]);
+  // The pending effect itself protects the acquisition until reconciliation.
+  const latest = () => engineJournal.journal(f.db,owner).read().at(-1)!;
+  const unresolved = latest();
+  const intent = (JSON.parse(unresolved.decision!) as Decision).effects[0]!;
+  expect(intent.action).toMatchObject({kind:"add",expected:{revision:alternate}});
+  const forget = () => f.db.transaction(() => engineJournal.forgetJournals(f.db,[owner]))();
+  expect(forget).toThrow("Unresolved acquisition effects prevent removal");
   const pending = inventory(f);
   expect(pending.files).toEqual([]);
-  const rejected = () => f.db.query(`SELECT item_id, reference ->> '$.reason', reference ->> '$.action'
-    FROM lifecycle_events WHERE event='candidate-rejected' ORDER BY item_id`).values();
-  const decisions = [...items].sort().map(id => [id,"stalled","next"]);
+  const decisions = [...items].sort().map(id => [id,original,"no-progress"]);
   expect(rejected()).toEqual(decisions);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
   await reopen();
   expect(inventory(f)).toEqual(pending);
-  expect(holds()).toEqual(pendingHold);
+  expect(latest()).toEqual(unresolved);
+  expect(forget).toThrow("Unresolved acquisition effects prevent removal");
   await run();
   await reopen();
   if (io) expect(io.searches).toBe(late ? 3 : 1);
-  expect(holds()).toEqual([]);
-  expect(revision()).toBe(pendingRevision + 1);
+  const followUp = engineJournal.journal(f.db,owner).read(unresolved.turn).flatMap(row =>
+    row.decision ? (JSON.parse(row.decision) as Decision).effects.map(e => e.action) : []);
+  expect(followUp.filter(a => a.kind === "reconcile")).toMatchObject([{original:intent.id}]);
+  expect(followUp.some(a => a.kind === "add")).toBe(false);
   expect(adds).toEqual([failed,alternate]);
   expect(removal).not.toHaveBeenCalled();
-  if (retirement) expect(retirement).not.toHaveBeenCalled();
   if (pause) expect(pause.mock.calls.map(([ref]) => ref.nativeId)).toEqual([failed]);
   expect(rejected()).toEqual(decisions);
-  expect(f.db.query("SELECT native_id FROM lifecycle_transfers ORDER BY native_id").values().flat())
-    .toEqual([failed,alternate].sort());
+  expect(f.db.query(`SELECT x.acquisition_id,t.native_id FROM lifecycle_transfers t
+    LEFT JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id ORDER BY t.native_id`).values())
+    .toEqual([failed,alternate].sort().map(id => [owner,id]));
   expect(f.db.query("SELECT DISTINCT version_id FROM lifecycle_publications").values()).toHaveLength(1);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
   expect(f.db.query(`SELECT p.item_id,t.native_id FROM lifecycle_publications p
@@ -364,7 +344,6 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active' ORDER BY p.item_id`).values())
     .toEqual([...items].sort().map(id => [id,alternate]));
   const after = inventory(f);
-  if (writer !== undefined) expectBookWriter(f,writer,[failed,alternate]);
   expect(after.files.map(row => row[0])).toEqual([...items].sort());
   for (const [item,,file] of after.files) {
     const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;
@@ -407,7 +386,7 @@ function claims(f: Host, userId: number) {
 
 // Kill the real worker first after the client accepts the add, then after
 // the destination has proven every file but before the activation commits.
-for (const { family } of journeys) test(family + ": recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand", async () => {
+for (const family of journeys) test(family + ": recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand", async () => {
   await using f = await pressure.fixture();
   using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected network request"));
   const app = await scenario(f, "recover-copy-" + family, family === "synthetic album");
@@ -444,7 +423,7 @@ for (const { family } of journeys) test(family + ": recover a lost add and inter
   const acquisitions = db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions").all();
   expect(acquisitions).toHaveLength(1);
   const { id } = acquisitions[0]!;
-  const decisions = () => journal(db,id).read().flatMap(row => row.decision ? [JSON.parse(row.decision) as Decision] : []);
+  const decisions = () => engineJournal.journal(db,id).read().flatMap(row => row.decision ? [JSON.parse(row.decision) as Decision] : []);
   const effects = () => decisions().flatMap(d => d.effects);
   const activeChanges = () => decisions().flatMap(d => d.changes.filter(c => c.kind === "activate"));
   await app.run("crash");
@@ -506,7 +485,7 @@ for (const { family } of journeys) test(family + ": recover a lost add and inter
   expect(offline).not.toHaveBeenCalled();
 }, 45_000);
 
-for (const { family } of journeys) test(family + ": cross-seed exact published files after a lost seed-only reply", async () => {
+for (const family of journeys) test(family + ": cross-seed exact published files after a lost seed-only reply", async () => {
   await using f = await pressure.fixture();
   using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network request"));
   const {repo,root} = f;
@@ -560,123 +539,54 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   expect(app.sql("PRAGMA foreign_key_check")).toEqual([]);
 },45_000);
 
-for (const { family } of journeys) test(family + ": resume a partial upgrade across restarts without replacing the transfer", async () => {
+for (const family of journeys) test(family + ": resume a partial upgrade across restarts without replacing the transfer", async () => {
   await using f = await pressure.fixture();
-  const upgrade = await prepareUpgrade(f, family, false);
-  const { job, nativeId, items, root, replacement } = upgrade;
-  const services: Partial<WorkerHost> = upgrade.services;
-  const before = inventory(f);
-  const notices = () => f.db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:delivery:v1:event:*' ORDER BY key").values();
-  const initialNotices = notices();
-  expect(initialNotices.length).toBeGreaterThan(0);
-  let bytes = 7;
-  const partial = (row: observation.TransferObservation) => ({
-    state:"downloading" as const, complete:false, downloadBytesPerSecond:1, bytesDone:bytes,
-    observedAt:new Date(Date.parse(row.observedAt) + bytes).toISOString(),
-  });
-  // Change only the external client's report. Registration, parking and
-  // resumption all run through the dispatcher, including after database reopen.
-  const client = journeyClient(services);
-  const inspect = client.inspect.bind(client);
-  client.inspect = async (ref, files) => {
-    const row = await inspect(ref, files);
-    return bytes && ref.nativeId === nativeId && row.complete ? { ...row, ...partial(row) } : row;
+  const { before, nativeId, app, sends, verify, upgrade } = await prepareUpgrade(f, family);
+  const notices = app.notices();
+  expect(notices).toBeGreaterThan(0);
+  const progress = () => f.db.query<{started:number; done:number},[string]>(`
+    SELECT c.value->>'$.transfer.progress.startedAt' AS started,c.value->>'$.transfer.progress.lastBytes' AS done
+    FROM lifecycle_engine_events e JOIN operations o ON o.id='acquisition:'||e.acquisition_id,
+      json_each(e.decision,'$.changes') c
+    WHERE e.acquisition_id=? AND o.status='waiting' AND c.value->>'$.kind'='record-transfer'
+    ORDER BY e.turn DESC LIMIT 1`).get(upgrade().id);
+  const advance = async (bytes:number) => {
+    f.repo.operations.signalTransfers();
+    await app.run("progress-"+nativeId+"-"+bytes);
+    expect(sends()).toHaveLength(1);
+    expect(active(f)).toEqual(before);
+    expect(progress()?.done).toBe(bytes);
   };
-  using add = spyOn(client,"ensureAdded");
-  using observe = spyOn(observation,"observeTransfers");
-  const progress = () => f.db.query<{ started:number; done:number }, [string]>(`
-    SELECT json_extract(m.value,'$.saved.progress.startedAt') started,
-           json_extract(m.value,'$.saved.progress.lastBytes') done
-    FROM operations o, json_each(o.state_json,'$.members') m
-    WHERE o.status='waiting' AND o.stage='observe-transfer' AND json_extract(m.value,'$.nativeId')=?`).get(nativeId);
-  const advance = () => dispatchUntil(f,services,() => progress()?.done === bytes);
-  await advance();
-  const first = progress()!;
+  await advance(7);
+  const first=progress()!;
   expect(first.started).toBeInteger();
-  const pending = inventory(f);
-  expect(pending.files).toEqual(before.files);
-  expect(pending.transfers).toEqual([...before.transfers,[nativeId]]);
-  await f.reopen();
-  expect(progress()).toEqual(first);
-  observe.mockClear();
-  bytes = 14;
-  await advance();
-  expect(observe).toHaveBeenCalled();
-  await f.reopen();
-  expect(progress()).toEqual({ started:first.started, done:bytes });
+  const pending=inventory(f);
+  await advance(14);
+  expect(progress()).toEqual({started:first.started,done:14});
   expect(inventory(f)).toEqual(pending);
-  observe.mockClear();
-  bytes = 0;
-  await dispatchUntil(f,services,() => f.repo.jobs.getJobStatus(job) === "succeeded" &&
-    inventory(f).files.every(row => !before.files.some(old => old[1] === row[1])));
-  await f.reopen();
+  f.repo.operations.signalTransfers();
+  await app.run();
+  expect(app.notices()).toBe(notices);
   expect(progress()).toBeNull();
-  expect(notices()).toEqual(initialNotices);
-  expect(observe).toHaveBeenCalled();
-  expect(add.mock.calls).toHaveLength(1);
-  if (family === "book") expectBookWriter(f,job,[nativeId]);
-  const after = inventory(f);
-  expect(after.attempts).toEqual(pending.attempts);
-  expect(after.transfers).toEqual(pending.transfers);
-  expect(after.files.map(row => row[0])).toEqual([...items].sort());
-  for (const [item,,file] of after.files) {
-    const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;
-    expect(readFileSync(resolve(root,row.path))).toEqual(replacement[items.indexOf(String(item))]!);
-  }
-}, 15000);
+  verify();
+}, 30000);
 
-for (const { family } of journeys) test(family + ": keep the original through interrupted upgrade verification and promote only verified coverage", async () => {
+for (const family of journeys) test(family + ": keep the original through interrupted upgrade verification and promote only verified coverage", async () => {
   await using f = await pressure.fixture();
-  const { services, job, items, nativeId, root, replacement } = await prepareUpgrade(f, family);
-  const expected = [...items].sort();
-  const before = inventory(f);
-  expect(before.files.map(row => row[0])).toEqual(expected);
-  const paths = (files: typeof before.files) => files.map(row => {
-    const file = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(row[2]))!;
-    return resolve(root,file.path);
-  });
-  const original = paths(before.files);
-  const bytes = original.map(path => readFileSync(path));
-  const writer=f.repo.jobs.getJobExecution(job)!.run_id.slice("acquisition:".length);
+  const {before,subjects,app,verify,upgrade} = await prepareUpgrade(f,family);
+  await app.run("crash-before-activation");
+  expect(app.count("interrupted-activation")).toBe(1);
+  expect(active(f)).toEqual(before);
+  const writer=upgrade().id;
   const proofs=()=>f.db.query(`SELECT event->>'$.receipt.result.value.result.proof'
     FROM lifecycle_engine_events WHERE acquisition_id=? AND event->>'$.receipt.result.kind'='publication'
       AND event->>'$.receipt.result.value.result.kind'='ready' ORDER BY turn`).values(writer).flat();
-  using registration = spyOn(effects,"execute");
-  using destination = interruptVerifiedPublication(f,()=>expect(inventory(f).files).toEqual(before.files));
-  const run = () => dispatchUntil(f,services,() => {
-    const { files } = inventory(f);
-    return f.repo.jobs.getJobStatus(job) === "succeeded" && files.length === items.length &&
-      files.every(row => !before.files.some(old => old[1] === row[1]));
-  });
-  await expect(run()).rejects.toBeInstanceOf(LostLease);
   const saved=proofs();
-  expect(saved).toEqual([expect.any(String)]);
-  const pending = inventory(f);
-  expect(pending.files).toEqual(before.files);
-  expect(pending.transfers).toEqual([...before.transfers,[nativeId]]);
-  await f.reopen();
-  expect(inventory(f)).toEqual(pending);
-  expect(original.map(path => readFileSync(path))).toEqual(bytes);
-  await run();
-  expect(proofs()).toHaveLength(items.length);
-  expect(proofs()[0]).toEqual(saved[0]);
+  expect(saved).toEqual(subjects.map(()=>expect.any(String)));
+  await app.run();
+  expect(proofs()).toEqual(saved);
   expect(f.db.query(`SELECT c.value->>'$.item' FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
-    WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate' ORDER BY 1`).values(writer).flat()).toEqual(expected);
-  expect(registration.mock.calls.flatMap(([action]) => action.kind === "add" ? [action.expected.revision] : [])).toEqual([nativeId]);
-  await f.reopen();
-  if (family === "book") expectBookWriter(f,job,[nativeId]);
-  const after = inventory(f);
-  expect(after.transfers).toEqual(pending.transfers);
-  expect(after.attempts).toEqual(pending.attempts);
-  expect(after.files.map(row => row[0])).toEqual(expected);
-  expect(new Set(after.files.map(row => row[1])).size).toBe(1);
-  expect(before.files.some(row => row[1] === after.files[0]![1])).toBe(false);
-  expect(original.map(path => readFileSync(path))).toEqual(bytes);
-  expect(paths(after.files).map(path => readFileSync(path))).toEqual(expected.map(id => replacement[items.indexOf(id)]!));
-  expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toHaveLength(new Set(before.files.map(row => row[1])).size + 1);
-  expect(f.db.query(`SELECT a.status FROM lifecycle_acquisitions a
-    WHERE a.reason='upgrade' OR EXISTS (SELECT 1 FROM lifecycle_release_sources s
-      WHERE s.acquisition_id=a.id AND s.reason='upgrade')`).values()).toEqual([["finished"]]);
-  expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
-  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-}, 15000);
+    WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate' ORDER BY 1`).values(writer).flat())
+    .toEqual(subjects.map(row=>row.item_id));
+  verify();
+}, 30000);

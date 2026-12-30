@@ -18,7 +18,7 @@ import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types"
 import type { TorrentClient } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { publishTvVersion, tvRoots } from "../../src/tv/publication";
+import { reconcileTvView, tvRoots } from "../../src/tv/publication";
 import { tvSourceFiles } from "../../src/tv/source-reuse";
 import { claimMaintenance, finishFixtureVideo } from "./pressure";
 
@@ -41,7 +41,6 @@ export async function packFixture() {
   const revision = () => repo.tv.target(targetId)!.revision;
   const trackerStats = [{ id: 1, announce: "https://tracker.invalid/announce", hasAnnounced: true,
     lastAnnounceSucceeded: false, lastAnnounceTimedOut: false, lastAnnounceTime: Math.floor(Date.now() / 1000), lastAnnounceResult: "Unregistered torrent" }];
-  const publishLibrary = { scan: async () => {}, verify: async () => true };
   async function version(coverage: number[][], replacement = false) {
     const name = randomUUID(), location = { rootId: "tv" as const, relativePath: name };
     const directory = path.join(root, "downloads", name);
@@ -65,8 +64,13 @@ export async function packFixture() {
     })) })));
     const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true, source: prepared.source,
       plan: { files: coverage.map((episodeIds, fileIndex) => ({ fileIndex, episodeIds })) } }, files);
-    await publishTvVersion({ repo: repo.tv, targetId, versionId, roots, library: publishLibrary,
-      ...(replacement && { guard: { expectedRevision, validate() {}, verifyRoster: async () => true } }) });
+    // Retirement starts with a previously verified selection.
+    repo.tv.stagePublication(targetId, versionId, expectedRevision);
+    repo.tv.promotePublication(targetId, versionId, expectedRevision, {
+      verified: coverage.flat().map(id => "tv:" + targetId + ":" + id), verifiedSeasonPack: replacement || undefined,
+    });
+    repo.tv.clearPublication(targetId, versionId);
+    await reconcileTvView(repo.tv, roots);
     finishFixtureVideo(repo, "tv", acquisition.id);
     const record = { id: torrentId + 100, hashString: ref.nativeId, downloadDir: directory, labels: ["Podible TV", "Podible Seed Only"],
       status: 6, leftUntilDone: 0, secondsSeeding: MINIMUM_SEED_SECONDS, totalSize: manifest.size, sizeWhenDone: manifest.size,

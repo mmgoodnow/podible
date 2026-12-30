@@ -12,7 +12,7 @@ import { retirementSweep } from "./retirement-sweep";
 // Expose the acquired registration to maintenance through Transmission's RPC
 // transport. Only test time and the daemon's seed counter advance independently.
 export async function maintenanceJourney(f:Awaited<ReturnType<typeof fixture>>, client:TorrentClient,
-  nativeId:string, media:"books"|"movies"|"tv") {
+  nativeId:string, media:"books"|"movies"|"tv", readers?:Parameters<typeof retirementSweep>[4]) {
   const ref = {clientId:client.id,nativeId};
   const {downloadRoot} = await storagePaths(f.settings,media);
   const label = {books:"Podible Books",movies:"Podible Movies",tv:"Podible TV"}[media];
@@ -61,6 +61,6 @@ export async function maintenanceJourney(f:Awaited<ReturnType<typeof fixture>>, 
   }) as typeof fetch;
   const daemon = transmissionRetirementDaemon(client.id,{readIdentity:()=>identity,fetcher,now:()=>now});
   const pass = () => retirementSweep(f,media==="books"?"books":"screen",
-    {daemon,now:()=>now,readIdentityDigest:()=>retirementDigest(identity)});
+    {daemon,now:()=>now,readIdentityDigest:()=>retirementDigest(identity)},undefined,readers);
   return {state,pass,daemon};
 }

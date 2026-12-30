@@ -3,7 +3,7 @@ import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { orderedRegistration } from "@podible/engine/parts";
 import { feedBatches } from "@podible/engine/feed";
 import type { Database } from "bun:sqlite";
-import { AttemptStore, InventoryStore, DemandStore, LifecycleStore } from "@podible/lifecycle/store";
+import { InventoryStore, DemandStore, LifecycleStore } from "@podible/lifecycle/store";
 import { inventory, persistedScope } from "./admission-scope";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import type { LibraryStore } from "../library-store";
@@ -28,16 +28,6 @@ export class ItemJobs {
     private retention: RequestRestoration) {
     this.store = new LifecycleStore(db, undefined, guard);
     this.retirement = registrationRetirement(db,guard);
-  }
-
-  // A returning request may find its predecessor's add before cancellation
-  // settles. A hash held by an unrelated operation is not permission to join.
-  withdrawnDownload(id:string, {transfer,release}:Selection) {
-    if (this.store.status(id) !== "cancelled") return false;
-    const latest = new AttemptStore(this.db).decisions(id).at(-1);
-    if (latest?.event !== "candidate-selected") return false;
-    const decision = JSON.parse(latest.reference);
-    return decision.transferId === transfer.id && decision.releaseId === release.id;
   }
 
   assertDownload(acquisitionId:string, part:Selection, location:DownloadLocation) {
