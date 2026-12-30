@@ -1,5 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { journal } from "@podible/lifecycle/engine-journal";
+import { projectSharedPublications, stagedShares } from "@podible/lifecycle/shared-publications";
+import { typedAll } from "@podible/database";
+import type { Decision } from "@podible/engine/values/engine";
+import { previousDatabase } from "../fixtures/operation-upgrade";
+import { openDatabase } from "../../src/db";
 import { step } from "@podible/engine/step";
 import { restore } from "../../src/runtime/lifecycle-session";
 import { join } from "node:path";
@@ -88,6 +93,69 @@ test("a second TV policy publishes its own verified season from a measured pack 
     expect(realpathSync(proof.link)).toBe(proof.object);
     expect(realpathSync(initial[i]!.link)).toBe(proof.object);
   }
+});
+
+test("pending shared publication keeps its exact grant across restart and upgrade",async()=>{
+  await using f=await fixture();
+  const s=series(f);
+  using ports=s.providers();
+  const keys=s.keys.slice(0,1);
+  s.tv.addPack("first",keys);
+  const first=s.request(keys);
+  await s.run(first,1);
+  expect(f.db.query("SELECT * FROM lifecycle_shared_publications").all()).toEqual([]);
+  s.tv.clearOffers();
+  const second=s.request(keys,s.alternate);
+  let checked=0;
+  s.tv.services.library.verify=async()=>{ checked++; return false; };
+  const tick=operationDispatcher({...f.context,tvServices:s.tv.services});
+  for (let i=0;i<10 && !checked;i++) await tick();
+  expect(checked).toBeGreaterThan(0);
+  expect(s.episodes(second)).toHaveLength(0);
+  const pending=typedAll(f.db,stagedShares());
+  expect(pending).toHaveLength(1);
+  const {publisher,version,item,storage}=pending[0]!;
+  const original=s.episodes(first)[0]!;
+  expect(item).toBe("tv:"+second+":"+original.episode_id);
+  expect(storage).toBe("tv:"+original.version_id);
+  expect(publisher).not.toBe(s.proofs(first)[0]!.publisher);
+
+  const path=join(f.root,"pending.sqlite");
+  previousDatabase(f.db,path).close();
+  using upgraded=openDatabase(path);
+  const stages=journal(upgraded,publisher).read().flatMap(row=>row.decision ?
+    (JSON.parse(row.decision) as Decision).changes : []);
+  const stage=stages.find(c=>c.kind==="stage-version" && c.version.id===version);
+  if (stage?.kind!=="stage-version" || !stage.version.reusedFrom) throw Error("Missing shared stage");
+  // A completed decision can disappear without losing private publication authority.
+  expect(upgraded.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",[publisher]).changes)
+    .toBeGreaterThan(0);
+  expect(typedAll(upgraded,stagedShares(publisher))).toEqual(pending);
+  upgraded.transaction(()=>{
+    const retire={kind:"retire",version} as const;
+    projectSharedPublications(upgraded,s.proofs(first)[0]!.publisher,[retire]);
+    expect(typedAll(upgraded,stagedShares(publisher))).toEqual(pending);
+    projectSharedPublications(upgraded,publisher,[retire]);
+    expect(typedAll(upgraded,stagedShares())).toEqual([]);
+    projectSharedPublications(upgraded,publisher,[stage]);
+    expect(typedAll(upgraded,stagedShares())).toEqual(pending);
+    const crossed={...stage,version:{...stage.version,reusedFrom:{...stage.version.reusedFrom!,publication:"another"}}};
+    expect(()=>projectSharedPublications(upgraded,publisher,[crossed])).toThrow("Changed shared publication");
+    expect(typedAll(upgraded,stagedShares())).toEqual(pending);
+    upgraded.run("UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=? AND item_id=?",[publisher,item]);
+    expect(typedAll(upgraded,stagedShares())).toEqual([]);
+  })();
+
+  await f.reopen();
+  expect(typedAll(f.db,stagedShares(publisher))).toEqual(pending);
+  s.tv.services.library.verify=async()=>true;
+  try {
+    setSystemTime(Date.now()+60_000);
+    await s.run(second,1);
+  } finally { setSystemTime(); }
+  expect(s.episodes(second)).toEqual(s.episodes(first));
+  expect(s.tv.sourceAdds).toBe(1);
+  expect(f.db.query("SELECT * FROM lifecycle_shared_publications").all()).toEqual([]);
 });
 
 test("a TV request combines already verified episodes and a remote remainder under one publisher",async()=>{
@@ -183,11 +251,20 @@ test("a TV handoff revalidates earlier episodes when the last destination verifi
     const {state,input}=restore(owner,[...rows.slice(0,index),{...row,decision:null}]);
     expect(step(state,input)).toEqual(JSON.parse(row.decision!));
   }
-  // The exact same narrower partition without a retired local source would
-  // silently lose an authorized episode. The original grant must still win.
+  // The current retirement alone explains why the handoff narrowed. It is
+  // never permission to stage the sibling's files, even after a restart.
+  const retired=typedAll(db,stagedShares(owner,true));
+  expect(retired).toHaveLength(1);
+  expect(retired[0]!.item).toBe("tv:"+second+":"+s.episodes(first)[0]!.episode_id);
+  const path=join(f.root,"retired.sqlite");
+  previousDatabase(db,path).close();
+  using upgraded=openDatabase(path);
+  upgraded.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",[owner]);
+  expect(typedAll(upgraded,stagedShares(owner,true))).toEqual(retired);
+  expect(typedAll(upgraded,stagedShares(owner))).toEqual([]);
+  // Without the direct fact the same handoff is unsafe, even with its entire journal.
   expect(()=>db.transaction(()=>{
-    expect(db.run(`UPDATE lifecycle_engine_events SET decision=replace(decision,'"kind":"retire"','"kind":"removed"')
-      WHERE acquisition_id=? AND decision LIKE '%"kind":"retire"%'`,[owner]).changes).toBe(1);
+    expect(db.run("DELETE FROM lifecycle_shared_publications WHERE acquisition_id=?",[owner]).changes).toBe(1);
     projectContinuation(db,{familyIdentities:builtinIdentities},owner);
   })()).toThrow("Missing or mixed continuation grant");
   expect(s.tv.sourceAdds).toBe(1);

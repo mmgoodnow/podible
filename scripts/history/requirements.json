@@ -331,6 +331,7 @@
       "unit/lifecycle-step.test.ts#each member needs its own local proof until the entire group activates",
       "unit/lifecycle-step.test.ts#sharing an ordered recording requires a verified gap-free sequence under both requests",
       "integration/tv-local-reuse.test.ts#a second TV policy publishes its own verified season from a measured pack without another transfer",
+      "integration/tv-local-reuse.test.ts#pending shared publication keeps its exact grant across restart and upgrade",
       "integration/tv-local-reuse.test.ts#a TV request combines already verified episodes and a remote remainder under one publisher",
       "integration/tv-local-reuse.test.ts#a missing TV receipt cannot borrow another episode's evidence and a wrong quality cannot authorize sharing",
       "integration/tv-local-reuse.test.ts#a TV handoff revalidates earlier episodes when the last destination verifies",
@@ -572,6 +573,7 @@
       "acceptance/performances.test.ts#a wrong alternate narration is repaired for its viewer without replacing the default recording",
       "acceptance/performances.test.ts#replaying a repaired default report cannot target a named request for the same recording",
       "architecture/lifecycle-book-imports.test.ts#A wrong-file report requires the caller's live demand and repairs an equal-quality copy",
+      "integration/publication-facts.test.ts#an accepted book report survives an interrupted upgrade and restart without decision history",
       "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
       "integration/book-quality.test.ts#defective stored contributions cannot return through retry or fallback",
       "architecture/lifecycle-book-upgrades.test.ts#A newly confirmed defect in an earlier part blocks a replacement"

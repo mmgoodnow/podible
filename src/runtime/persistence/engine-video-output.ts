@@ -7,7 +7,7 @@ import { sql, typedAll, typedGet } from "@podible/database";
 import type { File, Version, Publication } from "@podible/engine/values/engine";
 import { playbackEvidence } from "@podible/lifecycle/publication-facts";
 import { fingerprint } from "@podible/lifecycle/rankings";
-import { stagedShares } from "@podible/lifecycle/engine-journal";
+import { stagedShares } from "@podible/lifecycle/shared-publications";
 import { InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { movieLink } from "@podible/movies/plex";
 import { tvdbAiredNumber, tvLink } from "@podible/tv/plex";
@@ -92,13 +92,16 @@ function checkObject(source: File, object: string, retained=false) {
   fileIdentity(source,object);
 }
 
-function privateVersion(db: Database, request: LibraryRequest, item: string) {
+function privateVersion(db: Database, request: LibraryRequest, item: string, version?: Version) {
+  const authorized = version?.reusedFrom ? sql`EXISTS (
+    SELECT 1 FROM (${stagedShares(request.acquisition)}) s
+    WHERE s.version=${version.id} AND s.storage=${version.reusedFrom.publication}
+      AND s.storage=v.id AND s.item=f.item_id)` : sql`v.acquisition_id=${request.acquisition}`;
   const rows = typedAll(db, sql<{ id: number; file: string }>`
     SELECT k.id, f.file_id AS file FROM lifecycle_versions v
     JOIN ${sql.table(request.movie ? "movie_version_keys" : "tv_version_keys")} k ON k.version_id=v.id
     JOIN lifecycle_version_files f ON f.version_id=v.id
-    WHERE f.item_id=${item} AND (v.acquisition_id=${request.acquisition} OR EXISTS(
-      SELECT 1 FROM (${stagedShares(request.acquisition)}) s WHERE s.storage=v.id AND s.item=f.item_id))`);
+    WHERE f.item_id=${item} AND ${authorized}`);
   if (rows.length > 1) throw Error("Ambiguous staged video");
   return rows[0];
 }
@@ -120,7 +123,7 @@ function stageShared(db:Database,request:LibraryRequest,version:Version,storage:
   const store=new VersionStore(db);
   store.share(storage,from.item,version.item);
   store.coverPolicy(storage,from.item,version.item,request.acquisition);
-  if (privateVersion(db,request,version.item)?.id!==id) throw Error("Missing shared handoff");
+  if (privateVersion(db,request,version.item,version)?.id!==id) throw Error("Missing shared handoff");
   return id;
 }
 function stage(db: Database, request: LibraryRequest, version: Version, files: (Member & { probe: VideoProbe })[], check: () => void) {
@@ -316,7 +319,7 @@ export function videoDestination(db:Database,config:AppSettings,media:"movies"|"
 export function assertStagedVideo(db:Database, request:LibraryRequest, settings:AppSettings,
   {version,files,proof}:{version:Version;files:File[];proof:{id:number;object:string;link:string;serverPath:string}},
   entry:{versionId:number;relativePath:string;contentPath:string}, check:()=>void) {
-  const staged=privateVersion(db,request,version.item);
+  const staged=privateVersion(db,request,version.item,version);
   const kind=request.movie ? "movies" : "tv";
   const {managedRoot,plexViewPath}=settings[kind];
   const configured=settingsStore(db,check).readSettings()?.[kind];
@@ -337,7 +340,7 @@ export function activateVideo(db: Database, request: LibraryRequest,
   if (!id) throw Error("Missing playback proof");
   const groups = new Map<number,string[]>();
   for (const {version,files,proof,publication} of batch) {
-    const staged = privateVersion(db, request, version.item);
+    const staged = privateVersion(db, request, version.item, version);
     const assignment=staged && videoLink(db,family+":"+proof.id,version.item,staged.file);
     const root=path.dirname(path.dirname(proof.object));
     if (!staged || !assignment || staged.id !== proof.id || staged.file !== "managed:" + objectFor(files[0]!).id ||

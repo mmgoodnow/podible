@@ -1,3 +1,5 @@
+import { projectDefects } from "./defect-facts";
+import { completeSharedPublication, projectSharedPublications } from "./shared-publications";
 import { projectObservations, projectPlayback } from "./publication-facts";
 import type { PublishGrant } from "@podible/engine/values/publication";
 import { sql, typedAll, typedGet, typedRun } from "@podible/database";
@@ -57,23 +59,6 @@ export const publicationHandoff = `(
     ))
 )`;
 
-// A shared version is owned by its original acquisition. Its new writer
-// is the open reservation that staged this exact handoff. A policy scope
-// can contain several such versions before their atomic activation.
-export function stagedShares(acquisition?:string, retired=false) {
-  return sql`SELECT a.id AS publisher,c.value->>'$.version.item' AS item,
-      c.value->>'$.version.reusedFrom.publication' AS storage
-    FROM lifecycle_acquisitions a JOIN lifecycle_engine_events e ON e.acquisition_id=a.id
-    JOIN json_each(e.decision,'$.changes') c
-    WHERE a.status=${retired ? 'finished' : 'open'} ${acquisition ? sql`AND a.id=${acquisition}` : sql``}
-      AND c.value->>'$.kind'='stage-version' AND c.value->>'$.version.reusedFrom.publication' IS NOT NULL
-      AND EXISTS (SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.reserved=1
-        AND m.item_id=c.value->>'$.version.item')
-      AND ${retired ? sql`` : sql`NOT`} EXISTS (SELECT 1 FROM lifecycle_engine_events r JOIN json_each(r.decision,'$.changes') d
-        WHERE r.acquisition_id=a.id AND r.turn>=e.turn AND d.value->>'$.kind'='retire'
-          AND d.value->>'$.version'=c.value->>'$.version.id')`;
-}
-
 export type Origin = { sourceJobId?: number; target?: string; metainfo?: Uint8Array; state?: Facts };
 type Turn = { acquisitionId:string; turn:number; facts?:object; metainfo?:Uint8Array };
 export function appendEvent(db: Database, input: Input, origin: Origin = {}, turn?: Turn) {
@@ -132,11 +117,19 @@ export function commitEvent(db: Database, input: Input, facts: Facts, decision: 
   const commit = Object.freeze({id:input.id, decision, sourceJobId:row.sourceJobId ?? undefined, target:row.target ?? undefined});
   active.set(commit,{db,bytes,consumed:false});
   try {
-    if (row.owner) projectObservations(db,row.owner,row.id,decision.changes,grant);
+    if (row.owner) {
+      projectObservations(db,row.owner,row.id,decision.changes,grant);
+      projectSharedPublications(db,row.owner,decision.changes);
+    } else if (row.sourceJobId===null && row.target?.startsWith("defect:")) {
+      projectDefects(db,row.target,row.id,decision.changes);
+    }
     const result: unknown = project(commit);
     if (result instanceof Promise) throw Error("Asynchronous engine projection");
     if (row.owner) for (const change of decision.changes) {
-      if (change.kind==="activate") projectPlayback(db,row.owner,next,change);
+      if (change.kind==="activate") {
+        projectPlayback(db,row.owner,next,change);
+        completeSharedPublication(db,row.owner,change.version);
+      }
     }
     if (bytes!==JSON.stringify(decision)) throw Error("Altered engine projection");
     if (decision.changes.some(c=>c.kind==="assign") && !active.get(commit)?.consumed) throw Error("Unapplied assignment");

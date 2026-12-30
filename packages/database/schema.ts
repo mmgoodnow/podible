@@ -394,6 +394,14 @@ export interface DB {
     "value_json": string;
   };
 
+  "lifecycle_reported_defects": {
+    "id": string;
+    "item_id": string;
+    "sequence": number;
+    "value": string;
+    "seal": string;
+  };
+
   "lifecycle_request_items": {
     "id": string;
     "item_id": string;
@@ -471,6 +479,14 @@ export interface DB {
     "selected_json": string;
     "selected_key": GeneratedAlways<string>;
     "review_json": string | null;
+  };
+
+  "lifecycle_shared_publications": {
+    "acquisition_id": string;
+    "version_id": string;
+    "item_id": string;
+    "storage_id": string;
+    "retired": number;
   };
 
   "lifecycle_source_observations": {

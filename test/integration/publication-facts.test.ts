@@ -6,22 +6,11 @@ import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { observedTransfer, playbackRecord } from "../../src/db/lifecycle/playback-record";
 import { revision } from "../../src/db/lifecycle/installation";
-import { readActive, previousExtents } from "../../src/runtime/persistence/engine-request";
-import { exercise } from "../architecture/lifecycle-book-upgrade";
+import { readActive, previousExtents, reportedDefects } from "../../src/runtime/persistence/engine-request";
+import { previousDatabase } from "../fixtures/operation-upgrade";
+import { credit, exercise, offer } from "../architecture/lifecycle-book-upgrade";
 import { part } from "../architecture/lifecycle-library";
 import { rpcToken } from "../fixtures/rpc";
-
-// Both snapshots retain the worker's original objects and journal.
-function prior(db: Database, path:string, from:62|63=62) {
-  db.run("VACUUM INTO ?",[path]);
-  const old = new Database(path);
-  old.exec("DROP TABLE video_playback_links");
-  if (from===62) old.exec(`DROP TABLE lifecycle_playback_records;
-    DROP TABLE lifecycle_source_observations;
-    DROP TABLE lifecycle_publish_grants`);
-  old.run("UPDATE lifecycle_installation SET revision=?", [from]);
-  return old;
-}
 
 test("current publication facts survive conversion and append without completed decision payloads", () =>
   exercise("playback-current", async ({ app, item, id, original, active, sources, listen }, {db,root,repo,user}) => {
@@ -35,9 +24,9 @@ test("current publication facts survive conversion and append without completed 
       FROM lifecycle_transfers WHERE registration_id IS NOT NULL ORDER BY id`).values();
     const registered=transfers(db);
     expect(registered.map(row=>row[0])).toContain(first.inspections[0]!.inspection.transfer!);
-    for (const from of [62,63] as const) {
+    for (const from of [62,63,64] as const) {
       const path=join(root,from+".sqlite");
-      prior(db,path,from).close();
+      previousDatabase(db,path,from).close();
       using converted=openDatabase(path);
       expect(converted.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
       expect(playbackRecord(converted,key)).toEqual(first);
@@ -85,7 +74,7 @@ test("current publication facts survive conversion and append without completed 
     // it only after playback, acquisition and multi-writer provenance passed.
     for (const row of history) db.run("UPDATE lifecycle_engine_events SET decision=? WHERE id=?",[row.decision,row.id]);
     const appended=join(root,"appended.sqlite");
-    prior(db,appended).close();
+    previousDatabase(db,appended,62).close();
     using upgraded=openDatabase(appended);
     expect(playbackRecord(upgraded,{...key,publisher:latest.owner})).toEqual(current);
     expect(upgraded.query("PRAGMA foreign_key_check").values()).toEqual([]);
@@ -95,7 +84,7 @@ test("missing or conflicting evidence cannot become a verified publication on up
   exercise("playback-missing", async ({item,original}, {db,root}) => {
     const path=join(root,"ambiguous.sqlite");
     {
-      using old=prior(db,path);
+      using old=previousDatabase(db,path,62);
       expect(old.run(`UPDATE lifecycle_engine_events SET decision=json_insert(decision,'$.changes[#]',json((
         SELECT c.value FROM json_each(decision,'$.changes') c WHERE c.value->>'$.kind'='activate' LIMIT 1)))
         WHERE acquisition_id=? AND EXISTS (SELECT 1 FROM json_each(decision,'$.changes') c
@@ -114,3 +103,37 @@ test("missing or conflicting evidence cannot become a verified publication on up
     expect(readActive(restarted,item)).toBe("unverified");
     expect(()=>playbackRecord(restarted,key)).toThrow("Missing publication inspection");
   },{original:[part(1),part(2)]}),60_000);
+
+test("an accepted book report survives an interrupted upgrade and restart without decision history", () =>
+  exercise("report-upgrade", async ({app,id,item,original}, {db,root,user}) => {
+    await app.rpc("library.reportImportIssue", {bookId:id,mediaType:"audio"});
+    const report=reportedDefects(db,[item]);
+    expect(report).toHaveLength(1);
+    const version=playbackRecord(db,{active:original.version,publisher:original.owner,item}).version;
+    expect(report[0]).toMatchObject({item,version:version.id,problem:"wrong-content",
+      evidence:{kind:"report",actor:String(user.id)}});
+    const path=join(root,"reported-64.sqlite");
+    {
+      using old=previousDatabase(db,path);
+      old.exec(`CREATE TRIGGER interrupt_upgrade BEFORE UPDATE ON lifecycle_installation
+        BEGIN SELECT RAISE(ABORT,'Interrupted upgrade'); END`);
+    }
+    expect(()=>openDatabase(path)).toThrow("Interrupted upgrade");
+    {
+      using failed=new Database(path);
+      expect(failed.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[64]]);
+      expect(failed.query(`SELECT name FROM sqlite_schema WHERE name IN
+        ('lifecycle_reported_defects','lifecycle_shared_publications')`).values()).toEqual([]);
+      failed.exec("DROP TRIGGER interrupt_upgrade");
+    }
+    {
+      using converted=openDatabase(path);
+      expect(reportedDefects(converted,[item])).toEqual(report);
+      expect(converted.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE target=?",["defect:"+item]).changes).toBe(1);
+    }
+    using reopened=openDatabase(path);
+    expect(reportedDefects(reopened,[item])).toEqual(report);
+    expect(readActive(reopened,item)).toEqual(version);
+    reopened.run("UPDATE lifecycle_reported_defects SET value=json_set(value,'$.evidence.actor','other')");
+    expect(()=>reportedDefects(reopened,[item])).toThrow("Changed defect report");
+  },{pending:true,original:[offer(credit,"m4b","part1.m4b")]}),45_000);

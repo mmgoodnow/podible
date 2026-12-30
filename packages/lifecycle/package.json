@@ -6,6 +6,8 @@
     "./engine-decision": "./engine-decision.ts",
     "./engine-readings": "./engine-readings.ts",
     "./engine-journal": "./engine-journal.ts",
+    "./defect-facts": "./defect-facts.ts",
+    "./shared-publications": "./shared-publications.ts",
     "./publication-facts": "./publication-facts.ts",
     "./publication-reviews": "./publication-reviews.ts",
     "./test-demands": "./test-demands.ts",

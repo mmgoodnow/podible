@@ -8,6 +8,7 @@ import { videoLink } from "../../db/lifecycle/video-links";
 import { tvFileGroup } from "../../db/lifecycle/video-members";
 import { verifiedSelection } from "../../db/lifecycle/availability";
 import { isBookEditionBlocked } from "../../db/lifecycle/book-editions";
+import { acceptedDefects } from "@podible/lifecycle/defect-facts";
 import { previousExtents } from "@podible/lifecycle/publication-facts";
 import { playbackRecord, type InspectionRecord } from "../../db/lifecycle/playback-record";
 import { attemptDemand, blockedOffer, hasDefects, incompleteClaims, reservationManifest } from "@podible/lifecycle/store";
@@ -326,10 +327,7 @@ export function selectionPin(db: Database, item: string): Pick<Demand, "pin"> {
 // after repair so a later feed announcement cannot reinstall the same copy.
 export function reportedDefects(db: Database, items: readonly string[],
   active: readonly Version[] = [], inspections: readonly Inspection[] = []): Defect[] {
-  const defects = typedAll(db, sql<{ value: string }>`SELECT c.value -> '$.defect' AS value
-    FROM lifecycle_engine_events e JOIN json_each(e.decision, '$.changes') c
-    WHERE e.source_job_id IS NULL AND e.target IN (SELECT 'defect:'||value FROM json_each(${JSON.stringify(items)}))
-      AND c.value ->> '$.kind'='record-defect' ORDER BY e.id`).map(row => JSON.parse(row.value) as Defect);
+  const defects = acceptedDefects(db, items);
   // A confirmed source failure only invalidates a current version when
   // its committed bindings prove that the source actually supplied it.
   if (hasDefects(db)) for (const version of active) {

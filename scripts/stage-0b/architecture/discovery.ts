@@ -81,6 +81,8 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   for (const [file, source] of files) {
     if (file !== journal && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:events|deliveries|terms|readings)\b/i.test(source))
       errors.push(file + " writes the engine journal");
+    if (file !== "src/db/lifecycle/publication-upgrade.ts" && /\blifecycle_engine_events\b/i.test(source) && /\$\.changes\b/.test(source))
+      errors.push(file + " rebuilds current facts from historical engine changes");
     if (source.includes("lifecycle_engine_feed_decisions")) errors.push(file + " uses the separate feed journal");
     if (isolated.test(file)) errors.push("Retired workflow " + file);
     if (file === "packages/engine/consolidation.ts" || file === "packages/policy/quality.ts")
@@ -291,6 +293,7 @@ export function checkDiscoveryControls() {
     ["src/db/lifecycle/book-versions.ts", "export const winner = chooseBookPublications(db, id)"],
     ["src/runtime/persistence/engine-book-output.ts", "if (acceptCandidate(copy)) publish(copy)"],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],
+    [host, `db.query("SELECT c.value FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.changes') c")`],
   ] as const) {
     assert.equal(discoveryViolations(new Map(files).set(file, source), edges).length, 1, source);
   }

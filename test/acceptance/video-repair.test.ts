@@ -51,9 +51,9 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     const api=issues(f,viewer.id);
     let subject:CreateScreenIssue["subject"];
     let sibling:CreateScreenIssue["subject"] | undefined;
+    const movieOffer = media==="movie" ? film.addOffer("original",1920) : undefined;
     if (media==="movie") {
       const request=repo.movies.request(viewer.id, fixtureMovie,policy);
-      film.addOffer("original",1920);
       repo.jobs.admit({kind:"movie",targetId:request.targetId,reason:"initial"});
       subject={media,tmdbId:fixtureMovie.tmdbId};
     } else {
@@ -102,7 +102,8 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     expect(screenIssueSchema.parse((await api.file(subject,original.key)).result).repairQueued).toBe(true);
     expect(db.query("SELECT kind FROM operations WHERE kind<>'acquisition'").values()).toEqual([]);
     expect(db.query("SELECT reason FROM lifecycle_acquisitions ORDER BY rowid").values()).toEqual([["initial"],["recovery"]]);
-    expect(db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toHaveLength(1);
+    expect(db.query("SELECT id FROM lifecycle_reported_defects").values()).toHaveLength(1);
+    expect(db.run("DELETE FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").changes).toBe(1);
     let checking=false;
     const verifiedPaths: string[] = [];
     if (combined) tv.services.library.verify=async (_,files)=>{
@@ -137,6 +138,20 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     expect(replacement[0]!.key).not.toBe(original.key);
     if (sibling) expect((await api.list(sibling)).copies).toEqual([other!]);
     expect((await api.file(subject,original.key)).error?.code).toBe(-32000);
+    if (movieOffer) {
+      // The same source can reappear in RSS after repair, even when its
+      // original report is gone from the journal.
+      const now=new Date().toISOString();
+      repo.releaseInbox.ensureFeed("after-repair",movieOffer.provider,"movie",now);
+      const releaseIds=repo.releaseInbox.ingest("after-repair",[{
+        ...movieOffer,mediaType:"movie",guid:movieOffer.key,leechers:0,raw:movieOffer.attributes,
+      }],now);
+      const feed=repo.jobs.schedule({type:"movie_feed_match",payload:{releaseIds}});
+      await f.run();
+      expect(db.query(`SELECT DISTINCT state->>'$.defects[0].source.identity' FROM lifecycle_engine_events
+        WHERE source_job_id=? AND event->>'$.kind'='batch'`).values(feed.id)).toEqual([[movieOffer.infoHash!]]);
+      expect((await api.list(subject)).copies).toEqual(replacement);
+    }
     expect(ports.stats.snatches).toBe(2);
     expect(pendingDeliveries(db)).toEqual([]);
     if (combined) {
@@ -181,6 +196,7 @@ test("unscoped and unowned reports cannot authorize video replacement", async ()
     f.repo.movies.withdrawRequest(request.requestId);
     expect(screenIssueSchema.parse((await api.file(subject,copy.key)).result).repairQueued).toBeUndefined();
     expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toEqual([]);
+    expect(f.db.query("SELECT id FROM lifecycle_reported_defects").values()).toEqual([]);
     expect(f.db.query("SELECT reason FROM lifecycle_acquisitions").values()).toEqual([["initial"]]);
     expect(f.repo.jobs.listJobsByType("screen_issue_diagnosis")).toHaveLength(3);
     expect((await api.list(subject)).copies).toEqual([copy]);

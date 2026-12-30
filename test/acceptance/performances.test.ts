@@ -190,8 +190,18 @@ test("replaying a repaired default report cannot target a named request for the 
     const issue={...f.params,mediaType:"audio" as const,releaseId:edition.releaseIds[0]!,manifestationId:edition.manifestationId};
     expect((await f.playback()).audio!.manifestationId).toBe(issue.manifestationId);
     expect((await request()).manifestationId).toBe(issue.manifestationId);
+    // FAIL leaves the insert in place until the surrounding transaction rolls back.
+    f.db.exec(`CREATE TEMP TRIGGER interrupt_report AFTER INSERT ON lifecycle_reported_defects
+      BEGIN SELECT RAISE(FAIL,'Report interrupted'); END`);
+    await expect(f.caller.library.reportImportIssue(issue)).rejects.toThrow();
+    f.db.exec("DROP TRIGGER interrupt_report");
+    expect(f.db.query("SELECT id FROM lifecycle_reported_defects").values()).toEqual([]);
+    expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toEqual([]);
+    expect(f.db.query("SELECT id FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([]);
     const {jobId}=await f.caller.library.reportImportIssue(issue);
     expect(await f.caller.library.reportImportIssue(issue)).toMatchObject({jobId});
+    // Both repair and the alias check must survive without the old decision.
+    expect(f.db.run("DELETE FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").changes).toBe(1);
     f.discover("replacement",title);
     await f.observing(jobId);
     await f.complete("replacement");
@@ -200,6 +210,6 @@ test("replaying a repaired default report cannot target a named request for the 
     await expect(f.caller.library.reportImportIssue(issue)).rejects.toMatchObject({code:"NOT_FOUND"});
     expect((await request()).manifestationId).toBe(issue.manifestationId);
     expect(f.db.query("SELECT count(*) FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([[1]]);
-    expect(f.db.query("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.kind'='defect'").values()).toEqual([[1]]);
+    expect(f.db.query("SELECT count(*) FROM lifecycle_reported_defects").values()).toEqual([[1]]);
   } finally {await f.close();}
 },20000);

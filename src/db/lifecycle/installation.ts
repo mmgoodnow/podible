@@ -1,3 +1,5 @@
+import { defectFactsSchema } from "@podible/lifecycle/defect-facts";
+import { sharedPublicationSchema } from "@podible/lifecycle/shared-publications";
 import { journalSchema } from "@podible/lifecycle/engine-journal";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
@@ -6,7 +8,8 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./reservations";
 
-export const revision = 64;
+export const revision = 65;
+export const decisionFactsSchema = defectFactsSchema + sharedPublicationSchema;
 
 // Assign the Plex destination before the first external write. The same
 // physical link can serve several independently selected items.
@@ -25,6 +28,7 @@ export function markInstalled(db: Database) {
   installCatalogSuspensions(db);
   installHandoffs(db);
   db.exec(journalSchema);
+  db.exec(decisionFactsSchema);
   db.exec(videoLinkSchema);
   db.exec(publicationReviewSchema);
   installTestDemands(db);
@@ -53,6 +57,7 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
   if (expected >= 63) required.push("lifecycle_publish_grants","lifecycle_playback_records","lifecycle_source_observations");
   if (expected >= 64) required.push("video_playback_links");
+  if (expected >= 65) required.push("lifecycle_reported_defects","lifecycle_shared_publications");
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
   if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
       !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('lifecycle_engine_events')
