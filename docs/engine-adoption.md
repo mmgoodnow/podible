@@ -262,13 +262,19 @@ obsolete payloads.
 
 ### 4. Cut over once, then prove it on Cyprus
 
+Preserve the book library, playback identities and URLs, reader progress and
+active book work. Old non-book selections, playback views and acquisition
+history can be discarded. Across all media, account for in-flight effects
+and client registrations and protect seeding obligations before retiring
+anything. Keep anything whose ownership or obligations are uncertain.
+
 Cyprus is the only deployment. Inventory its actual schema, queued work,
 in-flight effects, active versions and seed commitments before designing a
 one-time conversion. Rehearse against an isolated snapshot with integrations
 disabled. Drain or map every pending operation, including uncertain adds.
-Compare identities, memberships, reader URLs, progress, cross-seeds and
-obligations row by row. Stop on unknowns. Test restoring the old image and
-its matching database. No permanent compatibility readers.
+Compare book identities, memberships, reader URLs and progress, plus all
+cross-seeds and obligations, row by row. Stop on unknowns. Test restoring
+the old image and its matching database. No permanent compatibility readers.
 
 Treat the production switch as a separate release decision **before any
 push that can activate it**. Use normal CD. Fence intake and writers, take

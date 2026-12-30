@@ -6,13 +6,26 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./reservations";
 
-export const revision = 63;
+export const revision = 64;
+
+// Assign the Plex destination before the first external write. The same
+// physical link can serve several independently selected items.
+export const videoLinkSchema = `
+  CREATE TABLE IF NOT EXISTS video_playback_links(
+    version_id TEXT NOT NULL, item_id TEXT NOT NULL, file_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL, seal TEXT NOT NULL,
+    PRIMARY KEY(version_id,item_id,file_id),
+    FOREIGN KEY(version_id,item_id,file_id) REFERENCES lifecycle_version_files ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS video_link_members ON video_playback_links(relative_path);
+`;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
   installCatalogSuspensions(db);
   installHandoffs(db);
   db.exec(journalSchema);
+  db.exec(videoLinkSchema);
   db.exec(publicationReviewSchema);
   installTestDemands(db);
   db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT");
@@ -39,6 +52,7 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
   if (expected >= 63) required.push("lifecycle_publish_grants","lifecycle_playback_records","lifecycle_source_observations");
+  if (expected >= 64) required.push("video_playback_links");
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
   if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
       !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('lifecycle_engine_events')

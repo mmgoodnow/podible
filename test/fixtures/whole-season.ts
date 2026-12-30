@@ -1,4 +1,4 @@
-import { sealVideoSource, registerVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
+import { reconcileFixtureView, sealVideoSource, registerVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
 import { operationRow } from "./operation-row";
 import { forStateWrite, forTvRetentionService } from "./inputs";
 import { finishFixtureVideo } from "./pressure";
@@ -8,10 +8,11 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
+import { stagePublication } from "../../src/db/lifecycle/publications";
 import { testStores } from "./stores";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
+import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { TvRetentionService, type TvRetentionAdapters } from "../../src/media/tv-retention";
 import { createTvRetentionPlexReader } from "../../src/media/tv-retention-plex";
 import { testWorker } from "../fixtures/native-worker";
@@ -56,14 +57,17 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
     source: { ref: { clientId, nativeId: torrentHash }, offerKey: "verified-season-pack" } },
     files.map(({ id, relativePath, sizeBytes, probe, episodeIds }) => ({ id, relativePath, sizeBytes, probe, episodeIds })));
   sealVideoSource(db, "tv:" + versionId, registration);
-  stageVideo(repo.tv, request.targetId, versionId, 0);
+  // This one corruption fixture deliberately has no valid Plex destination.
+  if (options.crossSeasonFile)
+    repo.tv.transaction(() => stagePublication(db, "tv", request.targetId, versionId, 0, undefined, acquisition.key!, 0));
+  else stageVideo(repo.tv, request.targetId, versionId, 0);
   publishVideo(repo.tv, request.targetId, versionId, 0, {
     verified:files.flatMap(file=>file.episodeIds.map(id=>"tv:"+request.targetId+":"+id)),
   });
   clearVideo(repo.tv, request.targetId, versionId);
   finishFixtureVideo(repo, "tv", acquisition.key!);
   // Plex cannot render a combined file across seasons. Audit the selected file directly.
-  if (!options.crossSeasonFile) await reconcileTvView(repo.tv, roots);
+  if (!options.crossSeasonFile) await reconcileFixtureView(repo.tv, roots);
   const views = options.crossSeasonFile ? [] : tvViewEntries(repo.tv, roots).map((entry) => path.join(roots.viewRoot, entry.relativePath));
   const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
   db.query("UPDATE lifecycle_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);

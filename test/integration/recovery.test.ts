@@ -1,4 +1,4 @@
-import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
+import { reconcileFixtureView, storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { forMovieAdmission, forRecoveryService, forStateWrite } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
@@ -22,9 +22,9 @@ import { recoveryPreviewSchema, type RecoveryKey } from "../../src/media/recover
 import { testStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { defaultVideoQualityPolicy, type VideoFacts } from "@podible/video/quality";
-import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
+import { movieViewEntries } from "../../src/movies/publication";
 import { MovieRepo } from "../../src/movies/repo";
-import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
+import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { TvRepo } from "../../src/tv/repo";
 import { recoveryRouter } from "../../src/rpc/recovery-router";
 import { handleRpcMethod } from "../../src/rpc";
@@ -95,7 +95,7 @@ async function fixture(distinctIds = false) {
     if (kind === "movies") {
       if (selected) publishFixtureMovie(repo.movies, request.targetId, versionId, repo.movies.target(request.targetId)!.revision);
       finishFixtureVideo(repo, "movie", acquisition.id);
-      if (selected) await reconcileMovieView(repo.movies, roots(kind));
+      if (selected) await reconcileFixtureView(repo.movies, roots(kind));
     } else {
       if (selected) {
         const revision = repo.tv.target(request.targetId)!.revision;
@@ -103,7 +103,7 @@ async function fixture(distinctIds = false) {
         clearVideo(repo.tv, request.targetId, versionId);
       }
       finishFixtureVideo(repo, "tv", acquisition.id);
-      if (selected) await reconcileTvView(repo.tv, tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath));
+      if (selected) await reconcileFixtureView(repo.tv, tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath));
     }
     const entry = selected ? (kind === "movies" ? movieViewEntries(repo.movies, roots(kind)) : tvViewEntries(repo.tv, roots(kind)))[0]! : null;
     return { canonical, file, versionId, acquisitionId: (kind === "movies" ? "movie:" : "tv:") + acquisition.id, view: entry ? path.join(roots(kind).viewRoot, entry.relativePath) : null };
@@ -503,7 +503,7 @@ test("reused movie repair restores only the selecting target's link", async () =
   const owner = f.repo.movies.target(f.requestedMovie.targetId);
   const selected = f.repo.movies.target(other.targetId);
   const roots = f.roots("movies");
-  await reconcileMovieView(f.repo.movies, roots);
+  await reconcileFixtureView(f.repo.movies, roots);
   const link = movieViewEntries(f.repo.movies, roots).map(entry => path.join(roots.viewRoot, entry.relativePath))
     .find(file => file !== version.view)!;
   await fs.unlink(version.view!);
@@ -619,9 +619,11 @@ test("target-scoped recovery remains usable beyond 5000 unrelated TV episodes", 
 test("inspect uses bounded snapshot acquisitions/publications and never global domain accessors", async () => {
   await using f = await fixture();
   const movieVersion = await f.addVersion("movies"), tvVersion = await f.addVersion("tv");
-  const movieSpies = (["publications", "acquisitions", "targets", "requests"] as const).map((method) =>
+  using movieViews = spyOn(f.inputs.movies, "publicationViewRows");
+  using tvViews = spyOn(f.inputs.tv, "publicationViewRows");
+  const movieSpies = (["acquisitions", "targets", "requests"] as const).map((method) =>
     spyOn(MovieRepo.prototype, method).mockImplementation(() => { throw new Error(`Forbidden movie ${method} read`); }));
-  const tvSpies = (["publications", "acquisitions", "targets", "requests", "entries"] as const).map((method) =>
+  const tvSpies = (["acquisitions", "targets", "requests", "entries"] as const).map((method) =>
     spyOn(TvRepo.prototype, method).mockImplementation(() => { throw new Error(`Forbidden TV ${method} read`); }));
   try {
     expect(f.service.preview({ targets: f.keys }).resources.map((resource) => resource.action)).toEqual(["none", "none"]);
@@ -634,6 +636,8 @@ test("inspect uses bounded snapshot acquisitions/publications and never global d
       expect(codes(resource)).toContain("active-publication");
     }
     for (const spy of [...movieSpies, ...tvSpies]) expect(spy).not.toHaveBeenCalled();
+    expect(movieViews.mock.calls).toEqual([[f.requestedMovie.targetId, false], [f.requestedMovie.targetId, false]]);
+    expect(tvViews.mock.calls).toEqual([[f.requestedTv.targetId, false], [f.requestedTv.targetId, false]]);
   } finally {
     for (const spy of [...movieSpies, ...tvSpies]) spy.mockRestore();
   }

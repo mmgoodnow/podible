@@ -3,40 +3,54 @@ import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
+import { createPodibleFetchHandler } from "../../src/http";
 import { observedTransfer, playbackRecord } from "../../src/db/lifecycle/playback-record";
 import { revision } from "../../src/db/lifecycle/installation";
 import { readActive, previousExtents } from "../../src/runtime/persistence/engine-request";
 import { exercise } from "../architecture/lifecycle-book-upgrade";
 import { part } from "../architecture/lifecycle-library";
+import { rpcToken } from "../fixtures/rpc";
 
-// The only schema delta from 62 is these projections. Export the real
-// worker's normalized records, journal and physical files exactly as written.
-function prior(db: Database, path:string) {
+// Both snapshots retain the worker's original objects and journal.
+function prior(db: Database, path:string, from:62|63=62) {
   db.run("VACUUM INTO ?",[path]);
   const old = new Database(path);
-  old.exec(`DROP TABLE lifecycle_playback_records;
+  old.exec("DROP TABLE video_playback_links");
+  if (from===62) old.exec(`DROP TABLE lifecycle_playback_records;
     DROP TABLE lifecycle_source_observations;
-    DROP TABLE lifecycle_publish_grants;
-    UPDATE lifecycle_installation SET revision=62`);
+    DROP TABLE lifecycle_publish_grants`);
+  old.run("UPDATE lifecycle_installation SET revision=?", [from]);
   return old;
 }
 
 test("current publication facts survive conversion and append without completed decision payloads", () =>
-  exercise("playback-current", async ({ app, item, id, original, active, sources, listen }, {db,root}) => {
+  exercise("playback-current", async ({ app, item, id, original, active, sources, listen }, {db,root,repo,user}) => {
     const key={active:original.version,publisher:original.owner,item};
     const first=playbackRecord(db,key);
     expect(first.inspections).toHaveLength(1);
-    const path=join(root,"previous.sqlite");
-    prior(db,path).close();
-    {
+    const token=rpcToken(repo,user.id);
+    const url=(await app.rpc("library.get",{bookId:id})).book.playback.audio.streamUrl;
+    const bytes=await app.download(url);
+    const transfers=(db: Database)=>db.query(`SELECT id,registration_id,client_id,native_id
+      FROM lifecycle_transfers WHERE registration_id IS NOT NULL ORDER BY id`).values();
+    const registered=transfers(db);
+    expect(registered.map(row=>row[0])).toContain(first.inspections[0]!.inspection.transfer!);
+    for (const from of [62,63] as const) {
+      const path=join(root,from+".sqlite");
+      prior(db,path,from).close();
       using converted=openDatabase(path);
       expect(converted.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
       expect(playbackRecord(converted,key)).toEqual(first);
+      expect(transfers(converted)).toEqual(registered);
+      const serve=createPodibleFetchHandler(converted,Date.now());
+      const response=await serve(new Request(new URL(url,"https://podible.invalid").href,{headers:{authorization:"Bearer "+token}}));
+      expect(response.status).toBe(200);
+      expect(Buffer.from(await response.arrayBuffer()).equals(bytes)).toBe(true);
       expect(converted.query("PRAGMA foreign_key_check").values()).toEqual([]);
     }
     const history=db.query<{id:number;decision:string},[string]>(
       "SELECT id,decision FROM lifecycle_engine_events WHERE acquisition_id=?").all(original.owner);
-    using reopened = openDatabase(path);
+    using reopened = openDatabase(join(root,"62.sqlite"));
     for (const connection of [db,reopened]) {
       const extents=previousExtents(connection,null,[item]);
       expect(extents.length).toBeGreaterThan(0);

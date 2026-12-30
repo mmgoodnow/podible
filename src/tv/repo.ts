@@ -1,8 +1,8 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import type { FamilyIdentity } from "@podible/application/formats";
-import { availableEpisodes, checkSharedLinks, publicationSql, readTvClaims } from "../db/lifecycle/publication-reads";
-import { displacedEpisodes, projectionKey, videoMembership, videoMembers, videoFiles } from "../db/lifecycle/video-members";
+import { availableEpisodes, publicationSql, readTvClaims } from "../db/lifecycle/publication-reads";
+import { videoMembers, videoFiles } from "../db/lifecycle/video-members";
 import { sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
@@ -566,52 +566,5 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
 
   activeEpisodes(targetId: number): TvActiveEpisode[] {
     return typedAll(this.db, sql<TvActiveEpisode>`SELECT episode_id,version_id FROM ${sql.raw(publicationSql().episodes)} WHERE target_id=${targetId} ORDER BY episode_id`);
-  }
-
-  publicationViewRows(targetId?: number, includeStaged = true) {
-    type Row = {
-      targetId: number; versionId: number; episodeId: number; fileId: string; relativePath: string; sizeBytes: number;
-      title: string; year: number | null; tvdbId: number | null;
-      staged: 0 | 1; selected: 0 | 1; displaced?: boolean; season: number | null; episode: number | null;
-    };
-    const members = videoMembership(this.db);
-    checkSharedLinks(this.db,"tv",targetId,includeStaged);
-    const episodes = publicationSql().episodes;
-    const staged = sql`SELECT i.target_id, k.id AS version_id, i.episode_id FROM lifecycle_publications p
-         JOIN lifecycle_tv_items i USING(item_id) JOIN tv_version_keys k ON k.version_id=p.version_id
-         WHERE p.status='staged'`;
-    // Find candidate files first, then read every episode in each file. Filtering
-    // episode rows instead would hide partially selected multi-episode files.
-    const rows = typedAll(this.db, sql<Row>`WITH staged AS (${staged}), wanted_files AS (
-        SELECT a.target_id,m.version_id,m.file_id
-        FROM ${sql.raw(episodes)} a
-        JOIN ${sql.raw(members.tv)} m ON m.version_id=a.version_id AND m.episode_id=a.episode_id
-        WHERE (${targetId ?? null} IS NULL OR a.target_id=${targetId ?? null})
-        UNION
-        SELECT p.target_id,vf.version_id,vf.file_id
-        FROM staged p JOIN ${sql.raw(members.tv)} vf ON vf.version_id=p.version_id AND vf.episode_id=p.episode_id
-        WHERE ${includeStaged ? 1 : 0}=1 AND (${targetId ?? null} IS NULL OR p.target_id=${targetId ?? null})
-      )
-      SELECT w.target_id AS targetId,w.version_id AS versionId,w.file_id AS fileId,vf.episode_id AS episodeId,
-        vf.relative_path AS relativePath, vf.size_bytes AS sizeBytes,
-        json_extract(e.metadata_json,'$.title') AS title,
-        json_extract(e.metadata_json,'$.year') AS year,
-        json_extract(e.metadata_json,'$.tvdbId') AS tvdbId,
-        (p.version_id IS NOT NULL) AS staged,
-        (a.version_id IS NOT NULL) AS selected,n.season,n.episode
-      FROM wanted_files w
-      JOIN ${sql.raw(members.files("tv"))} vf ON vf.version_id=w.version_id AND vf.file_id=w.file_id
-      JOIN tv_entries e ON e.id=vf.entry_id
-      LEFT JOIN staged p ON ${includeStaged ? 1 : 0}=1 AND p.target_id=w.target_id AND p.version_id=w.version_id AND p.episode_id=vf.episode_id
-      LEFT JOIN ${sql.raw(episodes)} a ON a.target_id=w.target_id AND a.version_id=w.version_id AND a.episode_id=vf.episode_id
-      LEFT JOIN tv_episode_numbering n ON n.entry_id=vf.entry_id AND n.episode_id=vf.episode_id AND n.scheme='tvdb:aired'
-      ORDER BY w.target_id,w.version_id,vf.sequence,vf.episode_id`);
-    if (rows.some(r => !r.staged && !r.selected)) {
-      const displaced = displacedEpisodes(this.db,targetId);
-      for (const row of rows) if (!row.staged && !row.selected) {
-        row.displaced = displaced.get(projectionKey(row.targetId,row.versionId,row.relativePath))?.has(row.episodeId);
-      }
-    }
-    return rows;
   }
 }

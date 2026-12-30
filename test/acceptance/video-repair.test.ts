@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { expect, spyOn, test } from "bun:test";
 import * as engine from "@podible/engine/step";
+import * as plex from "@podible/tv/plex";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { createPodibleFetchHandler } from "../../src/http";
 import { openDatabase } from "../../src/db";
@@ -103,7 +104,14 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     expect(db.query("SELECT reason FROM lifecycle_acquisitions ORDER BY rowid").values()).toEqual([["initial"],["recovery"]]);
     expect(db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toHaveLength(1);
     let checking=false;
-    ports.services.library.verify=async()=>{checking=true;return false;};
+    const verifiedPaths: string[] = [];
+    if (combined) tv.services.library.verify=async (_,files)=>{
+      verifiedPaths.push(files[0]!.serverPath);
+      if (checking) return true;
+      checking=true;
+      return false;
+    };
+    else ports.services.library.verify=async()=>{checking=true;return false;};
     await f.run(()=>checking);
     expect((await api.list(subject)).copies).toEqual([original]);
     if (sibling) expect((await api.list(sibling)).copies).toEqual([other!]);
@@ -111,7 +119,10 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     const reopened=openDatabase(f.database);
     try {
       const fresh=testStores(reopened);
-      ports.services.library.verify=async()=>true;
+      // A naming change on restart must not move a link already sent to Plex.
+      const render = plex.tvLink;
+      using naming = combined ? spyOn(plex,"tvLink").mockImplementation((...args)=>"new/"+render(...args)) : undefined;
+      if (!combined) ports.services.library.verify=async()=>true;
       using providers=videoProviders({movie:film.services,tv:tv.services,entry:()=>fresh.tv.entries()[0]!});
       using clock=videoClock(reopened);
       const tick=operationDispatcher({db:reopened,getSettings:()=>fresh.settings.ensureSettings(),
@@ -129,8 +140,10 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     expect(ports.stats.snatches).toBe(2);
     expect(pendingDeliveries(db)).toEqual([]);
     if (combined) {
-      // A later publication rebuilds the whole view. The sibling still uses
-      // the original double-episode path, but it is the only remaining owner.
+      expect(verifiedPaths.length).toBeGreaterThan(1);
+      expect(new Set(verifiedPaths).size).toBe(1);
+      // Only a new publication uses the corrected catalog name.
+      entry.title = "Corrected Series Title";
       const keys = ["tvdb:7003"];
       const next = repo.tv.request(viewer.id,entry,policy,keys);
       tv.addRelease("third",keys);
@@ -138,6 +151,11 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
       await f.run();
       const view = tvViewEntries(repo.tv,roots);
       expect(view).toHaveLength(3);
+      const repaired = view.find(e => e.itemIds.includes(combined.itemIds[0]!))!;
+      expect(join(roots.serverViewRoot,repaired.relativePath)).toBe(verifiedPaths[0]!);
+      expect(realpathSync(join(roots.viewRoot,repaired.relativePath))).toBe(repaired.contentPath);
+      const third = repo.tv.entry(next.entryId)!.episodes.find(e => e.key===keys[0])!;
+      expect(view.find(e => e.itemIds.includes("tv:"+next.targetId+":"+third.id))?.relativePath).toContain(entry.title);
       expect(view.find(e => e.relativePath === combined.relativePath)?.itemIds).toEqual([combined.itemIds![1]!]);
       expect(realpathSync(join(roots.viewRoot,combined.relativePath))).toBe(combined.contentPath);
       expect((await api.list(sibling!)).copies).toEqual([other!]);

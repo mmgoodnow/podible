@@ -20,7 +20,7 @@ import { currentEffects } from "../runtime/execution-effects";
 import { tvRetirementSource, type SourceProof } from "./retirement-source";
 import { PlexTvLibrary } from "./plex";
 import { tvdbAiredNumber } from "@podible/tv/plex";
-import { renderTvFileEntry, tvRoots, type TvLibrary } from "./publication";
+import { tvViewEntries, tvRoots, type TvLibrary } from "./publication";
 import { tvSourceSchema, type TvSource } from "./source-reuse";
 import type { TvVersion } from "./types";
 
@@ -45,7 +45,7 @@ export function packPlayback(plex: Plex) {
 export type PackStorage = StorageRoots & { tv: { plexViewPath: string }; playback: ReturnType<typeof packPlayback> };
 type PackInventory = Parameters<typeof idleTorrentUseRevision>[0] & Pick<LibraryStore, "getJobStatus"> & {
   tv: Pick<TvRepo, "target" | "publicationAcquisitionId" | "requestById" |
-    "wantedEpisodeIds" | "entry" | "activeEpisodes" | "version" | "acquisition" | "downloadBindings" | "versionDownloads">;
+    "wantedEpisodeIds" | "entry" | "activeEpisodes" | "version" | "acquisition" | "downloadBindings" | "versionDownloads" | "publicationViewRows">;
   retention: Pick<RetentionRepo, "get">;
   crossSeed: Pick<CrossSeedRepo, "registrationOwner">;
   readSettings(): PackStorage | AppSettings | null;
@@ -102,10 +102,12 @@ export function inspectCanonicalTv(repo: PackInventory, pair: NonNullable<Return
   const plex = "playback" in settings ? settings.playback : packPlayback({
     url: settings.movies.plexUrl, token: settings.movies.plexToken, sectionId: settings.tv.plexSectionId,
   });
+  const views = tvViewEntries(tv,roots,{targetId,includeStaged:false}).filter(v=>v.versionId===packVersionId);
   const files = replacement.version.files.map(file => {
     const episodes = file.episodeIds.map(id => roster.find(episode => episode.id === id)!);
-    const numbers = episodes.map(tvdbAiredNumber).sort((a, b) => a.episode - b.episode);
-    const view = renderTvFileEntry(entry, roots, targetId, packVersionId, file.relativePath, numbers, file.episodeIds);
+    const [view,extra] = views.filter(v=>v.contentPath===path.join(roots.contentRoot,file.relativePath));
+    if (!view || extra || !same(ids(view.itemIds.map(item=>Number(item.split(":")[2]))),ids(file.episodeIds)))
+      throw Error("Missing verified pack link");
     return { ...view, serverPath: path.posix.join(roots.serverViewRoot, view.relativePath), episodes };
   });
   return { replacement, displaced, roots, plex, files, entry,

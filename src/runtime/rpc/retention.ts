@@ -20,7 +20,7 @@ export function bindings(db: Database, jobs: LibraryStore, adapters: RetentionAd
     ...stateReads(db),
     retentionInventory: retentionInventory(db),
     contentLoss: methods(contentLoss(db, jobs), "fileIds"),
-    movies: methods(movies(db), "target", "targets", "movie", "activeRequestCount"),
+    movies: methods(movies(db), "target", "targets", "movie", "activeRequestCount", "publicationViewRows"),
     retention: methods(presence, "get", "retiredFileIds", "seedDownloads", "lastRequestAt"),
   };
   const eviction = {

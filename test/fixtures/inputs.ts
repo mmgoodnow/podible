@@ -147,7 +147,8 @@ export function forInspectRetentionCandidate(s: TestStores) {
   const base = forRetentionService(s);
   return {
     ...base,
-    movies: { ...base.movies, activeRequestCount: s.movies.activeRequestCount.bind(s.movies) },
+    movies: { ...base.movies, activeRequestCount: s.movies.activeRequestCount.bind(s.movies),
+      publicationViewRows: s.movies.publicationViewRows.bind(s.movies) },
     retention: { ...base.retention, lastRequestAt: s.retention.lastRequestAt.bind(s.retention) },
   };
 }
@@ -331,7 +332,7 @@ export function forRecoveryService({
     movies: {
       movie: movies.movie.bind(movies),
       target: movies.target.bind(movies),
-      version: movies.version.bind(movies),
+      publicationViewRows: movies.publicationViewRows.bind(movies),
     },
     tv: { publicationViewRows: tv.publicationViewRows.bind(tv) },
   };
@@ -536,6 +537,7 @@ export function forTorrentRetirement({
     displacement: displacement.bind(null,db),
     tv: {
       acquisition: tv.acquisition.bind(tv),
+      publicationViewRows: tv.publicationViewRows.bind(tv),
       versionDownloads: tv.versionDownloads.bind(tv),
       publicationAcquisitionId: tv.publicationAcquisitionId.bind(tv),
       entry: tv.entry.bind(tv),

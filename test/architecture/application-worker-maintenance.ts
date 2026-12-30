@@ -16,7 +16,7 @@ const retention = {
   films: {
     ...methods("active", "testing", "reserveFilm", "cursor", "advanceCursor"),
     repo: { readSettings: fn, mountPin: fn, contentLoss: { fileIds: fn },
-      movies: methods("targets", "target", "movie", "version", "publications", "activeRequestCount", "hasTargets"),
+      movies: methods("targets", "target", "movie", "publicationViewRows", "activeRequestCount", "hasTargets"),
       retentionInventory: fn,
       retention: methods("get", "lastRequestAt", "retiredFileIds", "seedDownloads", "eviction", "reconcileDemand",
         "assertEviction", "withEvictionFence", "restoreMovie"),

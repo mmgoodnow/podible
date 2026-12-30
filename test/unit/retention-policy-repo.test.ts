@@ -38,6 +38,8 @@ async function fixture() {
     expectedRevision: 1, expectedTargetRevision: 1, activeVersionId: versionId, intentRevision: 2, targetRevision: 2,
     settingsHash: createHash("sha256").update(JSON.stringify(repo.settings.readSettings())).digest("hex"),
     contentId: JSON.parse(await fs.readFile(path.join(contentRoot, ".podible-content.json"), "utf8")).id, device: String(stat.dev),
+    views: repo.movies.publicationViewRows(request.targetId, false)
+      .map(view => ({ relativePath: view.relativePath, contentRelativePath: view.content })),
     files: [{ id: fileId, relativePath, sizeBytes: 5000, device: String(stat.dev), inode: String(stat.ino),
       mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs), allocatedBytes: Number(stat.blocks * 512n), reclaimableBytes: Number(stat.blocks * 512n) }],
     createdAt: new Date().toISOString() });

@@ -1,4 +1,4 @@
-import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
+import { pendingVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import type { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
@@ -178,7 +178,7 @@ test("losing staged pack members never grants a smaller promotion or clears the 
   expect(tv.target(8)?.revision).toBe(0);
   expect(tv.activeEpisodes(8)).toEqual([]);
   db.run("DELETE FROM lifecycle_publications");
-  expect(tv.publications()).toMatchObject([{target_id:8,version_id:show}]);
+  expect(pendingVideo(tv)).toMatchObject([{target_id:8,version_id:show}]);
   expect(() => clearVideo(tv, 8,show)).toThrow("Incomplete staged publication");
   expect(drainBlocker(db)).toBe("publication or cleanup");
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -232,7 +232,7 @@ test("two versions can replace a combined file only as a complete, atomic batch"
   groups.set(second,["tv:8:12"]);
   expect(() => publish(groups)).toThrow("Missing publication authority");
   expect(tv.activeEpisodes(8)).toEqual(before);
-  expect(tv.publications()).toEqual([]);
+  expect(pendingVideo(tv)).toEqual([]);
   new AttemptStore(db).cover("tv:6",["tv:8:12"],"evidence");
   publish(groups);
   expect(tv.activeEpisodes(8)).toEqual([{episode_id:11,version_id:first},{episode_id:12,version_id:second}]);
@@ -315,9 +315,9 @@ test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pac
   expect(() => publishVideo(tv, 8,id,0, {verified:["tv:8:11","tv:8:12"]})).toThrow();
   expect(tv.activeEpisodes(8)).toEqual([]);
   clearVideo(tv, 9,id);
-  expect(tv.publications()).toHaveLength(1);
+  expect(pendingVideo(tv)).toHaveLength(1);
   clearVideo(tv, 8,id);
-  expect(tv.publications()).toEqual([]);
+  expect(pendingVideo(tv)).toEqual([]);
   expect(() => stageVideo(tv, 8,id)).toThrow();
 });
 
@@ -365,7 +365,7 @@ test("missing active episode identity blocks replacement even when the new pack 
   expect(tv.activeEpisodes(8)).toEqual([{episode_id:11,version_id:old}]);
   expect(() => tv.publicationViewRows()).toThrow("Incomplete publication links");
   expect(() => stageVideo(tv, 8,next)).toThrow("Incomplete publication links");
-  expect(tv.publications()).toEqual([]);
+  expect(pendingVideo(tv)).toEqual([]);
   expect(tv.target(8)?.revision).toBe(1);
 });
 
@@ -379,7 +379,7 @@ test("a lost episode mapping leaves the staged publication intact", () => {
   expect(tv.activeEpisodes(8)).toEqual([]);
   expect(() => assertPublicationLinks(db,"tv",8)).toThrow("Incomplete publication links");
   expect(VersionStore.batch(db,"tv:8","tv:" + id)?.items.sort()).toEqual(["tv:8:11","tv:8:12"]);
-  expect(tv.publications()).toHaveLength(1);
+  expect(pendingVideo(tv)).toHaveLength(1);
 });
 
 test("a failed shared version write rolls back numeric keys, inventory and coverage together", () => {

@@ -1,3 +1,4 @@
+import { pendingVideo } from "../fixtures/video-state";
 import { expect, test } from "bun:test";
 import { readFile, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -42,7 +43,7 @@ for (const selected of [false, true]) test(`another episode can publish after an
     const bytes = await readFile(object);
     const selectedBefore = repo.tv.activeEpisodes(first.targetId);
     expect(selectedBefore.map(row => row.episode_id)).toEqual(selected ? first.episodeIds : []);
-    expect(repo.tv.publications()).toEqual([]);
+    expect(pendingVideo(repo.tv)).toEqual([]);
     repo.jobs.schedule({ type: "tv_reconcile" });
     tv.clearOffers();
     tv.addRelease("second", ["tvdb:7002"]);
@@ -52,7 +53,7 @@ for (const selected of [false, true]) test(`another episode can publish after an
     await f.run();
     const published = repo.tv.activeEpisodes(first.targetId);
     expect(published.map(row => row.episode_id)).toEqual([...selectedBefore.map(row => row.episode_id), ...next.episodeIds]);
-    expect(repo.tv.publications()).toEqual([]);
+    expect(pendingVideo(repo.tv)).toEqual([]);
     expect(await readFile(object)).toEqual(bytes);
     if (selected) {
       expect(published[0]).toEqual(selectedBefore[0]!);

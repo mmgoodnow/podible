@@ -1,6 +1,6 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { FamilyIdentity } from "@podible/application/formats";
-import { availableMovies, checkSharedLinks, movieAvailability, publicationSql } from "../db/lifecycle/publication-reads";
+import { availableMovies, movieAvailability, publicationSql } from "../db/lifecycle/publication-reads";
 import { videoFiles } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { requests } from "../db/lifecycle/demand";
@@ -99,9 +99,8 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
       SELECT id,movie_id,policy_json,facts_json FROM ${movieAvailability(this.db)} WHERE id=${id}`);
     return typedGet(this.db, sql<MovieTarget>`SELECT * FROM ${sql.raw(publicationSql().movies)} WHERE id=${id}`);
   }
-  targets(options?: { forPublication: true }): MovieTarget[] {
+  targets(): MovieTarget[] {
     const reads = publicationSql();
-    if (options?.forPublication) checkSharedLinks(this.db,"movie");
     return typedAll(this.db, sql<MovieTarget>`SELECT * FROM ${sql.raw(reads.movies)} ORDER BY id`);
   }
   hasTargets(): boolean {

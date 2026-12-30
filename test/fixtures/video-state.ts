@@ -1,10 +1,14 @@
 import type { Database } from "bun:sqlite";
-import { sql, typedGet } from "@podible/database";
+import { sql, typedAll, typedGet } from "@podible/database";
 import { AttemptStore, InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "@podible/engine/observation";
 import { reserveRelease } from "../../src/db/lifecycle/releases";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
-import { clearPublication, promoteVideo, stagePublication } from "../../src/db/lifecycle/publications";
+import { clearPublication, pendingPublications, promoteVideo, stagePublication } from "../../src/db/lifecycle/publications";
+import { videoFiles } from "../../src/db/lifecycle/video-members";
+import { assignPlexFile } from "../../src/runtime/persistence/engine-video-output";
+import { reconcileLibraryView } from "../../src/media/library-view";
+import { videoViewEntries, withPublicationLock, type ViewRoots } from "../../src/media/publication";
 import { recordMovieVersion, recordTvVersion, versionHistory } from "../../src/db/lifecycle/video-versions";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { claimManagedFile } from "../../src/media/file-inventory";
@@ -13,6 +17,19 @@ import { TvRepo } from "../../src/tv/repo";
 import type { TvCatalogEntry, TvPolicy } from "../../src/tv/types";
 
 type Video = MovieRepo | TvRepo;
+
+export function reconcileFixtureView(repo: Video, roots: ViewRoots, assertActive: () => void = () => {}) {
+  return withPublicationLock(roots.viewRoot, () => {
+    assertActive();
+    return reconcileLibraryView({ ...roots, entries: videoViewEntries(repo, roots), assertActive, onLinkApplied: assertActive });
+  });
+}
+
+export function pendingVideo(repo: Video) {
+  const db = repo["db"];
+  return typedAll(db, sql<{target_id:number; version_id:number; expected_revision:number}>`
+    SELECT target_id,version_id,expected_revision FROM ${sql.raw(pendingPublications(db, repo["kind"]))} ORDER BY target_id`);
+}
 
 // These fixtures arrange storage for read, retention and corruption tests.
 // Acquisition and publication behavior must be exercised through the worker.
@@ -73,8 +90,29 @@ export function storeVideo(repo: Video, attempt: number, facts: unknown, files: 
 
 export function stageVideo(repo: Video, target: number, version: number, fence?: number, episodes?: number[]) {
   const tv = repo instanceof TvRepo;
-  repo.transaction(() => stagePublication(repo["db"], repo["kind"], target, version, repo.target(target)!.revision,
-    episodes?.map(id => "tv:" + target + ":" + id), tv ? repo.version(version)!.acquisitionId : fence, tv ? fence : undefined));
+  const db = repo["db"];
+  repo.transaction(() => {
+    stagePublication(db, repo["kind"], target, version, repo.target(target)!.revision,
+      episodes?.map(id => "tv:" + target + ":" + id), tv ? repo.version(version)!.acquisitionId : fence, tv ? fence : undefined);
+    // These fixtures bypass the worker. Assign the same relative destinations
+    // for Plex fixtures, leaving catalog-free storage tests without a view.
+    if (tv) {
+      const recording = repo.version(version)!;
+      const entry = repo.entry(recording.entryId)!;
+      if (!entry.tvdbId) return;
+      for (const file of recording.files) {
+        if (episodes && !file.episodeIds.some(id => episodes.includes(id))) continue;
+        assignPlexFile(db, version, target, file, { entry, episodes: entry.episodes.filter(ep => file.episodeIds.includes(ep.id)) });
+      }
+    } else {
+      const movie = typedGet(db, sql<{title:string|null;year:number|null;tmdbId:number}>`
+        SELECT metadata_json->>'$.title' AS title, metadata_json->>'$.year' AS year, tmdb_id AS tmdbId
+        FROM movies WHERE id=${repo.target(target)!.movie_id}`)!;
+      if (!movie.title) return;
+      for (const [index, file] of videoFiles(db, "movie", version).entries())
+        assignPlexFile(db, version, target, file, { movie: { ...movie, title: movie.title }, index });
+    }
+  });
 }
 
 export function publishVideo(repo: Video, target: number, version: number, revision: number,

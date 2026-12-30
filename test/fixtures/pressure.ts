@@ -1,4 +1,4 @@
-import { finishVideo, storeVideo, registerVideo, sealVideoSource } from "./video-state";
+import { reconcileFixtureView, finishVideo, storeVideo, registerVideo, sealVideoSource } from "./video-state";
 import { claimOperation, operationRow } from "./operation-row";
 import { forBookViewEntries, forMovieAdmission, forStateWrite } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -16,7 +16,6 @@ import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { testStores, type TestStores } from "./stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { reconcileMovieView } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { WorkerHost } from "./native-worker";
 import { type RetentionAdapters } from "../../src/media/retention-policy";
@@ -105,7 +104,7 @@ export async function fixture() {
       leftUntilDone: 0, secondsSeeding: 0, error: 0, status: 6 });
     watches.set(number, { state: "watched", coverage: "global-all-users", playCount,
       lastViewedAt: new Date(Date.now() - viewedDaysAgo * 86_400_000).toISOString(), activePlayback: "none" });
-    await reconcileMovieView(repo.movies, roots);
+    await reconcileFixtureView(repo.movies, roots);
     return { requested, acquisition, fileId, relativePath, canonical, versionId, key, seed: path.join(seedRoot, "movie.mkv"), hash, movie, files };
   };
   return { root, roots, contentRoot, settings, user, context, adapters, add, watches, torrents, rpcCalls,

@@ -32,7 +32,7 @@ export function bindings(db: Database, jobs: LibraryStore, adapters: TorrentReti
     movies: methods(movies(db), "torrent"),
     tv: methods(tv(db), "target", "publicationAcquisitionId", "requestById",
         "wantedEpisodeIds", "entry", "activeEpisodes", "version", "acquisition", "downloadBindings",
-        "versionDownloads"),
+        "versionDownloads", "publicationViewRows"),
     retention: methods(retention(db), "get"),
     crossSeed: methods(crossSeed(db), "registrationOwner"),
   };

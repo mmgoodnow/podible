@@ -15,7 +15,8 @@ import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-vers
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import type { TestStores } from "../fixtures/stores";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
+import { movieViewEntries } from "../../src/movies/publication";
+import { reconcileFixtureView } from "../fixtures/video-state";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { LostLease } from "../../src/runtime/lease";
 import { DEFAULT_RETENTION_POLICY } from "@podible/application/settings-schema";
@@ -159,7 +160,7 @@ test("reconciliation keeps the existing link when the active movie no longer mat
   f.db.run("UPDATE movie_version_keys SET movie_id=? WHERE id=?",
     [f.repo.movies.target(other.requested.targetId)!.movie_id,first.versionId]);
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  await expect(reconcileMovieView(f.repo.movies,f.roots)).rejects.toThrow("Incomplete publication links");
+  await expect(reconcileFixtureView(f.repo.movies,f.roots)).rejects.toThrow("Incomplete publication links");
   expect(await fs.readlink(link)).toBe(before);
 });
 
@@ -189,6 +190,28 @@ test("movie cleanup protects the view while a library rebuild is queued", async 
   expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/library/);
   setJob(f.repo.jobs, rebuild.id, { status: "succeeded" });
   f.repo.retention.assertEviction(queued.evictionId);
+});
+
+test("movie eviction preserves another publication's link while it awaits activation", async () => {
+  await using f = await fixture();
+  const evicted = await f.add(1), pending = await f.add(2);
+  const link = (target: number) => path.join(f.roots.viewRoot, f.repo.movies.publicationViewRows(target, false)[0]!.relativePath);
+  const oldLink = link(evicted.requested.targetId), pendingLink = link(pending.requested.targetId);
+  // The publisher has written the link and manifest. The active selection
+  // will only become visible after Plex verifies this particular path.
+  expect(f.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",
+    ["movie:" + pending.requested.targetId]).changes).toBe(1);
+  const original = await fs.lstat(pendingLink);
+  const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), {
+    targetId: evicted.requested.targetId, expectedRevision: 1, reason: "Retire one movie",
+  }, f.adapters);
+  await runCleanup(f.repo, queued.jobId, f.adapters);
+  await expect(fs.lstat(oldLink)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(fs.lstat(evicted.canonical)).rejects.toMatchObject({ code: "ENOENT" });
+  expect((await fs.lstat(pendingLink)).ino).toBe(original.ino);
+  expect(await fs.realpath(pendingLink)).toBe(pending.canonical);
+  const manifest = JSON.parse(await fs.readFile(path.join(f.roots.viewRoot, ".podible-view.json"), "utf8"));
+  expect(manifest.files[path.relative(f.roots.viewRoot, pendingLink)]).toEqual([pending.relativePath]);
 });
 
 test("movie preview checks current claims instead of counting past searches", async () => {
@@ -987,7 +1010,9 @@ test.each(["unmarked", "wrong-owner", "symlink"])("foreign %s staging is never a
   expect((await fs.lstat(staging)).isSymbolicLink()).toBe(kind === "symlink");
 });
 
-test.each([1, 2, 3, 4])("request immediately before filesystem fence %d prevents stale destructive intent", async (boundary) => {
+// Retiring the exact playback link has its own fence. Only the final
+// receipt can race with demand after the bytes have already been unlinked.
+test.each([1, 2, 3, 4, 5])("request immediately before filesystem fence %d prevents stale destructive intent", async (boundary) => {
   await using f = await fixture(); const movie = await f.add(1);
   const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Writer fence" }, f.adapters);
   const original = RetentionRepo.prototype.withEvictionFence;
@@ -999,7 +1024,7 @@ test.each([1, 2, 3, 4])("request immediately before filesystem fence %d prevents
   try {
     await expect(runCleanup(f.repo, queued.jobId, f.adapters)).resolves.toBe("done");
     expect(calls).toBe(boundary);
-    if (boundary === 4) {
+    if (boundary === 5) {
       await expect(fs.stat(movie.canonical)).rejects.toMatchObject({ code: "ENOENT" });
       expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", actualPresence: "missing" });
     } else {

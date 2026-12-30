@@ -1,3 +1,4 @@
+import { pendingVideo } from "../fixtures/video-state";
 import { forMovieAdmission, forRequestTvSelection } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
@@ -92,7 +93,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     await f.run();
     expect(repo.movies.target(request.targetId)!.active_version_id).toBe(selected);
     expect(f.film.stats.snatches).toBe(1);
-    expect(repo.movies.publications()).toHaveLength(0);
+    expect(pendingVideo(repo.movies)).toHaveLength(0);
     expect(repo.notifications.watchStatus(watcher.id, title)).toBe("unavailable");
     expect(db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:inbox:*'").all()).toEqual([]);
 

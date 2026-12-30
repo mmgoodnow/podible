@@ -27,8 +27,6 @@ export function publicationOwner(db: Database, family: Family, target: number) {
   return null;
 }
 
-export type PendingPublication = { target_id:number; version_id:number; expected_revision:number };
-
 // Only a migration may infer a batch from its staged rows. Reject missing,
 // orphaned or mixed-version groups rather than resuming the wrong release.
 export function pendingPublications(db: Database, family: Family) {

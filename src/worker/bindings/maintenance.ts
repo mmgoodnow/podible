@@ -174,7 +174,7 @@ function cleanup(db: Database, repository: LibraryStore, providers: Providers, t
       repo: {
         readSettings: readMovie, mountPin,
         contentLoss: methods(loss, "fileIds"),
-        movies: methods(films, "targets", "target", "movie", "version", "publications", "activeRequestCount", "hasTargets"),
+        movies: methods(films, "targets", "target", "movie", "publicationViewRows", "activeRequestCount", "hasTargets"),
         retentionInventory: retentionInventory(db),
         retention: {
           ...methods(retention, "get", "lastRequestAt", "retiredFileIds", "seedDownloads"),
@@ -330,7 +330,7 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
     movies: methods(filmStore(db, guard), "torrent"),
     testRequests: methods(testRequests(db, repository), "historicalLinks"),
     tv: methods(seriesStore(db, guard), "target", "publicationAcquisitionId",
-      "requestById", "wantedEpisodeIds", "entry", "activeEpisodes", "version", "acquisition", "downloadBindings", "versionDownloads"),
+      "requestById", "wantedEpisodeIds", "entry", "activeEpisodes", "version", "acquisition", "downloadBindings", "versionDownloads", "publicationViewRows"),
     retention: methods(retentionStore(db, guard), "get"),
     crossSeed: methods(crossSeed(db, guard), "registrationOwner"),
     registrations: {

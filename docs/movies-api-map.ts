@@ -18,7 +18,7 @@ import type { MovieServices } from "../src/movies/operations";
 import type { ReleaseOffer, fetchReleaseMetainfo } from "../src/media/offers";
 import type { MovieRepo } from "../src/movies/repo";
 import type { publishVideo, activateVideo } from "../src/runtime/persistence/engine-video-output";
-import type { MovieLibrary, movieViewEntries, reconcileMovieView } from "../src/movies/publication";
+import type { MovieLibrary, movieViewEntries } from "../src/movies/publication";
 import type { TorrentClient } from "../src/media/torrent-client";
 import type { adoptContentFile } from "../src/media/content-store";
 import type { initializeManagedContent, reconcileLibraryView } from "../src/media/library-view";
@@ -104,7 +104,6 @@ export interface PrivateMovieApi {
   };
   publication: {
     movieViewEntries: typeof movieViewEntries;
-    reconcileMovieView: typeof reconcileMovieView;
     publishVideo: typeof publishVideo;
     activateVideo: typeof activateVideo;
   };

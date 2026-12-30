@@ -2,10 +2,10 @@ import type { RetentionRepo } from "./retention-repo";
 import type { TvRetentionAdapters } from "./tv-retention";
 import type { FamilyAdapter, FamilyIdentity } from "@podible/application/formats";
 import { verifiedUsage } from "@podible/engine/retention";
-import path from "node:path";
-import { movieProjection, reconcileMovieView } from "../movies/publication";
+import { movieRoots } from "../movies/acquisition-input";
+import { movieViewEntries } from "../movies/publication";
 import { RetentionService, movieHistory } from "./retention-service";
-import { executeFileEviction, videoMount, type EvictionPolicy } from "./eviction";
+import { executeFileEviction, retireLinks, videoMount, type EvictionPolicy } from "./eviction";
 import { retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { films, freshWatch, seasons } from "./library-pressure";
 import { seasonPolicy } from "./season-policy";
@@ -13,7 +13,6 @@ import { editionEvidence, holdings, holdingPolicy, orderedEvidence, type Holding
 
 type Film = Parameters<typeof films>[0];
 type MoviePolicy = Film["repo"] & {
-  movies: Parameters<typeof movieProjection>[0];
   retention: Pick<RetentionRepo, "eviction" | "reconcileDemand" | "assertEviction" | "withEvictionFence" | "restoreMovie">;
 };
 
@@ -21,9 +20,7 @@ function moviePolicy(repo: MoviePolicy, id: string, adapters: RetentionAdapters)
   const eviction = repo.retention.eviction(id);
   if (!eviction) throw new Error("Unknown eviction plan");
   const { plan } = eviction, configuration = retentionConfiguration(repo);
-  const root = path.join(configuration.movies.managedRoot, "objects");
-  const roots = { contentRoot: root, viewRoot: path.join(configuration.movies.managedRoot, "views", "plex", "movies"),
-    serverViewRoot: configuration.movies.plexViewPath };
+  const roots = movieRoots(configuration.movies.managedRoot,configuration.movies.plexViewPath);
   const actionAdapters = retentionAdapters({ ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
   const service = new RetentionService(repo, actionAdapters);
   const target = repo.movies.target(plan.targetId), movie = target && repo.movies.movie(target.movie_id);
@@ -35,10 +32,10 @@ function moviePolicy(repo: MoviePolicy, id: string, adapters: RetentionAdapters)
     reclaimableAllocation: actionAdapters.reclaimableAllocation,
     assertCurrent: () => repo.retention.assertEviction(plan.id),
     removalFence: effect => repo.retention.withEvictionFence(plan.id, effect),
-    async retireView(_fence, active) { await reconcileMovieView(repo.movies, roots, active); },
+    retireView: fence => retireLinks(plan,roots.contentRoot,roots.viewRoot,fence),
     selectedEntries() {
       const selected = repo.movies.target(plan.targetId)?.active_version_id;
-      return selected === plan.activeVersionId ? movieProjection(repo.movies, roots, plan.targetId, selected).entries : [];
+      return selected === plan.activeVersionId ? movieViewEntries(repo.movies, roots, {targetId:plan.targetId,includeStaged:false}) : [];
     },
     safety: {
       kind: "independent", scope: "set",

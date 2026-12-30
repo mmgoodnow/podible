@@ -1,4 +1,4 @@
-import { movieVersionFor } from "../fixtures/video-state";
+import { pendingVideo, movieVersionFor } from "../fixtures/video-state";
 import { videoClock } from "../fixtures/video-providers";
 import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
@@ -208,6 +208,6 @@ test("concurrent upgrades join one publication and a manual choice cannot displa
     expect(fixture.stats.searches).toBe(searches+1);
     expect(fixture.stats.snatches).toBe(2);
     expect(incumbent()).toEqual(winner);
-    expect(repo.movies.publications()).toEqual([]);
+    expect(pendingVideo(repo.movies)).toEqual([]);
   } finally {await s.close();}
 });

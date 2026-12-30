@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { AdmissionCommand } from "../db/lifecycle/admission";
 import type { recoveryPerformance } from "../library/audio-editions";
+import type { MovieRepo } from "../movies/repo";
 import { movieViewEntries } from "../movies/publication";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 import type { FamilyRegistration } from "./formats";
@@ -26,7 +27,7 @@ export type LossInventory = {
 type VideoRoots = { managedRoot: string; plexViewPath: string };
 export type RecoverySettings = { libraryRoot: string; movies: VideoRoots; tv: VideoRoots };
 export type RecoveryViews = {
-  movies: Pick<Parameters<typeof movieViewEntries>[0], "target" | "movie" | "version">;
+  movies: Pick<MovieRepo,"target" | "movie" | "publicationViewRows">;
   tv: Parameters<typeof tvViewEntries>[0];
 };
 type Projection = {
@@ -96,9 +97,9 @@ export const recoveryPolicies: Record<FamilyRegistration["adapter"], RecoveryPol
       describe({movies}, id) {
         const target = movies.target(id)!;
         return {title:movies.movie(target.movie_id)!.title,
-          entries:(mount, settings) => movieViewEntries({...movies, targets:() => [target], publications:() => []}, {
+          entries:(mount, settings) => movieViewEntries(movies, {
             contentRoot:mount.contentRoot, viewRoot:mount.viewRoot, serverViewRoot:settings?.movies.plexViewPath ?? "",
-          })};
+          },{targetId:id,includeStaged:false})};
       },
     },
     encode: key => [{kind:"movie", targetId:Number(key.id), reason:"recovery"}],

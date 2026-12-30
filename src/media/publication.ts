@@ -1,5 +1,6 @@
+import type { publicationViewRows } from "../db/lifecycle/video-links";
 import { isVideoExtension } from "@podible/video/containers";
-import { reconcileLibraryView, type PublishedViewEntry } from "./library-view";
+import type { PublishedViewEntry } from "./library-view";
 import path from "node:path";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 
@@ -17,9 +18,19 @@ export function contentFile(root:string, file:string) {
   return {extension,contentPath};
 }
 
-export function reconcileView(roots:ViewRoots, entries:()=>PublishedViewEntry[], assertActive:()=>void = () => {}) {
-  return withPublicationLock(roots.viewRoot, () => {
-    assertActive();
-    return reconcileLibraryView({...roots,entries:entries(),assertActive,onLinkApplied:assertActive});
+type VideoView = {publicationViewRows(targetId?:number,includeStaged?:boolean):ReturnType<typeof publicationViewRows>};
+
+export function videoViewEntries(repo:VideoView,roots:ViewRoots,
+  scope?:{targetId:number;includeStaged:boolean}):PublishedViewEntry[] {
+  return resolveVideoLinks(repo.publicationViewRows(scope?.targetId,scope?.includeStaged),roots);
+}
+
+export function resolveVideoLinks(rows:ReturnType<typeof publicationViewRows>,roots:ViewRoots):PublishedViewEntry[] {
+  return rows.map(({content,output,...entry})=>{
+    const {contentPath}=contentFile(roots.contentRoot,content);
+    if (output && (output.object!==contentPath || output.link!==path.join(roots.viewRoot,entry.relativePath) ||
+        output.serverPath!==path.posix.join(roots.serverViewRoot,entry.relativePath)))
+      throw Error("Changed playback link receipt");
+    return {...entry,contentPath};
   });
 }

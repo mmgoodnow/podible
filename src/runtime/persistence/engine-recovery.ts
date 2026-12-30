@@ -22,7 +22,7 @@ export function recoveryService(db:Database,jobs:LibraryStore,itemServices?:Cons
     recoveryCommands: methods(recoveryCommands(db, jobs.writeFence(db)), "operation", "bind", "receipt", "record"),
     contentLoss: methods(contentLoss(db, jobs), "inventory", "plan", "authorize", "invalidate"),
     retention: methods(retention(db), "get"),
-    movies: methods(movies(db), "target", "movie", "version"),
+    movies: methods(movies(db), "target", "movie", "publicationViewRows"),
     tv: methods(tv(db), "publicationViewRows"),
   }, itemServices,jobs.familyIdentities);
 }

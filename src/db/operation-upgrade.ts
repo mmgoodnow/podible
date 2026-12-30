@@ -6,7 +6,7 @@ import { manualSourceHash } from "@podible/application/local-files";
 import { z } from "zod";
 import { retiredComparisons } from "../job-types";
 import { isServiceStage } from "../service-operations";
-import { requireCurrentInstallation, revision } from "./lifecycle/installation";
+import { requireCurrentInstallation, revision, videoLinkSchema } from "./lifecycle/installation";
 import { validateOperations } from "./service-operations";
 
 // Revision 61 had two identities for one piece of work. A missing or mismatched
@@ -155,7 +155,7 @@ function convert(db: Database) {
 
 export function upgradeOperations(db: Database) {
   const previous = () => !!typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'`)
-    && typedGet(db, sql<{revision:number}>`SELECT revision FROM lifecycle_installation WHERE revision IN (61,62)`);
+    && typedGet(db, sql<{revision:number}>`SELECT revision FROM lifecycle_installation WHERE revision IN (61,62,63)`);
   if (!previous()) return;
   if (db.inTransaction) throw Error("Operation upgrade requires its own transaction");
   db.exec("PRAGMA foreign_keys=OFF");
@@ -166,7 +166,8 @@ export function upgradeOperations(db: Database) {
       requireCurrentInstallation(db,prior.revision);
       if (typedGet(db,sql`PRAGMA foreign_key_check`)) throw Error("Invalid reference before operation upgrade");
       if (prior.revision===61) convert(db);
-      installPublicationFacts(db);
+      if (prior.revision<63) installPublicationFacts(db);
+      db.exec(videoLinkSchema);
       typedRun(db,sql`UPDATE lifecycle_installation SET revision=${revision}`);
       requireCurrentInstallation(db);
       if (typedGet(db,sql`PRAGMA foreign_key_check`)) throw Error("Invalid reference after operation upgrade");

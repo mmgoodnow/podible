@@ -1,3 +1,4 @@
+import { pendingVideo } from "../fixtures/video-state";
 import { videoClock, videoProviders } from "../fixtures/video-providers";
 import * as storage from "../../src/library/book-storage";
 import {
@@ -144,7 +145,7 @@ test("Plex finding the old path cannot publish a new copy before or after restar
     visible=expected;
     await nextRead();
     expect(active()).toBe(staged[0]!.id);
-    expect(f.repo.movies.publications()).toEqual([]);
+    expect(pendingVideo(f.repo.movies)).toEqual([]);
     expect(stats.snatches).toBe(2);
     expect(scans).toBe(1);
   } finally {server.stop(true);}

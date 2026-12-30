@@ -1,4 +1,4 @@
-import { storeVideo, finishVideo, requestFixtureSeasons } from "./video-state";
+import { reconcileFixtureView, storeVideo, finishVideo, requestFixtureSeasons } from "./video-state";
 import { forMovieAdmission, forStateWrite } from "./inputs";
 import { admittedJob } from "./jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -13,7 +13,7 @@ import { testStores } from "./stores";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
+import { movieViewEntries } from "../../src/movies/publication";
 import { fixtureFacts, fixtureMovie } from "./movie-services";
 import { fixtureTvEntry } from "./tv-catalog";
 
@@ -57,7 +57,7 @@ const healthyBefore = await fs.stat(healthyCanonical);
 const healthyVersion = storeVideo(repo.movies, healthyAcquisition.id, fixtureFacts(), [{ id: healthyId, relativePath: healthyRelative, sizeBytes: healthyBefore.size, probe: {} }]);
 publishFixtureMovie(repo.movies, healthy.targetId, healthyVersion, 0);
 finishVideo(repo.movies, healthyAcquisition.id);
-await reconcileMovieView(repo.movies, roots);
+await reconcileFixtureView(repo.movies, roots);
 const view = path.join(roots.viewRoot, movieViewEntries(repo.movies, roots).find(entry => entry.contentPath === canonical)!.relativePath);
 const healthyView = path.join(roots.viewRoot, movieViewEntries(repo.movies, roots).find(entry => entry.contentPath === healthyCanonical)!.relativePath);
 await fs.unlink(view);

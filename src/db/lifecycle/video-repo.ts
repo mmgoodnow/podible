@@ -6,9 +6,10 @@ import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { TorrentRecordsRepo } from "../torrent-records";
 import type { VideoAttempt } from "@podible/application/video-attempt";
 import { versionDownloads } from "./origins";
-import { pendingPublications, publicationOwner, type PendingPublication } from "./publications";
+import { publicationOwner } from "./publications";
 import { sharedVideoTransfers } from "./transfer-links";
 import { torrentRecords } from "./transfers";
+import { publicationViewRows } from "./video-links";
 import { openVideoJobs, videoAttempts } from "./video-attempts";
 
 export abstract class VideoRepo<K extends "movie" | "tv", Stage extends string> {
@@ -57,8 +58,8 @@ export abstract class VideoRepo<K extends "movie" | "tv", Stage extends string> 
     return versionDownloads(this.db, `${this.kind}:${versionId}`);
   }
 
-  publications() {
-    return typedAll(this.db, sql<PendingPublication & {created_at:string}>`SELECT * FROM ${sql.raw(pendingPublications(this.db,this.kind))} ORDER BY target_id`);
+  publicationViewRows(targetId?:number,includeStaged=true) {
+    return publicationViewRows(this.db,this.kind,targetId,includeStaged);
   }
 
   publicationAcquisitionId(targetId: number) {

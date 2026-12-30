@@ -358,19 +358,16 @@ interface MovieLibrary {
   verify(movie: Movie, serverVisiblePaths: string[]): Promise<boolean>;
 }
 interface PublicationFunctions {
-  movieViewEntries(repo: MovieRepo, roots: MovieViewRoots): LibraryViewEntry[];
-  reconcileMovieView(repo: MovieRepo, roots: MovieViewRoots, assertActive?: () => void): Promise<{
-    linked: number; removed: number; unchanged: number;
-  }>;
+  movieViewEntries: typeof import("../src/movies/publication").movieViewEntries;
   publishVideo: typeof import("../src/runtime/persistence/engine-video-output").publishVideo;
   activateVideo: typeof import("../src/runtime/persistence/engine-video-output").activateVideo;
 }
 ```
 
-The worker creates a private link and keeps the previous view playable while Plex
-verifies the exact identity and path. The engine authorizes activation once all
-required receipts are ready. Reconciliation removes superseded presentation
-links and preserves their managed content.
+The worker records the assigned link before writing it and keeps the previous
+view playable while Plex verifies the identity and path. Activation binds the
+link to the verified receipt. Recovery reuses that path even if the title
+changes. Cleanup removes only the superseded links that are no longer in use.
 
 ## 8. Persistence and Durable Execution (Implemented)
 

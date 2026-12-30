@@ -1,3 +1,4 @@
+import { pendingVideo } from "../fixtures/video-state";
 import { operationRow } from "../fixtures/operation-row";
 import { forTranscriptReads } from "../fixtures/inputs";
 import { test, expect } from "bun:test";
@@ -182,7 +183,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       const target = repo.tv.acquisition(Number(acquisitionId.slice(3)))!.target_id;
       expect(repo.tv.activeEpisodes(target)).toHaveLength(8);
       expect(repo.tv.downloads(target)).toHaveLength(1);
-      expect(repo.tv.publications()).toHaveLength(0);
+      expect(pendingVideo(repo.tv)).toHaveLength(0);
       const versions = new Set(repo.tv.activeEpisodes(target).map(row => row.version_id));
       expect(versions.size).toBe(1);
       const files = repo.tv.version([...versions][0]!)!.files;

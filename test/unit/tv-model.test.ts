@@ -1,4 +1,4 @@
-import { storeVideo, finishVideo, stageVideo, publishVideo, clearVideo, registerVideo, observeVideo } from "../fixtures/video-state";
+import { pendingVideo, storeVideo, finishVideo, stageVideo, publishVideo, clearVideo, registerVideo, observeVideo } from "../fixtures/video-state";
 import { expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
@@ -293,7 +293,7 @@ test("publication requires staged ownership and exact revisions, with crash-safe
     expect(ctx.repo.target(request.targetId)!.revision).toBe(1);
     expect(ctx.repo.activeEpisodes(request.targetId)).toHaveLength(1);
     clearVideo(ctx.repo, request.targetId, id);
-    expect(ctx.repo.publications()).toEqual([]);
+    expect(pendingVideo(ctx.repo)).toEqual([]);
   } finally { ctx.db.close(); }
 });
 
@@ -305,11 +305,11 @@ test("stale publication cannot change any episode or refresh its original revisi
     stageVideo(ctx.repo, request.targetId, id, 0);
     ctx.db.query("UPDATE lifecycle_publication_scopes SET revision=revision+1 WHERE id='tv:' || ?").run(request.targetId);
     stageVideo(ctx.repo, request.targetId, id);
-    expect(ctx.repo.publications()[0]!.expected_revision).toBe(0);
+    expect(pendingVideo(ctx.repo)[0]!.expected_revision).toBe(0);
     expect(() => publishVideo(ctx.repo, request.targetId, id, 0, {verified:request.episodeIds.map(id=>"tv:"+request.targetId+":"+id)})).toThrow("changed");
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([]);
     clearVideo(ctx.repo, request.targetId, id);
-    expect(ctx.repo.publications()).toEqual([]);
+    expect(pendingVideo(ctx.repo)).toEqual([]);
   } finally { ctx.db.close(); }
 });
 

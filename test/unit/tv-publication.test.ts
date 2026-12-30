@@ -1,4 +1,4 @@
-import { storeVideo, finishVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
+import { reconcileFixtureView, pendingVideo, storeVideo, finishVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { forStateWrite } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
@@ -13,7 +13,7 @@ import { adoptContentFile } from "../../src/media/content-store";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { PlexTvLibrary } from "../../src/tv/plex";
-import { reconcileTvView, tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
+import { tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
 import type { TvCatalogEntry } from "../../src/tv/types";
 
 const catalog: TvCatalogEntry = {
@@ -65,7 +65,7 @@ function selectFixture(s: Awaited<ReturnType<typeof setup>>, version: number) {
   clearVideo(s.repo.tv, targetId, version);
 }
 
-test("TV view enumeration uses one data query and keeps staged files separate from recovery scope", async () => {
+test("TV view enumeration bounds database reads and keeps staged files separate from recovery scope", async () => {
   const s = await setup();
   try {
     const [one, two, three] = s.request.episodeIds;
@@ -80,14 +80,14 @@ test("TV view enumeration uses one data query and keeps staged files separate fr
       `Anime Sequel (2019) {tvdb-307375}/Season 02/Anime Sequel - S02E01-E02 - t${s.request.targetId}v${old}.mkv`,
       `Anime Sequel (2019) {tvdb-307375}/Season 02/Anime Sequel - S02E03 - t${s.request.targetId}v${pending}.mkv`,
     ]);
-    // Check raw selections before rendering, including those an inner join
-    // could hide. Both checks are fixed cost in round trips, not per file.
+    // Check the same bound for a whole view and a scoped read with fewer entries.
     const data = queries.filter(sql => !/FROM (sqlite_schema|lifecycle_installation)\b/.test(sql));
-    expect(data.shift()).toContain("SELECT 1 FROM lifecycle_publications p");
-    expect(data).toHaveLength(1);
-    expect(data[0]).toContain("wanted_files");
+    expect(data.length).toBeGreaterThan(0);
+    expect(data.length).toBeLessThanOrEqual(2);
     expect(queries.length).toBeLessThanOrEqual(4);
+    queries.length = 0;
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId, includeStaged: false })).toHaveLength(1);
+    expect(queries.filter(sql => !/FROM (sqlite_schema|lifecycle_installation)\b/.test(sql))).toHaveLength(data.length);
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId + 1, includeStaged: true })).toEqual([]);
 
     // Fail closed if an inconsistent selection ever leaves half of a combined file active.
@@ -102,7 +102,7 @@ test("withdrawal cannot turn a combined file into a single episode", async () =>
     const [one,two] = s.request.episodeIds;
     const version = await s.makeVersion([[one!,two!]]);
     expect(() => stageVideo(s.repo.tv, s.request.targetId,version,undefined,[two!])).toThrow("combined episode");
-    expect(s.repo.tv.publications()).toEqual([]);
+    expect(pendingVideo(s.repo.tv)).toEqual([]);
     expect(tvViewEntries(s.repo.tv,s.roots)).toEqual([]);
   } finally { await s.close(); }
 });
@@ -193,7 +193,7 @@ test("multi-episode view rejects partial replacement and safely replaces complet
     const [one, two] = s.request.episodeIds as [number, number];
     const old = await s.makeVersion([[one, two]]);
     selectFixture(s, old);
-    await reconcileTvView(s.repo.tv, s.roots);
+    await reconcileFixtureView(s.repo.tv, s.roots);
     const original = tvViewEntries(s.repo.tv, s.roots)[0]!;
     expect(original.relativePath).toContain("Season 02/");
     expect(original.relativePath).toContain("S02E01-E02");
@@ -204,11 +204,11 @@ test("multi-episode view rejects partial replacement and safely replaces complet
     expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(1);
     expect(await fs.realpath(oldLink)).toBe(original.contentPath);
     clearVideo(s.repo.tv, s.request.targetId, partial);
-    await reconcileTvView(s.repo.tv, s.roots);
+    await reconcileFixtureView(s.repo.tv, s.roots);
     expect(tvViewEntries(s.repo.tv, s.roots)).toHaveLength(1);
     const complete = await s.makeVersion([[one], [two]]);
     selectFixture(s, complete);
-    await reconcileTvView(s.repo.tv, s.roots);
+    await reconcileFixtureView(s.repo.tv, s.roots);
     expect(s.repo.tv.activeEpisodes(s.request.targetId).every((ep) => ep.version_id === complete)).toBe(true);
     expect(tvViewEntries(s.repo.tv, s.roots)).toHaveLength(2);
     await expect(fs.lstat(oldLink)).rejects.toMatchObject({ code: "ENOENT" });
@@ -223,15 +223,18 @@ test("noncontiguous and cross-season multi-episode projections fail closed befor
     const old = await s.makeVersion([[one]]);
     selectFixture(s, old);
     const before = tvViewEntries(s.repo.tv, s.roots);
-    await reconcileTvView(s.repo.tv, s.roots);
+    await reconcileFixtureView(s.repo.tv, s.roots);
     for (const coverage of [[one, three], [one, four]]) {
       const id = await s.makeVersion([coverage]);
-      stageVideo(s.repo.tv, s.request.targetId, id);
-      await expect(reconcileTvView(s.repo.tv, s.roots))
-        .rejects.toThrow("contiguous provider episodes");
+      expect(() => stageVideo(s.repo.tv, s.request.targetId, id)).toThrow("contiguous provider episodes");
+      expect(pendingVideo(s.repo.tv)).toEqual([]);
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: one, version_id: old }]);
-      clearVideo(s.repo.tv, s.request.targetId, id);
     }
+    const pending = await s.makeVersion([[three]]);
+    stageVideo(s.repo.tv, s.request.targetId, pending);
+    expect(s.db.run("DELETE FROM video_playback_links WHERE version_id=?", ["tv:" + pending]).changes).toBe(1);
+    await expect(reconcileFixtureView(s.repo.tv, s.roots)).rejects.toThrow("playback link assignment");
+    clearVideo(s.repo.tv, s.request.targetId, pending);
     expect(tvViewEntries(s.repo.tv, s.roots)).toEqual(before);
     expect(await fs.realpath(path.join(s.roots.viewRoot, before[0]!.relativePath))).toBe(before[0]!.contentPath);
   } finally { await s.close(); }

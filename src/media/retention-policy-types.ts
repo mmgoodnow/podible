@@ -38,6 +38,7 @@ export const retentionEvictionPlanSchema = z.object({
   expectedRevision: count, expectedTargetRevision: count, activeVersionId: id,
   intentRevision: id, targetRevision: id,
   settingsHash: z.string().regex(/^[a-f0-9]{64}$/), contentId: z.string().uuid(), device: z.string().regex(/^\d+$/),
+  views: z.array(z.object({ relativePath:z.string().min(1), contentRelativePath:z.string().min(1) }).strict()).min(1).max(1000),
   files: z.array(retentionFilePlanSchema).min(1).max(1000), createdAt: z.string().datetime(),
 }).strict();
 export type RetentionEvictionPlan = z.infer<typeof retentionEvictionPlanSchema>;

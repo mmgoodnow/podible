@@ -8,7 +8,7 @@ export function previous() {
   const db = new Database(":memory:");
   const ddl = source.query<{sql:string},[]>(`SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL
     AND tbl_name NOT IN ('operations','operation_receipts','sqlite_sequence',
-      'lifecycle_playback_records','lifecycle_publish_grants','lifecycle_source_observations')
+      'lifecycle_playback_records','lifecycle_publish_grants','lifecycle_source_observations','video_playback_links')
     AND name <> 'eviction_bindings' ORDER BY rowid`).all();
   for (const {sql} of ddl) db.exec(sql.replaceAll("REFERENCES operations(receipt)", "REFERENCES jobs(id)"));
   db.exec(`CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,

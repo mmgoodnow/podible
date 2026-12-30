@@ -1,3 +1,5 @@
+import { movieRoots } from "../movies/acquisition-input";
+import { movieViewEntries } from "../movies/publication";
 import type { MovieRepo } from "../movies/repo";
 import type { RetentionRepo } from "./retention-repo";
 import type { LibraryStore } from "../db/library-store";
@@ -21,7 +23,7 @@ export type RetentionCandidate = RetentionPreview["candidates"][number];
 export const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
 type MovieInspection = ConstructorParameters<typeof RetentionService>[0] & {
-  movies: Pick<MovieRepo, "activeRequestCount">;
+  movies: Pick<MovieRepo, "activeRequestCount" | "publicationViewRows">;
   retention: Pick<RetentionRepo, "lastRequestAt">;
 };
 
@@ -104,10 +106,17 @@ export async function prepareMovieEviction(repo: MovieInspection, input: MovieEv
   if (retentionConfiguration(repo).hash !== configuration.hash) throw new Error("Retention configuration changed during preview");
   const target = repo.movies.target(input.targetId)!;
   if (target.revision !== candidate.expectedTargetRevision) throw new Error("Movie selection changed during preview");
+  const roots=movieRoots(configuration.movies.managedRoot,configuration.movies.plexViewPath);
+  const views=movieViewEntries(repo.movies,roots,{targetId:target.id,includeStaged:false}).map(entry=>{
+    const contentRelativePath=path.relative(root,entry.contentPath);
+    if (entry.versionId!==target.active_version_id || !files.some(file=>file.relativePath===contentRelativePath))
+      throw Error("Movie playback changed during preview");
+    return {relativePath:entry.relativePath,contentRelativePath};
+  });
   return retentionEvictionPlanSchema.parse({ id: randomUUID(), targetId: input.targetId, mode: input.mode, reason: input.reason,
     expectedRevision: input.expectedRevision, expectedTargetRevision: target.revision, activeVersionId: target.active_version_id,
     intentRevision: input.expectedRevision + 1, targetRevision: target.revision + 1, settingsHash: configuration.hash,
-    contentId: marker.id, device: disk.device, files, createdAt: new Date(adapters.now?.() ?? Date.now()).toISOString() });
+    contentId: marker.id, device: disk.device, files, views, createdAt: new Date(adapters.now?.() ?? Date.now()).toISOString() });
 }
 
 export async function queueMovieEviction(repo: MovieInspection & Pick<LibraryStore, "schedule"> & { retention: Pick<RetentionRepo, "queueEviction"> }, input: { targetId: number; expectedRevision: number; reason: string },

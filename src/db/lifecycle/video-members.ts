@@ -45,36 +45,6 @@ export function sharedPlaybackLink(db: Database, version: string, item: string, 
   return !!a?.link && a.link === b?.link && !!a.object && a.object === b.object;
 }
 
-export function projectionKey(target: number, version: number, file: string) {
-  return JSON.stringify([target,version,file]);
-}
-
-// Keep the original episode range in the filename without giving the old
-// copy a claim on an episode that now plays from a different version.
-export function displacedEpisodes(db: Database, target?: number) {
-  const rows = typedAll(db,sql<{target:number; id:number; file:string; version:string; item:string; sibling:string; episode:number}>`
-    SELECT DISTINCT i.target_id AS target, k.id, l.path AS file, p.version_id AS version,
-      p.item_id AS item, s.item_id AS sibling, t.episode_id AS episode
-    FROM lifecycle_publications p JOIN lifecycle_tv_items i USING(item_id)
-    JOIN tv_version_keys k USING(version_id)
-    JOIN lifecycle_version_files f USING(item_id,version_id)
-    JOIN lifecycle_files l ON l.id=f.file_id
-    JOIN lifecycle_version_files s ON s.version_id=f.version_id AND s.file_id=f.file_id AND s.item_id<>f.item_id
-    JOIN lifecycle_tv_items t ON t.item_id=s.item_id AND t.target_id=i.target_id
-    JOIN lifecycle_publications replacement ON replacement.item_id=s.item_id AND replacement.status='active'
-    WHERE p.status='active' AND replacement.version_id<>p.version_id
-      AND (${target ?? null} IS NULL OR i.target_id=${target ?? null})`);
-  const displaced = new Map<string, Set<number>>();
-  for (const {target,id,file,version,item,sibling,episode} of rows) {
-    if (!sharedPlaybackLink(db,version,item,sibling)) throw Error("Cannot partially replace a combined episode file");
-    const key = projectionKey(target,id,file);
-    const ids = displaced.get(key) ?? new Set<number>();
-    ids.add(episode);
-    displaced.set(key,ids);
-  }
-  return displaced;
-}
-
 // One row per item using a file. Keep the catalog IDs at this boundary;
 // the engine owns membership and order, including multi-item files.
 export function videoMembership(db: Database) {

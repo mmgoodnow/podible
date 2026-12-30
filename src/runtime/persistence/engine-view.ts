@@ -11,9 +11,9 @@ import { withKeyedMutex } from "../keyed-mutex";
 import { settings as settingsStore } from "./accounts";
 import { decide, emptySlice, lastDecision, runEffect } from "@podible/lifecycle/engine-decision";
 import { readViewSource } from "./engine-request";
-import { videoView } from "./engine-video-output";
-
-type Entry = ReturnType<typeof videoView>[number];
+import { videoLink, publicationViewRows } from "../../db/lifecycle/video-links";
+import { contentFile, resolveVideoLinks } from "../../media/publication";
+import type { PublishedViewEntry as Entry } from "../../media/library-view";
 type Selection = {
   item: string; version: string; publisher: string | null; busy: number; suspended: number;
   requests: string;
@@ -29,8 +29,8 @@ function observe(db: Database, family: "movie" | "tv", mount: RecoveryMount, ent
       (SELECT json_group_array(d.id ORDER BY d.id) FROM lifecycle_demands d
         WHERE d.item_id=p.item_id AND d.withdrawn_at IS NULL) AS requests
     FROM lifecycle_publications p
-    WHERE p.status='active' AND p.version_id=${family + ":" + entry.id}
-      AND p.item_id IN (SELECT value FROM json_each(${JSON.stringify(entry.items)}))
+    WHERE p.status='active' AND p.version_id=${family + ":" + entry.versionId}
+      AND p.item_id IN (SELECT value FROM json_each(${JSON.stringify(entry.itemIds)}))
     ORDER BY p.item_id`);
   if (!selected.length) return;
   const view = observeRecoveryView(mount, [entry]);
@@ -48,7 +48,7 @@ function observe(db: Database, family: "movie" | "tv", mount: RecoveryMount, ent
     content: !sources.length ? "unknown" : !source ? "missing" :
       sources.every(v => v && v !== "unverified") ? "present" : "unknown",
     wanted: selected.some(row => row.requests !== "[]"),
-    blocked: selected.length !== entry.items.length || selected.some(row => !!row.busy || !!row.suspended),
+    blocked: selected.length !== entry.itemIds.length || selected.some(row => !!row.busy || !!row.suspended),
   };
   return { event, view };
 }
@@ -70,9 +70,16 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
   await withKeyedMutex({ kind: "publication", key: path.join(root, "views", "plex", kind) }, async () => {
     check();
     const current = mount();
-    const entries = videoView(db, family, current.contentRoot).filter(entry => staged
-      ? !entry.visible && entry.id===staged.version && entry.items.includes(staged.item) : entry.visible);
-    if (staged && entries.length!==1) throw Error("Unverified pending view");
+    const entries:Entry[]=[];
+    if (staged) {
+      const row=videoLink(db,family+":"+staged.version,staged.item);
+      if (!row) throw Error("Unverified pending view");
+      entries.push({versionId:staged.version,itemIds:[staged.item],relativePath:row.relativePath,
+        contentPath:contentFile(current.contentRoot,row.content).contentPath,sizeBytes:row.sizeBytes});
+    } else {
+      entries.push(...resolveVideoLinks(publicationViewRows(db,family,undefined,false),
+        {...current,serverViewRoot:settings[kind].plexViewPath}));
+    }
     function inspect(mount: RecoveryMount, entry: Entry) {
       if (!staged) return observe(db,family,mount,entry);
       const view=observeRecoveryView(mount,[entry]);
@@ -97,7 +104,7 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
         if (action.kind !== "repair-view" || action.target !== event.target || action.revision !== event.revision)
           throw Error("Unexpected library view authorization");
         const freshMount = mount();
-        const matches = entries.filter(e => e.items.includes(action.target)).flatMap(entry => {
+        const matches = entries.filter(e => e.itemIds.includes(action.target)).flatMap(entry => {
           const fresh = inspect(freshMount,entry);
           return fresh && fresh.event.revision === action.revision ? [{ entry, view: fresh.view }] : [];
         });

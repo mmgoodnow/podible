@@ -1,4 +1,4 @@
-import { sealVideoSource, registerVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
+import { reconcileFixtureView, sealVideoSource, registerVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
 import { storedTvAttempt } from "./jobs";
 import { forStateWrite, forTorrentRetirement } from "./inputs";
 import { promises as fs } from "node:fs";
@@ -19,7 +19,7 @@ import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types"
 import type { TorrentClient } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { reconcileTvView, tvRoots } from "../../src/tv/publication";
+import { tvRoots } from "../../src/tv/publication";
 import { inspectDownloadMembers } from "../../src/media/download-members";
 import { claimMaintenance, finishFixtureVideo } from "./pressure";
 
@@ -75,7 +75,7 @@ export async function packFixture() {
       verified: coverage.flat().map(id => "tv:" + targetId + ":" + id),
     });
     clearVideo(repo.tv, targetId, versionId);
-    await reconcileTvView(repo.tv, roots);
+    await reconcileFixtureView(repo.tv, roots);
     finishFixtureVideo(repo, "tv", acquisition.id);
     const record = { id: torrentId + 100, hashString: ref.nativeId, downloadDir: directory, labels: ["Podible TV", "Podible Seed Only"],
       status: 6, leftUntilDone: 0, secondsSeeding: MINIMUM_SEED_SECONDS, totalSize: manifest.size, sizeWhenDone: manifest.size,

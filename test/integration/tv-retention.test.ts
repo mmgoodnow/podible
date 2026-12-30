@@ -1,4 +1,4 @@
-import { finishVideo } from "../fixtures/video-state";
+import { reconcileFixtureView, finishVideo } from "../fixtures/video-state";
 import { operationRow } from "../fixtures/operation-row";
 import { readTvClaims } from "../../src/db/lifecycle/publication-reads";
 import { forScreenWithdrawal } from "../fixtures/inputs";
@@ -14,7 +14,7 @@ import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { testStores, type TestStores } from "../fixtures/stores";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { reconcileTvView, tvViewEntries } from "../../src/tv/publication";
+import { tvViewEntries } from "../../src/tv/publication";
 import { withdrawTvRequest } from "../../src/tv/service";
 import { tvRetentionAuditSchema, tvSeasonKey } from "../../src/media/tv-retention-types";
 import { tvRetentionRouter } from "../../src/rpc/tv-retention-router";
@@ -252,7 +252,7 @@ test("season cleanup preserves another season in the same request, version and s
   check(true);
   await operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), tvRetentionAdapters: f.adapters })();
   expect(repo.jobs.getJob(queued.jobId!)?.status).toBe("succeeded");
-  await reconcileTvView(repo.tv, f.roots);
+  await reconcileFixtureView(repo.tv, f.roots);
   expect(await fs.readFile(path.join(f.roots.viewRoot, link.relativePath))).toEqual(survivor.bytes);
   expect(repo.tv.activeEpisodes(scope.targetId).map(row => row.episode_id)).toEqual(survivor.episodeIds);
   for (const file of f.files) expect(await fs.readFile(file.seed)).toEqual(file.bytes);

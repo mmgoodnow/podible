@@ -1,6 +1,7 @@
 import { fileLocations } from "./file-locations";
 import { protectedFiles, type FileOwner } from "../db/lifecycle/ownership";
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
+import { videoLink } from "../db/lifecycle/video-links";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { bookClaims, latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, protectedObjects } from "../db/retention-relations";
@@ -393,6 +394,14 @@ export class RetentionRepo implements TransactionalRepository {
     const actual = references.map(row => row.file_id).filter(id => !retired.has(id) || plan.files.some(file => file.id === id)).sort();
     const expected = plan.files.map(file => file.id).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Movie file inventory changed");
+    // Retired selections retain their assignments until the bytes are gone.
+    // A manifest entry alone cannot authorize unlinking another target.
+    for (const view of plan.views) {
+      const file=plan.files.find(f=>f.relativePath===view.contentRelativePath);
+      const binding=file && videoLink(this.db,"movie:"+plan.activeVersionId,"movie:"+plan.targetId,"managed:"+file.id);
+      if (binding?.relativePath!==view.relativePath || binding.content!==view.contentRelativePath)
+        throw Error("Movie playback link changed");
+    }
     const owners = ownedVersionIds.map(id=>({item:"movie:"+plan.targetId,version:"movie:"+id}));
     assertRemovalSet(this.db, plan, { movie:true, owners, committed }, ["movie_version_files"]);
     return owners;

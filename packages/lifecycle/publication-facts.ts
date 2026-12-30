@@ -112,10 +112,15 @@ export function refreshPlayback(db:Database,key:Key,prior:Version,version:Versio
   save(db,key,version,publication);
 }
 
-function save(db:Database,key:Key,version:Version,publication:Publication) {
+export function playbackEvidence(db:Database,key:Key,version:Version,publication:Publication) {
   const {seal}=receipt(db,key,version,publication);
+  return {writer:key.publisher,recording:JSON.stringify(version),receipt:JSON.stringify(publication),receiptSeal:seal};
+}
+
+function save(db:Database,key:Key,version:Version,publication:Publication) {
+  const evidence=playbackEvidence(db,key,version,publication);
   typedRun(db,sql`INSERT INTO lifecycle_playback_records(version_id,item_id,publisher_id,version,publication,seal)
-    VALUES(${key.active},${key.item},${key.publisher},${JSON.stringify(version)},${JSON.stringify(publication)},${seal})
+    VALUES(${key.active},${key.item},${key.publisher},${evidence.recording},${evidence.receipt},${evidence.receiptSeal})
     ON CONFLICT(version_id,item_id) DO UPDATE SET publisher_id=excluded.publisher_id,
       version=excluded.version,publication=excluded.publication,seal=excluded.seal`);
 }

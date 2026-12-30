@@ -1,9 +1,10 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { copyFile } from "node:fs/promises";
+import { copyFile, lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { openDatabase } from "../src/db";
+import { forceReflink } from "../src/media/file-views";
 import { operationDispatcher } from "../src/worker/operation-dispatcher";
 import { archivedWorker } from "../test/fixtures/application";
 import { testStores } from "../test/fixtures/stores";
@@ -16,8 +17,9 @@ const backup = path.join(previous, "backup.sqlite");
 const candidate = path.join(previous, "candidate.sqlite");
 const rollback = path.join(previous, "rollback.sqlite");
 const unsafe = path.join(previous, "unsafe.sqlite");
+const external = path.join(previous, "source.pdf");
 
-function oldWorker(file: string, create: boolean) {
+function oldWorker(file: string, source?: string) {
   execFileSync(process.execPath, ["-e", `
     import { strict as assert } from "node:assert";
     import { openDatabase } from "./src/db";
@@ -26,11 +28,11 @@ function oldWorker(file: string, create: boolean) {
     import { manualBookSource, manualSourceHash } from "./src/library/importer";
     using db = openDatabase(process.env.FIXTURE);
     const repo = testStores(db);
-    if (process.env.CREATE === "yes") {
-      const libraryRoot = process.cwd()+"/library";
+    const source = process.env.SOURCE;
+    if (source) {
+      const libraryRoot = process.env.FIXTURE+".library";
       repo.settings.updateSettings(defaultSettings({libraryRoot}));
       const book = repo.catalog.createBook({title:"Upgrade",author:"Fixture"});
-      const source = process.cwd()+"/source.pdf";
       await Bun.write(source,"%PDF-fixture");
       const local = await manualBookSource(source,"ebook");
       const localKey = crypto.randomUUID();
@@ -50,10 +52,10 @@ function oldWorker(file: string, create: boolean) {
     assert.equal(repo.jobs.getJob(3).attempt_count,2);
     assert.deepEqual(repo.assets.listAssetsByBook(1),[]);
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
-  `], {cwd:previous,env:{...process.env,FIXTURE:file,CREATE:create ? "yes" : "no"},stdio:"inherit"});
+  `], {cwd:previous,env:{...process.env,FIXTURE:file,SOURCE:source ?? ""},stdio:"inherit"});
 }
 
-oldWorker(backup,true);
+oldWorker(backup,external);
 await copyFile(backup,unsafe);
 {
   using db = new Database(unsafe);
@@ -65,7 +67,10 @@ assert.throws(() => openDatabase(unsafe), /unfinished import/);
   assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[61]]);
   assert.equal(db.query("SELECT count(*) FROM jobs").values()[0]?.[0],3);
 }
-await copyFile(backup,candidate);
+// Always complete a real import, including on filesystems without reflinks.
+const local = candidate+".library/source.pdf";
+oldWorker(candidate,local);
+const original = await lstat(local);
 {
   using db = openDatabase(candidate);
   const repo = testStores(db);
@@ -80,11 +85,43 @@ await copyFile(backup,candidate);
 {
   using db = openDatabase(candidate);
   const repo = testStores(db);
-  assert.equal(repo.assets.listAssetsByBook(1).length,1);
+  const assets = repo.assets.listAssetsByBook(1);
+  assert.equal(assets.length,1);
+  const saved = repo.assets.getAssetFiles(assets[0]!.id)[0]!.path;
+  assert.ok((await lstat(local)).isSymbolicLink());
+  assert.equal(await realpath(local),saved);
+  assert.equal((await lstat(saved)).ino,original.ino);
+  assert.equal(await Bun.file(saved).text(),"%PDF-fixture");
   assert.equal(repo.jobs.schedule({type:"tv_sync",idempotencyKey:"tv-native:123"}).id,2);
   assert.equal(repo.jobs.getJob(3)?.status,"failed");
   assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
 }
+// Exercise the external source independently. Only a verified clone can
+// be published, and the original remains available to the previous worker.
+const outside = path.join(previous,"external.sqlite");
+await copyFile(backup,outside);
+const before = await lstat(external);
+const unsupported = await forceReflink(external,external+".probe");
+{
+  using db = openDatabase(outside);
+  const repo = testStores(db);
+  const tick = operationDispatcher({db,getSettings:()=>repo.settings.ensureSettings()});
+  if (unsupported) {
+    await assert.rejects(tick(),{code:unsupported,message:/External import requires reflink support/});
+    assert.notEqual(repo.jobs.getJob(1)?.status,"succeeded");
+    assert.deepEqual(repo.assets.listAssetsByBook(1),[]);
+  } else {
+    assert.equal(await tick(),true);
+    assert.equal(repo.jobs.getJob(1)?.status,"succeeded");
+    const saved = repo.assets.getAssetFiles(repo.assets.listAssetsByBook(1)[0]!.id)[0]!.path;
+    assert.notEqual((await lstat(saved)).ino,before.ino);
+    assert.equal(await Bun.file(saved).text(),"%PDF-fixture");
+  }
+}
+const after = await lstat(external);
+assert.deepEqual([after.ino,after.mode,after.nlink,after.mtimeMs],[before.ino,before.mode,before.nlink,before.mtimeMs]);
+assert.equal(await Bun.file(external).text(),"%PDF-fixture");
 await copyFile(backup,rollback);
-oldWorker(rollback,false);
+oldWorker(rollback);
+console.log(unsupported ? "External import safely declined ("+unsupported+")." : "External reflink import passed.");
 console.log("Revision 61 upgrade, verification failure rollback, restart and independent backup restore passed.");

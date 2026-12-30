@@ -1,4 +1,4 @@
-import { storeVideo, finishVideo, stageVideo } from "../fixtures/video-state";
+import { reconcileFixtureView, storeVideo, finishVideo, stageVideo } from "../fixtures/video-state";
 import { forMovieAdmission } from "../fixtures/inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
@@ -16,10 +16,7 @@ import os from "node:os";
 import { application } from "../fixtures/application";
 import { testStores } from "../fixtures/stores";
 import { initializeManagedContent } from "../../src/media/library-view";
-import {
-  movieViewEntries,
-  reconcileMovieView,
-} from "../../src/movies/publication";
+import { movieViewEntries } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/facts";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
@@ -51,7 +48,7 @@ test.each(["fresh", "converted"] as const)("movie views give each profile distin
     expect(entries).toHaveLength(4);
     expect(new Set(entries.map(entry => entry.relativePath)).size).toBe(4);
     expect(new Set(entries.map(entry => entry.contentPath)).size).toBe(2);
-    await reconcileMovieView(movies, roots);
+    await reconcileFixtureView(movies, roots);
     for (const entry of entries) {
       const link = path.join(roots.viewRoot, entry.relativePath);
       expect(await realpath(link)).toBe(entry.contentPath);
@@ -60,11 +57,11 @@ test.each(["fresh", "converted"] as const)("movie views give each profile distin
     const remainingPath = path.join(roots.viewRoot, old.relativePath);
     db.query("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'").run("movie:" + initial.targetId);
     let checks = 0;
-    await expect(reconcileMovieView(movies, roots, () => {
+    await expect(reconcileFixtureView(movies, roots, () => {
       if (++checks > 1) throw new Error("cancelled cleanup");
     })).rejects.toThrow("cancelled cleanup");
     expect(await readFile(remainingPath, "utf8")).toBe("movie");
-    await reconcileMovieView(movies, roots);
+    await reconcileFixtureView(movies, roots);
     await expect(readlink(remainingPath)).rejects.toThrow();
     expect(await readFile(old.contentPath, "utf8")).toBe("movie");
   } finally {

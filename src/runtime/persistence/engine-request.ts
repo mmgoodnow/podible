@@ -4,6 +4,7 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { sql, typedAll, typedGet, typedIterate } from "@podible/database";
 import { builtinIdentities } from "@podible/application/formats";
+import { videoLink } from "../../db/lifecycle/video-links";
 import { tvFileGroup } from "../../db/lifecycle/video-members";
 import { verifiedSelection } from "../../db/lifecycle/availability";
 import { isBookEditionBlocked } from "../../db/lifecycle/book-editions";
@@ -197,7 +198,9 @@ function activeVersion(db: Database, row: Pick<Row, "active" | "publisher" | "it
   const inspection = inspections.find(c => c.inspection.id === member.inspection);
   const file = inspection?.files.find(f => f.id === member.file && f.revision === member.revision);
   const { object, link, id } = proof.output;
-  if (files.length !== 1 || !file || !inspection ||
+  const assignment=videoLink(db,row.active,row.item);
+  if (files.length !== 1 || !file || !inspection || !assignment || assignment.file!==files[0]!.file ||
+      path.join(path.dirname(path.dirname(object)),"views","plex",row.format==="tv" ? "tv" : "movies",assignment.relativePath)!==link ||
       !inspection.inspection.bindings.some(b => b.index === member.index && b.file === file.id && b.revision === file.revision) ||
       row.active !== row.format + ":" + id ||
       files[0]!.file !== "managed:" + fingerprint([file.id, file.revision]) ||

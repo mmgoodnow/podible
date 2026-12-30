@@ -968,4 +968,12 @@ export interface DB {
     "created_at": string;
     "updated_at": string;
   };
+
+  "video_playback_links": {
+    "version_id": string;
+    "item_id": string;
+    "file_id": string;
+    "relative_path": string;
+    "seal": string;
+  };
 }

@@ -1,4 +1,4 @@
-import { storeVideo, finishVideo, registerVideo, sealVideoSource } from "../fixtures/video-state";
+import { reconcileFixtureView, storeVideo, finishVideo, registerVideo, sealVideoSource } from "../fixtures/video-state";
 import {
   forAllowRecovery, forEnsurePresentIntent, forMovieAdmission, forRetentionService, forStateWrite,
 } from "../fixtures/inputs";
@@ -14,7 +14,6 @@ import os from "node:os";
 import { testStores } from "../fixtures/stores";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { reconcileMovieView } from "../../src/movies/publication";
 import {
   RetentionService, allowRecovery, ensurePresentIntent,
   retentionResourceDetailSchema, type RetentionServiceAdapters,
@@ -220,7 +219,7 @@ describe("retention service owned presence and intent", () => {
   test("newly published symlinks invalidate earlier unshared-reference evidence", async () => {
     await using f = await fixture();
     f.adapters.watchHistory = async () => {
-      await reconcileMovieView(f.repo.movies, { contentRoot: f.contentRoot,
+      await reconcileFixtureView(f.repo.movies, { contentRoot: f.contentRoot,
         viewRoot: path.join(f.settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: "/server/movies" });
       return { state: "watched", coverage: "global-all-users" };
     };
@@ -289,7 +288,7 @@ describe("retention service conservative storage evidence", () => {
     publishFixtureMovie(f.repo.movies, second.targetId, f.versionId, 0);
     expect((await f.service().audit(f.key)).files[0]).toMatchObject({ references: "shared", verifiedReclaimableBytes: null });
     f.db.query("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'").run("movie:" + second.targetId);
-    await reconcileMovieView(f.repo.movies, { contentRoot: f.contentRoot,
+    await reconcileFixtureView(f.repo.movies, { contentRoot: f.contentRoot,
       viewRoot: path.join(f.settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: "/server/movies" });
     const result = await f.service().audit(f.key);
     expect(result.files[0]).toMatchObject({ linkCount: 1, references: "shared", verifiedReclaimableBytes: null });

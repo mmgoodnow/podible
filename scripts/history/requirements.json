@@ -811,6 +811,7 @@
       "unit/media-publication.test.ts#losing ownership while verifying prevents selection"
     ],
     "proof": [
+      "acceptance/video-repair.test.ts#double episode: a viewer report replaces only the wrong copy after verification and restart",
       "acceptance/sharing.test.ts#reader restart before and after publishing keeps one playable file and version",
       "acceptance/sharing.test.ts#movie viewers share a download and notices survive a lost completion",
       "acceptance/sharing.test.ts#tv viewers share a download and notices survive a lost completion"
@@ -854,7 +855,7 @@
   {
     "id": "P06",
     "title": "Repair missing views",
-    "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
+    "requirement": "Rebuild a missing view locally at its recorded path when the files are intact. A catalog edit cannot redirect a repair. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
     "remaining": "",
     "checks": [
       "integration/missing-media-recovery.test.ts#a foreign partial file prevents writable recovery",
@@ -1025,6 +1026,7 @@
       "integration/retire-book-source.test.ts#unrelated files and late use of a second replacement source protect a single book torrent",
       "integration/retire-book-source.test.ts#a later recording extension retains every earlier source until withdrawal",
       "integration/retention-execution.test.ts#movie cleanup rechecks acquisition ownership: unlinked",
+      "integration/retention-execution.test.ts#movie eviction preserves another publication's link while it awaits activation",
       "integration/retention-execution.test.ts#ownership overflow rolls back detachment, scheduling and the sweep journal together",
       "integration/retention-execution.test.ts#file collection journals only the detached sweep and rechecks a late seed at the unlink fence",
       "integration/retention-execution.test.ts#a file sweep protects a late dangling publication after the original selection is detached",
