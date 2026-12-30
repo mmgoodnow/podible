@@ -84,6 +84,25 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     }
   });
 
+test("book activity shows a pending publication across restart until the ready receipt arrives", async () => {
+  using f=threeVolumes();
+  const writer=await f.automatic(1);
+  const stage=()=>f.repo.activityReads.bookJobs([writer]).get(writer)?.stage;
+  expect(stage()).toBe("run");
+  f.complete(0);
+  f.due(0);
+  f.db.exec(`CREATE TEMP TRIGGER stop_receipt BEFORE INSERT ON lifecycle_engine_events
+    WHEN NEW.event->>'$.receipt.result.kind'='publication' BEGIN SELECT raise(ABORT,'lost receipt'); END`);
+  await expect(f.tick()).rejects.toThrow("lost receipt");
+  f.reopen();
+  expect(stage()).toBe("inspect");
+  f.expireBackoff(0);
+  expect(await f.tick()).toBe(true);
+  expect(f.op(0).status).toBe("done");
+  expect(stage()).toBe("run");
+  expect(f.client.adds).toEqual([f.hashes[0]!]);
+});
+
 test.each(["before admission","before first turn","while downloading"])(
   "an independent selection publishes without inventing a viewer after withdrawal %s", async timing => {
     using f = threeVolumes();

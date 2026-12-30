@@ -15,6 +15,7 @@ import { LifecycleStore } from "@podible/lifecycle/store";
 import { projectContinuation } from "../../src/runtime/persistence/engine-feed-storage";
 import { builtinIdentities } from "@podible/application/formats";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { videoSamples } from "../../src/runtime/persistence/video";
 import { fixture } from "../fixtures/pressure";
 import { videoProviders } from "../fixtures/video-providers";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
@@ -50,6 +51,46 @@ function series(f: Awaited<ReturnType<typeof fixture>>) {
   return {tv,keys,alternate,request,episodes,run,proofs,
     providers:()=>videoProviders({tv:tv.services,entry:()=>f.repo.tv.entries()[0]!})};
 }
+
+test("TV progress retains every outstanding episode poll while a sibling is being observed",async()=>{
+  await using f=await fixture();
+  const s=series(f);
+  using ports=s.providers();
+  const keys=s.keys.slice(0,2);
+  const hashes=keys.map((key,i)=>s.tv.addRelease("part"+i,[key],{stalled:true}).infoHash!).sort();
+  s.request(keys);
+  const tick=()=>operationDispatcher({...f.context,tvServices:s.tv.services})();
+  await tick();
+  expect(s.tv.sourceAdds).toBe(2);
+  const owner=f.repo.tv.showDownloadingAcquisitions(f.repo.tv.entries()[0]!.id)[0]!.id;
+  const samples=()=>videoSamples(f.db,"tv",[owner]).get(owner)?.managed?.map(t=>t.native_id).sort();
+  expect(samples()).toEqual(hashes);
+  await f.reopen();
+  const inspect=s.tv.services.client.inspect.bind(s.tv.services.client);
+  let observed=false;
+  s.tv.services.client.inspect=async ref=>{
+    expect(ref.nativeId).toBe(hashes[0]!);
+    expect(samples()).toEqual(hashes);
+    observed=true;
+    return inspect(ref);
+  };
+  expect(f.repo.operations.signalTransfers("torrent:"+hashes[0])).toBe(1);
+  await tick();
+  expect(observed).toBe(true);
+  await f.reopen();
+  // A stale timer cannot signal a newer poll. Neither a cached list on
+  // the timer nor the original decision payload supplies the live set.
+  const id="acquisition:tv:"+owner;
+  const cursor=f.repo.operations.get(id)!.state_json!;
+  expect(JSON.parse(cursor)).not.toHaveProperty("polls");
+  f.db.run("UPDATE operations SET state_json=json_set(state_json,'$.turn',-1) WHERE id=?",[id]);
+  expect(f.repo.operations.signalTransfers("torrent:"+hashes[1])).toBe(0);
+  f.db.run("UPDATE operations SET state_json=? WHERE id=?",[cursor,id]);
+  expect(f.db.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",["tv:"+owner]).changes)
+    .toBeGreaterThan(0);
+  expect(samples()).toEqual(hashes);
+  expect(f.repo.operations.signalTransfers("torrent:"+hashes[1])).toBe(1);
+});
 
 test("a second TV policy publishes its own verified season from a measured pack without another transfer",async()=>{
   await using f=await fixture();

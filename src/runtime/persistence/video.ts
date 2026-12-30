@@ -46,13 +46,11 @@ export function videoSamples(db: Database, format: "movie" | "tv", ids: number[]
     SELECT k.value AS owner, t.registration_id AS id, t.client_id, t.native_id, t.location_json
     FROM json_each(${JSON.stringify(ids)}) k
     JOIN lifecycle_acquisitions a ON a.id=${format + ":"} || k.value AND a.status='open'
-    JOIN lifecycle_engine_events e ON e.acquisition_id=a.id
-      AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=a.id)
+    JOIN lifecycle_engine_work e ON e.acquisition_id=a.id
     LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=a.id
-      AND (EXISTS(SELECT 1 FROM json_each(e.decision,'$.wakes') w
-        WHERE w.value->>'$.why'='transfer-poll' AND w.value->>'$.subject'=p.transfer_id)
-        OR (e.decision->>'$.effects[0].action.kind'='observe-transfer'
-          AND e.decision->>'$.effects[0].action.transfer'=p.transfer_id))
+      AND (EXISTS(SELECT 1 FROM lifecycle_engine_wakes w WHERE w.acquisition_id=a.id
+        AND w.why='transfer-poll' AND w.subject=p.transfer_id)
+        OR (e.action_kind='observe-transfer' AND e.transfer_id=p.transfer_id))
     LEFT JOIN lifecycle_transfers t ON t.id=p.transfer_id AND p.release_id='offer:'||t.offer_key
       AND t.registration_id IS NOT NULL AND t.location_json IS NOT NULL
     ORDER BY k.value,t.registration_id`);

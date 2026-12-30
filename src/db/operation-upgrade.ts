@@ -1,3 +1,4 @@
+import { installEngineWork } from "./lifecycle/work-upgrade";
 import { installDecisionFacts, installPublicationFacts } from "./lifecycle/publication-upgrade";
 import type { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
@@ -155,7 +156,7 @@ function convert(db: Database) {
 
 export function upgradeOperations(db: Database) {
   const previous = () => !!typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'`)
-    && typedGet(db, sql<{revision:number}>`SELECT revision FROM lifecycle_installation WHERE revision IN (61,62,63,64)`);
+    && typedGet(db, sql<{revision:number}>`SELECT revision FROM lifecycle_installation WHERE revision IN (61,62,63,64,65)`);
   if (!previous()) return;
   if (db.inTransaction) throw Error("Operation upgrade requires its own transaction");
   db.exec("PRAGMA foreign_keys=OFF");
@@ -168,7 +169,8 @@ export function upgradeOperations(db: Database) {
       if (prior.revision===61) convert(db);
       if (prior.revision<63) installPublicationFacts(db);
       if (prior.revision<64) db.exec(videoLinkSchema);
-      installDecisionFacts(db);
+      if (prior.revision<65) installDecisionFacts(db);
+      installEngineWork(db);
       typedRun(db,sql`UPDATE lifecycle_installation SET revision=${revision}`);
       requireCurrentInstallation(db);
       if (typedGet(db,sql`PRAGMA foreign_key_check`)) throw Error("Invalid reference after operation upgrade");

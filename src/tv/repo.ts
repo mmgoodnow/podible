@@ -239,7 +239,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
     return typedAll(this.db, sql<{ id: number }>`SELECT a.id FROM ${sql.raw(publicationSql().tvPolicies)} t
       JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.target_id=t.id WHERE t.entry_id=${entryId} AND a.finished_at IS NULL
       AND ((SELECT stage FROM tv_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1)='downloading'
-        OR EXISTS (SELECT 1 FROM lifecycle_engine_events e WHERE e.acquisition_id='tv:'||a.id))`);
+        OR EXISTS (SELECT 1 FROM lifecycle_engine_work w WHERE w.acquisition_id='tv:'||a.id))`);
   }
 
   showProgressEvents(entryId: number): TvEvent[] {

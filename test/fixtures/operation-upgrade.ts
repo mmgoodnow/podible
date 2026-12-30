@@ -9,7 +9,7 @@ export function previous() {
   const ddl = source.query<{sql:string},[]>(`SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL
     AND tbl_name NOT IN ('operations','operation_receipts','sqlite_sequence',
       'lifecycle_playback_records','lifecycle_publish_grants','lifecycle_source_observations','video_playback_links',
-      'lifecycle_reported_defects','lifecycle_shared_publications')
+      'lifecycle_reported_defects','lifecycle_shared_publications','lifecycle_engine_work','lifecycle_engine_wakes')
     AND name <> 'eviction_bindings' ORDER BY rowid`).all();
   for (const {sql} of ddl) db.exec(sql.replaceAll("REFERENCES operations(receipt)", "REFERENCES jobs(id)"));
   db.exec(`CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
@@ -39,10 +39,11 @@ export function previous() {
 }
 
 // Previous snapshots retain the worker's original objects and journal.
-export function previousDatabase(db: Database, path: string, from: 62|63|64 = 64) {
+export function previousDatabase(db: Database, path: string, from: 62|63|64|65 = 64) {
   db.run("VACUUM INTO ?",[path]);
   const old = new Database(path);
-  old.exec("DROP TABLE lifecycle_reported_defects; DROP TABLE lifecycle_shared_publications");
+  old.exec("DROP TABLE lifecycle_engine_wakes; DROP TABLE lifecycle_engine_work");
+  if (from<65) old.exec("DROP TABLE lifecycle_reported_defects; DROP TABLE lifecycle_shared_publications");
   if (from<64) old.exec("DROP TABLE video_playback_links");
   if (from===62) old.exec(`DROP TABLE lifecycle_playback_records;
     DROP TABLE lifecycle_source_observations;

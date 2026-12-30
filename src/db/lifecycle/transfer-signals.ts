@@ -8,8 +8,17 @@ export function waitingForRelease(table: "o" | "operations") {
   const state = sql.ref(table+".state_json");
   return sql<number>`${sql.ref(table+".status")}='waiting' AND ${state}->>'$.wake'='retry'
     AND ${state}->>'$.searchHold' IS NULL
-    AND ${state}->>'$.turn'=(SELECT max(turn) FROM lifecycle_engine_events e
-      WHERE e.acquisition_id=${sql.ref(table+".input_json")}->>'$.acquisitionId')`;
+    AND EXISTS(SELECT 1 FROM lifecycle_engine_work e JOIN lifecycle_engine_wakes w USING(acquisition_id)
+      WHERE e.acquisition_id=${sql.ref(table+".input_json")}->>'$.acquisitionId'
+        AND e.turn=${state}->>'$.turn' AND w.why='retry')`;
+}
+
+// The operation keeps a cursor and notification hints. Only the engine's
+// current wakes establish which registrations are still being polled.
+export function transferPolls(db: Database, acquisition: string, turn: number) {
+  return new Set(typedAll(db,sql<{subject:string}>`SELECT w.subject
+    FROM lifecycle_engine_work e JOIN lifecycle_engine_wakes w USING(acquisition_id)
+    WHERE e.acquisition_id=${acquisition} AND e.turn=${turn} AND w.why='transfer-poll'`).map(w=>w.subject));
 }
 
 // A completion can only ask the owner to check the same registration again.
@@ -39,21 +48,20 @@ const registered = sql`
 // The first read races the daemon before the add receipt establishes a
 // registration. Only the last durable intent can name that pending add.
 export function transferSubscribers(db: Database, source?: string) {
-  const action = sql`e.decision->'$.effects[0].action'`;
   const rows = typedAll(db, sql<{id:string; state_json:string|null; transfer:string}>`
     SELECT o.id,o.state_json,t.id AS transfer ${live} ${registered}
     WHERE o.kind='acquisition' AND o.stage='run' AND o.status IN ('waiting','running')
       AND (${source ?? null} IS NULL OR 'torrent:'||t.native_id=${source ?? null})
-      AND (o.status='running' OR t.id IN (SELECT value FROM json_each(o.state_json,'$.polls'))
-        OR (o.state_json->>'$.wake'='transfer-poll' AND json_type(o.state_json,'$.polls') IS NULL))
+      AND (o.status='running' OR EXISTS(SELECT 1 FROM lifecycle_engine_work e
+        JOIN lifecycle_engine_wakes w USING(acquisition_id)
+        WHERE e.acquisition_id=a.id AND e.turn=o.state_json->>'$.turn'
+          AND w.why='transfer-poll' AND w.subject=t.id))
     UNION ALL
-    SELECT o.id,o.state_json,'torrent:'||(${action}->>'$.placement.client')||':'||(${action}->>'$.expected.revision')
+    SELECT o.id,o.state_json,'torrent:'||e.client_id||':'||e.revision
     ${live}
-    JOIN lifecycle_engine_events e ON e.acquisition_id=a.id
-      AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=a.id)
+    JOIN lifecycle_engine_work e ON e.acquisition_id=a.id AND e.action_kind='add'
     WHERE o.kind='acquisition' AND o.stage='run' AND o.status='running'
-      AND ${action}->>'$.kind'='add'
-      AND (${source ?? null} IS NULL OR 'torrent:'||(${action}->>'$.expected.revision')=${source ?? null})`);
+      AND (${source ?? null} IS NULL OR 'torrent:'||e.revision=${source ?? null})`);
   const updates = new Map<string,{transferSignals:string[]}>();
   for (const row of rows) {
     const state = updates.get(row.id) ?? JSON.parse(row.state_json ?? "{}");

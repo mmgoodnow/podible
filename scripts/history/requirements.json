@@ -644,6 +644,7 @@
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
     "remaining": "",
     "checks": [
+      "integration/work-upgrade.test.ts#upgrading a two-part book keeps each outstanding transfer poll until its own cancellation",
       "integration/parallel-pilot.test.ts#sqlite resumes a partially downloaded pack after restart and a completion event",
       "unit/maintenance-execution.test.ts#reconciliation wakes the owning acquisition after lost acknowledgements without a duplicate claim",
       "unit/stewardship-attention.test.ts#book ownership and status keys agree across legacy and native registration layouts",
@@ -672,6 +673,8 @@
     "requirement": "While viewed, show useful live progress, rate and ETA where known. Unknown is not zero. A progress estimate cannot declare completion. Keep waiting work cheap when nobody is watching.",
     "remaining": "",
     "checks": [
+      "integration/tv-local-reuse.test.ts#TV progress retains every outstanding episode poll while a sibling is being observed",
+      "integration/transfer-group.test.ts#book activity shows a pending publication across restart until the ready receipt arrives",
       "integration/book-spa-api.test.ts#a sleeping acquisition keeps its deadline and reservation without a job history entry",
       "architecture/lifecycle-transfer-samples.test.ts#Live progress follows a worker-owned movie transfer only for its requester",
       "architecture/lifecycle-transfer-samples.test.ts#Live progress follows a worker-owned tv transfer only for its requester",
@@ -786,6 +789,7 @@
     "requirement": "The engine asks each publishing destination the same question: can the user access this exact version yet? The destination reports ready, still processing or failed, with evidence tied to the selected files. The engine decides when to retry, when to notify and when to keep the previous copy. A slow destination never triggers a fresh download.",
     "remaining": "",
     "checks": [
+      "unit/engine-work.test.ts#only an exact ready receipt lifts the publication fence before a decision",
       "integration/movie-acquisition.test.ts#Plex infrastructure failure retains the current version and does not reacquire unrelated releases",
       "integration/shared-release.test.ts#a partially visible pack waits for the missing destination proof without another download",
       "architecture/lifecycle-book-upgrades.test.ts#A complete compatible audiobook replaces MP3 with M4B through RSS and retains the old files",
@@ -1141,6 +1145,8 @@
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
     "remaining": "",
     "checks": [
+      "integration/work-upgrade.test.ts#an undecided add receipt still protects its writer after an interrupted upgrade",
+      "unit/engine-work.test.ts#current work tracks the whole applied wake set and rolls back with a failed projection",
       "integration/operation-scheduling.test.ts#worker startup rejects an unconverted selected-copy dispatch before executing any work",
       "integration/selection-upgrade.test.ts#the worker upgrade from revision 61 preserves saved alternatives and their source order",
       "integration/operation-scheduling.test.ts#a saved alternative survives a dispatcher outage and resumes exactly once",

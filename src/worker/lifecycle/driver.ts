@@ -92,10 +92,8 @@ export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:De
         continue;
       }
       const deadline=Date.parse(wake.at);
-      if (deadline>Date.now()) {
-        const polls=state.wakes.filter(w=>w.why==="transfer-poll").map(w=>w.subject);
-        return {to:"waiting",stage:"run",deadline,state:{turn:index,wake:wake.why,...(polls.length && {polls})}};
-      }
+      if (deadline>Date.now())
+        return {to:"waiting",stage:"run",deadline,state:{turn:index,wake:wake.why}};
       turn.transaction(()=>work.append({kind:"due",wake}));
       continue;
     }

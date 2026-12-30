@@ -235,6 +235,28 @@ export interface DB {
     "page": string;
   };
 
+  "lifecycle_engine_wakes": {
+    "acquisition_id": string;
+    "id": string;
+    "at": string;
+    "why": string;
+    "subject": string;
+  };
+
+  "lifecycle_engine_work": {
+    "acquisition_id": string;
+    "turn": number;
+    "decided": number;
+    "pending_write": number;
+    "action_kind": string | null;
+    "intent_id": string | null;
+    "client_id": string | null;
+    "revision": string | null;
+    "transfer_id": string | null;
+    "version_id": string | null;
+    "destination": string | null;
+  };
+
   "lifecycle_events": {
     "sequence": Generated<number>;
     "item_id": string;

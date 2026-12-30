@@ -1,3 +1,4 @@
+import { appendWork, commitWork, forgetWork, type Work } from "./engine-work";
 import { projectDefects } from "./defect-facts";
 import { completeSharedPublication, projectSharedPublications } from "./shared-publications";
 import { projectObservations, projectPlayback } from "./publication-facts";
@@ -68,6 +69,7 @@ export function appendEvent(db: Database, input: Input, origin: Origin = {}, tur
     VALUES(${input.id},${input.at},${JSON.stringify(input.event)},${origin.sourceJobId ?? null},${origin.target ?? null},
       ${turn?.acquisitionId ?? null},${turn?.turn ?? null},
       ${turn?.facts ? JSON.stringify(turn.facts) : null},${turn?.metainfo ?? origin.metainfo ?? null},${origin.state ? JSON.stringify(origin.state) : null})`);
+  if (turn) appendWork(db,turn.acquisitionId,turn.turn,input.event);
 }
 
 export function recorded(db: Database, input: Input) {
@@ -92,7 +94,7 @@ export function consumeAssignments(db: Database, commit: Commit) {
   return changes;
 }
 
-export function commitEvent(db: Database, input: Input, facts: Facts, decision: Decision, next: Facts, grant: PublishGrant, project: (commit:Commit)=>void) {
+export function commitEvent(db: Database, input: Input, facts: Facts, decision: Decision, next: Facts, grant: PublishGrant, work: Work, project: (commit:Commit)=>void) {
   if (!db.inTransaction) throw Error("Unfenced engine decision");
   const bytes = JSON.stringify(decision);
   // A saved receipt can outlive a viewer or a source. Capture the changes
@@ -109,15 +111,16 @@ export function commitEvent(db: Database, input: Input, facts: Facts, decision: 
     ? sql`, facts=json_patch(coalesce(facts,'{}'),${JSON.stringify(observation)})` : sql``;
   // Only standalone inputs need a replay projection. A stream of related
   // observations already carries its initial facts and ordered deltas.
-  const row = typedGet(db, sql<{id:number;owner:string|null;sourceJobId:number|null;target:string|null}>`
+  const row = typedGet(db, sql<{id:number;owner:string|null;turn:number|null;sourceJobId:number|null;target:string|null}>`
     UPDATE lifecycle_engine_events SET decision=${bytes}, state=CASE WHEN acquisition_id IS NULL THEN ${JSON.stringify(facts)} END${observed}
     WHERE event_id=${input.id} AND at=${input.at} AND event=${JSON.stringify(input.event)} AND decision IS NULL
-    RETURNING id,acquisition_id AS owner,source_job_id AS sourceJobId,target`);
+    RETURNING id,acquisition_id AS owner,turn,source_job_id AS sourceJobId,target`);
   if (!row) throw Error("Stale engine decision");
   const commit = Object.freeze({id:input.id, decision, sourceJobId:row.sourceJobId ?? undefined, target:row.target ?? undefined});
   active.set(commit,{db,bytes,consumed:false});
   try {
     if (row.owner) {
+      commitWork(db,row.owner,row.turn!,work,next.wakes);
       projectObservations(db,row.owner,row.id,decision.changes,grant);
       projectSharedPublications(db,row.owner,decision.changes);
     } else if (row.sourceJobId===null && row.target?.startsWith("defect:")) {
@@ -194,11 +197,14 @@ export function forgetJournals(db:Database,attempts:readonly string[]) {
   const owners = JSON.stringify(attempts);
   // The lease can expire after an irreversible write and before the
   // receipt. Forgetting that journal would lose the reconciliation key.
-  if (typedGet(db,sql`SELECT 1 FROM lifecycle_engine_events e
-    WHERE e.acquisition_id IN (SELECT value FROM json_each(${owners}))
-    AND e.turn=(SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=e.acquisition_id)
-    AND (e.decision IS NULL OR e.decision->>'$.effects[0].action.kind' IN ('add','reconcile','publish','check-publication')) LIMIT 1`))
+  // Refuse a missing or stale cursor before destroying its history.
+  if (typedGet(db,sql`SELECT 1 FROM json_each(${owners}) o
+    LEFT JOIN lifecycle_engine_work w ON w.acquisition_id=o.value
+    WHERE w.decided=0 OR w.pending_write=1 OR w.turn IS NOT (
+      SELECT max(turn) FROM lifecycle_engine_events WHERE acquisition_id=o.value
+    ) LIMIT 1`))
     throw Error("Unresolved acquisition effects prevent removal");
+  forgetWork(db,owners);
   typedRun(db,sql`DELETE FROM lifecycle_engine_deliveries
     WHERE acquisition_id IN (SELECT value FROM json_each(${owners}))`);
   typedRun(db,sql`DELETE FROM lifecycle_engine_readings WHERE event_id IN (

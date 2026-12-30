@@ -1,6 +1,6 @@
 import type { Claim, Transition } from "@podible/operations/store";
 import type { Wake } from "@podible/engine/values/engine";
-import { ownsTransfer, transferSignals } from "../../db/lifecycle/transfer-signals";
+import { ownsTransfer, transferPolls, transferSignals } from "../../db/lifecycle/transfer-signals";
 import { operations } from "./operations";
 import { immediateTransaction } from "../../db-transaction";
 import type { Database } from "bun:sqlite";
@@ -67,7 +67,7 @@ export function lifecycleOperations(db: Database, familyIdentities: readonly Fam
         .map(row=>({...row,family:familyFor(row.id)}));
     },
     started(id: string) {
-      return !!typedGet(db,sql`SELECT 1 FROM lifecycle_engine_events WHERE acquisition_id=${id} LIMIT 1`);
+      return !!typedGet(db,sql`SELECT 1 FROM lifecycle_engine_work WHERE acquisition_id=${id}`);
     },
     cancel(id: string) {
       attempts.finish(id, new Date().toISOString(), "cancelled");
@@ -160,9 +160,10 @@ export function lifecyclePolls(db: Database, claim: Claim, source?:string) {
         const signal=current.source===source && current.publicationSignal;
         return {...step,state:{...state,source,...(signal && {publicationSignal:signal})}};
       }
-      if (!Array.isArray(state.polls)) return step;
-      const polls = new Set(state.polls);
-      const pending = transferSignals(ops.get(claim.id)!.state_json).filter(id=>polls.has(id));
+      const signals=transferSignals(ops.get(claim.id)!.state_json);
+      if (!signals.length || typeof state.turn!=="number") return step;
+      const polls=transferPolls(db,JSON.parse(claim.input_json).acquisitionId,state.turn);
+      const pending=signals.filter(id=>polls.has(id));
       return pending.length ? {...step,state:{...state,transferSignals:pending}} : step;
     },
   };

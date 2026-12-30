@@ -24,7 +24,7 @@ test("current publication facts survive conversion and append without completed 
       FROM lifecycle_transfers WHERE registration_id IS NOT NULL ORDER BY id`).values();
     const registered=transfers(db);
     expect(registered.map(row=>row[0])).toContain(first.inspections[0]!.inspection.transfer!);
-    for (const from of [62,63,64] as const) {
+    for (const from of [62,63,64,65] as const) {
       const path=join(root,from+".sqlite");
       previousDatabase(db,path,from).close();
       using converted=openDatabase(path);

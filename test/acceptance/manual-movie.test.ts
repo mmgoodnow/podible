@@ -31,6 +31,9 @@ test("an explicit selection replaces only an empty movie search and serves both 
     const state=repo.operations.get(id)!.state_json!;
     db.run("UPDATE operations SET state_json=json_set(state_json,'$.searchHold',?) WHERE id=?",[Date.now()+60_000,id]);
     await expect(select()).rejects.toThrow("already in progress");
+    db.run("UPDATE operations SET state_json=json_set(?,'$.turn',-1) WHERE id=?",[state,id]);
+    expect(repo.operations.signalSearch(id)).toBe(0);
+    await expect(select()).rejects.toThrow("already in progress");
     db.run("UPDATE operations SET state_json=? WHERE id=?",[state,id]);
     const prior="movie:"+request.acquisition!.id;
     db.run("UPDATE lifecycle_acquisitions SET decision_json=? WHERE id=?",[JSON.stringify({manualOffer:manual}),prior]);

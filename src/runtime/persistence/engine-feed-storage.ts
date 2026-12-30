@@ -44,15 +44,13 @@ export function openOwners(db: Database, items: readonly string[], sourceJobId: 
           AND d.acquisition_id=a.id) AS delivered,
         (a.status='open' AND o.status IN ('running','ready','waiting')
           AND (o.status='running' OR last.turn IS NOT NULL)
-          AND last.decision->>'$.effects[0].action.kind' IS NOT 'search'
-          AND coalesce(CASE WHEN o.status IN ('waiting','ready') AND o.state_json->>'$.turn'=last.turn
-            THEN o.state_json->>'$.wake' END,'')
-            NOT IN ('retry','transfer-poll')) AS busy
+          AND last.action_kind IS NOT 'search'
+          AND NOT EXISTS(SELECT 1 FROM lifecycle_engine_wakes w WHERE w.acquisition_id=a.id
+            AND o.status IN ('waiting','ready') AND o.state_json->>'$.turn'=last.turn
+            AND w.why=o.state_json->>'$.wake' AND w.why IN ('retry','transfer-poll'))) AS busy
       FROM lifecycle_acquisition_items m JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
       LEFT JOIN operations o ON o.id='acquisition:'||a.id
-      LEFT JOIN lifecycle_engine_events last ON last.acquisition_id=a.id
-        AND last.turn=(SELECT MAX(turn) FROM lifecycle_engine_events
-          WHERE acquisition_id=a.id)
+      LEFT JOIN lifecycle_engine_work last ON last.acquisition_id=a.id
       WHERE m.item_id IN (SELECT value FROM json_each(${JSON.stringify(items)}))
         AND m.reserved=1 AND (a.status='open' OR delivered=1)`);
 }

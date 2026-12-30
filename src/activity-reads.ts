@@ -51,14 +51,14 @@ export class ActivityReads {
     const rows = typedAll(this.db, sql<{
       job_id: number; stage: string | null; title: string | null; media_type: string | null; audio_ready: number; ebook_ready: number;
     }>`WITH published AS (${publishedBooks(this.db)})
-      SELECT j.receipt AS job_id,CASE WHEN (SELECT e.decision->>'$.effects[0].action.kind'
-        FROM lifecycle_engine_events e WHERE e.acquisition_id=m.acquisition_id ORDER BY e.turn DESC LIMIT 1)
-        IN ('inspect','publish','check-publication') THEN 'inspect' ELSE j.stage END AS stage,b.title,coalesce(r.media_type,i.format) AS media_type,
+      SELECT j.receipt AS job_id,CASE WHEN w.action_kind IN ('inspect','publish','check-publication')
+        THEN 'inspect' ELSE j.stage END AS stage,b.title,coalesce(r.media_type,i.format) AS media_type,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='audio') AS audio_ready,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
       FROM json_each(${JSON.stringify(jobIds)}) ids JOIN operations j ON j.receipt=ids.value
       LEFT JOIN lifecycle_acquisition_items m ON j.kind='acquisition' AND j.id='acquisition:'||m.acquisition_id
         AND m.acquisition_id=j.input_json->>'$.acquisitionId' AND m.reserved=1
+      LEFT JOIN lifecycle_engine_work w ON w.acquisition_id=m.acquisition_id
       LEFT JOIN lifecycle_items i ON i.id=m.item_id AND i.format IN ('audio','ebook')
       LEFT JOIN books b ON b.id=j.book_id OR (i.work_id='book:'||b.id AND i.id=i.format||':'||b.id)
       LEFT JOIN book_offers r ON r.id=j.release_id`);

@@ -1,6 +1,7 @@
 import { sql, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { apply, emptySlice, step } from "@podible/engine/step";
+import type { Work } from "./engine-work";
 import { rememberReading } from "./engine-readings";
 import type { Facts, Input, Decision, Action, Receipt, Event, OwnershipGraph, ResourceRef } from "@podible/engine/values/engine";
 import { appendEvent, commitEvent, recorded, type Commit, type Origin } from "./engine-journal";
@@ -22,6 +23,26 @@ export function transferObservation(event:Extract<Event,{kind:"layout-observed"}
   if (decision.effects.length || decision.wakes.length) return state;
 }
 
+function singleIntent(decision:Decision) {
+  if (decision.effects.length>1) throw Error("Concurrent lifecycle actions");
+  return decision.effects[0];
+}
+
+// Scheduling and progress readers need only the current action's identity
+// and bindings. The dispatchable instruction stays inside this gateway.
+export function currentWork(decision:Decision):Work {
+  const intent=singleIntent(decision);
+  const action=intent?.action;
+  return {
+    kind:action?.kind ?? null, intent:intent?.id ?? null,
+    pendingWrite:awaitingRegistration(decision) || awaitingPublication(decision),
+    ...(action?.kind==="add" && {client:action.placement.client,revision:action.expected.revision}),
+    ...(action?.kind==="observe-transfer" && {transfer:action.transfer}),
+    ...((action?.kind==="publish" || action?.kind==="check-publication") &&
+      {version:action.version,destination:action.destination}),
+  };
+}
+
 // One append, decision and projection boundary for every observation.
 // A duplicate input may inspect its original decision but cannot project
 // the same effects, acquire a second lease or open another claim.
@@ -34,7 +55,7 @@ export function decide(db: Database, state: Facts, input: Input,
   const { decision, next } = evaluate(state, input);
   const action = decision.effects[0]?.action;
   const grant = action?.kind==="publish" ? action.handoff ?? null : undefined;
-  commitEvent(db,input,state,decision,next,grant,commit=>project?.(decision,next,commit));
+  commitEvent(db,input,state,decision,next,grant,currentWork(decision),commit=>project?.(decision,next,commit));
   rememberReading(db,input);
   return decision;
 }
@@ -137,8 +158,7 @@ export function runEffect<O extends Observation,R>(decision:Decision,observe:(ac
   commit:CommitResult<O,R>,at?:string):R|undefined;
 export function runEffect<O extends Observation,R>(decision:Decision,observe:(action:Action)=>O|Promise<O>,
   commit:CommitResult<O,R>,at?:string) {
-  if (decision.effects.length>1) throw Error("Concurrent lifecycle actions");
-  const intent=decision.effects[0];
+  const intent=singleIntent(decision);
   if (!intent) return;
   const deliver=(observation:O)=>commit({kind:"receipt",receipt:{
     intent:intent.id,at:at ?? new Date().toISOString(),result:observation.result,
