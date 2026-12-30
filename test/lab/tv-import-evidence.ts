@@ -1,7 +1,6 @@
-import type { TvEpisode, TvEntry } from "./types";
-import type { TvFileCandidate } from "./agents";
-import { modelEvidencePage, modelEvidenceText } from "../media/model-evidence";
-import { videoProbeEvidence } from "../media/video-decisions";
+import type { TvEpisode, TvEntry } from "../../src/tv/types";
+import { modelEvidenceText } from "../../src/media/model-evidence";
+import { videoProbeEvidence, type Candidate as TvFileCandidate } from "./video-evidence";
 
 const text = (value: string) => modelEvidenceText(value, 240);
 
@@ -68,8 +67,4 @@ export function compactTvImportEvidence(evidence: InlineTvImportEvidence) {
       file.nextOffset, intern(packStreams(file), streamProfiles, streamIndexes)] as const),
     numberingSources, streamProfiles,
   };
-}
-
-export function evidencePage<T>(values: T[], offset: number, limit: number, present: (value: T) => unknown) {
-  return modelEvidencePage(values, offset, limit, present);
 }

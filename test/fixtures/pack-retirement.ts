@@ -19,7 +19,7 @@ import type { TorrentClient } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileTvView, tvRoots } from "../../src/tv/publication";
-import { tvSourceFiles } from "../../src/tv/source-reuse";
+import { inspectDownloadMembers } from "../../src/media/download-members";
 import { claimMaintenance, finishFixtureVideo } from "./pressure";
 
 export async function packFixture() {
@@ -58,11 +58,14 @@ export async function packFixture() {
     for (const file of payloads) await fs.writeFile(path.join(directory, name, file.name), file.data);
     const client = { id: clientId, sealDownload: async () => {}, files: async () => manifest.files.map((file, index) => ({ index, path: path.join(directory, file.path) })) } as unknown as TorrentClient;
     await sealCanonicalDownload(roots.contentRoot, directory, client, ref);
-    const prepared = await tvSourceFiles({ ref, location, offerKey, title: name, provider: "fixture", manifest }, client, root);
+    const members = await client.files(ref);
+    const identities = await inspectDownloadMembers({ managedRoot: root, sourceRoot: directory, files: members, manifest: manifest.files });
+    const source = { ref, location, offerKey, title: name, provider: "fixture",
+      manifest: { ...manifest, files: manifest.files.map((file,index) => ({ ...file, identity: identities[index] })) } };
     const files = await Promise.all(coverage.map(async (episodeIds, index) => ({ episodeIds, probe: {}, ...(await adoptContentFile({
-      contentRoot: roots.contentRoot, sourceRoot: directory, sourcePath: prepared.files[index]!.path, fileId: randomUUID(), expectedSize: manifest.files[index]!.size,
+      contentRoot: roots.contentRoot, sourceRoot: directory, sourcePath: members[index]!.path, fileId: randomUUID(), expectedSize: manifest.files[index]!.size,
     })) })));
-    const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true, source: prepared.source,
+    const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true, source,
       plan: { files: coverage.map((episodeIds, fileIndex) => ({ fileIndex, episodeIds })) } }, files);
     // Retirement starts with a previously verified selection.
     repo.tv.stagePublication(targetId, versionId, expectedRevision);

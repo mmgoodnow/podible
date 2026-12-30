@@ -5,6 +5,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
+import { transferPorts } from "../fixtures/transfer-ports";
+import { manualSnatch } from "../fixtures/snatch";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
+import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { testStores } from "../fixtures/stores";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import type { TransferMetricsAdapters } from "../../src/media/transfer-metrics-collect";
@@ -400,4 +404,43 @@ test("old reuse receipts retain verified payload but cannot claim unknown sideca
     expect(status.reuse.verifiedReusedBytes).toBe(96);
     expect(status.reuse.sidecarDownloadBytes).toBeNull(); expect(status.reuse.contentRepairBytes).toBeNull();
   } finally { await f.close(); }
+});
+
+test("metrics verify an engine registration against its release directory and daemon label",async()=>{
+  const f=await fixture();
+  try {
+    const settings=f.repo.settings.ensureSettings();
+    await fs.mkdir(settings.libraryRoot);
+    settings.retention.minimumFreeBytes=1;
+    f.repo.settings.updateSettings(settings);
+    const client=new MockBookTorrentClient(path.join(settings.libraryRoot,".podible","downloads"),f.adapters.connection.clientId);
+    using ports=transferPorts(client,async()=>bookTorrentMetainfo("Piranesi.mp3"));
+    const book=f.repo.catalog.createBook({title:"Piranesi",author:"Susanna Clarke"});
+    const {release}=await manualSnatch(f.repo,settings,{bookId:book.id,title:"Piranesi MP3",mediaType:"audio",
+      provider:"Fixture",url:"https://fixture.invalid/torrent"});
+    const {location}=client.records.get(release.info_hash)!;
+    const downloadDir=path.join(client.root,location.relativePath);
+    const row={hashString:release.info_hash,downloadDir,labels:["Podible Books"],status:4,
+      error:0,totalSize:11,haveValid:3,haveUnchecked:0};
+    f.rows.push(row);
+    const [record]=f.repo.transferMetrics.inventory();
+    const read=async()=>{
+      f.advance();
+      await sample(f);
+      return f.repo.transferMetrics.record(record!.id);
+    };
+    expect(await read()).toMatchObject({verified:true,state:"downloading",bytesDone:3});
+    row.labels=["Podible TV"];
+    expect((await read())?.verified).toBe(false);
+    row.labels=["Podible Books"];
+    row.downloadDir=path.join(client.root,"foreign");
+    await fs.mkdir(row.downloadDir);
+    expect((await read())?.verified).toBe(false);
+    row.downloadDir=downloadDir;
+    expect((await read())?.verified).toBe(true);
+    // Even if the observed directory and saved location agree, the directory
+    // must still belong to the registration's exact release.
+    f.db.run("UPDATE lifecycle_transfers SET offer_key='other' WHERE registration_id=?",[record!.id]);
+    expect((await read())?.verified).toBe(false);
+  } finally {await f.close();}
 });

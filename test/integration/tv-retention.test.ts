@@ -1,3 +1,4 @@
+import { readTvClaims } from "../../src/db/lifecycle/publication-reads";
 import { forScreenWithdrawal } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { storedTvAttempt, setJob, admittedJob } from "../fixtures/jobs";
@@ -260,7 +261,7 @@ test("season cleanup preserves another season in the same request, version and s
   repo.tvRetention.restoreDemand(scope.targetId, survivor.episodeIds);
   check(true);
   expect(repo.tv.missingEpisodes(request.requestId)).toEqual([]);
-  expect(repo.tv.feedInventory(false).get(scope.targetId)!.demand[0]!.episodeIds).toEqual(survivor.episodeIds);
+  expect(readTvClaims(f.db,{userId:f.user.id}).get(request.requestId)!.map(item => item.episode_id)).toEqual(survivor.episodeIds);
   expect(() => repo.jobs.admit({ kind: "tv", requestId: request.requestId, reason: "initial", episodes: [request.episodeIds[0]!] })).toThrow("outside");
   const next = { ...catalog.episodes[3]!, key: "tvdb:7005", numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null }],
     refs: [{ provider: "tvdb" as const, id: "7005", source: "fixture" }] };
@@ -557,7 +558,7 @@ test("withdrawing one of two claims restores the other viewer's season without r
   await f.start();
   await f.wait(queued.jobId!, "succeeded");
   expect(f.repo.tv.activeRequestCount(f.scope.targetId)).toBe(1);
-  expect(f.repo.tv.feedInventory(false).get(f.scope.targetId)!.demand[0]!.episodeIds).toEqual(other.episodeIds);
+  expect(readTvClaims(f.db,{userId:user.id}).get(other.requestId)!.map(item => item.episode_id)).toEqual(other.episodeIds);
   expect((await f.service().audit(f.scope)).eligible).toBe(true);
 }, integrationTimeoutMs);
 

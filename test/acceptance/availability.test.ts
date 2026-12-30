@@ -10,7 +10,7 @@ import { threeVolumes } from "../fixtures/three-volumes";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { acquisitionLatencyPrometheus } from "../../src/media/acquisition-latency";
+import { acquisitionLatencyPrometheus, publicationPhasePrometheus } from "../../src/media/acquisition-latency";
 import { PlexMovieLibrary } from "../../src/media/plex-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { fixture } from "../fixtures/pressure";
@@ -150,6 +150,35 @@ test("Plex finding the old path cannot publish a new copy before or after restar
   } finally {server.stop(true);}
 });
 
+function phaseCount(media:string,phase:string) {
+  const prefix='podible_plex_publication_phase_seconds_count{media="'+media+'",phase="'+phase+'"} ';
+  return Number(publicationPhasePrometheus().split("\n").find(line=>line.startsWith(prefix))?.slice(prefix.length));
+}
+
+test.each(["scan","verify"] as const)("the worker counts a failed Plex %s without reporting availability",async failure=>{
+  await using f=await fixture();
+  const {services,addOffer}=createFixtureMovieServices(f.settings.movies.managedRoot);
+  const {targetId}=f.repo.movies.request(f.user.id,fixtureMovie,defaultVideoQualityPolicy);
+  const phase=failure==="scan" ? "scan_request" : "verify_catalog";
+  const before=phaseCount("movie",phase);
+  let calls=0;
+  services.library[failure]=async()=>{calls++;throw Error("Plex unavailable");};
+  using ports=videoProviders({movie:services});
+  using clock=videoClock(f.db);
+  addOffer("unavailable",1920);
+  queueMovieAcquisition(forMovieAdmission(f.repo),targetId,"initial");
+  const tick=operationDispatcher({...f.context,movieServices:services});
+  for (let n=0;n<16&&!calls;n++){
+    clock.advance(f.db);
+    await tick().catch(error=>expect(String(error)).toContain("Plex unavailable"));
+  }
+  expect(calls).toBe(1);
+  expect(phaseCount("movie",phase)).toBe(before+1);
+  expect(f.repo.movies.target(targetId)!.active_version_id).toBeNull();
+  expect(acquisitionLatencyPrometheus(forStateRead(f.repo))).toContain(
+    'podible_acquisition_latency_seconds_count{media="movie",phase="queued_to_ready"} 0\n');
+});
+
 test("movie and episode batch latency include Plex verification and survive restart",async()=>{
   await using f = await fixture();
   const root=join(f.root,"tv");
@@ -170,8 +199,11 @@ test("movie and episode batch latency include Plex verification and survive rest
     const prefix='podible_acquisition_latency_seconds_'+stat+'{media="'+media+'",phase="'+phase+'"} ';
     return Number(acquisitionLatencyPrometheus(forStateRead(f.repo)).split("\n").find(line=>line.startsWith(prefix))?.slice(prefix.length));
   };
+  const phases=["lock_wait","scan_request","verify_catalog"];
+  const before=new Map<string,number>();
   const samples=new Map<string,number>();
   for(const [media,services] of [["movie",movie.services],["tv",tv.services]] as const){
+    for (const phase of phases) before.set(media+phase,phaseCount(media,phase));
     const inspect=services.client.inspect;
     services.client.inspect=async ref=>{
       const seen=await inspect(ref);
@@ -202,6 +234,10 @@ test("movie and episode batch latency include Plex verification and survive rest
   const timing=JSON.parse(report.stdout.toString()).report;
   for(const [media,goal] of [["movie",12],["tv",20]] as const){
     expect(metric(media,"count")).toBe(1);
+    const members=media==="movie" ? 1 : keys.length;
+    expect(metric(media,"count","view_reconcile")).toBe(members);
+    expect(metric(media,"sum","view_reconcile")).toBeGreaterThan(0);
+    for (const phase of phases) expect(phaseCount(media,phase)-before.get(media+phase)!).toBe(members);
     const elapsed=metric(media,"sum");
     const rows=timing.find((row:{media:string})=>row.media===media).samples;
     expect(rows).toHaveLength(1);

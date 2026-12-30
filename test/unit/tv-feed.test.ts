@@ -1,15 +1,11 @@
-import { forStateRead } from "../fixtures/inputs";
 import { feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { expect, test } from "bun:test";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { finishFixtureVideo } from "../fixtures/pressure";
-import { plausibleEpisodes } from "@podible/tv/episodes";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
-import { appSettingsSchema } from "../../src/rpc/schemas";
-import { TV_SEASON_PACK_PROMOTION_MAX_TARGETS, TV_SEASON_PACK_PROMOTION_PILOT, tvSeasonPackPromotionTargets } from "../../src/tv/season-promotion-pilot";
 
 function catalog(key = "anidb:5373", episodeBase = 100): TvCatalogEntry {
   return { key, tvdbId: 79525, tmdbId: null, title: "Independent anime work R2", aliases: ["Native release alias"],
@@ -83,35 +79,6 @@ test("published coverage, withdrawn requests, future/undated episodes never trig
     JOIN lifecycle_acquisition_items USING(acquisition_id) WHERE source_job_id=?`);
   expect(assigned.values(next.id)).toEqual([["tv:"+restored.targetId+":"+restored.episodeIds[0]]]);
 }));
-
-test("operator pilot state stays private, bounded, and independent of Settings replacement", () => fixture(f => {
-  const id = f.requested.targetId;
-  const read = () => [...tvSeasonPackPromotionTargets(forStateRead(f.repo))];
-  expect(read()).toEqual([]);
-  for (const invalid of [[id, 0], [id, "wrong"], [id, Number.MAX_SAFE_INTEGER + 1],
-    Array.from({ length: TV_SEASON_PACK_PROMOTION_MAX_TARGETS + 1 }, () => id), { targets: [id] }]) {
-    f.repo.settings.setJsonState(TV_SEASON_PACK_PROMOTION_PILOT, invalid);
-    expect(read()).toEqual([]);
-    expect(f.repo.tv.feedInventory(true).get(id)?.optedIn).toBe(false);
-  }
-  f.repo.settings.setJsonState(TV_SEASON_PACK_PROMOTION_PILOT, [id]);
-  const existing = appSettingsSchema.parse(f.repo.settings.ensureSettings());
-  const updated = appSettingsSchema.parse({ ...existing, feed: { ...existing.feed, title: "Edited in Settings" } });
-  f.repo.settings.updateSettings(updated);
-  expect(f.repo.settings.ensureSettings()).toEqual(updated);
-  expect(JSON.stringify(updated)).not.toContain("seasonPackPromotion");
-  expect(read()).toEqual([id]);
-  expect(f.repo.tv.feedInventory(true).get(id)?.optedIn).toBe(true);
-}));
-
-test("a TV title may narrow routing on any explicit numbering, not prove episode identity", () => {
-  const episodes = catalog().episodes.map((ep,i) => ({...ep,id:i+1}));
-  expect(plausibleEpisodes("Alias S01E01",episodes)).toEqual(new Set([1]));
-  expect(plausibleEpisodes("Alias S02E13",episodes)).toEqual(new Set([1]));
-  for (const name of ["S02E13-E14","S02E13E14","S02E13 + S01E02","S02E13 + 14","S02E13 & E14",
-    "S02E13,E14","S02E13 and 14","Season 1-2","S04E99","vol. 3"])
-    expect(plausibleEpisodes(name,episodes)).toBeNull();
-});
 
 test("withdrawing between RSS admission and dispatch leaves no demand or new acquisition", () => fixture(async f => {
   const job = f.job();

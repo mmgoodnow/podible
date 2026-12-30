@@ -7,15 +7,12 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { AttemptStore } from "@podible/lifecycle/store";
-import { reservation } from "../../src/db/lifecycle/discovery";
 import { archivedImport } from "../fixtures/archived-book";
 import { worker } from "../architecture/lifecycle-probes";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
 import { bookManualSelectionKey } from "../../src/library/quality-intent";
-import { bookPartWriters } from "../../src/library/book-parts";
 import { physicalFileProof } from "../../src/media/file-inventory";
 import { selectionPin } from "../../src/runtime/persistence/engine-request";
 import { credit, exercise, interrupted, offer, replacement } from "../architecture/lifecycle-book-upgrade";
@@ -25,19 +22,6 @@ import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { queueAudioEditionRequest, readAudioEditionStatus } from "../../src/library/audio-editions";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import type { MediaType } from "../../src/app-types";
-function archivedAcquisition(db: ReturnType<typeof openDatabase>, book: number, media: MediaType) {
-  const now = Date.now(), createdAt = new Date(now).toISOString();
-  const payload = JSON.stringify({bookId:book,media:[media],oneShot:true});
-  const {id} = db.query<{id:number}, [string,string,string,number,number,number]>(`
-    INSERT INTO operations(id,kind,stage,status,input_json,created_at,book_id,due_ms,updated_ms)
-    VALUES(?,'acquire','archived','done',?,?,?,?,?) RETURNING receipt AS id`)
-    .get("historical:"+randomUUID(),payload,createdAt,book,now,now)!;
-  const attempt = reservation({id,book_id:book,payload_json:payload});
-  new AttemptStore(db).start({...attempt,reason:"initial",createdAt});
-  db.query("UPDATE operations SET acquisition_id=? WHERE receipt=?").run(attempt.id,id);
-  return id;
-}
-
 async function fixture(media: MediaType = "audio", fileBacked = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-quality-")));
   const file = path.join(root, "app.sqlite");
@@ -55,8 +39,7 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
   const book = repo.catalog.createBook({ title: "A complete book", author: "Author" });
   let n = 0;
   const manifestation = () => repo.assets.addManifestation({ bookId: book.id, kind: media, label: "English original edition", language: "en" });
-  async function add(id: number, mime: string, sequence = 0,
-    planned?: { multipart?: boolean; repairReviewJobId?: number; audioEditionRequestId?: number }, infoHash?: string) {
+  async function add(id: number, mime: string, sequence = 0) {
     const ext = mime === "audio/mp4" ? ".m4b" : mime === "audio/mpeg" ? ".mp3" : mime === "application/pdf" ? ".pdf" : ".epub";
     const source = path.join(root,".podible","downloads", `source-${++n}${ext}`);
     await fs.mkdir(path.dirname(source),{ recursive:true });
@@ -64,26 +47,8 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
     const file = await adoptBookContent(root, source);
     const size = (await fs.stat(file)).size;
     const release = repo.bookReleases.create({ bookId: book.id, mediaType: media, title: `A complete book English original narrator Unabridged ${ext}`,
-      provider: "fixture", url: `https://fixture.invalid/${n}`, infoHash: infoHash ?? n.toString(16).padStart(40, "0"), status: "imported" });
-    const choices = repo.jobs.acquisitionParts;
-    const producerJobId = planned ? repo.jobs.transaction(() => {
-      const { multipart, ...destination } = planned;
-      const version = "book:" + id, offers = ["part-1","part-2"];
-      const writer = destination.audioEditionRequestId ?? (multipart && sequence ? choices.get(version)!.owner! :
-        archivedAcquisition(db,book.id,media));
-      const offer = offers[sequence]!;
-      if (multipart && !sequence) choices.start({id:version,version,owner:writer,offers});
-      repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:root,rootToken:randomUUID(),
-        offerKey:offer,layout:[{path:path.basename(source),size}]});
-      repo.bookTorrents.attach(release.info_hash,release.id);
-      const {transfer} = choices.transferReceipt("book:"+release.id,release.info_hash);
-      choices.assignSource({id:version,position:sequence,writer,offer,transfer,releaseId:release.id},
-        {infoHash:release.info_hash,manifestationId:id,sequenceInManifestation:sequence,...destination});
-      if (!destination.audioEditionRequestId && (!multipart || sequence===offers.length-1))
-        new AttemptStore(db).finish("discovery:"+writer,new Date().toISOString());
-      return writer;
-    }) : undefined;
-    return repo.assets.addAsset({ bookId: book.id, manifestationId: id, sequenceInManifestation: sequence, kind: "single", mime, producerJobId, producerPart:producerJobId ? sequence : undefined,
+      provider: "fixture", url: `https://fixture.invalid/${n}`, infoHash: n.toString(16).padStart(40, "0"), status: "imported" });
+    return repo.assets.addAsset({ bookId: book.id, manifestationId: id, sequenceInManifestation: sequence, kind: "single", mime,
       totalSize: size, durationMs: media === "audio" ? 120000 : null, sourceReleaseId: release.id,
       files: [{ path: file, sourcePath: source, size, start: 0, end: size - 1, durationMs: media === "audio" ? 120000 : 0 }] });
   }
@@ -344,78 +309,6 @@ test("relocation during the first physical proof cannot activate an unverified b
       BEGIN UPDATE lifecycle_files SET path=path||'.missing' WHERE id=NEW.file_id; END`);
   }, brokenPublication, whole);
 }, 45_000);
-
-test.each(["managed","historical","lost registration","moved client","revoked",
-  "missing pin"])(
-  "a wrong-file report can publish another file from the same release after restart: %s", async mode => {
-  const f = await fixture("ebook", true);
-  try {
-    const historical = mode === "historical";
-    const {repo,book} = f;
-    const old = f.manifestation();
-    const original = await f.add(old.id,"application/pdf",0,historical ? undefined : {});
-    const job = { id: archivedImport(f.db,book.id,original.source_release_id!,{userReportedIssue:true}) };
-    const candidate = repo.assets.ensureManifestation("book-repair:"+job.id, {
-      bookId:book.id,kind:"ebook",preferredScore:PENDING_EDITION_SCORE,
-    });
-    const key = "book:" + candidate.id;
-    const releaseId = original.source_release_id!;
-    const intent = { bookId:book.id, media:"ebook", candidateId:candidate.id, reviewJobId:job.id,
-      parts:1, status:"staged" as const, reported: { releaseId, nativeId:repo.bookReleases.get(releaseId)!.info_hash,
-        clientId:historical ? null : "fixture" } };
-    repo.jobs.transaction(() => repo.assets.reviews.stage(key, "ebook:" + book.id, "repair", intent));
-    expect(repo.assets.reviews.get(key, "repair")).toMatchObject({reported:{
-      releaseId:original.source_release_id,clientId:historical ? null : "fixture",
-    }});
-    const source = path.join(f.root,".podible","downloads","correct.pdf");
-    await fs.mkdir(path.dirname(source),{ recursive:true });
-    await fs.writeFile(source,"%PDF-1.4 Correct edition");
-    const file = await adoptBookContent(f.root,source);
-    const size = (await fs.stat(file)).size;
-    repo.assets.addAsset({bookId:book.id,manifestationId:candidate.id,sequenceInManifestation:0,
-      producerJobId:job.id,sourceReleaseId:original.source_release_id,kind:"single",mime:"application/pdf",totalSize:size,
-      files:[{path:file,sourcePath:source,size,start:0,end:size-1,durationMs:0}]});
-    if (mode === "missing pin") {
-      expect(f.db.run("UPDATE lifecycle_publication_reviews SET value_json=json_remove(value_json,'$.reported') WHERE version_id=?",[key]).changes).toBe(1);
-    }
-    if (mode === "moved client" || mode === "missing pin")
-      expect(f.db.run("UPDATE lifecycle_transfers SET client_id='different'").changes).toBe(1);
-    f.reopen();
-    expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
-    if (mode === "lost registration")
-      expect(f.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?",["book:"+candidate.id]).changes).toBe(1);
-    if (mode === "revoked")
-      expect(f.db.run("UPDATE operations SET input_json='{}' WHERE receipt=?",[job.id]).changes).toBe(1);
-    // Exercise the stored publisher's authority directly. Automatic issue
-    // handling is covered separately by the worker tests below.
-    const {assets, jobs, bookReleases} = f.repo;
-    const evidence = assets.reviews.get(key, "repair") as typeof intent;
-    const outputs = assets.listAssetsByManifestation(candidate.id);
-    const claim = bookPartWriters({ assets, bookReleases, acquisitionParts: jobs.acquisitionParts,
-      getJob: id => jobs.getJob(id) }, evidence, outputs);
-    const valid = historical || mode === "managed";
-    expect(claim.kind).toBe(valid ? "mapped" : "mismatch");
-    if (valid) {
-      if (claim.kind !== "mapped" || !claim.choice.publisher) throw Error("Missing report publisher");
-      const publisher = claim.choice.publisher;
-      expect(await physicalFileProof(outputs.flatMap(asset => assets.getAssetFiles(asset.id)))).not.toBeNull();
-      jobs.transaction(() => {
-        assets.stageSelection(candidate, publisher, [publisher.item]);
-        expect(assets.settleSelection(candidate, [publisher.item], old.id, "replacement")).toBe(true);
-      });
-    }
-    expect(f.chosen()).toBe(valid ? candidate.id : old.id);
-    if (valid) expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
-      .values("book:"+candidate.id)).toEqual([["book:"+original.source_release_id]]);
-    if (mode === "managed") {
-      await f.add(candidate.id,"application/pdf",1);
-      expect(f.db.query("SELECT publisher_id IS NULL FROM lifecycle_publications WHERE version_id=? AND status='active'")
-        .values("book:"+candidate.id)).toEqual([[1]]);
-    }
-    expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
-    if (historical) expect(f.db.query("SELECT 1 FROM lifecycle_transfers").get()).toBeNull();
-  } finally { await f.close(); }
-});
 
 test("missing imported files retain the staged candidate rather than promoting or failing the primary import", async () => {
   const f = await fixture("ebook");

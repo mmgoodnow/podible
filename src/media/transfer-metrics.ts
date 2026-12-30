@@ -22,7 +22,7 @@ export type MetricRecord = {
   seedSecondsRaw?: number | null;
   trackers: { host: string; state: "healthy" | "error" | "unknown" }[];
 };
-export type MetricInventory = { id: number; client_id: string; native_id: string; location_json: string;
+export type MetricInventory = { id: number; transfer_id: string; backend: string | null; client_id: string; native_id: string; location_json: string;
   ownership_tag: string | null; root_path: string | null; root_token: string | null;
   book_id: number | null; release_ids: string | null; offer_key: string };
 export const metricDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -33,6 +33,9 @@ export function advanceTransferCounter(previousRaw: number | null, previousTotal
 }
 const sum = (values: (number | null)[]) => values.some(n => n === null) ? null : values.reduce<number>((a, b) => a + b!, 0);
 const trackerCacheCursor = "transfer-metrics:tracker-cache-source-cursor";
+// Use the same fields in the same order when saving and checking observation digests.
+const metricBinding = `t.registration_id AS id,t.id AS transfer_id,t.backend,t.client_id,t.native_id,t.location_json,
+  t.ownership_tag,t.root_path,t.root_token,t.offer_key,b.book_id,b.release_ids`;
 // Retirement keeps the binding and historical counters, but the daemon no longer
 // has a record to sample. Pending or ambiguous removals still require observation.
 const liveTorrent = `NOT EXISTS (
@@ -62,8 +65,7 @@ export class TransferMetricsRepo {
     private prowlarrUrl: () => string | null = () => null) {}
   inventory(after = 0, limit = 100): MetricInventory[] {
     const { registrations } = this.sources;
-    return typedAll(this.db, sql<MetricInventory>`SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,t.ownership_tag,t.root_path,t.root_token,t.offer_key,
-      b.book_id,b.release_ids FROM lifecycle_transfers t LEFT JOIN ${sql.raw(registrations)} b ON b.torrent_id=t.registration_id
+    return typedAll(this.db, sql<MetricInventory>`SELECT ${sql.raw(metricBinding)} FROM lifecycle_transfers t LEFT JOIN ${sql.raw(registrations)} b ON b.torrent_id=t.registration_id
       WHERE t.registration_id>${after} AND ${sql.raw(liveTorrent)} ORDER BY t.registration_id LIMIT ${limit}`);
   }
   inventoryCount() {
@@ -241,13 +243,13 @@ export class TransferMetricsRepo {
   }
   private samples(now:number) {
     const { registrations } = this.sources;
-    const all = (typedAll(this.db, sql<(MetricInventory & { snapshot_json: string; live_id: number | null; binding_digest: string })>`SELECT r.snapshot_json,t.registration_id AS live_id,r.binding_digest,t.client_id,t.native_id,t.location_json,t.ownership_tag,
-      t.root_path,t.root_token,t.offer_key,b.book_id,b.release_ids FROM transfer_metric_records r LEFT JOIN lifecycle_transfers t ON t.registration_id=r.torrent_id AND ${sql.raw(liveTorrent)}
-      LEFT JOIN ${sql.raw(registrations)} b ON b.torrent_id=t.registration_id`));
-    const current = all.filter(row => row.live_id !== null).map(row => ({ record: JSON.parse(row.snapshot_json) as MetricRecord,
-      matches: row.binding_digest === metricDigest({ id: row.live_id, client_id: row.client_id, native_id: row.native_id,
-        location_json: row.location_json, ownership_tag: row.ownership_tag, root_path: row.root_path, root_token: row.root_token,
-        offer_key: row.offer_key, book_id: row.book_id, release_ids: row.release_ids }) }));
+    const all = typedAll(this.db, sql<MetricInventory & {snapshot_json:string;binding_digest:string}>`
+      SELECT r.snapshot_json,r.binding_digest,${sql.raw(metricBinding)}
+      FROM transfer_metric_records r LEFT JOIN lifecycle_transfers t ON t.registration_id=r.torrent_id AND ${sql.raw(liveTorrent)}
+      LEFT JOIN ${sql.raw(registrations)} b ON b.torrent_id=t.registration_id`);
+    const current = all.filter(row=>row.id!==null).map(({snapshot_json,binding_digest,...binding})=>({
+      record:JSON.parse(snapshot_json) as MetricRecord, matches:binding_digest===metricDigest(binding),
+    }));
     const fresh = current.filter(({ record, matches }) => matches && record.verified && now >= Date.parse(record.observedAt) && now - Date.parse(record.observedAt) <= 180_000).map(row => row.record);
     return {all,current,fresh};
   }

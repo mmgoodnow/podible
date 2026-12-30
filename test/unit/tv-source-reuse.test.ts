@@ -1,5 +1,6 @@
+import { fileOrigins } from "../../src/db/lifecycle/origins";
+import { inspectDownloadMembers } from "../../src/media/download-members";
 import { finishFixtureVideo } from "../fixtures/pressure";
-import { forReusableTvSources } from "../fixtures/inputs";
 import { storedTvAttempt } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { randomUUID, createHash } from "node:crypto";
@@ -10,9 +11,8 @@ import bencode from "bencode";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import type { TorrentClient, TorrentSnapshot } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { completeTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema } from "../../src/tv/source-reuse";
+import { tvSourceSchema } from "../../src/tv/source-reuse";
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-source-proof-")));
@@ -34,40 +34,16 @@ async function fixture() {
   const bind = (hash: string, offerKey: string) => repo.tv.bindDownload(acquisition.id,
     { clientId: "fixture-client", nativeId: hash }, { rootId: "tv", relativePath: "owned-pack" }, offerKey);
   bind(source.ref.nativeId, source.offerKey);
-  const record = (withSource: boolean, indexes = [0]) => repo.tv.recordVersion(acquisition.id, {
+  const record = (withSource: boolean) => repo.tv.recordVersion(acquisition.id, {
     identityVerified: true, releaseTitle: source.title, provider: source.provider,
-    plan: { files: indexes.map((index) => ({ fileIndex: index, episodeIds: [request.episodeIds[index]] })) },
+    plan: { files: [{ fileIndex: 0, episodeIds: [request.episodeIds[0]] }] },
     ...(withSource ? { source } : {}),
-  }, indexes.map((index) => ({ id: `verified-${index}`, relativePath: `files/${index}.mkv`, sizeBytes: 1, probe: {}, episodeIds: [request.episodeIds[index]!] })));
-  return { root, db, repo, request, acquisition, source, metainfo, bind, record,
+  }, [{ id: "verified-0", relativePath: "files/0.mkv", sizeBytes: 1, probe: {}, episodeIds: [request.episodeIds[0]!] }]);
+  return { root, db, repo, request, acquisition, source, bind, record,
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-test("complete TV sources tolerate explicit tracker failures, never storage faults or incomplete ownership evidence", async () => {
-  const f = await fixture();
-  try {
-    const snapshot: TorrentSnapshot = { ref: f.source.ref, location: f.source.location,
-      state: "seeding", complete: true, bytesDone: f.source.manifest.size, sizeBytes: f.source.manifest.size,
-      downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
-    expect(completeTvSource(f.source, snapshot)).toBe(true);
-    const tracker: TorrentSnapshot = { ...snapshot, errorKind: "tracker", message: "Tracker unavailable" };
-    expect(completeTvSource(f.source, tracker)).toBe(true);
-    for (const errorKind of ["storage", "unknown"] as const) {
-      expect(completeTvSource(f.source, { ...snapshot, errorKind, message: "Engine error" })).toBe(false);
-      expect(completeTvSource(f.source, { ...snapshot, errorKind })).toBe(false);
-    }
-    expect(completeTvSource(f.source, { ...snapshot, message: "Legacy unclassified error" })).toBe(false);
-    for (const partial of [
-      { complete: false }, { state: "checking" as const }, { bytesDone: 1 }, { sizeBytes: 1 },
-      { bytesDone: null }, { sizeBytes: null },
-      { ref: { ...snapshot.ref, clientId: "foreign" } }, { ref: { ...snapshot.ref, nativeId: "a".repeat(40) } },
-      { location: { ...snapshot.location, rootId: "foreign" } },
-      { location: { ...snapshot.location, relativePath: "foreign" } },
-    ]) expect(completeTvSource(f.source, { ...tracker, ...partial })).toBe(false);
-  } finally { await f.close(); }
-});
-
-test.each([true, false])("TV file defects respect exact origins and deny ambiguous reuse (source proof: %s)", async withSource => {
+test.each([true, false])("TV file defects respect exact origins and block ambiguous files (source proof: %s)", async withSource => {
   const f = await fixture();
   try {
     const failed = f.bind("a".repeat(40), "failed");
@@ -81,12 +57,9 @@ test.each([true, false])("TV file defects respect exact origins and deny ambiguo
     expect(blocked()).toBe(false);
     report(failed);
     expect(blocked()).toBe(!withSource);
-    const reuse = () => reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, -1, [f.request.episodeIds[1]!]);
-    expect((await reuse()).sources).toHaveLength(withSource ? 1 : 0);
     if (withSource) f.repo.tv.stagePublication(f.request.targetId, version);
     report(actual.id);
     expect(blocked()).toBe(true);
-    expect((await reuse()).sources).toEqual([]);
     if (withSource) expect(() => f.repo.tv.promotePublication(f.request.targetId, version,
       f.repo.tv.target(f.request.targetId)!.revision, {verified:f.request.episodeIds.map(id=>"tv:"+f.request.targetId+":"+id)})).toThrow("confirmed defective");
     expect(f.repo.tv.activeEpisodes(f.request.targetId)).toEqual([]);
@@ -100,26 +73,9 @@ test("reusable TV source provenance never chooses failed sibling torrent binding
     f.bind("b".repeat(40), "stalled-download");
     f.record(true);
     finishFixtureVideo(f.repo, "tv", f.acquisition.id);
-    const result = await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [f.request.episodeIds[1]!]);
-    const sources = result.sources.map((item) => item.source);
-    expect(sources.map((source) => source.ref.nativeId)).toEqual([f.source.ref.nativeId]);
-    expect(sources[0]!.offerKey).toBe("verified-season");
-    expect(result.sources[0]!.skipFileIndexes).toEqual([0]);
-    expect(await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, f.acquisition.id, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
-    expect(await reusableTvSources(forReusableTvSources(f.repo), 999, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
+    const sources = fileOrigins(f.db,["verified-0"]);
+    expect(sources.map(row => [row.native_id,row.offer_key])).toEqual([[f.source.ref.nativeId,"verified-season"]]);
     expect(JSON.stringify(sources)).not.toContain("private-passkey");
-  } finally { await f.close(); }
-});
-
-test("fully accounted sources are skipped, but missing previously mapped episodes can still be repaired", async () => {
-  const f = await fixture();
-  try {
-    f.record(true, [0, 1]);
-    finishFixtureVideo(f.repo, "tv", f.acquisition.id);
-    expect(await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [])).toEqual({ sources: [], consumed: 1 });
-    const repair = await reusableTvSources(forReusableTvSources(f.repo), f.request.targetId, 999, [f.request.episodeIds[1]!]);
-    expect(repair.sources).toHaveLength(1);
-    expect(repair.sources[0]!.skipFileIndexes).toEqual([0]);
   } finally { await f.close(); }
 });
 
@@ -129,19 +85,20 @@ test("completed pack evidence rejects same-size source replacement and changed f
     const directory = path.join(f.root, "downloads", "owned-pack", "season");
     await fs.mkdir(directory, { recursive: true });
     for (const episode of [1, 2]) await fs.writeFile(path.join(directory, `episode-${episode}.mkv`), episode === 1 ? "a" : "b");
-    let wrongLayout = false;
-    const unused = async () => { throw new Error("Source evidence must not control or add torrents"); };
-    const client: TorrentClient = { id: "fixture-client",
-      capabilities: { pausedAdd: true, recheck: true, derivedLayouts: false, metainfoVersions: [1] },
-      ensureAdded: unused, inspect: unused, quiesce: unused, recheck: unused, resume: unused, removeRecord: unused,
-      files: async () => [1, 2].map((episode) => ({ index: episode - 1,
-        path: path.join(directory, wrongLayout && episode === 2 ? "renamed.mkv" : `episode-${episode}.mkv`) })),
+    const input = {
+      managedRoot: f.root,
+      sourceRoot: path.dirname(directory),
+      files: f.source.manifest.files.map((file, index) => ({ index, path: path.join(path.dirname(directory),file.path) })),
+      manifest: f.source.manifest.files,
     };
-    const captured = await tvSourceFiles(f.source, client, f.root);
-    expect(captured.source.manifest.files.every((file) => file.identity)).toBe(true);
-    await fs.writeFile(path.join(directory, "episode-2.mkv"), "c");
-    await expect(tvSourceFiles(captured.source, client, f.root)).rejects.toThrow("changed");
-    wrongLayout = true;
-    await expect(tvSourceFiles(f.source, client, f.root)).rejects.toThrow("layout");
+    const ids = await inspectDownloadMembers(input);
+    expect(ids).toHaveLength(2);
+    const recorded = input.manifest.map((file,index) => ({ ...file, identity: ids[index]! }));
+    const next = path.join(directory, "replacement.mkv");
+    await fs.writeFile(next,"c");
+    await fs.rename(next,input.files[1]!.path);
+    await expect(inspectDownloadMembers({ ...input, manifest: recorded })).rejects.toThrow("changed");
+    input.files[1]!.path = path.join(directory, "renamed.mkv");
+    await expect(inspectDownloadMembers(input)).rejects.toThrow("layout");
   } finally { await f.close(); }
 });

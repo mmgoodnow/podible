@@ -5,7 +5,6 @@ import { forStateRead } from "../fixtures/inputs";
 import { crossSeedCommandSchema, seedCommandHash } from "../../src/media/cross-seed-state";
 import { reuseId } from "@podible/application/reuse-command";
 import { enqueueReuse } from "../../src/runtime/persistence/engine-reuse";
-import { sendPushoverNotification } from "../../src/notify";
 import { bookOutcome, failureMessage, jobOutcome } from "../../src/job-outcome";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import * as openLibrary from "../../src/library/openlibrary";
@@ -407,13 +406,9 @@ test("a cooldown and a storage wait survive restart without changing the retry b
   } finally { setSystemTime(); }
 });
 
-test("recovery messages are available only on terminal failure and honor dry run", async () => {
+test("recovery messages are available only on terminal failure", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const settings = repo.settings.ensureSettings();
-  settings.notifications.delivery = "dry-run";
-  settings.notifications.pushover = { lifecycleEnabled: false, enabled: true, apiToken: "test", userKey: "test" };
-  using offline = spyOn(globalThis, "fetch").mockRejectedValue(Error("Unexpected network call"));
   const tick = operationDispatcher({ ...ctx, onLog() { throw Error("private diagnostic detail"); } });
   const receipt = repo.jobs.schedule({ type: "metadata_hydration", maxAttempts: 2 });
   await expect(tick()).rejects.toThrow("private diagnostic detail");
@@ -423,9 +418,6 @@ test("recovery messages are available only on terminal failure and honor dry run
   const message = failureMessage(repo.jobs.getJob(receipt.id)!)!;
   expect(message).toBeString();
   expect(message).not.toContain("private diagnostic detail");
-  expect(await sendPushoverNotification(settings, { title: "Operation failed", message }))
-    .toEqual({ delivered: false, reason: "dry_run" });
-  expect(offline).not.toHaveBeenCalled();
   expect(await tick()).toBe(false);
 });
 

@@ -334,7 +334,12 @@ export function bindings(db: Database, jobs: LibraryStore, bookTorrentClient?: R
       ...lookup(bookId, manifestationId),
       releases: () => forBook(bookId).map(({ id, media_type, status }) =>
         ({ id, mediaType: media_type, status })),
-      assets: () => assets.editions(bookId)[mediaType]?.containers ?? [],
+      assets() {
+        const editions = assets.editions(bookId);
+        const selected = manifestationId === undefined ? editions[mediaType] :
+          editions.options.find(option => option.manifestation.id === manifestationId);
+        return selected?.containers ?? [];
+      },
       repair: (releaseId, assetIds) => repairBook(db, jobs, { userId, bookId, mediaType, releaseId, assetIds }),
     })),
     bindFields(routes.rehydrate, rehydrateBooks, ["bookId"], (_, { bookId }) => {

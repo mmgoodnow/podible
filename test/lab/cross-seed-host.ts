@@ -1,11 +1,7 @@
-import { historicalSeed } from "../fixtures/historical-reuse";
-import {
-  forMovieAdmission, forQueueCrossSeed, forQueueSelectedCrossSeeds, forRememberSelectedCopies,
-  forStateWrite,
-} from "../fixtures/inputs";
-import { queueMovieAcquisition } from "../../src/movies/service";
-import { publishFixtureMovie } from "../fixtures/movie-publication";
-/** Real local daemon with host-native CoW storage. All media and trackers are synthetic. */
+import assert from "node:assert/strict";
+import { acquireLabSource, reuseLabSource } from "../fixtures/lab-reuse";
+import { seedOnlyIntentDirectory } from "../../src/media/seed-only-state";
+/** Real local daemon with host-mounted storage. All media and trackers are synthetic. */
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -17,12 +13,6 @@ import { testStores } from "../fixtures/stores";
 import { prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { prepareVideoStorage } from "../../src/media/video-storage";
-import { testWorker } from "../fixtures/native-worker";
-import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
-import { rememberSelectedCopies } from "../../src/media/selected-copies";
-import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
-import { reconcileLibraryView } from "../../src/media/library-view";
 
 const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-crossseed-lab-")));
 const name = `podible-crossseed-${randomUUID().slice(0, 8)}`;
@@ -64,10 +54,13 @@ async function docker(...args: string[]) {
 }
 const db = new Database(path.join(base, "app.sqlite")); initializeApplication(db);
 const repo = testStores(db), settings = repo.settings.ensureSettings();
-settings.movies.managedRoot = root; repo.settings.updateSettings(settings);
-let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
+settings.movies.managedRoot = root;
+settings.movies.plexViewPath="/fixture/plex/movies";
+settings.retention.minimumFreeBytes=1024**2;
+repo.settings.updateSettings(settings);
 try {
-  await docker("run", "--rm", "--detach", "--name", name, "--publish", "127.0.0.1::9091", "--volume", `${base}:${base}`,
+  const owner=await fs.stat(base);
+  await docker("run", "--rm", "--detach", "--name", name, "--user",owner.uid+":"+owner.gid,"--publish", "127.0.0.1::9091", "--volume", `${base}:${base}`,
     "--entrypoint", "transmission-daemon", process.env.PODIBLE_LAB_IMAGE ?? "podible-ci-lab:verify", "--foreground", "--config-dir", engine);
   const published = await docker("port", name, "9091/tcp"), port = published.split(":").at(-1);
   const rpc = new TransmissionRpc({ url: `http://127.0.0.1:${port}/transmission/rpc`, username: identity.username, password: identity.password });
@@ -75,63 +68,49 @@ try {
     try { await rpc.call("session-get"); break; }
     catch { if (attempt >= 100) throw new Error("Local daemon was not ready"); await Bun.sleep(100); }
   }
-  const client = new TransmissionAdapter({ clientId: `transmission:${identity.id}`, roots: { movies: path.join(root, "downloads") }, ownershipTag: "Podible Movies", rpc });
-  await prepareVideoStorage(forStateWrite(repo), path.join(root, "objects"));
-  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "lab", username: "lab", isAdmin: true });
-  const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-  const acquisition = queueMovieAcquisition(forMovieAdmission(repo), request.targetId, "initial").acquisition;
-  const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(root, "objects", relativePath);
-  await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, original, { mode: 0o444 });
-  const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
-  publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
-  repo.movies.finishAcquisition(acquisition.id);
-  const viewRoot = path.join(root, "views");
-  await reconcileLibraryView({ contentRoot: path.join(root, "objects"), viewRoot, entries: [{ relativePath: "Movie.mkv", contentPath: canonical, sizeBytes: original.length }] });
+  const client = new TransmissionAdapter({ clientId: `transmission:${identity.id}`, roots: { movies: path.join(root, "downloads") },
+    ownershipTag: "Podible Movies", rpc, seedOnlyIntentDirectory:seedOnlyIntentDirectory(engine) });
+  const source=await acquireLabSource(repo,"movie",original);
+  const {canonical}=source;
+  const viewRoot=path.join(root,"views","plex","movies");
+  const views=(await fs.readdir(viewRoot,{recursive:true})).filter(v=>v.endsWith(".mkv"));
+  assert.equal(views.length,1);
+  const viewPath=path.join(viewRoot,views[0]!);
+  assert.equal(await fs.realpath(viewPath),canonical);
   const oldLocation = { rootId: "movies", relativePath: "stalled" }, oldPath = path.join(root, "downloads/stalled/Original/old.mkv");
   await fs.mkdir(path.dirname(oldPath), { recursive: true });
   await fs.writeFile(oldPath, original.subarray(0, original.length - 16384));
   const old = await client.ensureAdded({ metainfo: meta("Original", [{ path: "old.mkv", bytes: original }]), location: oldLocation });
-  repo.movies.bindDownload(acquisition.id, old, oldLocation, "stalled-original");
-  const candidate = meta("Pack", files), metadata = inspectMetainfo(candidate);
-  const scope = { media: "movie" as const, targetId: request.targetId };
-  const discovery = process.env.PODIBLE_LAB_DISCOVERY ?? "rss";
-  const receipt = (() => {
-    if (discovery === "selection") {
-      const selected = { key: "original", title: "Fixture film", provider: "Original tracker", sizeBytes: original.length,
-        url: "https://fixture.invalid/original", infoHash: old.nativeId, seeders: 1, attributes: {} };
-      rememberSelectedCopies(forRememberSelectedCopies(repo), scope, acquisition.id, selected, [{ ...selected, key: "other-tracker",
-        provider: "Another tracker", sizeBytes: metadata.size, infoHash: metadata.infoHash }]);
-      return queueSelectedCrossSeeds(forQueueSelectedCrossSeeds(repo), scope, acquisition.id, selected.key)[0]!;
-    }
-    if (discovery !== "rss") throw new Error("Unknown lab discovery mode");
-    repo.releaseInbox.ensureFeed("lab", "Another tracker", "movie", new Date().toISOString());
-    const [releaseId] = repo.releaseInbox.ingest("lab", [{ title: "Fixture pack on another tracker", provider: "Another tracker", mediaType: "movie",
-      sizeBytes: metadata.size, url: "https://fixture.invalid/metainfo", guid: "lab-candidate", infoHash: metadata.infoHash, seeders: 1, leechers: 0, raw: {} }], new Date().toISOString());
-    return historicalSeed(forQueueCrossSeed(repo), { operationId: randomUUID(), scope, releaseId,
-      policy: { minimumReuseRatio: 0.9, maximumExtraBytes: 64 * 1024 } });
-  })();
-  const command = receipt.command;
-  const ctx = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), crossSeedAdapters: { client: () => client, fetchMetainfo: async () => candidate, pollMs: 100, maxPolls: 1200 } };
-  runtime = await testWorker(ctx);
-  await runtime.reconcile();
-  const deadline = Date.now() + 180_000;
-  while (!["succeeded", "failed"].includes(repo.jobs.getJob(receipt.jobId)?.status ?? "")) {
-    if (Date.now() > deadline) throw new Error("Real cross-seeding transfer timed out"); await Bun.sleep(100);
-  }
-  const current = repo.crossSeed.receipt(command.operationId)!;
-  if (repo.jobs.getJob(receipt.jobId)?.status !== "succeeded") throw new Error(String(repo.jobs.getJob(receipt.jobId)?.error));
-  if (current.outcome?.kind !== "seeding") throw new Error(`Real daemon reuse did not seed: ${JSON.stringify(current.outcome)}`);
-  if (!Buffer.from(await fs.readFile(canonical)).equals(original) || repo.movies.target(request.targetId)!.active_version_id !== version ||
-    await fs.realpath(path.join(viewRoot, "Movie.mkv")) !== canonical) throw new Error("Reuse changed the existing canonical bytes or Plex selection");
-  if ((await client.inspect(old)).complete) throw new Error("Expected the old incomplete source to remain incomplete, not be overwritten");
+  const discovery=process.env.PODIBLE_LAB_DISCOVERY ?? "rss";
+  if (discovery!=="selection" && discovery!=="rss") throw Error("Unknown lab discovery mode");
+  // A partial pack includes a changed piece and an absent sidecar. The
+  // worker cannot grant a read-only registration that could require writes.
+  const partial=meta("Pack",files);
+  const rejected=await reuseLabSource(repo,source,client,partial,discovery);
+  assert.equal(rejected?.kind,"skipped",JSON.stringify(rejected));
+  assert.equal(rejected?.reason,"protected");
+  assert.deepEqual((await rpc.call("torrent-get",{ids:[inspectMetainfo(partial).infoHash],fields:["id"]})).torrents,[]);
+  const exact=meta("Mirror",[{path:"Mirror/renamed.mkv",bytes:original}]);
+  const metadata=inspectMetainfo(exact);
+  const outcome=await reuseLabSource(repo,source,client,exact,discovery);
+  assert.equal(outcome?.kind,"seeding",JSON.stringify(outcome));
+  const ref={clientId:client.id,nativeId:metadata.infoHash};
+  const link=(await client.files(ref))[0]!.path;
+  assert.ok((await fs.lstat(link)).isSymbolicLink());
+  assert.equal(await fs.readlink(link),canonical);
+  assert.equal((await client.inspect(ref)).seedOnly,true);
+  assert.ok((await fs.readFile(canonical)).equals(original));
+  assert.equal(await fs.realpath(viewPath),canonical);
+  assert.equal((await client.inspect(old)).complete,false);
+  assert.ok((await fs.readFile(oldPath)).equals(original.subarray(0,original.length-16384)));
   const fields = await rpc.call("torrent-get", { ids: [metadata.infoHash], fields: ["downloadedEver", "totalSize", "trackerStats"] });
   const tracker = (fields.torrents as { trackerStats: { lastAnnounceSucceeded: boolean }[]; downloadedEver: number; totalSize: number }[])[0]!;
-  if (tracker.downloadedEver >= original.length / 2) throw new Error("Candidate redownloaded the media instead of reusing it");
-  console.log(JSON.stringify({ result: "passed", discovery, outcome: current.outcome, downloadedEver: tracker.downloadedEver,
-    canonicalUnchanged: true, plexSelectionUnchanged: true, oldStalledRecordRetained: true, nativeCow: true,
+  assert.equal(tracker.downloadedEver,0);
+  console.log(JSON.stringify({ result: "passed", discovery, outcome, partial: rejected, downloadedEver: tracker.downloadedEver,
+    canonicalUnchanged: true, plexSelectionUnchanged: true, oldStalledRecordRetained: true, layout:"symlink",
     trackerAnnouncements: tracker.trackerStats.map(t => t.lastAnnounceSucceeded) }, null, 2));
 } finally {
-  await runtime?.stop(); server.stop(true);
+  server.stop(true);
   await docker("rm", "--force", name).catch(() => {});
   db.close(); await fs.rm(base, { recursive: true, force: true });
 }

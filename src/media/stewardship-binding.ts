@@ -30,6 +30,17 @@ const screenLabels = { books: null, movies: "Movie", tv: "TV" } satisfies Record
 const screenRoot = z.enum(rootIds).refine(id => screenLabels[id] !== null && managedRoots[id].layout === "objects");
 const screenLocation = z.object({ rootId: screenRoot, relativePath: z.string().refine(safeRelative) }).strict();
 
+// Engine registrations have no legacy ownership columns. Their private
+// client, exact transfer ID and release directory are one binding.
+export function managedReleaseDirectory(row:Record<string,unknown>,rootId:RootId,privateId:string) {
+  if (!stewardshipPrivateIdSchema.safeParse(privateId).success || row.client_id!==privateId ||
+      !hashSchema.safeParse(row.native_id).success || row.transfer_id!=="torrent:"+privateId+":"+row.native_id ||
+      row.backend!==null || row.root_path!==null || row.root_token!==null || row.ownership_tag!==null ||
+      typeof row.offer_key!=="string" || !row.offer_key) return;
+  const relativePath="release-"+digest(row.offer_key);
+  if (row.location_json===JSON.stringify({rootId,relativePath})) return relativePath;
+}
+
 /** Preserve the original collector/evidence identities; the status projection is not ownership authority. */
 export function stewardshipBindingFromSettings(settings: StorageRoots | null, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {
   if (!settings || !stewardshipPrivateIdSchema.safeParse(privateId).success || row.client_id !== privateId) return null;
@@ -40,11 +51,8 @@ export function stewardshipBindingFromSettings(settings: StorageRoots | null, so
   if (!hashSchema.safeParse(hash).success) return null;
   let media: Binding["media"], root: string, directory: string, rootToken: string | null = null, label: string;
   if (engineBook) {
-    if (!path.isAbsolute(settings.libraryRoot) || row.transfer_id!=="torrent:"+privateId+":"+hash ||
-        row.backend!==null || row.root_path!==null || row.root_token!==null || row.ownership_tag!==null ||
-        typeof row.offer_key!=="string" || !row.offer_key) return null;
-    const target = "release-"+digest(row.offer_key);
-    if (row.location_json!==JSON.stringify({rootId:"books",relativePath:target})) return null;
+    const target=managedReleaseDirectory(row,"books",privateId);
+    if (!path.isAbsolute(settings.libraryRoot) || !target) return null;
     try { root = path.join(realpathSync(settings.libraryRoot),".podible","downloads"); }
     catch { return null; }
     media="books"; directory=path.join(root,target);

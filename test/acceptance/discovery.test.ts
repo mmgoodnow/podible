@@ -7,7 +7,7 @@ import { expect, test } from "bun:test";
 import { defaultSettings } from "@podible/application/settings";
 import { searchInventory } from "../../src/media/indexer-discovery";
 import { runSearchBatch } from "../../src/library/service";
-import { searchTvReleases } from "../../src/tv/indexers";
+import { providers } from "../../src/worker/lifecycle/providers";
 import { libraryFormats } from "@podible/application/formats";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -50,7 +50,8 @@ test("One search combines eligible endpoints and separates outages from disabled
     const book = await runSearchBatch(offline,{query:"Book",media:"audio"});
     expect(book.results).toHaveLength(1);
     expect(book.failures[0]?.kind).toBe("unavailable");
-    const tv = await searchTvReleases(offline,{title:"Show"},"Show");
+    offline.tv.managedRoot = process.cwd();
+    const tv = await providers(offline,"tv").search("Show");
     expect(tv.offers).toHaveLength(1);
     expect(tv.deferred).toHaveLength(1);
     const disabled = await searchInventory(defaultSettings(),"movie","Disabled");

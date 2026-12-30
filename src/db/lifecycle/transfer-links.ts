@@ -42,22 +42,6 @@ const intactRegistration = (torrent: number) => sql`SELECT 1 FROM lifecycle_tran
   WHERE t.registration_id=${torrent} AND t.consumer_manifest=${sql.raw(consumerManifest)}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id=t.id)`;
 
-function controlEvidence(kind: Video, torrent: number) {
-  return sql`WITH consumers AS (
-    SELECT k.id,k.target_id,a.finished_at FROM lifecycle_transfers t
-    JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
-    LEFT JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
-    LEFT JOIN ${sql.table(kind + "_attempt_keys")} k ON ${kind + ":"} || k.id=a.id WHERE t.registration_id=${torrent}
-  ) ${intactRegistration(torrent)}
-    AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id)`;
-}
-
-export function canInterruptDownload(db: Database, kind: Video, torrent: number, attempt: number) {
-  return !!typedGet(db, sql`${controlEvidence(kind, torrent)}
-    AND EXISTS (SELECT 1 FROM consumers WHERE id=${attempt} AND finished_at IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM consumers WHERE id IS NULL OR (id<>${attempt} AND finished_at IS NULL))`);
-}
-
 export function sharedVideoTransfers(kind: Video) {
   return `(SELECT k.id AS acquisition_id,t.registration_id AS torrent_id,k.target_id
     FROM lifecycle_acquisition_transfers x

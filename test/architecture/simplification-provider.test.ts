@@ -3,9 +3,7 @@ import { fetchAutobrrTorrentBytes, MetainfoHttpError } from "../../src/media/met
 import * as offers from "../../src/media/offers";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
-import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { forRememberSelectedCopies } from "../fixtures/inputs";
 import { movieLibrary } from "../fixtures/movie-library";
 import { fixture } from "../fixtures/pressure";
 import { mirror, seedLibrary, seedPorts } from "../fixtures/seed-library";
@@ -135,7 +133,7 @@ async function reuseRecovery() {
   const input = app.input(mirror);
   const { scope, releaseId } = input;
   const copy = { ...crossSeedOffer(f.db,input), inboxId: releaseId };
-  const group = rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1,
+  const group = f.repo.selections.remember(scope, 1,
     { ...copy, key: "selected" }, [copy]);
   const command = crossSeedCommandSchema.parse({
     scope, operationId: input.operationId, selectionCopyId: group.copies[0]!.id,

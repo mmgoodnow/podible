@@ -1,7 +1,6 @@
 import { ReleaseInboxRepo } from "../../src/media/release-inbox";
 import { expect, spyOn, test } from "bun:test";
 import { indexerFailure } from "@podible/application/providers";
-import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fixture } from "../fixtures/pressure";
@@ -15,7 +14,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { indexerGateway } from "../../src/media/indexer-gateway";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { forMovieAdmission, forRememberSelectedCopies } from "../fixtures/inputs";
+import { forMovieAdmission } from "../fixtures/inputs";
 
 const title = "A Fixture Film 2024 1080p WEB";
 const movie: Offering = { media:"movie", title, path:title+".mkv", file:"video.mkv" };
@@ -214,8 +213,7 @@ test("a movie cannot select a changed torrent under an existing cross-seed sourc
   const {request:owner} = await request(app);
   const selected = releaseOfferFromResult(sourceRow(f.root,movie));
   const scope = {media:"movie" as const,targetId:owner.targetId};
-  const save = (infoHash:string) => rememberSelectedCopies(forRememberSelectedCopies(f.repo),
-    scope,owner.acquisition.id,{...selected,infoHash});
+  const save = (infoHash:string) => f.repo.selections.remember(scope,owner.acquisition.id,{...selected,infoHash},[]);
   expect(save(selected.infoHash!).selected.key).toBe(selected.key);
   expect(()=>save("a".repeat(40))).toThrow("Selection identity changed");
   expect(save(selected.infoHash!).selected.infoHash).toBe(selected.infoHash);

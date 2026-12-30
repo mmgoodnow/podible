@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
-import { evidencePage } from "./agent-evidence";
+import { modelEvidencePage } from "../media/model-evidence";
 import { EpisodeMappingError, episodeMappingDecisionSchema, episodeTitle, validateEpisodeMappingDecisions,
   type EpisodeMappingDecision, type EpisodeMappingResearch } from "./episode-crosswalk";
 
@@ -20,12 +20,12 @@ export function createEpisodeMappingResearch(settings: AppSettings, modelProvide
       runtimeMinutes: ep.runtimeMinutes, numbering: ep.numbering.filter(n => n.scheme === "tvdb:aired"), refs: ep.refs });
     const tools = [
       tool({ name: "getRequestedEpisodes", description: "Read this small task's requested TMDB episode identities and metadata.",
-        parameters: z.object(page), execute: async ({ offset, limit }) => evidencePage(sources, offset, limit, sourceSummary) }),
+        parameters: z.object(page), execute: async ({ offset, limit }) => modelEvidencePage(sources, offset, limit, sourceSummary) }),
       tool({ name: "findCanonicalEpisodes", description: "Search the verified work's canonical TVDB episodes by title words or exact date; page with a blank query to explore. No season-equivalence assumptions.",
         parameters: z.object({ ...page, query: z.string().max(200).default("") }), execute: async ({ query, offset, limit }) => {
           const words = episodeTitle(query).split(" ").filter(Boolean);
           const matches = candidates.filter(ep => !query || ep.airDate?.startsWith(query) || words.every(word => episodeTitle(ep.title).includes(word)));
-          return evidencePage(matches, offset, limit, targetSummary);
+          return modelEvidencePage(matches, offset, limit, targetSummary);
         } }),
       tool({ name: "inspectEpisodePair", description: "Compare the full available source/target metadata for a proposed correspondence before submitting it. Date differences are evidence to reason about, not automatic disqualification.",
         parameters: z.object({ sourceId: z.number().int().positive(), targetKey: z.string() }), execute: async ({ sourceId, targetKey }) => {

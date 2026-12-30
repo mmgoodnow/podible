@@ -1,4 +1,3 @@
-import { assertReadable } from "@podible/engine/observation";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
 
 export { DOWNLOAD_STALL_MS, advanceDownloadProgress, downloadComplete, type DownloadProgress } from "@podible/engine/observation";
@@ -11,11 +10,6 @@ export function matchesTorrent(snapshot: TorrentSnapshot, ref: TorrentRef, locat
 export function assertDownloadIdentity(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
   if (!matchesTorrent(snapshot, ref, location))
     throw new Error("Torrent observation changed identity or layout");
-}
-
-export function assertDownloadObservation(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
-  assertDownloadIdentity(snapshot,ref,location);
-  assertReadable(snapshot);
 }
 
 export function downloadRemainingBytes(snapshot: Pick<TorrentSnapshot, "sizeBytes" | "bytesDone">): number | null {

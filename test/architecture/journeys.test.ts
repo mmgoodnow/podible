@@ -14,7 +14,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as library from "../../src/library/service";
 import { join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
-import type { WorkerHost } from "../fixtures/native-worker";
+import type { JourneyServices } from "../fixtures/journeys";
 import { itemsRouter } from "../../src/rpc/items-router";
 import * as engineJournal from "@podible/lifecycle/engine-journal";
 import * as driver from "../../src/worker/lifecycle/driver";
@@ -204,7 +204,7 @@ for (const family of journeys) for (const late of [false,true]) test(family + (l
     }
   });
   using providers = bind?.();
-  const services: Partial<WorkerHost> = ports;
+  const services: JourneyServices = ports;
   const client = journeyClient(services);
   // Observe the durable selection and the corresponding call at the live
   // effect boundary. A restored plan without a committed intent cannot add.
@@ -262,7 +262,7 @@ for (const family of journeys) for (const late of [false,true]) test(family + (l
     accepted(ref.nativeId);
     return ref;
   };
-  using removal = spyOn(services.bookTorrentClient ?? video!,"removeRecord");
+  using removal = spyOn(client,"removeRecord");
   using pause = video ? spyOn(video,"quiesce") : undefined;
   const waiting = () => f.db.query(`SELECT o.state_json FROM operations o
     JOIN lifecycle_acquisition_transfers x ON o.id='acquisition:' || x.acquisition_id

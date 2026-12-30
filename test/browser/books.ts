@@ -215,31 +215,33 @@ try {
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
 
-  await page
-    .getByRole("button", { name: "Report wrong audio", exact: true })
-    .click();
-  await page
-    .getByRole("button", { name: "Confirm report", exact: true })
-    .click();
-  await page.getByRole("status").filter({ hasText: "Review queued" }).waitFor();
-  assert.doesNotMatch(await page.getByRole("status").filter({ hasText: "Review queued" }).innerText(), /Job\s+\d+/, "Ordinary review notice exposes a primary job ID");
-  await page
-    .getByRole("button", { name: "Report wrong ebook", exact: true })
-    .click();
-  const reportResponse = page.waitForResponse(
-    (response) =>
-      response.url().includes("library.reportImportIssue") &&
-      response.request().method() === "POST",
-  );
-  await page
-    .getByRole("button", { name: "Confirm report", exact: true })
-    .click();
-  await reportResponse;
-  assert.equal(
-    (await bookDetail()).assets.length,
-    4,
-    "Reporting must preserve current media",
-  );
+  async function reportWrong(kind: "audio" | "ebook") {
+    await page.getByRole("button", { name: "Report wrong " + kind, exact: true }).click();
+    const response = page.waitForResponse(r => r.url().includes("library.reportImportIssue") &&
+      r.request().method() === "POST");
+    await page.getByRole("button", { name: "Confirm report", exact: true }).click();
+    return response;
+  }
+  const success = page.getByRole("status").filter({ hasText: "Replacement requested" });
+  for (const kind of ["audio","ebook"] as const) {
+    // A historical copy is still playable. It cannot authorize repair of
+    // another edition just because it appears in this reader's library.
+    assert.equal((await reportWrong(kind)).status(), 404);
+    await page.getByRole("alert").filter({ hasText: "couldn’t match this " + kind + " edition" }).waitFor();
+    assert.equal(await success.count(), 0);
+  }
+  const managed = editions.audio.find(option => !fixture.manifestationIds.includes(option.manifestationId))!;
+  assert.ok(managed);
+  await page.getByLabel("Audio edition").selectOption(String(managed.manifestationId));
+  const result = await reportWrong("audio");
+  assert.ok(result.ok());
+  const body = await result.json();
+  assert.equal(body[0].result.data.releaseId, managed.releaseIds[0]);
+  await success.waitFor();
+  assert.doesNotMatch(await success.innerText(), /Job\s+\d+/, "Repair notice exposed a job ID");
+  assert.deepEqual((await bookDetail()).assets.map(a => a.id), detail.assets.map(a => a.id),
+    "Reporting must preserve every edition");
+  await page.getByLabel("Audio edition").selectOption(String(fixture.manifestationIds[1]));
   await page
     .getByRole("button", { name: "Force regeneration", exact: true })
     .click();
@@ -361,7 +363,7 @@ try {
   const queued = page.getByRole("status").filter({ hasText: /Import queued · Job #\d+/ });
   const jobId = Number((await queued.innerText()).split("#")[1]);
   const { job } = await client.jobs.get.query({ jobId });
-  assert.equal(job.type, "import");
+  assert.equal(job.type, "local_files");
   assert.equal(job.book_id, fixture.bookId);
   assert.equal(job.status, "queued");
   const inspect = page.getByRole("button", { name: "Inspect files", exact: true });
@@ -526,6 +528,8 @@ try {
   );
   assert.equal(await navigation.getByRole("link", { name: "Settings", exact: true }).count(), 0);
   assert.equal(await page.getByText("Manifestation diagnostics", { exact: true }).count(), 0);
+  assert.equal(await page.getByRole("heading", { name: "Report a problem" }).count(), 0,
+    "Only a viewer with a current request can report a wrong edition");
   const editionRequests = page.locator("section").filter({ has: page.getByRole("heading", { name: "Request an audiobook edition" }) });
   const selectedBeforeRequest = await page.getByLabel("Audio edition").inputValue();
   const dramatizedRequest = editionRequests.getByRole("button", { name: "Request Dramatized / GraphicAudio", exact: true });

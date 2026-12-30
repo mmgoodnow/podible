@@ -3,7 +3,7 @@ import { activeItems } from "../../src/runtime/persistence/engine-seed-scope";
 import { crossSeedOffer } from "../../src/runtime/persistence/engine-seed";
 import {
   forCrossSeedOffer, forCrossSeedPlan,
-  forSelectedCopies, forRememberSelectedCopies, forSelectedCopyOffer,
+  forSelectedCopyOffer,
 } from "../fixtures/inputs";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -17,7 +17,7 @@ import { adoptBookContent, bookContentRoot } from "../../src/library/book-storag
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { crossSeedPlan } from "../../src/media/cross-seed";
-import { rememberSelectedCopies, selectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
+import { selectedCopyOffer } from "../../src/media/selected-copies";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient } from "../../src/media/torrent-client";
@@ -134,13 +134,12 @@ test("book scopes enforce retained media, release association, deletion fencing,
     const copy = releaseOfferFromResult(f.result);
     const release = f.repo.bookReleases.create({ bookId: f.book.id, mediaType: "ebook", provider: "Original", title: "Reusable book",
       infoHash: "1".repeat(40), url: "https://fixture.invalid/original" });
-    expect(() => rememberSelectedCopies(forRememberSelectedCopies(f.repo), { ...f.scope, media: "audio" }, release.id, selected, [copy])).toThrow("matching-format");
-    const group = rememberSelectedCopies(forRememberSelectedCopies(f.repo), f.scope, release.id, selected, [copy]);
+    const group = f.repo.selections.remember(f.scope, release.id, selected, [copy]);
     expect(selectedCopyOffer(forSelectedCopyOffer(f.repo), f.scope, group.copies[0]!.id)).toEqual(copy);
     expect(() => selectedCopyOffer(forSelectedCopyOffer(f.repo), { ...f.scope, media: "audio" }, group.copies[0]!.id)).toThrow("another target");
     expect(() => crossSeedOffer(forCrossSeedOffer(f.repo), { ...f.command, scope: { ...f.scope, media: "audio" } })).toThrow("media type");
-    expect(selectedCopies(forSelectedCopies(f.repo), f.scope, release.id, selected.key)).toEqual(group.copies);
-    expect(rememberSelectedCopies(forRememberSelectedCopies(f.repo), f.scope, release.id, selected, [copy])).toEqual(group);
+    expect(f.repo.selections.forSource(f.scope, release.id, selected.key)).toEqual(group.copies);
+    expect(f.repo.selections.remember(f.scope, release.id, selected, [copy])).toEqual(group);
     const revision = f.repo.crossSeed.contentRevision(f.scope);
     const file = f.repo.assets.getAssetFiles(f.asset.id)[0]!;
     f.repo.assets.relocateAssetFile(file.id, file.path, file.path + ".changed");

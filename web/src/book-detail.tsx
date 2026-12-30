@@ -391,6 +391,7 @@ export function BookDetail({
   );
   const report = useMutation(
     trpc.library.reportImportIssue.mutationOptions({
+      onError: () => setConfirmReport(null),
       onSuccess: () => {
         setConfirmReport(null);
         refresh();
@@ -434,6 +435,10 @@ export function BookDetail({
     editions.data?.audio.find(
       (option) => option.manifestationId === audio?.manifestationId,
     )?.releaseIds ?? [];
+  const currentReport = confirmReport?.mediaType === "audio"
+    ? confirmReport.manifestationId === audio?.manifestationId && audioReleaseIds.includes(confirmReport.releaseId)
+    : confirmReport?.mediaType === "ebook" && confirmReport.manifestationId === ebook?.manifestationId &&
+      confirmReport.releaseId === ebook?.releaseId;
   const latest = activity.data?.jobs[0];
   const acquisitionBusy =
     acquire.isPending ||
@@ -502,6 +507,7 @@ export function BookDetail({
                   value={audio?.manifestationId}
                   onChange={(e) => {
                     setConfirmReport(null);
+                    report.reset();
                     const next = new URLSearchParams(params);
                     next.set("edition", e.target.value);
                     navigate(`${location.pathname}?${next}`);
@@ -555,6 +561,7 @@ export function BookDetail({
                     value={ebook.assetId}
                     onChange={(e) => {
                       setConfirmReport(null);
+                      report.reset();
                       setEbookId(Number(e.target.value));
                     }}
                   >
@@ -667,12 +674,12 @@ export function BookDetail({
             )}
           </section>
           <AudioEditionRequests key={bookId} bookId={bookId} refresh={refresh} />
-          {(audioReleaseIds.length > 0 || ebook?.releaseId) && (
+          {requestedByMe && (audioReleaseIds.length > 0 || ebook?.releaseId) && (
             <section className="panel">
               <h2>Report a problem</h2>
               <p className="muted">
-                Report a wrong import. We keep this edition while reviewing
-                alternatives and, if needed, reacquiring.
+                If a copy you requested contains the wrong book, Podible can look
+                for a replacement. You can keep using this edition during the search.
               </p>
               <div className="actions">
                 {audioReleaseIds.map((releaseId, index) => (
@@ -708,11 +715,11 @@ export function BookDetail({
                   </button>
                 )}
               </div>
-              {confirmReport && (
+              {confirmReport && currentReport && (
                 <div className="notice">
                   <p>
-                    Review the selected {confirmReport.mediaType} edition? Its
-                    current files will be preserved.
+                    Report the selected {confirmReport.mediaType} edition as the wrong book?
+                    Podible will keep its current files while looking for a replacement.
                   </p>
                   <div className="actions">
                     <button
@@ -733,11 +740,15 @@ export function BookDetail({
                   </div>
                 </div>
               )}
-              {report.isError && <Failure error={report.error} />}
-              {report.isSuccess && (
+              {report.isError && !confirmReport && (report.error.data?.code === "NOT_FOUND" ? (
+                <p role="alert" className="notice error">
+                  No report was filed. Podible couldn’t match this {report.variables.mediaType} edition
+                  to a current request of yours. Refresh and check which edition you selected.
+                </p>
+              ) : <Failure error={report.error} />)}
+              {report.isSuccess && !confirmReport && (
                 <p role="status">
-                  Review queued. The current edition
-                  is preserved.
+                  Replacement requested. The current edition is still available.
                 </p>
               )}
             </section>

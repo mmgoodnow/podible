@@ -22,9 +22,9 @@ export function bookProviders(client: MockBookTorrentClient, parts: () => readon
       async search(query) {
         if (!query.trim()) throw Error("Unexpected empty book search");
         searches++;
-        return parts().map(({torrentBytes,providerGuid,...part},i) => releaseOfferFromResult({
+        return { offers:parts().map(({torrentBytes,providerGuid,...part},i) => releaseOfferFromResult({
           ...part, guid:providerGuid, mediaType:location.media, seeders:10-i, leechers:0, raw:{},
-        }));
+        })) };
       },
       async metainfo(offer) {
         const part = parts().find(part => part.url === offer.url);

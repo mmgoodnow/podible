@@ -1,7 +1,6 @@
 import { daemonRemovalProof, RemovalNotSent, type DaemonBinding, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { executeRetirement, type RetirementEvidence, type RetirementReceipt } from "@podible/engine/retirement";
-import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
-import { torrentLocation, type TorrentRecord } from "@podible/lifecycle/registration";
+import { matchesTorrent } from "./download-lifecycle";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentGuard, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
@@ -85,22 +84,6 @@ export function scopedDownloadControls(client:DownloadControls & {id:string}, sc
   };
 }
 
-type InterruptControls = Pick<TorrentClient,"quiesce"|"recheck">;
-export function scopedInterruptControls(client:InterruptControls & {id:string}, scope:ControlScope):InterruptControls {
-  const control = controlScope(client,scope);
-  return {
-    quiesce:(ref,guard)=>control(ref,(pin,_,check)=>client.quiesce(pin,check(guard))),
-    recheck:ref=>control(ref,pin=>client.recheck(pin)),
-  };
-}
-
-export function observedRegistration(row:TorrentSnapshot, expected:TorrentRef, location = downloadLocation(expected)) {
-  if (row.ref.clientId !== expected.clientId || row.ref.nativeId !== expected.nativeId)
-    throw Error("Unverified transfer ownership");
-  assertDownloadIdentity(row,expected,location);
-  if (row.integrityError) throw Error("Unverified registration files");
-}
-
 export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
   const originals = new Map(expected.map(file => [file.id,file]));
   return files.length > 0 && expected.length === originals.size && files.length === originals.size && new Set(files.map(f => f.id)).size === files.length &&
@@ -162,90 +145,6 @@ export function retireDaemonRecord<T extends RetirementReceipt & {daemonIdentity
         },
       };
     },
-  });
-}
-
-type Binding = {
-  ref: TorrentRef;
-  location: DownloadLocation;
-  assertActive(): void;
-};
-
-function assertIdentity(client: Pick<TorrentClient, "id">, binding: Binding, snapshot: TorrentSnapshot) {
-  binding.assertActive();
-  if (client.id !== binding.ref.clientId || !matchesTorrent(snapshot, binding.ref, binding.location))
-    throw new Error("Torrent control refused a changed identity or layout");
-}
-
-type Managed = Binding & {
-  records: { torrent(clientId: string, hash: string): Pick<TorrentRecord, "id" | "ownership_tag" | "location_json"> | null };
-  downloadId: number;
-  owner: string;
-};
-
-export type DownloadClaim = Managed & {
-  acquisitionId: number;
-  records: { canInterruptDownload(id: number, acquisitionId: number): boolean };
-};
-
-function exclusive(input: DownloadClaim) {
-  const { ref, location, records, downloadId } = input;
-  input.assertActive();
-  const row = records.torrent(ref.clientId, ref.nativeId);
-  if (!row || row.id !== downloadId || row.ownership_tag !== input.owner) return false;
-  const current = torrentLocation(JSON.parse(row.location_json));
-  if (current.rootId !== location.rootId || current.relativePath !== location.relativePath) return false;
-  return input.records.canInterruptDownload(downloadId, input.acquisitionId);
-}
-
-type Pause = DownloadClaim & { observed: TorrentSnapshot };
-
-/** A stall is evidence, not continuing permission to pause. */
-export function pauseIfUnneeded(client: Pick<TorrentClient, "id" | "inspect" | "quiesce">, input: Pause) {
-  const { ref } = input;
-  return withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
-    if (client.id !== ref.clientId || !exclusive(input)) return;
-    const {observed} = input;
-    assertIdentity(client,input,observed);
-    const stalled = (row:TorrentSnapshot) => {
-      assertIdentity(client,input,row);
-      return !observed.seedOnly && !row.seedOnly && !row.complete && row.state === "downloading" &&
-        row.errorKind !== "storage" && row.bytesDone !== null && row.bytesDone === observed.bytesDone &&
-        row.registrationDigest === observed.registrationDigest && (row.downloadBytesPerSecond ?? 0) <= 0 && exclusive(input);
-    };
-    if (!stalled(await client.inspect(ref))) return;
-    const revoked = new Error("Pause no longer needed");
-    try {
-      await client.quiesce(ref,current => { if (!stalled(current)) throw revoked; });
-    } catch (error) {
-      if (error !== revoked) throw error;
-    }
-  });
-}
-
-export async function resumeDownload(client: Pick<TorrentClient, "id" | "inspect" | "resume" | "resumeWhenStable">,
-  binding: Binding, observation?: TorrentSnapshot, mode: "start" | "recover" = "recover") {
-  binding.assertActive();
-  const seen = observation ?? await client.inspect(binding.ref);
-  assertIdentity(client, binding, seen);
-  if (seen.seedOnly || seen.integrityError || seen.errorKind === "storage" || seen.state === "seeding") return;
-  if (mode === "recover") {
-    if (seen.complete) return;
-    if (seen.state === "checking") return client.resumeWhenStable?.(binding.ref);
-    if (seen.state !== "inactive") return;
-  }
-  if (seen.state !== "checking") return client.resume(binding.ref);
-}
-
-/** Rechecking stops the torrent too. Never interrupt another acquisition to do it. */
-export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "recheck">, claim: DownloadClaim) {
-  const { ref } = claim;
-  return withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
-    if (client.id !== ref.clientId || !exclusive(claim)) throw new Error("Recheck requires an exclusively owned download");
-    const fresh = await client.inspect(ref);
-    assertIdentity(client, claim, fresh);
-    if (fresh.seedOnly || !exclusive(claim)) throw new Error("Recheck requires an exclusively owned download");
-    if (fresh.state !== "checking") await client.recheck(ref);
   });
 }
 

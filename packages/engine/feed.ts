@@ -1,21 +1,3 @@
-import { allocateItems } from "./demand";
-
-// Reserve overlapping claims before grouping the remainder. Exclusive alternatives
-// compete for a single dispatch and must each keep their complete roster.
-export function feedBatches<R, E extends { id: number|string }>(
-  requests: { owner: R; ids: E["id"][] }[], members: E[], exclusive: boolean, group: (items: E[]) => E[][],
-) {
-  const reserved: { job: R; items: E["id"][] }[] = [];
-  return requests.flatMap(({ owner, ids }) => {
-    const { needed } = allocateItems(ids, reserved);
-    const wanted = new Set(needed);
-    const selected = members.filter(member => wanted.has(member.id));
-    if (!selected.length) return [];
-    if (!exclusive) reserved.push({ job: owner, items: needed });
-    return (exclusive ? [selected] : group(selected)).map(items => ({ owner, items, ids: items.map<E["id"]>(item => item.id) }));
-  });
-}
-
 type Gap = "history-exhausted" | "pagination-unsupported" | "repeated-page" | "page-budget-exhausted";
 
 // No partial result escapes a failed page. A bounded history miss, unlike

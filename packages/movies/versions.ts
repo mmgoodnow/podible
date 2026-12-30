@@ -1,16 +1,5 @@
-import { describe } from "@podible/engine/values/preference";
 import { z } from "zod";
-import { resolutionTiers, videoQualityPolicySchema, type VideoFacts, type VideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
-
-export function assessMovieFile(policy: VideoQualityPolicy, facts: VideoFacts) {
-  const quality = describe(videoProfile(policy), videoTerms(facts));
-  const nextAction = {
-    eligible: "import",
-    ineligible: "try-another-release",
-    "needs-verification": "investigate-required-facts-or-try-another-release",
-  } as const;
-  return { ...quality, nextAction: nextAction[quality.eligibility] };
-}
+import { resolutionTiers, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
 
 const languageNames = new Intl.DisplayNames(["en"], { type: "language", fallback: "none" });
 const language = z.string().trim().min(2).max(35).transform((value, ctx) => {

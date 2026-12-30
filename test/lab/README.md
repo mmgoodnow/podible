@@ -20,10 +20,12 @@ tracker, deliberately replaces a stalled torrent, transfers actual bytes through
 rTorrent, probes them with ffprobe, adopts them into canonical storage, publishes
 relative symlinks and verifies real Plex indexing plus a byte-range read. It then
 requests and verifies a 720p-to-1080p upgrade. Old media/torrent records remain.
-All identity/quality checks other than the fixture decider use production code.
+The worker uses the shared engine for release and file decisions.
 
-To exercise the actual movie selection/import agents instead of the deterministic
-fixture decider, explicitly authorize a local `OPENAI_API_KEY`, then run:
+An optional lab comparison sends the synthetic titles and measured stream
+properties to the model after the worker finishes. It checks whether the model
+independently chooses the 1080p upgrade. To run this comparison,
+explicitly authorize a local `OPENAI_API_KEY`, then run:
 
 ```sh
 bun run test/lab/movie-stack.ts --live-agent
@@ -36,8 +38,7 @@ runner never prints the key or raw model payloads. The normal test suite does
 not call a paid model.
 
 Artifacts are in gitignored `tmp/movies-lab`: `movie-stack-acceptance.json`,
-`movie-stack-mobile.png`, and generated fixture clips. The report distinguishes
-live agents from fixture decisions and explicitly records synthetic identity.
+`movie-stack-mobile.png`, and generated fixture clips. The report records whether the comparison ran, whether the model chose the upgrade, and the use of synthetic identity.
 The Plex library is an offline personal-video section: exact paths and generated
 payload hashes are verified, but no fake online TMDB GUID is injected. Real
 online catalog matching/authentication requires separate authorized credentials.

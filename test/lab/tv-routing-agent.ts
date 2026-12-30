@@ -3,7 +3,6 @@ import { meterAgentProvider } from "../../src/agent-usage";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import { output, jointOutput, unpackJoint } from "./tv-routing";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { evidenceRow, smallerAgentEvidence } from "../../src/media/agent-tables";
 import { modelEvidenceText } from "../../src/media/model-evidence";
 import { DECISION_MAX_CANDIDATES, routeFeedWithDecisions, type DecisionsTransport, type FeedDecisionsPolicy } from "./tv-routing-decisions";
 import type { TvFeedMatcher, TvFeedMatch } from "./tv-routing";
@@ -114,4 +113,14 @@ ${scope}${usePacked ? compactLegend : encoding} Return matches:[] if none are pl
       fallback: (targets, offers) => fallback({ targets, offers }),
     });
   };
+}
+
+/** Named columns are kept out of repeated JSON rows. Input must already be sanitized. */
+function evidenceRow<T extends object, K extends keyof T>(value: T, columns: readonly K[]): T[K][] {
+  return columns.map(key => value[key]);
+}
+
+function smallerAgentEvidence(original: unknown, compact: unknown, legend: string): boolean {
+  return Buffer.byteLength(JSON.stringify(compact)) + Buffer.byteLength(legend) <
+    Buffer.byteLength(JSON.stringify(original));
 }

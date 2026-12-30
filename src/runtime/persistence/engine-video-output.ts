@@ -15,7 +15,7 @@ import { isVideoExtension, playableVideoMember } from "@podible/video/containers
 import { factsFromVideoProbe, videoProbeSchema, type VideoProbe } from "@podible/video/facts";
 import { observedTransfer, playbackRecord } from "../../db/lifecycle/playback-record";
 import { publicationLatency } from "./queries";
-import { recordPublicationLatency } from "../../media/acquisition-latency";
+import { measurePublicationPhase, measureView, recordPublicationLatency, recordPublicationPhase, recordViewLatency } from "../../media/acquisition-latency";
 import { stagePublication, promoteVideo, clearPublication } from "../../db/lifecycle/publications";
 import { recordMovieVersion, recordTvVersion } from "../../db/lifecycle/video-versions";
 import { claimManagedFile } from "../../media/file-inventory";
@@ -229,7 +229,9 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
     if (!probe.streams.some(s => s.codec_type === "video" && !s.disposition?.attached_pic)) throw Error("Missing video stream");
     prepared.push({ ...member, probe });
   }
+  const queued = performance.now();
   const current = await withKeyedMutex({ kind: "publication", key: viewRoot }, async () => {
+    recordPublicationPhase(family, "lock_wait", performance.now() - queued);
     guard.current();
     await prepareVideoStorage(settingsStore(db, guard.check), contentRoot);
     guard.current();
@@ -271,7 +273,8 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
         return {...current,submitted:true};
       }
     }
-    await reconcileLibraryView({ contentRoot, viewRoot, entries, assertActive: guard.check });
+    await measureView(() => reconcileLibraryView({ contentRoot, viewRoot, entries, assertActive: guard.check }),
+      ms => recordViewLatency(settingsStore(db, guard.check), family, ms));
     return current;
   });
   const serverPath = path.posix.join(profile.plexViewPath, current.relativePath);
@@ -279,14 +282,15 @@ export async function publishVideo(db: Database, request: LibraryRequest, settin
   guard.current();
   if (request.movie) {
     const library: MovieLibrary = clients.movie ?? new PlexMovieLibrary(config);
-    if (!("submitted" in current)) await library.scan([serverPath]);
+    if (!("submitted" in current)) await measurePublicationPhase(family, "scan_request", () => library.scan([serverPath]));
     guard.current();
-    if (!await library.verify(request.movie, [serverPath])) return null;
+    if (!await measurePublicationPhase(family, "verify_catalog", () => library.verify(request.movie!, [serverPath]))) return null;
   } else {
     const library = clients.tv ?? new PlexTvLibrary(config);
-    if (!("submitted" in current)) await library.scan();
+    if (!("submitted" in current)) await measurePublicationPhase(family, "scan_request", () => library.scan());
     guard.current();
-    if (!await library.verify(request.tv!, [{ serverPath, episodes: current.episodes }])) return null;
+    if (!await measurePublicationPhase(family, "verify_catalog",
+      () => library.verify(request.tv!, [{ serverPath, episodes: current.episodes }]))) return null;
   }
   return { id: current.id, object, link: path.join(viewRoot, current.relativePath), serverPath };
 }
@@ -444,6 +448,7 @@ export async function reconcilePublicationChanges(db:Database,request:LibraryReq
           throw Error("Replacement publication changed");
       }
     };
-    await reconcileLibraryView({contentRoot,viewRoot,entries:[],retireOnly,assertActive});
+    await measureView(() => reconcileLibraryView({contentRoot,viewRoot,entries:[],retireOnly,assertActive}),
+      ms => recordViewLatency(store, family, ms));
   });
 }

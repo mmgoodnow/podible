@@ -1,6 +1,5 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { orderedRegistration } from "@podible/engine/parts";
-import { feedBatches } from "@podible/engine/feed";
 import type { Database } from "bun:sqlite";
 import { InventoryStore, DemandStore, LifecycleStore } from "@podible/lifecycle/store";
 import { inventory, persistedScope } from "./admission-scope";
@@ -13,7 +12,6 @@ import type { DownloadLocation } from "@podible/engine/observation";
 import type { FileRecord, ItemScope, Work } from "@podible/engine/item";
 import { familyById, familyByStorage } from "@podible/application/formats";
 import type { ItemCommand, Selection } from "@podible/application/item-command";
-import { reservedAcquisitions } from "./reservations";
 
 type Jobs = Pick<LibraryStore,"transaction" | "withdrawWork" | "admit" | "acquisitionParts" | "familyIdentities">;
 type OrderedChoice = {id:string; writer:number};
@@ -49,31 +47,6 @@ export class ItemJobs {
 
   owned(requestId: string, userId: number) {
     return new DemandStore(this.db).owned(requestId,userId);
-  }
-
-  feedRequests(workId:string,limit?:string[]) {
-    // A shared item needs one admission receipt even when the batch misses.
-    const rows = typedAll(this.db, sql<{requestId:string;userId:number;id:string}>`
-      SELECT d.id requestId,d.user_id userId,i.id FROM lifecycle_demands d
-      JOIN lifecycle_items i ON i.id=d.item_id
-      WHERE i.work_id=${workId} AND d.withdrawn_at IS NULL AND d.user_id IS NOT NULL
-        AND (${limit ? JSON.stringify(limit) : null} IS NULL OR i.id IN (SELECT value FROM json_each(${limit ? JSON.stringify(limit) : null})))
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=d.item_id)
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.item_id=d.item_id AND p.status='active')
-      ORDER BY count(*) OVER (PARTITION BY d.id) DESC,d.id,i.id`);
-    const requests = new Map<string,{owner:{requestId:string;userId:number};ids:string[]}>();
-    const seen = new Set<string>();
-    for (const {requestId,userId,id} of rows) {
-      seen.add(id);
-      const request = requests.get(requestId) ?? {owner:{requestId,userId},ids:[]};
-      request.ids.push(id);
-      requests.set(requestId,request);
-    }
-    if (!seen.size) return [];
-    const ids = [...seen].sort();
-    const busy = new Set(reservedAcquisitions(this.db,ids).filter(row=>row.occupied).flatMap(row=>row.items));
-    return feedBatches([...requests.values()],ids.map(id=>({id,busy:busy.has(id)})),false,
-      items=>[items.filter(item=>!item.busy),items.filter(item=>item.busy)].filter(group=>group.length));
   }
 
   request(userId: number, family: string, work: Work) {

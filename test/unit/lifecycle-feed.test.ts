@@ -79,7 +79,7 @@ test("rotating a download URL preserves source revision, search context and each
   const j=journal(), original=offer(7);
   j.append({kind:"requested",demand:setup.demands[0]!},setup);
   const search=j.decide().effects[0]!;
-  const observation=await execute(search.action,j.session(),{...boundary,io:{...boundary.io,search:async()=>[original]}});
+  const observation=await execute(search.action,j.session(),{...boundary,io:{...boundary.io,search:async()=>({offers:[original]})}});
   const prior=observation.facts!;
   if (!("listings" in prior)) throw Error("No search evidence");
   const rotated={...original,via:"push" as const,url:"https://tracker.invalid/new",inboxId:11};
@@ -230,4 +230,28 @@ test("a parked request accepts an additional viewer on a retry but never a chang
   const resumed = restore("1:0", j.entries.slice(-1), parked);
   expect(resumed.state.demands).toEqual([first, second]);
   expect(resumed.state).toEqual(j.session().state);
+});
+
+test.each(["usable","unrelated"])("a partial indexer outage preserves the first retry without holding %s releases",async kind=>{
+  const usable=kind==="usable";
+  const retryAt="2026-01-01T00:01:00.000Z";
+  const j=journal({...boundary,io:{...boundary.io,search:async()=>({
+    offers:[usable ? offer(1) : {...offer(2),title:"Unrelated S02E15 720p"}],
+    deferred:[{provider:"B",retryAt:"2026-01-01T00:09:00.000Z"},{provider:"C",retryAt}],
+  })}});
+  j.append({kind:"requested",demand:setup.demands[0]!},setup);
+  expect(j.decide().effects[0]?.action.kind).toBe("search");
+  expect((await j.reply()).effects[0]?.action.kind).toBe("read-listings");
+  const next=await j.reply();
+  expect(j.session().state.searches[0]).toMatchObject({status:"answered",retryAt});
+  if (usable) {
+    expect(next.effects[0]?.action.kind).toBe("get-file-list");
+    return;
+  }
+  const wake=j.session().state.wakes.find(w=>w.why==="retry")!;
+  expect(wake).toMatchObject({at:retryAt});
+  j.append({kind:"due",wake,signal:"retry"},undefined,undefined,later);
+  expect(j.decide().effects).toEqual([]);
+  j.append({kind:"due",wake},undefined,undefined,retryAt);
+  expect(j.decide().effects[0]?.action.kind).toBe("search");
 });

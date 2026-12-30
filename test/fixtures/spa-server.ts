@@ -1,12 +1,10 @@
-import { historicalBookDispatch } from "./historical-reuse";
-import { forMovieAdmission, forScheduleBookCopies, forTorrentCache } from "./inputs";
-import { dispatch } from "@podible/application/reuse-command";
+import { forMovieAdmission } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { storedTvAttempt, seedJob, admittedJob } from "./jobs";
 import { manualSnatch } from "./snatch";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
-import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
+import { transferPorts } from "./transfer-ports";
 import { Database } from "bun:sqlite";
 import { buildSessionCookie, createSessionToken, hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
@@ -98,13 +96,10 @@ if (process.env.ADMIN_FIXTURE) {
   }
   scheduledBook(activeBook.id, 600_000);
   const downloadBook = repo.catalog.createBook({ title: "Fixture Active Download", author: "Operational author" });
-  const part = { provider: "Fixture provider", title: "Fixture audiobook", url: "https://provider.invalid/private-torrent" };
-  await getOrFetchCachedTorrentBytes(forTorrentCache(repo), part, { fetchBytes: async () => bookTorrentMetainfo("fixture.mp3") });
-  const { release } = await manualSnatch(repo, settings, { ...part, bookId: downloadBook.id, mediaType: "audio" },
-    { bookTorrentClient: new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads")) });
-  const copyId = historicalBookDispatch(forScheduleBookCopies(repo), release);
-  const claim = repo.operations.claimIndependent(dispatch, copyId)!;
-  repo.operations.advance(claim, () => ({ to: "retry", at: Date.now(), reason: "reuse-enqueue-failed", limit: 1 }));
+  const part = { provider: "Fixture provider", title: "Fixture Active Download MP3", url: "https://provider.invalid/private-torrent" };
+  using bound = transferPorts(new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads")),
+    async () => bookTorrentMetainfo("Fixture Active Download.mp3"));
+  await manualSnatch(repo, settings, { ...part, bookId: downloadBook.id, mediaType: "audio" });
   const failedBook = repo.catalog.createBook({ title: "Fixture Import Failure", author: "Operational author" });
   const failed = seedJob(repo.jobs, { type: "local_files", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
   db.query("UPDATE operations SET failure=?,failures=1 WHERE receipt=?").run("Invalid import from https://provider.invalid/?token=admin-fixture-provider-secret", failed.id);
@@ -132,9 +127,10 @@ if (process.env.ADMIN_FIXTURE) {
   feed.recordSeed(feed.second, ["fixture-file"], "2026-11-14T20:02:00.000Z");
   const reuse = feed.recordSeed(feed.pending, []);
   repo.crossSeed.recordOutcome(reuse, { kind: "skipped", reason: "Fixture reuse skipped", at: new Date().toISOString() }, []);
-  const upgrade = repo.jobs.schedule({type:"book_feed_match",bookId:feed.book,payload:{releaseIds:[feed.pending]}});
-  db.run("UPDATE operations SET status='done' WHERE receipt=?", [upgrade.id]);
-  repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", upgrade.id, "Fixture upgrade candidate");
+  const { acquisition: upgrade } = repo.jobs.admit({ kind: "book", bookId: feed.book, formats: ["audio"], reason: "upgrade" }).primary!;
+  const receipt = repo.jobs.acquisitionReceipt(upgrade.id);
+  db.run("UPDATE operations SET status='done' WHERE receipt=?", [receipt]);
+  repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", receipt, "Fixture upgrade candidate");
   repo.releaseInbox.ensureFeed("admin-fixture-gap", "History provider", "movie", new Date().toISOString());
   repo.releaseInbox.succeed("admin-fixture-gap", "fixture-head", "Earlier history could not be verified", new Date().toISOString());
   seedTransferMetricsFixture(repo, feed, downloadBook.id);

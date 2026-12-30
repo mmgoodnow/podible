@@ -10,18 +10,18 @@ import { expect, spyOn } from "bun:test";
 import { albumRequest } from "../fixtures/album-family/lifecycle";
 import { readFileSync } from "node:fs";
 import { videoClock, videoProviders } from "../fixtures/video-providers";
-import type { WorkerHost } from "../fixtures/native-worker";
+import type { JourneyServices } from "../fixtures/journeys";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { fixture } from "../fixtures/pressure";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
 export type Family = "book" | "movie" | "TV pack" | "synthetic album";
 
-export async function dispatchUntil(f: Host, services: Partial<WorkerHost>, done: () => boolean) {
+export async function dispatchUntil(f: Host, {bookTorrentClient, ...services}: JourneyServices, done: () => boolean) {
   using ports = services.movieServices || services.tvServices
     ? videoProviders({ movie: services.movieServices, tv: services.tvServices, entry: () => f.repo.tv.entries()[0]! })
     : undefined;
-  using clock = (ports || services.bookTorrentClient) && videoClock(f.db);
+  using clock = (ports || bookTorrentClient) && videoClock(f.db);
   const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable:async () => true });
   for (let turn = 0; turn < 40; turn++) {
     if (done()) return;

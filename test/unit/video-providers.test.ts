@@ -12,7 +12,7 @@ test("a video fixture distinguishes a provider cooldown from no results and rest
       expect(() => library.providers()).toThrow("single fixture scope");
       const io = lifecycle.providers(library.context.getSettings(), "movie");
       expect(io.client).toBe(library.fixture.services.client);
-      expect(await io.search("fixture")).toEqual([]);
+      expect(await io.search("fixture")).toMatchObject({offers:[]});
       library.fixture.services.search = async () => ({
         offers: [], warnings: [], deferred: [{ provider:"fixture", retryAt:new Date(Date.now()+60000).toISOString() }],
       });

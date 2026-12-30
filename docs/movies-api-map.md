@@ -8,7 +8,7 @@ TypeScript interface pseudocode for the movie POC and the proposed managed
 torrent additions. This covers cross-component contracts, not the entire
 preexisting book/auth/admin API or every private helper.
 
-**Implemented:** movie/request RPCs, service ports, agent decisions, probing,
+**Implemented:** movie/request RPCs, service ports, engine decisions, probing,
 quality checks, repository/outbox integration, canonical content and Plex views.
 
 **Also implemented:** Docker-managed Transmission and its supervisor. The movie
@@ -25,7 +25,7 @@ Browser / Kindling
   -> authenticated Podible RPC (JSON-RPC or tRPC)
      -> application transactions + command outbox
         -> Reflow execution
-           -> catalog / indexers / semantic agents / ffprobe
+           -> catalog / indexers / registered readers / ffprobe
            -> TorrentClient -> private Docker-managed Transmission (movies)
            -> canonical content -> declarative symlink view -> Plex
 ```
@@ -205,9 +205,9 @@ interface AdminSettingsRpc {
 }
 ```
 
-## 4. Worker to Catalog, Indexers and Agents (Implemented)
+## 4. Worker to Catalog, Indexers and Readers (Implemented)
 
-Sources: `src/movies/catalog.ts`, `offers.ts`, `operations.ts`, `agents.ts`.
+Sources: `src/movies/catalog.ts`, `offers.ts`, `operations.ts`, `packages/engine/step.ts`.
 These are server-only ports. `ReleaseOffer` must not be used as a public DTO.
 
 ```ts
@@ -229,51 +229,12 @@ interface MovieCatalog {
 interface MovieIndexersPort {
   search(movie: Movie, query?: string): Promise<MovieSearch>;
 }
-interface MovieSelection {
-  offerKey: string | null;
-  facts: VideoFacts; // Provisional; probe facts override technical claims
-  reason: string;   // Concise evidence summary, not private chain-of-thought
-}
-interface MovieFileCandidate {
-  index: number; // Torrent/metainfo file index
-  name: string;
-  sizeBytes: number;
-  probe: VideoProbe;
-}
-interface ImportDecision {
-  fileIndex: number | null; // Null means no acceptable main feature
-  facts: Pick<VideoFacts, "identityVerified" | "source" | "cut" | "proper">;
-  reason: string;
-}
-interface MovieDecider {
-  select(input: {
-    movie: Movie;
-    policy: VideoQualityPolicy;
-    offers: ReleaseOffer[];
-    current: VideoFacts | null;
-  }): Promise<MovieSelection>;
-  inspect(input: {
-    movie: Movie;
-    policy: VideoQualityPolicy;
-    offer: ReleaseOffer;
-    files: MovieFileCandidate[];
-    selection: MovieSelection;
-  }): Promise<ImportDecision>;
-}
-
-// The selector agent's bounded tool, not an RPC clients can invoke:
-interface SelectorTools {
-  inspectRelease(input: { index: number }): Promise<
-    | { files: Array<{ path: string; size: number }>; totalSize: number }
-    | { error: string }
-  >;
-}
 ```
 
-The adapter constructs agent prompts from permitted fields. Provider download
-URLs and raw attributes are not passed through as prompt input. Agents cannot
-run arbitrary shell commands or invoke torrent mutations. Selection and import
-explanations are persisted on the acquisition.
+The worker sends listings and file observations to the registered reader.
+The engine compares the returned evidence against the requested profile and
+decides which release to try or publish. The worker retains provider download
+URLs and credentials.
 
 ## 5. Technical Evidence and Policy (Implemented)
 
@@ -466,7 +427,6 @@ interface MovieApplicationFunctions {
 interface MovieServices {
   catalog: MovieCatalog;
   search(movie: Movie, query?: string): Promise<MovieSearch>;
-  decider: MovieDecider;
   client: TorrentClient;
   library: MovieLibrary;
   fetchMetainfo(offer: ReleaseOffer): Promise<Uint8Array>;

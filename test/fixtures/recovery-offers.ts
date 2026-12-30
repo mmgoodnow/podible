@@ -33,7 +33,10 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
   const bind = (io: ReturnType<typeof bookProviders>) => () =>
     spyOn(lifecycle,"providers").mockImplementation((...args) => {
       const provider = io.provider(...args);
-      return {...provider,search:async query => available(await provider.search(query))};
+      return {...provider,search:async (...args) => {
+        const batch=await provider.search(...args);
+        return {...batch,offers:available(batch.offers)};
+      }};
     });
   switch (family) {
     case "movie": {

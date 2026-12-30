@@ -14,8 +14,9 @@ observations) from unavailable metrics. Filesystem link latency is shown as
 separate p95 points, not added to the stacks.
 
 For diagnosis, `podible_plex_publication_phase_seconds` breaks out each
-attempt's lock wait, scan request, catalog verification and TV upgrade roster
-check. These process-local histograms count unsuccessful operations too.
+attempt's lock wait, scan request and catalog verification. These process-local
+histograms count unsuccessful Plex calls too. The worker checks TV episode
+membership locally during activation, without a separate Plex roster request.
 The scan request measures Plex's acknowledgement, not its asynchronous indexing.
 Podible does not ask Plex whether intro detection or thumbnail generation has
 finished. It does wait for the exact catalog identity and file paths, which

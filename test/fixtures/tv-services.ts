@@ -208,7 +208,6 @@ export function fixtureServices(root: string, clientId?:string, entry = catalog(
       return base.services.probe(file);
     },
     timing: { stallMs: 1500, plexAttempts: 2, plexRetryMs: 1 },
-    decider() { throw Error("TV selection belongs to the engine"); },
   };
   return {
     ...base, services, inspectedHashes, packs, get sourceAdds() { return sourceAdds; }, get resumes() { return resumes; },

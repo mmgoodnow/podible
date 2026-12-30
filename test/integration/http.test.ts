@@ -159,7 +159,7 @@ describe("podible http", () => {
       expect(add).not.toHaveBeenCalled();
       expect(inspect).not.toHaveBeenCalled();
       expect(bookTorrentClient.resumes).toEqual([]);
-      const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), bookTorrentClient,
+      const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(),
         downloadNetworkAvailable: async () => true });
       for (let turn = 0; turn < 10 && !bookTorrentClient.adds.length; turn++) {
         if (!await tick()) break;

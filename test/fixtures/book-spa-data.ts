@@ -1,12 +1,17 @@
 import { Database } from "bun:sqlite";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "./stores";
+import { appRouter } from "../../src/trpc";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
+import { bookProviders, bookTorrent } from "./book-providers";
+import { rpcContext } from "./rpc";
 
-export async function createBookSpaData() {
+export async function createBookSpaData(options: { managedRecording?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-book-spa-"));
   const db = new Database(":memory:");
   initializeApplication(db);
@@ -171,6 +176,32 @@ export async function createBookSpaData() {
         },
       ],
     });
+  }
+  if (options.managedRecording) {
+    // The synthetic catalog entries above are playable but have no inspected
+    // source. Publish a separate, requested recording through the worker so
+    // the browser also exercises a real report with a live repair grant.
+    const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"));
+    const caller = appRouter.createCaller(rpcContext(repo, "book-spa-admin", { bookTorrentClient: client }));
+    const bytes = Buffer.from(await Bun.file(audioPath).arrayBuffer());
+    const title = "Piranesi Susanna Clarke English Read by Jane Reader MP3";
+    const release = bookTorrent(title, title + ".mp3", bytes);
+    using ports = bookProviders(client, () => [release]).ports();
+    const { jobId } = await caller.book.requestAudioEdition({ bookId: book.id, edition: "narrated", narrator: "Jane Reader" });
+    if (!jobId) throw Error("Missing browser edition request");
+    const tick = operationDispatcher({ db, getSettings: () => repo.settings.ensureSettings() });
+    for (let turn = 0; turn < 20 && repo.jobs.getJobStatus(jobId) !== "succeeded"; turn++) {
+      await tick();
+      const record = client.records.get(release.infoHash);
+      if (record && !record.snapshot.complete) {
+        const file = record.files[0]!.path;
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, bytes);
+        Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
+        repo.operations.signalTransfers();
+      }
+    }
+    if (repo.jobs.getJobStatus(jobId) !== "succeeded") throw Error("Browser edition was not published");
   }
   const failedBook = repo.catalog.createBook({
     title: "Unloved",

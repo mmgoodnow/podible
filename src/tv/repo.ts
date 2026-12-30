@@ -16,14 +16,12 @@ import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecyc
 import { previewVideo, latestTvAcquisition, recordVideoDecision, sharedVideoHistory, tvAttemptDemand, videoHistory } from "../db/lifecycle/video-attempts";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
-import { originColumns, videoOrigins } from "../db/lifecycle/origins";
 import { decisionEpisodes } from "./decision";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { assertVersionContentAvailable } from "../media/version-content";
 import { ReleaseHealthRepo } from "../media/release-health";
 import { backdropUrlSchema } from "../media/tmdb-artwork";
-import { TV_SEASON_PACK_PROMOTION_MAX_TARGETS, TV_SEASON_PACK_PROMOTION_PILOT } from "./season-promotion-pilot";
 import type { TorrentRecord } from "@podible/lifecycle/registration";
 import {
   tvCatalogEntrySchema, tvContentFileSchema, tvPosterUrlSchema, tvStages,
@@ -85,14 +83,6 @@ function keyRef(key: string, source: string): TvExternalRef | null {
   }
   return { provider, instance: null, id: rest, source };
 }
-
-export type TvFeedInventory = {
-  target: TvTarget;
-  optedIn: boolean;
-  demand: (RequestClaim & { episodeIds: number[] })[];
-  active: Map<number,TvActiveEpisode>;
-  retention: { desiredPresence: "present" | "evicted"; revision: number } | null;
-};
 
 export class TvRepo extends VideoRepo<"tv", TvStage> {
   constructor(db: Database, beforeWrite: () => void) {
@@ -547,47 +537,6 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
     return typedAll(this.db, sql<RequestClaim>`SELECT DISTINCT ${sql.raw(claimColumns)} FROM ${sql.raw(history.tvClaims)} r JOIN ${sql.raw(history.episodes)} m ON m.request_id=r.id
       WHERE r.target_id=${targetId} AND m.episode_id IN (SELECT value FROM json_each(${JSON.stringify(episodeIds)}))
       ORDER BY r.id`);
-  }
-
-  feedInventory(includePromotion: boolean, targetId?: number) {
-    const history = requestReads;
-    const publications = publicationSql();
-    const rows = typedAll(this.db, sql<TvTarget & RequestClaim & {
-      episode_id: number; opted_in: 0 | 1; version_id: number | null;
-      desired_presence: "present" | "evicted" | null; intent_revision: number | null;
-    }>`WITH pilot(ids) AS MATERIALIZED (
-        SELECT CASE WHEN json_valid(value_json) THEN CASE
-          WHEN json_type(value_json)='array' AND json_array_length(value_json)<=${TV_SEASON_PACK_PROMOTION_MAX_TARGETS}
-          THEN value_json ELSE '[]' END ELSE '[]' END
-        FROM app_state WHERE ${Number(includePromotion)} AND key=${TV_SEASON_PACK_PROMOTION_PILOT}
-      ), allowed(id) AS MATERIALIZED (
-        SELECT DISTINCT choice.value FROM pilot JOIN json_each(pilot.ids) choice
-        WHERE NOT EXISTS (SELECT 1 FROM json_each(pilot.ids) invalid
-          WHERE invalid.type<>'integer' OR invalid.value<1 OR invalid.value>${Number.MAX_SAFE_INTEGER})
-      )
-      SELECT t.id,t.entry_id,t.policy_json,t.revision,t.created_at,${sql.raw(claimColumns)},m.episode_id,
-        allowed.id IS NOT NULL AS opted_in,active.version_id,intent.desired_presence,intent.revision AS intent_revision
-      FROM ${sql.raw(history.tvClaims)} r JOIN ${sql.raw(history.wanted)} m ON m.request_id=r.id JOIN ${sql.raw(publications.tv)} t ON t.id=r.target_id
-      LEFT JOIN allowed ON allowed.id=t.id
-      LEFT JOIN ${sql.raw(publications.episodes)} active ON active.target_id=t.id AND active.episode_id=m.episode_id
-      LEFT JOIN retention_resources intent ON intent.namespace='tv-target' AND intent.resource_id=CAST(t.id AS TEXT)
-      ${targetId === undefined ? sql`` : sql`WHERE r.target_id=${targetId}`}
-      ORDER BY r.target_id,r.id,m.episode_id`);
-    const targets = new Map<number,TvFeedInventory>();
-    for (const { requestId,userId,source,createdAt,episode_id,opted_in,version_id,desired_presence,intent_revision,...target } of rows) {
-      let item = targets.get(target.id);
-      if (!item) {
-        const retention = desired_presence && intent_revision !== null
-          ? { desiredPresence:desired_presence, revision:intent_revision } : null;
-        item = { target, optedIn:Boolean(opted_in), demand:[], active:new Map(), retention };
-        targets.set(target.id,item);
-      }
-      if (version_id !== null) item.active.set(episode_id,{ episode_id,version_id });
-      let request = item.demand.at(-1);
-      if (!request || request.requestId !== requestId) item.demand.push(request = { requestId, userId, source, createdAt, episodeIds: [] });
-      request.episodeIds.push(episode_id);
-    }
-    return targets;
   }
 
   requestCards(userId: number, binding?: FamilyIdentity<"tv">) {

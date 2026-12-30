@@ -11,14 +11,13 @@ import { bookRow } from "./stewardship-attention-query";
 import { torrentRecords } from "../db/lifecycle/transfers";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
-import { initializeManagedContent } from "./library-view";
 import { scopedDownloadControls } from "./transfer-controls";
 import type { inspectMetainfo } from "./metainfo";
 import { adoptReservedMembers, inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot } from "../library/book-storage";
-import { registeredMember, sealObservedDownload, verifyCompletion, type SealedSource } from "./download-observation";
-import { resolveDownloadMembers, readCanonicalDownload } from "./canonical-download";
+import { sealObservedDownload, verifyCompletion, type SealedSource } from "./download-observation";
+import { readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable } from "../db/torrent-records";
 import { TorrentRecordsRepo } from "../db/torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
@@ -227,8 +226,6 @@ const refFor = (binding: BookTorrentBinding): TorrentRef => ({
   clientId: binding.client_id,
   nativeId: binding.info_hash,
 });
-const rootInitializations = new Map<string, Promise<string>>();
-
 function directoryFor(binding: BookTorrentBinding) {
   if (
     binding.backend !== "transmission" ||
@@ -239,40 +236,6 @@ function directoryFor(binding: BookTorrentBinding) {
   )
     throw new Error("Invalid persisted book torrent location");
   return path.join(binding.root_path, binding.relative_path);
-}
-
-export async function managedBookRoot(libraryRoot: string) {
-  if (!path.isAbsolute(libraryRoot))
-    throw new Error("Book library root must be absolute");
-  await fs.mkdir(libraryRoot, { recursive: true });
-  const canonical = await fs.realpath(libraryRoot);
-  for (const directory of [
-    path.join(canonical, ".podible"),
-    path.join(canonical, ".podible", "downloads"),
-  ]) {
-    await fs.mkdir(directory, { recursive: true });
-    const stat = await fs.lstat(directory);
-    if (
-      !stat.isDirectory() ||
-      stat.isSymbolicLink() ||
-      (await fs.realpath(directory)) !== directory
-    )
-      throw new Error("Unsafe managed book download root");
-    if (stat.dev !== (await fs.stat(canonical)).dev)
-      throw new Error("Book downloads must share the library filesystem");
-  }
-  const rootPath = path.join(canonical, ".podible", "downloads");
-  let initialization = rootInitializations.get(rootPath);
-  if (!initialization) {
-    initialization = initializeManagedContent(rootPath);
-    rootInitializations.set(rootPath, initialization);
-  }
-  try {
-    return { rootPath, rootToken: await initialization };
-  } finally {
-    if (rootInitializations.get(rootPath) === initialization)
-      rootInitializations.delete(rootPath);
-  }
 }
 
 async function readOwnership(file: string): Promise<unknown | null> {
@@ -340,48 +303,11 @@ export async function validateDirectory(binding: BookTorrentBinding, create = fa
   return directory;
 }
 
-export async function validateDownloadTree(
-  directory: string,
-  metadata: ReturnType<typeof inspectMetainfo>,
-  contentRoot: string,
-) {
-  const plan = await readCanonicalDownload(contentRoot,directory);
-  const resolve = resolveDownloadMembers(contentRoot,directory,plan);
-  const files = new Map(metadata.files.map(file => [file.path,file.size]));
-  const directories = new Set<string>();
-  for (const name of files.keys())
-    for (let i=name.indexOf("/"); i>=0; i=name.indexOf("/",i+1)) directories.add(name.slice(0,i));
-  const walk = async (relative: string) => {
-    for (const entry of await fs.readdir(path.join(directory, relative), {
-      withFileTypes: true,
-    })) {
-      if (!relative && entry.name === ".podible-book-torrent.json") continue;
-      const name = relative ? relative + "/" + entry.name : entry.name;
-      const absolute = path.join(directory, name);
-      if (entry.isSymbolicLink()) {
-        if (!files.has(name) || !plan) throw new Error("Unsafe managed book download file");
-        await resolve(absolute,plan.sealed ? files.get(name) : undefined);
-        continue;
-      }
-      if ((await fs.realpath(absolute)) !== absolute) throw new Error("Unsafe managed book download file");
-      if (entry.isDirectory() && directories.has(name)) await walk(name);
-      else if (!entry.isFile() || !files.has(name))
-        throw new Error("Unexpected file in managed book download directory");
-    }
-  };
-  await walk("");
-}
-
 function clientFor(binding: BookTorrentBinding, override?: TorrentClient) {
   const client = override ?? managedBookTransmission(binding.root_path);
   if (client.id !== binding.client_id)
     throw new Error("Book torrent belongs to another client instance");
   return client;
-}
-
-function bookLayout(binding:BookTorrentBinding) {
-  return {rootId:binding.root_id,downloadRoot:binding.root_path,owner:"Podible Books",
-    contentRoot:bookContentRoot(path.resolve(binding.root_path,"../.."))};
 }
 
 function downloadBinding(repo: BindingLookup, hash:string, releaseId?:number) {
@@ -425,24 +351,6 @@ function observationClient(binding:BookTorrentBinding,client:TorrentClient,activ
       return locationFor(binding);
     }}),
   };
-}
-
-export function bookMember(repo: MemberCheck, binding:BookTorrentBinding, active:()=>void,
-  record:(row:TorrentSnapshot)=>void, override?:TorrentClient) {
-  const client = observationClient(binding,clientFor(binding,override),active);
-  return registeredMember({
-    client,ref:refFor(binding),location:locationFor(binding),
-    storage:bookLayout(binding),directory:() => validateDirectory(binding),
-    assertActive() {
-      active();
-      repo.releaseHealth.assertEligible("",binding.info_hash);
-      const current = repo.bookTorrents.get(binding.info_hash);
-      if (!current || current.registrationId !== binding.registrationId || current.root_token !== binding.root_token ||
-          current.root_path !== binding.root_path || current.client_id !== binding.client_id ||
-          current.relative_path !== binding.relative_path) throw Error("Book transfer moved before resume");
-    },
-    record,
-  });
 }
 
 export function bookDownloadClient(

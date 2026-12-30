@@ -120,10 +120,6 @@ export function createFixtureMovieServices(root: string, clientId = "fixture-cli
       stats.searches++;
       return { offers: [...offers], warnings: [] };
     },
-    decider: {
-      async select() { throw Error("Movie selection belongs to the engine"); },
-      async inspect() { throw Error("Movie inspection belongs to the engine"); },
-    },
     client: {
       id: clientId,
       capabilities: {

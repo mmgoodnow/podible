@@ -14,9 +14,8 @@ import type { Movie, CatalogMovie } from "../src/movies/types";
 import type { MovieRequestView } from "../src/movies/contracts";
 import type { VideoQualityPolicy, VideoFacts } from "@podible/video/quality";
 import type { MovieCatalog } from "../src/movies/catalog";
-import type { MovieServices as RuntimeMovieServices } from "../src/movies/operations";
+import type { MovieServices } from "../src/movies/operations";
 import type { ReleaseOffer, fetchReleaseMetainfo } from "../src/media/offers";
-import type { MovieDecider, MovieServices, MovieSelection, MovieFileCandidate } from "../src/movies/operations";
 import type { MovieRepo } from "../src/movies/repo";
 import type { publishVideo, activateVideo } from "../src/runtime/persistence/engine-video-output";
 import type { MovieLibrary, movieViewEntries, reconcileMovieView } from "../src/movies/publication";
@@ -36,8 +35,8 @@ import type { createOperationRuntime } from "../src/worker/operation-runtime";
 // These are the actual implementation types, not copied approximations.
 export type {
   Movie, CatalogMovie, MovieRequestView, VideoQualityPolicy, VideoFacts,
-  QualityEvaluation, MovieCatalog, MovieDecider, MovieServices, MovieSelection,
-  MovieFileCandidate, ReleaseOffer, MovieRepo, MovieLibrary, TorrentClient,
+  QualityEvaluation, MovieCatalog, MovieServices,
+  ReleaseOffer, MovieRepo, MovieLibrary, TorrentClient,
 };
 export type { VideoProbe } from "@podible/video/facts";
 export type { TorrentRef, DownloadLocation, TorrentSnapshot } from "../src/media/torrent-client";
@@ -84,8 +83,7 @@ export interface AdminSettingsRpc {
 // PRIVATE: server-to-server/code boundaries. No generic torrent RPC proxy.
 export interface PrivateMovieApi {
   catalog: MovieCatalog;
-  indexers: Pick<RuntimeMovieServices, "search">;
-  decisions: MovieDecider;
+  indexers: Pick<MovieServices, "search">;
   torrents: TorrentClient;
   plex: MovieLibrary;
   services: MovieServices;
@@ -121,5 +119,3 @@ export interface PrivateMovieApi {
 // IMPLEMENTED: private Docker-managed daemon. Supervisor is scripts/container.ts.
 export type { TransmissionAdapter, TransmissionRpc } from "../src/media/transmission-client";
 export type { prepareTransmission, readTransmissionIdentity, managedTransmission } from "../src/media/managed-transmission";
-
-// Future: Seerr request attribution and same-candidate release-selection comparison.

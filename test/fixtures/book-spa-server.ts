@@ -5,7 +5,7 @@ import { createBookSpaData } from "./book-spa-data";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
 
-const data = await createBookSpaData();
+const data = await createBookSpaData({ managedRecording: true });
 const torrent = bookTorrentMetainfo("Piranesi.mp3");
 const torznab = startMockTorznab({
   results: [
@@ -109,7 +109,7 @@ if (requestedImport) {
   assert.ok(Number.isSafeInteger(jobId) && jobId > 0);
   const { repo } = data;
   const job = repo.jobs.getJob(jobId);
-  assert.ok(job?.type === "import" && job.book_id === data.book.id && job.status === "queued");
+  assert.ok(job?.type === "local_files" && job.book_id === data.book.id && job.status === "queued");
   assert.ok(job.release_id && repo.bookReleases.get(job.release_id)?.provider === "manual");
   const execution = repo.jobs.getJobExecution(jobId);
   assert.ok(execution);
@@ -122,7 +122,7 @@ if (requestedImport) {
   ).all(execution.run_id, deferred);
   try {
     for (const row of siblings) db.run("UPDATE operations SET due_ms=? WHERE id=?", [deferred, row.id]);
-    await tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), bookTorrentClient }, jobId);
+    await tickJob({ db: repo.db, getSettings: () => repo.settings.ensureSettings() }, jobId);
   } finally {
     for (const row of siblings)
       db.run("UPDATE operations SET due_ms=? WHERE id=? AND due_ms=?", [row.due_ms, row.id, deferred]);

@@ -433,11 +433,6 @@ async function verify() {
   const active = page.getByRole("region", { name: "Active work", exact: true });
   const waiting = page.getByRole("region", { name: "Waiting work", exact: true });
   const attention = page.getByRole("region", { name: "Needs attention", exact: true });
-  const retryCopies = attention.getByRole("button", { name: "Retry cross-seeding" });
-  const requested = page.waitForResponse(response => response.url().includes("adminWeb.retryCopyDispatch") && response.request().method() === "POST");
-  await retryCopies.click();
-  assert.equal((await requested).status(), 200);
-  await retryCopies.waitFor({ state: "detached" });
   const mapping = attention.getByRole("article", { name: "Tom and Jerry", exact: true });
   await mapping.getByText("Episode mapping needed", { exact: true }).waitFor();
   assert.ok((await mapping.innerText()).includes("1940, 1950, 1960"));
@@ -507,7 +502,7 @@ async function verify() {
   assert.ok(!JSON.stringify(baselineOps).includes("admin-fixture-provider-secret"));
   assert.ok(!(await page.locator("body").innerText()).includes("provider.invalid"));
   const diagnostics = await rpc("adminWeb.ops", { includeJobs: true });
-  const failedImport = diagnostics.result.diagnostics.recentJobs.find((job: { type: string; status: string }) => job.type === "import" && job.status === "failed");
+  const failedImport = diagnostics.result.diagnostics.recentJobs.find((job: { type: string; status: string }) => job.type === "local_files" && job.status === "failed");
   assert.ok(failedImport);
   expectedRetryRejection = true;
   await page.route("**/api/trpc/jobs.retry*", async route => {

@@ -5,21 +5,6 @@ export type PublicationBinding = {itemId:string; identity:string};
 
 export type VerificationWindow = { interval: number; deadline: number; scanAt: number };
 
-// Wakes advance the next read, never the deadline or the next permitted scan.
-export function verificationWindow(now: number, attempts = 120, retryMs = 5000): VerificationWindow {
-  const interval = Math.max(1, retryMs);
-  return { interval, deadline: now + Math.max(0, attempts - 1) * interval, scanAt: 0 };
-}
-
-export function verificationCheck(window: VerificationWindow, now: number) {
-  const scan = now >= window.scanAt;
-  return {
-    scan, final: now >= window.deadline,
-    afterScan: scan ? { ...window, scanAt: now + 30_000 } : window,
-    nextRead: (after: number) => Math.min(after + window.interval, window.deadline),
-  };
-}
-
 // A staged version may cover less than the request, but never more. Only
 // splittable batches may reserve a successor for still-unfulfilled members.
 export type PublicationBatch = {
@@ -62,17 +47,6 @@ function settle(batch: PublicationBatch, verified: readonly string[]) {
   const remaining = [...reserved].filter(id => missing.has(id));
   batch.finish?.();
   if (batch.partial && remaining.length) batch.partial.enqueue(remaining);
-}
-
-// When the operation outlived a previously committed projection, use the
-// actual active members under the lock. A withdrawal is never a proof.
-export function reconcileBatch(batch: PublicationBatch, result:
-  { selected: readonly string[] } | { withdrawn: true }) {
-  const verified = "selected" in result ? result.selected : [];
-  if ("selected" in result && !verified.length) throw new Error("Missing selected publication");
-  if ("selected" in result && batch.inventory) assertPublicationInventory(batch.inventory);
-  assertScope(batch, verified);
-  settle(batch, verified);
 }
 
 export function exactCoverage<T>(expected: readonly T[], actual: readonly T[]) {
@@ -367,47 +341,6 @@ export async function activateVerified<T, Result = T, E=void>(input: Publication
   return result;
 }
 
-// Local files are already in place. Verify exactly the selection that
-// supplied the bindings, then re-read only to compare under the write lock.
-type SelectionStatus = "active"|"retained";
-export async function activateSelection<E,P,V,D>(input: {
-  read(): { bindings: readonly PublicationBinding[]; publisher:P|null; evidence:E; destination?:D } | undefined;
-  ledger:{
-    stageSelection(version:V,publisher:P,items:readonly string[]):void;
-    settleSelection(version:V,verified:readonly string[],incumbent:number|null,
-      quality:"initial"|"replacement"|"denied",destination?:D):boolean;
-  };
-  version:V; incumbent:number|null; initial:boolean;
-  assertActive?(): void;
-  verify(evidence:E): Promise<string|null>;
-  transaction(commit: () => SelectionStatus): SelectionStatus;
-  rejection?(evidence:E):string|null;
-  record(status:SelectionStatus,reason:string|null,evidence:E):void;
-  changed:string;
-}) {
-  input.assertActive?.();
-  const selected = input.read();
-  if (!selected?.bindings.length) return;
-  const {publisher,evidence,bindings,destination} = selected;
-  if (publisher) input.ledger.stageSelection(input.version,publisher,bindings.map(b=>b.itemId));
-  let failure:string|null = null;
-  function settle(verified:readonly string[], reason:string|null):SelectionStatus {
-    const quality = reason || !publisher ? "denied" : input.initial ? "initial" : "replacement";
-    const accepted = input.ledger.settleSelection(input.version,verified,input.incumbent,quality,destination);
-    const status = accepted ? "active" : "retained";
-    input.record(status,accepted ? null : reason ?? input.changed,evidence);
-    return status;
-  }
-  return activateVerified<SelectionStatus>({
-    transaction:input.transaction, initial:bindings, assertActive:input.assertActive,
-    bindings: () => input.read()?.bindings ?? [],
-    verify:async () => (failure = await input.verify(evidence)) === null,
-    changed:()=>settle([],input.changed),
-    unverified:()=>settle([],failure ?? input.changed),
-    promote:verified=>settle(verified,input.rejection?.(evidence) ?? null),
-  });
-}
-
 type PublishedFile = { id: string | number; path: string; size: number };
 type SelectedMember = PublicationBinding & { files: readonly PublishedFile[] };
 
@@ -426,31 +359,4 @@ export function publicationFiles(members: readonly SelectedMember[]) {
     return {itemId, identity:JSON.stringify([identity,parts])};
   });
   return { bindings, files:[...files.values()] };
-}
-
-// An operation may restart after committing but before updating the local
-// view. This path has no publisher, selection or acquisition capability.
-// Pin the selection across the physical check just as for a fresh activation.
-export async function recoverCommitted<T>(input: {
-  read(): readonly SelectedMember[];
-  assertActive(): void;
-  verify(files: readonly PublishedFile[]): Promise<boolean>;
-  transaction(commit: () => T): T;
-  acknowledge(): T;
-  reconcile(receipt: T): Promise<void>;
-  changed: string;
-  unavailable: string;
-}) {
-  input.assertActive();
-  const {bindings,files} = publicationFiles(input.read());
-  if (!bindings.length) return null;
-  await activateVerified({
-    initial:bindings, bindings:()=>publicationFiles(input.read()).bindings,
-    assertActive: input.assertActive, transaction: input.transaction,
-    verify: () => input.verify(files),
-    changed() { throw new Error(input.changed); },
-    unverified() { throw new Error(input.unavailable); },
-    promote: input.acknowledge, handoff:input.reconcile,
-  });
-  return files;
 }

@@ -4,7 +4,6 @@
   "type": "module",
   "exports": {
     "./facts": "./facts.ts",
-    "./import": "./import.ts",
     "./containers": "./containers.ts",
     "./quality": "./quality.ts"
   },

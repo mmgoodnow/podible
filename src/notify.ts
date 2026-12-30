@@ -14,29 +14,6 @@ function trimTo(value: string, max: number): string {
   return `${normalized.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
-export function canSendPushover(settings: AppSettings): boolean {
-  const pushover = settings.notifications.pushover;
-  return pushover.enabled && pushover.apiToken.trim().length > 0 && pushover.userKey.trim().length > 0;
-}
-
-export async function sendPushoverNotification(
-  settings: AppSettings,
-  request: NotificationRequest
-): Promise<{ delivered: boolean; reason?: string }> {
-  if (!canSendPushover(settings)) {
-    return { delivered: false, reason: "pushover_disabled" };
-  }
-  if (settings.notifications.delivery !== "live") {
-    return { delivered: false, reason: "dry_run" };
-  }
-
-  const response = await postPushoverMessage(settings.notifications.pushover, request);
-  if (!response.ok) {
-    throw new Error(`Pushover returned ${response.status}`);
-  }
-  return { delivered: true };
-}
-
 export async function postPushoverMessage(
   pushover: AppSettings["notifications"]["pushover"],
   request: NotificationRequest,

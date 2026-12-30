@@ -1,4 +1,3 @@
-import { libraryFormats } from "@podible/application/formats";
 import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { recordAcquisitionDecision, recordAgentUsage } from "../agent-usage";
@@ -28,18 +27,9 @@ const evidenceSchema = z.object({
 });
 
 export type BookDecisionEvidence = z.input<typeof evidenceSchema>;
-const acquisitionEvidenceSchema = z.object({
-  target: z.object({ title: displayText, media: z.enum(libraryFormats), author: displayText.optional(),
-    year: z.number().int().min(1800).max(2200).optional(), episode: displayText.optional() }),
-  candidates: z.array(z.object({ title: displayText, preferred: z.boolean().optional() })).max(DECISION_MAX_CANDIDATES),
-});
 const instructions = {
   book_release: "Choose one complete release of the exact book, author and media. Abstain for collections, adaptations, separate parts or unclear requirements.",
   book_import: "Choose the complete file of the exact book, author and media. Abstain for samples, partial books, collections or unclear identity.",
-  movie_release: "Choose the exact film and year; if a candidate is marked preferred, choose it or abstain. Abstain for a different cut, remake, sequel or unclear identity.",
-  movie_import: "Choose the complete feature for the exact film and year. Abstain for trailers, samples, extras, partial films or uncertainty.",
-  tv_release: "Choose one complete episode of the exact show and aired coordinate. If a candidate is marked preferred, choose it or abstain. Abstain for packs, alternate numbering or uncertainty.",
-  tv_import: "Choose the complete playable file of the exact show and episode. Abstain for extras, combined episodes or uncertain coverage.",
 } as const;
 type AcquisitionQuestion = keyof typeof instructions;
 
@@ -99,7 +89,7 @@ export function decideBookRelease(evidence: BookDecisionEvidence, options: Decis
   return decide("book_release", evidenceSchema.safeParse(evidence), options);
 }
 
-async function decide(question: AcquisitionQuestion, parsed: z.ZodSafeParseResult<z.output<typeof acquisitionEvidenceSchema>>,
+async function decide(question: AcquisitionQuestion, parsed: z.ZodSafeParseResult<z.output<typeof evidenceSchema>>,
   options: DecisionOptions): Promise<AcquisitionDecision> {
   if (!parsed.success) return { kind: "error", reason: "invalid_input" };
   const { target, candidates } = parsed.data;
@@ -124,20 +114,19 @@ async function decide(question: AcquisitionQuestion, parsed: z.ZodSafeParseResul
 }
 
 export async function tryAcquisitionDecision(
-  settings: AppSettings, question: AcquisitionQuestion, evidence: z.input<typeof acquisitionEvidenceSchema>,
-  transport: DecisionsTransport | undefined, options: Partial<Pick<DecisionOptions, "minConfidence" | "minMargin">> & { preferredIndex?: number } = {},
+  settings: AppSettings, question: AcquisitionQuestion, evidence: BookDecisionEvidence,
+  transport: DecisionsTransport | undefined, options: Partial<Pick<DecisionOptions, "minConfidence" | "minMargin">> = {},
 ): Promise<AcquisitionDecision | null> {
   if (!transport || !settings.agents.apiKey.trim()) return null;
-  const { minConfidence = 0.95, minMargin = 0.5, preferredIndex } = options;
+  const { minConfidence = 0.95, minMargin = 0.5 } = options;
   const started = performance.now();
-  const result = await decide(question, acquisitionEvidenceSchema.safeParse(evidence), {
+  const result = await decide(question, evidenceSchema.safeParse(evidence), {
     apiKey: settings.agents.apiKey, fetch: transport, timeoutMs: Math.min(5000, settings.agents.timeoutMs), minConfidence, minMargin,
   });
-  const workflow = question === "book_release" ? "book-selection" : question === "book_import" ? "book-import" : question.startsWith("tv_") ? "tv" : "movie";
+  const workflow = question === "book_release" ? "book-selection" : "book-import";
   if (result.kind !== "error" || !["invalid_input", "invalid_configuration"].includes(result.reason)) {
     recordAgentUsage(workflow, "decisions", DECISIONS_MODEL, performance.now() - started, result.usage);
   }
-  const wrongTier = result.kind === "selected" && preferredIndex !== undefined && result.candidateIndex !== preferredIndex;
-  recordAcquisitionDecision(question, result.kind === "selected" && !wrongTier ? "accepted" : "escalated");
-  return wrongTier ? null : result;
+  recordAcquisitionDecision(question, result.kind === "selected" ? "accepted" : "escalated");
+  return result;
 }

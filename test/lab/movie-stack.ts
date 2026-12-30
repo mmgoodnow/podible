@@ -312,6 +312,7 @@ try {
     await context.request.get(new URL("/__fixture/report", proxy.url).href)
   ).json();
   if (
+    (live && (!report.liveMovieAgent || !report.selectedUpgrade)) ||
     report.upstreamSearches < 1 ||
     report.peerRequests[1] < 1 ||
     report.peerRequests[2] < 1 ||

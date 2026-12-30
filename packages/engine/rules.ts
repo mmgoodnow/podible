@@ -1,49 +1,7 @@
 import { itemKey, type LibraryItemRef } from "./item";
 import { exactCoverage } from "./activation";
-import { desiredAvailability, type ItemDemand } from "./demand";
 
 export { itemKey };
-
-type Fulfillment = {
-  available: boolean;
-  allowReplacement: () => boolean;
-};
-
-// Presence alone is not demand. A saved version may still be available to
-// seed even when no acquisition is allowed. Re-evaluate at dispatch.
-export function admitItem(demand: ItemDemand, fulfillment: Fulfillment) {
-  if (desiredAvailability(demand) !== "present") return null;
-  const { item } = demand;
-  if (!fulfillment.available) return { item, purpose: "initial" as const };
-  return fulfillment.allowReplacement() ? { item, purpose: "replacement" as const } : null;
-}
-
-export function acceptCandidate(phase: "release" | "imported", evidence: {
-  eligibility: "eligible" | "ineligible" | "needs-verification";
-  blocked?: boolean;
-  improvesOrRepairs(): boolean;
-}) {
-  if (evidence.blocked || evidence.eligibility === "ineligible") return false;
-  if (evidence.eligibility === "needs-verification") return phase === "release";
-  return evidence.eligibility === "eligible" && evidence.improvesOrRepairs();
-}
-
-export type CandidateEvidence = {
-  eligibility: "eligible" | "ineligible" | "needs-verification";
-  improvement: "better" | "equal" | "worse" | "unknown";
-};
-
-// Ranking orders options; it is not permission to replace an incumbent.
-// Uncertain compatibility can justify inspection, but not a known downgrade.
-export function candidateRejection(phase: "release" | "imported", replacing: boolean, facts: CandidateEvidence) {
-  if (facts.eligibility === "ineligible") return "unsupported";
-  if (replacing && (facts.improvement === "equal" || facts.improvement === "worse")) return "not-improved";
-  if (acceptCandidate(phase, {
-    eligibility: facts.eligibility,
-    improvesOrRepairs: () => !replacing || facts.improvement === "better",
-  })) return null;
-  return facts.eligibility === "eligible" ? "not-improved" : "invalid-files";
-}
 
 // Optional matches cannot invalidate a primary selection. An index assigned
 // to multiple parts is ambiguous for every part, not just the later one.
@@ -61,18 +19,6 @@ export function resolveMatchingCopies<T>(offers: readonly T[], parts: readonly n
   }
   for (const [index, part] of owners) if (part >= 0) groups[part]!.push(offers[index]!);
   return groups;
-}
-
-// Resolve decisions against the server's list, including any follow-up
-// searches. Never accept a URL or an invented index from a reviewer.
-export function resolveReleaseIndexes<T>(offers: readonly T[], indexes: readonly number[], claimed = new Set<number>()) {
-  return indexes.map(index => {
-    if (!Number.isSafeInteger(index) || index < 0 || index >= offers.length || !offers[index])
-      throw new Error("Release selection references an unknown index");
-    if (claimed.has(index)) throw new Error("Release selection indexes must be unique");
-    claimed.add(index);
-    return offers[index]!;
-  });
 }
 
 type Item = LibraryItemRef | string;

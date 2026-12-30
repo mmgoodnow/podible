@@ -107,8 +107,7 @@ async function start(f:Host,family:Family) {
 test("a lost start reply can admit another reader without adding or starting the torrent twice",async()=>{
   await using f = await fixture();
   using work = await start(f,"book");
-  if (!("bookTorrentClient" in work.services)) throw Error("Missing book client");
-  const client = work.services.bookTorrentClient;
+  const client = journeyClient(work.services);
   const add = client.ensureAdded.bind(client);
   const resume = client.resume.bind(client);
   let adds = 0, starts = 0;

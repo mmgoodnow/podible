@@ -17,6 +17,12 @@ export type ReleaseSearch = {
   deferred?: { provider: string; retryAt: string }[];
 };
 
+export function deferredProviders(failures: readonly IndexerFailure[]) {
+  return failures.flatMap(f => f.retryAt === null ? [] : [{
+    provider: f.provider, retryAt: new Date(f.retryAt).toISOString(),
+  }]);
+}
+
 export function videoSearchResult(
   batch: { results: SearchResult<"movie" | "tv">[]; failures: IndexerFailure[] },
   sourceCount: number,
@@ -33,9 +39,7 @@ export function videoSearchResult(
     const offer = releaseOfferFromResult(result);
     return [offer.key, offer] as const;
   })).values()];
-  const deferred = batch.failures.flatMap(f => f.retryAt === null ? [] : [{
-    provider: f.provider, retryAt: new Date(f.retryAt).toISOString(),
-  }]);
+  const deferred = deferredProviders(batch.failures);
   return {
     offers,
     warnings: batch.failures.map(f => f.message),

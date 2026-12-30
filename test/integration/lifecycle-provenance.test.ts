@@ -1,5 +1,4 @@
 import { fileOrigins } from "../../src/db/lifecycle/origins";
-import { forReusableTvSources } from "../fixtures/inputs";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync } from "node:fs";
 import { mkdtempDisposable } from "node:fs/promises";
@@ -14,7 +13,6 @@ import { enqueueReuse } from "../../src/runtime/persistence/engine-reuse";
 import { seedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { readTvRetentionInventory } from "../../src/media/tv-retention-query";
 import { testStores } from "../fixtures/stores";
-import { reusableTvSources } from "../../src/tv/source-reuse";
 import { finishFixtureVideo } from "../fixtures/pressure";
 import { storedTvAttempt } from "../fixtures/jobs";
 
@@ -102,8 +100,7 @@ test("a second TV offer for the same registration retains its own source and los
   expect(db.query("SELECT * FROM lifecycle_origin_holds").all()).toEqual([]);
   expect(f.repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key)))
     .toEqual([["second"], ["first"]]);
-  const reuse = await reusableTvSources(forReusableTvSources(f.repo), f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
-  expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
+  expect(fileOrigins(db,[f.files[1]!.id])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   f.repo.contentLoss.invalidate(f.key, 2, [f.files[1]!.id], crypto.randomUUID());
   expect(fileOrigins(db,[f.files[1]!.id])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   expect(db.query("SELECT transfer_id,release_id FROM lifecycle_version_origins WHERE version_id=?").values("tv:" + second.versionId))
@@ -152,8 +149,7 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
   const inventory = readTvRetentionInventory(db, { targetId: f.targetId, scheme: "tvdb:aired", seasonNumber: 1 });
   expect(inventory.files.find(file => file.id === late)?.references).toBe("shared");
   expect(repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key))).toEqual([["second"],["first"]]);
-  const reuse = await reusableTvSources(forReusableTvSources(repo), f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
-  expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
+  expect(fileOrigins(db,[late])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   repo.contentLoss.invalidate(f.key, 2, [late], crypto.randomUUID());
   expect(fileOrigins(db,[late])).toMatchObject([{ offer_key: "second", native_id: f.ref.nativeId }]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);

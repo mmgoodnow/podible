@@ -1,6 +1,6 @@
 /** Real isolated Transmission initial writes through canonical symlinks, including restart. */
 import assert from "node:assert/strict";
-import { promises as fs } from "node:fs";
+import { promises as fs, constants } from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import bencode from "bencode";
@@ -10,7 +10,6 @@ import { initializeManagedContent } from "../../src/media/library-view";
 import { prepareCanonicalDownload, readCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile, type CanonicalDownload } from "../../src/media/canonical-download";
 import { readSeedOnlyIntent, seedOnlyIntentDirectory } from "../../src/media/seed-only-state";
 import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
-import { verifiedLocalBytes } from "@podible/engine/observation";
 import { executionDiagnostics, withExecutionEffects } from "../../src/runtime/execution-effects";
 
 assert.equal(process.platform, "linux", "Run in the disposable Linux Transmission lab image");
@@ -287,15 +286,26 @@ try {
   assert.notEqual(String((await fs.stat(path.join(seasonRoot, seasonPath), { bigint: true })).ino), source.identity.inode);
   const seasonRef = await client.ensureAdded({ metainfo: seasonMeta, location: { rootId: "movies", relativePath: "season" } });
   if ((await client.inspect(seasonRef)).state === "inactive") await client.recheck(seasonRef);
-  const checking = await client.inspect(seasonRef);
-  assert.ok(checking.state === "checking" || verifiedLocalBytes(checking, seasonPayload.length, Math.ceil(seasonPayload.length/2)) > 0);
+  // Writable prefill is only safe on CoW storage. Probe the actual volume
+  // separately so an accidental copy or silent loss of reuse fails the lab.
+  const probe=path.join(canonicalRoot,"clone-probe");
+  const supportsClone=await fs.copyFile(source.path,probe,constants.COPYFILE_EXCL|constants.COPYFILE_FICLONE_FORCE)
+    .then(async()=>{ await fs.unlink(probe); return true; },error=>{
+      if (!["ENOTSUP","EOPNOTSUPP","ENOSYS","EINVAL","EXDEV"].includes(error.code)) throw error;
+      return false;
+    });
+  const expected=supportsClone ? Math.floor(reusable.bytes.length / pieceLength) * pieceLength : 0;
   await until(async () => {
     const seen = await client.inspect(seasonRef);
-    return verifiedLocalBytes(seen, seasonPayload.length, Math.ceil(seasonPayload.length/2)) > 0;
+    assert.notEqual(seen.errorKind,"storage","Preflight encountered a storage error");
+    assert.equal(seen.downloadedEver, 0, "Preflight must stay offline");
+    return seen.state === "inactive" && !seen.seedOnly && !seen.integrityError &&
+      (!seen.errorKind || seen.errorKind === "tracker") && seen.sizeBytes === seasonPayload.length &&
+      seen.uncheckedBytes === 0 && seen.verifiedBytes === expected;
   }, "paused season pack reuse verification");
   const prefilled = await snapshot(seasonRef.nativeId);
   assert.equal(prefilled.downloadedEver, 0, "No network transfer is permitted during preflight");
-  assert.equal(prefilled.haveValid, Math.floor(reusable.bytes.length / pieceLength) * pieceLength);
+  assert.equal(prefilled.haveValid, expected);
   await client.resume(seasonRef);
   await until(async () => (await client.inspect(seasonRef)).complete, "download only missing season pieces");
   const seasonComplete = await snapshot(seasonRef.nativeId);
@@ -309,7 +319,7 @@ try {
     finalHaveValid: complete.haveValid, downloadedEver: complete.downloadedEver, requests, servedBytes,
     canonicalInodesPreserved: true, symlinkInodesPreserved: true, noPartialOrDuplicatePayloads: true,
     applicationManifestReplay: true, startupGuardPreservedSealedState: true, finalized, sealTimings,
-    seasonPack: { bytes: seasonPayload.length, verifiedBeforeStart: prefilled.haveValid, downloadedEver: seasonComplete.downloadedEver },
+    seasonPack: { supportsClone, bytes: seasonPayload.length, verifiedBeforeStart: prefilled.haveValid, downloadedEver: seasonComplete.downloadedEver },
     singleFile: { name: singleFile.name, bytes: singleFile.bytes.length, initiallyEmpty: true,
       canonicalInodePreserved: true, symlinkInodePreserved: true, sealedRestart: true,
       noPartialOrDuplicatePayloads: true, sha256: sha256(singleFile.bytes) },

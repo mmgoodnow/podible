@@ -65,13 +65,3 @@ export function accepts(profile: Profile, previous: Terms | null, candidate: Ter
   const change = compare(profile, previous, candidate);
   return change === "better" || (repair && change === "equal");
 }
-
-// Provider-assisted ranking can defer a tie or an ungraded row for more
-// evidence. All comparisons use the same absolute rank as ordinary intake.
-export function unambiguousOrder(profile: Profile, rows: readonly Terms[]) {
-  const ordered = rows.map((terms, index) => ({ index, ...rate(profile, terms) }));
-  if (ordered.some(row => !row.matched || eligibility(profile, rows[row.index]!) !== "eligible")) return [];
-  ordered.sort((a, b) => b.rank - a.rank);
-  if (ordered.length > 1 && ordered[0]!.rank === ordered[1]!.rank) return [];
-  return ordered.map(row => row.index);
-}

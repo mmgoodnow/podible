@@ -1,17 +1,6 @@
 import { expect, test } from "bun:test";
-import { validateTvImportPlan } from "@podible/tv/import";
 import type { Defect } from "@podible/engine/values/engine";
 import { drive, initial, isPublish, type Offer } from "../fixtures/lifecycle-driver";
-
-const probe = { streams: [
-  { codec_type: "video", codec_name: "h264", width: 1280, height: 720 },
-  { codec_type: "audio", tags: { language: "eng" } },
-] };
-const facts = { identityVerified: true, source: "web" as const, cut: null, proper: false };
-const files = [3, 8].map(index => ({ index, name: index + ".mkv", sizeBytes: 100, probe }));
-const plan = { reason: "verified", files: files.map(({ index }) => ({
-  fileIndex: index, episodeIds: [index], facts, reason: "matched",
-})) };
 
 test("a confirmed defect permits equal quality, never a blocked or unverified source", () => {
   const state = initial();
@@ -34,15 +23,4 @@ test("a confirmed defect permits equal quality, never a blocked or unverified so
   expect(arrived.adds).toEqual(["repair"]);
   const recovered = drive(arrived.s, [alternate], "check-transfer");
   expect(recovered.actions.filter(isPublish).map(a => a.bindings[0].file)).toEqual(["repair"]);
-});
-
-test("a TV reading can be partial but cannot invent episodes or assign a file twice", () => {
-  const episodes = files.map(({ index }) => ({ id: index, airDate: null, numbering: [] }));
-  const validate = (rows: typeof plan.files) => validateTvImportPlan({ ...plan, files: rows }, files, episodes, { year: null, episodes });
-  expect(validate(plan.files)).toEqual(plan);
-  expect(validate(plan.files.slice(1)).files).toEqual(plan.files.slice(1));
-  const first = plan.files[0]!;
-  expect(validate([{ ...first, episodeIds: [3, 8] }]).files[0]!.episodeIds).toEqual([3, 8]);
-  expect(() => validate([{ ...first, episodeIds: [3, 11] }])).toThrow("episode");
-  expect(() => validate([first, first])).toThrow("duplicate file");
 });

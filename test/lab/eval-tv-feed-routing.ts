@@ -1,5 +1,4 @@
 import { forStateRead, forStateTransaction } from "../fixtures/inputs";
-import { eligibleFeedSeason, tvSeasonPackHint } from "@podible/tv/episodes";
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, estimateAgentUsageUsd, withAgentUsageAccounting } from "../../src/agent-usage";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
@@ -142,3 +141,14 @@ async function main() {
 }
 
 if (import.meta.main) await main();
+
+function eligibleFeedSeason(seasons: readonly number[] | undefined, hint: number | null) {
+  return !seasons || seasons.includes(hint ?? 0);
+}
+
+/** A feed-title hint limits speculative intake; it never proves pack coverage. */
+function tvSeasonPackHint(title: string): number | null {
+  const seasons = [...title.matchAll(/(?:^|[^\p{L}\p{N}])(?:s|season[ ._-]+)(\d{1,3})(?![\p{L}\p{N}])/giu)];
+  if (seasons.length !== 1 || /(?:^|[^\p{L}\p{N}])(?:e|ep|episode)[ ._-]*\d+/iu.test(title)) return null;
+  return Number(seasons[0]![1]) || null;
+}

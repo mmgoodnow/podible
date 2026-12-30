@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import { z } from "zod";
 import type { StewardshipConnection } from "./torrent-stewardship";
 import { verifyStewardshipDirectory, stewardshipBinding } from "./torrent-stewardship";
+import { managedReleaseDirectory } from "./stewardship-binding";
 import { captureReuseRoot } from "./reuse-layout";
 import { managedRoots, rootIds } from "./managed-roots";
 import { storagePaths } from "./managed-storage";
@@ -99,15 +100,17 @@ async function ownedDirectory(repo: Pick<TransferSamples, "readSettings" | "book
   if (path.isAbsolute(location.relativePath) || /[\\\x00-\x1f]/.test(location.relativePath) ||
     location.relativePath.split("/").some(part => !part || part === "." || part === "..")) throw new Error("Torrent location mismatch");
   const tag = managedRoots[location.rootId].label;
-  if (record.ownership_tag !== tag || !actual.labels.includes(tag)) throw new Error("Torrent ownership mismatch");
+  const release = managedReleaseDirectory(record, location.rootId, clientId);
+  if ((!release && record.ownership_tag !== tag) || !actual.labels.includes(tag)) throw new Error("Torrent ownership mismatch");
   const settings = repo.readSettings();
   if (!settings) throw new Error("Missing settings");
   const { downloadRoot: managed } = await storagePaths(settings, location.rootId);
   const expected = path.join(managed, location.relativePath);
   if (actual.downloadDir !== expected) throw new Error("Torrent layout mismatch");
   await directory(managed); const device = await directory(expected);
+  if (release) return device;
   if (record.book_id !== null) {
-    const binding = stewardshipBinding(repo, "books", { ...record, info_hash: record.native_id, backend: "transmission",
+    const binding = stewardshipBinding(repo, "books", { ...record, info_hash: record.native_id,
       root_id: location.rootId, relative_path: location.relativePath }, clientId);
     if (!binding) throw new Error("Book binding mismatch");
     await verifyStewardshipDirectory(repo, binding);

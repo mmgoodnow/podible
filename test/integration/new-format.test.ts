@@ -1,6 +1,5 @@
 import { MINIMUM_SEED_SECONDS, seedObligation, unusedRegistration } from "@podible/engine/retirement";
 import { expect, test } from "bun:test";
-import { admitItem } from "@podible/engine/rules";
 import { requesterCount, type Claim } from "@podible/engine/demand";
 import { relievePressure, type PressureSource } from "@podible/engine/retention";
 
@@ -40,7 +39,6 @@ test("one turn only removes from the most constrained eligible device and never 
 });
 
 test("a new removal capability competes on the same volume and must recheck it before commit", async () => {
-  const tracks = [11, 12].map(id => ({ media: "music", id }));
   const claims: Claim[] = [{ source: "direct", requestId: 7, userId: 8, createdAt: "2020-01-01" }];
   const removed: string[] = [];
   let availableBytes = 0, pending = false, recoverSpace = false;
@@ -65,6 +63,4 @@ test("a new removal capability competes on the same volume and must recheck it b
   recoverSpace = true;
   await relievePressure(sources, 100, () => true, () => pending);
   expect(removed).toEqual(["album"]);
-  for (const item of tracks) expect(admitItem({ item, claims, evicted: true },
-    { available: false, allowReplacement: () => true })).toBeNull();
 });

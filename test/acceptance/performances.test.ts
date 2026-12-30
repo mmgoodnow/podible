@@ -1,5 +1,8 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { openDatabase } from "../../src/db";
+import { hashSessionToken } from "../../src/auth";
+import { appRouter } from "../../src/trpc";
+import { rpcContext } from "../fixtures/rpc";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { testStores } from "../fixtures/stores";
 import { fixture, query } from "../fixtures/audio-editions";
@@ -121,4 +124,82 @@ test("a stalled middle part admits only one of two replacements across restart",
       expect(Buffer.from(await Bun.file(played[i]!).arrayBuffer()).equals(f.parts[id]!.bytes)).toBe(true);
     expect(f.torrentClient.adds).toHaveLength(4);
   } finally { await f.close(); }
+},20000);
+
+test("a wrong alternate narration is repaired for its viewer without replacing the default recording",async()=>{
+  const f=await fixture({onlyCopies:true,copies:[
+    query+" English Read by Jane Reader MP3",query+" English Read by Paul Smith MP3",
+  ]});
+  try {
+    const request=(narrator:string)=>f.caller.book.requestAudioEdition({
+      ...f.params,edition:"narrated",language:"en",narrator,
+    });
+    for (const [i,narrator] of ["Jane Reader","Paul Smith"].entries()){
+      const {jobId}=await request(narrator);
+      await f.observing(jobId!);
+      await f.complete("copy"+i);
+      await f.until(()=>f.op(jobId!).status==="done");
+    }
+    const original=(await f.playback()).audio!;
+    const alternate=(await request("Paul Smith")).manifestationId!;
+    const options=(await f.caller.book.editions(f.params)).audio;
+    const source=(id:number)=>options.find(a=>a.manifestationId===id)!.releaseIds[0]!;
+    expect(original.manifestationId).not.toBe(alternate);
+    const issue={...f.params,mediaType:"audio" as const,releaseId:source(alternate),manifestationId:alternate};
+    const report=f.caller.library.reportImportIssue;
+    await expect(report({...issue,releaseId:source(original.manifestationId)})).rejects.toMatchObject({code:"NOT_FOUND"});
+    const other=f.repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other",isAdmin:false});
+    f.repo.identity.createSession(other.id,hashSessionToken("other"),null,"browser");
+    f.repo.catalog.recordRequest(f.book.id,other.id);
+    const viewer=appRouter.createCaller(rpcContext(f.repo,"other"));
+    await expect(viewer.library.reportImportIssue(issue)).rejects.toMatchObject({code:"NOT_FOUND"});
+    expect(f.db.query("SELECT count(*) FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([[0]]);
+    const {jobId}=await report(issue);
+    expect(await report(issue)).toMatchObject({jobId,releaseId:issue.releaseId});
+    expect(f.db.query("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.kind'='defect'").values()).toEqual([[1]]);
+    f.discover("replacement",query+" English Read by Paul Smith MP3");
+    await f.observing(jobId);
+    expect(f.torrentClient.adds).toEqual([f.hash("copy0"),f.hash("copy1"),f.hash("replacement")]);
+    expect(await f.playback()).toMatchObject({audio:original,audioOptions:expect.arrayContaining([
+      expect.objectContaining({manifestationId:alternate}),
+    ])});
+    await f.complete("replacement");
+    await f.until(()=>f.op(jobId).status==="done");
+    const repaired=await request("Paul Smith");
+    expect(repaired.status).toBe("ready");
+    expect(repaired.manifestationId).not.toBe(alternate);
+    expect((await f.playback()).audio).toEqual(original);
+    expect((await request("Jane Reader")).manifestationId).toBe(original.manifestationId);
+    await expect(report(issue)).rejects.toMatchObject({code:"NOT_FOUND"});
+    expect(f.db.query("SELECT count(*) FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([[1]]);
+  } finally {await f.close();}
+},20000);
+
+test("replaying a repaired default report cannot target a named request for the same recording",async()=>{
+  const title=query+" English Read by Jane Reader MP3";
+  const f=await fixture({onlyCopies:true,copies:[title]});
+  try {
+    const request=()=>f.caller.book.requestAudioEdition({
+      ...f.params,edition:"narrated",language:"en",narrator:"Jane Reader",
+    });
+    const original=await request();
+    await f.observing(original.jobId!);
+    await f.complete("copy0");
+    await f.until(()=>f.op(original.jobId!).status==="done");
+    const edition=(await f.caller.book.editions(f.params)).audio[0]!;
+    const issue={...f.params,mediaType:"audio" as const,releaseId:edition.releaseIds[0]!,manifestationId:edition.manifestationId};
+    expect((await f.playback()).audio!.manifestationId).toBe(issue.manifestationId);
+    expect((await request()).manifestationId).toBe(issue.manifestationId);
+    const {jobId}=await f.caller.library.reportImportIssue(issue);
+    expect(await f.caller.library.reportImportIssue(issue)).toMatchObject({jobId});
+    f.discover("replacement",title);
+    await f.observing(jobId);
+    await f.complete("replacement");
+    await f.until(()=>f.op(jobId).status==="done");
+    expect((await f.playback()).audio!.manifestationId).not.toBe(issue.manifestationId);
+    await expect(f.caller.library.reportImportIssue(issue)).rejects.toMatchObject({code:"NOT_FOUND"});
+    expect((await request()).manifestationId).toBe(issue.manifestationId);
+    expect(f.db.query("SELECT count(*) FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([[1]]);
+    expect(f.db.query("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.kind'='defect'").values()).toEqual([[1]]);
+  } finally {await f.close();}
 },20000);

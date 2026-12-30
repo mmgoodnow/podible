@@ -376,10 +376,7 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
       brokenCalls++;
       return fixed ? { results: [], failures: [] } : { results: [], failures: [indexerFailure(broken.name, 401, null)] };
     }) };
-    const start = () => testWorker({ ...f.ctx, crossSeedAdapters: {
-      client() { throw Error("Backfill fixture has no torrent daemon"); },
-      async fetchMetainfo() { throw Error("Backfill fixture has no torrent tracker"); },
-    } }, { backfill: adapters });
+    const start = () => testWorker(f.ctx, { backfill: adapters });
     const until = async (check: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 8000;
       while (!await check()) {

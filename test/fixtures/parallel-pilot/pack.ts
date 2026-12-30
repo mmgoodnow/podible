@@ -148,7 +148,6 @@ export function packServices(lab: Lab): TvServices {
         ],
       };
     },
-    decider() { throw Error("TV selection belongs to the engine"); },
     library: {
       async scan() {
         trace("scan");

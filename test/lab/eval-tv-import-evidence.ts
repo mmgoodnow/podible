@@ -7,11 +7,11 @@ import { factsFromVideoProbe } from "@podible/video/facts";
 import { defaultVideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
-import { createTvDecider, type TvDecider, type TvFileCandidate } from "../../src/tv/agents";
-import { compactTvImportEvidence, compactTvImportLegend, inlineTvImportEvidence } from "../../src/tv/agent-evidence";
+import { evaluateTvImport, type TvImportInput as Input } from "./tv-import-model";
+import type { Candidate as TvFileCandidate } from "./video-evidence";
+import { compactTvImportEvidence, compactTvImportLegend, inlineTvImportEvidence } from "./tv-import-evidence";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
 
-type Input = Parameters<TvDecider["inspect"]>[0];
 type Fixture = { id: string; input: Input; expected: [number, number][] };
 type Member = { name: string; minutes?: number; ids: number[]; audio?: string };
 const ep = (n: number, title = `Episode ${n}`, season = 1): TvEpisode => ({
@@ -35,7 +35,7 @@ function fixture(id: string, episodes: TvEpisode[], members: Member[], overrides
   }));
   return { id, expected: members.flatMap(({ ids }, i) => ids.map(episode => [files[i]!.index, episode])),
     input: { entry, episodes, files, offer: { title: `${title} 1080p WEB-DL H264`, key: "fixture", provider: "fixture" },
-      policy: defaultVideoQualityPolicy, allowDecisions: false } };
+      policy: defaultVideoQualityPolicy } };
 }
 const ordinary = Array.from({ length: 8 }, (_, i) => ep(i + 1));
 const numbered = (n: number) => `${show}.S01E${String(n).padStart(2, "0")}`;
@@ -73,9 +73,8 @@ async function replay(fixture: Fixture, format: "compact" | "objects", apiKey: s
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
-  const verifier = createTvDecider(defaultSettings({ agents: { apiKey } }), undefined, undefined, undefined, undefined, format);
   const start = performance.now();
-  const plan = await withAgentUsageAccounting(forStateTransaction(repo), () => verifier.inspect(fixture.input));
+  const plan = await withAgentUsageAccounting(forStateTransaction(repo), () => evaluateTvImport(fixture.input, defaultSettings({ agents: { apiKey } }), undefined, format));
   const ms = Math.round(performance.now() - start);
   const metrics = agentUsagePrometheus(forStateRead(repo)).split("\n");
   const count = (name: string) => metrics.filter(line => line.startsWith(`podible_agent_${name}{workflow="tv",api="responses",`))

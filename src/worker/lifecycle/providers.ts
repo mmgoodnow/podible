@@ -8,7 +8,7 @@ import { searchInventory } from "../../media/indexer-discovery";
 import { managedRoots, type RootId } from "../../media/managed-roots";
 import { managedPaths } from "../../media/managed-storage";
 import { managedClient } from "../../media/managed-transmission";
-import { fetchReleaseMetainfo, releaseOfferFromResult, type ReleaseOffer } from "../../media/offers";
+import { deferredProviders, fetchReleaseMetainfo, releaseOfferFromResult, type ReleaseOffer, type ReleaseSearch } from "../../media/offers";
 import type { TorrentClient } from "../../media/torrent-client";
 
 // Only provider reads opt in to transport and indexer cooldowns. The
@@ -33,7 +33,7 @@ export interface Providers {
   rootId: RootId;
   root: string;
   contentRoot?: string;
-  search(query: string, provider?: string): Promise<ReleaseOffer[]>;
+  search(query: string, provider?: string): Promise<Pick<ReleaseSearch,"offers"|"deferred">>;
   metainfo(offer: ReleaseOffer): Promise<Uint8Array>;
 }
 
@@ -69,7 +69,7 @@ export function providers(settings: AppSettings, format: string, transmissionDir
       const { results, failures } = await searchInventory(settings, media, query,
         provider === undefined ? undefined : { provider, refresh: true });
       if (!results.length && failures.length) throw new IndexerSearchError(failures);
-      return results.map(releaseOfferFromResult);
+      return {offers:results.map(releaseOfferFromResult),deferred:deferredProviders(failures)};
     },
     metainfo: fetchReleaseMetainfo,
   };

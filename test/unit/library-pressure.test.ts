@@ -1,7 +1,6 @@
 import { test, expect } from "bun:test";
 import { chooseRemoval, pastRequestGrace, underPressure, type RemovalOption } from "@podible/engine/retention";
-import { desiredAvailability, requesterCount, withdrawalCommands, withdrawalPlan, registrationGraceEnd,
-  type ItemDemand, type Reservation } from "@podible/engine/demand";
+import { requesterCount, withdrawalCommands, withdrawalPlan, registrationGraceEnd, type ItemDemand, type Reservation } from "@podible/engine/demand";
 
 const watched = { playCount: 1, lastViewedAt: "2020-01-01" };
 const movie: RemovalOption = { key: "movie:1", eligible: true, requests: 1, history: [watched], device: "1", reclaimableBytes: 4096 };
@@ -82,7 +81,4 @@ test("requests are not permanent pins, and new demand restarts protection", () =
     { source: "seerr", requestId: 2, userId: 17, createdAt: "2026-02-01" },
   ] };
   expect(requesterCount(demand.claims)).toBe(1);
-  expect(desiredAvailability(demand)).toBe("evicted");
-  expect(desiredAvailability({ ...demand, evicted: false })).toBe("present");
-  expect(desiredAvailability({ ...demand, claims: [] })).toBe("unrequested");
 });

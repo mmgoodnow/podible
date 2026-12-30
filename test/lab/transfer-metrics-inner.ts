@@ -11,6 +11,7 @@ import { managedRoots } from "../../src/media/formats";
 import { managedTransmission, managedTvTransmission, managedBookTransmission, prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";
 import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
+import { transferPorts } from "../fixtures/transfer-ports";
 import { manualSnatch } from "../fixtures/snatch";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
@@ -39,6 +40,7 @@ let daemon: ReturnType<typeof Bun.spawn> | undefined;
 const db = new Database(":memory:"); initializeApplication(db); const repo = testStores(db);
 const settings = repo.settings.ensureSettings(); settings.libraryRoot = path.join(root, "books");
 settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv");
+settings.retention.minimumFreeBytes = 1024 ** 2; // Isolated 128 MiB tmpfs.
 await fs.mkdir(settings.libraryRoot); repo.settings.updateSettings(settings);
 const until = async (check: () => Promise<boolean>) => {
   const end = Date.now() + 90000;
@@ -56,12 +58,13 @@ try {
   records.reserve(movieRef, movieLocation, "movie-offer", { ownership_tag: managedRoots.movies.label });
   records.reserve(tvRef, tvLocation, "tv-offer", { ownership_tag: managedRoots.tv.label });
   await movie.resume(movieRef); await tv.resume(tvRef);
-  metainfo("fixture.pdf", 30);
+  metainfo("Telemetry.fixture.pdf", 30);
   const bookRow = repo.catalog.createBook({ title: "Telemetry fixture", author: "Synthetic" });
+  using bound = transferPorts(book);
   const snatch = await manualSnatch(repo, settings, { bookId: bookRow.id, provider: "Local fixture", title: "Telemetry fixture PDF", mediaType: "ebook",
-    url: `http://127.0.0.1:${webseed.port}/torrents/fixture.pdf`, sizeBytes: 65536 }, { bookTorrentClient: book });
+    url: `http://127.0.0.1:${webseed.port}/torrents/Telemetry.fixture.pdf`, sizeBytes: 65536 });
   const bookRef = { clientId: movieRef.clientId, nativeId: snatch.release.info_hash };
-  const dispatch = operationDispatcher({db: repo.db, getSettings: () => settings, bookTorrentClient: book});
+  const dispatch = operationDispatcher({db: repo.db, getSettings: () => settings, downloadNetworkAvailable: async () => true});
   await until(async () => {
     if (!(await book.inspect(bookRef)).complete) {
       await dispatch();

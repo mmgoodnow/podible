@@ -7,6 +7,12 @@ report allows us to review the old code while the replacement is absent.
 
 ## What runs now
 
+- Build the server, worker and container entry points in memory. Check
+  which named exported function declarations in the engine, worker and
+  transfer modules survive bundling. A test or type reference alone cannot
+  keep a function alive. This check does not cover methods, arrow functions
+  or branches inside a retained function. Exercise those through the worker.
+
 - Resolve imports across production source, including erased imports,
   re-exports, relative paths and computed loads, with History’s application
   graph. Reuse its application boundary, runtime cycle and WR01–WR10 checks.

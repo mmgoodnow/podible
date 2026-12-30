@@ -10,7 +10,7 @@ import { bindTransfer } from "./bindings";
 import { versionDownloads } from "./origins";
 import { publishedItems } from "./publication-reads";
 import { pendingPublications, publicationOwner, publicationRecovery, type PendingPublication } from "./publications";
-import { canInterruptDownload, sharedVideoTransfers } from "./transfer-links";
+import { sharedVideoTransfers } from "./transfer-links";
 import { torrentRecords } from "./transfers";
 import { finishVideoAttempt, openVideoJobs, videoAttempts } from "./video-attempts";
 
@@ -72,10 +72,6 @@ export abstract class VideoRepo<K extends "movie" | "tv", Stage extends string> 
 
   observeDownload(id: number, snapshot: TorrentSnapshot): void {
     this.torrents.observe(id, snapshot);
-  }
-
-  canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
-    return canInterruptDownload(this.db, this.kind, torrentId, acquisitionId);
   }
 
   downloads(targetId: number, acquisitionId?: number) {

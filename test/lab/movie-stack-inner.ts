@@ -1,4 +1,3 @@
-import { accepts, describe } from "@podible/engine/values/preference";
 import { forStateTransaction } from "../fixtures/inputs";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -14,11 +13,10 @@ import { hashSessionToken } from "../../src/auth";
 import { searchMovieReleases } from "../../src/movies/runtime";
 import { fetchReleaseMetainfo } from "../../src/media/offers";
 import { probeVideo } from "../../src/media/probe-video";
-import { videoProfile, videoTerms } from "@podible/video/quality";
 import type { MovieServices } from "../../src/movies/operations";
 import type { Movie } from "../../src/movies/types";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { createMovieDecider } from "../../src/movies/agents";
+import { evaluateMovie } from "./movie-evaluation";
 import { PlexMovieLibrary } from "../../src/media/plex-library";
 import { setTracingDisabled } from "@openai/agents";
 import {
@@ -210,68 +208,6 @@ const services: MovieServices = {
   search: (target, query) =>
     searchMovieReleases(forStateTransaction(repo), settings, target,
       query ?? `${target.title} ${target.year}${upgrade ? " Upgrade" : ""}`),
-  decider: {
-    select: async ({ offers, policy, current }) => {
-      const ranked = offers
-        .map((offer) => {
-          const index = seeds.findIndex(
-            (seed) =>
-              inspectMetainfo(seed.metainfo).infoHash === offer.infoHash,
-          );
-          const width = index === 1 ? 1280 : 1920;
-          return {
-            offer,
-            facts: {
-              identityVerified: index >= 0,
-              source: "web" as const,
-              cut: "theatrical",
-              width,
-              height: width === 1280 ? 720 : 1080,
-              videoCodec: "h264",
-              dynamicRange: "sdr" as const,
-              audioLanguages: ["eng"],
-              proper: false,
-            },
-          };
-        })
-        .filter(
-          (r) =>
-            describe(videoProfile(policy), videoTerms(r.facts)).eligibility === "eligible" &&
-            (!current || accepts(videoProfile(policy), videoTerms(current), videoTerms(r.facts))),
-        );
-      ranked.sort(
-        (a, b) =>
-          describe(videoProfile(policy), videoTerms(b.facts)).tier! -
-          describe(videoProfile(policy), videoTerms(a.facts)).tier!,
-      );
-      return {
-        offerKey: ranked[0]?.offer.key ?? null,
-        facts: ranked[0]?.facts ?? {
-          identityVerified: false,
-          cut: null,
-          source: null,
-          width: null,
-          height: null,
-          videoCodec: null,
-          dynamicRange: null,
-          audioLanguages: [],
-          proper: null,
-        },
-        reason:
-          "Offline fixture identity pinned to generated media; production uses the movie agents",
-      };
-    },
-    inspect: async ({ files }) => ({
-      fileIndex: files[0]?.index ?? null,
-      facts: {
-        identityVerified: true,
-        source: "web",
-        cut: "theatrical",
-        proper: false,
-      },
-      reason: "Synthetic fixture import verified with actual ffprobe streams",
-    }),
-  },
   client: new RtorrentAdapter({
     clientId: "lab-movie-client",
     settings: settings.rtorrent,
@@ -323,6 +259,7 @@ const pendingModels = new Map<
   (value: { response?: ModelResponse; error?: string }) => void
 >();
 let modelSequence = 0;
+let comparison: (() => ReturnType<typeof evaluateMovie>) | undefined;
 if (process.env.POC_LIVE_AGENT === "1") {
   const relay: ModelProvider = {
     getModel(model) {
@@ -348,10 +285,11 @@ if (process.env.POC_LIVE_AGENT === "1") {
       };
     },
   };
-  services.decider = createMovieDecider(
-    { ...settings, agents: { ...settings.agents, timeoutMs: 60_000 } },
-    relay,
-  );
+  comparison = async () => evaluateMovie(
+    { ...settings, agents: { ...settings.agents, timeoutMs: 60_000 } }, movie, [
+      { title: seeds[1]!.name, probe: await probeVideo("/fixtures/movie-720.mp4") },
+      { title: seeds[2]!.name, probe: await probeVideo("/fixtures/movie-1080.mp4") },
+    ], relay);
 }
 const user = repo.identity.upsertUser({
   provider: "local",
@@ -394,7 +332,8 @@ const app = Bun.serve({
       upgrade = true;
       return Response.json({ ok: true });
     }
-    if (pathname === "/__fixture/report")
+    if (pathname === "/__fixture/report") {
+      const evaluation = await comparison?.();
       return Response.json({
         runId,
         upstreamSearches,
@@ -409,8 +348,9 @@ const app = Bun.serve({
         })),
         peerRequests: seeds.map((seed) => seed.stats().requests),
         identity: "synthetic fixture SHA-256; no online TMDB matching",
-        liveMovieAgent: process.env.POC_LIVE_AGENT === "1",
+        liveMovieAgent: evaluation !== undefined, selectedUpgrade: evaluation?.index === 1,
       });
+    }
     return handler(request);
   },
 });

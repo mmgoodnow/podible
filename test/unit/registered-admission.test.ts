@@ -173,12 +173,8 @@ test("ordered feed replay verifies the current owner but shares one receipt acro
   cancelReservation(db,first.acquisitionId!);
   const ids = [tracks[0]!.id];
   const feed = {family:album.family,releaseIds:[123]};
-  const batches = items.feedRequests(workId,ids);
-  expect(batches).toHaveLength(1);
-  const scope = batches[0]!;
-  expect(scope.items.every(item=>!item.busy)).toBe(true);
-  const recent = {workId,ids:scope.ids,feed};
-  const input = {kind:"items",family:album.family,...scope.owner,reason:"initial",recent} as const;
+  const recent = {workId,ids,feed};
+  const input = {kind:"items",family:album.family,userId:1,requestId:first.requestId,reason:"initial",recent} as const;
   expect(()=>jobs.admit({...input,recent:{...recent,feed:{...feed,family:"movie"}}})).toThrow("Invalid feed coverage");
   const admitted = jobs.admit(input).primary!;
   const {id} = admitted.acquisition;
@@ -187,8 +183,7 @@ test("ordered feed replay verifies the current owner but shares one receipt acro
     .toEqual([[JSON.stringify({feed})]]);
   expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('jobs','job_commands')").all()).toEqual([]);
   expect(db.query("SELECT name FROM sqlite_schema WHERE name='job_executions'").all()).toEqual([]);
-  const other = batches[0]!.owner.userId===1
-    ? {userId:2,requestId:second.requestId} : {userId:1,requestId:first.requestId};
+  const other = {userId:2,requestId:second.requestId};
   const replay = {kind:"items",...other,family:album.family,reason:"initial",recent:{workId,ids,feed}} as const;
   expect(jobs.admit(replay).primary).toEqual({shared:false,acquisition:{id}});
   expect(()=>jobs.admit({...replay,userId:3})).toThrow("Active request not found");

@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { activateVerified, PublicationDemandChanged, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
+import { activateVerified, PublicationDemandChanged, prepareActivation, publicationRepair } from "@podible/engine/activation";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
 test("file mappings and claims commit or roll back as one change", () => {
@@ -92,50 +92,6 @@ test("repair needs surviving bytes and replacement needs independent evidence of
   expect(check("present","missing")).toBe("repair");
   expect(check("present","present")).toBe("duplicate");
 });
-
-test.each(["intact","selection","path","conflict","absent","gone","lost lease","changed under lock"])(
-  "committed recovery checks one physical file for both members: %s", async state => {
-    const file = { id:"shared", path:"first", size:10 };
-    const members = ["a","b"].map(itemId => ({ itemId,identity:"1",files:[{...file}] }));
-    if (state === "conflict") members[0]!.files[0]!.size++;
-    const effects:string[] = [];
-    let locked = false;
-    let reads = 0;
-    const recover = recoverCommitted({
-      read() {
-        expect(locked).toBe(reads++ > 0);
-        return state === "gone" ? [] : members;
-      },
-      assertActive() { if (locked && state === "lost lease") throw new Error("expired"); },
-      transaction(commit) {
-        locked = true;
-        if (state === "changed under lock") members[0]!.identity = "new";
-        try { return commit(); } finally { locked = false; }
-      },
-      async verify(files) {
-        expect(files).toEqual([file]);
-        effects.push("verify");
-        if (state === "selection") members.pop();
-        if (state === "path") for (const member of members) member.files[0]!.path = "second";
-        return state !== "absent";
-      },
-      acknowledge() { expect(locked).toBe(true); effects.push("ack"); },
-      async reconcile() { expect(locked).toBe(false); effects.push("repair"); },
-      changed:"changed", unavailable:"unavailable",
-    });
-    if (state === "intact") {
-      expect(await recover).toEqual([file]);
-      expect(effects).toEqual(["verify","ack","repair"]);
-    } else if (state === "gone") {
-      expect(await recover).toBeNull();
-      expect(effects).toEqual([]);
-    } else {
-      const failure = state === "conflict" ? "Conflicting" : state === "absent" ? "unavailable"
-        : state === "lost lease" ? "expired" : "changed";
-      await expect(recover).rejects.toThrow(failure);
-      expect(effects).toEqual(state === "conflict" ? [] : ["verify"]);
-    }
-  });
 
 test("a ready receipt for an older projection of the same item is not evidence",async()=>{
   const commit=await prepareActivation({
@@ -322,23 +278,6 @@ test("reserve only live gaps in the original batch, atomically with activation a
   fail = false;
   await publish();
   expect(actions()).toEqual(["select","finish","queue:b","queue:c"]);
-});
-
-test("an old selection must prove its members; withdrawing a projection may leave unrelated work", () => {
-  const writes:string[] = [];
-  const batch = {
-    scope:["a","b"],
-    finish():undefined { writes.push("finish"); },
-    partial:{
-      missing:() => ["b","unrelated"],
-      enqueue(ids:string[]):undefined { writes.push(...ids); },
-    },
-  };
-  for (const selected of [[],["foreign"],["a","a"],["b"]])
-    expect(() => reconcileBatch(batch,{selected})).toThrow();
-  expect(writes).toEqual([]);
-  reconcileBatch(batch,{withdrawn:true});
-  expect(writes).toEqual(["finish","b"]);
 });
 
 for (const phase of ["submit","verify","commit"] as const) test("unchanged paths cannot hide changed source at " + phase, async () => {

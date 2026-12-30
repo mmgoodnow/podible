@@ -86,9 +86,12 @@ function book(db:Database,command:Book):Coverage {
     const id = format+":"+bookId;
     return {id,format,policyKey:"default",group:id};
   });
+  const specificAttempt = performance && command.intent === "attempt";
   if (performance) {
     if (members.length !== 1 || members[0]!.format !== "audio") throw Error("Invalid performance scope");
     const group = members[0]!.group;
+    // A defect report names a current selection. It cannot claim a vacant general slot.
+    if (specificAttempt) members.pop();
     members.push({id:group+":"+performance.policy,format:"audio",policyKey:performance.policy,group});
   }
   return {
@@ -96,14 +99,14 @@ function book(db:Database,command:Book):Coverage {
     reason:command.reason ?? scope.action,
     // An edition may fill a vacant general slot with the same release. Existing
     // slots and other live writers are accounted for by the normal allocator.
-    intent:performance ? "ensure" : directed ? "attempt" : command.intent ?? "attempt",
+    intent:performance ? command.intent ?? "ensure" : directed ? "attempt" : command.intent ?? "attempt",
     facts() {
       return {existing:selectionOwner(db,command),
         lookup:performance ? {} : {directed,pinned:0},
         missingOwner:performance?.required ? "Missing audiobook request reservation" : undefined};
     },
     encode(items) {
-      const independent = scope.independent || !!(publication || performance || selection);
+      const independent = scope.independent || !!(publication || (performance && !specificAttempt) || selection);
       return {
         grant:{id:"discovery:"+crypto.randomUUID(),itemIds:items,authority:independent ? "independent" : "request"},
         decision:performance ? {...performance.decision,specific:true} : selection ? {bookId,fixedSelection:selection.id} :

@@ -31,32 +31,6 @@ export function forBookDownloadClient({ bookTorrents, bookReleases, releaseHealt
   };
 }
 
-export function forBookMember({ bookTorrents, releaseHealth }: TestStores) {
-  return {
-    bookTorrents: { get: bookTorrents.get.bind(bookTorrents) },
-    releaseHealth: { assertEligible: releaseHealth.assertEligible.bind(releaseHealth) },
-  };
-}
-
-export function forBookPartWriters({ jobs, assets, bookReleases }: TestStores) {
-  const parts = jobs.acquisitionParts;
-  return {
-    getJob: jobs.getJob.bind(jobs),
-    acquisitionParts: {
-      source: parts.source.bind(parts),
-      destination: parts.destination.bind(parts),
-      localOutput: parts.localOutput.bind(parts),
-      proof: parts.proof.bind(parts),
-    },
-    assets: {
-      producerForAsset: assets.producerForAsset.bind(assets),
-      editionPublisher: assets.editionPublisher.bind(assets),
-      getAssetFiles: assets.getAssetFiles.bind(assets),
-    },
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-  };
-}
-
 export function forBookSearch(s: TestStores) {
   return {
     ...forTorrentCache(s),
@@ -186,9 +160,6 @@ export function forFinalizeAudioEdition({ jobs, assets, bookReleases }: TestStor
     acquisitionParts: {
       source: parts.source.bind(parts),
       destination: parts.destination.bind(parts),
-      localOutput: parts.localOutput.bind(parts),
-      proof: parts.proof.bind(parts),
-      requestedParts: parts.requestedParts.bind(parts),
     },
     assets: {
       producerForAsset: assets.producerForAsset.bind(assets),
@@ -435,18 +406,6 @@ export function forRecoveryService({
   };
 }
 
-export function forRegistration({ jobs, registrations }: TestStores) {
-  return {
-    transaction: jobs.transaction.bind(jobs),
-    registrations: {
-      assertWritable: registrations.assertWritable.bind(registrations),
-      admit: registrations.admit.bind(registrations),
-      settleAdd: registrations.settleAdd.bind(registrations),
-      release: registrations.release.bind(registrations),
-    },
-  };
-}
-
 export function forRegistrationReference({ registrationCache }: TestStores) {
   return { registrationCache: { registration: registrationCache.registration.bind(registrationCache) } };
 }
@@ -457,13 +416,6 @@ export function forRehearsal({ settings, jobs }: TestStores) {
     transaction: jobs.transaction.bind(jobs),
     getSettings: settings.ensureSettings.bind(settings),
     setJsonState: settings.setJsonState.bind(settings),
-  };
-}
-
-export function forRememberSelectedCopies({ selections, bookReleases }: TestStores) {
-  return {
-    selections: { remember: selections.remember.bind(selections) },
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
   };
 }
 
@@ -546,15 +498,6 @@ export function forRetentionService({ settings, movies, retention, retentionInve
   };
 }
 
-export function forReusableTvSources({ settings, jobs, releaseHealth, tv }: TestStores) {
-  return {
-    getJsonState: settings.getJsonState.bind(settings),
-    jobExecutionGeneration: jobs.jobExecutionGeneration.bind(jobs),
-    releaseHealth: { isOfferBlocked: releaseHealth.isOfferBlocked.bind(releaseHealth) },
-    tv: { versionSources: tv.versionSources.bind(tv) },
-  };
-}
-
 export function forScheduleBookCopies({ operations }: TestStores) {
   return { operations: { enqueue: operations.enqueue.bind(operations) } };
 }
@@ -576,10 +519,6 @@ export function forScreenWithdrawal({ jobs, retention, movies, tv }: TestStores)
       withdrawRequest: tv.withdrawRequest.bind(tv),
     },
   };
-}
-
-export function forSelectedCopies({ selections }: TestStores) {
-  return { selections: { forSource: selections.forSource.bind(selections) } };
 }
 
 export function forSelectedCopyOffer({ selections }: TestStores) {

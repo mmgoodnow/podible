@@ -302,7 +302,7 @@ export function step(state: Facts, input: Input): Decision {
       // Notifications only advance the matching poll. Neither a transfer
       // completion nor a catalog update proves readiness.
       if (event.signal === "retry") {
-        if (wake.why!=="retry" || s.searches.some(search=>search.status==="unavailable" &&
+        if (wake.why!=="retry" || s.searches.some(search=>(search.status==="unavailable" || search.status==="answered") &&
             search.retryAt && search.retryAt>input.at)) return finish();
       } else if (event.signal ? wake.why !== event.signal+"-poll" : wake.at > input.at) return finish();
       if (event.returning) {

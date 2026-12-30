@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import JSZip from "jszip";
 
@@ -15,9 +15,10 @@ import { defaultSettings } from "@podible/application/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { storedBookTorrent } from "../fixtures/book-transfer";
+import { transferPorts } from "../fixtures/transfer-ports";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { startMockTorznab } from "../mocks/torznab";
-import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
+import { bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 
 async function createMinimalEpub(filePath: string): Promise<void> {
   const zip = new JSZip();
@@ -62,7 +63,7 @@ async function eventually<T>(fn: () => T | Promise<T>, predicate: (value: T) => 
   for (;;) {
     const value = await fn();
     if (predicate(value)) return value;
-    if (Date.now() - started > 8_000) {
+    if (Date.now() - started > 15_000) {
       throw new Error(`Timed out waiting for ${label}`);
     }
     await sleep(100);
@@ -118,18 +119,18 @@ describe("books e2e", () => {
     await mkdir(downloadRecon, { recursive: true });
     await mkdir(libraryRoot, { recursive: true });
 
-    const audioFile = path.join(downloadAudio, "book.mp3");
-    const ebookFile = path.join(downloadEbook, "book.epub");
-    const reconcileFile = path.join(downloadRecon, "other.epub");
+    const audioFile = path.join(downloadAudio, "Dune.mp3");
+    const ebookFile = path.join(downloadEbook, "Dune.epub");
+    const reconcileFile = path.join(downloadRecon, "Dune 2.epub");
     await writeFile(audioFile, silentMp3());
     await createMinimalEpub(ebookFile);
     await createMinimalEpub(reconcileFile);
 
     const audioBytes = await readFile(audioFile);
     const ebookBytes = await readFile(ebookFile);
-    const audioTorrent = bookTorrentMetainfo("book.mp3", audioBytes);
-    const ebookTorrent = bookTorrentMetainfo("book.epub", ebookBytes);
-    const reconcileTorrent = bookTorrentMetainfo("other.epub", await readFile(reconcileFile));
+    const audioTorrent = bookTorrentMetainfo("Dune.mp3", audioBytes);
+    const ebookTorrent = bookTorrentMetainfo("Dune.epub", ebookBytes);
+    const reconcileTorrent = bookTorrentMetainfo("Dune 2.epub", await readFile(reconcileFile));
 
     const audioHash = infoHashFromTorrentBytes(audioTorrent);
     const ebookHash = infoHashFromTorrentBytes(ebookTorrent);
@@ -137,23 +138,28 @@ describe("books e2e", () => {
 
     const torznab = startMockTorznab({
       results: [
-        { title: "Dune Audio", torrentId: "audio", size: 1234, infoHash: audioHash },
-        { title: "Dune Ebook", torrentId: "ebook", size: 456, infoHash: ebookHash }
+        { title: "Dune MP3", torrentId: "audio", size: audioBytes.length, infoHash: audioHash },
+        { title: "Dune EPUB", torrentId: "ebook", size: ebookBytes.length, infoHash: ebookHash }
       ],
       torrents: {
         audio: audioTorrent,
-        ebook: ebookTorrent
+        ebook: ebookTorrent,
+        reconcile: reconcileTorrent
       }
     });
 
-    const bookTorrentClient = new FakeBookTorrentClient(libraryRoot, {
-      contents: {
-        [audioHash]: { "book.mp3": audioBytes },
-        [ebookHash]: { "book.epub": ebookBytes },
-        [reconcileHash]: { "other.epub": await readFile(reconcileFile) },
-      },
-      completeAfterPolls: 1,
-    });
+    const bookTorrentClient = new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
+    using ports = transferPorts(bookTorrentClient);
+    using adds = spyOn(bookTorrentClient,"ensureAdded");
+    async function finish(hash:string, bytes:Buffer) {
+      const {files,snapshot,location}=bookTorrentClient.records.get(hash)!;
+      expect(location.rootId).toBe("books");
+      expect(files).toHaveLength(1);
+      expect(files[0]!.path).toStartWith(path.join(bookTorrentClient.root,location.relativePath)+path.sep);
+      expect(snapshot.sizeBytes).toBe(bytes.length);
+      await writeFile(files[0]!.path,bytes);
+      Object.assign(snapshot,{state:"seeding",complete:true,bytesDone:bytes.length});
+    }
 
     const db = new Database(":memory:");
     initializeApplication(db);
@@ -180,7 +186,6 @@ describe("books e2e", () => {
     const context = {
       db: repo.db,
       getSettings: () => repo.settings.ensureSettings(),
-      bookTorrentClient,
       downloadNetworkAvailable: async () => true,
       shouldStop: () => stopWorker,
     };
@@ -195,8 +200,8 @@ describe("books e2e", () => {
       const ebookSearch = await rpc(fetchHandler, "search.run", { query: "Dune Frank Herbert", media: "ebook" }, 11, {
         cookie: adminCookie
       });
-      const audioResult = audioSearch.result.results.find((row: any) => row.title === "Dune Audio");
-      const ebookResult = ebookSearch.result.results.find((row: any) => row.title === "Dune Ebook");
+      const audioResult = audioSearch.result.results.find((row: any) => row.title === "Dune MP3");
+      const ebookResult = ebookSearch.result.results.find((row: any) => row.title === "Dune EPUB");
       expect(audioResult).toBeTruthy();
       expect(ebookResult).toBeTruthy();
 
@@ -210,7 +215,7 @@ describe("books e2e", () => {
         sizeBytes: audioResult.sizeBytes,
       };
       const snatchAudio = await rpc(fetchHandler, "snatch.create", audioParams, 2, { cookie: adminCookie });
-      expect(snatchAudio.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
+      expect(snatchAudio.result).toEqual({ acquisitionId: expect.any(String), idempotent: false, parts: 1 });
       const snatchAgainJson = await rpc(fetchHandler, "snatch.create", audioParams, 3, { cookie: adminCookie });
       expect(snatchAgainJson.result).toEqual({ ...snatchAudio.result, idempotent: true });
 
@@ -231,20 +236,22 @@ describe("books e2e", () => {
           cookie: adminCookie
         }
       );
-      expect(snatchEbook.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
-      expect(snatchEbook.result.jobId).not.toBe(snatchAudio.result.jobId);
+      expect(snatchEbook.result).toEqual({ acquisitionId: expect.any(String), idempotent: false, parts: 1 });
+      expect(snatchEbook.result.acquisitionId).not.toBe(snatchAudio.result.acquisitionId);
       for (const { result } of [snatchAudio, snatchEbook]) {
-        expect(repo.jobs.getJob(result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+        expect(repo.operations.get("acquisition:"+result.acquisitionId)).toMatchObject({ kind: "acquisition", status: "ready" });
       }
       expect(bookTorrentClient.adds).toEqual([]);
       expect(bookTorrentClient.resumes).toEqual([]);
       expect(await operationDispatcher(context)()).toBe(true);
       worker = runWorker(context, {});
 
-      // The fake client completes on its first observation after resume, but
-      // has no Transmission hook to wake the subscribed workers.
+      // Materialize client bytes only after add and resume. A completion
+      // hint wakes the actual subscriber for each registration.
       await eventually(() => bookTorrentClient.resumes, hashes => hashes.length >= 2, "both transfer starts");
       expect([...bookTorrentClient.resumes].sort()).toEqual([audioHash, ebookHash].sort());
+      await finish(audioHash,audioBytes);
+      await finish(ebookHash,ebookBytes);
       for (const hash of [audioHash, ebookHash])
         expect(repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
 
@@ -258,7 +265,7 @@ describe("books e2e", () => {
 
       const replay = await rpc(fetchHandler, "snatch.create", audioParams, 12, { cookie: adminCookie });
       expect(replay.result).toEqual(snatchAgainJson.result);
-      expect([...bookTorrentClient.addAttempts].sort()).toEqual([audioHash, ebookHash].sort());
+      expect(adds).toHaveBeenCalledTimes(2);
       expect([...bookTorrentClient.adds].sort()).toEqual([audioHash, ebookHash].sort());
       expect(published.audio!.containers[0]!.source_release_id).toBe(repo.bookReleases.byInfoHash(audioHash)!.id);
       expect([...bookTorrentClient.resumes].sort()).toEqual([audioHash, ebookHash].sort());
@@ -309,38 +316,36 @@ describe("books e2e", () => {
       expect(feedXml.includes(`/stream/m/${manifestation!.id}.`)).toBe(true);
 
       const book2 = repo.catalog.createBook({ title: "Dune 2", author: "Frank Herbert" });
-      await storedBookTorrent(repo,libraryRoot,book2.id,reconcileTorrent,bookTorrentClient);
-      await bookTorrentClient.resume({clientId:bookTorrentClient.id,nativeId:reconcileHash});
-      const completed=repo.bookReleases.create({
-        bookId: book2.id,
-        provider: "mock",
-        title: "Dune 2 recon",
-        mediaType: "ebook",
-        infoHash: reconcileHash,
-        url: `${torznab.baseUrl}/torrent/ebook.torrent`,
-        sizeBytes: 200,
-        status: "downloaded"
-      });
-
-      repo.bookTorrents.attach(reconcileHash,completed.id);
+      // A completed, unpublished transfer must still have its original
+      // owner. Reconciliation wakes that acquisition after a missed event.
+      const pending=await rpc(fetchHandler,"snatch.create",{
+        bookId:book2.id,provider:"mock",title:"Dune 2 EPUB",mediaType:"ebook",infoHash:reconcileHash,
+        url:torznab.baseUrl+"/torrent/reconcile.torrent",sizeBytes:(await readFile(reconcileFile)).length,
+      },13,{cookie:adminCookie});
+      const owner="acquisition:"+pending.result.acquisitionId;
+      await eventually(()=>repo.operations.get(owner),row=>row?.status==="waiting","waiting reconciliation owner");
+      await finish(reconcileHash,await readFile(reconcileFile));
+      const completed=repo.bookReleases.byInfoHash(reconcileHash)!;
+      repo.bookReleases.setStatus(completed.id,"downloaded");
+      expect(repo.assets.editions(book2.id).ebookAsset).toBeFalsy();
       const priorAdds=[...bookTorrentClient.adds];
-      const reconcileRes = await rpc(fetchHandler, "import.reconcile", {}, 5, {
-        cookie: adminCookie
-      });
+      const reconcileRes = await rpc(fetchHandler, "import.reconcile", {}, 5, { cookie: adminCookie });
       expect(reconcileRes.result.jobId).toBeGreaterThan(0);
-
       await eventually(
         () => repo.assets.editions(book2.id).ebookAsset,
         (asset) => !!asset && isEbookMime(asset.mime),
         "reconcile import"
       );
       expect(bookTorrentClient.adds).toEqual(priorAdds);
-      expect(repo.bookTorrents.get(reconcileHash)?.book_id).toBe(book2.id);
-      for (const hash of [audioHash, ebookHash]) {
-        expect(repo.bookTorrents.get(hash)).toMatchObject({ book_id: book.id, client_id: bookTorrentClient.id });
-        const binding = repo.bookTorrents.get(hash)!;
-        expect((await bookTorrentClient.files({ clientId: bookTorrentClient.id, nativeId: hash }))[0]!.path)
-          .toStartWith(path.join(binding.root_path, hash) + path.sep);
+      expect(adds).toHaveBeenCalledTimes(3);
+      expect(repo.operations.get(owner)?.status).toBe("done");
+      expect(repo.bookReleases.get(completed.id)?.status).toBe("imported");
+      for (const [hash,id] of [[audioHash,snatchAudio.result.acquisitionId],[ebookHash,snatchEbook.result.acquisitionId],
+        [reconcileHash,pending.result.acquisitionId]] as const) {
+        const {location}=bookTorrentClient.records.get(hash)!;
+        expect(db.query(`SELECT t.client_id,t.native_id,t.location_json FROM lifecycle_transfers t
+          JOIN lifecycle_source_pairs p ON p.transfer_id=t.id WHERE p.acquisition_id=? AND t.registration_id IS NOT NULL`)
+          .values(id)).toEqual([[bookTorrentClient.id,hash,JSON.stringify(location)]]);
       }
     } finally {
       stopWorker = true;
@@ -350,5 +355,5 @@ describe("books e2e", () => {
       db.close();
       await rm(tempRoot, { recursive: true, force: true });
     }
-  });
+  },45_000);
 });

@@ -6,7 +6,7 @@ import type { Defect } from "@podible/engine/values/engine";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { ApplicationError } from "../../application/error";
 import type { MediaType } from "../../app-types";
-import { readActive, readRequest, type Retained } from "./engine-request";
+import { readActive, readRequest, reportedDefects, type Retained } from "./engine-request";
 import { builtinIdentities } from "@podible/application/formats";
 import { verifiedSelection } from "../../db/lifecycle/availability";
 import type { CreateScreenIssue } from "../../issues/contracts";
@@ -14,6 +14,7 @@ import type { LibraryStore } from "../../db/library-store";
 import { assets, bookReleases, catalog } from "./books";
 import { operations } from "./operations";
 import { importReleaseFromPath, manualSourceHash } from "../../library/importer";
+import { recoveryPerformance } from "../../library/audio-editions";
 import { reconcileBookView } from "../../library/book-storage";
 
 const selection = z.object({
@@ -136,21 +137,43 @@ type Report = { userId: number; bookId: number; mediaType: MediaType; releaseId:
 // verified together. A stale player cannot condemn a later replacement.
 export function repairBook(db: Database, store: LibraryStore, report: Report) {
   const { userId, bookId, mediaType, releaseId, assetIds } = report;
-  const item = mediaType + ":" + bookId;
+  const general = mediaType + ":" + bookId;
   return store.transaction(() => {
-    const selected = typedGet(db, sql<{ version: string; count: number }>`
-      SELECT p.version_id AS version, count(*) AS count FROM lifecycle_publications p
-      JOIN assets a ON 'book:'||a.manifestation_id=p.version_id AND a.book_id=${bookId}
-      WHERE p.item_id=${item} AND p.status='active' AND a.source_release_id=${releaseId}
-        AND a.id IN (SELECT value FROM json_each(${JSON.stringify(assetIds)})) GROUP BY p.version_id`);
-    if (!selected || selected.count !== assetIds.length) throw unavailable();
+    const claims = typedAll(db, sql<{ item: string; version: string; policy: string }>`
+      SELECT v.item_id AS item, v.version_id AS version, i.policy_key AS policy
+      FROM ${verifiedSelection(db, builtinIdentities[0])} v JOIN lifecycle_items i ON i.id=v.item_id
+      JOIN assets a ON a.manifestation_id=v.id AND a.book_id=v.book_id
+      WHERE v.book_id=${bookId} AND v.kind=${mediaType} AND a.source_release_id=${releaseId}
+        AND a.id IN (SELECT value FROM json_each(${JSON.stringify(assetIds)}))
+        AND EXISTS (SELECT 1 FROM lifecycle_demands d JOIN book_request_keys r ON d.id='book:'||r.id
+          WHERE d.item_id=v.item_id AND d.withdrawn_at IS NULL AND d.user_id=${userId}
+            AND r.user_id=d.user_id AND r.book_id=v.book_id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=v.item_id)
+      GROUP BY v.item_id,v.version_id HAVING count(*)=${assetIds.length}`);
+    // A named performance may have its own selection, independent of the
+    // general audio slot. A historical edition alone grants no repair.
+    const selected = claims.find(c => c.item === general) ?? (claims.length === 1 ? claims[0] : undefined);
+    if (!selected) throw unavailable();
+    const { item, policy } = selected;
+    const current = readActive(db, item);
+    if (!current || current === "unverified") throw unavailable();
     const { primary } = store.admit({ kind: "book", bookId, formats: [mediaType],
+      ...(item !== general && { performance: recoveryPerformance(store, bookId, policy) }),
       reason: "recovery", intent: "attempt", signal: true });
     if (!primary) throw unavailable();
     const request = readRequest(db, primary.acquisition.id);
     const sources = request.retained.filter(r => r.origin.release === "book:" + releaseId);
     const file = sources[0];
-    if (!file || selected.version !== "book:" + request.manifestation) throw unavailable();
+    if (!file || selected.version !== "book:" + request.manifestation ||
+        !request.active.some(v => v.item === item && v.id === current.id)) throw unavailable();
+    // One recording can have served both the default and a named request.
+    // Replaying a report after one was replaced must not retarget the other.
+    const aliases = typedAll(db, sql<{ item: string; version: string }>`
+      SELECT item_id AS item, version->>'$.id' AS version FROM lifecycle_playback_records
+      WHERE version_id=${selected.version} AND item_id<>${item}`);
+    if (aliases.length && reportedDefects(db, aliases.map(a => a.item)).some(d =>
+      d.evidence.kind === "report" && d.evidence.actor === String(userId) && d.source?.release === file.offer &&
+      aliases.some(alias => alias.item === d.item && alias.version === d.version))) throw unavailable();
     recordReport(db, request, item, userId, file);
     return { jobId: store.acquisitionReceipt(primary.acquisition.id), rejectedSourcePathsCount: sources.length };
   });

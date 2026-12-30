@@ -1,5 +1,8 @@
-import { prepareBookStorage, bookContentRoot } from "../../src/library/book-storage";
-import { managedBookRoot, validateDirectory, validateDownloadTree } from "../../src/media/book-torrents";
+import { defaultSettings } from "@podible/application/settings";
+import { prepareBookStorage } from "../../src/library/book-storage";
+import { validateDirectory } from "../../src/media/book-torrents";
+import { initializeManagedContent } from "../../src/media/library-view";
+import { downloadLocation } from "../../src/worker/lifecycle/providers";
 import { prepareCanonicalDownload } from "../../src/media/canonical-download";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient } from "../../src/media/torrent-client";
@@ -10,16 +13,16 @@ import type { TestStores } from "./stores";
 export async function bookFiles(repo: TestStores, root: string, bookId: number, metainfo: Uint8Array,
   client: TorrentClient) {
   const metadata = inspectMetainfo(metainfo);
+  const contentRoot = await prepareBookStorage(root);
+  const {root:rootPath} = downloadLocation(defaultSettings({libraryRoot:root}), "ebook");
   const binding = repo.bookTorrents.reserve({
-    ...await managedBookRoot(root), bookId, clientId:client.id, infoHash:metadata.infoHash,
+    rootPath,rootToken:await initializeManagedContent(rootPath), bookId, clientId:client.id, infoHash:metadata.infoHash,
     layout:client.capabilities.canonicalDownloads ? "canonical" : metadata.files,
   });
   const sourceRoot = await validateDirectory(binding,true);
   if (client.capabilities.canonicalDownloads) {
-    const contentRoot = await prepareBookStorage(root);
     await prepareCanonicalDownload({contentRoot,sourceRoot,clientId:client.id,metainfo,allowCreate:true});
   }
-  await validateDownloadTree(sourceRoot,metadata,bookContentRoot(root));
   return {binding,ref:{clientId:client.id,nativeId:metadata.infoHash},
     location:{rootId:binding.root_id,relativePath:binding.relative_path}};
 }

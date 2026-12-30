@@ -36,10 +36,10 @@ const edges: Record<string, string[]> = {
   database: ["kysely"],
   engine: [],
   lifecycle: ["@podible/database", "@podible/engine", "zod"],
-  movies: ["@podible/engine", "@podible/video", "zod"],
+  movies: ["@podible/video", "zod"],
   operations: [],
   policy: [],
-  tv: ["@podible/engine", "@podible/video", "zod"],
+  tv: ["zod"],
   video: ["@podible/engine", "@podible/policy", "zod"],
 };
 
@@ -92,8 +92,7 @@ function violations(file: string, source: string) {
       (file === "packages/application/settings.ts" && name === "node:path") ||
       (["packages/application/reuse-digest.ts", "packages/application/local-files.ts"].includes(file) && name === "node:crypto") ||
       (file === "packages/books/performance.ts" && name === "node:crypto");
-    if (owner && ["movies","tv","video"].includes(owner) && name.startsWith("@podible/engine") && !["@podible/engine/rules", "@podible/engine/values/preference",
-        "@podible/engine/values/evidence"].includes(name))
+    if (owner === "video" && name.startsWith("@podible/engine") && name !== "@podible/engine/values/evidence")
       errors.push(name);
     if (owner === "application" && name.startsWith("@podible/video") &&
         (file !== "packages/application/settings-schema.ts" || name !== "@podible/video/quality"))
@@ -148,8 +147,11 @@ test("guards reject cross-format, deep relative, undeclared and reverse dependen
   expect(violations("src/worker/other.ts", 'import "../../packages/engine-readers/books"')).toHaveLength(1);
   expect(violations("packages/engine-readers/books.ts", 'import "../engine/step"')).toHaveLength(1);
   expect(violations("packages/engine-readers/books.ts", 'import "../engine/values/reading"')).toHaveLength(0);
-  for (const pkg of ["movies","tv","video"])
-    expect(violations("packages/"+pkg+"/import.ts", 'import type { MediaAdapter } from "@podible/engine/acquisition"')).toHaveLength(1);
+  for (const pkg of ["movies","tv","video"]) {
+    expect(violations("packages/"+pkg+"/quality.ts", 'import { step } from "@podible/engine/step"')).toHaveLength(1);
+    expect(violations("packages/"+pkg+"/quality.ts", 'import type { Profile } from "@podible/engine/values/evidence"'))
+      .toHaveLength(pkg==="video" ? 0 : 1);
+  }
   expect(violations("packages/books/x.ts", 'const message = "Unable to import"; // from "unrelated"')).toEqual([]);
   expect(violations("packages/books/x.ts", 'const msg = `head ${n} # comment`; import "bun:sqlite"')).toEqual(["bun:sqlite"]);
   expect(violations("packages/books/x.ts", 'export type { Item } from /* comment */ "@podible/tv/episodes"')).toHaveLength(1);

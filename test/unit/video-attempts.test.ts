@@ -8,7 +8,6 @@ import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
-import { pauseIfUnneeded, recheckDownload } from "../../src/media/transfer-controls";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
@@ -18,51 +17,6 @@ function setup(db: Database) {
   const repo = testStores(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "1", username: "viewer", isAdmin: false });
   return { repo, user };
-}
-
-for (const kind of ["movie", "tv"] as const) {
-  test(kind + " controls require a live, exclusive link even after client inspection", async () => {
-    using db = new Database(":memory:");
-    const { repo, user } = setup(db);
-    const movie = repo.movies.request(user.id, fixtureMovie, policy);
-    const tv = repo.tv.request(user.id, fixtureTvEntry(), policy, ["tvdb:7001"]);
-    const acquisitionId = kind === "movie"
-      ? queueMovieAcquisition(forMovieAdmission(repo), movie.targetId, "initial").acquisition.id
-      : repo.jobs.admit({ kind: "tv", requestId: tv.requestId, reason: "initial", episodes: tv.episodeIds }).primary!.acquisition.key!;
-    const records = kind === "movie" ? repo.movies : repo.tv;
-    const ref = { clientId: "fixture", nativeId: "a".repeat(40) };
-    const location = { rootId: kind, relativePath: "download" };
-    const downloadId = records.bindDownload(acquisitionId, ref, location, "offer");
-    const binding = { ref, location, downloadId, owner: kind === "movie" ? "Podible Movies" : "Podible TV", assertActive() {} };
-    const claim = { ...binding, records, acquisitionId };
-    const observed = { ref, location, state: "downloading" as const, complete: false, bytesDone: 10,
-      sizeBytes: 100, downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
-    const effects: string[] = [];
-    let join = false;
-    const client = {
-      id: ref.clientId,
-      async inspect() {
-        if (join) db.run("INSERT OR IGNORE INTO lifecycle_acquisition_transfers VALUES('another',?)", ["torrent:" + downloadId]);
-        return observed;
-      },
-      async quiesce() { effects.push("pause"); },
-      async recheck() { effects.push("recheck"); },
-    };
-    await recheckDownload(client, claim);
-    expect(effects).toEqual(["recheck"]);
-    db.exec("INSERT INTO lifecycle_files VALUES('seed','file',100)");
-    db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES(?,'seed',NULL)", ["torrent:" + downloadId]);
-    await expect(recheckDownload(client, claim)).rejects.toThrow("exclusively owned");
-    db.exec("DELETE FROM lifecycle_seed_files");
-    db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('another','test','open','now')");
-    join = true;
-    await pauseIfUnneeded(client, { ...claim, observed });
-    expect(effects).toEqual(["recheck"]);
-    await expect(recheckDownload(client, claim)).rejects.toThrow("exclusively owned");
-    join = false;
-    db.exec("DELETE FROM lifecycle_acquisition_transfers");
-    await expect(recheckDownload(client, claim)).rejects.toThrow("exclusively owned");
-  });
 }
 
 test("movie enqueue sees its attempt and rolls back the key, attempt and events together", () => {

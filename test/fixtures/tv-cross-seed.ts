@@ -1,8 +1,6 @@
-import { forRememberSelectedCopies } from "./inputs";
 import { createHash, randomUUID } from "node:crypto";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { planContentReuse } from "../../src/media/reuse-plan";
-import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import type { TestStores } from "./stores";
 
 export function seedTvCrossSeed(repo: TestStores, targetId: number, title: string, fileIds: string[], options?: { legacy: boolean }) {
@@ -11,10 +9,11 @@ export function seedTvCrossSeed(repo: TestStores, targetId: number, title: strin
   const scope = { media: "tv", targetId } as const;
   const primary = { key: operationId, title, provider: "Primary", url: "https://private.invalid/primary",
     infoHash, sizeBytes: 42, seeders: 1, attributes: {} };
-  const selectionCopyId = rememberSelectedCopies(forRememberSelectedCopies(repo), scope, targetId, primary, [{
+  const alternate = {
     ...primary, key: randomUUID(), title: title + " https://tracker.invalid/private-token",
     provider: "Fixture Indexer", url: "https://private.invalid/download",
-  }]).copies[0]!.id;
+  };
+  const selectionCopyId = repo.selections.remember(scope, targetId, primary, [alternate]).copies[0]!.id;
   const command = crossSeedCommandSchema.parse({ operationId, selectionCopyId, scope });
   const createdAt = new Date().toISOString();
   const ref = { clientId: "transmission:fixture", nativeId: infoHash };

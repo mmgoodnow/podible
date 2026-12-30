@@ -113,10 +113,6 @@ export type ItemDemand = Readonly<{
   evicted: boolean;
 }>;
 
-export function desiredAvailability(demand: ItemDemand) {
-  return !demand.claims.length ? "unrequested" : demand.evicted ? "evicted" : "present";
-}
-
 export function requesterCount(claims: readonly Claim[]) {
   return new Set(claims.map(claim => claim.userId)).size;
 }

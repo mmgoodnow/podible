@@ -1,3 +1,4 @@
+import { unusedRuntimeFunctions } from "./runtime-exports";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { applicationGraph, applicationViolations } from "../../history/application-boundaries";
 import { audit, sources } from "../../history/writers";
@@ -103,6 +104,7 @@ export async function inspect() {
       layers.push("composition must load " + file);
   }
   const { modules, callbacks } = obsolete(files);
+  callbacks.push(...await unusedRuntimeFunctions(files));
   const violations = applicationViolations(graph);
   const failures = writers.filter(row => !row.pass).map(row => row.id + " " + row.detail);
   for (let i = 1; i <= 10; i++) {

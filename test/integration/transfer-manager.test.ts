@@ -1,15 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { adoptManagedObject } from "../../src/media/managed-object";
-import { chmod, mkdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, stat, writeFile, symlink, readFile, link } from "node:fs/promises";
 import path from "node:path";
-import { downloadObservation } from "../../src/media/download-observation";
-import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
-import { TorrentNotFoundError, type TorrentSnapshot } from "../../src/media/torrent-client";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { execute } from "../../src/worker/lifecycle/effects";
 import { step } from "@podible/engine/step";
 import { restore } from "../../src/runtime/lifecycle-session";
 import { offer } from "../fixtures/lifecycle-feed";
+import { withRegistrationLock } from "../../src/media/torrent-use";
 import { transferAction } from "../fixtures/transfer-action";
 
 test.each(["add","lost reply"])("a block during %s records custody without starting or accepting the transfer", async phase => {
@@ -306,77 +305,37 @@ test("application workflows cannot bypass transfer controls", async () => {
   expect(bypasses).toEqual([]);
 });
 
-test("a late join, resumed progress or loss of ownership revokes a stale pause", async () => {
+test.each(["symlink","partial","hardlink"] as const)("a writable resume rejects a substituted %s", async kind => {
   await using f = await transferAction();
-  const {ref,location} = f;
-  const downloadId = 11;
-  const owned = {id:downloadId,ownership_tag:"fixture",location_json:JSON.stringify(location)};
-  const observed: TorrentSnapshot = { ref, location, state: "downloading", complete: false, bytesDone: 10,
-    sizeBytes: 100, downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
-  let fresh = observed, joined = false, joinDuringRead = false, pauses = 0, rechecks = 0;
-  let joinAtDispatch = false, latest = observed;
-  const client = { id: ref.clientId, async inspect() { joined ||= joinDuringRead; return fresh; },
-    async quiesce(_ref:typeof ref, guard?:(snapshot:TorrentSnapshot)=>void) {
-      joined ||= joinAtDispatch;
-      guard!(latest);
-      pauses++;
-    }, async recheck() { rechecks++; } };
-  const claim = { ref, location, downloadId, owner: owned.ownership_tag, acquisitionId: 1,
-    assertActive() {}, records: { torrent: (id:string, hash:string) => id===ref.clientId && hash===ref.nativeId ? owned : null,
-      canInterruptDownload: () => !joined } };
-  const pause = () => pauseIfUnneeded(client, { ...claim, observed });
-  joinDuringRead = true;
-  await pause();
-  await expect(recheckDownload(client, claim)).rejects.toThrow("exclusively owned");
-  expect(rechecks).toBe(0);
-  joined = joinDuringRead = false;
-  for (const change of [{ complete: true }, { state: "checking" as const }, { seedOnly: true },
-    { bytesDone: 11 }, { downloadBytesPerSecond: 2 }]) {
-    fresh = { ...observed, ...change };
-    await pause();
-  }
-  fresh = { ...observed, location: { ...location, relativePath: "elsewhere" } };
-  await expect(pause()).rejects.toThrow("changed identity or layout");
-  fresh = observed;
-  await pauseIfUnneeded(client, { ...claim, owner: "Other", observed });
-  for (const change of [{bytesDone:11},{downloadBytesPerSecond:2},{registrationDigest:"replacement"}]) {
-    latest = {...observed,...change};
-    await pause();
-  }
-  latest = observed;
-  joinAtDispatch = true;
-  await pause();
-  expect(pauses).toBe(0);
-  joined = joinAtDispatch = false;
-  await pause();
-  expect(pauses).toBe(1);
+  const authorized = await f.feed.reply();
+  expect(authorized.effects[0]?.action.kind).toBe("resume-transfer");
+  const file = f.client.records.get(f.ref.nativeId)!.files[0]!.path;
+  await mkdir(path.dirname(file),{recursive:true});
+  const outside = path.join(f.root,"unrelated");
+  await writeFile(outside,"do not overwrite");
+  if (kind==="hardlink") await link(outside,file);
+  else await symlink(outside,kind==="partial" ? file+".part" : file);
+  await expect(f.feed.reply()).rejects.toThrow("Unsafe writable download");
+  expect(f.client.resumes).toEqual([]);
+  expect(await readFile(outside,"utf8")).toBe("do not overwrite");
 });
 
-test("a replayed resume reads current state and cannot start a seed-only or damaged download", async () => {
-  const ref = { clientId: "fixture", nativeId: "a".repeat(40) };
-  const location = { rootId: "books", relativePath: ref.nativeId };
-  const binding = { ref, location, assertActive() {} };
-  const inactive: TorrentSnapshot = { ref, location, state: "inactive", complete: false, bytesDone: 0,
-    sizeBytes: 100, downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
-  let current = inactive;
-  const calls: string[] = [];
-  const client = { id: ref.clientId, async inspect() { return current; },
-    async resume() { calls.push("start"); }, async resumeWhenStable() { calls.push("defer"); } };
-  const watch = downloadObservation([{client,...binding}]);
-  current = {...inactive,registrationDigest:"original"};
-  watch.record((await watch.read())[0]!,0);
-  current = {...inactive,registrationDigest:"replacement"};
-  await expect(watch.resume(0)).rejects.toThrow("Registration changed");
-  expect(calls).toEqual([]);
-  for (const change of [{ complete: true }, { seedOnly: true }, { integrityError: "piece-mismatch" as const },
-    { errorKind: "storage" as const }, { state: "downloading" as const }]) {
-    current = { ...inactive, ...change };
-    await resumeDownload(client, binding);
-  }
-  expect(calls).toEqual([]);
-  current = { ...inactive, state: "checking" };
-  await resumeDownload(client, binding);
-  current = inactive;
-  await resumeDownload(client, binding);
-  expect(calls).toEqual(["defer", "start"]);
+test.each([
+  ["complete",{complete:true}], ["seed-only",{seedOnly:true}], ["damaged",{integrityError:"piece-mismatch"}],
+  ["storage error",{errorKind:"storage"}], ["running",{state:"downloading"}], ["checking",{state:"checking"}],
+] as const)("a pending resume refuses to start a %s transfer", async (_,change) => {
+    await using f = await transferAction();
+    const authorized = await f.feed.reply();
+    expect(authorized.effects[0]?.action.kind).toBe("resume-transfer");
+    Object.assign(f.client.records.get(f.ref.nativeId)!.snapshot, change);
+    if ("seedOnly" in change) await expect(f.feed.reply()).rejects.toThrow("identity or destination mismatch");
+    else await f.feed.reply();
+    expect(f.client.resumes).toEqual([]);
+  });
+
+test("a recursive registration lock fails and releases the original lock",async()=>{
+  await using f=await transferAction();
+  const key={clientId:f.ref.clientId,infoHash:f.ref.nativeId};
+  await expect(withRegistrationLock(key,()=>withRegistrationLock(key,async()=>false))).rejects.toThrow("Recursive");
+  expect(await withRegistrationLock(key,async()=>true)).toBe(true);
 });

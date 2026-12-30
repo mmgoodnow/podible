@@ -27,7 +27,7 @@ export function videoPorts(settings: Parameters<typeof lifecycle.providers>[0], 
       if (!offers.length && deferred?.length) {
         throw new IndexerSearchError(deferred.map(row => indexerCooldown(row.provider, Date.parse(row.retryAt))));
       }
-      return offers;
+      return {offers,deferred};
     },
   };
 }

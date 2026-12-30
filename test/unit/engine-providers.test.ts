@@ -57,11 +57,11 @@ test("the search adapter preserves every offer and distinguishes unavailable sou
         url: "https://example.invalid/" + i, guid: String(i), infoHash: null, raw: {},
       })), failures: [],
     }));
-    const offers = await provider.search("Orchard");
+    const {offers} = await provider.search("Orchard");
     expect(offers.map(o => o.title)).toEqual(["Orchard MP3", "An obscure volume", "Orchard M4B"]);
     expect(search.mock.calls[0]?.[2]).toBe("audio");
     search.mockResolvedValue({ results: [], failures: [] });
-    expect(await provider.search("Nothing")).toEqual([]);
+    expect(await provider.search("Nothing")).toEqual({offers:[],deferred:[]});
   } finally {
     search.mockRestore();
   }

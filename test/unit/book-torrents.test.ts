@@ -1,7 +1,6 @@
-import { forBookDownloadClient, forBookMember } from "../fixtures/inputs";
+import { forBookDownloadClient } from "../fixtures/inputs";
 import { publication } from "../fixtures/book-publication";
-import { downloadObservation } from "../../src/media/download-observation";
-import { bookMember, validateDirectory, validateDownloadTree } from "../../src/media/book-torrents";
+import { validateDirectory } from "../../src/media/book-torrents";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { transferAction } from "../fixtures/transfer-action";
 import { expect, spyOn, test } from "bun:test";
@@ -82,7 +81,7 @@ async function fixture() {
   };
 }
 
-test("a confirmed book defect blocks hash aliases, resume and import, not unrelated blank keys", async () => {
+test("a confirmed book defect blocks hash aliases and import, not unrelated blank keys", async () => {
   const f = await fixture();
   try {
     const { binding } = await f.attach();
@@ -93,9 +92,6 @@ test("a confirmed book defect blocks hash aliases, resume and import, not unrela
     expect(f.repo.releaseHealth.isOfferBlocked({key:"",infoHash:binding.info_hash.toUpperCase()})).toBe(true);
     expect(() => f.repo.releaseHealth.assertEligible("",binding.info_hash)).toThrow("confirmed defective");
     const downloads = bookDownloadClient(forBookDownloadClient(f.repo), f.client);
-    const watch = downloadObservation([bookMember(forBookMember(f.repo),binding,()=>{},()=>{},f.client)]);
-    watch.record((await watch.read())[0]!,0);
-    await expect(watch.resume(0)).rejects.toThrow("confirmed defective");
     await expect(downloads.getImportSource(binding.info_hash)).rejects.toThrow("confirmed defective");
   } finally { await f.close(); }
 });
@@ -248,7 +244,7 @@ test("unsafe metainfo and symlinked roots are rejected before an external add", 
     const outside = path.join(f.root, "outside");
     await fs.mkdir(outside);
     await fs.symlink(outside, path.join(f.root, ".podible"));
-    await expect(f.reserve()).rejects.toThrow("Unsafe managed");
+    await expect(f.reserve()).rejects.toThrow("traverses a symlink");
     expect(f.client.adds).toHaveLength(0);
   } finally {
     await f.close();
@@ -328,8 +324,8 @@ test("a missing orphan is observed as absent without changing ownership or addin
     const { binding } = await f.attach();
     f.repo.catalog.deleteBook(f.book.id);
     f.client.records.clear();
-    const member = bookMember(forBookMember(f.repo),binding,()=>{},()=>{},f.client);
-    expect(await downloadObservation([member]).read()).toEqual([null]);
+    const downloads = bookDownloadClient(forBookDownloadClient(f.repo), f.client);
+    await expect(downloads.inspect(binding.info_hash)).rejects.toThrow();
     expect(f.repo.bookTorrents.get(binding.info_hash)?.book_id).toBe(f.book.id);
     expect(f.client.adds).toHaveLength(1);
   } finally {
@@ -385,25 +381,6 @@ test("a persisted intent refuses a replacement root or unowned torrent directory
     await expect(validateDirectory(binding)).rejects.toThrow("root identity changed");
     expect(await fs.readdir(binding.root_path)).toHaveLength(0);
     expect(f.client.adds).toHaveLength(1);
-  } finally {
-    await f.close();
-  }
-});
-
-test("retries reject symlinks before resuming an owned torrent", async () => {
-  const f = await fixture();
-  try {
-    const binding = await f.reserve();
-    const record = [...f.client.records.values()][0]!;
-    const outside = path.join(f.root, "outside.mp3");
-    await fs.writeFile(outside, "do not overwrite");
-    await fs.symlink(outside, record.files[0]!.path);
-    const resumes = f.client.resumes.length;
-    await expect(validateDownloadTree(await validateDirectory(binding),inspectMetainfo(metainfo()),bookContentRoot(f.root))).rejects.toThrow(
-      "Unsafe managed book download file",
-    );
-    expect(f.client.resumes).toHaveLength(resumes);
-    expect(await fs.readFile(outside, "utf8")).toBe("do not overwrite");
   } finally {
     await f.close();
   }

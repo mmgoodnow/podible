@@ -43,7 +43,10 @@ export function bookClient(root:string, complete:Record<string,Buffer>, clientId
   return client;
 }
 
-export function journeyClient(services: Partial<WorkerHost>): Pick<TorrentClient,"id" | "inspect" | "ensureAdded"> {
+// Book fixtures bind their client through bookProviders. This handle lets
+// tests inspect the same client without passing it to the worker.
+export type JourneyServices = Partial<WorkerHost> & { bookTorrentClient?: MockBookTorrentClient };
+export function journeyClient(services: JourneyServices): Pick<TorrentClient,"id" | "inspect" | "ensureAdded" | "removeRecord" | "resume"> {
   const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client;
   if (!client) throw Error("Missing transfer client");
   return client;
@@ -157,7 +160,7 @@ export async function bookJourney(f: Host) {
     expect(stream.status).toBe(206);
     expect(Buffer.from(await stream.arrayBuffer())).toEqual(Buffer.from(bytes.subarray(0, 32)));
   }
-  const sent = await recover(f, request.jobId!, { bookTorrentClient:client }, items, client, verifyPlayback);
+  const sent = await recover(f, request.jobId!, {}, items, client, verifyPlayback);
   expect(sent).toEqual([nativeId]);
   return { nativeId, items };
 }
@@ -184,7 +187,7 @@ export async function testBookJourney(f:Host,clientId:string) {
   const {acquisitionId} = queueBookSelection(forQueueBookSelection(f.repo),{bookId,mediaType:"ebook",
     parts:[{...source,guid:source.providerGuid,mediaType:"ebook"}]});
   const items = ["ebook:"+bookId];
-  expect(await recover(f,f.repo.jobs.acquisitionReceipt(acquisitionId),{bookTorrentClient:client},items,client)).toEqual([nativeId]);
+  expect(await recover(f,f.repo.jobs.acquisitionReceipt(acquisitionId),{},items,client)).toEqual([nativeId]);
   return {client,nativeId,items};
 }
 

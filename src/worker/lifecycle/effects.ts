@@ -22,6 +22,29 @@ import { AdvertisedHashMismatch, inspectMetainfo } from "../../media/metainfo";
 import { TorrentNotFoundError, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "../../media/torrent-client";
 import { downloadDirectory } from "../../media/storage-paths";
 
+// Transmission may write either name. Only private, regular files can
+// be resumed. A read-only seed is verified separately against its sources.
+function assertWritableDownload(directory:string, files:readonly {path:string}[]) {
+  if (realpathSync(directory)!==directory) throw Error("Unsafe writable download directory");
+  const checked = new Set<string>();
+  for (const file of files) {
+    let parent=directory;
+    const parts=file.path.split("/");
+    const name=parts.pop()!;
+    for (const part of parts) {
+      parent=path.join(parent,part);
+      if (checked.has(parent)) continue;
+      const entry=lstatSync(parent,{throwIfNoEntry:false});
+      if (entry && !entry.isDirectory()) throw Error("Unsafe writable download directory");
+      checked.add(parent);
+    }
+    for (const leaf of [name,name+".part"]) {
+      const entry=lstatSync(path.join(parent,leaf),{throwIfNoEntry:false});
+      if (entry && (!entry.isFile() || entry.nlink!==1)) throw Error("Unsafe writable download file");
+    }
+  }
+}
+
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
 type Boundary = PeerBoundary & {
@@ -174,8 +197,8 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     case "search": {
       const query = requireValue(catalog.searches.find(q=>q.id===action.query));
       const search = {endpoint:action.endpoint,query:query.id,items:action.items};
-      let offers;
-      try { offers = await providerRead(check, () => io.search(query.text), boundary.searchHold?.(session.turn)); }
+      let batch;
+      try { batch = await providerRead(check, () => io.search(query.text), boundary.searchHold?.(session.turn)); }
       catch (error) {
         if (!(error instanceof OperationDeferred) || !state.attempts.some(a=>a.phase==="receiving" && a.reason==="no-progress"))
           throw error;
@@ -183,12 +206,16 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         return {result:{kind:"discovery",search:{...search,status:"unavailable",
           retryAt:new Date((state.transfers.find(t=>t.progress)?.progress?.now ?? Date.now())+error.delayMs).toISOString()},batches:[]},facts:{offers:[],listings:[],admissions:[],devices:[]}};
       }
+      const {offers,deferred}=batch;
       if (!offers.length) return {result:{kind:"discovery",search:{...search,status:"empty"},batches:[]},
         facts:{offers:[],listings:[],admissions:[],devices:[]}};
       const rows=offers.map(offer=>({offer,origin:{via:"search" as const,endpoint:offer.provider,
         query:query.id,text:query.text}}));
       const {input,facts}=await observeListings(rows,setup,discovery,boundary,session.input.id);
-      return {result:{kind:"discovery",search:{...search,status:"answered"},batches:[input]},facts};
+      // Use viable results immediately. Only an unresolved search needs the
+      // earliest retry deadline, and only the deadline goes into the journal.
+      const retryAt=deferred?.map(row=>row.retryAt).sort()[0];
+      return {result:{kind:"discovery",search:{...search,status:"answered",...(retryAt && {retryAt})},batches:[input]},facts};
     }
     case "read-listings":
     case "read-files": {
@@ -242,7 +269,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           feed?.via==="feed" ? feed.endpoint : undefined) : o;
       const origin=source.foundBy.find(v=>v.via==="search" && v.endpoint===o.provider);
       const refresh=boundary.restored && o.inboxId===undefined && origin?.via==="search" ?
-        () => io.search(origin.text,o.provider) : undefined;
+        async () => (await io.search(origin.text,o.provider)).offers : undefined;
       try {
         const bytes=await providerRead(check, () => fetchRetainedMetainfo(check,current,offer=>io.metainfo(offer),refresh));
         const {metainfo,metadata:meta}=readRelease(bytes,o.infoHash);
@@ -434,9 +461,13 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
                 current.state!=="inactive" || current.registrationDigest!==selected.registration || blocked() ||
                 current.location.relativePath!==placement.target || current.location.rootId!==io.rootId)
               throw Error("Changed recovery destination");
+            assertWritableDownload(directory,meta.files);
             await io.client.resume(ref);
           });
-        } else if (!blocked()) await io.client.resume(ref);
+        } else if (!blocked()) {
+          assertWritableDownload(directory,meta.files);
+          await io.client.resume(ref);
+        }
       }
       // A denied add can still have happened. Keep custody and journal the
       // new admission alongside this receipt, including the verified hash.

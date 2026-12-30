@@ -1,4 +1,4 @@
-import { forBookDownloadClient, forBookViewEntries, forReconcileBookStorage } from "../fixtures/inputs";
+import { forBookViewEntries, forReconcileBookStorage } from "../fixtures/inputs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import bencode from "bencode";
@@ -7,7 +7,7 @@ import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { dispatchSelection, manualSnatch } from "../fixtures/snatch";
-import { bookDownloadClient } from "../../src/media/book-torrents";
+import { transferPorts } from "../fixtures/transfer-ports";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookViewEntries } from "../../src/library/book-storage";
 import { reconcileBookStorage } from "../../src/library/book-publication";
@@ -221,7 +221,7 @@ try {
     bencode.encode({
       "url-list": ["http://127.0.0.1:18080/seed/book.pdf"],
       info: {
-        name: "book.pdf",
+        name: "Transmission fixture.pdf",
         length: bookBytes.length,
         "piece length": 16384,
         pieces: createHash("sha1").update(bookBytes).digest(),
@@ -232,6 +232,7 @@ try {
   using bookDb = openDatabase(":memory:");
   const bookRepo = testStores(bookDb);
   const settings = bookRepo.settings.ensureSettings();
+  settings.retention.minimumFreeBytes = 1024 ** 2; // Isolated 128 MiB tmpfs.
   settings.libraryRoot = libraryRoot;
   bookRepo.settings.updateSettings(settings);
   const book = bookRepo.catalog.createBook({
@@ -250,48 +251,48 @@ try {
     url: "http://127.0.0.1:18080/torrent/book",
     sizeBytes: bookBytes.length,
   } as const;
-  const snatch = await manualSnatch(
-    bookRepo,
-    settings,
-    selection,
-    { bookTorrentClient: bookClient },
-  );
-  const downloadClient = bookDownloadClient(forBookDownloadClient(bookRepo), bookClient);
+  const bound = transferPorts(bookClient);
+  const snatch = await manualSnatch(bookRepo,settings,selection);
+  const refBook = {clientId:bookClient.id,nativeId:snatch.release.info_hash};
   const bookDeadline = Date.now() + 90_000;
   const dispatch = operationDispatcher({
-    db: bookRepo.db, getSettings: () => settings, bookTorrentClient: bookClient,
+    db: bookRepo.db, getSettings: () => settings, downloadNetworkAvailable: async () => true,
   });
-  while (bookRepo.jobs.getJob(snatch.jobId)!.status !== "succeeded") {
-    if (Date.now() > bookDeadline)
-      throw new Error("Book webseed transfer and import timed out");
+  while (snatch.operation().status !== "done") {
+    if (snatch.operation().status==="failed" || Date.now() > bookDeadline)
+      throw Error("Book webseed transfer and import failed: "+JSON.stringify(snatch.operation()));
     if (!await dispatch()) {
       await Bun.sleep(200);
-      if ((await downloadClient.inspect(snatch.release.info_hash)).complete)
-        bookRepo.operations.signalTransfers("torrent:" + snatch.release.info_hash);
+      if ((await bookClient.inspect(refBook)).complete)
+        bookRepo.operations.signalTransfers("torrent:" + refBook.nativeId);
     }
   }
-  if (!(await downloadClient.inspect(snatch.release.info_hash)).complete)
-    throw new Error("Book job finished without a complete transfer");
-  if (bookRepo.jobs.listJobsByType("import").length) throw new Error("Unexpected separate import job");
+  bound.mockRestore();
+  if (!(await bookClient.inspect(refBook)).complete)
+    throw new Error("Acquisition finished without a complete transfer");
+  if (bookRepo.jobs.listJobsByType("local_files").length) throw new Error("Unexpected separate import job");
   const asset = bookRepo.assets.listAssetsByBook(book.id)[0]!;
   const imported = bookRepo.assets.getAssetFiles(asset.id)[0]!;
-  const bookSource = (
-    await downloadClient.getImportSource(snatch.release.info_hash)
-  ).selectedPaths[0]!;
+  const bookSource = (await bookClient.files(refBook))[0]!.path;
   const [sourceStat, importedStat] = await Promise.all([
     fs.stat(bookSource),
     fs.stat(imported.path),
   ]);
   if (
+    !(await fs.lstat(bookSource)).isSymbolicLink() ||
+    await fs.realpath(bookSource) !== imported.path ||
     sourceStat.ino !== importedStat.ino ||
     sourceStat.dev !== importedStat.dev ||
     !(await fs.readFile(imported.path)).equals(bookBytes)
   )
     throw new Error(
-      "Book import did not preserve bytes with a same-filesystem hardlink",
+      "Book import did not preserve bytes with a managed symlink",
     );
   if ((await fs.lstat(imported.path)).isSymbolicLink() || !imported.path.includes("/.podible/content/"))
     throw new Error("Book DB must reference canonical content, not a symlink view");
+  // The managed asset is already readable. The filesystem view is built
+  // during reconciliation, just as it is when a link is lost.
+  await reconcileBookStorage(forReconcileBookStorage(bookRepo), libraryRoot);
   const view = bookViewEntries(forBookViewEntries(bookRepo), libraryRoot)[0]!;
   const viewPath = path.join(libraryRoot, view.relativePath);
   if (!(await fs.lstat(viewPath)).isSymbolicLink() || !(await fs.readFile(viewPath)).equals(bookBytes))
@@ -306,35 +307,27 @@ try {
     path.join(libraryRoot, ".podible", "downloads"),
     directory,
   );
-  if (
-    !(
-      await bookDownloadClient(
-        forBookDownloadClient(bookRepo),
-        restartedBookClient,
-      ).inspect(snatch.release.info_hash)
-    ).complete
-  )
+  using rebound=transferPorts(restartedBookClient);
+  if (!(await restartedBookClient.inspect(refBook)).complete ||
+      (await restartedBookClient.files(refBook))[0]?.path!==bookSource)
     throw new Error("Daemon restart lost the book's download binding");
-  const repeated = await manualSnatch(
-    bookRepo,
-    settings,
-    selection,
-    { bookTorrentClient: restartedBookClient },
-  );
-  if (!repeated.idempotent || repeated.jobId !== snatch.jobId || repeated.release.id !== snatch.release.id ||
-      bookRepo.bookReleases.forBook(book.id).length !== 1)
+  // A hashless selection may be assessed again after the original request
+  // finished. Replay must leave the same publication and registration intact.
+  const repeated=await dispatchSelection(bookRepo,settings,{...selection,parts:[selection]});
+  if (repeated.operation().status!=="done" || bookRepo.bookReleases.forBook(book.id).length !== 1 ||
+      bookRepo.assets.listAssetsByBook(book.id)[0]?.id!==asset.id)
     throw new Error("Book retry duplicated its release");
   // A newly advertised hash changes the selection, but not the source.
   const retry = await dispatchSelection(bookRepo, settings, {
     bookId: book.id, mediaType: "ebook",
-    parts: [{ provider: selection.provider, title: selection.title, url: selection.url, infoHash: snatch.release.info_hash }],
-  }, { bookTorrentClient: restartedBookClient });
+    parts: [{ ...selection, infoHash: snatch.release.info_hash }],
+  });
   const releases = bookRepo.bookReleases.forBook(book.id);
-  if (retry.job.status !== "succeeded" || releases.length !== 1 || releases[0]?.id !== snatch.release.id ||
+  if (retry.operation().status !== "done" || releases.length !== 1 || releases[0]?.id !== snatch.release.id ||
       bookRepo.assets.listAssetsByBook(book.id).length !== 1)
     throw new Error("Book retry with a known hash did not reuse the committed release");
   console.log(
-    "Book Transmission acceptance: real webseed transfer, private client binding, download/import handoff, zero-copy hardlink, restart and idempotency passed",
+    "Book Transmission acceptance: real webseed transfer, private client binding, download/import handoff, managed symlink, restart and idempotency passed",
   );
   await stop();
   daemon = undefined;

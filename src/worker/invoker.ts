@@ -21,11 +21,8 @@ import { methods, type Binding } from "./binding";
 
 import type { BaseTurn, ExecutionTurn, ServiceResult, MaintenanceKind } from "./turn";
 import { discoveryBindings, indexerSources, type DiscoveryProviders } from "./bindings/discovery";
-import type { TorrentClient } from "../media/torrent-client";
 import type { MovieServices } from "../movies/operations";
 import type { TvServices } from "../tv/runtime";
-import type { TvInspectionStore } from "../tv/inspection";
-import type { CrossSeedAdapters } from "../media/cross-seed";
 import { bindings as diagnosis } from "./bindings/diagnosis";
 import { bindings as library } from "./bindings/library";
 import { bindings as maintenance } from "./bindings/maintenance";
@@ -36,14 +33,11 @@ import { bindings as sync } from "./bindings/sync";
 export type WorkerStartup = DiscoveryProviders & Parameters<typeof maintenance>[1] &
   Parameters<typeof diagnosis>[1] & Parameters<typeof library>[1] & Parameters<typeof sync>[1] & {
   db: Database;
-  bookTorrentClient?: TorrentClient;
   movieServices?: MovieServices;
   tvServices?: TvServices;
-  crossSeedAdapters?: CrossSeedAdapters;
   downloadNetworkAvailable?(): Promise<boolean>;
   onAcquisitionChange?(): void;
   onPlexChange?(section: string, wake: () => void): () => void;
-  afterBatch?: TvInspectionStore["afterBatch"];
   transferMetricsAdapters?: TransferMetricsAdapters;
   activeLocks?: Set<string>;
   shouldStop?(): boolean;
@@ -97,7 +91,7 @@ function serviceBindings(host: WorkerStartup, options: WorkerOptions, registrati
   return { lookup };
 }
 
-export type WorkerOptions = Pick<WorkerStartup, "backfill" | "chapterDeps" | "coverDeps" | "afterBatch"> & {
+export type WorkerOptions = Pick<WorkerStartup, "backfill" | "chapterDeps" | "coverDeps"> & {
   observeDisk?: typeof observeRetentionDisk;
   publicationPending?():void;
   stallMs?: number;
