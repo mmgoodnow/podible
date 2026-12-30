@@ -7,7 +7,7 @@ import { hashSessionToken } from "../../src/auth";
 import type { AudioEdition } from "../../src/library/audio-editions";
 import { openDatabase } from "../../src/db";
 import { appRouter } from "../../src/trpc";
-import { restore } from "../../src/worker/lifecycle/session";
+import { restore } from "../../src/runtime/lifecycle-session";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bookProviders, bookTorrent } from "./book-providers";

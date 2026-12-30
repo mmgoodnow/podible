@@ -6,22 +6,99 @@ import type { File, Inspection, Notice, Publication, Transfer, Version } from "@
 import type { Listing } from "@podible/engine/values/evidence";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { attemptScope, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
-import { adoptBookContent } from "../../library/book-storage";
+import { adoptBookContent, assertBookObjects } from "../../library/book-storage";
 import { getDurationSeconds } from "../../media/probe-cache";
 import { sealTransfers } from "./engine-sources";
 import { lostSources, queueNotice, registerTransfer, resolveMembers, type LibraryTarget } from "./engine-library";
-import { fileIdentity, previousExtents, reservationAudience, reservations, retainedMedia } from "./engine-request";
+import { fileIdentity, previousExtents, reservationAudience, reservations, restoredSelections, retainedMedia } from "./engine-request";
+import type { InstalledCatalog } from "../lifecycle-catalog";
+import { sql, typedGet } from "@podible/database";
+import { TorrentRecordsRepo } from "../../db/torrent-records";
 import { playbackRecord } from "../../db/lifecycle/playback-record";
+
+function outputIdentity(path:string, file:File) {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isFile() || stat.size !== BigInt(file.bytes)) throw Error("Missing ordered content");
+  return fingerprint([path, String(stat.dev), String(stat.ino), String(stat.mtimeNs), file.id, file.revision]);
+}
+
+// Selection, pressure and retirement all require the same inspected objects.
+// A seed path may now be independent, so verify the managed object directly.
+export function orderedDestination(root:string, items:readonly {files:readonly File[]; output:unknown}[]) {
+  const paths=items.map(({files,output})=>{
+    if (!Array.isArray(output) || !files.length || output.length!==files.length) throw Error("Missing ordered output");
+    return files.map((file,index)=>{
+      const {path,identity}=output[index];
+      if (identity!==outputIdentity(path,file)) throw Error("Changed ordered object");
+      return path as string;
+    });
+  });
+  return { paths,digest:fingerprint([root,paths]),
+    storage:()=>assertBookObjects(root,paths.flat()),
+    validate() {
+      for (const [i,{files,output}] of items.entries()) for (const [j,file] of files.entries())
+        if (!Array.isArray(output) || outputIdentity(paths[i]![j]!,file)!==output[j].identity)
+          throw Error("Changed ordered object");
+    },
+  };
+}
+
+export function assertOrderedSelection(db:Database,item:string,version:string,publisher:string,files:readonly File[],output:unknown) {
+  if (!typedGet(db,sql`SELECT 1 FROM lifecycle_publications WHERE item_id=${item}
+      AND publisher_id=${publisher} AND status='active' AND version_id=${version}`))
+    throw Error("Changed ordered selection");
+  const selected=new LifecycleStore(db).reuseFiles([item]).get(item)!;
+  if (!Array.isArray(output) || selected.length!==files.length || selected.some((entry,i)=>
+      entry.id!=="managed:"+output[i].identity || entry.path!==output[i].path || entry.sizeBytes!==files[i]!.bytes))
+    throw Error("Changed ordered membership");
+}
+
+// Read-only scopes from the actual installed catalogs. A missing declaration,
+// changed work or foreign custody never becomes a maintenance capability.
+export function orderedStorage(db:Database, catalogs:readonly InstalledCatalog[]) {
+  const entries=new Map(catalogs.flatMap(c=>c.entries.map(e=>[e.work.workId,{family:c.identity.family,items:e.work.items}] as const)));
+  const records=new TorrentRecordsRepo(db);
+  function lookup(clientId:string,nativeId:string) {
+    if (!entries.size) return;
+    const row=records.get(clientId,nativeId);
+    if (!row || row.backend!==null) return;
+    const owner=typedGet(db,sql<{work:string;family:string}>`
+      SELECT c.work_id work,w.family FROM lifecycle_transfer_custody c JOIN lifecycle_works w ON w.id=c.work_id
+      WHERE c.transfer_id=${row.transfer_id}`);
+    const entry=owner && entries.get(owner.work);
+    if (!owner || !entry || entry.family!==owner.family || entry.items.length!==1) return;
+    const {id,format}=entry.items[0]!;
+    if (!typedGet(db,sql`SELECT 1 FROM lifecycle_items WHERE id=${id} AND format=${format} AND work_id=${owner.work}`)) return;
+    return {...row,registeredWork:owner.work,registeredItem:id};
+  }
+  return {
+    lookup,
+    async verify(root:string, version:string, item:string, publisher:string,
+      rows:readonly {id:string;path:string;nativeId:string;clientId:string}[]) {
+      const {publication,inspections,proof}=playbackRecord(db,{active:version,item,publisher});
+      if (!rows.length || rows.length!==publication.bindings.length) throw Error("Missing ordered membership");
+      const files=publication.bindings.map((binding,i)=>{
+        const row=rows[i]!;
+        if (lookup(row.clientId,row.nativeId)?.registeredItem!==item) throw Error("Changed ordered custody");
+        const file=inspections.find(c=>c.files[binding.index]?.id===binding.file)?.files[binding.index];
+        if (!file || file.revision!==binding.revision || row.path!==proof.outputs[i].path ||
+            row.id!=="managed:"+proof.outputs[i].identity) throw Error("Changed ordered output");
+        return file;
+      });
+      const destination=orderedDestination(root,[{files,output:proof.outputs}]);
+      await destination.storage();
+      const identities=files.map((file,i)=>fileIdentity(file,rows[i]!.path));
+      if (fingerprint([version,item,publication.bindings,identities])!==proof.evidence) throw Error("Changed ordered evidence");
+      destination.validate();
+      assertOrderedSelection(db,item,version,publisher,files,proof.outputs);
+    },
+  };
+}
 
 // The existing items transport grants a catalog work, never a destination
 // filename or a release. Supply the same data and effects as the native views.
 export function orderedLibrary(db: Database, acquisitionId: string, settings: AppSettings, family: string,
   readers: readonly Registration[], check: () => void) {
-  const outputIdentity = (path: string, file: File) => {
-    const stat = lstatSync(path, { bigint: true });
-    if (!stat.isFile() || stat.size !== BigInt(file.bytes)) throw Error("Missing ordered content");
-    return fingerprint([path, String(stat.dev), String(stat.ino), String(stat.mtimeNs), file.id, file.revision]);
-  };
   function verifiedOutput(target:LibraryTarget, version:Version, files:readonly File[], publication:Publication) {
     const { selected,origins,bindings,evidence } = resolveMembers(db,target,version,files);
     if (publication.result.kind !== "ready" || publication.version !== version.id ||
@@ -53,7 +130,7 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
         r.active !== first.active || r.publisher !== first.publisher)) throw Error("Unverified ordered reservation");
     const declarations = readers.filter(r => r.format === first.format && r.catalog?.family === family);
     const entries = declarations.flatMap(r => r.catalog!.entries).filter(e => e.catalog.work === first.work);
-    if (declarations.length !== 1 || entries.length !== 1 || declarations[0]!.source !== "audio")
+    if (declarations.length !== 1 || entries.length !== 1)
       throw Error("Unsupported ordered destination");
     const catalog = entries[0]!.catalog;
     if (catalog.items.length !== 1 || rows.some(r => r.item !== catalog.items[0]!.id ||
@@ -61,7 +138,8 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
     const { demands, withdrawn } = reservationAudience(db, rows, { recovery: true, requireUser: true });
     const media = {files:[] as File[],inspections:[] as Inspection[]};
     const active: Version[] = [];
-    if (first.active && first.publisher !== acquisitionId) {
+    const restored = first.active ? restoredSelections(db,acquisitionId,[first.item]) : undefined;
+    if (!restored && first.active && first.publisher !== acquisitionId) {
       if (!first.publisher) throw Error("Missing ordered publisher");
       const { version,publication,inspections } = playbackRecord(db,{active:first.active,publisher:first.publisher,item:first.item});
       if (version.id !== first.active) throw Error("Changed ordered version");
@@ -80,7 +158,7 @@ export function orderedLibrary(db: Database, acquisitionId: string, settings: Ap
       })),media);
       active.push({...version,status:"active"});
     }
-    return { catalog, demands, withdrawn, active, ...media, format: first.format, acquisition: first.acquisition,
+    return { catalog, demands, withdrawn, active, restored, ...media, format: first.format, acquisition: first.acquisition,
       extents: previousExtents(db, acquisitionId, [first.item]) };
   }
   const initial = current();

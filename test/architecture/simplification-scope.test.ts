@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { renameSync } from "node:fs";
 import { readRequest } from "../../src/runtime/persistence/engine-request";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import type { Setup } from "../../src/worker/lifecycle/session";
+import type { Setup } from "../../src/runtime/lifecycle-session";
 import type { RecoveryResource, RecoveryResult } from "../../src/media/recovery-types";
 import { albumOffers, albumRegistration } from "../fixtures/album-family/lifecycle";
 import { fixture } from "../fixtures/pressure";

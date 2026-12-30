@@ -1,12 +1,15 @@
 import type { Database } from "bun:sqlite";
-import { sql, typedGet } from "@podible/database";
+import { sql, typedAll, typedGet } from "@podible/database";
 import { z } from "zod";
 import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
 import type { Defect } from "@podible/engine/values/engine";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { ApplicationError } from "../../application/error";
 import type { MediaType } from "../../app-types";
-import { readRequest } from "./engine-request";
+import { readActive, readRequest, type Retained } from "./engine-request";
+import { builtinIdentities } from "@podible/application/formats";
+import { verifiedSelection } from "../../db/lifecycle/availability";
+import type { CreateScreenIssue } from "../../issues/contracts";
 import type { LibraryStore } from "../../db/library-store";
 import { assets, bookReleases, catalog } from "./books";
 import { operations } from "./operations";
@@ -69,6 +72,64 @@ export function reconcileDownloaded(db: Database, store: LibraryStore, releaseId
   operations(db, guard).wake(owner.id);
 }
 
+const unavailable = () => new ApplicationError(-32000, "No matching requested publication", { error: "not_found" });
+
+// Both report surfaces submit the same evidence. The reducer verifies the
+// claimant, current version and the exact inspected member before recording it.
+function recordReport(db: Database, request: ReturnType<typeof readRequest>, item: string, userId: number, file: Retained) {
+  const demand = request.demands.find(d => d.item === item && d.actor === String(userId) && d.state === "wanted");
+  const version = request.active.find(v => v.item === item);
+  if (!version || !demand) throw unavailable();
+  if (!request.defects.some(d => d.version === version.id && d.source?.release === file.offer)) {
+    const defect: Defect = {
+      id: fingerprint([item, version.id, file.offer]), item, version: version.id,
+      problem: "wrong-content", file: file.file.id, source: { release: file.offer, identity: file.origin.native },
+      evidence: { kind: "report", actor: demand.actor, demand: demand.id, generation: demand.generation },
+    };
+    const state = { ...emptySlice([{ scope: "item", id: item, revision: version.id }]),
+      demands: [demand], versions: [version], inspections: request.inspections };
+    const decision = decide(db, state, {
+      id: "report:" + defect.id, at: new Date().toISOString(), event: { kind: "defect", defect },
+    }, undefined, { target: "defect:" + item });
+    if (!decision.changes.some(c => c.kind === "record-defect" && c.defect.id === defect.id)) throw unavailable();
+  }
+}
+
+// A title can be visible without a request. Only an explicit copy on the
+// reporter's own live item can authorize repair. A season pack never grants
+// permission to replace its other episodes.
+export function repairVideo(db: Database, store: LibraryStore, userId: number,
+  subject: CreateScreenIssue["subject"], versionId: number) {
+  if (!db.inTransaction) throw Error("Unfenced video report");
+  if (subject.media === "tv" && !subject.episodeId) return false;
+  const binding = subject.media === "movie" ? builtinIdentities[1] : builtinIdentities[2];
+  const claims = typedAll(db, sql<{ item: string; target: number; request: number; publisher: string }>`
+    SELECT DISTINCT v.item_id AS item, v.target_id AS target, r.id AS request, p.publisher_id AS publisher
+    FROM ${verifiedSelection(db, binding)} v JOIN lifecycle_publications p USING(item_id,version_id)
+    JOIN lifecycle_demands d ON d.item_id=v.item_id AND d.withdrawn_at IS NULL AND d.user_id=${userId}
+    JOIN ${sql.table(subject.media + "_request_keys")} r ON r.target_id=v.target_id
+      AND r.user_id=d.user_id AND d.id=${subject.media + ":"} || r.id
+    WHERE v.version=${versionId} AND p.status='active' AND p.publisher_id IS NOT NULL
+      AND ${subject.media === "movie" ? sql`v.movie_id IN (SELECT id FROM movies WHERE tmdb_id=${subject.tmdbId})` :
+        sql`v.entry_id=${subject.entryId} AND v.episode_id=${subject.episodeId!}
+          AND NOT EXISTS (SELECT 1 FROM tv_episode_absences WHERE target_id=v.target_id AND episode_id=v.episode_id)`}
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=v.item_id)
+    ORDER BY r.id`);
+  const claim = claims[0];
+  if (!claim || claims.some(c => c.item !== claim.item)) return false;
+  const retained: Retained[] = [];
+  const current = readActive(db, claim.item, { files: [], inspections: [], retained });
+  if (!current || current === "unverified" || retained.length !== 1) return false;
+  const { primary } = store.admit(subject.media === "movie"
+    ? { kind: "movie", targetId: claim.target, reason: "recovery", signal: true, exclude: Number(claim.publisher.split(":")[1]) }
+    : { kind: "tv", requestId: claim.request, episodes: [subject.episodeId!], reason: "recovery", signal: true });
+  if (!primary) throw unavailable();
+  const request = readRequest(db, primary.acquisition.id);
+  if (!request.active.some(v => v.item === claim.item && v.id === current.id)) throw unavailable();
+  recordReport(db, request, claim.item, userId, retained[0]!);
+  return true;
+}
+
 type Report = { userId: number; bookId: number; mediaType: MediaType; releaseId: number; assetIds: number[] };
 
 // Admission, the viewer's live request and the exact published source are
@@ -76,7 +137,6 @@ type Report = { userId: number; bookId: number; mediaType: MediaType; releaseId:
 export function repairBook(db: Database, store: LibraryStore, report: Report) {
   const { userId, bookId, mediaType, releaseId, assetIds } = report;
   const item = mediaType + ":" + bookId;
-  const unavailable = () => new ApplicationError(-32000, "No matching requested publication", { error: "not_found" });
   return store.transaction(() => {
     const selected = typedGet(db, sql<{ version: string; count: number }>`
       SELECT p.version_id AS version, count(*) AS count FROM lifecycle_publications p
@@ -88,24 +148,10 @@ export function repairBook(db: Database, store: LibraryStore, report: Report) {
       reason: "recovery", intent: "attempt", signal: true });
     if (!primary) throw unavailable();
     const request = readRequest(db, primary.acquisition.id);
-    const demand = request.demands.find(d => d.item === item && d.actor === String(userId) && d.state === "wanted");
-    const version = request.active.find(v => v.item === item);
     const sources = request.retained.filter(r => r.origin.release === "book:" + releaseId);
     const file = sources[0];
-    if (!version || !file || !demand || selected.version !== "book:" + request.manifestation) throw unavailable();
-    if (!request.defects.some(d => d.version === version.id && d.source?.release === file.offer)) {
-      const defect: Defect = {
-        id: fingerprint([item, version.id, file.offer]), item, version: version.id,
-        problem: "wrong-content", file: file.file.id, source: { release: file.offer, identity: file.origin.native },
-        evidence: { kind: "report", actor: demand.actor, demand: demand.id, generation: demand.generation },
-      };
-      const state = { ...emptySlice([{ scope: "item", id: item, revision: version.id }]),
-        demands: [demand], versions: [version], inspections: request.inspections };
-      const decision = decide(db, state, {
-        id: "report:" + defect.id, at: new Date().toISOString(), event: { kind: "defect", defect },
-      }, undefined, { target: "defect:" + item });
-      if (!decision.changes.some(c => c.kind === "record-defect" && c.defect.id === defect.id)) throw unavailable();
-    }
+    if (!file || selected.version !== "book:" + request.manifestation) throw unavailable();
+    recordReport(db, request, item, userId, file);
     return { jobId: store.acquisitionReceipt(primary.acquisition.id), rejectedSourcePathsCount: sources.length };
   });
 }

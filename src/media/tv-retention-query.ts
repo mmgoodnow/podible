@@ -1,3 +1,4 @@
+import { fileLocations } from "./file-locations";
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
@@ -61,7 +62,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!typedGet(db, sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'`);
     const losses = hasLossTable && fileIds.length ? typedAll(db, dbSql.selectFrom("media_content_losses").select("file_id").where("file_id", "in", fileIds).limit(21)) : [];
-    const shared = new Set(protectedObjects(db, fileIds,
+    const shared = new Set(protectedObjects(db, fileLocations, fileIds,
       selected.map(row=>({item:"tv:"+scope.targetId+":"+row.episode_id,version:"tv:"+row.version_id}))).map(row => row.file_id));
     let referencesKnown = true;
     for (const { name } of retentionRelations(db)) {

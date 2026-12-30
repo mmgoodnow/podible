@@ -3,12 +3,15 @@ import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { z } from "zod";
 import { VersionStore } from "./versions";
 
+// Plans carry legacy UUIDs, stable object keys, or the full lifecycle
+// identity of an adopted object. Each remains one path-safe component.
+export const removalFileId = z.union([z.string().uuid(),z.string().regex(/^(?:managed:)?[a-f0-9]{64}$/)]);
 const receipt = z.looseObject({
   outcome:z.enum(["evicted","superseded"]),
-  present:z.array(z.string().uuid()),
-  absent:z.array(z.string().uuid()),
+  present:z.array(removalFileId),
+  absent:z.array(removalFileId),
 });
-const membership = z.object({files:z.array(z.object({id:z.string().uuid()})).min(1)});
+const membership = z.object({files:z.array(z.object({id:removalFileId})).min(1)});
 
 export function removalResult(plan:unknown, value:unknown) {
   const {files} = membership.parse(plan);

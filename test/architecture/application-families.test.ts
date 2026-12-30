@@ -65,6 +65,8 @@ test("A4.1 reject absent duplicate and mismatched family bindings before effects
   for (const [lifecycleReaders,reason] of [
     [[{...albumRegistration,catalog:undefined}],/ambiguous lifecycle catalog/],
     [[albumRegistration,albumRegistration],/ambiguous lifecycle catalog/],
+    [[{...albumRegistration,source:"tv"}],/Unsupported ordered storage source/],
+    [[{...albumRegistration,source:undefined}],/Unsupported ordered storage source/],
     [[{...albumRegistration,format:"ebook"}],/ambiguous lifecycle catalog/],
     [[{...albumRegistration,catalog:badCatalog}],/ambiguous catalog work/],
     [[{...albumRegistration,format:"unrelated"}],/ambiguous catalog item/],

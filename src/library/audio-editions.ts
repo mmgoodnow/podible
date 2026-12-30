@@ -1,5 +1,5 @@
 import {
-  audioEditionLabels, audioEditionSchema, performancePolicy as policy, performanceSchema as constraints,
+  audioEditionLabels, audioEditionSchema, performancePolicy as policy, parseEditionRequest, type EditionRequest,
   type AudioEdition, type PerformanceConstraints as Constraints,
 } from "@podible/books/performance";
 import { z } from "zod";
@@ -14,20 +14,6 @@ type Decision = Pick<LibraryStore,"discoveryDecision">;
 type EditionStatusReads = Decision & Pick<LibraryStore,"latestDiscovery" | "discoveryProgress"> & {
   assets: Pick<BookAssets,"editions"|"selectedRecording">;
 };
-
-const id = z.int().positive();
-const decision = z.strictObject({
-  policy:z.string(), bookId:id, edition:audioEditionSchema, spec:constraints.optional(), specific:z.literal(true).optional(),
-  noMatch:z.literal(true).optional(),
-  candidate:z.strictObject({id,count:id,ready:z.literal(true).optional()}).optional(),
-});
-type EditionRequest = z.infer<typeof decision>;
-
-export function parseEditionRequest(data: unknown) {
-  const request = decision.parse(data);
-  if (request.policy !== policy(request.edition,request.spec ?? {})) throw Error("Audiobook policy changed");
-  return request;
-}
 
 export const audioEditionStatusSchema = z.object({
   edition: audioEditionSchema,
@@ -78,7 +64,7 @@ export function queueAudioEditionRequest(repo: EditionStatusReads & Pick<Library
     repo.admit({kind:"book",bookId,formats:["audio"],performance:{
       policy:policy(edition,spec),edition,existing:existing.jobId,
       required:existing.status==="queued" || existing.status==="searching",
-      decision:decision.parse({bookId,edition,policy:policy(edition,spec),spec:userId == null ? undefined : spec}),
+      decision:parseEditionRequest({bookId,edition,policy:policy(edition,spec),spec:userId == null ? undefined : spec}),
     }});
     return readAudioEditionStatus(repo,bookId,edition,spec);
   });

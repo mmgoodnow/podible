@@ -42,7 +42,7 @@ export async function observeSeedRecords(reader: SeedReader, ids: string[], dead
       ids: unique, fields: ["hashString", "downloadDir", "labels", "files", "leftUntilDone", "secondsSeeding", "error", "status"],
     }), expires]);
     const rows = z.array(torrent).max(unique.length).parse(result.torrents);
-    return (id: string, directory: string, label: "Podible Movies" | "Podible TV") => {
+    return (id: string, directory: string, label: "Podible Movies" | "Podible TV" | "Podible Books") => {
       const matches = rows.filter(row => row.hashString.toLowerCase() === id);
       const row = matches[0];
       if (!unique.includes(id) || matches.length !== 1 || !row || !row.labels.includes(label) ||
@@ -61,7 +61,7 @@ export async function observeSeedRecords(reader: SeedReader, ids: string[], dead
 type MemberProof = { fileId: string; bindingId: number; memberName: string; sha256: string };
 type Binding = ReturnType<typeof seedDownload>;
 type SeedPolicy = {
-  rootId: string; label: "Podible Movies" | "Podible TV"; maxBindings: number; maxObjects: number;
+  rootId: string; label: "Podible Movies" | "Podible TV" | "Podible Books"; maxBindings: number; maxObjects: number;
   obligationId(binding: Binding): string;
 };
 
@@ -75,6 +75,7 @@ export async function observeIndependentSeeds(policy: SeedPolicy, input: {
   budget?: RetentionHashBudget; transmission?: SeedReader | null; seedObservation?: SeedObservation;
   memberProofs?: MemberProof[];
   onVerifiedMembers?: (proofs: MemberProof[]) => void;
+  retainIdentity?: (path:string, stat:import("node:fs").BigIntStats) => void;
 }) {
   const obligations = input.downloads.slice(0, policy.maxBindings).map(download => ({
     id: policy.obligationId(download), remainingSeedableCopies: null as number | null,
@@ -126,6 +127,7 @@ export async function observeIndependentSeeds(policy: SeedPolicy, input: {
         for (const id of download.fileIds) if (!matchesForBinding.has(id) && hashes.get(id) === hash && (!proofs || proofs.some((proof) => proof.fileId === id && proof.memberName === file.name && proof.sha256 === hash))) {
           matchesForBinding.add(id);
           verified.push({ fileId: id, bindingId: download.id, memberName: file.name, sha256: hash });
+          input.retainIdentity?.(found.path,after.stat);
         }
       }
       if (download.fileIds.some((id) => !matchesForBinding.has(id))) return unknown();

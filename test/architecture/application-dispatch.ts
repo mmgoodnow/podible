@@ -107,7 +107,7 @@ export async function runBoundOperations() {
     const [name, operation, grants, input, userId] = rpc.mock.calls[0];
     expect([name, userId]).toEqual(["issues.create", f.reader]);
     expect(Object.is(operation, createIssue)).toBe(true);
-    inspectValue(grants, { fileAndQueueDiagnosis: method }, name, true);
+    inspectValue(grants, { fileReport: method }, name, true);
     inspectValue(input, issue, name + " input", true);
 
     const {run} = observer.query<{run:string}, []>(

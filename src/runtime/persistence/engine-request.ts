@@ -14,7 +14,7 @@ import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality
 import { airedNumber } from "@podible/tv/episodes";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
 import type { Defect, Demand, File, ImportGrant, Inspection, LocalVersion, Restoration, Version } from "@podible/engine/values/engine";
-import { titleTerms } from "../../media/lifecycle-matching";
+import { titleTerms } from "../../lifecycle-matching";
 import { MovieRepo } from "../../movies/repo";
 import { TvRepo } from "../../tv/repo";
 import { fingerprint, RankingStore } from "@podible/lifecycle/rankings";
@@ -348,7 +348,7 @@ export function reportedDefects(db: Database, items: readonly string[],
 // A successful eviction rollback records the waiting writer, exact version
 // and original publisher. This proves restored playback only, never a grant
 // to upgrade an unsupported publication or to replace a different selection.
-function restoredSelections(db: Database, acquisition: string, ids: string[]) {
+export function restoredSelections(db: Database, acquisition: string, ids: string[]) {
   const rows = typedAll(db,sql<Restoration>`
     WITH restored AS MATERIALIZED (
       SELECT h.item_id, h.reference AS proof FROM lifecycle_acquisition_items m

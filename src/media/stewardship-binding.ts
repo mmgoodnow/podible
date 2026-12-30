@@ -7,7 +7,7 @@ import type { StewardshipSource } from "./torrent-stewardship-types";
 import { managedRoots, rootIds, type RootId } from "./managed-roots";
 
 export type Binding = { requiresPublication?: true; key: string; media: RootId; label: string; hash: string;
-  clientId: string; directory: string; root: string; rootToken: string | null; bindingDigest: string };
+  clientId: string; directory: string; root: string; rootToken: string | null; bindingDigest: string; registered?:{work:string;item:string} };
 export const stewardshipPrivateIdSchema = z.string().regex(/^transmission:[a-f0-9-]{36}$/);
 const hashSchema = z.string().regex(/^[a-f0-9]{40}$/);
 
@@ -72,9 +72,11 @@ export function stewardshipBindingFromSettings(settings: StorageRoots | null, so
     root = path.join(managedRoot, "downloads"); directory = path.join(root, parsed.data.relativePath);
     label = `${screenLabels[media]} torrent ${row.id}`;
   }
-  return { ...(engineBook && {requiresPublication:true as const}), key: digest([source, privateId, hash]), media, label, hash: String(hash), clientId: privateId, root, directory, rootToken,
+  const registered=engineBook && typeof row.registeredWork==="string" && typeof row.registeredItem==="string"
+    ? {work:row.registeredWork,item:row.registeredItem} : undefined;
+  return { ...(registered && {registered}), ...(engineBook && {requiresPublication:true as const}), key: digest([source, privateId, hash]), media, label, hash: String(hash), clientId: privateId, root, directory, rootToken,
     bindingDigest: digest([source, privateId, hash, root, directory, rootToken,
-      source !== "books" ? row.id : [row.book_id, consumerContext(row), settings.libraryRoot, ...(engineBook ? [row.id] : [])]]) };
+      source !== "books" ? row.id : [row.book_id, consumerContext(row), settings.libraryRoot, ...(engineBook ? [row.id] : []), ...(registered ? [registered] : [])]]) };
 }
 
 export const stewardshipIndexPrefix = "torrent-stewardship:v1:binding-index:";

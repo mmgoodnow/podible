@@ -45,6 +45,13 @@ test("unrelated roster growth preserves prior numbering, identities and complete
   expect(preservesCatalogScope(both, read(items))).toBe(false);
   expect(preservesCatalogScope(one, read(items))).toBe(false);
   const table = expanded.numbers[0]!;
+  const numbered = (catalog: Catalog, scheme: string): Catalog => ({
+    ...catalog, numbers: catalog.numbers.map(t => ({ ...t, scheme })),
+  });
+  // The engine preserves an unfamiliar reader's numbering exactly as long as its meaning is unchanged.
+  const previous = numbered(one, "provider:volume");
+  expect(preservesCatalogScope(previous, numbered(expanded, "provider:volume"))).toBe(true);
+  expect(preservesCatalogScope(previous, numbered(expanded, "provider:part"))).toBe(false);
   const changed = (rows: typeof table.rows) => ({ ...expanded, numbers: [{ ...table, rows }] });
   expect(preservesCatalogScope(one, changed(table.rows.filter(r => r.subject !== one.items[0]!.subject)))).toBe(false);
   expect(preservesCatalogScope(one, changed([...table.rows, { label: "s01e01", subject: "tvdb:7003" }]))).toBe(false);

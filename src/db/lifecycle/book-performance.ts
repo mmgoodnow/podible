@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedGet } from "@podible/database";
 import type { Term } from "@podible/engine/values/evidence";
-import { titleTerms } from "../../media/lifecycle-matching";
-import { parseEditionRequest } from "../../library/audio-editions";
+import { titleTerms } from "../../lifecycle-matching";
+import { parseEditionRequest } from "@podible/books/performance";
 
 // The requested performance is part of the catalog identity. The general
 // audio item can share this grant, never authorize a different performance.

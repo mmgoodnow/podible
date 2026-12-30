@@ -10,7 +10,7 @@ import * as service from "../../src/library/service";
 import {movieLibrary} from "../fixtures/movie-library";
 import {catalog,fixtureServices} from "../fixtures/tv-services";
 import {threeVolumes} from "../fixtures/three-volumes";
-import { registrationFor } from "../../src/worker/lifecycle/readers";
+import { registrationFor } from "../../src/runtime/lifecycle-readers";
 import { bookProviders } from "../fixtures/book-providers";
 import { queueMovieAcquisition } from "../../src/movies/service";
 

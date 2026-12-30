@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 
 type Graph = Map<string, Set<string>>;
-const matching = "src/media/lifecycle-matching.ts";
+const matching = "src/lifecycle-matching.ts";
 const targets = "src/runtime/persistence/engine-feed-targets.ts";
 const route = "src/runtime/persistence/engine-feed.ts";
 const reservation = "src/runtime/persistence/engine-feed-storage.ts";
@@ -12,7 +12,7 @@ const journal = "packages/lifecycle/engine-journal.ts";
 const step = "packages/engine/step.ts";
 const collector = "packages/engine/reachability.ts";
 const host = "src/worker/lifecycle/host.ts";
-const session = "src/worker/lifecycle/session.ts";
+const session = "src/runtime/lifecycle-session.ts";
 const gateway = "packages/lifecycle/engine-decision.ts";
 const allocation = "src/db/lifecycle/admission.ts";
 const scheduling = "src/runtime/persistence/lifecycle-operations.ts";

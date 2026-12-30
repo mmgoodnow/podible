@@ -44,6 +44,7 @@ type Facts = {
   missingOwner?:string;
 };
 export type Coverage = {
+  explicitChoice?:true;
   intent:ReservationRequest["intent"];
   workId:string;
   members:Member[];
@@ -121,6 +122,7 @@ function movie(db:Database,{targetId:target,requestId,reason,exclude,decision}:E
   const id = "movie:"+target;
   return {
     intent:requestId === undefined ? "attempt" : "ensure",
+    ...(decision && "manualOffer" in decision && !!decision.manualOffer && {explicitChoice:true as const}),
     workId:"movie:"+row.movie_id,members:[{id,format:"movie",policyKey:row.policy_key,
       playback:requestId === undefined || reason !== "initial" ? undefined : moviePlayback(db,target)}],
     reason,qualification:shared,

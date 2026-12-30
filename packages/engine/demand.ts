@@ -256,7 +256,14 @@ export function reserveItems(request: ReservationRequest, at: number): Allocatio
   const {satisfied, deferred, wholeRoster} = admissionEligibility(members, intent, reason, at);
   const excluded = new Set(deferred);
   const eligible = [...groups.keys()].filter(id => !excluded.has(id));
-  const candidates = owners.filter(o=>!o.retained || (reason==="initial" && !search && !prior &&
+  // An explicit selection can supersede a parked, empty search for the
+  // exact same item. Never split a shared reservation or take over an effect.
+  const [owner] = owners;
+  const replace = request.explicitChoice && !search && !prior && eligible.length===1 && members.length===1 &&
+    owners.length===1 && owner?.state==="live" && !owner.outstanding && owner.waitingForRelease &&
+    owner.items.length===1 && owner.items[0]===eligible[0] && owner.footprint.length===1 &&
+    owner.footprint[0]===eligible[0] && !satisfied.has(eligible[0]!) ? owner : undefined;
+  const candidates = replace ? [] : owners.filter(o=>!o.retained || (reason==="initial" && !search && !prior &&
     o.state==="cancelled" && o.outstanding && o.footprint.length===o.items.length &&
     o.footprint.every(id=>o.items.includes(id) && eligible.includes(id) && !members.find(m=>m.id===id)?.active) &&
     !owners.some(other=>other!==o && ownsReservation(other) && other.footprint.some(id=>o.footprint.includes(id)))));
@@ -267,7 +274,8 @@ export function reserveItems(request: ReservationRequest, at: number): Allocatio
   const start = wholeRoster && plan.joined.length ? [] :
     admissionGroups(plan.needed, groups, limit ?? Number.MAX_SAFE_INTEGER);
   const needed = new Set(start.flat());
-  const release = search ? [] : owners.flatMap(owner => {
+  const release: Allocation["release"] = search ? [] : replace ?
+    [{id:replace.id, items:replace.items, finish:true, cancelWait:true}] : owners.flatMap(owner => {
     if (owner.state !== "failed" && owner.state !== "archived") return [];
     const items = owner.items.filter(item => needed.has(item));
     if (!items.length) return [];
@@ -277,7 +285,9 @@ export function reserveItems(request: ReservationRequest, at: number): Allocatio
   });
   // A second claimant adds no evidence and must preserve a provider cooldown
   // or retry deadline. Newly delivered evidence can wake the existing owner.
-  const resume = plan.actions.filter(action => action.action !== "wake" || request.signal);
+  const resume = plan.actions.filter(action => action.action !== "wake" || request.signal)
+    .map(action => action.action === "wake" && request.signal === "retry"
+      ? {id:action.id, action:"retry-search" as const} : action);
   return {work, reason, satisfied: [...satisfied], deferred, joined: plan.joined,
     resume, release, start: search ? start.map(() => []) : start};
 }

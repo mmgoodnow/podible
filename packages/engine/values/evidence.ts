@@ -42,7 +42,7 @@ export type NumberTable = {
   id: Id
   source: Source
   group: Id
-  scheme: "aired" | "series" | "local" | "special" | "release"
+  scheme: Id // The reader interprets the numbering scheme. A change invalidates prior evidence.
   rows: readonly { label: string, subject: Id }[] // sparse, preserve exceptions and decimals
 }
 // Complete catalog membership, independent of the requested subset or a release's claims.

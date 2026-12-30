@@ -1,4 +1,3 @@
-import { registrationRetirement } from "./registration-sweep";
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { orderedRegistration } from "@podible/engine/parts";
 import { feedBatches } from "@podible/engine/feed";
@@ -23,11 +22,9 @@ type OrderedChoice = {id:string; writer:number};
  * command. A caller cannot supply a user, file, transfer or attempt ID. */
 export class ItemJobs {
   readonly store: LifecycleStore;
-  readonly retirement: RetirementStore;
   constructor(private db: Database, private jobs: Jobs, guard: () => void,
-    private retention: RequestRestoration) {
+    private retention: RequestRestoration, readonly retirement: RetirementStore) {
     this.store = new LifecycleStore(db, undefined, guard);
-    this.retirement = registrationRetirement(db,guard);
   }
 
   assertDownload(acquisitionId:string, part:Selection, location:DownloadLocation) {

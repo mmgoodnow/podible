@@ -6,7 +6,7 @@ import type { Registration } from "@podible/engine/values/family";
 import { familyById, familyByStorage, linkedFamilies, linkFamilies, orderedRegistration, productionFamilies, type FamilyRegistration } from "../../src/media/formats";
 import type { ItemFamily, OrderedEvidence } from "../../src/media/item-family";
 import { bindCatalogs, bindWorkerFamilies, workerRegistrations } from "../../src/runtime/family-host";
-import { registrations } from "../../src/worker/lifecycle/readers";
+import { registrations } from "../../src/runtime/lifecycle-readers";
 import { worker } from "../architecture/lifecycle-probes";
 import { album, albumIntegrations, tracks, workId } from "../fixtures/album";
 import { albumRegistration } from "../fixtures/album-family/lifecycle";

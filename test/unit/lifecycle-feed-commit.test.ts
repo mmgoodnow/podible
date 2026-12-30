@@ -10,7 +10,7 @@ import { projectAssignments } from "../../src/runtime/persistence/engine-feed-st
 import { acceptFeed } from "../../src/runtime/persistence/engine-intake";
 import { retainedFeed, routeFeed } from "../../src/runtime/persistence/engine-feed";
 import { projectCatalog } from "../../src/runtime/persistence/engine-request";
-import { registrationFor } from "../../src/worker/lifecycle/readers";
+import { registrationFor } from "../../src/runtime/lifecycle-readers";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { testStores } from "../fixtures/stores";
 

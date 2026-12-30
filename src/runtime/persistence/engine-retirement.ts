@@ -4,7 +4,7 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import type { displacement } from "@podible/lifecycle/retirement";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { observedTransfer, playbackRecord } from "../../db/lifecycle/playback-record";
-import { registrationRetirement } from "../../db/lifecycle/registration-sweep";
+import { registrationRetirement } from "../../media/registration-sweep";
 import { TorrentRecordsRepo } from "../../db/torrent-records";
 import { retirementDigest } from "../../media/torrent-retirement-evidence";
 import { completeDaemonRecord, type RetirementDaemon, type RetirementDaemonSnapshot } from "../../media/torrent-retirement-transmission";
@@ -12,7 +12,8 @@ import type { RetirementBinding, TorrentRetirementAdapters } from "../../media/t
 import { stewardshipBindingFromSettings } from "../../media/stewardship-binding";
 import { inspectCanonicalTv, verifyPackAnchor, verifyPackCandidate, verifyTvPackRetirement } from "../../tv/retirement-proof";
 import { settings } from "./accounts";
-import { bookTorrents } from "./books";
+import type { bookTorrents } from "./books";
+import { assertOrderedSelection, orderedDestination } from "./engine-ordered-output";
 import { bookDestination } from "./engine-book-output";
 import { fileIdentity, readActive } from "./engine-request";
 import { videoDestination } from "./engine-video-output";
@@ -90,11 +91,14 @@ function publication(db:Database, config:AppSettings, origin:Origin, candidate:R
       if (!file || file.revision!==binding.revision) throw Error("Missing publication member");
       return file;
     });
-    return {item,selected,files,bindings,version:version.id,output:proof.output,evidence:proof.evidence};
+    if (candidate.registered && (candidate.registered.item!==item || version.id!==versionId))
+      throw Error("Unregistered publication");
+    return {item,selected,files,bindings,version:version.id,output:candidate.registered ? proof.outputs : proof.output,evidence:proof.evidence};
   });
   if (origin.sources.length!==inspected.size || origin.sources.some(s=>!inspected.has(s.transferId)))
     throw Error("Unaccounted publication source");
-  const destination:Destination=candidate.media==="books" ? bookDestination(config.libraryRoot,items)
+  const destination:Destination=candidate.registered ? orderedDestination(config.libraryRoot,items)
+    : candidate.media==="books" ? bookDestination(config.libraryRoot,items)
     : videoDestination(db,config,candidate.media,versionId,items,ports);
   return { inspected, destination, digest:retirementDigest([origin,items,destination.digest]),
     validate() {
@@ -102,7 +106,9 @@ function publication(db:Database, config:AppSettings, origin:Origin, candidate:R
       for (const [i,{item,selected,files,bindings,version,evidence}] of items.entries()) {
         const identities=files.map((file,j)=>fileIdentity(file,destination.paths[i]![j]!));
         if (fingerprint([version,item,bindings,identities])!==evidence) throw Error("Changed publication files");
-        if (selected) {
+        if (selected && candidate.registered)
+          assertOrderedSelection(db,item,version,publisher,files,items[i]!.output);
+        else if (selected) {
           const current=readActive(db,item);
           if (!current || current==="unverified" || current.id!==version) throw Error("Unverified current publication");
         }
@@ -113,17 +119,20 @@ function publication(db:Database, config:AppSettings, origin:Origin, candidate:R
 
 // Only the proposed registration is needed from a superseded version. Its
 // siblings may have retired already. Every replacement source must survive.
-function proof(db:Database, previous:Origin, binding:RetirementBinding, current?:Origin, ports?:Ports) {
+type Replacements = {current:Origin; ports:Ports; books:Pick<ReturnType<typeof bookTorrents>,"stewardship">};
+function proof(db:Database, previous:Origin, binding:RetirementBinding, replacement?:Replacements) {
+  const {current,ports}=replacement ?? {};
   const config=settings(db).readSettings();
   if (!config) throw Error("Unavailable publication settings");
   const before=publication(db,config,previous,binding);
   const source=registration(db,previous,binding,before.inspected.get(previous.transferId)!);
   const after=current && publication(db,config,current,binding,ports);
   const anchors=(current?.sources ?? []).map(origin=>{
-    const row=binding.media==="books" ? bookTorrents(db).stewardship(origin.clientId,origin.infoHash)
+    const row=binding.media==="books" ? replacement!.books.stewardship(origin.clientId,origin.infoHash)
       : new TorrentRecordsRepo(db).get(origin.clientId,origin.infoHash);
     const target=row && "transfer_id" in row && stewardshipBindingFromSettings(config,binding.media==="books" ? "books" : "screen",{...row},origin.clientId);
-    if (!target || target.media!==binding.media || row.transfer_id!==origin.transferId || target.hash===binding.hash)
+    if (!target || target.media!==binding.media || row.transfer_id!==origin.transferId || target.hash===binding.hash ||
+        target.registered?.item!==binding.registered?.item || target.registered?.work!==binding.registered?.work)
       throw Error("Unknown replacement registration");
     return registration(db,origin,target,after!.inspected.get(origin.transferId)!);
   });
@@ -160,10 +169,10 @@ function proof(db:Database, previous:Origin, binding:RetirementBinding, current?
 
 type CanonicalStorage = Parameters<typeof inspectCanonicalTv>[0] & Parameters<typeof verifyTvPackRetirement>[0];
 
-export function engineRetirement(db:Database, legacy:CanonicalStorage) {
+export function engineRetirement(db:Database, legacy:CanonicalStorage & {bookTorrents:Replacements["books"]}) {
   return (pair:Pair, binding:RetirementBinding, ports:Ports) => {
     const {previous,current}=pair;
-    if (managed(previous) || managed(current)) return proof(db,previous,binding,current,ports);
+    if (managed(previous) || managed(current)) return proof(db,previous,binding,{current,ports,books:legacy.bookTorrents});
     // The older sealed TV layout has its own storage proof. An incomplete
     // engine receipt may never fall back to that different authority.
     if (binding.media!=="tv" || previous.sources.length!==1 || current.sources.length!==1)

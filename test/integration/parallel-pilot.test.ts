@@ -3,22 +3,22 @@ import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, realpath, readFile, rm, utimes } from "node:fs/promises";
+import { mkdtemp, realpath, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { testStores } from "../fixtures/stores";
 import { loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
 
 type Engine = "sqlite";
-type Fault = "adding" | "transfer" | "probes" | "adopt" | "chunks" | "response" | "curation";
+type Fault = "adding" | "transfer" | "probes" | "probing" | "adopt" | "chunks" | "response" | "curation";
 function payload(db: Database, engine: Engine, root: string, run: string) {
   type Size = { rows: number; bytes: number };
     expect(existsSync(path.join(root, "execution.sqlite"))).toBe(false);
     return db.query<Size, [string]>("SELECT 1 AS rows,coalesce(length(CAST(state_json AS BLOB)),0) AS bytes FROM operations WHERE id=?").get(run)!;
 }
-async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner" = false) {
+async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner" | "same-size" = false) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "parallel-pilot-")));
-  const tv = fault === "adding" || fault === "transfer" || fault === "probes" || fault === "adopt";
+  const tv = fault === "adding" || fault === "transfer" || fault === "probes" || fault === "probing" || fault === "adopt";
   const events = () => readFileSync(path.join(root, "calls"), "utf8").trim().split("\n");
   const launch = (at: string) =>
     Bun.spawn(
@@ -49,6 +49,14 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
           if (at === "response" || at === "chunks") {
             const chunks = Array.from(new Bun.Glob("transcripts/chunks/**/*.json").scanSync(root));
             if (chunks.length !== 3) {
+              await Bun.sleep(5);
+              continue;
+            }
+          }
+          if (at === "probing") {
+            using pending = new Database(path.join(root,"app.sqlite"), {readonly:true});
+            const row = pending.query("SELECT count(*) FROM operations o,json_each(o.state_json,'$.measurements') WHERE o.kind='acquisition'").values()[0];
+            if (row?.[0] !== 3) {
               await Bun.sleep(5);
               continue;
             }
@@ -101,7 +109,11 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         expect(before).toContain("add");
       }
       expect(before.filter((e) => e.startsWith("probed:"))).toHaveLength(
-        fault === "transfer" || fault === "adding" ? 0 : fault === "probes" ? 4 : 9);
+        fault === "transfer" || fault === "adding" ? 0 : fault === "probes" || fault === "probing" ? 4 : 9);
+      if (fault === "probes" || fault === "probing") {
+        const saved = JSON.parse(repo.operations.get(runId)!.state_json!).measurements;
+        expect(Object.keys(saved)).toHaveLength(fault === "probing" ? 3 : 4);
+      }
       if (fault === "adopt") expect(before).toContain("adopted:4");
       if (fault === "transfer") {
         const op = repo.operations.get(runId)!;
@@ -125,7 +137,14 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
           const {transfer_id,work_id} = owners[0]!;
           db.transaction(()=>new InventoryStore(db).claimCustody(transfer_id,"tv:other",work_id))();
           expect(db.query("SELECT work_id FROM lifecycle_transfer_custody WHERE transfer_id=?").values(transfer_id)).toEqual([["tv:other"]]);
-        } else await utimes(path.join(root, member[0]!), 1, 1);
+        } else {
+          const source = path.join(root, member[0]!);
+          if (changeMember === "same-size") {
+            const bytes = await readFile(source);
+            await writeFile(source, Buffer.alloc(bytes.length, 42));
+          }
+          await utimes(source, 1, 1);
+        }
         await execute("resume");
         // A rejected source may leave a retry scheduled. It cannot
         // advance to verification, even if the failure is retryable.
@@ -136,6 +155,8 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         if (changeMember !== "owner") expect(stopped.failure).toBe("publication-failed");
         expect(repo.tv.versionSources(target)).toHaveLength(0);
         expect(events().filter(e => e.startsWith("verify:"))).toEqual([]);
+        if (changeMember === "same-size")
+          expect(events().filter(e => e === "probe:0")).toHaveLength(1);
         return;
       }
     } else {
@@ -183,7 +204,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       // worker also checks each inspected member and its binding.
       expect(after.filter(e => e === "seal")).toHaveLength(1);
       expect(after.filter(e => e.startsWith("probe:")).sort()).toEqual(
-        Array.from({ length: 9 }, (_, i) => "probe:" + i),
+        [...Array.from({ length: 9 }, (_, i) => "probe:" + i), ...(fault === "probing" ? ["probe:3"] : [])].sort(),
       );
     } else {
       const transcript = await loadStoredManifestationTranscriptPayload(forTranscriptReads(repo), manifestationId);
@@ -233,6 +254,10 @@ for (const engine of ["sqlite"] as const)
     40000,
   );
 
+test("sqlite refuses same-size replacement bytes after a durable probe checkpoint", async () => {
+  await run("sqlite", "probes", "same-size");
+}, 20000);
+
 test("sqlite reconciles a TV pack accepted immediately before process death", async () => {
   await run("sqlite", "adding");
 }, 20000);
@@ -247,7 +272,7 @@ test("sqlite refuses a pack transferred to another owner after inspection", asyn
 
 const rounds = Number(process.env.PODIBLE_PARALLEL_SAMPLES ?? 1);
 if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 50) throw new Error("Use 1-50 samples");
-for (const fault of ["probes", "adopt", "chunks", "response", "curation"] as const) {
+for (const fault of ["probes", "probing", "adopt", "chunks", "response", "curation"] as const) {
   const engines: Engine[] = ["sqlite"];
   for (const engine of engines)
     test(

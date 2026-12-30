@@ -1,4 +1,4 @@
-import { registrations } from "../../src/worker/lifecycle/readers";
+import { registrations } from "../../src/runtime/lifecycle-readers";
 import { videoClock, videoProviders } from "../fixtures/video-providers";
 import { accepts } from "@podible/engine/values/preference";
 import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";

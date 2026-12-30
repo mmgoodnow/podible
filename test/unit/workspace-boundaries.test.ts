@@ -83,7 +83,7 @@ function violations(file: string, source: string) {
       errors.push(name);
     // Readers are composed by one host module and share only the public
     // reader contracts. They have no package entrypoint of their own.
-    const registration = file === "src/worker/lifecycle/readers.ts" &&
+    const registration = file === "src/runtime/lifecycle-readers.ts" &&
       /^(packages\/engine-readers\/(books|tv|movies)|packages\/engine\/values\/family)$/.test(dest);
     const readerContract = owner === "engine-readers" && /^packages\/engine\/values\/(reading|family|evidence)$/.test(dest);
     if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/"))

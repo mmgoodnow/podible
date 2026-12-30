@@ -1,10 +1,11 @@
+import { fileLocations } from "../../media/file-locations";
 import type { Database } from "bun:sqlite";
 import { sql, typedAll } from "@podible/database";
 import { appendEvent } from "@podible/lifecycle/engine-journal";
 import { awaitingEffect, transferObservation, lastDecision } from "@podible/lifecycle/engine-decision";
 import { torrentLocation } from "@podible/lifecycle/registration";
 import type { Action, Event, LayoutObservation } from "@podible/engine/values/engine";
-import { boundTransfer, fileBindings, fileLocations } from "../../db/lifecycle/file-locations";
+import { boundTransfer, fileBindings } from "../../db/lifecycle/file-locations";
 import type { LibraryStore } from "../../db/library-store";
 import { readOnlyView } from "../../media/file-views";
 import { rootIds, type RootId } from "../../media/managed-roots";

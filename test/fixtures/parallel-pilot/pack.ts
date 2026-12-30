@@ -132,10 +132,14 @@ export function packServices(lab: Lab): TvServices {
     },
     async probe(file) {
       const i = files().find((f) => f.path === file)!.index;
+      // A completed group has returned to the real worker. Interrupt
+      // before the next external read, or while one sibling is in flight.
+      if (probes === 4) await lab.checkpoint("probes");
+      probes++;
       trace("probe:" + i);
       await Bun.sleep(12);
       trace("probed:" + i);
-      if (++probes === 4) await lab.checkpoint("probes");
+      if (i === 3) await lab.checkpoint("probing");
       return {
         format: { duration: "1440" },
         streams: [

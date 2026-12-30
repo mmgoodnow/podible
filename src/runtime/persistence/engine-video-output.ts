@@ -12,7 +12,7 @@ import { movieLink } from "@podible/movies/plex";
 import { tvdbAiredNumber, tvLink } from "@podible/tv/plex";
 import { videoFactsSchema, videoMeasurements } from "@podible/video/quality";
 import { isVideoExtension, playableVideoMember } from "@podible/video/containers";
-import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
+import { factsFromVideoProbe, videoProbeSchema, type VideoProbe } from "@podible/video/facts";
 import { observedTransfer, playbackRecord } from "../../db/lifecycle/playback-record";
 import { publicationLatency } from "./queries";
 import { recordPublicationLatency } from "../../media/acquisition-latency";
@@ -35,22 +35,32 @@ import { sealTransfers } from "./engine-sources";
 import { packPlayback } from "../../tv/retirement-proof";
 import type { TorrentRetirementAdapters } from "../../media/torrent-retirement-types";
 
-export type VideoClients = { movie?: MovieLibrary; tv?: TvLibrary; probe?: typeof probeVideo };
+export type VideoClients = {
+  movie?: MovieLibrary;
+  tv?: TvLibrary;
+  probe?: typeof probeVideo;
+  checkpoint?: { saved?: Record<string, unknown>; save(revision: string, result: VideoProbe): void };
+};
 
 // A turn may inspect several episodes mapped to one physical file. Reuse
 // probes only while the exact approved inode and revision still match.
 export function videoInspection(clients: VideoClients, check: () => void) {
-  const cache = new Map<string, VideoProbe>();
+  const cache = new Map<string, Promise<VideoProbe>>();
+  async function measure(file: File) {
+    const saved = clients.checkpoint?.saved?.[file.revision];
+    if (saved !== undefined) return videoProbeSchema.parse(saved);
+    const value = videoProbeSchema.parse(await (clients.probe ?? probeVideo)(file.pathRef));
+    check();
+    fileIdentity(file);
+    clients.checkpoint?.save(file.revision, value);
+    return value;
+  }
   async function probe(file: File) {
     check();
     fileIdentity(file);
-    const prior = cache.get(file.revision);
-    if (prior) return prior;
-    const value = await (clients.probe ?? probeVideo)(file.pathRef);
-    check();
-    fileIdentity(file);
-    cache.set(file.revision, value);
-    return value;
+    const result = cache.get(file.revision) ?? measure(file);
+    cache.set(file.revision, result);
+    return result;
   }
   return {
     probe,

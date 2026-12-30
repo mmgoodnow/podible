@@ -2,8 +2,8 @@ import type { CreateScreenIssue, ListScreenIssues, ScreenIssue, ScreenIssueAsses
   ScreenIssueInboxPage, ScreenIssuePage } from "../issues/contracts";
 import { ApplicationError } from "./error";
 
-export function createIssue(d: { fileAndQueueDiagnosis(input: CreateScreenIssue): ScreenIssue | null }, input: CreateScreenIssue) {
-  const report = d.fileAndQueueDiagnosis(input);
+export function createIssue(d: { fileReport(input: CreateScreenIssue): ScreenIssue | null }, input: CreateScreenIssue) {
+  const report = d.fileReport(input);
   if (!report) throw new ApplicationError(-32000, "A report cannot be attached to that title or episode.", { error: "not_found" });
   return report;
 }

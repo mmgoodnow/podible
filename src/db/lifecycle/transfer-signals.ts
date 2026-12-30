@@ -2,8 +2,17 @@ import type { Database } from "bun:sqlite";
 import { sql, typedAll, typedGet } from "@podible/database";
 import type { Claim } from "@podible/operations/store";
 
-// The cursor holds references, never client facts. A completion can only ask
-// the owner to check the same registration again. A reset means all its polls.
+// A retry deadline only describes an empty search while it still names
+// the current decision. Provider holds keep their original deadline.
+export function waitingForRelease(table: "o" | "operations") {
+  const state = sql.ref(table+".state_json");
+  return sql<number>`${sql.ref(table+".status")}='waiting' AND ${state}->>'$.wake'='retry'
+    AND ${state}->>'$.searchHold' IS NULL
+    AND ${state}->>'$.turn'=(SELECT max(turn) FROM lifecycle_engine_events e
+      WHERE e.acquisition_id=${sql.ref(table+".input_json")}->>'$.acquisitionId')`;
+}
+
+// A completion can only ask the owner to check the same registration again.
 export function transferSignals(raw: string | null): string[] {
   return JSON.parse(raw ?? "{}")?.transferSignals ?? [];
 }

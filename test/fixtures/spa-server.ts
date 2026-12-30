@@ -19,6 +19,7 @@ import path from "node:path";
 import os from "node:os";
 import { createFixtureMovieServices } from "./movie-services";
 import { testWorker } from "./native-worker";
+import { videoProviders } from "./video-providers";
 import { fixtureMovie } from "./movie-services";
 import { seerrInstance } from "../../src/media/seerr";
 import { tvSeerrFeedKey, tvSeerrMappingKey } from "../../src/tv/sync";
@@ -217,7 +218,9 @@ const fixture = createFixtureMovieServices(root);
 let acquisitionEvents = new AcquisitionEvents();
 // These fixtures assert queued receipts. testWorker starts its own dispatch timer.
 const queueOnly = process.env.TV_FIXTURE || process.env.ADMIN_FIXTURE || process.env.AUTH_FIXTURE;
+const ports = queueOnly ? null : videoProviders({ movie: fixture.services });
 const runtime = queueOnly ? null : await testWorker({
+    downloadNetworkAvailable: async () => true,
     db: repo.db,
     getSettings: () => repo.settings.ensureSettings(),
     movieServices: fixture.services,
@@ -324,6 +327,7 @@ console.log(`SPA_FIXTURE_URL=${server.url}`);
 process.on("SIGTERM", async () => {
   server.stop(true);
   await runtime?.stop();
+  ports?.mockRestore();
   db.close();
   await fs.rm(root, { recursive: true, force: true });
   process.exit(0);

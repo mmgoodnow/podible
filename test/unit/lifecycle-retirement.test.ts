@@ -1,4 +1,4 @@
-import { registrationRetirement } from "../../src/db/lifecycle/registration-sweep";
+import { registrationRetirement } from "../../src/media/registration-sweep";
 import { executeRetirement } from "@podible/engine/retirement";
 import { Database } from "bun:sqlite";
 import { openDatabase } from "../../src/db";

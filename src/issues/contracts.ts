@@ -19,7 +19,7 @@ export const listScreenIssuesSchema = z.strictObject({ ...page, title: subject.o
 export const screenIssueInboxSchema = z.strictObject(page);
 export const screenIssueSchema = z.object({
   id, subject, title: z.string(), episodeTitle: z.string().nullable(), category, description,
-  copy: issueCopy.optional(),
+  copy: issueCopy.optional(), repairQueued: z.literal(true).optional(),
   status: z.literal("open"), createdAt: z.iso.datetime(),
   triage: z.object({ finding, checkedAt: z.iso.datetime() }),
 });

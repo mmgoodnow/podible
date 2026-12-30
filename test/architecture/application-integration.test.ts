@@ -7,7 +7,7 @@ import * as library from "../../src/db/lifecycle/library";
 import * as registry from "../../src/media/formats";
 import { workerInvoker } from "../../src/worker/invoker";
 import type { RecoveryResource, RecoveryResult } from "../../src/media/recovery-types";
-import * as readers from "../../src/worker/lifecycle/readers";
+import * as readers from "../../src/runtime/lifecycle-readers";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { albumRegistration, albumRequest } from "../fixtures/album-family/lifecycle";
 import { fixtureMovie } from "../fixtures/movie-services";

@@ -1,7 +1,7 @@
-import type { Registration } from "../../../packages/engine/values/family";
-import { audiobook, ebook } from "../../../packages/engine-readers/books";
-import { movie } from "../../../packages/engine-readers/movies";
-import { tv } from "../../../packages/engine-readers/tv";
+import type { Registration } from "../../packages/engine/values/family";
+import { audiobook, ebook } from "../../packages/engine-readers/books";
+import { movie } from "../../packages/engine-readers/movies";
+import { tv } from "../../packages/engine-readers/tv";
 
 // The dispatcher can run with only stored evidence and no registration lookup.
 export const registrations: Readonly<Record<string, Registration>> = Object.freeze({ audiobook, ebook, movie, tv });

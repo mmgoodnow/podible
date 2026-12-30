@@ -20,7 +20,7 @@ export function queueMovieAcquisition(
   return {shared,acquisition:repo.movies.acquisition(acquisition.key!)!};
 }
 type RequestReads = {
-  progress(id:number): {id:number; status:import("../app-types").JobStatus; error:string|null} | undefined;
+  progress(id:number): {id:number; status:import("../app-types").JobStatus; error:string|null; watching?:boolean} | undefined;
   movies: Pick<MovieRepo, "requestById" | "movie" | "acquisitions" | "events" | "downloads"> & {
     target(id: number, read: "availability"): MovieAvailability | null;
   };
@@ -50,7 +50,8 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
   const quality = target.facts_json ? describe(videoProfile(policy), videoTerms(JSON.parse(target.facts_json))) : null;
   const available = quality !== null;
   const acquisition = repo.movies.acquisitions(target.id)[0];
-  const operation = acquisition && repo.progress(acquisition.id);
+  const row = acquisition && repo.progress(acquisition.id);
+  const operation = row && {id:row.id,status:row.status,error:row.error};
   const events = repo.movies.events(target.id).filter(event => event.stage !== "available" || available);
   const latest = acquisition
     ? [...events].reverse().find(event => event.acquisitionId === acquisition.id ||
@@ -63,6 +64,7 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
     ? ("withdrawn" as const)
     : available
       ? ("available" as const)
+      : row?.watching ? ("waiting-for-release" as const)
       : !acquisition?.finished_at &&
           jobActive(operation?.status)
         ? operation.status === "running"
@@ -93,7 +95,7 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
       available &&
       Boolean(
         operation &&
-        jobActive(operation.status) &&
+        jobActive(operation.status) && !row?.watching &&
         !acquisition?.finished_at,
       ),
     stage:

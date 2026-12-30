@@ -2,8 +2,9 @@ import { familyIdentity } from "@podible/application/formats";
 import { downloadNetworkProbe } from "../download-network";
 import { underPressure } from "@podible/engine/retention";
 import { workerRegistrations } from "../../runtime/family-host";
-import { lifecycleIdentities } from "../../runtime/lifecycle-catalog";
-import { lifecycleOperations, searchCooldown, lifecyclePolls } from "../../runtime/persistence/lifecycle-operations";
+import { managedRoots } from "../../media/managed-roots";
+import { lifecycleCatalogs } from "../../runtime/lifecycle-catalog";
+import { lifecycleOperations, searchCooldown, lifecyclePolls, inspectionCheckpoint } from "../../runtime/persistence/lifecycle-operations";
 import type { WorkerOptions, WorkerStartup } from "../invoker";
 import type { LifecycleAdmission } from "../operation-admission";
 import { observeRegisteredTransfers, type TransferScan } from "../../runtime/persistence/engine-observation";
@@ -39,7 +40,8 @@ type Options = Pick<WorkerOptions, "observeDisk"|"publicationPending">;
 // Selection only needs reservation facts and cannot validate library readers.
 export function bindLifecycle(host:WorkerStartup, options:Options) {
   const {db, lifecycleReaders=[]}=host;
-  const families=[...workerRegistrations(host).map(familyIdentity), ...lifecycleIdentities(lifecycleReaders)];
+  const catalogs=lifecycleCatalogs(lifecycleReaders);
+  const families=[...workerRegistrations(host).map(familyIdentity), ...catalogs.map(c=>c.identity)];
   const queue=lifecycleOperations(db,families);
   const online=host.downloadNetworkAvailable ?? downloadNetworkProbe();
   for (const {work,family} of queue.pending()) {
@@ -53,11 +55,10 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
   async function preflight(work:Work, settings:AppSettings, check:()=>void) {
     if (work.kind!=="acquisition" || !options.observeDisk || settings.retention.minimumFreeBytes<=0 ||
         queue.started(work.id)) return;
-    const {adapter}=work.family;
-    const root=adapter==="book" ? settings.libraryRoot :
-      adapter==="movie" ? settings.movies.managedRoot :
-      adapter==="tv" ? settings.tv.managedRoot : undefined;
-    if (!root) return;
+    const {jobs,family}=work.family;
+    const id="rootId" in jobs ? jobs.rootId : catalogs.find(c=>c.identity.family===family)?.rootId;
+    if (!id) throw Error("Missing registered storage root");
+    const root=managedRoots[id].storageRoot(settings);
     const disk=await options.observeDisk(root);
     check();
     return disk.state!=="unknown" && underPressure(disk.availableBytes,settings.retention.minimumFreeBytes);
@@ -73,6 +74,7 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
       ? await reuseSession(reuseStore(db, work.id, check, crossSeedOffer), settings, host.itemServices, turn)
       : await prepareAcquisition(db, turn, settings, {
         movie: host.movieServices?.library, tv: host.tvServices?.library,
+        checkpoint: inspectionCheckpoint(db, admitted.claim, turn.active),
         probe: work.family.adapter === "tv" ? host.tvServices?.probe : host.movieServices?.probe,
       }, work, lifecycleReaders, admitted.claim, online);
     const polls = work.kind==="acquisition" ? lifecyclePolls(db,admitted.claim,session.publicationSource) : undefined;

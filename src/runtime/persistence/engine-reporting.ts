@@ -51,6 +51,10 @@ export function reportAttempts(db:Database, owner:string, media:LibraryFormat, t
   const kind = media==="audio" || media==="ebook" ? "book:"+media : media;
   const purpose = operation.reason==="upgrade" || operation.reason==="recovery" ? operation.reason : "initial";
   for (const {release,items,reason} of groups.values()) {
+    if (!reason && (media==="movie" || media==="tv")) {
+      const events = media==="movie" ? movies(db) : tv(db);
+      events.event(target, Number(owner.split(":")[1]), owner+":receiving:"+release, "downloading", "Downloading selected release");
+    }
     const entries = [...new Set(listings.find(l=>l.id===release)?.foundBy.flatMap(origin=>
       origin.via==="feed" ? [Number(origin.entry)] : []))];
     new AttemptStore(db).decision(owner, {jobId:operation.receipt,releaseId:"offer:"+release,

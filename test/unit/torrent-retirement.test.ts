@@ -1,4 +1,4 @@
-import { registrationRetirement } from "../../src/db/lifecycle/registration-sweep";
+import { registrationRetirement } from "../../src/media/registration-sweep";
 import {
   forMovieAdmission, forSettingsRead, forStateRead, forStateWrite, forTorrentRetirement,
 } from "../fixtures/inputs";

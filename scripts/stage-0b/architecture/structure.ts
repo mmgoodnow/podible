@@ -21,7 +21,7 @@ const current: Roots = {
     movies: ["packages/engine-readers/movies.ts"],
     tv: ["packages/engine-readers/tv.ts"],
   },
-  composition: ["src/worker/lifecycle/readers.ts"],
+  composition: ["src/runtime/lifecycle-readers.ts"],
 };
 
 const retired = /^src\/worker\/(?:book-(?:input|selection|progress|registration|recovery)|video-(?:input|attempt|selection|transfer|settlement|import|publication)|ordered-[^/]+|bindings\/(?:books|video|ordered|families))\.ts$/;

@@ -13,7 +13,7 @@ import { providers, type SearchHold } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { Restoration, SequenceExtent } from "@podible/engine/values/engine";
 
-import { requestChange, restore, some, type FeedOffer, type Session, type Setup } from "./session";
+import { requestChange, restore, some, type FeedOffer, type Session, type Setup } from "../../runtime/lifecycle-session";
 
 export type Media = {
   publicationSource?:string;
@@ -135,7 +135,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
-    const {registrationFor}=await import("./readers");
+    const {registrationFor}=await import("../../runtime/lifecycle-readers");
     const registration=registrationFor(media.format,readers);
     const { readerVersion, schema, fields, source }=registration;
     const {catalog,active,files,inspections,extents}=media;

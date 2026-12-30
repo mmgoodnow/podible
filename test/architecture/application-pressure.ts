@@ -1,6 +1,6 @@
 import { expect, spyOn } from "bun:test";
 import { existsSync, lstatSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import * as pressure from "@podible/engine/retention";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -64,9 +64,21 @@ export async function acquiredRecording(f:Host, verifyProtection=false) {
   writeFileSync(seed+".independent",bytes,{flag:"wx"});
   renameSync(seed+".independent",seed);
   expect(statSync(seed).ino).not.toBe(statSync(canonical!.path).ino);
-  f.torrents.set(nativeId,{hashString:nativeId,downloadDir:client.root,labels:["Podible Books"],
-    files:[{name:seed.slice(client.root.length+1),length:bytes.length,bytesCompleted:bytes.length}],
+  // Match the directory supplied to torrent-add, scoped to this registration.
+  const {location}=await client.inspect(ref);
+  const downloadDir=join(client.root,location.relativePath);
+  expect(seed.startsWith(downloadDir+"/")).toBe(true);
+  f.torrents.set(nativeId,{hashString:nativeId,downloadDir,labels:["Podible Books"],
+    files:[{name:relative(downloadDir,seed),length:bytes.length,bytesCompleted:bytes.length}],
     leftUntilDone:0,secondsSeeding:0,error:0,status:6});
+  if (verifyProtection) {
+    // Different inode and equal size do not establish a surviving seed.
+    writeFileSync(seed,Buffer.alloc(bytes.length,0xfe));
+    await finish(cleanup(f));
+    expect(f.db.query("SELECT id FROM lifecycle_evictions").all()).toEqual([]);
+    expect(readFileSync(canonical!.path)).toEqual(bytes);
+    writeFileSync(seed,bytes);
+  }
   return {...disc,services,canonical:canonical!,seed,version,ref,finish,initial};
 }
 
@@ -177,16 +189,16 @@ export async function protectItems() {
   const {items,canonical,seed,client,bytes,version,finish,request,initial,nativeId,services}=await acquiredRecording(f,true);
   const before=history(f);
   const inode=statSync(canonical.path).ino;
-  let renewed=false;
+  let renewed:string|null=null;
   f.adapters.afterCheckpoint=async step=>{
     if(step!=="file-staged")return;
     expect(existsSync(canonical.path)).toBe(false);
     const again=await request();
     expect(again.requestId).toBe(initial.requestId);
-    renewed=true;
+    renewed=again.acquisitionId;
   };
   await finish(cleanup(f));
-  expect(renewed).toBe(true);
+  expect(renewed).toBeString();
   delete f.adapters.afterCheckpoint;
   await f.reopen();
   expect(f.db.query("SELECT result_json ->> '$.outcome',result_json ->> '$.present[0]' FROM lifecycle_evictions")
@@ -195,6 +207,13 @@ export async function protectItems() {
   expect(statSync(canonical.path).ino).toBe(inode);
   expect(readFileSync(canonical.path)).toEqual(bytes);
   expect(readFileSync(seed)).toEqual(bytes);
+  expect(history(f)).toMatchObject({claims:before.claims,notices:before.notices,transfers:before.transfers});
+  // Settle the request admitted while the object was detached. The engine
+  // consumes the rollback receipt without a search, add or second notice.
+  const resume=operationDispatcher({...f.context,...services});
+  expect(await resume()).toBe(true);
+  expect(f.repo.operations.get("acquisition:"+renewed)?.status).toBe("done");
+  expect(f.db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").values()).toEqual([]);
   expect(history(f)).toMatchObject({claims:before.claims,notices:before.notices,transfers:before.transfers});
   // An independently observed seed appearing after the audit also fences removal.
   const alias="other-seed", hash="d".repeat(40);
@@ -207,7 +226,7 @@ export async function protectItems() {
   const authorization="Bearer "+rpcToken(f.repo,f.user.id);
   const journal=()=>f.db.query("SELECT * FROM lifecycle_evictions").values();
   const existing=journal(),reads=f.rpcCalls.length,observe=f.adapters.observeDisk!;
-  let imported=false;
+  let imported=false, receipt:unknown;
   f.adapters.observeDisk=async root=>{
     if(!imported && f.rpcCalls.length>reads) {
       imported=true;
@@ -217,14 +236,14 @@ export async function protectItems() {
         method:"POST",headers:{authorization,"Content-Type":"application/json"},
         body:JSON.stringify({jsonrpc:"2.0",id:2,method:"adminWeb.importInventory",params:{transmission:true}}),
       }));
-      expect(await response.json()).toMatchObject({result:{transfers:1,files:1,unresolved:0}});
+      receipt=await response.json();
     }
     return observe(root);
   };
   const tick=operationDispatcher({...f.context,...services});
   const job=cleanup(f);
   await expect(tick()).rejects.toThrow("Removal inventory changed");
-  expect(imported).toBe(true);
+  expect(receipt).toMatchObject({result:{transfers:1,files:1,unresolved:0}});
   expect(journal()).toEqual(existing);
   f.repo.jobs.retry(job);
   expect(await tick()).toBe(true);

@@ -1,4 +1,4 @@
-import { builtinIdentities, orderedIdentity } from "@podible/application/formats";
+import { builtinIdentities, formatJobs, orderedIdentity } from "@podible/application/formats";
 import { catalogWork } from "@podible/application/item-command";
 import type { Registration } from "@podible/engine/values/family";
 
@@ -9,9 +9,12 @@ export function lifecycleCatalogs(readers: readonly Registration[] = []) {
   // Product readers use "audiobook" for the built-in "audio" storage format.
   const formats = new Set<string>(["audiobook", ...builtinIdentities.flatMap(entry => [...entry.formats])]);
   const works = new Set<string>(), items = new Set<string>();
-  return readers.map(({ format, catalog: declaration }) => {
+  return readers.map(({ format, source, catalog: declaration }) => {
     if (!declaration?.entries.length || families.has(declaration.family) || formats.has(format))
       throw Error("Missing or ambiguous lifecycle catalog");
+    // The registered publisher currently verifies ordered audio. Reject an
+    // unsupported source at startup, before scheduling work or opening storage.
+    if (source !== "audio") throw Error("Unsupported ordered storage source");
     const { family } = declaration;
     families.add(family);
     formats.add(format);
@@ -37,10 +40,12 @@ export function lifecycleCatalogs(readers: readonly Registration[] = []) {
         items: labels.map(({ id }) => ({ id, format, policyKey: "default" })) });
       return { catalogId, work, labels };
     });
-    return { identity, entries };
+    return { identity, entries, rootId:formatJobs[source].rootId };
   });
 }
 
 export function lifecycleIdentities(readers: readonly Registration[] = []) {
   return lifecycleCatalogs(readers).map(entry => entry.identity);
 }
+
+export type InstalledCatalog = ReturnType<typeof lifecycleCatalogs>[number];

@@ -73,7 +73,7 @@ export type RetirementIntentView = z.infer<typeof retirementIntentViewSchema>;
 
 export type RetirementBinding = {
   key: string; media: "books" | "movies" | "tv"; label: string; hash: string;
-  clientId: string; directory: string; root: string; rootToken: string | null; bindingDigest: string;
+  clientId: string; directory: string; root: string; rootToken: string | null; bindingDigest: string; registered?:{work:string;item:string};
   displaced?: { versionId: string; acquisitionId: string; replacement?: string; withdrawnWork?:string };
 };
 export type RetirementConsumerSnapshot = {

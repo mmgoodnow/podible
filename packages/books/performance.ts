@@ -20,6 +20,21 @@ export function performancePolicy(edition:AudioEdition, {language,narrator}:Perf
   const digest = createHash("sha256").update(JSON.stringify([language,narrator?.normalize().toLowerCase()])).digest("hex");
   return edition+":"+digest;
 }
+
+const id = z.int().positive();
+const decision = z.strictObject({
+  policy:z.string(), bookId:id, edition:audioEditionSchema, spec:performanceSchema.optional(), specific:z.literal(true).optional(),
+  noMatch:z.literal(true).optional(),
+  candidate:z.strictObject({id,count:id,ready:z.literal(true).optional()}).optional(),
+});
+export type EditionRequest = z.infer<typeof decision>;
+
+export function parseEditionRequest(data: unknown) {
+  const request = decision.parse(data);
+  if (request.policy !== performancePolicy(request.edition,request.spec ?? {})) throw Error("Audiobook policy changed");
+  return request;
+}
+
 // A replacement can inherit a bookmark only when its recording is identifiable.
 // Uncredited imports keep a bookmark local to their own manifestation.
 const credits = z.array(z.tuple([z.string(), z.string()]));

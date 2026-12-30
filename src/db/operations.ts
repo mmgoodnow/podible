@@ -1,5 +1,5 @@
 import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
-import { transferSubscribers } from "./lifecycle/transfer-signals";
+import { transferSubscribers, waitingForRelease } from "./lifecycle/transfer-signals";
 import { operationSnapshot } from "./operation-schedule";
 import { isServiceStage, isServiceKind, serviceKinds, servicePolicy, type ServiceKind } from "../service-operations";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
@@ -152,6 +152,15 @@ export class OperationStore extends Operations {
         count += typedRun(this.db, wakeQuery(now).set({state_json: JSON.stringify(state)}).where("id","=",id)).changes;
       return count;
     });
+  }
+
+  // A viewer retry can advance the current empty-result wait once.
+  // It cannot move a provider cooldown, an in-flight read or a client poll.
+  signalSearch(id: string) {
+    const query = wakeQuery(this.clock()).where("id","=",id).where("kind","=","acquisition")
+      .where("stage","=","run").where(waitingForRelease("operations"),"=",1)
+      .set({status:"ready",state_json:sql<string>`json_set(state_json,'$.searchSignal',state_json->>'$.turn')`});
+    return immediateTransaction(this.db, this.guard, () => typedRun(this.db, query).changes);
   }
 
   signalPublications(source: string, prefix = false) {

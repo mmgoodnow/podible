@@ -55,10 +55,9 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
   const seeds = source.crossSeed.showRegistrations(entry.id);
   const seedStatuses = source.getJobStatuses(seeds.flatMap(s => s.registered || s.jobId===null ? [] : [s.jobId]));
   const operations = source.progress(acquisitions.map(a => a.id));
-  const jobStatuses = new Map([...operations].map(([id,row]) => [id,row.status]));
   const requestByEpisode = new Map(items.map(item => [item.episode_id, item.request_id]));
   const prepared = prepareTvRequestProgress({
-    episodes: entry.episodes, items, available, events, acquisitions, jobStatuses, requestByEpisode,
+    episodes: entry.episodes, items, available, events, acquisitions, operations, requestByEpisode,
     readTransfers: ids => tv.requestDownloadObservations(ids),
     readPublishingEpisodes: ids => tv.publishingEpisodeIds(ids),
   });
@@ -75,7 +74,7 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
       const items = requested.get(r.id) ?? [];
       const scope = new Set(items.map(i => i.episode_id));
       const episodes = entry.episodes.filter(ep => scope.has(ep.id));
-      const own = tvRequestProgress({ episodes, items, available, events, acquisitions, jobStatuses });
+      const own = tvRequestProgress({ episodes, items, available, events, acquisitions, operations });
       return { id: r.id, selectedSeasons: nativeTvRequestSeasonNumbers(nativeTvRequestScope(r)),
         seasons: own.seasons.map(s => s.seasonNumber), searchableAiredEpisodes: own.searchableAiredEpisodes };
     }),

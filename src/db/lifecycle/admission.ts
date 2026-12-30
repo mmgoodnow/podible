@@ -1,4 +1,4 @@
-import { sql, typedAll } from "@podible/database";
+import { sql, typedAll, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { familyById, familyByStorage, requireFamilyIdentity, type FamilyIdentity } from "@podible/application/formats";
@@ -8,9 +8,11 @@ import { admitOnce, AttemptStore, LifecycleStore, type Owner, type Receipt } fro
 import { scheduleAcquisition } from "./acquisition-schedule";
 import { admissionEvidence, type AdmissionInput, type Coverage } from "./admission-evidence";
 import { reservedAcquisitions } from "./reservations";
+import { waitingForRelease } from "./transfer-signals";
+import { OperationStore } from "../operations";
 
 export type { VideoInput } from "./admission-evidence";
-export type AdmissionCommand = AdmissionInput & {commandId?:string; signal?:true};
+export type AdmissionCommand = AdmissionInput & {commandId?:string; signal?:ReservationRequest["signal"]};
 type Registry = { readonly familyIdentities:readonly FamilyIdentity[] };
 
 // Verify even a replay or join against the persisted work. The registration
@@ -51,11 +53,20 @@ export function admit(db:Database, command:AdmissionCommand, registry:Registry) 
       ...(eligibleAt!==undefined && {eligibleAt}), ...(playback!==undefined && {playback}), ...(group && {group}),
     }));
     const writers = reservedAcquisitions(db, search ? [search] : members.map(m=>m.id), lookup, reason==="initial" && !search);
+    // Only an idle operation at the latest committed retry qualifies. A
+    // manually pinned choice or an unresolved write keeps its original owner.
+    const waiting = scope.explicitChoice && writers.length===1 ? typedGet(db,sql<{id:string}>`
+      SELECT a.id FROM lifecycle_acquisitions a JOIN operations o ON o.id='acquisition:'||a.id
+      WHERE a.id=${writers[0]!.writer.id} AND a.status='open' AND a.authority='request'
+        AND a.decision_json IS NULL AND o.kind='acquisition' AND o.stage='run'
+        AND o.lease IS NULL AND o.input_json->>'$.acquisitionId'=a.id AND ${waitingForRelease("o")}`) : undefined;
     const request:ReservationRequest = {
       work:scope.workId,reason,members,
       ...(command.signal && {signal:command.signal}),
       intent:scope.intent,
-      owners:writers.map(({items,footprint,writer})=>({...writer,items,footprint})),
+      ...(scope.explicitChoice && {explicitChoice:true}),
+      owners:writers.map(({items,footprint,writer})=>({...writer,items,footprint,
+        ...(waiting?.id===writer.id && {waitingForRelease:true as const})})),
       ...(search && {search}), ...(existing && {prior:existing.id}), ...(scope.limit!==undefined && {limit:scope.limit}),
     };
     const revision = createHash("sha256").update(JSON.stringify(request)).digest("hex");
@@ -78,12 +89,14 @@ export function admit(db:Database, command:AdmissionCommand, registry:Registry) 
         const reservation = attempts.reservation(grant.id);
         if (reservation.authority!=="request" || reservation.uncertain)
           throw Error("Incomplete acquisition authorization");
-        if (grant.finish) attempts.finish(grant.id,at);
+        if (grant.cancelWait && (waiting?.id!==grant.id || !new OperationStore(db,()=>{}).cancel("acquisition:"+grant.id)))
+          throw Error("Idle search changed during admission");
+        if (grant.finish) attempts.finish(grant.id,at,grant.cancelWait ? "cancelled" : "finished");
         else attempts.handoff(grant.id,[...grant.items]);
       }
       for (const {id,action} of allocation.resume) {
         if (action==="restart") attempts.reopen(id,at);
-        scheduleAcquisition(db,id,action==="restart");
+        scheduleAcquisition(db,id,action);
       }
       const created = allocation.start.map(batch=>{
         const codec = scope.encode([...batch]);

@@ -79,6 +79,23 @@ export function lifecycleOperations(db: Database, familyIdentities: readonly Fam
   };
 }
 
+// A probe belongs to the operation already holding the lease. Keep only
+// completed measurements, alongside any signal that raced the read. The
+// normal transition clears this temporary state after inspection and staging.
+export function inspectionCheckpoint(db: Database, claim: Claim, active: () => void) {
+  const ops = operations(db);
+  return {
+    saved: JSON.parse(claim.state_json ?? "{}")?.measurements as Record<string, unknown> | undefined,
+    save(revision: string, result: unknown) {
+      immediateTransaction(db, active, () => {
+        const cursor = JSON.parse(ops.get(claim.id)!.state_json ?? "{}");
+        (cursor.measurements ??= {})[revision] = result;
+        ops.checkpoint(claim, cursor);
+      });
+    },
+  };
+}
+
 // The engine journal gives each search a unique turn within this operation.
 // Keep its minimum network time even if a feed wake moves the runnable time.
 export function searchCooldown(db: Database, claim: Claim, check: () => void) {
@@ -103,11 +120,20 @@ export function lifecyclePolls(db: Database, claim: Claim, source?:string) {
   const cursor=JSON.parse(claim.state_json ?? "{}");
   let publication=source && cursor.source===source && cursor.publicationSignal;
   return {
-    next(wakes: readonly Wake[]) {
-      return wakes.find(w => (w.why==="publication-poll" && publication) ||
+    next(wakes: readonly Wake[], turn: number) {
+      return wakes.find(w => (w.why==="retry" && cursor.searchSignal===turn) ||
+        (w.why==="publication-poll" && publication) ||
         (w.why === "transfer-poll" && incoming.has(w.subject)));
     },
     consume(wake: Wake) {
+      if (wake.why==="retry") {
+        const state=JSON.parse(ops.get(claim.id)!.state_json ?? "{}");
+        if (!db.inTransaction || state.searchSignal!==cursor.searchSignal) throw Error("Changed search signal");
+        delete state.searchSignal;
+        delete cursor.searchSignal;
+        ops.checkpoint(claim,state);
+        return;
+      }
       if (wake.why==="publication-poll") {
         const state=JSON.parse(ops.get(claim.id)!.state_json ?? "{}");
         if (!db.inTransaction || !publication || state.source!==source) throw Error("Changed publication signal");

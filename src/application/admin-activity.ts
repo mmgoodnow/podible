@@ -41,7 +41,7 @@ export type Storage = {
   totalBytes: number | null; availableBytes: number | null; reason: string;
 };
 type Acquisition = {
-  id: number; job_id: number; target_id: number; title: string | null; evicted: boolean;
+  id: number; job_id: number; target_id: number; watching: boolean; title: string | null; evicted: boolean;
 };
 type Movie = Acquisition & {
   latest: boolean; active_request: boolean;
@@ -130,6 +130,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
   } catch { warnings.push("Recent stopped downloads could not be read."); }
   const activeIds = jobs.filter(job => active(job)).map(job => job.id);
   const relevantIds = jobs.map(job => job.id);
+  const parked = new Set<number>();
   let waiting = 0;
   try {
     const movieTransfers = new Map<number, (id: number) => boolean>();
@@ -138,7 +139,8 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
     for (const row of reads.movieAcquisitions(relevantIds)) {
       const suppressed = !row.latest || row.available || !row.active_request || row.evicted;
       if (byId.has(row.job_id)) movieTransfers.set(row.job_id, row.acceptsDownload);
-      if (!suppressed && row.waiting) waitIds.add(row.job_id);
+      if (row.watching) parked.add(row.job_id);
+      else if (!suppressed && row.waiting) waitIds.add(row.job_id);
       if (byId.has(row.job_id)) contexts.set(row.job_id, {
         key: `movie:${row.id}`, title: row.title ?? `Movie target ${row.target_id}`, media: "movie", targetId: row.target_id,
         href: row.tmdb_id ? `/movies/${row.tmdb_id}` : null, stage: row.stage, suppressIncident: Boolean(suppressed),
@@ -147,7 +149,8 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
     for (const row of reads.tvAcquisitions(relevantIds)) {
       const { pending } = row;
       const nothingAiredMissing = pending.every(airDate => !airDate || Date.parse(airDate) > now);
-      if (row.finished && !row.evicted && pending.length &&
+      if (row.watching) parked.add(row.job_id);
+      else if (row.finished && !row.evicted && pending.length &&
           !row.stopped && (nothingAiredMissing || row.noOffer)) waitIds.add(row.job_id);
       if (!byId.has(row.job_id)) continue;
       if (row.batchEpisodeIds?.length)
@@ -171,7 +174,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
         torrents.set(job_id, bindings);
       }
     }
-    waiting = reads.statuses([...waitIds]).filter(status => status === "succeeded").length;
+    waiting = parked.size + reads.statuses([...waitIds]).filter(status => status === "succeeded").length;
   } catch { warnings.push("Some movie/TV acquisition associations could not be read; those operational counts may be incomplete."); }
 
   const sources: Registration[] = [];
@@ -226,6 +229,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
   const supersededJobs = reads.newerJobs(jobs.filter(job => !contexts.has(job.id) &&
     (job.status === "failed" || (active(job) && Boolean(job.error)))).map(job => job.id));
   for (const job of jobs) {
+    if (parked.has(job.id)) continue;
     const mayHaveIncident = job.status === "failed" || (active(job) && Boolean(job.error));
     const superseded = supersededJobs.has(job.id);
     if (!active(job) && (!mayHaveIncident || superseded)) continue;

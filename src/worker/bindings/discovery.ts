@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { settings } from "../../runtime/persistence/accounts";
 import { backfillCandidates, routeFeed, wantedFormats } from "../../runtime/persistence/engine-feed";
-import { registrationFor } from "../lifecycle/readers";
+import { registrationFor } from "../../runtime/lifecycle-readers";
 import { catalog } from "../../runtime/persistence/books";
 import { activeItems } from "../../runtime/persistence/engine-seed";
 import { releaseInbox } from "../../runtime/persistence/transfers";

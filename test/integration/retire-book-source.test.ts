@@ -1,9 +1,12 @@
 import { afterEach, expect, test, setSystemTime } from "bun:test";
-import { copyFileSync, readFileSync, realpathSync, readdirSync, renameSync, statSync } from "node:fs";
+import { copyFileSync, readFileSync, realpathSync, readdirSync, renameSync, statSync, lstatSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { requestGrace } from "@podible/engine/retention";
 import { exercise, first, originalParts, replacement } from "../architecture/lifecycle-book-upgrade";
-import { part } from "../architecture/lifecycle-library";
+import { part, scenario } from "../architecture/lifecycle-library";
+import { fixture } from "../fixtures/pressure";
+import { albumUpgrade } from "../fixtures/album-upgrade";
+import { albumRegistration, albumRequest } from "../fixtures/album-family/lifecycle";
 import { worker } from "../architecture/lifecycle-probes";
 import { sourceRow, type Offering } from "../architecture/lifecycle-client";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -12,7 +15,7 @@ import { retirementDigest } from "../../src/media/torrent-retirement-evidence";
 
 afterEach(()=>setSystemTime());
 
-function maintenance(f:Parameters<Parameters<typeof exercise>[1]>[1], offers:Offering[], onClaim?:()=>void) {
+function maintenance(f:Parameters<Parameters<typeof exercise>[1]>[1], offers:Offering[], onClaim?:()=>void, lifecycleReaders?:typeof albumRegistration[]) {
   const { repo } = f;
   const identity={id:"11111111-1111-4111-8111-111111111111",username:"fixture",password:"fixture"};
   const records = new Map(offers.map((offer,index)=>{
@@ -47,7 +50,7 @@ function maintenance(f:Parameters<Parameters<typeof exercise>[1]>[1], offers:Off
   },{preconnect:fetch.preconnect}) as typeof fetch;
   const retirement={daemon:privateRetirementDaemon({readIdentity:()=>identity,fetcher}),readIdentityDigest:()=>retirementDigest(identity),
     afterCheckpoint:async(stage:string)=>{ if (stage==="intent-committed") onClaim?.(); }};
-  const run=operationDispatcher({...f.context,stewardshipAdapters:{connection:null,retirement}});
+  const run=operationDispatcher({...f.context,lifecycleReaders,stewardshipAdapters:{connection:null,retirement}});
   async function review() {
     const operation=repo.jobs.schedule({type:"torrent_stewardship_collect",maxAttempts:1});
     for(let i=0;i<12 && repo.jobs.getJobStatus(operation.id)==="queued";i++) await run();
@@ -211,3 +214,34 @@ test("unrelated files and late use of a second replacement source protect a sing
     expect(records.has(anchor.infoHash)).toBe(true);
     expect(await listen()).toEqual([1,2]);
   }), 60_000);
+
+test("a registered upgrade retires only its old registration while the verified replacement still seeds", async()=>{
+  await using f=await fixture();
+  const app=await scenario(f,"registered-retirement",true);
+  const {original,upgrade}=await albumUpgrade(f.root,app);
+  await app.present([original]);
+  const request=await app.rpc("items.request",albumRequest);
+  await app.run();
+  await app.present([{...original,visible:false},upgrade]);
+  const next=await app.rpc("items.upgrade",{requestId:request.requestId});
+  await app.run();
+  const active=()=>f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE status='active'").values();
+  expect(active()).toEqual([[next.acquisitionId]]);
+  const {review,removed,records}=maintenance(f,[original,upgrade],undefined,[albumRegistration]);
+  const hash=sourceRow(f.root,upgrade).infoHash!;
+  const anchor=records.get(hash)!;
+  const source=join(anchor.downloadDir,anchor.files[0]!.name);
+  expect(lstatSync(source).isSymbolicLink()).toBe(true);
+  const bytes=readFileSync(source);
+  // Transmission still claims it is seeding, but the member was replaced.
+  renameSync(source,source+".original");
+  writeFileSync(source,Buffer.alloc(bytes.length));
+  await review(); await review();
+  expect(removed).toEqual([]);
+  renameSync(source+".original",source);
+  for(let n=0;n<5 && !removed.length;n++) await review();
+  expect(removed).toEqual([10]);
+  expect([...records.keys()]).toEqual([hash]);
+  expect(readFileSync(source)).toEqual(bytes);
+  expect(active()).toEqual([[next.acquisitionId]]);
+},30_000);

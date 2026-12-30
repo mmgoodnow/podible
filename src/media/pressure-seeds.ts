@@ -3,7 +3,9 @@ import path from "node:path";
 import type {ItemServices} from "./item-family";
 import {readCanonicalDownload} from "./canonical-download";
 import {downloadDirectory} from "./storage-paths";
-import {retentionDigest} from "./retention-filesystem";
+import {groupSeedOrigins,seedDownload} from "./retention";
+import {observeIndependentSeeds, type SeedObservation} from "./retention-seeds";
+import {retentionDigest,sameRetentionDigestFile} from "./retention-filesystem";
 import {completeDaemonRecord} from "./torrent-retirement-transmission";
 import {retirementDigest} from "./torrent-retirement-evidence";
 import type {RetentionRepo} from "./retention-repo";
@@ -77,4 +79,31 @@ export async function seedWitness(services:SeedEvidence, holding:Holding, files:
   }
   verify();
   return {verify,obligations};
+}
+
+// The managed library shares the same Transmission bindings and proof of
+// independent bytes as a video library. Preserve each verified inode through
+// the short, synchronous removal fence, including a restart during staging.
+export async function managedSeedWitness(root:string, seedObservation:SeedObservation|undefined, holding:Holding,
+  files:readonly RetentionFilePlan[], proofs:ReadonlyMap<string,string>) {
+  const downloads=groupSeedOrigins(holding.rows.map(row=>({
+    id:row.registration,client_id:row.clientId,native_id:row.nativeId,location_json:row.location,file_id:row.id,
+  }))).map(seedDownload);
+  const seeds=new Map<string,import("node:fs").BigIntStats>();
+  const result=await observeIndependentSeeds({
+    rootId:"books", label:"Podible Books", maxBindings:20, maxObjects:20,
+    obligationId:d=>retirementDigest([d.id,d.clientId,d.nativeId,d.locationJson,d.fileIds]),
+  },{
+    root:path.dirname(root), seedObservation, downloads,
+    objects:files.map(file=>({...file,canonicalPath:path.join(root,file.relativePath),linkCount:1,sha256:proofs.get(file.id)})),
+    retainIdentity:(name,stat)=>seeds.set(name,stat),
+  });
+  if (result.state!=="verified-independent-seed-store" || !seeds.size) throw Error("No independent seed");
+  function verify() {
+    for (const [name,stat] of seeds)
+      if (realpathSync(name)!==name || !sameRetentionDigestFile(stat,lstatSync(name,{bigint:true})))
+        throw Error("Seed changed at removal fence");
+  }
+  verify();
+  return {verify,obligations:result.obligations};
 }

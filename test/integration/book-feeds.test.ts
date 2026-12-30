@@ -1,5 +1,5 @@
 import { routeFeed } from "../../src/runtime/persistence/engine-feed";
-import { registrationFor } from "../../src/worker/lifecycle/readers";
+import { registrationFor } from "../../src/runtime/lifecycle-readers";
 import { pollIndexers, type FeedHost } from "../fixtures/feed-worker";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";

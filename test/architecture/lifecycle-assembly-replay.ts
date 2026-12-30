@@ -60,7 +60,7 @@ if (import.meta.main) {
     build.onLoad({ filter: forbidden }, ({ path }) => fail(path));
   } });
   Object.defineProperty(globalThis, "fetch", { value: () => fail("fetch") });
-  const { restore } = await import("../../src/worker/lifecycle/session");
+  const { restore } = await import("../../src/runtime/lifecycle-session");
   const { step, apply } = await import("@podible/engine/step");
   const { journeys, libraryRows, reverseFeedProfiles }: ReplayInput = JSON.parse(await Bun.stdin.text());
   const summary: Summary = { process: process.pid, journals: [], library: [] };

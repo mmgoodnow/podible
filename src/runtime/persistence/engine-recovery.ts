@@ -1,3 +1,4 @@
+import { fileLocations } from "../../media/file-locations";
 import { settings } from "./accounts";
 import { methods } from "@podible/application/capabilities";
 import type { Database } from "bun:sqlite";
@@ -7,7 +8,7 @@ import { readRecoveryInventory } from "./queries";
 import { movies, tv } from "./video";
 import { sql, typedAll } from "@podible/database";
 import { RecoveryService } from "../../media/recovery";
-import { fileBindings, fileLocations } from "../../db/lifecycle/file-locations";
+import { fileBindings } from "../../db/lifecycle/file-locations";
 import { recoveryPolicies } from "../../media/recovery-policy";
 import { familyByStorage } from "@podible/application/formats";
 import type { RootId } from "../../media/managed-roots";

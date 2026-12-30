@@ -1,3 +1,5 @@
+import { orderedStorage } from "../../runtime/persistence/engine-ordered-output";
+import type { InstalledCatalog } from "../../runtime/lifecycle-catalog";
 import type { TransferScan } from "../../runtime/persistence/engine-observation";
 import { providers as transferProviders } from "../lifecycle/providers";
 import { engineRetirement, withdrawnRegistration } from "../../runtime/persistence/engine-retirement";
@@ -92,7 +94,7 @@ function publisher(turn: CleanupTurn, services: ItemServices): NonNullable<Clean
   };
 }
 
-function cleanup(db: Database, repository: LibraryStore, providers: Providers, turn: CleanupTurn): Cleanup {
+function cleanup(db: Database, repository: LibraryStore, providers: Providers, turn: CleanupTurn, catalogs:readonly InstalledCatalog[]): Cleanup {
   const movies = providers.retentionAdapters ?? {}, tv = providers.tvRetentionAdapters ?? {};
   const guard = repository.writeFence(db);
   const retention = retentionStore(db, guard), { removals, journal } = retention;
@@ -141,7 +143,7 @@ function cleanup(db: Database, repository: LibraryStore, providers: Providers, t
   const registrations = providers.itemServices?.registrations ?? linkedFamilies.descriptors;
   const cursorKey = (family?: string) => family ? "pressure-family:" + family : "book-pressure-cursor";
   return {
-    registrations: registrations.map(entry => familyIdentity(familyByStorage(entry.storageFamily,registrations))),
+    registrations: [...registrations.map(entry => familyIdentity(familyByStorage(entry.storageFamily,registrations))), ...catalogs.map(c=>c.identity)],
     movies: inspection(turn, movies),
     tv: {
       ...inspection(turn, tv), maxHashBytes: tv.maxHashBytes, timeoutMs: tv.timeoutMs,
@@ -208,6 +210,11 @@ function cleanup(db: Database, repository: LibraryStore, providers: Providers, t
       bookEntries: root => bookViewEntries(viewReads(books, files), root),
       testingBook: id => !!tests.get("book", id),
       publisher: providers.itemServices && publisher(turn, providers.itemServices),
+      ...(catalogs.length && {recordings:{
+        families:catalogs.map(c=>({family:c.identity.family,
+          items:c.entries.flatMap(e=>e.work.items.length===1 ? [e.work.items[0]!.id] : [])})),
+        verify:provider(turn,orderedStorage(db,catalogs).verify),
+      }}),
       reserveHolding(plan, selections, verify) {
         retention.reserveRemoval(plan, { namespace: "item", id: plan.item }, plan.intentRevision - 1,
           () => receipt, { selections, verify });
@@ -286,7 +293,7 @@ export function bindItemRetirement(db: Database, repository: LibraryStore, servi
 }
 
 function retirementReview(db: Database, repository: LibraryStore, turn: StewardshipTurn, active: () => void,
-  overrides: TorrentRetirementAdapters, now: () => number) {
+  overrides: TorrentRetirementAdapters, now: () => number, catalogs:readonly InstalledCatalog[]) {
   let client = overrides.daemon;
   if (client === undefined) try { client = privateRetirementDaemon(); } catch { return; }
   if (!client) return;
@@ -295,6 +302,8 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
   const config = settings(db, guard);
   const state = methods(config, "getJsonState");
   const holds = registrationJournal(db, guard);
+  const library=bookTorrents(db,guard);
+  const registered=orderedStorage(db,catalogs);
   const inventory = {
     transaction: turn.transaction,
     readTorrentRetirementConsumers: readTorrentRetirementConsumers(db),
@@ -316,7 +325,8 @@ function retirementReview(db: Database, repository: LibraryStore, turn: Stewards
     evidence: (key: string) => readRetirementEvidence(state, key),
     history: (binding: Parameters<typeof savedObservation>[1]) => savedObservation(state, binding),
     mountPin: (root: string) => readMountPin(state, root),
-    bookTorrents: methods(bookTorrents(db, guard), "stewardship"),
+    bookTorrents: { stewardship:(client:string,hash:string)=>
+      library.stewardship(client,hash) ?? registered.lookup(client,hash) ?? null },
     movies: methods(filmStore(db, guard), "torrent"),
     testRequests: methods(testRequests(db, repository), "historicalLinks"),
     tv: methods(seriesStore(db, guard), "target", "publicationAcquisitionId",
@@ -479,7 +489,7 @@ function collection(db: Database, repository: LibraryStore, services: Providers 
   };
 }
 
-function stewardship(db: Database, repository: LibraryStore, services: Providers & {observe:ObserveTransfers}, turn: StewardshipTurn): {
+function stewardship(db: Database, repository: LibraryStore, services: Providers & {observe:ObserveTransfers}, turn: StewardshipTurn, catalogs:readonly InstalledCatalog[]): {
   dependencies: Parameters<typeof processStewardshipCollection>[0];
   input: Parameters<typeof processStewardshipCollection>[1];
 } {
@@ -493,7 +503,7 @@ function stewardship(db: Database, repository: LibraryStore, services: Providers
   active();
   const overrides = adapters?.retirement ?? {};
   const now = () => overrides.now?.() ?? Date.now();
-  const review = retirementReview(db, repository, turn, active, overrides, now);
+  const review = retirementReview(db, repository, turn, active, overrides, now, catalogs);
   const retirement: Parameters<typeof processStewardshipCollection>[0]["retirement"] = {
     ...bindItemRetirement(db, repository, services.itemServices, active, "stewardship"), now,
     reserve: name => turn.maintenance.reserve(name, 2),
@@ -510,11 +520,11 @@ function stewardship(db: Database, repository: LibraryStore, services: Providers
 
 export function bindings(db: Database, providers: Providers, observe:ObserveTransfers=async()=>{
   throw Error("Transfer observation requires a scheduled worker");
-}) {
+},catalogs:readonly InstalledCatalog[]=[]) {
   return [
-    bind("torrent_stewardship_collect", processStewardshipCollection, (turn, repository) => stewardship(db, repository, {...providers,observe}, turn)),
+    bind("torrent_stewardship_collect", processStewardshipCollection, (turn, repository) => stewardship(db, repository, {...providers,observe}, turn,catalogs)),
     bind("retention_cleanup", runRetentionCleanup, (turn, repository) => ({
-      dependencies: cleanup(db, repository, providers, turn),
+      dependencies: cleanup(db, repository, providers, turn,catalogs),
       input: { id: turn.receipt, ...z.strictObject({ evictionId: z.string().uuid().optional() }).parse(JSON.parse(turn.input_json ?? "{}")) },
     })),
   ] as const;

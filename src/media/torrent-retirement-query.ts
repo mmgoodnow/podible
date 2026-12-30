@@ -1,5 +1,5 @@
-import { registrationSweep } from "../db/lifecycle/registration-sweep";
-import { liveAcquisitionWriter } from "./acquisition-writers";
+import { registrationSweep } from "./registration-sweep";
+import { liveAcquisitionWriter } from "../db/lifecycle/acquisition-writers";
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { bookFilesUnder } from "./file-inventory";
@@ -45,7 +45,14 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
     }
     count += bookFilesUnder(db,binding.directory,book && publication ?
       {transfer:candidate.id,version:publication.versionId} : undefined);
-    if (book) {
+    if (binding.registered && (!book || !publication ||
+        (publication.withdrawnWork && binding.registered.work!==publication.withdrawnWork) ||
+        !typedGet(db,sql`SELECT 1 FROM lifecycle_transfer_custody c
+          JOIN lifecycle_items i ON i.work_id=c.work_id
+          JOIN lifecycle_version_items v ON v.item_id=i.id AND v.version_id=${publication.versionId}
+          WHERE c.transfer_id=${candidate.id} AND c.work_id=${binding.registered.work} AND i.id=${binding.registered.item}`)))
+      return { complete:false, count, jobIds, activePublications };
+    if (book && !binding.registered) {
       const row = typedGet(db, sql<{ book_id: number }>`SELECT b.book_id FROM ${sql.raw(bookRegistrationSql())} b
         JOIN lifecycle_transfers t ON t.registration_id=b.torrent_id WHERE b.consumers_complete AND t.id=${candidate.id}`);
       if (!row) return { complete: false, count, jobIds, activePublications };

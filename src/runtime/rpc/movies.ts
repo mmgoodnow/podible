@@ -105,7 +105,7 @@ export function bindings(db: Database, jobs: LibraryStore, movieServices?: RpcSe
     bind(requests.retry, operations.retryMovieRequest, ({ userId }) => ({
       mine: mine(userId, ({ id, target_id, withdrawn_at }, view) => ({
         withdrawn: Boolean(withdrawn_at), view: () => view(id),
-        retry: () => { jobs.admit({ kind: "movie", targetId: target_id, requestId: id, reason: "recovery" }); },
+        retry: () => { jobs.admit({ kind: "movie", targetId: target_id, requestId: id, reason: "recovery", signal: "retry" }); },
       })),
     })),
     bind(requests.checkUpgrade, operations.checkMovieUpgrade, ({ userId }) => ({

@@ -102,7 +102,7 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "indexerFeeds.releases": [feeds.releases, methods("page")],
     "indexerFeeds.status": [feeds.feedStatus, methods("configured latestSync latestMovieMatch latestBookMatch feeds")],
     "indexerFeeds.sync": [feeds.syncFeeds, methods("configured enqueueSync")],
-    "issues.create": [issues.createIssue, methods("fileAndQueueDiagnosis")],
+    "issues.create": [issues.createIssue, methods("fileReport")],
     "issues.diagnose": [issues.diagnoseIssue, methods("transaction assessment enqueueDiagnosis")],
     "issues.inbox": [issues.issueInbox, methods("inbox")],
     "issues.listMine": [issues.listMyIssues, methods("listMine")],

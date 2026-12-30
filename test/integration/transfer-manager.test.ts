@@ -8,7 +8,7 @@ import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/medi
 import { TorrentNotFoundError, type TorrentSnapshot } from "../../src/media/torrent-client";
 import { execute } from "../../src/worker/lifecycle/effects";
 import { step } from "@podible/engine/step";
-import { restore } from "../../src/worker/lifecycle/session";
+import { restore } from "../../src/runtime/lifecycle-session";
 import { offer } from "../fixtures/lifecycle-feed";
 import { transferAction } from "../fixtures/transfer-action";
 

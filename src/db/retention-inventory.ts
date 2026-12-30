@@ -1,3 +1,4 @@
+import type { LocationReader } from "./lifecycle/ownership";
 import { typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, protectedObjects } from "./retention-relations";
@@ -10,7 +11,7 @@ type BookReference = { id: number; path: string; identity_path: string | null; s
 
 // Include unknown file consumers conservatively, but never read unrelated data
 // such as sessions or provider credentials to discover their column names.
-export function retentionInventory(db: Database, targetId: number, root: string) {
+export function retentionInventory(db: Database, locate: LocationReader, targetId: number, root: string) {
   return db.transaction(() => {
     const tables = new Map<string, { file_id: string }[]>();
     const { movie: members } = videoMembership(db);
@@ -34,7 +35,7 @@ export function retentionInventory(db: Database, targetId: number, root: string)
       WHERE path IN paths OR identity_path IN paths OR source_path IN paths
       ORDER BY id LIMIT 5001`);
     if (bookReferences.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-    const shared = protectedObjects(db, files.map(file => file.id),
+    const shared = protectedObjects(db, locate, files.map(file => file.id),
       ownedVersionIds.map(id=>({item:"movie:"+targetId,version:"movie:"+id})));
     if (shared.length) tables.set("lifecycle_version_files", shared);
     const associations = typedAll(db, sql<{file_id:string;version_id:number}>`${scope} SELECT DISTINCT file_id,version_id FROM ${sql.raw(members)}

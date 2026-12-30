@@ -1,7 +1,7 @@
 import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction } from "../db-transaction";
-import { lstat,realpath,opendir } from "node:fs/promises";
+import { lstat,readlink,realpath,opendir } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { recordImports,confirmImport,importEvidence,type Incoming } from "@podible/lifecycle/store";
@@ -22,10 +22,13 @@ export const reviewOutput=z.object({
 });
 
 const maxFiles=100_000;
-async function identity(file:string,size:number) {
+async function identity(file:string,size:number,alias?:(target:string)=>void) {
   try {
     if (size<=0 || path.resolve(file)!==file || await realpath(path.dirname(file))!==path.dirname(file)) return null;
     const st=await lstat(file,{bigint:true});
+    // Transmission views can pin an active object through a direct link. Never
+    // follow a client-provided path. Match it to verified library paths below.
+    if (alias && st.isSymbolicLink()) alias(path.resolve(path.dirname(file),await readlink(file)));
     return st.isFile() && st.size===BigInt(size) ? [st.dev,st.ino,st.size,st.mtimeNs].join(":") : null;
   } catch { return null; }
 }
@@ -34,7 +37,7 @@ const torrent=z.object({hashString:hash,downloadDir:z.string().min(1),name:z.str
   files:z.array(z.object({name:z.string().min(1),length:number,bytesCompleted:number})).max(maxFiles)});
 
 async function collect(connection:StewardshipConnection|null, directory?:string) {
-  const rows:Incoming[]=[];
+  const rows:Incoming[]=[], aliases=new Map<Incoming,string>();
   function add(row:Incoming) {
     if (rows.length>=maxFiles) throw new Error("Import a smaller library directory.");
     rows.push(row);
@@ -70,14 +73,16 @@ async function collect(connection:StewardshipConnection|null, directory?:string)
           if(!path.isAbsolute(t.downloadDir) || f.name.split("/").some(s=>!s || s===".." || s==="."))
             throw new Error("Unexpected torrent file path.");
           const file=path.join(t.downloadDir,f.name);
-          add({client,path:file,size:f.length,label:t.name+" / "+path.basename(file),
-            identity:f.bytesCompleted===f.length ? await identity(file,f.length) : null});
+          const row:Incoming={client,path:file,size:f.length,label:t.name+" / "+path.basename(file),identity:null};
+          if (f.bytesCompleted===f.length)
+            row.identity=await identity(file,f.length,target=>aliases.set(row,target));
+          add(row);
         }
       }
       if (pending.size) throw new Error("A torrent changed during the scan. Try again.");
     }
   }
-  return rows;
+  return {rows,aliases};
 }
 
 const catalog=`SELECT i.id,coalesce(m.metadata_json->>'$.title',e.metadata_json->>'$.title',b.title,i.id)
@@ -92,22 +97,27 @@ export class LibraryIntake {
   constructor(private db:Database,private beforeWrite:()=>void) {}
   async scan(settings:AppSettings,input:z.infer<typeof scanInput>,connection:StewardshipConnection|null) {
     if(input.transmission && !connection) throw new Error("Transmission is unavailable.");
-    const rows=await collect(input.transmission ? connection : null,input.directory);
+    const {rows,aliases}=await collect(input.transmission ? connection : null,input.directory);
     const current=()=>typedAll(this.db, dbSql.selectFrom("lifecycle_publications as p")
       .innerJoin("lifecycle_version_files as v", j => j.onRef("v.item_id", "=", "p.item_id").onRef("v.version_id", "=", "p.version_id"))
       .innerJoin("lifecycle_files as f", "f.id", "v.file_id").innerJoin("lifecycle_items as i", "i.id", "p.item_id")
       .select(["f.id", "f.path", "f.size_bytes as size", "i.format"]).distinct()
       .where("p.status", "=", "active").orderBy("f.id").orderBy("i.format"));
     const files=current(), matches=new Map<string,Set<string>>();
+    const active=new Map<string,string>();
     const sizes=new Set(rows.map(row=>row.size));
     for (const f of files) {
       if(!sizes.has(f.size)) continue;
       const root=f.format==="movie"?settings.movies.managedRoot:f.format==="tv"?settings.tv.managedRoot:null;
-      const key=await identity(root?path.join(root,"objects",f.path):f.path,f.size);
+      const object=root?path.join(root,"objects",f.path):f.path;
+      const key=await identity(object,f.size);
       if (!key) continue;
+      active.set(JSON.stringify([object,f.size]),key);
       const ids=matches.get(key) ?? new Set<string>();
       matches.set(key,ids.add(f.id));
     }
+    for (const [row,target] of aliases)
+      row.identity=active.get(JSON.stringify([target,row.size])) ?? null;
     immediateTransaction(this.db, this.beforeWrite, () => {
       if(JSON.stringify(files)!==JSON.stringify(current())) throw new Error("The library changed during import.");
       recordImports(this.db,rows,matches);

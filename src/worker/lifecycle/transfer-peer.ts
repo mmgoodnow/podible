@@ -13,7 +13,7 @@ import { TorrentNotFoundError, type TorrentSnapshot } from "../../media/torrent-
 import { withRegistrationLock } from "../../media/torrent-use";
 import { assertLinkedLayout, verifiedSources } from "./isolated-seed";
 import type { Providers } from "./providers";
-import type { Session } from "./session";
+import type { Session } from "../../runtime/lifecycle-session";
 
 export type PeerBoundary = {
   access?: {

@@ -131,6 +131,9 @@ export function retryMyTvRequest(d: Owned<Recovery & { read(): RequestFacts }> &
   const request = owned(d, requestId);
   if (request.withdrawn) throw new ApplicationError(-32602, "This request has been withdrawn");
   return { request: d.transaction(() => {
+    if (episodeId !== undefined && !request.read().progress.episodeStates.some(e =>
+      e.id === episodeId && e.state !== "ready" && e.state !== "upcoming"))
+      throw new ApplicationError(-32602, "Only missing, aired episodes in this request can be searched");
     request.restoreDemand();
     request.ensurePresent("User explicitly resumed their TV request");
     const acquisitionId = request.admitRecovery();

@@ -3,7 +3,7 @@ import { expect, test, setSystemTime } from "bun:test";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { journal } from "@podible/lifecycle/engine-journal";
-import { restore } from "../../src/worker/lifecycle/session";
+import { restore } from "../../src/runtime/lifecycle-session";
 import { provenFiles } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import * as service from "../../src/library/service";

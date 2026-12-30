@@ -1,3 +1,4 @@
+import { fileLocations } from "./file-locations";
 import { protectedFiles, type FileOwner } from "../db/lifecycle/ownership";
 import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { videoMembership } from "../db/lifecycle/video-members";
@@ -67,7 +68,7 @@ export function assertRemovalSet(db: Database, plan: Pick<RetentionEvictionPlan,
   if (!settings || createHash("sha256").update(JSON.stringify(settings)).digest("hex") !== plan.settingsHash)
     throw new Error(movie ? "Retention configuration changed" : "TV retention configuration changed");
   const ids = plan.files.map(file => file.id);
-  if (!ids.length || new Set(ids).size !== ids.length || protectedObjects(db, ids, scope.owners, scope.committed).length)
+  if (!ids.length || new Set(ids).size !== ids.length || protectedObjects(db, fileLocations, ids, scope.owners, scope.committed).length)
     throw new Error("Invalid removal membership, shared object or version selected outside the eviction set");
   for (const { name } of retentionRelations(db)) {
     if (!ownedRelations.includes(name) &&
@@ -202,7 +203,7 @@ export class RetentionRepo implements TransactionalRepository {
       LEFT JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
       LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id AND t.registration_id IS NOT NULL
       WHERE f.version_id=${version} ORDER BY f.item_id,f.sequence,f.file_id LIMIT 5001`);
-    if (!rows.length || rows.length>5000 || protectedFiles(this.db,rows.map(row=>row.id),
+    if (!rows.length || rows.length>5000 || protectedFiles(this.db,fileLocations,rows.map(row=>row.id),
       rows.map(row=>({item:row.item,version})),committed ? "recheck" : "preview").length) return;
     if (exclusive) {
       if (rows.length>20 || rows.some(row=>row.item!==exclusive.item)) return;
@@ -318,7 +319,7 @@ export class RetentionRepo implements TransactionalRepository {
             WHERE version_id IN (SELECT value FROM json_each(${JSON.stringify(selections.map(row=>row.version))})) LIMIT 5001`)
           .map(row=>row.file_id)
         : plan.files.map(row=>"managed:"+row.id);
-      if (!files.length || files.length!==plan.files.length || protectedFiles(this.db,files,owners,"authorize").length)
+      if (!files.length || files.length!==plan.files.length || protectedFiles(this.db,fileLocations,files,owners,"authorize").length)
         throw Error("Eviction ownership changed during reservation");
       return {id:plan.id,plan,jobId,finishedAt:null,result:null};
     }).immediate();

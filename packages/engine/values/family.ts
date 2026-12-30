@@ -9,7 +9,7 @@ export interface Reader {
 
 export interface Registration {
   format: Id
-  source?: "audio" | "ebook" | "movie" | "tv"
+  source?: Id // Resolved and validated by the host against its configured sources.
   playback?: "gap-free" | "require-end"
   catalog?: { family: Id, entries: readonly { catalogId: Id, catalog: Catalog }[] }
   schema: Revision

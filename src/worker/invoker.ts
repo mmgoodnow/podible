@@ -10,7 +10,7 @@ import { workerStore } from "./connection";
 import type { FamilyRegistration } from "../media/formats";
 import type { TransferMetricsAdapters } from "../media/transfer-metrics-collect";
 import { workerRegistrations } from "../runtime/family-host";
-import { lifecycleIdentities } from "../runtime/lifecycle-catalog";
+import { lifecycleCatalogs } from "../runtime/lifecycle-catalog";
 import type { Registration } from "@podible/engine/values/family";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { handlerTurn } from "./handler-turn";
@@ -53,7 +53,7 @@ export type WorkerStartup = DiscoveryProviders & Parameters<typeof maintenance>[
 type Registered = { [K in ServiceKind]: Binding<K> }[ServiceKind];
 
 type TransferObserver=Parameters<typeof maintenance>[2];
-function serviceBindings(host: WorkerStartup, options: WorkerOptions, registrations: readonly FamilyRegistration[], observe:TransferObserver) {
+function serviceBindings(host: WorkerStartup, options: WorkerOptions, registrations: readonly FamilyRegistration[], observe:TransferObserver,catalogs:ReturnType<typeof lifecycleCatalogs>) {
   const { db, onLog, modelProvider, itemServices } = host;
   const getSettings = host.getSettings.bind(host);
   const feeds = registrations.flatMap(entry => entry.adapter === "ordered" ? [] : indexerSources(entry));
@@ -76,7 +76,7 @@ function serviceBindings(host: WorkerStartup, options: WorkerOptions, registrati
       getSettings, onLog, itemServices,
       stewardshipAdapters: host.stewardshipAdapters, retentionAdapters: host.retentionAdapters,
       tvRetentionAdapters: host.tvRetentionAdapters,
-    },observe),
+    },observe,catalogs),
   ] satisfies Registered[];
   const routes = new Map<ServiceKind, Registered>();
   for (const entry of entries) {
@@ -152,8 +152,9 @@ async function invokeService(scoped: LibraryStore, ops: ReturnType<typeof operat
 export function bindServices(host: WorkerStartup, options: WorkerOptions, observe?:TransferObserver) {
   const { db } = host;
   const installed = workerRegistrations(host);
-  const identities = [...installed.map(familyIdentity), ...lifecycleIdentities(host.lifecycleReaders)];
-  const { lookup } = serviceBindings(host, options, installed, observe);
+  const catalogs = lifecycleCatalogs(host.lifecycleReaders);
+  const identities = [...installed.map(familyIdentity), ...catalogs.map(c => c.identity)];
+  const { lookup } = serviceBindings(host, options, installed, observe, catalogs);
   const store = workerStore(db).forFamilies(identities);
   const config = settings(db);
   const accounting = {

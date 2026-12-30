@@ -301,7 +301,8 @@ export type Input = { id: Id, at: Instant, event: Event }
 // items held by a shared pack. It cannot select the items to start or resume.
 export type ReservationRequest = {
   work: Id
-  signal?: true
+  explicitChoice?: true
+  signal?: true | "retry"
   reason: "initial" | "recovery" | "upgrade"
   intent: "ensure" | "attempt"
   members: readonly {
@@ -313,6 +314,7 @@ export type ReservationRequest = {
     id: Id, items: readonly Id[], footprint: readonly Id[]
     state: "live" | "failed" | "complete" | "cancelled" | "archived"
     outstanding: boolean
+    waitingForRelease?: true
     retained?: boolean
   }[]
   search?: Id
@@ -322,8 +324,8 @@ export type ReservationRequest = {
 export type Allocation = {
   work: Id, reason: ReservationRequest["reason"]
   satisfied: readonly Id[], deferred: readonly Id[], joined: readonly Id[]
-  resume: readonly { id: Id, action: "wake" | "retry" | "restart" }[]
-  release: readonly { id: Id, items: readonly Id[], finish: boolean }[]
+  resume: readonly { id: Id, action: "wake" | "retry" | "restart" | "retry-search" }[]
+  release: readonly { id: Id, items: readonly Id[], finish: boolean, cancelWait?: true }[]
   start: readonly (readonly Id[])[]
 }
 export type Restoration = { item: Id; version: Id; eviction: Id; publisher: Id | null }
@@ -349,7 +351,7 @@ export type Event =
   | { kind: "defect", defect: Defect }
   | { kind: "receipt", receipt: Receipt, withdrawn?: readonly Demand[]
       registration?: { demands: readonly Demand[], catalog: Revision, maximumBytes?: number, importGrant?: ImportGrant } }
-  | { kind: "due", wake: Wake, signal?: "transfer" | "publication", returning?: true }
+  | { kind: "due", wake: Wake, signal?: "transfer" | "publication" | "retry", returning?: true }
 export type Reason =
   | "satisfied" | "joined" | "reserved"
   | "unmatched" | "matched" | "initial" | "upgrade" | "ineligible" | "unresolved" | "busy" | "duplicate"

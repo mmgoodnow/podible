@@ -3,7 +3,7 @@ import {expect,spyOn,test} from "bun:test";
 import { join } from "node:path";
 import { provenFiles } from "@podible/lifecycle/store";
 import { journal } from "@podible/lifecycle/engine-journal";
-import { restore } from "../../src/worker/lifecycle/session";
+import { restore } from "../../src/runtime/lifecycle-session";
 import { LostLease } from "../../src/runtime/lease";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import {assertAssemblyReplay} from "../architecture/lifecycle-assembly-replay";

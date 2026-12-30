@@ -9,7 +9,7 @@ import { fingerprint } from "@podible/lifecycle/rankings";
 import { listing, type FeedOffer } from "../../media/lifecycle-listings";
 import type { ReleaseOffer } from "../../media/release-offer";
 import { defaultPolicy } from "../../media/lifecycle-policy";
-import { indexTitles, titleTerms } from "../../media/lifecycle-matching";
+import { indexTitles, titleTerms } from "../../lifecycle-matching";
 import { arrival, describe, offers, type Offer } from "./engine-intake";
 import { previousExtents, projectCatalog, readActive, reportedDefects, selectionPin } from "./engine-request";
 import { aliases, scopes, type Claim } from "./engine-feed-targets";

@@ -301,7 +301,10 @@ export function step(state: Facts, input: Input): Decision {
         return finish();
       // Notifications only advance the matching poll. Neither a transfer
       // completion nor a catalog update proves readiness.
-      if (event.signal ? wake.why !== event.signal+"-poll" : wake.at > input.at) return finish();
+      if (event.signal === "retry") {
+        if (wake.why!=="retry" || s.searches.some(search=>search.status==="unavailable" &&
+            search.retryAt && search.retryAt>input.at)) return finish();
+      } else if (event.signal ? wake.why !== event.signal+"-poll" : wake.at > input.at) return finish();
       if (event.returning) {
         if (event.signal!=="transfer" || !scoped(s) || !canRefreshDemand(s,s.demands,"returning"))
           throw Error("Unverified returning demand");

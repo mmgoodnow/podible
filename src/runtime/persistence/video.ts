@@ -1,4 +1,5 @@
 import { sql, typedAll } from "@podible/database";
+import { waitingForRelease } from "../../db/lifecycle/transfer-signals";
 import { explainFailure } from "../../job-outcome";
 import type { JobStatus } from "../../app-types";
 import type { Database } from "bun:sqlite";
@@ -26,13 +27,13 @@ export function tv(db: Database, beforeWrite: () => void = () => {}) {
 // Read only the acquisitions named by the caller's viewer projection.
 // The lease ID and raw provider error never cross the API boundary.
 export function videoProgress(db: Database, format: "movie" | "tv", ids: readonly number[]) {
-  const rows = typedAll(db,sql<{id:number; status:JobStatus; failure:string|null}>`
+  const rows = typedAll(db,sql<{id:number; status:JobStatus; failure:string|null; watching:number}>`
     SELECT CAST(k.value AS INTEGER) AS id,
       CASE o.status WHEN 'ready' THEN 'queued' WHEN 'waiting' THEN 'queued'
-        WHEN 'done' THEN 'succeeded' ELSE o.status END AS status, o.failure
+        WHEN 'done' THEN 'succeeded' ELSE o.status END AS status, o.failure, (${waitingForRelease("o")}) AS watching
     FROM json_each(${JSON.stringify(ids)}) k
     JOIN operations o ON o.id=${"acquisition:"+format+":"}||k.value AND o.kind='acquisition'`);
-  return new Map(rows.map(({id,status,failure})=>[id,{id,status,
+  return new Map(rows.map(({id,status,failure,watching})=>[id,{id,status,watching:!!watching,
     error:status === "failed" ? explainFailure(failure)?.message ?? null : null}]));
 }
 

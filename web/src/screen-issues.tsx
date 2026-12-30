@@ -29,6 +29,8 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
   }));
   const copies = history.data?.copies ?? [];
   const [choice,setChoice] = useState("");
+  const copyKey = copies.length > 1 ? copies.find(copy => copy.key === choice)?.key : copies[0]?.key;
+  const incomplete = history.isFetching || (copies.length > 1 && !copyKey);
   const submit = useMutation(trpc.issues.create.mutationOptions({ onSuccess: () => {
     setDescription("");
     setBeforeId(undefined);
@@ -41,11 +43,10 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
     <div id={panelId} hidden={!open}>
       {open && <div className="panel">
         <h2>Report a problem</h2>
-        <p>Administrators can read your report. Filing it records a local check and queues diagnosis. It does not check Plex playback or apply a fix.</p>
+        <p>Administrators can read your report. If you requested a movie or episode and report the wrong content for that copy, Podible can look for a replacement. Your current copy stays available until the new one is ready.</p>
         <form onSubmit={event => {
           event.preventDefault();
-          if (!description.trim() || submit.isPending) return;
-          const copyKey = copies.length > 1 ? choice : copies[0]?.key;
+          if (!description.trim() || submit.isPending || incomplete) return;
           submit.mutate({ subject, category, description, copyKey });
         }}>
           <fieldset disabled={submit.isPending}>
@@ -55,7 +56,12 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
               </select>
             </label>
             {title.media === "tv" && episodeGroups.some(group => group.episodes.length > 0) && <label>Episode (optional)
-              <select value={episode} onChange={event => setEpisode(event.target.value)}>
+              <select value={episode} onChange={event => {
+                setEpisode(event.target.value);
+                setChoice("");
+                setBeforeId(undefined);
+                submit.reset();
+              }}>
                 <option value="">Whole show</option>
                 {episodeGroups.map(group => <optgroup key={group.seasonNumber}
                   label={group.seasonNumber === 0 ? "Specials" : `Season ${group.seasonNumber}`}>
@@ -65,6 +71,8 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
                 </optgroup>)}
               </select>
             </label>}
+            {category === "wrong-content" && title.media === "tv" && !episode &&
+              <small>Choose an episode to request a replacement. A whole-show report only records the issue.</small>}
             {copies.length > 1 && <label>Which copy?
               <select required value={choice} onChange={event=>setChoice(event.target.value)}>
                 <option value="">Choose a copy</option>
@@ -77,13 +85,13 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
             </label>
             <small>{description.length} / {MAX_SCREEN_ISSUE_DESCRIPTION} characters. Do not include passwords or access tokens.</small>
             {copies.length === 1 && <small>Reporting {copies[0]!.label}</small>}
-            <button type="submit" disabled={!description.trim() || history.isFetching}>{submit.isPending ? "Sending..." : "Send report"}</button>
+            <button type="submit" disabled={!description.trim() || incomplete}>{submit.isPending ? "Sending..." : "Send report"}</button>
           </fieldset>
         </form>
         {submit.isError && <p role="alert" className="notice error">{submit.error.data?.code === "NOT_FOUND"
           ? "This title or copy may have changed. Refresh and check which copy you watched."
           : "Could not save the report. Your description is still here."}</p>}
-        {submit.isSuccess && <p role="status">Report #{submit.data.id} saved. No repair was attempted.</p>}
+        {submit.isSuccess && <p role="status">Report #{submit.data.id} saved. {submit.data.repairQueued ? "Replacement requested." : "No repair was attempted."}</p>}
         <h3>Your reports for this title</h3>
         {history.isPending ? <p role="status">Loading reports...</p> : history.isError
           ? <p>Could not load reports. <button type="button" className="secondary" onClick={() => void history.refetch()}>Try again</button></p>
@@ -92,7 +100,7 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
             <span>Open · <time dateTime={report.createdAt}>{new Date(report.createdAt).toLocaleString()}</time></span>
             {report.copy && <small>{report.copy.label}</small>}
             <p className="screen-issue-description">{report.description}</p>
-            <small>Initial check: {findings[report.triage.finding]} No repair was attempted.</small>
+            <small>Initial check: {findings[report.triage.finding]} {report.repairQueued ? "Replacement requested." : "No repair was attempted."}</small>
           </li>)}</ul> : <p>No reports filed.</p>}
         {beforeId !== undefined && <button type="button" className="secondary" onClick={() => setBeforeId(undefined)}>Latest reports</button>}
         {history.data?.nextBeforeId != null && <button type="button" className="secondary"

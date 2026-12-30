@@ -1,6 +1,6 @@
 import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { test,expect } from "bun:test";
-import { copyFile,link,mkdir,writeFile } from "node:fs/promises";
+import { copyFile,link,mkdir,symlink,writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture,addEdition,clientId } from "../fixtures/pressure";
 import { fixture as addSeason } from "../fixtures/whole-season";
@@ -62,4 +62,24 @@ test("import links existing library files and cross-seeds, protects uncertain se
   await expect(ctx().execute(routes.confirmImport, {id,evidence:changed.evidence,item})).rejects.toThrow();
   await expect(confirm()).rejects.toThrow();
   expect(f.db.query("PRAGMA foreign_key_check").values()).toEqual([]);
+});
+
+test("Transmission imports pin direct links only to active complete library objects",async()=>{
+  await using f=await fixture();
+  const movie=await f.add(1);
+  const direct=join(f.root,"direct");
+  await symlink(movie.canonical,direct);
+  await symlink(direct,join(f.root,"chain"));
+  await symlink(join(f.root,"missing"),join(f.root,"dangling"));
+  const torrents=["direct","chain","dangling","direct","direct"].map((name,i)=>({
+    name,hashString:String(i+1).repeat(40),downloadDir:f.root,
+    files:[{name,length:i===4?4000:5000,bytesCompleted:i>=3?4000:5000}],
+  }));
+  const ctx=rpcContext(f.repo,rpcToken(f.repo,f.user.id),{providers:{"admin-web":{inventoryConnection:{clientId,
+    async listHashes(){ return {torrents}; },async get(){ return {torrents}; },
+  }}}});
+  const receipt=await ctx.execute(adminWebRouter.routes.importInventory,{transmission:true});
+  expect(receipt).toMatchObject({transfers:5,unresolved:4});
+  expect(f.db.query(`SELECT native_id FROM lifecycle_seed_files s JOIN lifecycle_transfers t ON s.transfer_id=t.id
+    WHERE file_id=?`).values("managed:"+movie.fileId)).toEqual([[torrents[0]!.hashString]]);
 });

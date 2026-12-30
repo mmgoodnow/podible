@@ -7,7 +7,8 @@ import path from "node:path";
 import { z } from "zod";
 import type { ItemServices } from "./item-family";
 import {finalizedCanonicalObject} from "./canonical-download";
-import {seedWitness} from "./pressure-seeds";
+import { removalFileId } from "@podible/lifecycle/evictions";
+import {managedSeedWitness,seedWitness} from "./pressure-seeds";
 import {originalProof,refreshFinalization} from "./eviction-files";
 import { assessRemoval } from "./retention";
 import { auditPressurePage, holdingUsage, pastRequestGrace, type PressureSource } from "@podible/engine/retention";
@@ -30,10 +31,10 @@ const edition = z.object({
   views:z.array(z.object({relativePath:z.string(),contentRelativePath:z.string()})).min(1).max(20),
 }).strict();
 const member = z.object({item:z.string().min(1),publisher:z.string().nullable(),latest:z.string().datetime(),
-  intentRevision:z.number().int().positive(),ids:z.array(z.string().uuid()).min(1)});
+  intentRevision:z.number().int().positive(),ids:z.array(removalFileId).min(1)});
 const schema = z.union([edition,edition.pick({id:true,createdAt:true,intentRevision:true,contentId:true,device:true}).extend({
   reason:z.literal("Free disk space after use"),family:z.string().min(1),version:z.string().min(1),item:z.string().min(1),
-  fingerprint:z.string(),members:z.array(member).min(1),files:z.array(physicalRemovalFile).min(1).max(20),
+  fingerprint:z.string(),members:z.array(member).min(1),files:z.array(physicalRemovalFile.extend({id:removalFileId})).min(1).max(20),
 }).strict()]);
 type Plan = z.infer<typeof schema>;
 type Context = {
@@ -50,6 +51,11 @@ type Context = {
   };
   usage: ItemJobs["store"]["usage"];
   versionFiles: ItemJobs["versionFiles"];
+  recordings?: {
+    families:readonly {family:string;items:readonly string[]}[];
+    verify(root:string, version:string, item:string, publisher:string,
+      rows:NonNullable<ReturnType<RetentionRepo["holding"]>>["rows"]):Promise<void>;
+  };
   publisher?: Parameters<typeof seedWitness>[0] & Pick<ItemServices, "submitted" | "publish" | "verify" | "retract">;
 };
 const key = ({item}:Pick<Plan,"item">) => ({namespace:"item",id:item});
@@ -60,6 +66,7 @@ type Edition = ReturnType<Context["retention"]["journal"]["editions"]>[number];
 export type HoldingEvidence = {
   family: string;
   publisher: NonNullable<Context["publisher"]> | null;
+  recording?: Context["recordings"];
   page(): {entries: (Edition | {version:string})[]; advance():void} | undefined;
 };
 
@@ -73,20 +80,21 @@ export function editionEvidence(ctx:Context, family:string):HoldingEvidence {
 }
 
 export function orderedEvidence(ctx:Context, family:string):HoldingEvidence {
-  if (!ctx.publisher) throw Error("Missing item storage");
-  return {family, publisher:ctx.publisher, page() {
+  const recording=ctx.recordings?.families.some(c=>c.family===family) ? ctx.recordings : undefined;
+  if (!recording && !ctx.publisher) throw Error("Missing item storage");
+  return {family, recording, publisher:recording ? null : ctx.publisher!, page() {
     const after = String(ctx.cursor(family) ?? "");
     const entries = ctx.retention.publishedVersions(family,after);
     if (!entries.length && !after) return;
     return {entries, advance:() => ctx.advanceCursor(family,entries.length===20 ? entries.at(-1)!.version : "")};
   }};
 }
-function mount(ctx:Context,{publisher}:HoldingEvidence):RecoveryMount {
+function mount(ctx:Context,{publisher,recording}:HoldingEvidence):RecoveryMount {
   const contentRoot = publisher ? publisher.storage.contentRoot : bookContentRoot(ctx.libraryRoot());
-  const viewRoot = publisher ? contentRoot : path.dirname(path.dirname(contentRoot));
+  const viewRoot = publisher || recording ? contentRoot : path.dirname(path.dirname(contentRoot));
   if (!recoveryDirectory(contentRoot)) throw Error("Missing storage");
   const contentId = z.object({id:z.string().uuid()}).parse(recoveryJson(path.join(contentRoot,".podible-content.json"))).id;
-  if (!publisher && z.object({contentId:z.string()}).parse(recoveryJson(path.join(viewRoot,".podible-view.json"))).contentId!==contentId)
+  if (!publisher && !recording && z.object({contentId:z.string()}).parse(recoveryJson(path.join(viewRoot,".podible-view.json"))).contentId!==contentId)
     throw Error("Book mount changed");
   return {root:viewRoot,viewRoot,contentRoot,contentId,state:"verified",reason:"Verified storage",evidence:contentId};
 }
@@ -111,7 +119,9 @@ function current(ctx:Context,source:HoldingEvidence,plan:Plan,root:string,commit
   const holding = ctx.retention.holding(source.family,plan.version,"book" in plan ? plan : undefined,committed);
   if (!holding || (expected!==undefined && fingerprint(holding)!==expected)) throw Error("Removal inventory changed");
   if ("family" in plan) {
-    if (plan.members[0]?.item!==plan.item || plan.members[0].intentRevision!==plan.intentRevision ||
+    if ((source.recording && !source.recording.families.some(c=>c.family===source.family &&
+        plan.members.every(m=>c.items.includes(m.item)))) ||
+        plan.members[0]?.item!==plan.item || plan.members[0].intentRevision!==plan.intentRevision ||
         plan.members.length!==new Set(holding.rows.map(r=>r.item)).size ||
         plan.files.length!==new Set(holding.rows.map(r=>r.id)).size ||
         holding.rows.some(row=>!plan.members.some(m=>m.item===row.item && m.ids.includes(row.id)) ||
@@ -136,7 +146,7 @@ export function holdingPolicy(ctx:Context,id:string,adapters:RetentionAdapters,
   const {plan} = reservation, resource = key(plan), rows = members(plan);
   // Only the strict edition wire schema predates a stored family id.
   const source = sources.get("family" in plan ? plan.family : bookJobs.rootId);
-  if (!source || ("family" in plan) !== !!source.publisher) throw Error("Mismatched removal family");
+  if (!source || ("family" in plan) !== !!(source.publisher || source.recording)) throw Error("Mismatched removal family");
   const services = source.publisher;
   const {contentRoot,viewRoot} = mount(ctx,source);
   const intent = () => ctx.retention.get(resource);
@@ -160,25 +170,30 @@ export function holdingPolicy(ctx:Context,id:string,adapters:RetentionAdapters,
     assertCurrent, removalFence:effect=>ctx.retention.removalFence(assertCurrent,()=>{ witness?.verify(); effect(); }),
     async retireView(fence,active) {
       if ("views" in plan) return withPublicationLock(viewRoot,async()=>retireLinks(plan,contentRoot,viewRoot,fence));
+      // The managed recording is exposed directly by the selection which
+      // reserveRemoval already detached. There is no external view to retract.
+      if (source.recording) return;
       if (!services) throw Error("Publisher unavailable");
       const submitted = await services.submitted(plan.version,ids);
       active();
       if (submitted.length) await services.retract(plan.version,ids);
       if ((await services.submitted(plan.version,ids)).length) throw Error("Publication still submitted");
     },
-    safety:!services ? {kind:"exclusive"} : {
+    safety:!services && !source.recording ? {kind:"exclusive"} : {
       kind:"independent",scope:"set",
       async inventory(){ assertCurrent(); },
       async seeds(objects) {
         const holding = assertCurrent();
         if (!holding) throw Error("Missing inventory");
-        const fresh = await seedWitness(services,holding,plan.files,new Map(objects.map(f=>[f.id,f.sha256!])));
+        const proofs=new Map(objects.map(f=>[f.id,f.sha256!]));
+        const fresh = services ? await seedWitness(services,holding,plan.files,proofs)
+          : await managedSeedWitness(contentRoot,adapters.seedObservation,holding,plan.files,proofs);
         if (witness && fresh.obligations.some((o,i)=>o.id!==witness!.obligations[i]?.id))
           throw Error("Seed registration changed during removal");
         witness = fresh;
         return {state:"verified-independent-seed-store"};
       },
-      async playback(){ return !(await services.submitted(plan.version,ids)).length; },
+      async playback(){ return services ? !(await services.submitted(plan.version,ids)).length : !ids.some(item=>journal.selection(item)); },
     },
     restore(present) {
       if (services) for (const file of plan.files)
@@ -195,7 +210,7 @@ export function holdingPolicy(ctx:Context,id:string,adapters:RetentionAdapters,
       }
       return {restored};
     },
-    selectedEntries:()=>ctx.bookEntries(viewRoot),
+    selectedEntries:()=>source.recording ? [] : ctx.bookEntries(viewRoot),
     reconcilePublisher:services ? async()=>{
       const selected = ids.filter(item=>journal.selection(item)?.version===plan.version);
       if (!selected.length) return;
@@ -272,17 +287,26 @@ export function holdings(ctx:Context,source:HoldingEvidence,adapters:RetentionAd
           plan = schema.parse({...base,reason:"Free disk space after book use",book:book.book,
             publisher:book.publisher,latest:usage.lastDownload,
             views:selected.map(e=>({relativePath:e.relativePath,contentRelativePath:path.relative(contentRoot,e.contentPath)}))});
-        } else if (services) {
+        } else if (services || source.recording) {
           const proofs = new Map<string,string>();
           for (const file of files) {
-            const finalized = await finalizedCanonicalObject(contentRoot,path.join(contentRoot,file.relativePath));
-            if (finalized?.id!==file.id) return;
+            if (services) {
+              const finalized = await finalizedCanonicalObject(contentRoot,path.join(contentRoot,file.relativePath));
+              if (finalized?.id!==file.id) return;
+            }
             proofs.set(file.id,await originalProof(contentRoot,file,retentionDigest));
           }
           try {
-            const visible = await services.verify(version,ctx.versionFiles(version,items));
-            if (visible==="pending" || visible.length!==items.length || items.some(id=>!visible.includes(id))) return;
-            witness = await seedWitness(services,holding,files,proofs);
+            if (services) {
+              const visible = await services.verify(version,ctx.versionFiles(version,items));
+              if (visible==="pending" || visible.length!==items.length || items.some(id=>!visible.includes(id))) return;
+              witness = await seedWitness(services,holding,files,proofs);
+            } else {
+              const publisher=rows[0]!.publisher;
+              if (!publisher || items.length!==1) return;
+              await source.recording!.verify(ctx.libraryRoot(),version,item,publisher,holding.rows);
+              witness = await managedSeedWitness(contentRoot,adapters.seedObservation,holding,files,proofs);
+            }
           } catch { return; }
           plan = schema.parse({...base,reason:"Free disk space after use",family,members:rows,fingerprint:snapshot});
         } else return;

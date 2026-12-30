@@ -21,7 +21,7 @@ import type { CrossSeedReceipt } from "../../media/cross-seed-state";
 import { cachedReleaseMetainfo } from "../../media/offers";
 import { reportConfirmedReleaseNuke } from "../../media/release-health";
 import { activeItems, crossSeedOffer, manualSeed } from "../persistence/engine-seed";
-import { registrationFor } from "../../worker/lifecycle/readers";
+import { registrationFor } from "../lifecycle-readers";
 import { manualEvidence } from "../persistence/engine-feed";
 import { crossSeedRouter } from "../../rpc/cross-seed-router";
 import { bind, bindPrivate, type RpcServices } from "./binding";

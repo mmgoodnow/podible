@@ -1,4 +1,4 @@
-import { liveAcquisitionWriter } from "./acquisition-writers";
+import { liveAcquisitionWriter } from "../db/lifecycle/acquisition-writers";
 import type { LibraryStore } from "../db/library-store";
 import type { BookCatalog } from "../library/book-catalog";
 import type { MovieRepo } from "../movies/repo";

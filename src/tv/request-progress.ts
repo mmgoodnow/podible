@@ -13,14 +13,16 @@ export const episodeStatesSchema = z.array(z.object({
   id: count.positive(), state: z.enum(["ready", "upcoming", "waiting", "active", "retrying", "failed"]),
 }));
 
-export function episodeStates(items: TvClaimItem[], statuses: ReadonlyMap<number, JobStatus>,
+type Operations = ReadonlyMap<number, { status: JobStatus; watching: boolean }>;
+export function episodeStates(items: TvClaimItem[], operations: Operations,
   available?: ReadonlySet<number>, now = Date.now()): z.infer<typeof episodeStatesSchema> {
   return items.map(item => {
     const id = item.episode_id;
-    const status = item.attempt_id === null ? undefined : statuses.get(item.attempt_id);
+    const operation = item.attempt_id === null ? undefined : operations.get(item.attempt_id);
+    const status = operation?.status;
     if (item.version_id !== null || available?.has(id)) return { id, state: "ready" };
     if (!item.air_date || Date.parse(item.air_date) > now) return { id, state: "upcoming" };
-    if (!item.finished_at && jobActive(status))
+    if (!item.finished_at && !operation?.watching && jobActive(status))
       return { id, state: item.reason === "recovery" ? "retrying" : "active" };
     return { id, state: status === "failed" || status === "cancelled" ? "failed" : "waiting" };
   });
@@ -68,13 +70,13 @@ function summarize(transfers: { torrentId: number; sample: Transfer }[]): z.infe
 type LiveTransfer = Pick<AdminTorrentObservation, "state" | "active" | "seedOnly" | "bytesDone" | "sizeBytes" | "bytesPerSecond">;
 type ProgressInput = {
   episodes: TvEpisode[]; items: TvClaimItem[]; available: ReadonlySet<number>; events: TvEvent[]; acquisitions: TvAcquisition[];
-  jobStatuses: ReadonlyMap<number, JobStatus>;
+  operations: Operations;
   readTransfers?: TvRepo["requestDownloadObservations"];
   readPublishingEpisodes?: TvRepo["publishingEpisodeIds"];
   requestByEpisode?: ReadonlyMap<number, number>;
 };
 
-function prepareWork({ episodes, items, available, events, acquisitions, jobStatuses }: ProgressInput) {
+function prepareWork({ episodes, items, available, events, acquisitions, operations }: ProgressInput) {
   const latestEvents = new Map(events.flatMap(e => e.acquisitionId === null ? [] : [[e.acquisitionId, e] as const]));
   const missing = episodes.filter(ep => !available.has(ep.id));
   const scope = new Map<number, Set<number>>();
@@ -85,10 +87,11 @@ function prepareWork({ episodes, items, available, events, acquisitions, jobStat
     scope.set(item.attempt_id, ids);
   }
   const work = acquisitions.filter(a => scope.has(a.id)).map(a => {
-    const status = jobStatuses.get(a.id);
+    const operation = operations.get(a.id);
+    const status = operation?.status;
     const last = latestEvents.get(a.id);
     const scoped = tvDecisionProgress(a.decision_json, last?.stage);
-    const current = !a.finished_at && jobActive(status);
+    const current = !a.finished_at && !operation?.watching && jobActive(status);
     const runningStage = scoped.waitingForSources ? "pack-pending" : last?.stage === "downloading" || last?.stage === "verifying" || last?.stage === "publishing"
       ? last.stage : last?.stage === "searching" || last?.stage === "selecting" || last?.stage === "replacing" ? "searching" : "queued";
     return { id: a.id, ids: scope.get(a.id)!, current, last,
@@ -148,7 +151,7 @@ export function tvRequestProgress(input: ProgressInput) {
   return prepareTvRequestProgress(input).project();
 }
 
-function projectProgress({ episodes, items, available, jobStatuses, events, acquisitions, readTransfers, readPublishingEpisodes, requestByEpisode }: ProgressInput,
+function projectProgress({ episodes, items, available, operations, events, acquisitions, readTransfers, readPublishingEpisodes, requestByEpisode }: ProgressInput,
   { missing, work, activeWork }: Pick<ReturnType<typeof prepareWork>, "missing" | "work" | "activeWork">,
   transfers: { torrentId: number; ids: Set<number>; sample: Transfer }[], now: number): z.infer<typeof tvRequestProgressSchema> {
   const queuedIds = new Set(activeWork.flatMap(w => [...w.ids]));
@@ -179,7 +182,7 @@ function projectProgress({ episodes, items, available, jobStatuses, events, acqu
     ep.airDate && Date.parse(ep.airDate) <= now && !queuedIds.has(ep.id)).length;
   const seasons = [...new Set(episodes.flatMap(ep => ep.numbering.filter(n => n.scheme === "tvdb:aired" && n.season !== null).map(n => n.season!)))].sort((a,b) => a-b);
   return {
-    episodeStates: episodeStates(items, jobStatuses, available, now),
+    episodeStates: episodeStates(items, operations, available, now),
     activeBatches: activeWork.length,
     searchableAiredEpisodes,
     download: summarize(transfers),

@@ -1,3 +1,4 @@
+import { fileLocations } from "../../src/media/file-locations";
 import { ownership } from "../../src/db/lifecycle/ownership";
 import { previewSweep } from "@podible/lifecycle/engine-decision";
 import { readManagedObject } from "../../src/media/managed-object";
@@ -80,7 +81,7 @@ for (const [mode,name] of Object.entries(cases)) test(name, async () => {
     expect(receipt.presence).toBe("present");
     expect(await fs.readlink(receipt.source)).toBe(canonical);
     const id="managed:"+file.id;
-    const graph=ownership(db,{files:[id],owners:[{item:"movie:1",version:"movie:"+oldId}]});
+    const graph=ownership(db,fileLocations,{files:[id],owners:[{item:"movie:1",version:"movie:"+oldId}]});
     expect(graph.nodes.filter(n=>n.location).map(n=>[n.location?.role,n.location?.presence])).toEqual([
       ["object","present"],["projection","present"],
     ]);

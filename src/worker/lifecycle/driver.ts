@@ -21,7 +21,7 @@ export type Execution = {
   finish():Terminal;
 };
 type PollSignals = {
-  next(wakes: readonly Wake[]): Wake | undefined;
+  next(wakes: readonly Wake[], turn: number): Wake | undefined;
   consume(wake: Wake): void;
 };
 type Decide = (state:Facts,input:Input,project:Execution["project"])=>Decision;
@@ -83,11 +83,11 @@ export async function driveLifecycle(turn:LifecycleTurn,work:Execution,decide:De
       const wake=state.wakes.reduce<Wake|undefined>((first,w)=>!first || w.at<first.at ? w : first,undefined);
       if (!wake) return work.finish();
       if (await work.interrupt?.(wake)) continue;
-      const signal=signals?.next(state.wakes);
+      const signal=signals?.next(state.wakes,index);
       if (signal && signals) {
         turn.transaction(()=>{
           signals.consume(signal);
-          work.append({kind:"due",wake:signal,signal:signal.why==="publication-poll" ? "publication" : "transfer"});
+          work.append({kind:"due",wake:signal,signal:signal.why==="retry" ? "retry" : signal.why==="publication-poll" ? "publication" : "transfer"});
         });
         continue;
       }

@@ -3,7 +3,7 @@ import { emptySlice, step } from "@podible/engine/step";
 import { defaultVideoQualityPolicy, videoReadingProfile, type VideoQualityPolicy } from "@podible/video/quality";
 import { defaultPolicy } from "../../src/media/lifecycle-policy";
 import type { Basis, Catalog, FileEntry, FileInput, Listing, ListingInput, Terms } from "../../packages/engine/values/evidence";
-import { registrationFor, registrations } from "../../src/worker/lifecycle/readers";
+import { registrationFor, registrations } from "../../src/runtime/lifecycle-readers";
 import { albumCatalog, albumOffers, albumRegistration } from "../fixtures/album-family/lifecycle";
 
 const source = { provider: "test", revision: "one" };

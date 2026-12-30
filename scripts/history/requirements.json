@@ -438,6 +438,7 @@
       "integration/book-audio-editions.test.ts#targeted download failure cannot enqueue generic recovery or leak private provider errors"
     ],
     "proof": [
+      "acceptance/manual-movie.test.ts#an explicit selection replaces only an empty movie search and serves both viewers",
       "acceptance/selection.test.ts#automatic alternatives stop at three across restart while manual selection never substitutes",
       "acceptance/performances.test.ts#two languages and performances stay independently playable without substituting the narrator"
     ]
@@ -548,6 +549,9 @@
     "requirement": "A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.",
     "remaining": "",
     "checks": [
+      "acceptance/video-repair.test.ts#a movie report cannot substitute another viewer's profile or guess a copy",
+      "acceptance/video-repair.test.ts#a single shared movie copy does not choose between two active profiles",
+      "acceptance/video-repair.test.ts#unscoped and unowned reports cannot authorize video replacement",
       "unit/lifecycle-step.test.ts#a defect must cite the inspection bound to the active version, even if another check saw the same bytes",
       "unit/lifecycle-step.test.ts#a completed promotion can record a new defect but cannot open a competing repair",
       "integration/release-health.test.ts#a nuke after promotion queues a follow-up instead of attaching repair to the finishing job",
@@ -564,6 +568,9 @@
       "architecture/lifecycle-book-upgrades.test.ts#A newly confirmed defect in an earlier part blocks a replacement"
     ],
     "proof": [
+      "acceptance/video-repair.test.ts#double episode: a viewer report replaces only the wrong copy after verification and restart",
+      "acceptance/video-repair.test.ts#movie: a viewer report replaces only the wrong copy after verification and restart",
+      "acceptance/video-repair.test.ts#tv: a viewer report replaces only the wrong copy after verification and restart",
       "acceptance/replacement.test.ts#diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",
       "acceptance/seeding.test.ts#restart reconciles a lost seed add before rejecting a newly confirmed bad release"
     ]
@@ -574,6 +581,7 @@
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
     "remaining": "",
     "checks": [
+      "integration/parallel-pilot.test.ts#sqlite reconciles a TV pack accepted immediately before process death",
       "integration/transfer-evidence.test.ts#a second listing cannot adopt a moved client registration",
       "architecture/application-ownership.test.ts#A new catalog member cannot duplicate a lost add or widen its grant across restarts",
       "integration/transfer-manager.test.ts#seed-only mode reaches the client and changed metainfo is rejected before add",
@@ -625,6 +633,7 @@
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
     "remaining": "",
     "checks": [
+      "integration/parallel-pilot.test.ts#sqlite resumes a partially downloaded pack after restart and a completion event",
       "unit/maintenance-execution.test.ts#reconciliation wakes the owning acquisition after lost acknowledgements without a duplicate claim",
       "unit/stewardship-attention.test.ts#book ownership and status keys agree across legacy and native registration layouts",
       "integration/shared-release.test.ts#completion after partial withdrawal publishes for the remaining viewer without another add",
@@ -667,6 +676,8 @@
     "requirement": "When the internet is down, disk is full or an indexer asks us to wait, resume when conditions improve. Don’t mark the release bad or use up retries. If one torrent stops progressing while the connection works, try another eligible release if available. Keep the only viable download alive.",
     "remaining": "",
     "checks": [
+      "architecture/application-reads.test.ts#A5.1 only the current viewer can retry a parked search once across restart without bypassing cooldown",
+      "integration/registered-worker.test.ts#disk pressure parks fresh searches at each installed storage root",
       "integration/movie-acquisition.test.ts#a held RSS download reads the renewed inbox URL without searching again",
       "unit/lifecycle-feed.test.ts#space waits keep the budget and let a smaller feed release through immediately",
       "integration/registered-seeds.test.ts#a persisted reuse request waits for its own storage root without fetching or adding",
@@ -688,6 +699,7 @@
     "requirement": "Before controlling a torrent, check that Podible manages it and what else relies on it. Don’t pause a season pack to fix one episode while another viewer still needs the rest. If the torrent or its file links can’t be identified, leave it running and flag it for review.",
     "remaining": "",
     "checks": [
+      "acceptance/intake.test.ts#Transmission imports pin direct links only to active complete library objects",
       "integration/tv-acquisition.test.ts#after a lost add reply the withdrawn transfer starts only for surviving demand",
       "integration/tv-acquisition.test.ts#after a lost add reply the shared transfer starts only for surviving demand",
       "integration/parallel-pilot.test.ts#sqlite refuses a pack transferred to another owner after inspection",
@@ -712,6 +724,10 @@
     "requirement": "Inspect actual files against approved contents, size, location and completeness. Reject wrong, missing, substituted or unsafe paths. Use client completion and file identity rather than routinely hashing payloads in Podible.",
     "remaining": "",
     "checks": [
+      "integration/parallel-pilot.test.ts#sqlite refuses same-size replacement bytes after a durable probe checkpoint",
+      "integration/parallel-pilot.test.ts#sqlite resumes after SIGKILL: probing",
+      "integration/parallel-pilot.test.ts#sqlite resumes after SIGKILL: probes",
+      "integration/parallel-pilot.test.ts#sqlite resumes after SIGKILL: adopt",
       "integration/parallel-pilot.test.ts#sqlite refuses changed TV content after restart",
       "architecture/lifecycle-book-imports.test.ts#A changed local file cannot be adopted after verification",
       "unit/media-publication.test.ts#physical proof accepts a hardlink even if realpath returns its peer, not a symlinked parent",
@@ -1057,6 +1073,7 @@
     "requirement": "When a verified season pack replaces a single episode, keep the old torrent until it has actually seeded for at least 30 days. Time spent paused doesn’t count. Before removing just that torrent from the client, confirm the pack still supplies the episode and nothing else needs the old torrent. Keep the files.",
     "remaining": "",
     "checks": [
+      "integration/retire-book-source.test.ts#a registered upgrade retires only its old registration while the verified replacement still seeds",
       "integration/tv-pack-retirement.test.ts#at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history",
       "integration/tv-pack-retirement.test.ts#a live writer after a long job history blocks pack retirement only until it finishes",
       "integration/tv-pack-retirement.test.ts#post-intent Plex loss and final Transmission seed regression are both blocked"

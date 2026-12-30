@@ -6,7 +6,7 @@ import { reuseSavedItems } from "../persistence/engine-seed";
 import { requestItems, reuseItems, upgradeItems, withdrawItems } from "../../application/items";
 import { familyFor } from "../../media/item-family";
 import { familyById, familyByStorage, linkedFamilies, type FamilyRegistration } from "../../media/formats";
-import { restore } from "../../worker/lifecycle/session";
+import { restore } from "../lifecycle-session";
 import { itemsRouter } from "../../rpc/items-router";
 import { bind, type RpcServices } from "./binding";
 

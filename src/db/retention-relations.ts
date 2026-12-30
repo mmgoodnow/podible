@@ -1,6 +1,6 @@
 import { typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { protectedFiles, type FileOwner } from "./lifecycle/ownership";
+import { protectedFiles, type FileOwner, type LocationReader } from "./lifecycle/ownership";
 import { fileManifest } from "@podible/lifecycle/store";
 import { assertPublicationLinks, publicationSql } from "./lifecycle/publication-reads";
 import { attributedVideoVersions, versionHistory } from "./lifecycle/video-versions";
@@ -51,8 +51,8 @@ export function assertRetentionMembership(db: Database, kind: "movie" | "tv", ve
 
 // These IDs name links in the managed object store. Candidate discovery
 // owns the mapping. The reachability proof uses lifecycle identities only.
-export function protectedObjects(db: Database, fileIds: string[], owners: readonly FileOwner[], committed=false) {
-  const held = protectedFiles(db,fileIds.map(id=>"managed:"+id),owners,committed ? "recheck" : "preview");
+export function protectedObjects(db: Database, locate: LocationReader, fileIds: string[], owners: readonly FileOwner[], committed=false) {
+  const held = protectedFiles(db,locate,fileIds.map(id=>"managed:"+id),owners,committed ? "recheck" : "preview");
   return held.map(id=>({file_id:id.slice("managed:".length)}));
 }
 

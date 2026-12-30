@@ -21,7 +21,7 @@ Bun.plugin({
   },
 });
 
-const { restore, some } = await import("../../src/worker/lifecycle/session");
+const { restore, some } = await import("../../src/runtime/lifecycle-session");
 const { execute } = await import("../../src/worker/lifecycle/effects");
 const { step } = await import("@podible/engine/step");
 const { id, turn, rows }: ReplayInput = JSON.parse(await Bun.stdin.text());
@@ -46,7 +46,7 @@ function alias(value: string) {
 if (variant === "original") {
   // Prove that the original reader produces the persisted input. No reading
   // takes place in the decision or in any of the five isolated interventions.
-  const { registrationFor } = await import("../../src/worker/lifecycle/readers");
+  const { registrationFor } = await import("../../src/runtime/lifecycle-readers");
   const reader = registrationFor(format).reader;
   assert.deepEqual(reader.readListings({ catalog: setup.catalog, key: reading.key.input,
     listings: some(discovery.listings) }), reading);

@@ -1,3 +1,4 @@
+import { fileLocations } from "../../media/file-locations";
 import { sql, typedGet } from "@podible/database";
 import { displacement, nextDisplaced } from "@podible/lifecycle/retirement";
 import type { Database } from "bun:sqlite";
@@ -16,7 +17,7 @@ import { readStewardshipTitles as titles } from "../../media/stewardship-titles"
 import { readConsumerCount } from "../../media/torrent-retirement-query";
 
 export const activityReads = (db: Database) => new ActivityReads(db);
-export const retentionInventory = (db: Database) => inventory.bind(null, db);
+export const retentionInventory = (db: Database) => inventory.bind(null, db, fileLocations);
 export const readTorrentRetirementConsumers = (db: Database) => readConsumerCount.bind(null, db);
 export const readHomeRecent = (db: Database) => recent.bind(null, db);
 export const readMigrationCoverage = (db: Database) => coverage.bind(null, db);

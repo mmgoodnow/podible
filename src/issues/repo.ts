@@ -20,8 +20,8 @@ type ReportRow = {
 const assessmentPrefix = "screen-issue-assessment:v1:";
 const copyPrefix = "screen-issue-copy:v1:";
 
-function reference(media:"movie"|"tv",versionId:number,label:string) {
-  const key=createHash("sha256").update(media+":"+versionId).digest("hex").slice(0,32);
+function reference(media:"movie"|"tv",versionId:number,label:string,episodeId?:number) {
+  const key=createHash("sha256").update([media,versionId,episodeId].join(":")).digest("hex").slice(0,32);
   return {versionId,key,label:label+" #"+key.slice(0,6)};
 }
 
@@ -33,12 +33,16 @@ function readAssessment(json: string | null | undefined): ScreenIssueAssessment 
   catch { return null; }
 }
 
+function copyView(copy: { repairQueued?: boolean }) {
+  return { copy: issueCopy.parse(copy), ...(copy.repairQueued && { repairQueued: true as const }) };
+}
+
 function view(row: ReportRow): ScreenIssue {
   return {
     id: row.id, subject: row.entryId === null ? { media: "movie", tmdbId: row.tmdbId! }
       : { media: "tv", entryId: row.entryId, ...(row.episodeId === null ? {} : { episodeId: row.episodeId }) },
     title: row.title, episodeTitle: row.episodeTitle, category: row.category, description: row.description,
-    ...(row.copyJson && {copy:issueCopy.parse(JSON.parse(row.copyJson))}),
+    ...(row.copyJson && copyView(JSON.parse(row.copyJson))),
     status: "open", createdAt: row.createdAt, triage: { finding: row.finding, checkedAt: row.createdAt },
   };
 }
@@ -56,10 +60,10 @@ export class ScreenIssuesRepo {
         .map(({versionId,height,cut})=>reference("movie",versionId,[height && height+"p",cut].filter(Boolean).join(" ") || "Copy"));
     }
     if (!subject.episodeId) return [];
-    return typedAll(this.db, sql<{versionId:number}>`SELECT DISTINCT version_id AS versionId FROM ${sql.raw(episodes)} WHERE entry_id=${subject.entryId} AND episode_id=${subject.episodeId} ORDER BY versionId`).map(({versionId})=>reference("tv",versionId,"Copy"));
+    return typedAll(this.db, sql<{versionId:number}>`SELECT DISTINCT version_id AS versionId FROM ${sql.raw(episodes)} WHERE entry_id=${subject.entryId} AND episode_id=${subject.episodeId} ORDER BY versionId`).map(({versionId})=>reference("tv",versionId,"Copy",subject.episodeId));
   }
 
-  create(userId: number, input: CreateScreenIssue, enqueueDiagnosis: (reportId: number) => JobRow): ScreenIssue | null {
+  create(userId: number, input: CreateScreenIssue, dispatch: (reportId: number, versionId?: number) => JobRow | "repair"): ScreenIssue | null {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const { subject, category, description } = input;
       const history = requestReads;
@@ -85,11 +89,11 @@ export class ScreenIssuesRepo {
         title: title.title, episode_title: episode?.title ?? null, category, description,
         triage_finding: finding, created_at: createdAt,
       }).returning("id"))!;
+      const repairQueued = dispatch(id, category === "wrong-content" && input.copyKey ? copy?.versionId : undefined) === "repair";
       if (copy) typedRun(this.db, dbSql.insertInto("app_state").values({
-        key: copyPrefix+id, value_json: JSON.stringify(copy), updated_at: createdAt,
+        key: copyPrefix+id, value_json: JSON.stringify({ ...copy, repairQueued }), updated_at: createdAt,
       }));
-      enqueueDiagnosis(id);
-      return { id, subject, ...(copy && {copy:issueCopy.parse(copy)}), title: title.title, episodeTitle: episode?.title ?? null, category, description,
+      return { id, subject, ...(copy && copyView({ ...copy, repairQueued })), title: title.title, episodeTitle: episode?.title ?? null, category, description,
         status: "open", createdAt, triage: { finding, checkedAt: createdAt } };
     });
   }

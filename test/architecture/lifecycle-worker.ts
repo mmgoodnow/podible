@@ -12,7 +12,7 @@ import { configuredTvCatalog } from "../../src/tv/catalog";
 import * as audio from "../../src/library/media";
 import * as engine from "@podible/engine/step";
 import * as gateway from "@podible/lifecycle/engine-decision";
-import { registrations } from "../../src/worker/lifecycle/readers";
+import { registrations } from "../../src/runtime/lifecycle-readers";
 import { calls, external, feedSource, record } from "./lifecycle-client";
 
 const [root,mode,clock]=process.argv.slice(2);

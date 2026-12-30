@@ -1,4 +1,5 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
+import { waitingForRelease } from "./db/lifecycle/transfer-signals";
 import { pendingPublications } from "./db/lifecycle/publications";
 import { decisionCounts, jobDecisions, recentStopIds } from "./db/lifecycle/decisions";
 import { availableEpisodes, movieAvailability, tvClaimItems } from "./db/lifecycle/publication-reads";
@@ -12,7 +13,7 @@ import type { Database } from "bun:sqlite";
 
 type AcquisitionRow = {
   id: number; job_id: number; target_id: number; title: string | null;
-  finished_at: string | null; stage: string | null; evicted: number; decision_json: string | null; latest: number;
+  watching: number; finished_at: string | null; stage: string | null; evicted: number; decision_json: string | null; latest: number;
 };
 type MovieActivity = AcquisitionRow & {
   tmdb_id: number | null; available: number; stage: MovieStage | null; active_request: number;
@@ -67,7 +68,7 @@ export class ActivityReads {
   movieAcquisitions(jobIds: number[]) {
     const history = requestReads;
     const {attempts,keys} = videoHistory(this.db,"movie");
-    return typedAll(this.db, sql<MovieActivity>`SELECT a.id,o.receipt AS job_id,a.target_id,a.finished_at,
+    return typedAll(this.db, sql<MovieActivity>`SELECT a.id,o.receipt AS job_id,a.target_id,a.finished_at,(${waitingForRelease("o")}) AS watching,
       CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
       EXISTS(SELECT 1 FROM ${sql.raw(history.movie)} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
@@ -93,7 +94,7 @@ export class ActivityReads {
       SELECT target_id,attempt_id,request_id,air_date FROM ${tvClaimItems(this.db)}
       WHERE withdrawn_at IS NULL AND version_id IS NULL
     )
-    SELECT a.id,o.receipt AS job_id,a.target_id,a.finished_at,a.decision_json,a.id=latest.id AS latest,
+    SELECT a.id,o.receipt AS job_id,a.target_id,a.finished_at,(${waitingForRelease("o")}) AS watching,a.decision_json,a.id=latest.id AS latest,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
       EXISTS(SELECT 1 FROM ${episodes} active WHERE active.entry_id=t.entry_id) AS available,
       COALESCE(rr.desired_presence='evicted',0) AS evicted, h.acquisition_id AS publishing_acquisition,

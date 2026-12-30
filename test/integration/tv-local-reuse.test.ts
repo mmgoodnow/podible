@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { journal } from "@podible/lifecycle/engine-journal";
 import { step } from "@podible/engine/step";
-import { restore } from "../../src/worker/lifecycle/session";
+import { restore } from "../../src/runtime/lifecycle-session";
 import { join } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";

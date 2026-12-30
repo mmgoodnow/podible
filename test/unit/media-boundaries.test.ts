@@ -1,6 +1,6 @@
 import { expect, expectTypeOf, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { indexTitles } from "../../src/media/lifecycle-matching";
+import { indexTitles } from "../../src/lifecycle-matching";
 import { initializeApplication } from "../../src/db";
 import path from "node:path";
 

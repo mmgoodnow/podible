@@ -1,3 +1,4 @@
+import type { Allocation } from "@podible/engine/values/engine";
 import type { Database } from "bun:sqlite";
 import type { IndependentWork } from "@podible/operations/store";
 import { OperationStore } from "../operations";
@@ -22,11 +23,15 @@ export const reuseWork: IndependentWork = {
   },
 };
 
-export function scheduleAcquisition(db: Database, acquisitionId: string, restart = false) {
+export function scheduleAcquisition(db: Database, acquisitionId: string, action?: Allocation["resume"][number]["action"]) {
   if (!db.inTransaction || !acquisitionId) throw Error("Unfenced acquisition schedule");
   const ops = new OperationStore(db, () => {});
   const id = "acquisition:" + acquisitionId;
-  if (restart) {
+  if (action==="retry-search") {
+    ops.signalSearch(id);
+    return;
+  }
+  if (action==="restart") {
     const row=ops.get(id);
     const cursor=JSON.parse(row?.state_json ?? "null");
     if (!row || !acquisitionWork.accepts(row) || !Number.isSafeInteger(cursor?.turn) ||

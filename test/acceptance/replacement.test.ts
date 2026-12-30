@@ -1,20 +1,21 @@
 import { videoClock } from "../fixtures/video-providers";
 import { accepts } from "@podible/engine/values/preference";
-import { forJobCreation, forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
+import { forMovieAdmission, forReportConfirmedReleaseNuke } from "../fixtures/inputs";
 import { expect, spyOn, test } from "bun:test";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { defaultVideoQualityPolicy, videoProfile, videoTerms } from "@podible/video/quality";
-import { queueScreenIssueDiagnosis } from "../../src/issues/diagnosis-job";
+import { issuesRouter } from "../../src/rpc/issues-router";
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { reportConfirmedReleaseNuke } from "../../src/media/release-health";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
 import { journal } from "@podible/lifecycle/engine-journal";
-import { restore } from "../../src/worker/lifecycle/session";
+import { restore } from "../../src/runtime/lifecycle-session";
 
 test("diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",async()=>{
   const s=await movieLibrary();
@@ -23,7 +24,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     using clock = videoClock(s.db);
     const {repo,fixture,user,request:{targetId}}=s;
     const admin=repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
-    const tick=operationDispatcher({...s.context,assessScreenIssue:async()=>({focus:"identity-unverified"})});
+    const tick=operationDispatcher({...s.context,assessScreenIssue:async()=>({focus:"playback-unverified"})});
     fixture.addOffer("original",1920);
     s.enqueue();
     await tick();
@@ -36,11 +37,15 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     const copies=()=>repo.screenIssues.listMine(user.id,{title:subject,limit:10}).copies!;
     const copy=copies()[0]!;
     expect(copy.label).toContain("1080p");
-    const file=()=>repo.screenIssues.create(user.id,{subject,copyKey:copy.key,category:"wrong-content",description:"Wrong ending"},
-      id=>queueScreenIssueDiagnosis(forJobCreation(repo),id));
-    const report=file()!;
+    // Playback problems warrant diagnosis. Only a scoped wrong-content report
+    // from the requesting viewer can directly authorize a replacement.
+    const token=rpcToken(repo,user.id);
+    const file=()=>rpcContext(repo,token).execute(issuesRouter.routes.create,
+      {subject,copyKey:copy.key,category:"playback",description:"Playback stops before the ending"});
+    const report=await file();
+    expect(report.repairQueued).toBeUndefined();
     expect(await tick()).toBe(true);
-    expect(repo.screenIssues.diagnosisInput(report.id)).toMatchObject({saved:{focus:"identity-unverified"}});
+    expect(repo.screenIssues.diagnosisInput(report.id)).toMatchObject({saved:{focus:"playback-unverified"}});
     expect(repo.jobs.latestJobByType("screen_issue_diagnosis")?.status).toBe("succeeded");
     expect(selected()).toBe(original);
     expect(repo.releaseHealth.evidence(source.id)).toBeNull();
@@ -59,7 +64,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     expect(repaired).toBeGreaterThan(original!);
     expect(fixture.stats.snatches).toBe(2);
     expect(copies()[0]?.key).not.toBe(copy.key);
-    expect(file()).toBeNull();
+    await expect(file()).rejects.toThrow("A report cannot be attached");
     expect(repo.screenIssues.inbox({limit:10}).reports[0]?.copy).toEqual(copy);
     expect(reportConfirmedReleaseNuke(forReportConfirmedReleaseNuke(repo),command,admin.id).idempotent).toBe(true);
     expect(selected()).toBe(repaired);

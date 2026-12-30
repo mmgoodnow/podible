@@ -14,7 +14,7 @@ import { prefillFromPeer, restorePeer, type PeerBoundary } from "./transfer-peer
 import { readManagedObject, resolveManagedSource } from "../../media/managed-object";
 import { assertLinkedLayout, linkBoundFiles, verifiedSources, verifySeed } from "./isolated-seed";
 import type { Registration } from "@podible/engine/values/family";
-import { some, type Discovery, type FeedOffer, type Session, type Setup } from "./session";
+import { some, type Discovery, type FeedOffer, type Session, type Setup } from "../../runtime/lifecycle-session";
 import type { ReleaseOffer } from "../../media/release-offer";
 import { fetchRetainedMetainfo, readRelease, retainedRelease } from "../../media/release-retrieval";
 import { feedOrigin, listing as describeListing } from "../../media/lifecycle-listings";
@@ -192,7 +192,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     }
     case "read-listings":
     case "read-files": {
-      const {registrationFor}=await import("./readers");
+      const {registrationFor}=await import("../../runtime/lifecycle-readers");
       const reg=registrationFor(action.key.format,boundary.readers);
       if (reg.schema!==action.key.schema || reg.readerVersion!==action.key.reader) throw Error("Reader has changed");
       if (action.kind==="read-listings") {
@@ -210,11 +210,19 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       if (action.key.stage === "observed" && boundary.readProperties) {
         const inspection = requireValue(state.inspections.find(i => i.input.release === source.id &&
           i.input.revision === action.key.revision));
-        for (const entry of files) {
-          const binding = requireValue(inspection.bindings.find(b => b.index === entry.index));
-          const file = requireValue(state.files.find(f => f.id === binding.file && f.revision === binding.revision));
-          entry.properties = await boundary.readProperties(file);
-          check();
+        const { readProperties } = boundary;
+        // Independent file reads share the effect's lease. Drain a group
+        // on failure before returning control or releasing the writer.
+        const width = 4;
+        for (let i = 0; i < files.length; i += width) {
+          const group = await Promise.allSettled(files.slice(i, i + width).map(async entry => {
+            check();
+            const binding = requireValue(inspection.bindings.find(b => b.index === entry.index));
+            const file = requireValue(state.files.find(f => f.id === binding.file && f.revision === binding.revision));
+            entry.properties = await readProperties(file);
+            check();
+          }));
+          for (const result of group) if (result.status === "rejected") throw result.reason;
         }
       }
       return {result:{kind:"files-read",value:reg.reader.readFiles({key:action.key,catalog,listing:source,

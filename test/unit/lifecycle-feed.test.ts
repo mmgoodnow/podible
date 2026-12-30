@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { apply, step } from "@podible/engine/step";
 import type { Decision, Event, Intent, Receipt, Slice } from "@podible/engine/values/engine";
 import { execute, feedObservation } from "../../src/worker/lifecycle/effects";
-import { requestChange, restore, type Discovery } from "../../src/worker/lifecycle/session";
+import { requestChange, restore, type Discovery } from "../../src/runtime/lifecycle-session";
 import { at, later, model, setup, offer, boundary, journal } from "../fixtures/lifecycle-feed";
 
 test("a feed batch reaches a verified add at the receipt timestamp while search and optional assistance remain open",async()=>{

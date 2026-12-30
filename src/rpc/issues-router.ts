@@ -3,7 +3,7 @@ import { createScreenIssueSchema, diagnoseScreenIssueSchema, listScreenIssuesSch
 import { defineMethod, defineRouter, adminMutation, adminQuery, userMutation, userQuery } from "./framework";
 
 export const issuesRouter = defineRouter({
-  create: defineMethod(userMutation, "File a movie or TV report, record a local check, and queue non-destructive diagnosis.",
+  create: defineMethod(userMutation, "Report a movie or TV issue. A wrong-content report on your requested copy can start a replacement.",
     createScreenIssueSchema, screenIssueSchema),
   listMine: defineMethod(userQuery, "Read the signed-in user's own movie and TV reports.",
     listScreenIssuesSchema, screenIssuePageSchema),

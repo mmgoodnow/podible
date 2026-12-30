@@ -63,7 +63,11 @@ try {
   const tv = await openAs(tvSession, 390);
   await tv.goto(`${origin}/tv/library/${entryId}`);
   await openPanel(tv);
+  await tv.getByLabel("Issue type").selectOption("wrong-content");
+  const scopeHint = tv.getByText("Choose an episode to request a replacement.", { exact: false });
+  await scopeHint.waitFor();
   await tv.getByLabel("Episode (optional)").selectOption({ label: "1. Fixture episode 1" });
+  await scopeHint.waitFor({ state: "detached" });
   await tv.getByLabel("Issue type").selectOption("audio-subtitles");
   await file(tv, "<script>this is plain text</script>");
   await tv.getByText("Audio or subtitles: Fixture episode 1", { exact: false }).waitFor();

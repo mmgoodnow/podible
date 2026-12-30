@@ -4,7 +4,7 @@ import type { Admission, Decision, Defect, Demand, Event, ImportGrant, Input, Po
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
 import { awaitingEffect, awaitingPublication, awaitingStart } from "@podible/lifecycle/engine-decision";
 import type { journal } from "@podible/lifecycle/engine-journal";
-import type { ReleaseOffer } from "../../media/release-offer";
+import type { ReleaseOffer } from "../media/release-offer";
 import type { File, Inspection, SequenceExtent } from "@podible/engine/values/engine";
 import type { Registration } from "@podible/engine/values/family";
 
@@ -16,7 +16,7 @@ export type Setup = {
   catalog:Catalog; demands:Demand[]; importGrant?:ImportGrant; active:Version[]; policy:Policy; fields:readonly Field[]; reader:string; schema:string
   local?: Slice["local"]; defects?: Defect[]; files?: File[]; inspections?: Inspection[]; extents?: SequenceExtent[]; source?: Registration["source"]; feed?: Discovery;
 };
-export type { FeedOffer } from "../../media/lifecycle-listings";
+export type { FeedOffer } from "../media/lifecycle-listings";
 export type Discovery = {
   offers:ReleaseOffer[]; listings:Listing[]; admissions:Admission[]; devices:Resource[];
   inboxIds?:number[];

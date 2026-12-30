@@ -5,9 +5,12 @@ import { consumerManifest, fileManifest, incompleteClaims, reservationManifest }
 import { authorizeSweep, previewSweep, sweep } from "@podible/lifecycle/engine-decision";
 import { requestGraceEnd } from "@podible/engine/retention";
 import type { OwnershipGraph, ResourceRef } from "@podible/engine/values/engine";
-import { fileBindings, fileLocations } from "./file-locations";
-import { liveAcquisitionWriter } from "../../media/acquisition-writers";
+import { fileBindings, type Binding } from "./file-locations";
+import { liveAcquisitionWriter } from "./acquisition-writers";
 
+type Observation = { id:string; presence:"present"|"missing"|"unknown"; revision:string };
+export type LocationReader = (db:Database) => (binding:Binding) =>
+  {observation:Observation; projection?:Observation} | undefined;
 export type FileOwner = { item:string; version:string };
 type Scope =
   | { files:readonly string[]; owners:readonly FileOwner[]; transfers?:never; custody?:never }
@@ -19,8 +22,8 @@ const values = (ids:readonly string[]) => sql`SELECT value FROM json_each(${JSON
 // Read the incoming references to the nominated objects across the entire
 // library. Do not page away a consumer or restrict it to the nominating work.
 // Full file paths and request identities contribute to the revision only.
-export function ownership(db:Database, scope:Scope):OwnershipGraph {
-  if (!db.inTransaction) return db.transaction(() => ownership(db,scope))();
+export function ownership(db:Database, fileLocations:LocationReader, scope:Scope):OwnershipGraph {
+  if (!db.inTransaction) return db.transaction(() => ownership(db,fileLocations,scope))();
   const nodes = new Map<string,OwnershipGraph["nodes"][number]>();
   const edges = new Map<string,OwnershipGraph["edges"][number]>();
   const roots = new Map<string,Root>();
@@ -90,7 +93,7 @@ export function ownership(db:Database, scope:Scope):OwnershipGraph {
   if (bindings.length>limit) return snapshot(false);
   if (bindings.length) {
     const locate=fileLocations(db);
-    const location=(role:"object"|"projection",{id,...observation}:{id:string;presence:"present"|"missing"|"unknown";revision:string})=>{
+    const location=(role:"object"|"projection",{id,...observation}:Observation)=>{
       const ref=node("location",id);
       nodes.set("location:"+id,{...ref,location:{role,...observation}});
       evidence([ref,role,observation]);
@@ -265,11 +268,11 @@ export function ownership(db:Database, scope:Scope):OwnershipGraph {
 
 // The preview is hypothetical. Only the committed, detached snapshot may
 // authorize deletion. Re-read it inside every filesystem mutation fence.
-export function protectedFiles(db:Database, fileIds:readonly string[], owners:readonly FileOwner[],
+export function protectedFiles(db:Database, fileLocations:LocationReader, fileIds:readonly string[], owners:readonly FileOwner[],
   mode:"preview"|"authorize"|"recheck") {
   const ids = [...new Set(fileIds)];
   if (!ids.length) return [];
-  const graph = ownership(db,{files:ids,owners});
+  const graph = ownership(db,fileLocations,{files:ids,owners});
   const candidates = ids.map(id=>({kind:"file" as const,id}));
   const now = new Date().toISOString();
   const released = new Set(owners.map(row=>row.item));

@@ -6,7 +6,7 @@ import { testStores } from "../stores";
 import { defaultSettings } from "@podible/application/settings";
 import { spyOn } from "bun:test";
 import { videoProviders } from "../video-providers";
-import { registrationFor } from "../../../src/worker/lifecycle/readers";
+import { registrationFor } from "../../../src/runtime/lifecycle-readers";
 import { lab } from "./lab";
 import { packServices, createPackJob } from "./pack";
 import { chapterDeps, createChapterJob } from "./chapters";

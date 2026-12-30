@@ -171,6 +171,17 @@ try {
     path: path.join(artifacts, "movie-credits-mobile.png"),
     animations: "disabled",
   });
+  // Report the actual selected, verified copy through the same form as a viewer.
+  await page.getByRole("button", { name: "Report a problem", exact: true }).click();
+  const panel = page.getByRole("region", { name: "Media issue reports" });
+  await panel.getByText(/^Reporting 1080p/).waitFor();
+  await panel.getByLabel("Issue type").selectOption("wrong-content");
+  await panel.getByLabel("Description").fill("A different film plays.");
+  await panel.getByRole("button", { name: "Send report" }).click();
+  await panel.getByRole("status").filter({ hasText: /Report #\d+ saved\. Replacement requested\./ }).waitFor();
+  await panel.getByRole("listitem").filter({ hasText: "A different film plays." }).getByText(/Replacement requested\./).waitFor();
+  await panel.getByRole("button", { name: "Hide issue reports" }).click();
+
   await page
     .getByRole("button", { name: "Withdraw my request", exact: true })
     .click();
