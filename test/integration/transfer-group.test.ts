@@ -3,8 +3,7 @@ import { readFileSync } from "node:fs";
 import {expect,spyOn,test} from "bun:test";
 import { join } from "node:path";
 import { provenFiles } from "@podible/lifecycle/store";
-import { journal } from "@podible/lifecycle/engine-journal";
-import { restore } from "../../src/runtime/lifecycle-session";
+import { acquisitionStore } from "@podible/lifecycle/engine-decision";
 import { LostLease } from "../../src/runtime/lease";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import {assertAssemblyReplay} from "../architecture/lifecycle-assembly-replay";
@@ -190,7 +189,7 @@ test.each(["matching","reversed","withdrawn matching","withdrawn reversed"])("a 
   if (reversed) {
     f.reopen();
     const owner=f.owner(0);
-    const saved=restore(owner,journal(f.db,owner).read());
+    const saved=acquisitionStore(f.db,owner).current()!;
     expect(saved.state.acquisitions).toMatchObject([{phase:"exhausted"}]);
     expect(saved.last?.reasons.some(r=>r.reason==="pin")).toBe(true);
     expect(saved.last?.effects).toEqual([]);

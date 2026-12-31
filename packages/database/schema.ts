@@ -201,11 +201,27 @@ export interface DB {
     "release_id": string;
   };
 
+  "lifecycle_engine_checkpoints": {
+    "acquisition_id": string;
+    "turn": number;
+    "input": string;
+    "decision": string;
+    "setup": string;
+    "discovery": string;
+    "fields": number;
+  };
+
   "lifecycle_engine_deliveries": {
     "acquisition_id": string;
     "release_id": number;
     "source_job_id": number;
     "event_id": string;
+  };
+
+  "lifecycle_engine_descriptors": {
+    "acquisition_id": string;
+    "release": string;
+    "metainfo": Uint8Array;
   };
 
   "lifecycle_engine_events": {
@@ -223,9 +239,20 @@ export interface DB {
     "target": string | null;
   };
 
+  "lifecycle_engine_facts": {
+    "acquisition_id": string;
+    "field": string;
+    "value": string;
+  };
+
   "lifecycle_engine_readings": {
     "evidence": string;
     "event_id": string;
+  };
+
+  "lifecycle_engine_seen": {
+    "acquisition_id": string;
+    "release_id": number;
   };
 
   "lifecycle_engine_terms": {

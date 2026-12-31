@@ -393,7 +393,8 @@ test("a failed read-only verification keeps the registration and ends the entire
     expect(done.attempts.every(a => a.phase === "rejected" && a.reason === "conflict")).toBe(true);
     expect(done.versions).toEqual(state.versions);
     expect(done.wakes).toEqual([]);
-    expect(done.intents).toEqual(pending.intents);
+    expect(done.intents).toEqual([]);
+    expect(done.registrations?.map(r=>r.action)).toEqual([add]);
     expect(done.acquisitions[0]!.phase).toBe("satisfied");
   }
   const normal = drive(initial(), [part("fresh", [1], 1)], "ordinary", "before-add").s;

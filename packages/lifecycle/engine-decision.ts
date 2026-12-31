@@ -1,10 +1,10 @@
 import { sql, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { apply, emptySlice, step } from "@podible/engine/step";
-import type { Work } from "./engine-work";
+import { readCheckpoint, type Work } from "./engine-work";
 import { rememberReading } from "./engine-readings";
 import type { Facts, Input, Decision, Action, Receipt, Event, OwnershipGraph, ResourceRef } from "@podible/engine/values/engine";
-import { appendEvent, commitEvent, recorded, type Commit, type Origin } from "./engine-journal";
+import { appendEvent, commitEvent, journal, recorded, type Commit, type Origin } from "./engine-journal";
 
 export { emptySlice };
 
@@ -26,6 +26,22 @@ export function transferObservation(event:Extract<Event,{kind:"layout-observed"}
 function singleIntent(decision:Decision) {
   if (decision.effects.length>1) throw Error("Concurrent lifecycle actions");
   return decision.effects[0];
+}
+
+// The scheduling cursor names the only dispatchable instruction. An
+// undecided input still needs the preceding grant to validate its reply.
+export function acquisitionStore(db:Database, owner:string) {
+  function current() {
+    const frame=readCheckpoint(db,owner);
+    if (!frame) return;
+    const {decided,intent,...saved}=frame;
+    const instruction=singleIntent(saved.last);
+    if ((decided && (instruction?.id ?? null)!==intent) || (instruction &&
+        !saved.state.intents.some(i=>i.id===instruction.id && JSON.stringify(i)===JSON.stringify(instruction))))
+      throw Error("Mismatched acquisition instruction");
+    return saved;
+  }
+  return {...journal(db,owner),current};
 }
 
 // Scheduling and progress readers need only the current action's identity

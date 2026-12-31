@@ -280,7 +280,7 @@ export function currentPlan(s: Slice, release: Id, eligible: readonly Id[]) {
 // An isolated download cannot turn a partial or downgraded set into a win.
 export function verified(s: Slice, attempts: readonly Attempt[], eligible: readonly Id[]): Checked[] {
   const { release, transfer } = attempts[0]!;
-  const add = [...s.intents].reverse().find(i => i.action.kind === "add" && i.action.release === release)?.action;
+  const add = s.registrations?.find(i => i.action.release === release)?.action;
   if (add?.kind !== "add") return [];
   const plan = currentPlan(s, release, eligible);
   if (!plan) {

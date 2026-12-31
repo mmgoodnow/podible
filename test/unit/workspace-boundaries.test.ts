@@ -98,9 +98,9 @@ function violations(file: string, source: string) {
         (file !== "packages/application/settings-schema.ts" || name !== "@podible/video/quality"))
       errors.push(name);
     if (owner === "lifecycle" && name.startsWith("@podible/engine") && name !== "@podible/engine/demand") {
-      const journal = ["engine-decision", "engine-readings", "engine-journal"].some(module =>
+      const journal = ["engine-decision", "engine-readings", "engine-journal", "engine-work", "defect-facts", "shared-publications"].some(module =>
         file === "packages/lifecycle/" + module + ".ts");
-      const data = journal && (name === "@podible/engine/values/engine" ||
+      const data = journal && !ts.scanImports(source).some(edge=>edge.path===name) && (name === "@podible/engine/values/engine" ||
         (file.endsWith("/engine-readings.ts") && name === "@podible/engine/values/evidence"));
       const publication = ["packages/lifecycle/publication-facts.ts","packages/lifecycle/engine-journal.ts"].includes(file) &&
         name === "@podible/engine/values/publication" && !ts.scanImports(source).some(edge => edge.path===name);
@@ -134,6 +134,12 @@ test("package dependencies are explicit and only point toward shared policy", as
 });
 
 test("guards reject cross-format, deep relative, undeclared and reverse dependencies", () => {
+  for (const module of ["engine-work","defect-facts","shared-publications"]) {
+    const projection="packages/lifecycle/"+module+".ts";
+    expect(violations(projection,'import type { Change } from "@podible/engine/values/engine"')).toEqual([]);
+    expect(violations(projection,'import "@podible/engine/values/engine"')).toHaveLength(1);
+    expect(violations(projection,'import "@podible/engine/step"')).toHaveLength(1);
+  }
   const facts = "packages/lifecycle/publication-facts.ts";
   expect(violations(facts, 'import type { Publication } from "@podible/engine/values/publication"')).toEqual([]);
   expect(violations(facts, 'import "@podible/engine/values/publication"')).toHaveLength(1);

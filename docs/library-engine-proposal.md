@@ -94,6 +94,19 @@ Load a bounded view of these relationships. The current rows are
 authoritative. Keep the event, input revisions, decision and receipts for
 explanation and replay. Restart reads pending work directly.
 
+An acquisition has one checkpoint at its last committed turn. The original
+request and discovery evidence accompany the decision. Each fact collection
+is stored separately, so a transfer poll leaves the file lists and readings
+alone. An input can be durable one turn ahead of the checkpoint. On restart
+the worker processes that input exactly once under the current lease. An add
+with no recorded answer is reconciled with the client before another write.
+
+Settled instructions and replies stay in history. Registration grants,
+failed reuse checks, missing layouts and repair counts survive as current
+facts. The worker rechecks demand, file ownership and catalog revisions
+before acting. Only diagnostics and the one-time upgrade from earlier
+installations fold historical acquisition decisions.
+
 | Facts | Example of why they have separate lifetimes |
 |---|---|
 | Work, subjects, requestable items, preferences and demands by actor, source and generation | A movie's 4K copy can coexist with 1080p. Dropping one of two requests leaves the other intact. |

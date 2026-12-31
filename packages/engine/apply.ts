@@ -1,4 +1,4 @@
-import type { Binding, Change, Decision, Facts, Slice } from "./values/engine";
+import type { Binding, Change, Decision, Facts, Receipt, Slice } from "./values/engine";
 import type { Id, InputKey } from "./values/evidence";
 
 export function inputKey(key: InputKey) {
@@ -18,6 +18,29 @@ const byId = (row: { id: Id }) => row.id;
 export function sameBindings(left: readonly Binding[], right: readonly Binding[]) {
   return left.length === right.length && left.every(({ index, file, revision }, i) =>
     right[i].index === index && right[i].file === file && right[i].revision === revision);
+}
+
+// The journal keeps each reply. A running acquisition keeps only outstanding
+// instructions and the evidence still needed for reconciliation or retry.
+function settle(s: Facts, receipt: Receipt): Facts {
+  if (!s.catalog || !s.policy) return { ...s, receipts: put(s.receipts, receipt, r => r.intent) };
+  const { intent, result } = receipt;
+  const action = s.intents.find(i => i.id === intent)?.action;
+  if (!action) return s;
+  const next = { ...s, intents: s.intents.filter(i => i.id !== intent) };
+  if (action.kind === "add") {
+    if (action.access.kind === "read-only" && result.kind === "invalid" && result.reason === "reuse-mismatch")
+      return { ...next, failedPreflights: put(s.failedPreflights ?? [], action.expected, inputKey) };
+    return { ...next, registrations: put(s.registrations ?? [], { id: intent, action }, r => r.action.release) };
+  }
+  const transfer = result.kind === "layout-missing" ? result.transfer :
+    action.kind === "recheck-transfer" || action.kind === "restore-transfer" ? action.transfer : undefined;
+  if (!transfer) return next;
+  const prior = s.repairs?.find(r => r.transfer === transfer) ?? { transfer, restorations: 0 };
+  const repair = result.kind === "layout-missing" ? { ...prior, missing: result.revision } :
+    action.kind === "recheck-transfer" ? { ...prior, rechecked: action.revision } :
+    { ...prior, restorations: prior.restorations + 1 };
+  return { ...next, repairs: put(s.repairs ?? [], repair, r => r.transfer) };
 }
 
 // Fold committed records only. No policy, readers or effect execution participate in replay.
@@ -72,7 +95,7 @@ export function change(s: Facts, c: Change): Facts {
     case "record-defect": return { ...s, defects: put(s.defects, c.defect, byId) };
     case "set-notice": return { ...s, notices: put(s.notices, c.notice,
       r => JSON.stringify([r.actor, r.item, r.generation])) };
-    case "record-receipt": return { ...s, receipts: put(s.receipts, c.receipt, r => r.intent) };
+    case "record-receipt": return settle(s, c.receipt);
     case "cancel-intent": return { ...s, intents: s.intents.filter(r => r.id !== c.id) };
     case "cancel-wake": return { ...s, wakes: s.wakes.filter(r => r.id !== c.id) };
   }

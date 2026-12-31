@@ -21,7 +21,8 @@ Bun.plugin({
   },
 });
 
-const { restore, some } = await import("../../src/runtime/lifecycle-session");
+const { some } = await import("../../src/runtime/lifecycle-session");
+const { restore } = await import("../../src/runtime/lifecycle-replay");
 const { execute } = await import("../../src/worker/lifecycle/effects");
 const { step } = await import("@podible/engine/step");
 const { id, turn, rows }: ReplayInput = JSON.parse(await Bun.stdin.text());
@@ -63,8 +64,6 @@ if (variant === "renamed") {
   for (const item of state.catalog.items) item.format = rename.format;
   for (const batch of state.batches) batch.key.format = rename.format;
   for (const { action } of state.intents) if (action.kind === "read-listings") action.key.format = rename.format;
-  for (const { result } of state.receipts) if (result.kind === "discovery")
-    for (const batch of result.batches) batch.key.format = rename.format;
   for (const rule of state.policy.sequenceRules) if (rule.format === format) rule.format = rename.format;
   reading.key.input.format = rename.format;
 }
@@ -110,7 +109,8 @@ if (variant === "unplugged") {
       "Journal stopped before activation");
   }
   for (const actor of actors) {
-    const sent = final.state.receipts.filter(r => r.result.kind === "delivered" && r.result.notice.actor === actor);
+    const sent = rows.map(r => JSON.parse(r.event).receipt?.result)
+      .filter(result => result?.kind === "delivered" && result.notice.actor === actor);
     assert.equal(sent.length, 1, "Expected one delivered notice per requester");
   }
 }

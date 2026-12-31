@@ -293,7 +293,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
     case "seal-transfer":
     case "resume-transfer":
     case "observe-transfer": {
-      const original = action.kind==="reconcile" ? state.intents.find(i=>i.id===action.original)?.action : action;
+      const original = action.kind==="reconcile" ? state.registrations?.find(i=>i.id===action.original)?.action : action;
       const selected = action.kind==="seal-transfer" || action.kind==="observe-transfer" || action.kind==="resume-transfer" ? state.transfers.find(t=>t.id===action.transfer) : original;
       if (!selected || !("placement" in selected) || !("release" in selected)) throw Error("Unbound add");
       const {placement,release}=selected;
@@ -450,14 +450,14 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         else row=seed;
       } else if (!boundary.withdrawn && !row.complete && row.state==="inactive" && action.kind==="resume-transfer" && !row.integrityError && !row.errorKind) {
         check();
-        const recovery=state.intents.find(i=>i.action.kind==="recheck-transfer" && i.action.transfer===action.transfer)?.action;
-        if (!blocked() && recovery?.kind==="recheck-transfer") {
+        const revision=state.repairs?.find(r=>r.transfer===action.transfer)?.rechecked;
+        if (!blocked() && revision) {
           await withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async()=>{
             const current=await io.client.inspect(ref,meta.files);
             check();
             if (!("authority" in selected)) throw Error("Unbound recovery transfer");
             const fresh=loss(selected);
-            if (!fresh || fresh.revision!==recovery.revision || fresh.links.length || current.seedOnly ||
+            if (!fresh || fresh.revision!==revision || fresh.links.length || current.seedOnly ||
                 current.state!=="inactive" || current.registrationDigest!==selected.registration || blocked() ||
                 current.location.relativePath!==placement.target || current.location.rootId!==io.rootId)
               throw Error("Changed recovery destination");
@@ -478,7 +478,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       // A recheck may be acknowledged while the daemon still returns
       // cached completion. Poll the same grant without dispatching it twice.
       if (action.kind==="observe-transfer" && "authority" in selected && selected.state==="checking" &&
-          row.complete && state.intents.some(i=>i.action.kind==="recheck-transfer" && i.action.transfer===selected.id) &&
+          row.complete && state.repairs?.some(r=>r.transfer===selected.id && r.rechecked) &&
           loss(selected)) return {result:{kind:"transfer",value:selected}};
       const storage=row.errorKind==="storage" && !row.integrityError;
       const seal=!storage && !row.integrityError && !row.seedOnly && io.client.capabilities?.canonicalDownloads &&

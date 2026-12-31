@@ -1,8 +1,9 @@
+import { restore } from "../../src/runtime/lifecycle-replay";
 import { expect, test } from "bun:test";
 import { apply, step } from "@podible/engine/step";
 import type { Decision, Event, Intent, Receipt, Slice } from "@podible/engine/values/engine";
 import { execute, feedObservation } from "../../src/worker/lifecycle/effects";
-import { requestChange, restore, type Discovery } from "../../src/runtime/lifecycle-session";
+import { requestChange, type Discovery } from "../../src/runtime/lifecycle-session";
 import { at, later, model, setup, offer, boundary, journal } from "../fixtures/lifecycle-feed";
 
 test("a feed batch reaches a verified add at the receipt timestamp while search and optional assistance remain open",async()=>{
@@ -71,7 +72,7 @@ test("a waiting acquisition reads its neighbors immediately and ambiguous arriva
   const state=j.session().state;
   expect(state.acquisitions.map(a=>a.id)).toEqual([owner]);
   expect(state.wakes).toEqual([]);
-  expect(state.intents.filter(i=>i.action.kind==="search")).toEqual([fallback]);
+  expect(j.entries.flatMap(e=>JSON.parse(e.decision!).effects).filter(i=>i.action.kind==="search")).toEqual([fallback]);
   expect(restore("1:0",JSON.parse(JSON.stringify(j.entries))).state).toEqual(state);
 });
 
@@ -129,7 +130,7 @@ test("a search superseded by a feed receipt uses the observed batch and never st
   expect((await j.reply()).effects[0]!.action).toMatchObject({kind:"get-file-list",release:candidate.key});
   await j.reply();
   expect((await j.reply()).effects[0]!.action.kind).toBe("add");
-  expect(j.session().state.intents.filter(i=>i.action.kind==="search")).toHaveLength(1);
+  expect(j.entries.flatMap(e=>JSON.parse(e.decision!).effects).filter(i=>i.action.kind==="search")).toEqual([search]);
 });
 
 test("a conflicting file list behind the renewed URL is recorded and never gets an add",async()=>{

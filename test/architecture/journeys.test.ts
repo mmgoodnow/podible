@@ -1,3 +1,4 @@
+import { history } from "../fixtures/engine-history";
 import { requestFixtureSeasons } from "../fixtures/video-state";
 import { recoveryOffers } from "../fixtures/recovery-offers";
 import { forBookAdmission } from "../fixtures/inputs";
@@ -283,7 +284,7 @@ for (const family of journeys) for (const late of [false,true]) test(family + (l
   const {owner, original} = f.db.query<{owner:string;original:string}, [string]>(`SELECT x.acquisition_id AS owner,t.id AS original
     FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON x.transfer_id=t.id
     WHERE t.native_id=?`).get(failed)!;
-  const rejected = () => engineJournal.journal(f.db,owner).read().flatMap(row => {
+  const rejected = () => history(f.db,owner).flatMap(row => {
     if (!row.decision) return [];
     const {changes} = JSON.parse(row.decision) as Decision;
     return changes.flatMap(c => c.kind === "set-attempt" && c.attempt.phase === "rejected"
@@ -309,7 +310,7 @@ for (const family of journeys) for (const late of [false,true]) test(family + (l
   expect(adds).toEqual([failed,alternate]);
   expect(stalled).toEqual(late ? [[original],[original]] : [[original]]);
   // The pending effect itself protects the acquisition until reconciliation.
-  const latest = () => engineJournal.journal(f.db,owner).read().at(-1)!;
+  const latest = () => history(f.db,owner).at(-1)!;
   const unresolved = latest();
   const intent = (JSON.parse(unresolved.decision!) as Decision).effects[0]!;
   expect(intent.action).toMatchObject({kind:"add",expected:{revision:alternate}});
@@ -327,7 +328,7 @@ for (const family of journeys) for (const late of [false,true]) test(family + (l
   await run();
   await reopen();
   if (io) expect(io.searches).toBe(late ? 3 : 1);
-  const followUp = engineJournal.journal(f.db,owner).read(unresolved.turn).flatMap(row =>
+  const followUp = history(f.db,owner,unresolved.turn).flatMap(row =>
     row.decision ? (JSON.parse(row.decision) as Decision).effects.map(e => e.action) : []);
   expect(followUp.filter(a => a.kind === "reconcile")).toMatchObject([{original:intent.id}]);
   expect(followUp.some(a => a.kind === "add")).toBe(false);
@@ -424,7 +425,7 @@ for (const family of journeys) test(family + ": recover a lost add and interrupt
   const acquisitions = db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions").all();
   expect(acquisitions).toHaveLength(1);
   const { id } = acquisitions[0]!;
-  const decisions = () => engineJournal.journal(db,id).read().flatMap(row => row.decision ? [JSON.parse(row.decision) as Decision] : []);
+  const decisions = () => history(db,id).flatMap(row => row.decision ? [JSON.parse(row.decision) as Decision] : []);
   const effects = () => decisions().flatMap(d => d.effects);
   const activeChanges = () => decisions().flatMap(d => d.changes.filter(c => c.kind === "activate"));
   await app.run("crash");

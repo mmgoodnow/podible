@@ -394,6 +394,10 @@ export interface Facts {
   notices: readonly Notice[]
   ownership: readonly Ownership[]
   devices: readonly Resource[]
+  // Retain the exact registration grant, even across a lost acknowledgement.
+  registrations?: readonly { id: Id, action: Extract<Action, { kind: "add" }> }[]
+  failedPreflights?: readonly FileKey[]
+  repairs?: readonly { transfer: Id, missing?: Revision, rechecked?: Revision, restorations: number }[]
   intents: readonly Intent[]
   receipts: readonly Receipt[]
   wakes: readonly Wake[]

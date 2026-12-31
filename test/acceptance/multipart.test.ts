@@ -2,8 +2,7 @@ import { forBookAdmission, forPreferredAudioManifestationsForBooks } from "../fi
 import { expect, test, setSystemTime } from "bun:test";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
-import { journal } from "@podible/lifecycle/engine-journal";
-import { restore } from "../../src/runtime/lifecycle-session";
+import { acquisitionStore } from "@podible/lifecycle/engine-decision";
 import { provenFiles } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import * as service from "../../src/library/service";
@@ -19,7 +18,7 @@ import { exercise, originalParts, replacement } from "../architecture/lifecycle-
 import { listeningKey, resumeAt, savePosition } from "../../web/src/listening";
 
 function stateOf(f:ReturnType<typeof threeVolumes>, source:string) {
-  return restore(source,journal(f.db,source).read()).state;
+  return acquisitionStore(f.db,source).current()!.state;
 }
 
 function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, completed:number[]) {

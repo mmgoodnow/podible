@@ -17,7 +17,7 @@ test("lost add recovery cannot spend the original intent on another dispatch", a
   await f.feed.reply();
   expect(add).toHaveBeenCalledTimes(1);
   expect(f.feed.session().state.transfers).toHaveLength(1);
-  expect(f.feed.session().state.intents.filter(i=>i.action.kind==="add")).toHaveLength(1);
+  expect(f.feed.session().state.registrations?.map(r=>r.action)).toEqual([f.add]);
 });
 
 test("projected seal checks ownership at the last provider read and fences the reply", async () => {

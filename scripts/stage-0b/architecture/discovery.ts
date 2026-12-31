@@ -14,6 +14,7 @@ const step = "packages/engine/step.ts";
 const collector = "packages/engine/reachability.ts";
 const host = "src/worker/lifecycle/host.ts";
 const session = "src/runtime/lifecycle-session.ts";
+const replay = "src/runtime/lifecycle-replay.ts";
 const gateway = "packages/lifecycle/engine-decision.ts";
 const allocation = "src/db/lifecycle/admission.ts";
 const scheduling = "src/runtime/persistence/lifecycle-operations.ts";
@@ -69,7 +70,8 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
         (dep === seedAdapter && file !== lifecycle) ||
         (dep === work && ![journal, gateway, "src/db/lifecycle/installation.ts", "src/db/lifecycle/work-upgrade.ts"].includes(file)) ||
         (dep === collector && file !== step) ||
-        (dep === step && ![gateway, session].includes(file)) ||
+        (dep === replay && file !== "src/db/lifecycle/work-upgrade.ts") ||
+        (dep === step && ![gateway, replay].includes(file)) ||
         (privateDecisions.test(dep) && !file.startsWith("packages/engine/")) ||
         (([admission, reservation, binding, gateway, "src/worker/indexer-feeds.ts"].includes(file) ||
           file.startsWith("src/worker/lifecycle/")) && ranking.test(dep)))
@@ -83,6 +85,8 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   for (const [file, source] of files) {
     if (file !== journal && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:events|deliveries|terms|readings)\b/i.test(source))
       errors.push(file + " writes the engine journal");
+    if (file !== work && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:checkpoints|facts|descriptors|seen)\b/i.test(source))
+      errors.push(file + " writes acquisition checkpoints outside current work");
     if (/\blifecycle_engine_events\b/i.test(source)) {
       if (file !== "src/db/lifecycle/publication-upgrade.ts" && /\$\.(?:changes|effects|wakes)\b/.test(source))
         errors.push(file + " rebuilds current facts from historical engine decisions");
@@ -222,7 +226,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
 export function checkDiscoveryControls() {
   const edges: Graph = new Map([...required].map(([file, deps]) => [file, new Set(deps)]));
   const files = new Map(boundaries.map(f => [f, ""]));
-  edges.set(session,new Set([step]));
+  edges.set(replay,new Set([step]));
   edges.set(host,new Set([journal]));
   edges.set(admission, new Set([demand]));
   files.set(step, "export function step() {}");
@@ -249,7 +253,7 @@ export function checkDiscoveryControls() {
     [admission, "packages/video/quality.ts"], [host, "packages/engine/offer.ts"],
     [host, "packages/engine/plans.ts"], [route, "packages/engine/consolidation.ts"], [route, "packages/engine/quality.ts"],
     [seed, seedDecision], [host, candidates], [seed, matcher], [route, seedStore], [route, seedAdapter],
-    [host, work], [reservation, work], [route, collector], [gateway, collector], [seedDecision, collector], [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
+    [host, replay], [seed, replay], [host, work], [reservation, work], [route, collector], [gateway, collector], [seedDecision, collector], [route, step], [host, step], [host, "packages/video/quality.ts"], [host, "src/worker/provider-step.ts"]] as const) {
     const graph = new Map(edges).set(from, new Set([...(edges.get(from) ?? []), to]));
     assert.deepEqual(discoveryViolations(files, graph), [from + " -> " + to]);
   }
@@ -263,7 +267,7 @@ export function checkDiscoveryControls() {
     ["packages/engine/group.ts", "export const upgrade = format === 'm4b'"],
     [step, "export function step(i: string): void; export function step(i: unknown) {}"],
     [step, "export function step() {} type FeedDecision = unknown"],
-    [session, 'import { step as evaluate } from "@podible/engine/step"'],
+    [replay, 'import { step as evaluate } from "@podible/engine/step"'],
     [route, files.get(route)! + '; import { commitEvent as save } from "@podible/lifecycle/engine-journal"'],
     [admission, 'import {reserveItems as choose} from "@podible/engine/demand"'],
     [allocation, 'function project() { ensureJob() }'],
@@ -300,6 +304,7 @@ export function checkDiscoveryControls() {
     ["src/db/lifecycle/book-versions.ts", "export const winner = chooseBookPublications(db, id)"],
     ["src/runtime/persistence/engine-book-output.ts", "if (acceptCandidate(copy)) publish(copy)"],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],
+    [host, 'db.run("UPDATE lifecycle_engine_facts SET value = ?")'],
     [host, `db.query("SELECT c.value FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.changes') c")`],
     [host, `db.query("SELECT MAX(e.turn) FROM lifecycle_engine_events e WHERE e.acquisition_id = ?")`],
     [journal, `db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events ORDER BY turn DESC LIMIT 1")`],

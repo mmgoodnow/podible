@@ -15,10 +15,8 @@ type Recipient = { item: string; owner: string; delivered: number; busy: number 
 // the exact input. A crash before committing cannot lose the observation.
 function unconsumed(owner: string | ReturnType<typeof sql.ref>) {
   return sql`SELECT d.release_id AS id FROM lifecycle_engine_deliveries d
-    WHERE d.acquisition_id=${owner} AND d.release_id NOT IN (
-      SELECT seen.value FROM lifecycle_engine_events e
-      JOIN json_each(coalesce(e.facts->'$.feed.inboxIds',e.facts->'$.inboxIds')) seen
-      WHERE e.acquisition_id=${owner} AND seen.type='integer'
+    WHERE d.acquisition_id=${owner} AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_engine_seen s WHERE s.acquisition_id=d.acquisition_id AND s.release_id=d.release_id
     )`;
 }
 
@@ -27,13 +25,11 @@ export function pendingIds(db: Database, acquisitionId: string) {
     ORDER BY d.release_id LIMIT 100`).map(row => row.id);
 }
 
-// One indexed delivery lookup per owner. Only a delivery can require
-// looking through that owner's events. A consumed page loses its boost.
+// A consumed page loses its boost, even if it arrived before assignment.
 export function pendingFeedOwners(db: Database, owners: string[]) {
   const rows = owners.length ? typedAll(db, sql<{ id: string }>`
     SELECT a.value AS id FROM json_each(${JSON.stringify(owners)}) a
-    WHERE EXISTS (SELECT 1 FROM lifecycle_engine_deliveries d WHERE d.acquisition_id=a.value)
-      AND EXISTS (${unconsumed(sql.ref("a.value"))})`) : [];
+    WHERE EXISTS (${unconsumed(sql.ref("a.value"))})`) : [];
   return new Set(rows.map(row => row.id));
 }
 

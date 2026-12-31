@@ -92,6 +92,9 @@ test("missing or conflicting evidence cannot become a verified publication on up
     }
     using upgraded=openDatabase(path);
     expect(readActive(upgraded,item)).toBe("unverified");
+    expect(upgraded.query("SELECT 1 FROM lifecycle_engine_checkpoints WHERE acquisition_id=?").values(original.owner)).toEqual([]);
+    expect(upgraded.query("SELECT decided,pending_write,action_kind IS NULL FROM lifecycle_engine_work WHERE acquisition_id=?")
+      .values(original.owner)).toEqual([[1,0,1]]);
     expect(upgraded.query("SELECT count(*) FROM lifecycle_playback_records WHERE item_id=?").values(item)).toEqual([[0]]);
     const key={active:original.version,publisher:original.owner,item};
     const current=playbackRecord(db,key);

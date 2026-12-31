@@ -1,12 +1,12 @@
+import { history } from "../fixtures/engine-history";
 import { expect, setSystemTime, test } from "bun:test";
-import { journal } from "@podible/lifecycle/engine-journal";
 import { projectSharedPublications, stagedShares } from "@podible/lifecycle/shared-publications";
 import { typedAll } from "@podible/database";
 import type { Decision } from "@podible/engine/values/engine";
 import { previousDatabase } from "../fixtures/operation-upgrade";
 import { openDatabase } from "../../src/db";
 import { step } from "@podible/engine/step";
-import { restore } from "../../src/runtime/lifecycle-session";
+import { restore } from "../../src/runtime/lifecycle-replay";
 import { join } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
@@ -164,7 +164,7 @@ test("pending shared publication keeps its exact grant across restart and upgrad
   const path=join(f.root,"pending.sqlite");
   previousDatabase(f.db,path).close();
   using upgraded=openDatabase(path);
-  const stages=journal(upgraded,publisher).read().flatMap(row=>row.decision ?
+  const stages=history(upgraded,publisher).flatMap(row=>row.decision ?
     (JSON.parse(row.decision) as Decision).changes : []);
   const stage=stages.find(c=>c.kind==="stage-version" && c.version.id===version);
   if (stage?.kind!=="stage-version" || !stage.version.reusedFrom) throw Error("Missing shared stage");
@@ -287,7 +287,7 @@ test("a TV handoff revalidates earlier episodes when the last destination verifi
     .toEqual({handoff:null,continuation:JSON.stringify(["tv:"+second+":"+s.episodes(first)[0]!.episode_id])});
   // The original acquisition must explain the lost source without
   // reading today's library or using the stored decision as its own input.
-  const rows=journal(db,owner).read();
+  const rows=history(db,owner);
   for (const [index,row] of rows.entries()) {
     const {state,input}=restore(owner,[...rows.slice(0,index),{...row,decision:null}]);
     expect(step(state,input)).toEqual(JSON.parse(row.decision!));

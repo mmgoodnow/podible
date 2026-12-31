@@ -1,8 +1,7 @@
 import { preservesCatalogScope, sameGrant, sameImport } from "@podible/engine/demand";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
-import { awaitingEffect, awaitingRegistration } from "@podible/lifecycle/engine-decision";
-import type { journal } from "@podible/lifecycle/engine-journal";
+import { awaitingEffect, awaitingRegistration, type acquisitionStore } from "@podible/lifecycle/engine-decision";
 import type { ReleaseOffer } from "../../media/release-offer";
 import { defaultPolicy } from "../../media/lifecycle-policy";
 import { inspectMetainfo } from "../../media/metainfo";
@@ -13,7 +12,7 @@ import { providers, type SearchHold } from "./providers";
 import type { Registration } from "@podible/engine/values/family";
 import type { Restoration, SequenceExtent } from "@podible/engine/values/engine";
 
-import { requestChange, restore, some, type FeedOffer, type Session, type Setup } from "../../runtime/lifecycle-session";
+import { requestChange, receive, some, type FeedOffer, type Session, type Setup } from "../../runtime/lifecycle-session";
 
 export type Media = {
   publicationSource?:string;
@@ -98,7 +97,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     forwardSaved(session:Session):void;
     retained(setup:Setup): readonly FeedOffer[];
     readers?: readonly Registration[];
-    store:ReturnType<typeof journal>;
+    store:ReturnType<typeof acquisitionStore>;
     media:Media;
     current():Pick<Media,"catalog"|"profile"|"demands"|"active"|"files"|"inspections"|"extents"|"defects"|"restored"|"withdrawn"|"released"|"importGrant">;
     blocked(key:string, infoHash:string|null):boolean;
@@ -106,9 +105,14 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   const defects=media.defects ?? [];
   const blocked=(key:string, identity:string|null) => globallyBlocked(key,identity) ||
     defects.some(d => d.source?.release === key || d.source?.identity === identity);
-  const saved=store.read();
+  let saved=store.current();
+  function advance(frame?:Session) {
+    if (frame && !frame.last) return frame;
+    const pending=store.pending();
+    return pending ? receive(id,pending,frame) : frame;
+  }
   const minimumFree=settings.retention.minimumFreeBytes;
-  const prior=saved.length ? restore(id,saved) : undefined;
+  const prior=advance(saved && {...saved,descriptors:store.descriptors()});
   const { withdrawn, importGrant } = media;
   if (prior && (prior.setup.importGrant || importGrant) && !sameImport(prior.setup.importGrant,importGrant))
     throw Error("Request changed before effect: selection changed");
@@ -145,7 +149,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       policy:{...defaultPolicy(catalog,registration,media.profile),...(maximumBytes!==undefined && {maximumBytes})}};
   }
   const io=providers(settings,initial.source ?? media.format);
-  if (!saved.length) {
+  if (!prior) {
     // An unsolicited listing already supplies the evidence an acquisition would
     // otherwise search for. Save it with the original grant, before reading it.
     const boundary={io,blocked,minimumFree,check:turn.check};
@@ -179,7 +183,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       store.append(prior.turn+1,{kind:"defect",defect});
     });
   }
-  let session=restore(id,store.read(prior?.turn),prior);
+  let session=requireValue(advance(prior));
   // A repair can join a live acquisition after its initial observation.
   // Every report already has its own committed decision in the journal.
   session.state={...session.state,defects};
@@ -268,8 +272,10 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
         turn.check();
         // The caller sees a working frame. Only this lease's persisted
         // decision and its resulting versions can authorize link removal.
-        const {last,state}=restore(id,store.read());
-        if (!last) return;
+        if (store.pending()) return;
+        const committed=store.current();
+        if (!committed || committed.turn!==session.turn) throw Error("Stale publication cleanup");
+        const {last,state}=committed;
         const replaced=last.changes.filter(c=>c.kind==="activate").filter(c=>c.previous!==null);
         const retired=last.changes.flatMap(c=>c.kind==="retire"
           ? state.versions.filter(v=>v.id===c.version && v.status==="retired" && v.reusedFrom) : []);
@@ -277,7 +283,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       },
     }),
     read() {
-      session=restore(id,store.read(session.turn),session);
+      session=requireValue(advance(session));
       // An independent grant survives withdrawal. Only current viewers may
       // receive a notice, even for a receipt saved before a restart.
       const event=session.input.event;
@@ -315,7 +321,9 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       if (batch.length) media.activate(batch,next.files);
       if (refresh && session.turn===prior.turn) store.publicationAudience(commit,state.demands);
       if (!next.catalog || !next.policy) throw Error("Lost acquisition scope");
-      session={...session,last:decision,state:{...next,catalog:next.catalog,policy:next.policy}};
+      store.checkpoint(commit,session.setup,session.discovery,saved);
+      const committed={...session,last:decision,state:{...next,catalog:next.catalog,policy:next.policy}};
+      saved=session=committed;
       if (batch.length) forwardSaved(session);
     },
     append(event,observation) {

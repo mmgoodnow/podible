@@ -177,14 +177,12 @@ export class LibraryStore {
         AND EXISTS (SELECT 1 FROM ${sql.raw(bookRegistrationSql())} c
           WHERE c.torrent_id=t.registration_id AND c.book_id=b.book_id AND c.consumers_complete
             AND b.id IN (SELECT value FROM json_each(c.release_ids)))
-      THEN (SELECT e.event->>'$.receipt.result.value.placement' FROM lifecycle_engine_events e
-        WHERE e.acquisition_id=a.id AND e.event->>'$.receipt.result.kind'='transfer'
-          AND e.event->>'$.receipt.result.value.id'=t.id AND e.event->>'$.receipt.result.value.release'=t.offer_key
-          AND e.event->>'$.receipt.result.value.authority'='managed'
-          AND e.event->>'$.receipt.result.value.protection'='isolated-writes'
-          AND e.event->>'$.receipt.result.value.placement.client'=t.client_id
-          AND e.event->>'$.receipt.result.value.placement.target'=t.location_json->>'$.relativePath'
-        ORDER BY e.turn DESC LIMIT 1) END AS placement
+      THEN (SELECT r.value->>'$.placement' FROM lifecycle_engine_facts e JOIN json_each(e.value) r
+        WHERE e.acquisition_id=a.id AND e.field='transfers'
+          AND r.value->>'$.id'=t.id AND r.value->>'$.release'=t.offer_key
+          AND r.value->>'$.authority'='managed' AND r.value->>'$.protection'='isolated-writes'
+          AND r.value->>'$.placement.client'=t.client_id
+          AND r.value->>'$.placement.target'=t.location_json->>'$.relativePath') END AS placement
       FROM lifecycle_acquisitions a
       JOIN operations o ON o.id='acquisition:'||a.id AND o.kind='acquisition'
         AND o.input_json->>'$.acquisitionId'=a.id

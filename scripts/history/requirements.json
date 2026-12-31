@@ -644,6 +644,7 @@
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
     "remaining": "",
     "checks": [
+      "integration/acquisition-checkpoint.test.ts#a long book download resumes from bounded current facts with identical decisions and no historical replies",
       "integration/work-upgrade.test.ts#upgrading a two-part book keeps each outstanding transfer poll until its own cancellation",
       "integration/parallel-pilot.test.ts#sqlite resumes a partially downloaded pack after restart and a completion event",
       "unit/maintenance-execution.test.ts#reconciliation wakes the owning acquisition after lost acknowledgements without a duplicate claim",
@@ -1145,6 +1146,8 @@
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
     "remaining": "",
     "checks": [
+      "integration/acquisition-checkpoint.test.ts#upgrading current work preserves the verified half of a book and fails closed on missing checkpoint facts",
+      "integration/acquisition-checkpoint.test.ts#an interrupted checkpoint rolls back the decision and resumes the one pending input",
       "integration/work-upgrade.test.ts#an undecided add receipt still protects its writer after an interrupted upgrade",
       "unit/engine-work.test.ts#current work tracks the whole applied wake set and rolls back with a failed projection",
       "integration/operation-scheduling.test.ts#worker startup rejects an unconverted selected-copy dispatch before executing any work",

@@ -12,12 +12,11 @@ import { reuseStore } from "../../runtime/persistence/engine-reuse";
 import { reuseSession } from "../lifecycle/reuse";
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { journal } from "@podible/lifecycle/engine-journal";
 import { releaseHealth } from "../../runtime/persistence/transfers";
 import { library } from "../../runtime/persistence/engine-library";
 import { transferAccess } from "../../runtime/persistence/engine-transfer";
 import { readRequest } from "../../runtime/persistence/engine-request";
-import { decide } from "@podible/lifecycle/engine-decision";
+import { acquisitionStore, decide } from "@podible/lifecycle/engine-decision";
 import { cachedReading } from "@podible/lifecycle/engine-readings";
 import { currentFeedOffer } from "../../runtime/persistence/engine-intake";
 import { pendingFeed, retainedFeed } from "../../runtime/persistence/engine-feed";
@@ -117,7 +116,7 @@ function prepareAcquisition(db:Database,turn:LifecycleTurn,settings:AppSettings,
     : { media: library(db,acquisitionId,settings,clients,turn.check), current: () => readRequest(db,acquisitionId,true) };
   return acquisitionSession(acquisitionId,turn,settings,{
     returning:JSON.parse(claim.state_json ?? "{}")?.returning,
-    store:journal(db,acquisitionId),online,access:transferAccess(db,acquisitionId,turn.check),
+    store:acquisitionStore(db,acquisitionId),online,access:transferAccess(db,acquisitionId,turn.check),
     searchHold:searchCooldown(db,claim,turn.check),
     currentFeed:currentFeedOffer.bind(null,db),
     forwardSaved:session=>forwardSaved(db,session,turn.check),

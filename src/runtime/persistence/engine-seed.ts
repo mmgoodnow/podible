@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { sql, typedAll } from "@podible/database";
 import { libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import type { Change, Facts } from "@podible/engine/values/engine";
-import { decide, emptySlice } from "@podible/lifecycle/engine-decision";
+import { acquisitionStore, decide, emptySlice } from "@podible/lifecycle/engine-decision";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { SelectionStore, selectedCopyId } from "@podible/lifecycle/selections";
 import { crossSeedCommandSchema, crossSeedPolicySchema, seedCommandHash, type CrossSeedCommand, type CrossSeedOrigin,
@@ -14,7 +14,6 @@ import { registeredGrant, scopeItems } from "./engine-seed-scope";
 export { scopeItems, activeItems } from "./engine-seed-scope";
 import { currentFeedOffer } from "./engine-intake";
 import { enqueueReuse } from "./engine-reuse";
-import { journal } from "@podible/lifecycle/engine-journal";
 
 type Source = Extract<Change,{kind:"queue-reuse"}>;
 type Session = { state:Facts; discovery:{offers:ReleaseOffer[]}; setup:{source?:string} };
@@ -142,8 +141,8 @@ export function forwardCandidates(db:Database, state:Facts, batch:Batch) {
     SELECT DISTINCT t.offer_key AS release,l.value->>'$.provider' AS provider,t.native_id AS hash,l.value AS offer
     FROM lifecycle_publications p JOIN lifecycle_version_origins o ON o.version_id=p.version_id
     JOIN lifecycle_transfers t ON t.id=o.transfer_id
-    JOIN lifecycle_engine_events e ON e.acquisition_id=o.acquisition_id
-    JOIN json_each(coalesce(e.facts->'$.feed.offers',e.facts->'$.offers')) l
+    JOIN lifecycle_engine_checkpoints e ON e.acquisition_id=o.acquisition_id
+    JOIN json_each(e.discovery,'$.offers') l
     WHERE p.item_id IN (SELECT value FROM json_each(${JSON.stringify(versions.map(v=>v.item))}))
       AND p.status='active' AND l.value->>'$.key'=t.offer_key`);
   for (const row of historical) if (!selected.has(row.release))
@@ -184,16 +183,17 @@ export function forwardSaved(db:Database, {state,discovery,setup}:Session, guard
     grant:registeredGrant(db,owner.requestId,owner.userId)});
 }
 
-// Registered catalogs may replay the saved batch on demand. Ownership is
+// Registered catalogs can reuse the saved candidates on demand. Ownership is
 // resolved from the caller, never inferred from another listener's request.
-export function reuseSavedItems(db:Database, requestId:string, userId:number,
-  restore:(id:string,rows:ReturnType<ReturnType<typeof journal>["read"]>)=>Session) {
+export function reuseSavedItems(db:Database, requestId:string, userId:number) {
   const grant=registeredGrant(db,requestId,userId);
   const rows=typedAll(db,sql<{id:string}>`SELECT DISTINCT publisher_id AS id FROM lifecycle_publications
     WHERE version_id=${grant.version} AND status='active'`);
   if (rows.length!==1) throw Error("Missing publication evidence");
   const id=rows[0]!.id;
-  const {state,setup,discovery}=restore(id,journal(db,id).read());
+  const saved=acquisitionStore(db,id).current();
+  if (!saved) throw Error("Missing publisher evidence");
+  const {state,setup,discovery}:Session=saved;
   const sourceFormat=libraryFormats.find(type=>type===setup.source);
   if (!sourceFormat || state.catalog?.work!==grant.workId) throw Error("Unregistered work source");
   const results:string[]=[];

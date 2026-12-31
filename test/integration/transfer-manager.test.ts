@@ -6,7 +6,7 @@ import path from "node:path";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { execute } from "../../src/worker/lifecycle/effects";
 import { step } from "@podible/engine/step";
-import { restore } from "../../src/runtime/lifecycle-session";
+import { restore } from "../../src/runtime/lifecycle-replay";
 import { offer } from "../fixtures/lifecycle-feed";
 import { withRegistrationLock } from "../../src/media/torrent-use";
 import { transferAction } from "../fixtures/transfer-action";
@@ -232,6 +232,8 @@ test.each(["add","lost reply","poll","recheck"])("a blocked read-only %s never s
       f.client.failAddReplyOnce = true;
       await expect(send()).rejects.toThrow("Lost add acknowledgment");
       blocked = true;
+      session.state.registrations=[{id:intent.id,action}];
+      session.state.intents=[];
       return execute({kind:"reconcile",original:intent.id,placement:action.placement},session,f.host);
     }
     const first = await send();

@@ -3,12 +3,11 @@ import { setSystemTime } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { journal } from "@podible/lifecycle/engine-journal";
+import { acquisitionStore } from "@podible/lifecycle/engine-decision";
 import { hashSessionToken } from "../../src/auth";
 import type { AudioEdition } from "../../src/library/audio-editions";
 import { openDatabase } from "../../src/db";
 import { appRouter } from "../../src/trpc";
-import { restore } from "../../src/runtime/lifecycle-session";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bookProviders, bookTorrent } from "./book-providers";
@@ -66,7 +65,7 @@ export async function fixture(options: { badImport?: string; copies?: string[]; 
   const file = (id:string) => torrentClient.records.get(hash(id))!.files[0]!.path;
   const op = (jobId:number) => repo.operations.get(operationRow(repo.db, jobId)!.id)!;
   const source = (jobId:number) => op(jobId).id.slice("acquisition:".length);
-  const state = (jobId:number) => restore(source(jobId),journal(db,source(jobId)).read()).state;
+  const state = (jobId:number) => acquisitionStore(db,source(jobId)).current()!.state;
   const inspected = (jobId:number,id:string) => state(jobId).inspections.some(i=>i.transfer==="torrent:"+torrentClient.id+":"+hash(id));
 
   async function complete(id: string) {

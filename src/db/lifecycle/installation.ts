@@ -1,6 +1,6 @@
 import { defectFactsSchema } from "@podible/lifecycle/defect-facts";
 import { sharedPublicationSchema } from "@podible/lifecycle/shared-publications";
-import { engineWorkSchema } from "@podible/lifecycle/engine-work";
+import { engineWorkSchema, checkpointSchema } from "@podible/lifecycle/engine-work";
 import { journalSchema } from "@podible/lifecycle/engine-journal";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
@@ -9,7 +9,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./reservations";
 
-export const revision = 66;
+export const revision = 67;
 export const decisionFactsSchema = defectFactsSchema + sharedPublicationSchema;
 
 // Assign the Plex destination before the first external write. The same
@@ -29,7 +29,7 @@ export function markInstalled(db: Database) {
   installCatalogSuspensions(db);
   installHandoffs(db);
   db.exec(journalSchema);
-  db.exec(engineWorkSchema);
+  db.exec(engineWorkSchema + checkpointSchema);
   db.exec(decisionFactsSchema);
   db.exec(videoLinkSchema);
   db.exec(publicationReviewSchema);
@@ -61,6 +61,7 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
   if (expected >= 64) required.push("video_playback_links");
   if (expected >= 65) required.push("lifecycle_reported_defects","lifecycle_shared_publications");
   if (expected >= 66) required.push("lifecycle_engine_work","lifecycle_engine_wakes");
+  if (expected >= 67) required.push("lifecycle_engine_checkpoints","lifecycle_engine_facts","lifecycle_engine_descriptors","lifecycle_engine_seen");
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
   if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
       !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('lifecycle_engine_events')

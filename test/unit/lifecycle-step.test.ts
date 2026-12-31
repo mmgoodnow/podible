@@ -48,9 +48,10 @@ function initial(): Slice {
     intents: [], receipts: [], wakes: [],
   };
 }
+let sequence = 0;
 function next(s: Slice, event: Event, expected?: Action["kind"], time = at) {
   const before = structuredClone(s);
-  const input = { id: "event" + s.intents.length, at: time, event };
+  const input = { id: "event" + sequence++, at: time, event };
   const decision = step(s, input);
   expect(decision.effects.map(e => e.action.kind)).toEqual(expected ? [expected] : []);
   expect(step(before, input)).toEqual(decision);
@@ -141,12 +142,14 @@ test("reviewed backups can hand off only the unspent budget, never repeat the se
   if (empty.kind !== "files-read") throw Error();
   const fallback = reply(declared(), { ...empty, value: { ...empty.value, bundles: [] } }, "get-file-list");
   expect(fallback.intents.at(-1)?.action).toMatchObject({ release: "B" });
-  expect(fallback.intents.filter(i => i.action.kind === "search")).toHaveLength(1);
+  expect(fallback.searches.map(r=>r.status)).toEqual(["answered"]);
+  expect(fallback.intents).toHaveLength(1);
   const limited = initial();
   limited.policy.maxInspections = 1;
   const stopped = reply(declared(found(limited)), { ...empty, value: { ...empty.value, bundles: [] } });
-  expect(stopped.intents.filter(i => i.action.kind === "get-file-list")).toHaveLength(1);
-  expect(stopped.intents.filter(i => i.action.kind === "search")).toHaveLength(1);
+  expect(stopped.intents).toEqual([]);
+  expect(stopped.fileLists.map(f=>f.key.release)).toEqual(["A"]);
+  expect(stopped.searches.map(r=>r.status)).toEqual(["answered"]);
 });
 
 test("a completion hint advances only its exact pending transfer poll", () => {
@@ -186,7 +189,9 @@ test("an unknown add survives restart and reconciles once before poll, verificat
   const notified = reply(ready, { kind: "delivered", notice: ready.notices[0] });
   expect(notified.versions.every(v => v.status === "active")).toBe(true);
   expect(notified.notices.map(n => n.state)).toEqual(["delivered"]);
-  expect(notified.intents.filter(i => i.action.kind === "add")).toHaveLength(1);
+  expect(notified.registrations?.map(r=>r.id)).toEqual([added.intents[0]!.id]);
+  expect(notified.intents).toEqual([]);
+  expect(notified.receipts).toEqual([]);
 });
 
 test("a reconciled registration needs a current grant before starting", () => {
@@ -208,7 +213,8 @@ test("a reconciled registration needs a current grant before starting", () => {
   ]) {
     const held=next(pending,{kind:"receipt",receipt,registration:changed});
     expect(held.transfers).toEqual([receipt.result.value]);
-    expect(held.intents).toEqual(pending.intents);
+    expect(held.intents).toEqual([]);
+    expect(held.registrations).toEqual(pending.registrations);
   }
 });
 

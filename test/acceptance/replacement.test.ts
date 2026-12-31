@@ -13,8 +13,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
 import { testStores } from "../fixtures/stores";
-import { journal } from "@podible/lifecycle/engine-journal";
-import { restore } from "../../src/runtime/lifecycle-session";
+import { acquisitionStore } from "@podible/lifecycle/engine-decision";
 
 test("diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",async()=>{
   const s=await movieLibrary();
@@ -109,7 +108,7 @@ test("a changed manual torrent cannot authorize an alternative on retry",async()
     expect(await operationDispatcher(s.context)()).toBe(true);
     using db=openDatabase(join(s.root,"app.sqlite"));
     const restarted=testStores(db);
-    const saved=restore(owner,journal(db,owner).read());
+    const saved=acquisitionStore(db,owner).current()!;
     expect(saved.state.demands).toMatchObject([{pin:{kind:"release",id:selected.key}}]);
     expect(saved.state.attempts).toMatchObject([{release:selected.key,phase:"rejected",reason:"conflict"}]);
     expect(saved.state.acquisitions).toMatchObject([{phase:"exhausted"}]);

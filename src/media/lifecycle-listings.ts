@@ -1,10 +1,8 @@
 import { createHash } from "node:crypto";
 import type { Discovery, Listing } from "@podible/engine/values/evidence";
-import type { ReleaseOffer } from "./release-offer";
+import type { FeedOffer, ReleaseOffer } from "@podible/application/release-offer";
 
-export type FeedOffer = ReleaseOffer & {
-  inboxId: number; endpoint: string; firstSeenAt: string; via: "push" | "rss";
-};
+export type { FeedOffer } from "@podible/application/release-offer";
 
 export function feedOrigin(offer: FeedOffer): Extract<Discovery, { via: "feed" }> {
   return { via: "feed", transport: offer.via, endpoint: offer.endpoint,

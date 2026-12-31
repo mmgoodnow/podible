@@ -63,9 +63,7 @@ function confirms(s: Slice, advertised: Terms, actual: Terms) {
 }
 
 export function failedPreflight(s: Slice, expected: FileKey) {
-  return s.intents.some(i => i.action.kind === "add" && i.action.release === expected.release &&
-    i.action.access.kind === "read-only" && inputKey(i.action.expected) === inputKey(expected) &&
-    s.receipts.some(r => r.intent === i.id && r.result.kind === "invalid" && r.result.reason === "reuse-mismatch"));
+  return s.failedPreflights?.some(key => inputKey(key) === inputKey(expected)) ?? false;
 }
 
 // A tie can participate only in a complete, compatible result. Validate the

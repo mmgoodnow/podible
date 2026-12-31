@@ -9,8 +9,7 @@ import * as service from "../../src/library/service";
 import { bookTorrent, bookProviders } from "../fixtures/book-providers";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
-import { journal } from "@podible/lifecycle/engine-journal";
-import { restore } from "../../src/runtime/lifecycle-session";
+import { acquisitionStore } from "@podible/lifecycle/engine-decision";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { silentMp3 } from "../mocks/book-torrent";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -86,7 +85,7 @@ async function returnAfterWithdrawal(scenario:"resume"|"unverified"|"replaced"|"
     expect(client.resumes).toEqual([hash, hash]);
     expect(snapshot.state).toBe("downloading");
     expect(restarted.operations.get("acquisition:" + resumed)).toMatchObject({ stage: "run", status: "waiting" });
-    const transfer = () => restore(resumed, journal(db, resumed).read()).state.transfers[0]!;
+    const transfer = () => acquisitionStore(db, resumed).current()!.state.transfers[0]!;
     expect(transfer().returning).toBeUndefined();
     expect(JSON.parse(restarted.operations.get(id)!.state_json!).returning).toBeUndefined();
     expect(registrationSweep(db,transfer().id).released).toBe(false);

@@ -1,4 +1,4 @@
-import { appendWork, commitWork, forgetWork, type Work } from "./engine-work";
+import { appendWork, commitWork, forgetWork, rememberEvidence, writeCheckpoint, type Checkpoint, type Work } from "./engine-work";
 import { projectDefects } from "./defect-facts";
 import { completeSharedPublication, projectSharedPublications } from "./shared-publications";
 import { projectObservations, projectPlayback } from "./publication-facts";
@@ -69,7 +69,10 @@ export function appendEvent(db: Database, input: Input, origin: Origin = {}, tur
     VALUES(${input.id},${input.at},${JSON.stringify(input.event)},${origin.sourceJobId ?? null},${origin.target ?? null},
       ${turn?.acquisitionId ?? null},${turn?.turn ?? null},
       ${turn?.facts ? JSON.stringify(turn.facts) : null},${turn?.metainfo ?? origin.metainfo ?? null},${origin.state ? JSON.stringify(origin.state) : null})`);
-  if (turn) appendWork(db,turn.acquisitionId,turn.turn,input.event);
+  if (turn) {
+    appendWork(db,turn.acquisitionId,turn.turn,input.event);
+    rememberEvidence(db,turn.acquisitionId,input.event,turn.facts,turn.metainfo);
+  }
 }
 
 export function recorded(db: Database, input: Input) {
@@ -83,7 +86,8 @@ export function recorded(db: Database, input: Input) {
 // A projection can consume an exact assignment only once in the transaction
 // that recorded it. Runtime identity and the serialized bytes both matter.
 export type Commit = Readonly<{ id: string; decision: Decision; sourceJobId?: number; target?: string }>;
-const active = new WeakMap<Commit,{db:Database; bytes:string; consumed:boolean}>();
+const active = new WeakMap<Commit,{db:Database; bytes:string; consumed:boolean;
+  owner:string|null; turn:number|null; next:Facts; input:Input; saved:boolean}>();
 export function consumeAssignments(db: Database, commit: Commit) {
   const saved = active.get(commit);
   if (!db.inTransaction || saved?.db !== db || saved.consumed || saved.bytes !== JSON.stringify(commit.decision))
@@ -117,7 +121,8 @@ export function commitEvent(db: Database, input: Input, facts: Facts, decision: 
     RETURNING id,acquisition_id AS owner,turn,source_job_id AS sourceJobId,target`);
   if (!row) throw Error("Stale engine decision");
   const commit = Object.freeze({id:input.id, decision, sourceJobId:row.sourceJobId ?? undefined, target:row.target ?? undefined});
-  active.set(commit,{db,bytes,consumed:false});
+  const projection={db,bytes,consumed:false,owner:row.owner,turn:row.turn,next,input,saved:false};
+  active.set(commit,projection);
   try {
     if (row.owner) {
       commitWork(db,row.owner,row.turn!,work,next.wakes);
@@ -127,6 +132,7 @@ export function commitEvent(db: Database, input: Input, facts: Facts, decision: 
       projectDefects(db,row.target,row.id,decision.changes);
     }
     const result: unknown = project(commit);
+    if (row.owner && next.catalog && next.policy && !projection.saved) throw Error("Missing acquisition checkpoint");
     if (result instanceof Promise) throw Error("Asynchronous engine projection");
     if (row.owner) for (const change of decision.changes) {
       if (change.kind==="activate") {
@@ -166,16 +172,34 @@ export function indexReading(db: Database, evidence: string, eventId: string) {
     ON CONFLICT(evidence) DO NOTHING`);
 }
 
-// Running acquisition leases still need an ordered cursor and provider data.
-// Their event IDs are independent of the lease and its retry counter.
+export type EngineRow = {event_id:string;turn:number;at:string;event:string;facts:string|null;metainfo:Uint8Array|null;decision:string|null};
+
 export function journal(db: Database, acquisitionId: string) {
-  type Row = {event_id:string;turn:number; at:string; event:string; facts:string|null; metainfo:Uint8Array|null; decision:string|null};
   function append(turn:number,event:Event,facts?:object,metainfo?:Uint8Array) {
     appendEvent(db,{id:crypto.randomUUID(),at:new Date().toISOString(),event},{},{acquisitionId,turn,facts,metainfo});
   }
-  function read(after=-1) {
-    return typedAll(db, sql<Row>`SELECT event_id,turn,at,event,facts,metainfo,decision
-      FROM lifecycle_engine_events WHERE acquisition_id=${acquisitionId} AND turn>${after} ORDER BY turn`);
+  function descriptors() {
+    const rows=typedAll(db,sql<{release:string;metainfo:Uint8Array}>`SELECT release,metainfo
+      FROM lifecycle_engine_descriptors WHERE acquisition_id=${acquisitionId}`);
+    return new Map(rows.map(r=>[r.release,r.metainfo]));
+  }
+  // The only event needed to resume is an input saved before its decision.
+  function pending() {
+    const row=typedGet(db,sql<EngineRow>`SELECT e.event_id,e.turn,e.at,e.event,e.facts,e.metainfo,e.decision
+      FROM lifecycle_engine_work w LEFT JOIN lifecycle_engine_events e USING(acquisition_id,turn)
+      WHERE w.acquisition_id=${acquisitionId} AND w.decided=0`);
+    if (row && (!row.event_id || row.decision!==null)) throw Error("Missing pending acquisition input");
+    return row;
+  }
+  function checkpoint(commit:Commit,setup:object,discovery:object,previous?:Checkpoint) {
+    const projection=active.get(commit);
+    if (!projection || projection.db!==db || projection.owner!==acquisitionId || projection.turn===null ||
+        projection.saved || projection.bytes!==JSON.stringify(commit.decision)) throw Error("Stale acquisition checkpoint");
+    const {turn,input,next}=projection;
+    if ((!previous && turn!==0) || !next.catalog || !next.policy) throw Error("Missing acquisition scope");
+    writeCheckpoint(db,acquisitionId,{turn,input,last:commit.decision,
+      state:{...next,catalog:next.catalog,policy:next.policy},setup,discovery},previous);
+    projection.saved=true;
   }
   // Only the projection of an interrupted publication may supply a fresh
   // audience. Commit it alongside that exact decision for deterministic replay.
@@ -189,7 +213,7 @@ export function journal(db: Database, acquisitionId: string) {
         AND event->>'$.receipt.result.value.result.kind'='ready'`).changes)
       throw Error("Stale publication audience");
   }
-  return {append,read,publicationAudience};
+  return {append,pending,descriptors,checkpoint,publicationAudience};
 }
 
 export function forgetJournals(db:Database,attempts:readonly string[]) {

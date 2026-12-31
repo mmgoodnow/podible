@@ -1,10 +1,11 @@
+import { restore } from "../../src/runtime/lifecycle-replay";
 import { join } from "node:path";
 import { step } from "@podible/engine/step";
 import type { Decision, Event } from "@podible/engine/values/engine";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { execute, feedObservation } from "../../src/worker/lifecycle/effects";
 import { registrationFor } from "../../src/runtime/lifecycle-readers";
-import { restore, type FeedOffer, type Setup } from "../../src/runtime/lifecycle-session";
+import { type FeedOffer, type Setup } from "../../src/runtime/lifecycle-session";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 
 const at = "2026-01-01T00:00:01.000Z";

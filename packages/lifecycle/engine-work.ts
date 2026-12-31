@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { sql, typedRun } from "@podible/database";
-import type { Action, Event, Wake } from "@podible/engine/values/engine";
+import { sql, typedRun, typedAll, typedGet } from "@podible/database";
+import type { Action, Decision, Event, Input, Slice, Wake } from "@podible/engine/values/engine";
 
 // One cursor per acquisition. These columns answer ownership, progress and
 // scheduling queries. The original instruction stays private to the gateway.
@@ -80,4 +80,80 @@ export function restoreWork(db:Database, owner:string, turn:number, event:Event,
 export function forgetWork(db:Database, owners:string) {
   if (!db.inTransaction) throw Error("Unfenced engine work removal");
   typedRun(db,sql`DELETE FROM lifecycle_engine_work WHERE acquisition_id IN (SELECT value FROM json_each(${owners}))`);
+}
+
+export const checkpointSchema = `
+  CREATE TABLE lifecycle_engine_checkpoints (
+    acquisition_id TEXT PRIMARY KEY REFERENCES lifecycle_engine_work ON DELETE CASCADE,
+    turn INTEGER NOT NULL CHECK(turn>=0), input TEXT NOT NULL CHECK(json_valid(input)),
+    decision TEXT NOT NULL CHECK(json_valid(decision)), setup TEXT NOT NULL CHECK(json_valid(setup)),
+    discovery TEXT NOT NULL CHECK(json_valid(discovery)), fields INTEGER NOT NULL CHECK(fields>0)
+  ) STRICT;
+  CREATE TABLE lifecycle_engine_facts (
+    acquisition_id TEXT NOT NULL REFERENCES lifecycle_engine_checkpoints ON DELETE CASCADE,
+    field TEXT NOT NULL, value TEXT NOT NULL CHECK(json_valid(value)),
+    PRIMARY KEY(acquisition_id,field)
+  ) STRICT;
+  CREATE TABLE lifecycle_engine_descriptors (
+    acquisition_id TEXT NOT NULL REFERENCES lifecycle_engine_work ON DELETE CASCADE,
+    release TEXT NOT NULL, metainfo BLOB NOT NULL, PRIMARY KEY(acquisition_id,release)
+  ) STRICT;
+  CREATE TABLE lifecycle_engine_seen (
+    acquisition_id TEXT NOT NULL REFERENCES lifecycle_engine_work ON DELETE CASCADE,
+    release_id INTEGER NOT NULL, PRIMARY KEY(acquisition_id,release_id)
+  ) STRICT;
+`;
+
+// Both are observations, durable even while the input awaits a decision.
+export function rememberEvidence(db: Database, owner:string, event:Event, facts?:object, bytes?:Uint8Array) {
+  const result=event.kind==="receipt" ? event.receipt.result : undefined;
+  if (result?.kind==="file-list" && bytes) typedRun(db,sql`INSERT INTO lifecycle_engine_descriptors
+    VALUES(${owner},${result.input.key.release},${bytes})
+    ON CONFLICT(acquisition_id,release) DO UPDATE SET metainfo=excluded.metainfo`);
+  const page=facts && "feed" in facts ? facts.feed : facts;
+  if (page && typeof page==="object" && "inboxIds" in page && Array.isArray(page.inboxIds))
+    typedRun(db,sql`INSERT OR IGNORE INTO lifecycle_engine_seen
+      SELECT ${owner},value FROM json_each(${JSON.stringify(page.inboxIds)}) WHERE type='integer'`);
+}
+
+export type Checkpoint = { turn:number; input:Input; last:Decision; state:Slice; setup:object; discovery:object };
+
+// Each fact collection has its own lifetime. An ordinary progress sample
+// changes the transfer and scheduling facts, leaving readings and files alone.
+export function writeCheckpoint(db:Database, owner:string, frame:Checkpoint, previous?:Checkpoint) {
+  if (!db.inTransaction) throw Error("Unfenced acquisition checkpoint");
+  const {turn,input,last,state,setup,discovery}=frame;
+  const fields=Object.entries(state).filter(([,value])=>value!==undefined);
+  if (previous) {
+    if (turn!==previous.turn+1 || !typedRun(db,sql`UPDATE lifecycle_engine_checkpoints
+        SET turn=${turn},input=${JSON.stringify(input)},decision=${JSON.stringify(last)},fields=${fields.length},
+        discovery=coalesce(${discovery===previous.discovery ? null : JSON.stringify(discovery)},discovery)
+        WHERE acquisition_id=${owner} AND turn=${previous.turn}`).changes)
+      throw Error("Stale acquisition checkpoint");
+    for (const key of Object.keys(previous.state)) if (state[key as keyof Slice]===undefined)
+      typedRun(db,sql`DELETE FROM lifecycle_engine_facts WHERE acquisition_id=${owner} AND field=${key}`);
+  } else typedRun(db,sql`INSERT INTO lifecycle_engine_checkpoints
+    VALUES(${owner},${turn},${JSON.stringify(input)},${JSON.stringify(last)},${JSON.stringify(setup)},${JSON.stringify(discovery)},${fields.length})`);
+  const changed=fields.filter(([key,value])=>value!==previous?.state[key as keyof Slice]);
+  if (changed.length) typedRun(db,sql`INSERT INTO lifecycle_engine_facts
+    SELECT ${owner}, key, value FROM json_each(${JSON.stringify(Object.fromEntries(changed))}) WHERE true
+    ON CONFLICT(acquisition_id,field) DO UPDATE SET value=excluded.value`);
+}
+
+export function readCheckpoint(db:Database, owner:string) {
+  const row=typedGet(db,sql<{turn:number;decided:number;saved:number|null;input:string;decision:string;
+    setup:string;discovery:string;fields:number;intent:string|null}>`SELECT w.turn,w.decided,w.intent_id AS intent,
+    c.turn AS saved,c.input,c.decision,c.setup,c.discovery,c.fields FROM lifecycle_engine_work w
+    LEFT JOIN lifecycle_engine_checkpoints c USING(acquisition_id) WHERE w.acquisition_id=${owner}`);
+  if (!row || (!row.turn && !row.decided && row.saved===null)) return;
+  if (row.saved!==row.turn+row.decided-1) throw Error("Missing current acquisition checkpoint");
+  const facts=typedAll(db,sql<{field:string;value:string}>`SELECT field,value FROM lifecycle_engine_facts
+    WHERE acquisition_id=${owner}`);
+  if (facts.length!==row.fields) throw Error("Incomplete acquisition facts");
+  const state=Object.fromEntries(facts.map(f=>[f.field,JSON.parse(f.value)])) as Slice;
+  const last:Decision=JSON.parse(row.decision);
+  if (!state.guards.some(g=>g.scope==="lease" && g.id===owner && g.revision===String(row.saved)))
+    throw Error("Mismatched acquisition checkpoint");
+  return {turn:row.saved,input:JSON.parse(row.input) as Input,last,state,decided:row.decided,intent:row.intent,
+    setup:JSON.parse(row.setup),discovery:JSON.parse(row.discovery)};
 }

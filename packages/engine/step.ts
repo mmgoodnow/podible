@@ -245,7 +245,7 @@ export function step(state: Facts, input: Input): Decision {
       const t=s.transfers.find(t=>t.id===result.transfer)!;
       if (t.protection==="isolated-writes" && !t.bindings.length && (t.state==="seeding" || t.missingLayout===result.revision) &&
           s.admissions.some(a=>a.release===t.release && a.approval==="granted") &&
-          !s.intents.some(i=>i.action.kind==="recheck-transfer" && i.action.transfer===t.id)) {
+          !s.repairs?.some(r=>r.transfer===t.id && r.rechecked)) {
         why(t.id,"repair",[result.revision]);
         return finish({kind:"recheck-transfer",transfer:t.id,revision:result.revision});
       }
@@ -282,8 +282,8 @@ export function step(state: Facts, input: Input): Decision {
       why(receipt.intent, result.reason);
     } else if (result.kind === "invalid" || result.kind === "refused") {
       why(receipt.intent, result.reason);
-      const original = action.kind === "reconcile" ? s.intents.find(i => i.id === action.original)?.action :
-        action.kind === "observe-transfer" ? [...s.intents].reverse().find(i => i.action.kind === "add" &&
+      const original = action.kind === "reconcile" ? s.registrations?.find(i => i.id === action.original)?.action :
+        action.kind === "observe-transfer" ? s.registrations?.find(i =>
           i.action.release === s.transfers.find(t => t.id === action.transfer)?.release)?.action : action;
       if (!original || (original.kind !== "get-file-list" && original.kind !== "add") ||
           (action !== original && (original.kind !== "add" || original.access.kind !== "read-only"))) return finish();
@@ -350,8 +350,7 @@ export function step(state: Facts, input: Input): Decision {
   }
   // A pending search or optional interpretation owns no transfer. All other
   // outstanding actions must settle before a competing mutation.
-  if (s.intents.some(i => i.action.kind !== "search" && i.action.kind !== "assist" &&
-      !s.receipts.some(r => r.intent === i.id))) return finish();
+  if (s.intents.some(i => i.action.kind !== "search" && i.action.kind !== "assist")) return finish();
   const wanted = s.demands.filter(d => d.state === "wanted" && eligible(d.item));
   const receipt = event.kind === "receipt" ? event.receipt.result : undefined;
   const arrival = event.kind === "batch" ? event.input : receipt?.kind === "listings-read" ?
@@ -460,7 +459,7 @@ export function step(state: Facts, input: Input): Decision {
     why(event.defect.item, "defect", [event.defect.id]);
   }
   if (done && (event.kind==="receipt" || (event.kind==="due" && event.wake.why==="transfer-poll" &&
-      s.intents.some(i=>i.action.kind==="restore-transfer" && i.action.transfer===event.wake.subject)))) {
+      s.repairs?.some(r=>r.transfer===event.wake.subject && r.restorations)))) {
     if (event.kind==="receipt" && (event.receipt.result.kind==="delivered" || event.receipt.result.kind==="notice-cancelled"))
       return notify(done);
     return restorePeers(done);
@@ -480,10 +479,10 @@ export function step(state: Facts, input: Input): Decision {
       if (!source || !inspection || old.members.length!==inspection.bindings.length ||
           !inspection.bindings.every(b=>s.versions.some(v=>v.status==="active" && versionBindings(v).some(
             ref=>ref.file===b.file && ref.revision===b.revision)))) continue;
-      const prior=s.intents.filter(i=>i.action.kind==="restore-transfer" && i.action.transfer===old.id);
+      const count=s.repairs?.find(r=>r.transfer===old.id)?.restorations ?? 0;
       const action={kind:"restore-transfer" as const,transfer:old.id,source:source.id,bindings:inspection.bindings};
-      if (!prior.length) return finish(action);
-      if (old.state==="checking" && prior.length<360) return poll(old.id,"transfer-poll",action);
+      if (!count) return finish(action);
+      if (old.state==="checking" && count<360) return poll(old.id,"transfer-poll",action);
     }
     return finish();
   }
@@ -572,7 +571,7 @@ export function step(state: Facts, input: Input): Decision {
     // to a fixed selection. Hold the original while inspecting alternatives.
     const group = receiving.filter(a=>a.release===release);
     const progress = t.progress;
-    if (t.missingLayout && !s.receipts.some(r=>r.result.kind==="layout-missing" && r.result.transfer===t.id))
+    if (t.missingLayout && !s.repairs?.some(r=>r.transfer===t.id && r.missing))
       return finish({kind:"inspect",release,transfer:t.id,expected:expected.files.key});
     if (t.seal && t.protection==="isolated-writes" &&
         s.admissions.some(a=>a.release===release && a.approval==="granted"))
@@ -596,7 +595,7 @@ export function step(state: Facts, input: Input): Decision {
         !expected.files.members.every(m => t.members.some(r => r.index === m.index && r.complete)))) {
       if (t.state === "stopped" && event.kind === "receipt" && (event.registration ||
             state.transfers.some(prior=>prior.id===t.id && (prior.state==="checking" || prior.returning)) ||
-            s.intents.some(i=>i.action.kind==="recheck-transfer" && i.action.transfer===t.id)) &&
+            s.repairs?.some(r=>r.transfer===t.id && r.rechecked)) &&
           receipt?.kind === "transfer" && receipt.value.id === t.id && t.protection !== "unverified" &&
           s.admissions.some(a => a.release === release && a.approval === "granted"))
         return finish({kind:"resume-transfer",transfer:t.id});

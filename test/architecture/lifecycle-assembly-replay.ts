@@ -1,11 +1,11 @@
+import { history } from "../fixtures/engine-history";
 import assert from "node:assert/strict";
 import type { Database } from "bun:sqlite";
-import type { journal } from "@podible/lifecycle/engine-journal";
 import type { Decision, Event, Facts, Input } from "@podible/engine/values/engine";
 import { assertData } from "../../scripts/stage-0b/architecture/observations";
 
 type Key = { acquisitionId: string };
-type Journey = Key & { rows: ReturnType<ReturnType<typeof journal>["read"]> };
+type Journey = Key & { rows: ReturnType<typeof history> };
 type LibraryRow = { id: number; state: string; event_id: string; at: string; event: string; decision: string };
 type ReplayInput = { journeys: Journey[]; libraryRows: LibraryRow[]; reverseFeedProfiles: boolean };
 type Summary = { process: number; library: { id: number; original: Decision; reversed?: Decision }[]; journals: (Key & {
@@ -14,11 +14,10 @@ type Summary = { process: number; library: { id: number; original: Decision; rev
 })[] };
 
 export async function assertAssemblyReplay(db: Database, reverseFeedProfiles = false): Promise<Summary> {
-  const { journal } = await import("@podible/lifecycle/engine-journal");
   const keys = db.query<Key, []>(`SELECT DISTINCT acquisition_id AS acquisitionId
     FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL ORDER BY acquisition_id`).all();
   const journeys: Journey[] = keys.map(key => {
-    const rows = journal(db, key.acquisitionId).read();
+    const rows = history(db, key.acquisitionId);
     assert(rows.every((r, i) => r.turn === i && r.decision), "Incomplete lifecycle journal");
     return { ...key, rows: rows.map(row => ({ ...row, metainfo: null })) };
   });
@@ -60,7 +59,7 @@ if (import.meta.main) {
     build.onLoad({ filter: forbidden }, ({ path }) => fail(path));
   } });
   Object.defineProperty(globalThis, "fetch", { value: () => fail("fetch") });
-  const { restore } = await import("../../src/runtime/lifecycle-session");
+  const { restore } = await import("../../src/runtime/lifecycle-replay");
   const { step, apply } = await import("@podible/engine/step");
   const { journeys, libraryRows, reverseFeedProfiles }: ReplayInput = JSON.parse(await Bun.stdin.text());
   const summary: Summary = { process: process.pid, journals: [], library: [] };
@@ -126,8 +125,10 @@ if (import.meta.main) {
         JSON.stringify(l.version.content)===JSON.stringify(version.content)) &&
         state.publications.some(p=>p.version===version.id && p.result.kind==="ready");
     });
-    assert(reused || listingsRead > 0 || state.receipts.some(({ result }) =>
-      result.kind === "discovery" && result.search.status === "empty"), "Missing discovery evidence");
+    assert(reused || listingsRead > 0 || rows.some(row => {
+      const result = JSON.parse(row.event).receipt?.result;
+      return result?.kind === "discovery" && result.search.status === "empty";
+    }), "Missing discovery evidence");
     assert.equal(last?.effects.length, 0, "Unobserved final effect");
     const acquisition = state.acquisitions.at(-1);
     assert(acquisition, "Missing acquisition");

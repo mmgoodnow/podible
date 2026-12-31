@@ -102,7 +102,7 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
         ...advanceDownloadProgress({...sample,state:"downloading",complete:false},
           prior?.progress?.offline || sample.offline ? undefined : prior?.progress),offline:sample.offline,
       }} : value;
-      const original = action.kind === "reconcile" ? s.intents.find(i => i.id === action.original)?.action : action;
+      const original = action.kind === "reconcile" ? s.registrations?.find(i => i.id === action.original)?.action : action;
       if (original?.kind === "add" && original.release === result.value.release) {
         const { client, device, target, root } = original.placement;
         const p = result.value.placement;

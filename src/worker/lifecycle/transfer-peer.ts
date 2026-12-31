@@ -122,7 +122,7 @@ export async function restorePeer(session:Session,boundary:PeerBoundary,
   });
   if (files.length!==meta.files.length || files.some((f,i)=>f.bytes!==meta.files[i]!.size)) return;
   const checking=t.state==="checking";
-  const lost=session.state.receipts.some(r=>r.result.kind==="layout-missing" && r.result.transfer===t.id);
+  const lost=session.state.repairs?.some(r=>r.transfer===t.id && r.missing);
   const sources=await verifiedSources(contentRoot,meta.files,p.bytes,ref.nativeId,action.bindings,files,guard,!checking);
   if (!sources) return;
   return withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async()=>{

@@ -1,8 +1,8 @@
+import { history } from "../fixtures/engine-history";
 import type { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Decision, Event } from "@podible/engine/values/engine";
-import { journal } from "@podible/lifecycle/engine-journal";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { assertSelection } from "../../scripts/stage-0b/architecture/observations";
 
@@ -11,7 +11,7 @@ export type Variation = keyof Runs;
 export type ReplayInput = {
   id: string;
   turn: number;
-  rows: ReturnType<ReturnType<typeof journal>["read"]>;
+  rows: ReturnType<typeof history>;
 };
 export type Capture = {
   observation: Runs["original"];
@@ -33,7 +33,7 @@ async function isolated(variant: Variation, bytes: string): Promise<Capture> {
 // The journal must contain both the original choice and the resulting metadata.
 // Verify that external receipt before asking any child process to replay a choice.
 export async function replay(db: Database, acquisitionId: string) {
-  const rows = journal(db, acquisitionId).read();
+  const rows = history(db, acquisitionId);
   assert(rows.length && rows.every((r, i) => r.turn === i && r.decision), "Incomplete lifecycle journal");
   const turn = rows.findIndex(row => {
     const event: Event = JSON.parse(row.event);
