@@ -57,7 +57,7 @@ test.each(["part","media","primary media","URL","hash","size","inbox","alternati
   db.run("UPDATE lifecycle_rankings SET plan_json=? WHERE ranking_id=?", [JSON.stringify(plan), id]);
   expect(() => selectionPin(db, item)).toThrow("Book selection changed");
   expect(playing()).toBe(current.id);
-  expect(db.query("SELECT id FROM lifecycle_engine_events WHERE acquisition_id=?").values(acquisitionId)).toEqual([]);
+  expect(db.query("SELECT 1 FROM lifecycle_engine_work WHERE acquisition_id=?").values(acquisitionId)).toEqual([]);
   expect(allocate).not.toHaveBeenCalled();
   expect(repo.assets.listManifestationsByBook(bookId).map(m => m.id)).toEqual([current.id]);
   expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);

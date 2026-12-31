@@ -15,7 +15,7 @@ type Summary = { process: number; library: { id: number; original: Decision; rev
 
 export async function assertAssemblyReplay(db: Database, reverseFeedProfiles = false): Promise<Summary> {
   const keys = db.query<Key, []>(`SELECT DISTINCT acquisition_id AS acquisitionId
-    FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL ORDER BY acquisition_id`).all();
+    FROM engine_trace WHERE acquisition_id IS NOT NULL ORDER BY acquisition_id`).all();
   const journeys: Journey[] = keys.map(key => {
     const rows = history(db, key.acquisitionId);
     assert(rows.every((r, i) => r.turn === i && r.decision), "Incomplete lifecycle journal");
@@ -24,10 +24,10 @@ export async function assertAssemblyReplay(db: Database, reverseFeedProfiles = f
   // Decision history is independent of the executor. Exercise every entry,
   // including a library that has never opened an acquisition.
   const libraryRows = db.query<LibraryRow, []>(`SELECT id,state,event_id,at,event,decision
-    FROM lifecycle_engine_events WHERE acquisition_id IS NULL ORDER BY id`).all();
+    FROM engine_trace WHERE acquisition_id IS NULL ORDER BY id`).all();
   assert(keys.length || libraryRows.length, "No committed lifecycle history");
   const total = db.query<{ rows: number; ids: number }, []>(`SELECT COUNT(*) AS rows,
-    COUNT(DISTINCT event_id) AS ids FROM lifecycle_engine_events`).get()!;
+    COUNT(DISTINCT event_id) AS ids FROM engine_trace`).get()!;
   assert.equal(total.ids, total.rows, "Missing or reused event identity");
   assert.equal(total.rows, libraryRows.length + journeys.reduce((n, j) => n + j.rows.length, 0));
   const child = Bun.spawn([process.execPath, import.meta.path], {

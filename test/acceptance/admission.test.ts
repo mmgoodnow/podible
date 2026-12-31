@@ -26,9 +26,11 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
   const deadline = Promise.withResolvers<unknown>();
   const release = Promise.withResolvers<void>();
   try {
+    let publications = 0;
     const execute = effects.execute;
     using hold = spyOn(effects,"execute").mockImplementation(async (...args) => {
       const result = await execute(...args);
+      if (args[0].kind === "publish") publications++;
       if (args[0].kind !== "add") return result;
       const {signal} = currentEffects()!;
       signal.throwIfAborted();
@@ -70,7 +72,10 @@ test("A timed out add stays fenced until exit and a parked Plex verification fre
       expect(await resume()).toBe(true);
     }
     expect(repo.operations.get(id)?.status).toBe("waiting");
-    expect(app.turns().map(turn=>turn[2])).toContain("publish");
+    // The replacement worker has no trace recorder. Check the actual
+    // publication call and the durable reason it yielded its writer slot.
+    expect(publications).toBe(1);
+    expect(JSON.parse(repo.operations.get(id)!.state_json!)).toMatchObject({wake:"publication-poll"});
     expect(app.count("add-request")).toBe(1);
     expect(app.count("search")).toBe(1);
     const slots = acquisitionWork.concurrency;

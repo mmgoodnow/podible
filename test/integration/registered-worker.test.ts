@@ -42,7 +42,7 @@ for (const resume of [false,true]) test("persisted work must still own every acq
     for (const row of rows) {
       due(row.id);
       await expect(first()).rejects.toThrow("interrupted registration");
-      expect(db.query(`SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events
+      expect(db.query(`SELECT decision->>'$.effects[0].action.kind' FROM engine_trace
         WHERE 'acquisition:'||acquisition_id=? ORDER BY turn DESC LIMIT 1`).values(row.id)).toEqual([["add"]]);
     }
     expect(submissions).toBe(rows.length);

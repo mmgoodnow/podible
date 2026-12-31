@@ -98,11 +98,11 @@ function violations(file: string, source: string) {
         (file !== "packages/application/settings-schema.ts" || name !== "@podible/video/quality"))
       errors.push(name);
     if (owner === "lifecycle" && name.startsWith("@podible/engine") && name !== "@podible/engine/demand") {
-      const journal = ["engine-decision", "engine-readings", "engine-journal", "engine-work", "defect-facts", "shared-publications"].some(module =>
+      const execution = ["engine-trace", "engine-decision", "engine-readings", "engine-commit", "engine-work", "defect-facts", "shared-publications"].some(module =>
         file === "packages/lifecycle/" + module + ".ts");
-      const data = journal && !ts.scanImports(source).some(edge=>edge.path===name) && (name === "@podible/engine/values/engine" ||
+      const data = execution && !ts.scanImports(source).some(edge=>edge.path===name) && (name === "@podible/engine/values/engine" ||
         (file.endsWith("/engine-readings.ts") && name === "@podible/engine/values/evidence"));
-      const publication = ["packages/lifecycle/publication-facts.ts","packages/lifecycle/engine-journal.ts"].includes(file) &&
+      const publication = ["packages/lifecycle/publication-facts.ts","packages/lifecycle/engine-commit.ts"].includes(file) &&
         name === "@podible/engine/values/publication" && !ts.scanImports(source).some(edge => edge.path===name);
       const reducer = file === "packages/lifecycle/engine-decision.ts" && name === "@podible/engine/step";
       if (!data && !publication && !reducer) errors.push(name);
@@ -146,7 +146,7 @@ test("guards reject cross-format, deep relative, undeclared and reverse dependen
   expect(violations(facts, 'import type { Decision } from "@podible/engine/values/engine"')).toHaveLength(1);
   expect(violations(facts, 'import "@podible/engine/step"')).toHaveLength(1);
   expect(violations("packages/lifecycle/store.ts", 'import "@podible/engine/step"')).toHaveLength(1);
-  expect(violations("packages/lifecycle/engine-journal.ts", 'import "@podible/engine/step"')).toHaveLength(1);
+  expect(violations("packages/lifecycle/engine-commit.ts", 'import "@podible/engine/step"')).toHaveLength(1);
   expect(violations("packages/lifecycle/engine-decision.ts", 'import "@podible/engine/plans"')).toHaveLength(1);
   expect(violations("packages/lifecycle/engine-decision.ts", 'import "@podible/engine/step"')).toHaveLength(0);
   expect(violations("packages/application/other.ts", 'import "node:crypto"')).toHaveLength(1);

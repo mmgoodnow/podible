@@ -1,7 +1,7 @@
 import { fileLocations } from "../../media/file-locations";
 import type { Database } from "bun:sqlite";
 import { sql, typedAll } from "@podible/database";
-import { appendEvent } from "@podible/lifecycle/engine-journal";
+import { appendEvent, clearTarget } from "@podible/lifecycle/engine-commit";
 import { awaitingEffect, transferObservation, lastDecision } from "@podible/lifecycle/engine-decision";
 import { torrentLocation } from "@podible/lifecycle/registration";
 import type { Action, Event, LayoutObservation } from "@podible/engine/values/engine";
@@ -171,8 +171,7 @@ async function observationSession(db:Database,scan:Pick<Scan,"active"|"transacti
   if (wake) {
     const observed=await inspect();
     const prior=previous!.state.receipts.at(-1)?.result;
-    // Checking can take hours. Repeated identical samples carry no new
-    // information and need no extra journal entries.
+    // Checking can take hours. Keep the pending wake across identical samples.
     if (prior && recoveryDigest(observed)===recoveryDigest(prior)) return;
     scan.transaction(()=>append({kind:"due",wake,signal:"transfer"}));
   } else if (!same || (previous?.last && !awaitingEffect(previous.last))) {
@@ -188,7 +187,10 @@ async function observationSession(db:Database,scan:Pick<Scan,"active"|"transacti
     },
     check:current,append,project(){},
     observe:async (action:Action)=>({result:await perform(action)}),
-    finish:()=>({to:"done" as const}),
+    finish() {
+      scan.transaction(()=>clearTarget(db,target,previous!.turn));
+      return {to:"done" as const};
+    },
   };
 }
 

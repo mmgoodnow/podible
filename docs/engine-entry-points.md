@@ -86,7 +86,9 @@ The inventory groups writes by source module. `packages/lifecycle` is the defaul
 
 | Kind | Current modules | Destination and obligation |
 |---|---|---|
-| Writer | `engine-journal` | Record one event ID per input, including decisions with no acquisition. The shared decision gateway commits each decision with its authorized changes and reservations. |
+| Writer | `engine-commit` | Commit an engine decision, its authorized changes and reservations together. Store the pending input, current recovery state and compact delivery receipts. |
+| Writer | `engine-work` | Keep the latest acquisition facts, outstanding action, active wakes and registration evidence. |
+| Writer | `engine-readings` | Cache deterministic readings by their evidence and reader version. |
 | Writer | `demand` `test-demands` | Apply actor, source, item and generation changes, preserving test isolation. |
 | Writer | `attempts` `coordination` | Store attempts, owners, selections and handoffs. Remove autonomous arbitration. |
 | Writer | `contributions` `releases` `rankings` | Save evidence and reproducible comparisons, including alternatives. |
@@ -97,7 +99,18 @@ The inventory groups writes by source module. `packages/lifecycle` is the defaul
 | Writer | `evictions` `recoveries` `retirement` | Record the guarded device and repair decisions, including unknown effects. |
 | Writer | `store` | Retain the shared event history. |
 | Writer | `src/db/lifecycle/demand` `src/db/lifecycle/video-versions` `src/db/lifecycle/installation` | Only catalog identity links or installation markers. No second episode owner. |
-| Writer | `src/db/operation-upgrade` | Startup upgrades revisions 61 and 62 to 63 under one write lock and validates references before committing. |
+| Writer | `src/db/operation-upgrade` | Startup upgrades revisions 61 through 67 to 68 under one write lock. It preserves unfinished work, drops the old engine journal and checks references before committing. |
 | Writer | `src/db/operations` | One operation stores the input, receipt number, lease, checkpoint and retry state. |
 
 Use the writer checks alongside the stopped-step experiments. A single SQL writer can still have multiple callers making independent decisions.
+
+
+## Diagnostics
+
+Activity, selection and rejection summaries, and metrics use the existing lifecycle records.
+Engine execution needs no diagnostic history. For a local investigation, call `captureEngineTrace(db)`
+on a single connection. It keeps the most recent 128 observations in memory by default.
+Use `clear()` to erase them and `stop()` to detach the recorder. Disposing it does both.
+Observations may include attempted changes from a transaction that later rolled back.
+They can contain private tracker URLs and torrent metadata. Keep them local.
+Only isolated replay fixtures persist a trace across worker processes.

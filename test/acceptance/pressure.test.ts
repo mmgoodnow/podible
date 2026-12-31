@@ -81,7 +81,7 @@ test("repeated requests through the app restore a staged movie or acquire one mi
     if (boundary === "file-staged") {
       expect(services.stats.searches).toBe(0);
       expect(f.db.query(`SELECT event ->> '$.restored[0].version', decision ->> '$.changes[#-1].acquisition.phase'
-        FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0`).values("movie:" + writer))
+        FROM engine_trace WHERE acquisition_id=? AND turn=0`).values("movie:" + writer))
         .toEqual([["movie:" + movie.versionId, "satisfied"]]);
     }
     expect(await Bun.file(movie.seed).exists()).toBe(true);

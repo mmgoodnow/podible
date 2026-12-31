@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
-import { sql, typedAll, typedGet } from "@podible/database";
+import { sql, typedAll } from "@podible/database";
 import { formatJobs } from "@podible/application/formats";
 import { reuseId } from "@podible/application/reuse-command";
-import { appendEvent } from "@podible/lifecycle/engine-journal";
+import { appendEvent, clearTarget, descriptor } from "@podible/lifecycle/engine-commit";
 import { emptySlice, lastDecision } from "@podible/lifecycle/engine-decision";
 import type { Decision, Event } from "@podible/engine/values/engine";
 import { immediateTransaction } from "../../db-transaction";
@@ -35,6 +35,16 @@ export function enqueueReuse<C extends SeedReceipt>(db:Database, receipt:C):C {
 
 type Pending = Pick<OptimisticRegistration,"ref"|"location"|"planId"|"plan">;
 type Source = {id:string;item:string;version:string;path:string;size:number};
+
+// Keep the descriptor through every retry, including a crash after recording
+// the outcome. Release it in the transaction that completes the operation.
+export function finishReuse(db:Database, operationId:string) {
+  const target=reuseId(operationId);
+  const current=lastDecision(db,target);
+  if (!current?.last || !crossSeed(db).seedReceipt(operationId)?.outcome)
+    throw Error("Incomplete seed decision");
+  clearTarget(db,target,current.turn);
+}
 
 export function reuseStore(db:Database, operationId:string, check:()=>void, lookup:(db:Database, command:CrossSeedCommand)=>ReleaseOffer) {
   const target=reuseId(operationId);
@@ -98,8 +108,7 @@ export function reuseStore(db:Database, operationId:string, check:()=>void, look
         return listing.inboxId ? currentFeedOffer(db,sourceFormat,listing.inboxId,listing) : listing;
       }
     },
-    descriptor:()=>typedGet(db,sql<{metainfo:Uint8Array}>`SELECT metainfo FROM lifecycle_engine_events
-      WHERE source_job_id IS NULL AND acquisition_id IS NULL AND target=${target} AND metainfo IS NOT NULL ORDER BY id DESC LIMIT 1`)?.metainfo,
+    descriptor:()=>descriptor(db,target),
     blocked:(identity?:string)=>health.isOfferBlocked({key:receipt.offerKey!,infoHash:identity ?? null}),
     blockedFile:(file:string)=>health.isLibraryFileBlocked(file),
     reserve(input:Pending) {

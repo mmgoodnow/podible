@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { fixture } from "../fixtures/pressure";
 import { assertAssemblyReplay } from "../architecture/lifecycle-assembly-replay";
@@ -22,12 +23,12 @@ async function setup(keys:string[]) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),"tv-admission-"));
   const appPath = path.join(root,"app.sqlite");
   let db = openDatabase(appPath);
-  let repo = testStores(db);
+  let repo = testStores(traceFixture(db));
   const user = repo.identity.upsertUser({ provider:"local", providerUserId:"owner", username:"viewer" });
   const request = repo.tv.request(user.id,catalog(),defaultVideoQualityPolicy,keys);
   return {
     request, get repo() { return repo; }, get db() { return db; },
-    reopen() { db.close(); db = openDatabase(appPath); repo = testStores(db); },
+    reopen() { db.close(); db = openDatabase(appPath); repo = testStores(traceFixture(db)); },
     async close() { db.close(); await fs.rm(root,{recursive:true,force:true}); },
   };
 }
@@ -243,7 +244,7 @@ test("exhausted stalled packs hand off once to smaller missing-only searches", a
   await app.present([first,stalled,...backups]);
   // The retry search advanced the worker clock before the pack
   // started. Measure the hard limit from the actual add receipt.
-  const [receipt]=app.sql("SELECT event->>'$.receipt.at' FROM lifecycle_engine_events WHERE event->>'$.receipt.intent' LIKE '%:add' ORDER BY rowid DESC LIMIT 1");
+  const [receipt]=app.sql("SELECT event->>'$.receipt.at' FROM engine_trace WHERE event->>'$.receipt.intent' LIKE '%:add' ORDER BY rowid DESC LIMIT 1");
   const later=Date.parse(String(receipt![0]))+DOWNLOAD_LIMIT_MS+1;
   await worker(f.root,"finish",later);
   const handoff = attempts();
@@ -284,7 +285,7 @@ test("an RSS miss with a partial local pack cannot authorize a title search", as
   await app.run();
   const prior = app.active();
   expect(prior).toHaveLength(2);
-  const remaining = app.sql("SELECT facts->'$.catalog.items' FROM lifecycle_engine_events WHERE turn=0 AND acquisition_id IS NOT NULL ORDER BY id DESC LIMIT 1");
+  const remaining = app.sql("SELECT facts->'$.catalog.items' FROM engine_trace WHERE turn=0 AND acquisition_id IS NOT NULL ORDER BY id DESC LIMIT 1");
   expect(JSON.parse(String(remaining[0]![0])).map((item:{subject:string})=>item.subject)).toEqual(["tvdb:7003"]);
   const searches = app.count("search");
   await presentFeed(f.root,"tv",[episode("S02E01")]);

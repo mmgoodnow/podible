@@ -56,7 +56,7 @@ async function mixed(interrupt:boolean) {
       retry();
       const {path}=f.db.query<{path:string},[string]>(`SELECT
           json_extract(event->>'$.receipt.result.value.result.proof','$.outputs[0].path') path
-        FROM lifecycle_engine_events WHERE acquisition_id=? AND decision IS NULL`).get(ordered.acquisitionId)!;
+        FROM lifecycle_engine_pending WHERE acquisition_id=?`).get(ordered.acquisitionId)!;
       expect(path.startsWith(f.root+"/")).toBe(true);
       const dir=dirname(path);
       renameSync(dir,dir+".missing");

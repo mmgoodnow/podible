@@ -2,7 +2,7 @@ import { canRefreshDemand, sameGrant } from "@podible/engine/demand";
 import type { Admission, Decision, Defect, Demand, Event, ImportGrant, Input, Policy, Resource, Slice, Version } from "@podible/engine/values/engine";
 import type { Catalog, Field, Listing, Some } from "@podible/engine/values/evidence";
 import { awaitingEffect, awaitingPublication, awaitingStart } from "@podible/lifecycle/engine-decision";
-import type { EngineRow } from "@podible/lifecycle/engine-journal";
+import type { EngineRow } from "@podible/lifecycle/engine-commit";
 import type { ReleaseOffer } from "@podible/application/release-offer";
 import type { File, Inspection, SequenceExtent } from "@podible/engine/values/engine";
 import type { Registration } from "@podible/engine/values/family";
@@ -69,19 +69,6 @@ export function receive(id:string,row:EngineRow,prior?:Session):Session {
   const event:Event = JSON.parse(row.event);
   const result = event.kind === "receipt" ? event.receipt.result : undefined;
   const facts = turn > 0 && row.facts ? JSON.parse(row.facts) : undefined;
-  if (facts?.lostLocal!==undefined) {
-    if (result?.kind!=="publication" || !Array.isArray(facts.lostLocal) || !facts.lostLocal.length ||
-        !facts.lostLocal.every((revision:unknown)=>state.local?.some(l=>l.revision===revision) &&
-          state.versions.some(v=>v.status==="private" && v.reusedFrom?.revision===revision)))
-      throw Error("Invalid local publication observation");
-    state={...state,local:state.local?.filter(l=>!facts.lostLocal.includes(l.revision))};
-  }
-  if (facts?.audience) {
-    if (!state.importGrant || result?.kind!=="publication" ||
-        !Array.isArray(facts.audience) || facts.audience.some((d:Demand)=>d.state!=="wanted" || d.item!==state.importGrant!.item))
-      throw Error("Invalid publication audience");
-    state={...state,demands:facts.audience};
-  }
   if (facts?.demands) {
     if (last && awaitingPublication(last) ? result?.kind!=="publication" :
         last && awaitingStart(last) ? result?.kind!=="transfer" : event.kind !== "batch" && event.kind !== "due")

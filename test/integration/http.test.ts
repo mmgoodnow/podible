@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { claimOperation } from "../fixtures/operation-row";
 import { storedEditionScore } from "../fixtures/book-publication";
 import type { BookFormat } from "@podible/application/formats";
@@ -115,7 +116,7 @@ describe("podible http", () => {
     const file = path.join(isolatedDataDir, "manual.sqlite");
     let db = new Database(file);
     initializeApplication(db);
-    let repo = testStores(db);
+    let repo = testStores(traceFixture(db));
     const audio = silentMp3();
     const torrent = bookTorrentMetainfo("Piranesi.mp3", audio);
     const hash = infoHashFromTorrentBytes(torrent);
@@ -153,7 +154,7 @@ describe("podible http", () => {
       db.close();
       db = new Database(file);
       initializeApplication(db);
-      repo = testStores(db);
+      repo = testStores(traceFixture(db));
       handler = createPodibleFetchHandler(repo.db, Date.now(), null, { bookTorrentClient });
       const again = await rpc(handler, "snatch.create", params, 2, { cookie });
       expect(again.error).toBeUndefined();
@@ -167,7 +168,7 @@ describe("podible http", () => {
         if (!await tick()) break;
       }
       expect(torznab.searches).toEqual([]);
-      const history = repo.db.query("SELECT event,decision,facts FROM lifecycle_engine_events WHERE acquisition_id=?")
+      const history = repo.db.query("SELECT event,decision,facts FROM engine_trace WHERE acquisition_id=?")
         .values(result.result.acquisitionId);
       expect(history.length).toBeGreaterThan(0);
       expect(JSON.stringify(history)).not.toContain(torznab.baseUrl);

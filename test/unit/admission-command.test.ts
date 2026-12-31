@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { operationRow } from "../fixtures/operation-row";
 import { expect, test } from "bun:test";
 import { AttemptStore } from "@podible/lifecycle/store";
@@ -10,7 +11,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 test("ordinary book requests fill missing formats and explicit attempts can revisit a published edition", async () => {
   using db = openDatabase(":memory:");
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const viewer = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
   const book = repo.catalog.createBook({title:"One",author:"Test",addedByUserId:viewer.id});
   const edition = repo.assets.addManifestation({bookId:book.id,kind:"audio"});
@@ -42,7 +43,7 @@ test("ordinary book requests fill missing formats and explicit attempts can revi
 
 test("lost acknowledgement replays the entire split and rejects a changed command", () => {
   using db = openDatabase(":memory:");
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const book = repo.catalog.createBook({title:"One",author:"Test"});
   const command = {kind:"book",bookId:book.id,formats:["audio","ebook"],commandId:"request:1"} as const;
   const receipt = repo.jobs.admit(command);
@@ -55,29 +56,29 @@ test("lost acknowledgement replays the entire split and rejects a changed comman
       new AttemptStore(db).finish(acquisition.id,new Date().toISOString(),"cancelled");
     });
   }
-  const restarted = testStores(db);
+  const restarted = testStores(traceFixture(db));
   expect(restarted.jobs.admit(command)).toEqual(receipt);
   expect(() => restarted.jobs.admit({...command,formats:["audio"]})).toThrow("Admission identity conflict");
   expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('jobs','job_commands')").all()).toEqual([]);
-  expect(db.query("SELECT decision->>'$.changes[0].kind' FROM lifecycle_engine_events WHERE event->>'$.kind'='reserve-items'").values()).toEqual([["admit"]]);
+  expect(db.query("SELECT decision->>'$.changes[0].kind' FROM engine_trace WHERE event->>'$.kind'='reserve-items'").values()).toEqual([["admit"]]);
   expect(db.query("SELECT status FROM operations").values()).toEqual([["cancelled"],["cancelled"]]);
   expect(restarted.jobs.admit({...command,commandId:"request:2"}).all.every(a=>!a.shared)).toBe(true);
 });
 
 test("a failed receipt rolls back reservations, scheduler records and request membership", () => {
   using db = openDatabase(":memory:");
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   db.exec(`CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON lifecycle_events
     WHEN NEW.event LIKE 'admission:%' BEGIN SELECT RAISE(ABORT,'receipt failed'); END`);
   const work = {workId:"work",items:[{id:"track",format:"track",policyKey:"default"}]};
   expect(()=>repo.itemJobs.request(42,"test",work)).toThrow("receipt failed");
-  for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_events","lifecycle_engine_events","operations"])
+  for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_events","engine_trace","operations"])
     expect(db.query("SELECT count(*) FROM "+table).values()).toEqual([[0]]);
 });
 
 test("raw item and selected reuse jobs cannot replace admission, even with a plausible job key", async () => {
   using db = openDatabase(":memory:");
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const id = crypto.randomUUID();
   const workId = "album:1";
   for (const action of ["initial","upgrade","reuse"]) {

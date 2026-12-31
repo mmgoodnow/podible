@@ -102,7 +102,7 @@ export async function commitAtomically() {
   expect(app.count("accepted")).toBe(1);
   empty("lifecycle_versions","lifecycle_publications","lifecycle_version_files");
   const receipts = () => rows(`SELECT c.value->>'$.item',c.value->>'$.version'
-    FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c WHERE c.value->>'$.kind'='activate'`);
+    FROM engine_trace e, json_each(e.decision,'$.changes') c WHERE c.value->>'$.kind'='activate'`);
   expect(receipts()).toEqual([]);
   expect(f.repo.operations.get(run)?.status).not.toBe("done");
   expect(rows("SELECT id,finished_at FROM lifecycle_acquisitions")).toEqual([[acquisition, null]]);

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedGet, typedIterate } from "@podible/database";
-import type { EngineRow } from "@podible/lifecycle/engine-journal";
+import type { EngineRow } from "@podible/lifecycle/engine-commit";
 import { currentWork } from "@podible/lifecycle/engine-decision";
 import { checkpointSchema, engineWorkSchema, rememberEvidence, restoreWork, writeCheckpoint } from "@podible/lifecycle/engine-work";
 import { restore } from "../../runtime/lifecycle-replay";

@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { claimOperation } from "../fixtures/operation-row";
 import { operationRow } from "../fixtures/operation-row";
 import { Database } from "bun:sqlite";
@@ -28,7 +29,7 @@ export function methods(...names: string[]) {
 export function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-grants-")));
   const db = openDatabase(join(root, "app.sqlite"));
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const settings = repo.settings.ensureSettings();
   settings.libraryRoot = join(root, "books");
   settings.agents.apiKey = secret;

@@ -367,7 +367,7 @@ export function restoredSelections(db: Database, acquisition: string, ids: strin
       AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
       AND NOT EXISTS (SELECT 1 FROM lifecycle_engine_work w
         LEFT JOIN lifecycle_engine_checkpoints c USING(acquisition_id)
-        LEFT JOIN lifecycle_engine_events e ON w.decided=0 AND e.acquisition_id=w.acquisition_id AND e.turn=0
+        LEFT JOIN lifecycle_engine_pending e ON w.decided=0 AND e.acquisition_id=w.acquisition_id AND e.turn=0
         WHERE w.acquisition_id=a.id AND (w.turn<>0 OR CASE WHEN w.decided
           THEN json_type(c.input,'$.event.restored') ELSE json_type(e.event,'$.restored') END IS NOT 'array'))
     ORDER BY p.item_id`);

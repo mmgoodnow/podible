@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { apply, emptySlice } from "@podible/engine/step";
 import type { Action, Decision, Event, Input, Wake } from "@podible/engine/values/engine";
-import { currentWork } from "@podible/lifecycle/engine-decision";
-import { appendEvent, commitEvent, forgetJournals } from "@podible/lifecycle/engine-journal";
+import { currentWork, decide, lastDecision } from "@podible/lifecycle/engine-decision";
+import { appendEvent, clearTarget, commitEvent, descriptor, forgetExecution } from "@podible/lifecycle/engine-commit";
 import { openDatabase } from "../../src/db";
 
 const at="2026-04-15T10:00:00.000Z";
@@ -29,7 +29,7 @@ function fixture() {
   }
   const work=():unknown[][]=>db.query("SELECT turn,decided,action_kind,pending_write,transfer_id FROM lifecycle_engine_work").values();
   const wakes=()=>db.query("SELECT subject,at FROM lifecycle_engine_wakes ORDER BY id").values();
-  const forget=db.transaction(()=>forgetJournals(db,[owner]));
+  const forget=db.transaction(()=>forgetExecution(db,[owner]));
   return {db,append,commit,work,wakes,forget,[Symbol.dispose]:()=>db.close()};
 }
 
@@ -40,30 +40,27 @@ test("current work tracks the whole applied wake set and rolls back with a faile
   expect(()=>f.commit(input,undefined,[first],[],()=>{throw Error("interrupted");})).toThrow("interrupted");
   expect(f.work()).toEqual([[0,0,null,0,null]]);
   expect(f.wakes()).toEqual([]);
-  expect(f.db.query("SELECT decision FROM lifecycle_engine_events").get()).toEqual({decision:null});
+  expect(f.db.query("SELECT event_id FROM lifecycle_engine_pending").get()).toEqual({event_id:input.id});
+  expect(()=>f.commit({...input,at:"different"})).toThrow("Stale engine decision");
   f.commit(input,undefined,[first,second]);
+  expect(()=>f.commit(input)).toThrow("Stale engine decision");
+  expect(f.db.query("SELECT turn FROM lifecycle_engine_pending").all()).toEqual([]);
   expect(f.wakes()).toEqual([[first.subject,at],[second.subject,at]]);
   expect(()=>f.append(2)).toThrow("Out of order");
   const next=f.append(1,{kind:"due",wake:first});
   expect(f.wakes()).toEqual([]);
   expect(()=>f.forget()).toThrow("Unresolved acquisition");
+  expect(()=>f.db.exec("DELETE FROM lifecycle_engine_work")).toThrow("Unresolved acquisition");
   f.commit(next,{kind:"observe-transfer",transfer:first.subject},[],[{kind:"cancel-wake",id:first.id}]);
   expect(f.work()).toEqual([[1,1,"observe-transfer",0,first.subject]]);
   expect(f.wakes()).toEqual([[second.subject,at]]);
   const replaced={...second,at:"2026-04-15T10:05:00.000Z"};
   f.commit(f.append(2),undefined,[replaced]);
   expect(f.wakes()).toEqual([[second.subject,replaced.at]]);
-  for (const damage of ["DELETE FROM lifecycle_engine_work","UPDATE lifecycle_engine_work SET turn=1",
-    "UPDATE lifecycle_engine_work SET turn=3"]) {
-    expect(()=>f.db.transaction(()=>{
-      f.db.exec(damage);
-      f.forget();
-    })()).toThrow("Unresolved acquisition");
-  }
   f.forget();
   expect(f.wakes()).toEqual([]);
   expect(f.work()).toEqual([]);
-  expect(f.db.query("SELECT turn FROM lifecycle_engine_events").all()).toEqual([]);
+  expect(f.db.query("SELECT turn FROM lifecycle_engine_pending").all()).toEqual([]);
 });
 
 test("only an exact ready receipt lifts the publication fence before a decision",()=>{
@@ -86,4 +83,32 @@ test("only an exact ready receipt lifts the publication fence before a decision"
       })()).toThrow("Unresolved acquisition");
     }
   }
+});
+
+test("only the current target input authorizes a commit and only its settled turn can be cleared",()=>{
+  using db=openDatabase(":memory:");
+  const target="reuse:operation";
+  const state=emptySlice([{scope:"owners",id:target,revision:"1"}]);
+  const input:Input={id:"first",at,event:setup};
+  const bytes=new Uint8Array([1,2,3]);
+  db.transaction(()=>appendEvent(db,input,{target,state,metainfo:bytes}))();
+  const process=db.transaction((i:Input,s=state)=>decide(db,s,i,undefined,{pending:true}));
+  const first=lastDecision(db,target)!;
+  expect(first.last).toBeUndefined();
+  expect(()=>db.transaction(()=>clearTarget(db,target,first.turn))()).toThrow("Stale engine target");
+  expect(()=>process(input,{...state,guards})).toThrow("Stale engine decision");
+  process(input);
+  const updated=lastDecision(db,target)!;
+  expect(updated.last).toBeDefined();
+  const next={...input,id:"second"};
+  db.transaction(()=>appendEvent(db,next,{target,state:updated.state}))();
+  expect(()=>process(input)).toThrow("Stale engine decision");
+  process(next,updated.state);
+  const current=lastDecision(db,target)!;
+  expect(current.turn).toBeGreaterThan(first.turn);
+  expect(()=>db.transaction(()=>clearTarget(db,target,first.turn))()).toThrow("Stale engine target");
+  expect([...descriptor(db,target)!]).toEqual([...bytes]);
+  db.transaction(()=>clearTarget(db,target,current.turn))();
+  expect(lastDecision(db,target)).toBeUndefined();
+  expect(descriptor(db,target)).toBeUndefined();
 });

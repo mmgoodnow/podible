@@ -1,5 +1,5 @@
 import { runEffect } from "@podible/lifecycle/engine-decision";
-import type { Commit } from "@podible/lifecycle/engine-journal";
+import type { Commit } from "@podible/lifecycle/engine-commit";
 import type { Action, Decision, Event, Facts, Input, Receipt, Wake } from "@podible/engine/values/engine";
 import type { Transition } from "@podible/operations/store";
 import type { ExecutionTurn } from "../turn";

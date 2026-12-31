@@ -51,7 +51,7 @@ async function exercise() {
   assert.equal(offline.mock.calls.length, 0);
   const published = f.db.query<{ id: string; item: string; turns: number }, []>(`
     SELECT p.publisher_id AS id,p.item_id AS item,count(e.id) AS turns FROM lifecycle_publications p
-      JOIN lifecycle_engine_events e ON e.acquisition_id=p.publisher_id AND e.decision IS NOT NULL
+      JOIN engine_trace e ON e.acquisition_id=p.publisher_id AND e.decision IS NOT NULL
       JOIN operations o ON o.id='acquisition:'||p.publisher_id AND o.status='done'
       WHERE p.status='active' GROUP BY p.publisher_id,p.item_id`).all();
   return probes.map(([id, family, count, items]) => {

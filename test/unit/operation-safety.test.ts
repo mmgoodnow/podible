@@ -212,5 +212,5 @@ test("a late disk probe cannot park or launch an acquisition after its deadline"
   expect(fenced).toBe(true);
   expect(repo.operations.get(id)).toMatchObject({ status: "failed", failure: "operation-stalled", failures: 5, lease: null });
   expect(ctx.activeLocks.size).toBe(0);
-  expect(db.query("SELECT 1 FROM lifecycle_engine_events WHERE acquisition_id=?").all(acquisition.id)).toEqual([]);
+  expect(db.query("SELECT 1 FROM lifecycle_engine_work WHERE acquisition_id=?").all(acquisition.id)).toEqual([]);
 });

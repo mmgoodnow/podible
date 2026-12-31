@@ -329,7 +329,7 @@ test("file collection journals only the detached sweep and rechecks a late seed 
     event ->> '$.release' IS NULL, event ->> '$.graph.complete', decision ->> '$.changes[0].kind',
     decision ->> '$.changes[0].resources[0].id',
     (event ->> '$.graph.revision')=(decision ->> '$.changes[0].revision')
-    FROM lifecycle_engine_events WHERE event ->> '$.kind'='collect'`).values();
+    FROM engine_trace WHERE event ->> '$.kind'='collect'`).values();
   expect((await previewRetention(forInspectRetentionCandidate(f.repo), f.adapters)).candidates[0]?.eligible).toBe(true);
   expect(decisions()).toEqual([]);
   const queued = await queueMovieEviction(forQueueMovieEviction(f.repo), {
@@ -394,7 +394,7 @@ test("ownership overflow rolls back detachment, scheduling and the sweep journal
   expect(operations()).toEqual(before);
   expect(f.repo.retention.journal.selection(item)?.version).toBe("movie:"+movie.versionId);
   expect(f.db.query("SELECT id FROM lifecycle_evictions").values()).toEqual([]);
-  expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE event ->> '$.kind'='collect'").values()).toEqual([]);
+  expect(f.db.query("SELECT id FROM engine_trace WHERE event ->> '$.kind'='collect'").values()).toEqual([]);
   expect((await fs.stat(movie.canonical)).size).toBe(5000);
 });
 

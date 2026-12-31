@@ -1,3 +1,4 @@
+import { arrival as readArrival } from "../../src/runtime/persistence/engine-intake";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { readFile, readlink, realpath, unlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -38,7 +39,7 @@ test("A movie survives a lost add reply and reaches playback with acquisition jo
       WHEN NEW.kind IN ('acquire','movie_acquire','tv_acquire','item_lifecycle')
       BEGIN SELECT RAISE(ABORT, 'This movie must be acquired without a job'); END;
     CREATE TRIGGER require_admission BEFORE INSERT ON lifecycle_acquisitions
-      WHEN NOT EXISTS (SELECT 1 FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+      WHEN NOT EXISTS (SELECT 1 FROM engine_trace e, json_each(e.decision,'$.changes') c
         WHERE e.event->>'$.kind'='reserve-items' AND c.value->>'$.kind'='admit')
       BEGIN SELECT RAISE(ABORT, 'No committed admission for this acquisition'); END;
   `);
@@ -59,7 +60,7 @@ test("A movie survives a lost add reply and reaches playback with acquisition jo
   expect(app.sql("SELECT acquisition_id,item_id FROM lifecycle_acquisition_items WHERE reserved=1"))
     .toEqual([[id, expect.stringMatching(/^movie:/)]]);
   const history = () => app.sql(`SELECT acquisition_id,turn,event_id,decision->>'$.effects[0].action.kind'
-    FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL ORDER BY turn`);
+    FROM engine_trace WHERE acquisition_id IS NOT NULL ORDER BY turn`);
   expect(await available()).toBe(false);
   expect(await worker(root, "crash", opened)).toBe("SIGKILL");
   const accepted = external("accepted");
@@ -128,7 +129,7 @@ test("one RSS page records every arrival and acts promptly before a job exists",
   const bookings = () => app.sql("SELECT id,reason,status FROM lifecycle_acquisitions ORDER BY id");
   const active = () => app.sql("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id");
   const history = () => db.query<Row, []>(`SELECT id,acquisition_id,event_id,state,event,decision
-    FROM lifecycle_engine_events ORDER BY id`).all().map(row => ({
+    FROM engine_trace ORDER BY id`).all().map(row => ({
       ...row, state: row.state ? JSON.parse(row.state) as Facts : null,
       event: JSON.parse(row.event) as Event, decision: JSON.parse(row.decision) as Decision,
     }));
@@ -178,16 +179,17 @@ test("one RSS page records every arrival and acts promptly before a job exists",
       expect(bookings()).toEqual(before);
       // Intake has already committed. It survives rollback of the first
       // decision and a restart must use the same input identity.
-      const pages = db.query<Pick<Row, "event_id" | "acquisition_id" | "event"> & { decision: string | null }, []>(
-        "SELECT event_id,acquisition_id,event,decision FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived'"
-      ).all();
+      const pages = db.query<{ids:string;owner:string|null},[]>(`
+        SELECT input_json->'$.releaseIds' AS ids, input_json->>'$.acquisitionId' AS owner
+        FROM operations WHERE kind IN ('movie_feed_match','tv_feed_match','book_feed_match')`).all();
       expect(pages, "Every inbox row must reach the reducer").toHaveLength(1);
       const waiting = pages[0]!;
-      arrivalId = waiting.event_id;
-      expect(waiting.acquisition_id, "An arrival has no acquisition job").toBeNull();
-      expect(waiting.decision, "Intake cannot authorize an effect before step").toBeNull();
-      expect(JSON.parse(waiting.event).page.listings.map((l: { id: string }) => l.id),
-        "Every inbox row must reach the reducer").toEqual(listingKeys);
+      expect(waiting.owner, "An arrival has no acquisition job").toBeNull();
+      const {input}=readArrival(db,JSON.parse(waiting.ids));
+      arrivalId=input.id;
+      expect(db.query("SELECT 1 FROM lifecycle_engine_receipts WHERE event_id=?").get(arrivalId),
+        "Intake cannot authorize an effect before step").toBeNull();
+      expect(input.event.page.listings.map(l=>l.id),"Every inbox row must reach the reducer").toEqual(listingKeys);
       const paused = await stoppedCopy(db, root, "stopped-page", Date.now());
       expect(paused.map(c => c.kind), "Intake cannot authorize an effect before step").toEqual(["library-step"]);
       const probe = JSON.parse(paused[0]!.subject);
@@ -370,7 +372,7 @@ test("Only a distinct movie title permits an add when the other film's year is "
   const readings = app.sql(`SELECT event->>'$.receipt.result.value.key.input.work',
     json_array_length(event,'$.receipt.result.value.results[0].prospects'),
     event->>'$.receipt.result.value.results[0].unresolved[0].reason'
-    FROM lifecycle_engine_events WHERE acquisition_id IS NULL AND event->>'$.receipt.result.kind'='listings-read'
+    FROM engine_trace WHERE acquisition_id IS NULL AND event->>'$.receipt.result.kind'='listings-read'
     ORDER BY 1`);
   expect(readings).toEqual([first, second].map(m => ["movie:" + m.movieId, 0, "missing-evidence"]));
   expect(app.sql("SELECT id FROM lifecycle_acquisitions")).toEqual([]);

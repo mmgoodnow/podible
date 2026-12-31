@@ -86,7 +86,7 @@ test("TV progress retains every outstanding episode poll while a sibling is bein
   f.db.run("UPDATE operations SET state_json=json_set(state_json,'$.turn',-1) WHERE id=?",[id]);
   expect(f.repo.operations.signalTransfers("torrent:"+hashes[1])).toBe(0);
   f.db.run("UPDATE operations SET state_json=? WHERE id=?",[cursor,id]);
-  expect(f.db.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",["tv:"+owner]).changes)
+  expect(f.db.run("UPDATE engine_trace SET decision='{}' WHERE acquisition_id=?",["tv:"+owner]).changes)
     .toBeGreaterThan(0);
   expect(samples()).toEqual(hashes);
   expect(f.repo.operations.signalTransfers("torrent:"+hashes[1])).toBe(1);
@@ -164,13 +164,12 @@ test("pending shared publication keeps its exact grant across restart and upgrad
   const path=join(f.root,"pending.sqlite");
   previousDatabase(f.db,path).close();
   using upgraded=openDatabase(path);
-  const stages=history(upgraded,publisher).flatMap(row=>row.decision ?
+  const stages=history(f.db,publisher).flatMap(row=>row.decision ?
     (JSON.parse(row.decision) as Decision).changes : []);
   const stage=stages.find(c=>c.kind==="stage-version" && c.version.id===version);
   if (stage?.kind!=="stage-version" || !stage.version.reusedFrom) throw Error("Missing shared stage");
   // A completed decision can disappear without losing private publication authority.
-  expect(upgraded.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",[publisher]).changes)
-    .toBeGreaterThan(0);
+  expect(upgraded.query("SELECT name FROM sqlite_schema WHERE name IN ('lifecycle_engine_events','engine_trace')").all()).toEqual([]);
   expect(typedAll(upgraded,stagedShares(publisher))).toEqual(pending);
   upgraded.transaction(()=>{
     const retire={kind:"retire",version} as const;
@@ -300,7 +299,7 @@ test("a TV handoff revalidates earlier episodes when the last destination verifi
   const path=join(f.root,"retired.sqlite");
   previousDatabase(db,path).close();
   using upgraded=openDatabase(path);
-  upgraded.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",[owner]);
+  expect(upgraded.query("SELECT name FROM sqlite_schema WHERE name IN ('lifecycle_engine_events','engine_trace')").all()).toEqual([]);
   expect(typedAll(upgraded,stagedShares(owner,true))).toEqual(retired);
   expect(typedAll(upgraded,stagedShares(owner))).toEqual([]);
   // Without the direct fact the same handoff is unsafe, even with its entire journal.

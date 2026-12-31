@@ -1,3 +1,4 @@
+import { traceFixture } from "./engine-history";
 import { operationRow } from "./operation-row";
 import { setSystemTime } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -34,7 +35,7 @@ function sample(index: number) {
 export async function fixture(options: { badImport?: string; copies?: string[]; filenames?:Record<string,string>; onlyCopies?:boolean; mirrors?:Record<string,string> } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "book-audio-editions-")));
   const db = openDatabase(path.join(root, "domain.sqlite"));
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const settings = repo.settings.ensureSettings();
   settings.libraryRoot = path.join(root, "library");
   await mkdir(settings.libraryRoot);

@@ -104,7 +104,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         expect(op).toMatchObject({stage:"run",status:"running"});
         expect(op.state_json ?? "").not.toContain("https:");
         const intent = db.query<{action:string}, [string]>(
-          "SELECT decision -> '$.effects[0].action' AS action FROM lifecycle_engine_events WHERE acquisition_id=? ORDER BY id DESC LIMIT 1",
+          "SELECT decision -> '$.effects[0].action' AS action FROM engine_trace WHERE acquisition_id=? ORDER BY id DESC LIMIT 1",
         ).get(acquisitionId)!;
         expect(JSON.parse(intent.action)).toMatchObject({kind:"add",release:"season"});
         expect(intent.action).not.toContain("https:");
@@ -122,7 +122,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         expect(op).toMatchObject({ stage: "run", status: "waiting", lease: null });
         expect(JSON.parse(op.state_json!)).toMatchObject({ wake: "transfer-poll" });
         const receipt = db.query<{state:string}, [string]>(
-          "SELECT event ->> '$.receipt.result.value.state' AS state FROM lifecycle_engine_events WHERE acquisition_id=? ORDER BY id DESC LIMIT 1",
+          "SELECT event ->> '$.receipt.result.value.state' AS state FROM engine_trace WHERE acquisition_id=? ORDER BY id DESC LIMIT 1",
         ).get(acquisitionId)!;
         expect(receipt.state).toBe("receiving");
         expect(Number(before.find(call => call.startsWith("received:"))?.split(":")[1])).toBeGreaterThan(0);

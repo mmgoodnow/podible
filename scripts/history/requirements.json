@@ -1061,6 +1061,7 @@
     "remaining": "",
     "checks": [
       "integration/retention-execution.test.ts#a file sweep protects a late alias after the original selection is detached",
+      "unit/mark-and-sweep.test.ts#tracing is bounded, optional and unable to rewrite or veto collection",
       "unit/mark-and-sweep.test.ts#only committed collection reservations write replayable evidence through the decision gateway",
       "integration/pressure-allocation.test.ts#a new link during allocation proof blocks removal before reservation",
       "integration/pressure-allocation.test.ts#a new link after preview blocks removal before reservation",
@@ -1149,6 +1150,7 @@
       "integration/acquisition-checkpoint.test.ts#upgrading current work preserves the verified half of a book and fails closed on missing checkpoint facts",
       "integration/acquisition-checkpoint.test.ts#an interrupted checkpoint rolls back the decision and resumes the one pending input",
       "integration/work-upgrade.test.ts#an undecided add receipt still protects its writer after an interrupted upgrade",
+      "unit/engine-work.test.ts#only the current target input authorizes a commit and only its settled turn can be cleared",
       "unit/engine-work.test.ts#current work tracks the whole applied wake set and rolls back with a failed projection",
       "integration/operation-scheduling.test.ts#worker startup rejects an unconverted selected-copy dispatch before executing any work",
       "integration/selection-upgrade.test.ts#the worker upgrade from revision 61 preserves saved alternatives and their source order",

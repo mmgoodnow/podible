@@ -18,7 +18,7 @@ import { join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import type { JourneyServices } from "../fixtures/journeys";
 import { itemsRouter } from "../../src/rpc/items-router";
-import * as engineJournal from "@podible/lifecycle/engine-journal";
+import * as engineJournal from "@podible/lifecycle/engine-commit";
 import * as driver from "../../src/worker/lifecycle/driver";
 import { recording } from "../fixtures/ordered-journey";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -218,7 +218,7 @@ for (const family of journeys) for (const late of [false,true]) test(family + (l
     if (action.kind !== "add" && action.kind !== "reconcile") return execute(action,session,boundary);
     const intent = session.last!.effects[0]!;
     const original = action.kind === "add" ? intent.id : action.original;
-    const saved = f.db.query<{ decision:string }, [string]>(`SELECT decision FROM lifecycle_engine_events
+    const saved = f.db.query<{ decision:string }, [string]>(`SELECT decision FROM engine_trace
       WHERE decision->>'$.effects[0].id'=?`).get(original);
     if (!saved) throw Error("Transfer without a committed decision");
     const decision: Decision = JSON.parse(saved.decision);
@@ -314,7 +314,7 @@ for (const family of journeys) for (const late of [false,true]) test(family + (l
   const unresolved = latest();
   const intent = (JSON.parse(unresolved.decision!) as Decision).effects[0]!;
   expect(intent.action).toMatchObject({kind:"add",expected:{revision:alternate}});
-  const forget = () => f.db.transaction(() => engineJournal.forgetJournals(f.db,[owner]))();
+  const forget = () => f.db.transaction(() => engineJournal.forgetExecution(f.db,[owner]))();
   expect(forget).toThrow("Unresolved acquisition effects prevent removal");
   const pending = inventory(f);
   expect(pending.files).toEqual([]);
@@ -548,7 +548,7 @@ for (const family of journeys) test(family + ": resume a partial upgrade across 
   expect(notices).toBeGreaterThan(0);
   const progress = () => f.db.query<{started:number; done:number},[string]>(`
     SELECT c.value->>'$.transfer.progress.startedAt' AS started,c.value->>'$.transfer.progress.lastBytes' AS done
-    FROM lifecycle_engine_events e JOIN operations o ON o.id='acquisition:'||e.acquisition_id,
+    FROM engine_trace e JOIN operations o ON o.id='acquisition:'||e.acquisition_id,
       json_each(e.decision,'$.changes') c
     WHERE e.acquisition_id=? AND o.status='waiting' AND c.value->>'$.kind'='record-transfer'
     ORDER BY e.turn DESC LIMIT 1`).get(upgrade().id);
@@ -581,13 +581,13 @@ for (const family of journeys) test(family + ": keep the original through interr
   expect(active(f)).toEqual(before);
   const writer=upgrade().id;
   const proofs=()=>f.db.query(`SELECT event->>'$.receipt.result.value.result.proof'
-    FROM lifecycle_engine_events WHERE acquisition_id=? AND event->>'$.receipt.result.kind'='publication'
+    FROM engine_trace WHERE acquisition_id=? AND event->>'$.receipt.result.kind'='publication'
       AND event->>'$.receipt.result.value.result.kind'='ready' ORDER BY turn`).values(writer).flat();
   const saved=proofs();
   expect(saved).toEqual(subjects.map(()=>expect.any(String)));
   await app.run();
   expect(proofs()).toEqual(saved);
-  expect(f.db.query(`SELECT c.value->>'$.item' FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+  expect(f.db.query(`SELECT c.value->>'$.item' FROM engine_trace e, json_each(e.decision,'$.changes') c
     WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate' ORDER BY 1`).values(writer).flat())
     .toEqual(subjects.map(row=>row.item_id));
   verify();

@@ -28,9 +28,9 @@ test("local view repair stops at the shared effect boundary before creating the 
   await app.run("crash-shared-repair");
   expect(calls(f.root).filter(c => c.kind === "stopped-effect").map(c => c.subject)).toEqual(["repair-view"]);
   expect(await readlink(link).catch(e => e.code)).toBe("ENOENT");
-  const grants = () => app.sql(`SELECT decision->>'$.effects[0].id' FROM lifecycle_engine_events
+  const grants = () => app.sql(`SELECT decision->>'$.effects[0].id' FROM engine_trace
     WHERE acquisition_id IS NULL AND decision->>'$.effects[0].action.kind'='repair-view' ORDER BY id`).flat();
-  const receipts = () => app.sql(`SELECT event->>'$.receipt.intent' FROM lifecycle_engine_events
+  const receipts = () => app.sql(`SELECT event->>'$.receipt.intent' FROM engine_trace
     WHERE acquisition_id IS NULL AND event->>'$.receipt.result.kind'='view-repaired' ORDER BY id`).flat();
   expect(grants()).toHaveLength(1);
   expect(receipts()).toEqual([]);
@@ -49,7 +49,7 @@ test("local view repair stops at the shared effect boundary before creating the 
   await writeFile(link, "external copy", { flag: "wx" });
   await app.run("no-client");
   expect(await readFile(link, "utf8")).toBe("external copy");
-  expect(app.sql(`SELECT event->>'$.receipt.intent' FROM lifecycle_engine_events
+  expect(app.sql(`SELECT event->>'$.receipt.intent' FROM engine_trace
     WHERE event->>'$.receipt.result.kind'='refused' AND event->>'$.receipt.result.reason'='stale'`).flat())
     .toEqual([grants()[1]]);
   expect(receipts()).toEqual([grants()[0]]);

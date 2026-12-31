@@ -5,7 +5,8 @@
   "exports": {
     "./engine-decision": "./engine-decision.ts",
     "./engine-readings": "./engine-readings.ts",
-    "./engine-journal": "./engine-journal.ts",
+    "./engine-trace": "./engine-trace.ts",
+    "./engine-commit": "./engine-commit.ts",
     "./engine-work": "./engine-work.ts",
     "./defect-facts": "./defect-facts.ts",
     "./shared-publications": "./shared-publications.ts",

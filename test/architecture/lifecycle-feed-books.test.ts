@@ -34,7 +34,7 @@ test("A library-owned ebook starts from RSS without a personal request", async (
   await app.run();
   const decisions = app.sql(`SELECT json_array_length(state,'$.versions'),json_array_length(state,'$.claims[0].owners'),
     c.value->>'$.item',c.value->>'$.kind',c.value->>'$.reason',json_type(c.value,'$.owner') IS NULL
-    FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+    FROM engine_trace e, json_each(e.decision,'$.changes') c
     WHERE e.acquisition_id IS NULL AND c.value->>'$.kind'='assign'`);
   expect(decisions).toEqual([[0, 0, item, "assign", "initial", 1]]);
   expect(app.active()).toEqual([item]);
@@ -147,12 +147,12 @@ test("A later RSS page wakes the same recording gap before the scheduled title s
     expect(during).toEqual([1,2,3,0,0]);
     expect(sources()).toBe(3);
     expect(app.count("accepted")).toBe(5);
-    const owners = () => app.sql("SELECT DISTINCT acquisition_id FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL AND json_extract(event,'$.kind')='batch'");
+    const owners = () => app.sql("SELECT DISTINCT acquisition_id FROM engine_trace WHERE acquisition_id IS NOT NULL AND json_extract(event,'$.kind')='batch'");
     const pending = owners();
     expect(pending).toHaveLength(1);
     await poll([part(4)]);
     expect(owners()).toEqual(pending);
-    expect(app.sql("SELECT COUNT(*) FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL AND json_extract(event,'$.kind')='batch'")).toEqual([[2]]);
+    expect(app.sql("SELECT COUNT(*) FROM engine_trace WHERE acquisition_id IS NOT NULL AND json_extract(event,'$.kind')='batch'")).toEqual([[2]]);
     const after = await listen();
     expect(after).toEqual([1,2,3,4,5]);
     expect(sources()).toBe(5);
@@ -178,8 +178,7 @@ test("A new part discovered while the preceding extension is being verified surv
       await writeFile(join(root,"finish-verification"),"ok");
       await extending;
     }
-    expect(app.sql(`SELECT count(*) FROM lifecycle_engine_events WHERE decision IS NULL
-      AND event->>'$.receipt.result.kind'='publication'`)).toEqual([[1]]);
+    expect(app.sql(`SELECT count(*) FROM lifecycle_engine_pending WHERE event->>'$.receipt.result.kind'='publication'`)).toEqual([[1]]);
     expect(sources()).toBe(3);
     await app.run();
     // The retried feed may run before the crashed publisher recovers its
@@ -207,8 +206,8 @@ test("A new matching RSS part cannot revive a withdrawn recording",()=>
     expect(app.sql("SELECT COUNT(*) FROM release_inbox")).toEqual([[1]]);
     // Even a withdrawn request's RSS page must reach the engine. The
     // retained evidence gives it no authority to open work.
-    expect(app.sql("SELECT id FROM lifecycle_engine_events WHERE acquisition_id IS NULL AND event->>'$.kind'='arrived'")).toHaveLength(1);
-    expect(app.sql(`SELECT e.id FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+    expect(app.sql("SELECT id FROM engine_trace WHERE acquisition_id IS NULL AND event->>'$.kind'='arrived'")).toHaveLength(1);
+    expect(app.sql(`SELECT e.id FROM engine_trace e, json_each(e.decision,'$.changes') c
       WHERE e.acquisition_id IS NULL AND c.value->>'$.kind'='assign'`)).toEqual([]);
     return {newJobs:0,retained:3};
   }),60000);

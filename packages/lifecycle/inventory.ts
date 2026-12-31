@@ -1,7 +1,7 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { publicationHandoff } from "./engine-journal";
+import { publicationHandoff } from "./engine-commit";
 import { reservationManifest } from "./attempts";
 import { ReleaseStore } from "./releases";
 import { RegistrationJournal, torrentLocation, type TorrentOwnership } from "./registration";

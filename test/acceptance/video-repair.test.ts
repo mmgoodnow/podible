@@ -93,7 +93,7 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
       expect(await api.list(subject)).toMatchObject({reports:[],copies:[original]});
       expect(db.query("SELECT reason FROM lifecycle_acquisitions").values()).toEqual([["initial"]]);
       expect(db.query("SELECT status FROM operations").values()).toEqual([["done"]]);
-      expect(db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toEqual([]);
+      expect(db.query("SELECT id FROM engine_trace WHERE target LIKE 'defect:%'").values()).toEqual([]);
     }
     const report=await api.file(subject,original.key);
     expect(report.error).toBeUndefined();
@@ -103,7 +103,7 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
     expect(db.query("SELECT kind FROM operations WHERE kind<>'acquisition'").values()).toEqual([]);
     expect(db.query("SELECT reason FROM lifecycle_acquisitions ORDER BY rowid").values()).toEqual([["initial"],["recovery"]]);
     expect(db.query("SELECT id FROM lifecycle_reported_defects").values()).toHaveLength(1);
-    expect(db.run("DELETE FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").changes).toBe(1);
+    expect(db.run("DELETE FROM engine_trace WHERE target LIKE 'defect:%'").changes).toBe(1);
     let checking=false;
     const verifiedPaths: string[] = [];
     if (combined) tv.services.library.verify=async (_,files)=>{
@@ -148,7 +148,7 @@ for (const mode of ["movie","tv","double episode"] as const) test(mode + ": a vi
       }],now);
       const feed=repo.jobs.schedule({type:"movie_feed_match",payload:{releaseIds}});
       await f.run();
-      expect(db.query(`SELECT DISTINCT state->>'$.defects[0].source.identity' FROM lifecycle_engine_events
+      expect(db.query(`SELECT DISTINCT state->>'$.defects[0].source.identity' FROM engine_trace
         WHERE source_job_id=? AND event->>'$.kind'='batch'`).values(feed.id)).toEqual([[movieOffer.infoHash!]]);
       expect((await api.list(subject)).copies).toEqual(replacement);
     }
@@ -195,7 +195,7 @@ test("unscoped and unowned reports cannot authorize video replacement", async ()
     expect(screenIssueSchema.parse((await issues(f,f.user("visitor").id).file(subject,copy.key)).result).repairQueued).toBeUndefined();
     f.repo.movies.withdrawRequest(request.requestId);
     expect(screenIssueSchema.parse((await api.file(subject,copy.key)).result).repairQueued).toBeUndefined();
-    expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toEqual([]);
+    expect(f.db.query("SELECT id FROM engine_trace WHERE target LIKE 'defect:%'").values()).toEqual([]);
     expect(f.db.query("SELECT id FROM lifecycle_reported_defects").values()).toEqual([]);
     expect(f.db.query("SELECT reason FROM lifecycle_acquisitions").values()).toEqual([["initial"]]);
     expect(f.repo.jobs.listJobsByType("screen_issue_diagnosis")).toHaveLength(3);
@@ -227,7 +227,7 @@ test("a movie report cannot substitute another viewer's profile or guess a copy"
     expect(screenIssueSchema.parse((await api.file(subject,ultra.key)).result).repairQueued).toBeUndefined();
     expect(f.db.query("SELECT reason FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([]);
     expect(screenIssueSchema.parse((await api.file(subject,standard.key)).result).repairQueued).toBe(true);
-    expect(f.db.query("SELECT target FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values())
+    expect(f.db.query("SELECT target FROM engine_trace WHERE target LIKE 'defect:%'").values())
       .toEqual([["defect:movie:"+first.targetId]]);
     expect((await api.list(subject)).copies).toEqual(copies);
   } finally { await f.close(); }
@@ -255,7 +255,7 @@ test("a single shared movie copy does not choose between two active profiles", a
     expect(copies).toHaveLength(1);
     expect(screenIssueSchema.parse((await api.file(subject,copies[0]!.key)).result).repairQueued).toBeUndefined();
     expect(f.db.query("SELECT reason FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([]);
-    expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toEqual([]);
+    expect(f.db.query("SELECT id FROM engine_trace WHERE target LIKE 'defect:%'").values()).toEqual([]);
     expect(f.film.stats.snatches).toBe(1);
   } finally { await f.close(); }
 });

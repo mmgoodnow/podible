@@ -1,9 +1,12 @@
+import { captureEngineTrace, observeEngine } from "@podible/lifecycle/engine-trace";
+import { traceFixture } from "../fixtures/engine-history";
+import { engineWorkSchema } from "@podible/lifecycle/engine-work";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { apply, emptySlice, step } from "@podible/engine/step";
 import type { OwnershipGraph, ResourceRef, Input } from "@podible/engine/values/engine";
 import { authorizeSweep, previewSweep, sweep } from "@podible/lifecycle/engine-decision";
-import { journalSchema } from "@podible/lifecycle/engine-journal";
+import { engineCommitSchema } from "@podible/lifecycle/engine-commit";
 
 const now = "2026-04-15T10:00:00.000Z";
 const later = "2026-04-15T10:01:00.000Z";
@@ -103,10 +106,11 @@ test("grace uses a retention wake, elapsed wall time cannot satisfy a seed commi
 
 test("only committed collection reservations write replayable evidence through the decision gateway", () => {
   using db = new Database(":memory:");
-  db.exec(journalSchema);
+  db.exec(engineWorkSchema + engineCommitSchema);
+  traceFixture(db);
   const data = graph({roots:[]});
   const rows = () => db.query<{state:string;event:string;at:string;id:string;decision:string},[]>(
-    "SELECT state,event,at,event_id as id,decision FROM lifecycle_engine_events").all();
+    "SELECT state,event,at,event_id as id,decision FROM engine_trace").all();
   expect(previewSweep(data,[file],[item],now)).toEqual([file]);
   expect(sweep(data,[file],now)).toEqual([file]);
   expect(rows()).toHaveLength(0);
@@ -120,4 +124,35 @@ test("only committed collection reservations write replayable evidence through t
   expect(rows()).toHaveLength(1);
   const {state,event,id,at,decision} = rows()[0]!;
   expect(step(JSON.parse(state),{id,at,event:JSON.parse(event)})).toEqual(JSON.parse(decision));
+});
+
+test("tracing is bounded, optional and unable to rewrite or veto collection", () => {
+  using db=new Database(":memory:");
+  db.exec(engineWorkSchema+engineCommitSchema);
+  const data=graph({roots:[]});
+  const reserve=db.transaction(()=>authorizeSweep(db,data,[file],now));
+  expect(reserve()).toEqual([file]);
+  using trace=captureEngineTrace(db,3);
+  expect(trace.entries).toEqual([]);
+  for (let i=0;i<4;i++) expect(reserve()).toEqual([file]);
+  expect(trace.entries.map(e=>e.kind)).toEqual(["decision","input","decision"]);
+  trace.clear();
+  expect(reserve()).toEqual([file]);
+  expect(trace.entries.map(e=>e.kind)).toEqual(["input","decision"]);
+  trace.stop();
+  trace.clear();
+  expect(reserve()).toEqual([file]);
+  expect(trace.entries).toEqual([]);
+  let observed=0;
+  observeEngine(db,entry=>{
+    observed++;
+    if (entry.kind==="input" && entry.input.event.kind==="collect")
+      entry.input.event.graph.complete=false;
+    throw Error("diagnostic failure");
+  });
+  expect(reserve()).toEqual([file]);
+  expect(reserve()).toEqual([file]);
+  expect(observed).toBe(1);
+  expect(data.complete).toBe(true);
+  expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN ('lifecycle_engine_events','engine_trace')`).all()).toEqual([]);
 });

@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { fileLocations } from "../../src/media/file-locations";
 import { ownership } from "../../src/db/lifecycle/ownership";
 import { previewSweep } from "@podible/lifecycle/engine-decision";
@@ -30,7 +31,7 @@ const cases={
 for (const [mode,name] of Object.entries(cases)) test(name, async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "missing-movie-")));
   const db = new Database(path.join(root, "app.sqlite")); initializeApplication(db);
-  const repo = testStores(db), settings = repo.settings.ensureSettings();
+  const repo = testStores(traceFixture(db)), settings = repo.settings.ensureSettings();
   settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies";
   repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "loss", username: "loss", isAdmin: true });
@@ -95,7 +96,7 @@ for (const [mode,name] of Object.entries(cases)) test(name, async () => {
       expect(paused).toBe(false);
       await scan();
       expect(fixture.stats).toMatchObject({snatches:1,rechecks:1,searches:1});
-      expect(db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events WHERE target LIKE 'transfer-layout:%' ORDER BY id").values().flat().filter(Boolean))
+      expect(db.query("SELECT decision->>'$.effects[0].action.kind' FROM engine_trace WHERE target LIKE 'transfer-layout:%' ORDER BY id").values().flat().filter(Boolean))
         .toEqual(["stop-transfer","repair-view","recheck-transfer","resume-transfer"]);
       expect(repo.movies.target(requested.targetId)!.active_version_id).toBe(oldId);
       return;
@@ -167,7 +168,7 @@ for (const [mode,name] of Object.entries(cases)) test(name, async () => {
     expect(result.results[0]!.acquisitionIds).toHaveLength(1);
     const keyId = "acquisition:"+result.results[0]!.acquisitionIds![0]!;
     await until(() => repo.operations.get(keyId)?.status === "done");
-    expect(db.query("SELECT count(*) FROM lifecycle_engine_events WHERE decision->>'$.effects[0].action.kind'='recheck-transfer'").values()).toEqual([[1]]);
+    expect(db.query("SELECT count(*) FROM engine_trace WHERE decision->>'$.effects[0].action.kind'='recheck-transfer'").values()).toEqual([[1]]);
     const nextId = repo.movies.target(requested.targetId)!.active_version_id!, next = repo.movies.version(nextId)!;
     expect(nextId).not.toBe(oldId);
     expect(next.facts).toEqual(old.facts);

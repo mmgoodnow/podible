@@ -1,13 +1,14 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { expect, test } from "bun:test";
 import { admissionEligibility } from "@podible/engine/demand";
 import { emptySlice, step } from "@podible/engine/step";
 import type { Input, Slice } from "@podible/engine/values/engine";
-import type { Commit } from "@podible/lifecycle/engine-journal";
+import type { Commit } from "@podible/lifecycle/engine-commit";
 import { openDatabase } from "../../src/db";
 import { defaultPolicy } from "../../src/media/lifecycle-policy";
 import { decide } from "@podible/lifecycle/engine-decision";
 import { projectAssignments } from "../../src/runtime/persistence/engine-feed-storage";
-import { acceptFeed } from "../../src/runtime/persistence/engine-intake";
+import { acceptFeed, arrival } from "../../src/runtime/persistence/engine-intake";
 import { retainedFeed, routeFeed } from "../../src/runtime/persistence/engine-feed";
 import { projectCatalog } from "../../src/runtime/persistence/engine-request";
 import { registrationFor } from "../../src/runtime/lifecycle-readers";
@@ -15,7 +16,7 @@ import { fixtureMovie } from "../fixtures/movie-services";
 import { testStores } from "../fixtures/stores";
 
 function application(db: ReturnType<typeof openDatabase>) {
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const id = repo.catalog.createBook({title:"Atlas",author:"Taylor"}).id;
   const source = repo.jobs.schedule({ type:"book_feed_match", payload:{releaseIds:[1]} });
   const item = "ebook:" + id, work = "book:" + id;
@@ -45,7 +46,7 @@ function application(db: ReturnType<typeof openDatabase>) {
   const record = (project:(commit:Commit)=>unknown,eventId=input.id) =>
     decide(db,state,{...input,id:eventId},(_d,_s,commit)=>project(commit),{sourceJobId:source.id,target:String(id)});
   const apply = (commit:Commit) => projectAssignments(db, repo.jobs, "ebook", id, [{item,request:id}], commit);
-  const counts = () => [db.query("SELECT id FROM lifecycle_engine_events").all().length,
+  const counts = () => [db.query("SELECT id FROM engine_trace").all().length,
     db.query("SELECT id FROM lifecycle_acquisitions").all().length];
   return {record,apply,counts};
 }
@@ -120,7 +121,7 @@ test("an eligible copy satisfies ordinary demand while recovery and approved rep
 
 test("a feed batch wakes the exact shared TV owner and opens only the unreserved episode", () => {
   using db = openDatabase(":memory:");
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const catalog = { key: "tvdb:506", tvdbId: 506, tmdbId: null, title: "Orchard", aliases: [], year: 2020,
     anime: false, relations: [], episodes: [1, 2, 3].map(id => ({ key: "tvdb:" + (50600 + id), title: "Episode " + id,
       airDate: "2020-01-01", runtimeMinutes: 24,
@@ -151,7 +152,7 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
   const expected = second.episodeIds.map((id,i) => ["tv:"+second.targetId+":"+id,i===2?other:owner]);
   expect(reservations()).toEqual(expected);
   expect(db.query(`SELECT CASE WHEN c.value->>'$.owner' IS NOT NULL THEN 'deliver' ELSE 'open' END
-    FROM lifecycle_engine_events e,json_each(e.decision,'$.changes') c
+    FROM engine_trace e,json_each(e.decision,'$.changes') c
     WHERE c.value->>'$.kind'='assign' ORDER BY c.value->>'$.item'`).values()).toEqual([["deliver"],["deliver"],["open"]]);
   expect(route()).toBe(false);
   expect(reservations()).toEqual(expected);
@@ -163,7 +164,7 @@ test("a feed batch wakes the exact shared TV owner and opens only the unreserved
 test("independently approved episodes can span seasons while an explicit upgrade holds its full roster", () => {
   function reserve(independent:boolean) {
     using db = openDatabase(":memory:");
-    const repo = testStores(db);
+    const repo = testStores(traceFixture(db));
     const user = repo.identity.upsertUser({provider:"local",providerUserId:"viewer",username:"viewer"});
     const catalog = { key: "tvdb:308", tvdbId: 308, tmdbId: null, title: "Glades", aliases: [], year: 2020,
       anime: false, relations: [], episodes: [1,2].map(season => ({ key: "tvdb:" + (30800 + season), title:"Premiere",
@@ -180,7 +181,7 @@ test("independently approved episodes can span seasons while an explicit upgrade
 
 test("late requests recover original page neighbors without displacing exact references", () => {
   using db=openDatabase(":memory:");
-  const repo=testStores(db);
+  const repo=testStores(traceFixture(db));
   const at="2026-01-01T00:00:00.000Z";
   repo.releaseInbox.ensureFeed("late","test","ebook",at);
   const row=(guid:string,title:string,mediaType:"ebook"|"tv"="ebook")=>({
@@ -194,12 +195,15 @@ test("late requests recover original page neighbors without displacing exact ref
   });
   const book=row("one","Atlas Taylor EPUB");
   const ids=ingest([book,row("two","Part 2"),row("three","Show S01E01","tv")]);
-  const pages=()=>db.query("SELECT event_id,at,source_job_id,decision FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived'").values();
+  const pages=()=>db.query("SELECT event_id,at,source_job_id,decision FROM engine_trace WHERE event->>'$.kind'='arrived'").values();
   const pending=pages();
   expect(pending).toHaveLength(1);
   expect(pending[0]![3]).toBeNull();
   const later="2026-01-01T00:10:00.000Z";
-  expect(ingest([{...book,url:"https://index.invalid/renewed"}],later)).toEqual([]);
+  const accepted=arrival(db,ids).input;
+  expect(ingest([{...book,provider:"renamed",url:"https://index.invalid/renewed"}],later)).toEqual([]);
+  expect(()=>ingest([{...book,mediaType:"tv",url:"https://index.invalid/wrong"}],later)).toThrow("Changed retained feed identity");
+  expect(arrival(db,ids).input).toEqual(accepted);
   expect(pages()).toEqual(pending);
   const route=db.transaction((ids:number[])=>{
     const source=Number(pages().at(-1)![2]);
@@ -222,7 +226,7 @@ test("late requests recover original page neighbors without displacing exact ref
 
 test("movie catalog keeps shared aliases and invalidates readings only on relevant ambiguity", () => {
   using db=openDatabase(":memory:");
-  const repo=testStores(db);
+  const repo=testStores(traceFixture(db));
   const film=repo.movies.upsertMovie({...fixtureMovie,title:"Café Noir",originalTitle:"Black Coffee",year:2020});
   const project=()=>projectCatalog(db,"movie:"+film.id,"movie",["movie:1"]).catalog;
   const first=project();

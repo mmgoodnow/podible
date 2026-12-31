@@ -278,20 +278,20 @@ export class ReleaseInboxRepo {
     const { attr, category, pubDate } = raw.raw;
     const result = inboxResultSchema.parse({ ...raw, raw: { attr, category, pubDate } });
     const content = digest(JSON.stringify([result.title, result.sizeBytes, result.infoHash]));
-    return this.retain(feedId, feedReleaseKey(result), content, JSON.stringify(result), now, true);
-  }
-  // Refresh expiring links without dispatching duplicates. Opaque locators are immutable.
-  private retain(feedId: string, key: string, content: string, payload: string, now: string, refresh: boolean) {
+    const key = feedReleaseKey(result), payload = JSON.stringify(result);
     const identity = { feed_id: feedId, release_key: key, content_key: content };
     const inserted = typedGet(this.db, dbSql.insertInto("release_inbox")
       .values({ ...identity, payload_json: payload, first_seen_at: now })
       .onConflict(oc => oc.columns(["feed_id", "release_key", "content_key"]).doNothing())
       .returning("id"));
     if (inserted) return { id: inserted.id, inserted: true };
+    // A pending page is reconstructed from these rows. URLs and statistics
+    // can change, but a renamed provider must keep its original offer key
+    // and a different category cannot replace the accepted release.
     const row = typedGet(this.db, dbSql.updateTable("release_inbox")
-      .set({ payload_json: payload })
+      .set({ payload_json: sql<string>`json_replace(${payload}, '$.provider', payload_json->>'$.provider')` })
       .where("feed_id", "=", feedId).where("release_key", "=", key).where("content_key", "=", content)
-      .$if(!refresh, query => query.where("payload_json", "=", payload)).returning("id"));
+      .where(sql<boolean>`payload_json->>'$.mediaType'=${result.mediaType}`).returning("id"));
     if (!row) throw Error("Changed retained feed identity");
     return { id: row.id, inserted: false };
   }

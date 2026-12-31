@@ -42,7 +42,7 @@ for (const [name, missing, received] of [
   expect(app.count("rss-page")).toBe(1);
   const searches = calls(f.root).filter(c => c.kind === "search" || c.kind === "accepted").map(c => c.kind);
   expect(searches).toEqual(missing ? ["search","accepted","search"] : ["search","accepted"]);
-  const scopes = app.sql(`SELECT facts->>'$.catalog.items' FROM lifecycle_engine_events
+  const scopes = app.sql(`SELECT facts->>'$.catalog.items' FROM engine_trace
     WHERE acquisition_id IS NOT NULL AND turn=0 ORDER BY id`).map(([value]) =>
       (JSON.parse(String(value)) as {subject:string}[]).map(item=>item.subject));
   expect(scopes).toEqual(missing ? [["tvdb:7001","tvdb:7002","tvdb:7003"],["tvdb:7003"]] : [["tvdb:7001","tvdb:7002"]]);
@@ -136,7 +136,7 @@ test("completion after partial withdrawal publishes for the remaining viewer wit
   const hash = sourceRow(f.root,pair).infoHash!;
   expect(f.repo.operations.signalTransfers("torrent:"+hash)).toBe(1);
   await app.run();
-  expect(app.sql("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.signal'='transfer'")).toEqual([[1]]);
+  expect(app.sql("SELECT count(*) FROM engine_trace WHERE event->>'$.signal'='transfer'")).toEqual([[1]]);
   expect(app.count("accepted")).toBe(1);
   expect(app.count("search")).toBe(1);
   expect(app.active()).toHaveLength(2);

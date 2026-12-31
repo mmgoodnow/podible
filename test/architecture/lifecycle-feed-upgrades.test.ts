@@ -14,7 +14,7 @@ type App = Awaited<ReturnType<typeof scenario>>;
 
 function observations(app: App, root: string) {
   const rows = app.sql(`SELECT id,event_id,state,event,decision
-    FROM lifecycle_engine_events WHERE acquisition_id IS NULL ORDER BY id`);
+    FROM engine_trace WHERE acquisition_id IS NULL ORDER BY id`);
   const serialized = JSON.stringify(rows);
   // Source locators, credentials, real paths and raw titles stay with the host.
   expect(serialized).not.toMatch(/https?:|\.invalid|private-plex-secret|@example\.test|A Fixture Film|A Work/i);

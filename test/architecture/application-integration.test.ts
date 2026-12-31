@@ -51,7 +51,8 @@ function webReads({ book, filmRequest, show, episodes }: LibraryRequests, lost?:
 test("A4.1 trace registered admission discovery feeds execution and publication for every family", async () => {
   await withPendingFeed(async (app,{items})=>{
     await app.finish(items);
-    const arrivals=app.sql(`SELECT DISTINCT e.source_job_id FROM lifecycle_engine_events e
+    const arrivals=app.sql(`SELECT DISTINCT e.source_job_id FROM engine_trace e
+      JOIN lifecycle_engine_receipts r USING(event_id,source_job_id)
       JOIN operations o ON o.receipt=e.source_job_id WHERE e.event->>'$.kind'='arrived'
       AND e.decision->>'$.effects[0].action.kind'='lookup' AND o.status='done'`);
     expect(arrivals).toHaveLength(4);
@@ -65,7 +66,7 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
     for (const {itemId,hash} of items) {
       const row=paths.find(p=>p.item===itemId)!;
       expect(row).toMatchObject({hash,status:"done"});
-      const actions=app.f.db.query(`SELECT effect.value->>'$.action.kind' FROM lifecycle_engine_events e,
+      const actions=app.f.db.query(`SELECT effect.value->>'$.action.kind' FROM engine_trace e,
         json_each(e.decision,'$.effects') effect WHERE e.acquisition_id=? OR (
           effect.value->>'$.action.kind'='read-listings' AND e.source_job_id IN (
             SELECT source_job_id FROM lifecycle_engine_deliveries WHERE acquisition_id=?))
@@ -75,7 +76,7 @@ test("A4.1 trace registered admission discovery feeds execution and publication 
         index=actions.indexOf(action,index+1);
         expect(index,itemId+" "+action).toBeGreaterThanOrEqual(0);
       }
-      expect(app.f.db.query(`SELECT c.value->>'$.item' FROM lifecycle_engine_events e,json_each(e.decision,'$.changes') c
+      expect(app.f.db.query(`SELECT c.value->>'$.item' FROM engine_trace e,json_each(e.decision,'$.changes') c
         WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate'`).values(row.id)).toEqual([[itemId]]);
     }
     expect(app.count("file-list")).toBe(items.length);
@@ -101,7 +102,7 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
   for (const mode of ["missing","mismatched"]) {
     await withCapturedFeed(async app=>{
       const {db}=app.f;
-      const pending=app.sql("SELECT source_job_id FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived'").flat();
+      const pending=app.sql("SELECT receipt FROM operations WHERE kind IN ('movie_feed_match','tv_feed_match','book_feed_match')").flat();
       expect(pending).toHaveLength(4);
       using reader=spyOn(readers,"registrationFor").mockImplementation(()=>{
         if(mode==="missing") throw Error("Unsupported media format");
@@ -114,7 +115,7 @@ test("A4.1 reject removed registrations and dispatch bypasses before effects", a
       }
       expect(reader).toHaveBeenCalledTimes(4);
       expect(app.sql("SELECT acquisition_id FROM lifecycle_engine_deliveries")).toEqual([]);
-      expect(app.sql("SELECT id FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived' AND decision IS NOT NULL")).toEqual([]);
+      expect(app.sql("SELECT event_id FROM lifecycle_engine_receipts")).toEqual([]);
       expect(app.sql("SELECT id FROM lifecycle_transfers")).toEqual([]);
       expect(app.sql("SELECT item_id FROM lifecycle_publications")).toEqual([]);
     });

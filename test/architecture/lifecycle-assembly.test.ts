@@ -311,7 +311,7 @@ test("The double episode stays playable while a later acquisition searches only 
   const prior=app.sql("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id");
   expect(prior).toHaveLength(2);
   expect(app.count("accepted")).toBe(1);
-  const scopes=app.sql(`SELECT json_extract(facts,'$.catalog.items') FROM lifecycle_engine_events
+  const scopes=app.sql(`SELECT json_extract(facts,'$.catalog.items') FROM engine_trace
     WHERE acquisition_id IS NOT NULL AND turn=0 ORDER BY acquisition_id`).map(([value])=>
       (JSON.parse(String(value)) as {subject:string}[]).map(item=>item.subject));
   expect(scopes).toEqual([["tvdb:7001","tvdb:7002","tvdb:7003"],["tvdb:7003"]]);
@@ -351,7 +351,7 @@ test("A registered ordered work waits for its missing track and plays a shared f
   expect(app.active()).toEqual([item]);
   expect((await app.rpc("library.list",scope)).catalog).toMatchObject([{itemId:item,title:"Sunburst",ready:true}]);
   const [change]=app.sql(`SELECT json_extract(c.value,'$.version.content.parts')
-    FROM lifecycle_engine_events e,json_each(e.decision,'$.changes') c
+    FROM engine_trace e,json_each(e.decision,'$.changes') c
     WHERE c.value->>'$.kind'='stage-version'`);
   const positions=JSON.parse(String(change![0])) as {position:number;content:{file:string}[]}[];
   expect(positions.map(p=>p.position)).toEqual([1,2,3]);

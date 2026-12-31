@@ -1,3 +1,4 @@
+import { traceFixture } from "./engine-history";
 import { Database } from "bun:sqlite";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -18,7 +19,7 @@ export async function fixture(show?: TvCatalogEntry) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-notifications-")));
   const database = path.join(root, "app.sqlite");
   const db = openDatabase(database);
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const user = (name: string, isAdmin = false) => repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
   const settings = repo.settings.ensureSettings();
   Object.assign(settings.movies, { managedRoot: root, plexViewPath: "/plex/movies" });

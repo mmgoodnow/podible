@@ -36,7 +36,7 @@ test("S1 persisted scopes drive acquisition across families", async () => {
   using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network call"));
   const {app,film} = await mixed(f);
   const initial = f.db.query<{id:string;facts:string},[]>(`
-    SELECT a.id,e.facts FROM lifecycle_acquisitions a JOIN lifecycle_engine_events e ON a.id=e.acquisition_id
+    SELECT a.id,e.facts FROM lifecycle_acquisitions a JOIN engine_trace e ON a.id=e.acquisition_id
     WHERE a.reason='initial' AND e.turn=0`).all();
   expect(initial).toHaveLength(5);
   for (const {id,facts} of initial) {
@@ -99,7 +99,7 @@ test("S1 content loss reopens book and ordered workers with recovery intent", as
   expect(await worker(f.root,"stop")).toBeNull();
   for (const {id,item} of queued) {
     const row = f.db.query<{facts:string},[string]>(
-      "SELECT facts FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0").get(id);
+      "SELECT facts FROM engine_trace WHERE acquisition_id=? AND turn=0").get(id);
     expect(row, item).toBeDefined();
     const setup: Setup = JSON.parse(row!.facts);
     expect(setup.demands.map(d=>d.item)).toEqual([item]);
@@ -120,7 +120,7 @@ test("S1 stale scopes cannot start acquisition", async () => {
   f.db.run("UPDATE lifecycle_acquisitions SET reservation_manifest='[]'");
   for (const {id} of ids) expect(() => readRequest(f.db,id)).toThrow("Empty catalog scope");
   for (let i=0;i<ids.length;i++) await expect(tick()).rejects.toThrow("Incomplete acquisition authorization");
-  expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL").values()).toEqual([]);
+  expect(f.db.query("SELECT acquisition_id FROM lifecycle_engine_work").values()).toEqual([]);
   expect(f.db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([]);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
   expect(offline).not.toHaveBeenCalled();

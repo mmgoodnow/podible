@@ -192,7 +192,7 @@ for (const sameSize of [false,true]) test(
   expect(app.sql("SELECT native_id FROM lifecycle_transfers ORDER BY native_id").flat())
     .toEqual([...before.map(c=>c.hash),hash].sort());
   const access = app.sql(`SELECT json_extract(decision,'$.effects[0].action.access.kind')
-    FROM lifecycle_engine_events WHERE json_extract(decision,'$.effects[0].action.expected.revision')='${hash}'
+    FROM engine_trace WHERE json_extract(decision,'$.effects[0].action.expected.revision')='${hash}'
     AND json_extract(decision,'$.effects[0].action.kind')='add' ORDER BY turn`).flat();
   expect(access).toEqual(sameSize ? ["read-only","isolated-writes"] : ["isolated-writes"]);
   expect(app.count("seed-start")).toBe(0);
@@ -242,7 +242,7 @@ test("Two available singles publish before an already aired finale and only the 
   using offline = spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected live network request"));
   const {app,active,before,items,poll,assertPlayback,plex} = await season(f,"tv-two-singles-handoff","missing");
   const scopes = () => app.sql(`SELECT acquisition_id, json_extract(facts,'$.catalog.items')
-    FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL AND turn=0 ORDER BY acquisition_id`)
+    FROM engine_trace WHERE acquisition_id IS NOT NULL AND turn=0 ORDER BY acquisition_id`)
     .map(([owner,encoded]) => ({owner:String(owner),items:(JSON.parse(String(encoded)) as {id:string}[]).map(i=>i.id)}));
   const pending = () => app.sql(`SELECT i.item_id FROM lifecycle_acquisitions a
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id WHERE a.status='open' AND i.reserved=1`).flat();
@@ -250,7 +250,7 @@ test("Two available singles publish before an already aired finale and only the 
   expect(initial.map(s=>s.items)).toEqual([items,[items[2]]]);
   expect(pending()).toEqual([items[2]]);
   expect(app.sql(`SELECT c.value ->> '$.acquisition.remainingItems'
-    FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.changes') c
+    FROM engine_trace e JOIN json_each(e.decision,'$.changes') c
     WHERE c.value ->> '$.kind'='set-acquisition' AND c.value ->> '$.acquisition.remainingItems' IS NOT NULL`))
     .toEqual([[JSON.stringify([items[2]])]]);
   expect(before.map(copy=>copy.owner)).toEqual([initial[0]!.owner,initial[0]!.owner]);
@@ -272,7 +272,7 @@ test("Two available singles publish before an already aired finale and only the 
   const {owner,version} = before[0]!;
   const published = before.map(copy=>copy.item);
   const granted = f.db.query<{handoff:string},[string]>(`
-    SELECT decision ->> '$.effects[0].action.handoff' AS handoff FROM lifecycle_engine_events
+    SELECT decision ->> '$.effects[0].action.handoff' AS handoff FROM engine_trace
     WHERE acquisition_id=? AND decision ->> '$.effects[0].action.kind' IN ('publish','check-publication')`).all(owner);
   expect(granted).toHaveLength(2);
   for (const {handoff} of granted) {

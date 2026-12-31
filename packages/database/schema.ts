@@ -211,11 +211,15 @@ export interface DB {
     "fields": number;
   };
 
+  "lifecycle_engine_clock": {
+    "id": Generated<number>;
+    "sequence": number;
+  };
+
   "lifecycle_engine_deliveries": {
     "acquisition_id": string;
     "release_id": number;
     "source_job_id": number;
-    "event_id": string;
   };
 
   "lifecycle_engine_descriptors": {
@@ -224,35 +228,48 @@ export interface DB {
     "metainfo": Uint8Array;
   };
 
-  "lifecycle_engine_events": {
-    "id": Generated<number>;
-    "event_id": string;
-    "at": string;
-    "event": string;
-    "state": string | null;
-    "decision": string | null;
-    "facts": string | null;
-    "metainfo": Uint8Array | null;
-    "acquisition_id": string | null;
-    "turn": number | null;
-    "source_job_id": number | null;
-    "target": string | null;
-  };
-
   "lifecycle_engine_facts": {
     "acquisition_id": string;
     "field": string;
     "value": string;
   };
 
+  "lifecycle_engine_pending": {
+    "acquisition_id": string;
+    "turn": number;
+    "seq": number;
+    "event_id": string;
+    "at": string;
+    "event": string;
+    "facts": string | null;
+    "metainfo": Uint8Array | null;
+  };
+
   "lifecycle_engine_readings": {
     "evidence": string;
+    "reading": string;
+  };
+
+  "lifecycle_engine_receipts": {
     "event_id": string;
+    "digest": string;
+    "source_job_id": number;
   };
 
   "lifecycle_engine_seen": {
     "acquisition_id": string;
     "release_id": number;
+  };
+
+  "lifecycle_engine_targets": {
+    "target": string;
+    "turn": number;
+    "event_id": string;
+    "at": string;
+    "event": string;
+    "state": string;
+    "decision": string | null;
+    "metainfo": Uint8Array | null;
   };
 
   "lifecycle_engine_terms": {

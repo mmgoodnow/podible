@@ -95,7 +95,7 @@ export async function withCapturedFeed(run: (app:LibraryHost, request:LibraryReq
     db.run("UPDATE operations SET due_ms=? WHERE kind='acquisition'",[Date.now()+3_600_000]);
     await app.sync();
     expect(app.polls.sort()).toEqual(["audio","ebook","movie","tv"]);
-    expect(app.sql("SELECT decision FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived'")).toEqual(Array(4).fill([null]));
+    expect(app.sql("SELECT r.event_id FROM operations o LEFT JOIN lifecycle_engine_receipts r ON r.source_job_id=o.receipt WHERE o.kind IN ('movie_feed_match','tv_feed_match','book_feed_match')")).toEqual(Array(4).fill([null]));
     expect(app.count("accepted")).toBe(0);
     await run(app,request);
   },true);

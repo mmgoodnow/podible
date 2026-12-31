@@ -8,7 +8,7 @@ import { lifecycleOperations, searchCooldown, lifecyclePolls, inspectionCheckpoi
 import type { WorkerOptions, WorkerStartup } from "../invoker";
 import type { LifecycleAdmission } from "../operation-admission";
 import { observeRegisteredTransfers, type TransferScan } from "../../runtime/persistence/engine-observation";
-import { reuseStore } from "../../runtime/persistence/engine-reuse";
+import { finishReuse, reuseStore } from "../../runtime/persistence/engine-reuse";
 import { reuseSession } from "../lifecycle/reuse";
 import type { Database } from "bun:sqlite";
 import type { AppSettings } from "@podible/application/settings-schema";
@@ -29,7 +29,7 @@ import { orderedLibrary } from "../../runtime/persistence/engine-ordered-output"
 
 function runLifecycle(db:Database,turn:LifecycleTurn,session:Execution,
   yieldToReady=()=>false, polls?:Parameters<typeof driveLifecycle>[4]) {
-  return driveLifecycle(turn,session,(state,input,project)=>decide(db,state,input,project),yieldToReady,polls);
+  return driveLifecycle(turn,session,(state,input,project)=>decide(db,state,input,project,{pending:true}),yieldToReady,polls);
 }
 
 type Work = LifecycleAdmission["work"];
@@ -95,6 +95,7 @@ export function bindLifecycle(host:WorkerStartup, options:Options) {
     if (next.to !== "done" && next.to !== "handoff") return next;
     return () => {
       if (work.kind === "acquisition") queue.finish(work.id, next.to === "handoff");
+      else finishReuse(db,work.id);
       return { to: "done" as const };
     };
   }

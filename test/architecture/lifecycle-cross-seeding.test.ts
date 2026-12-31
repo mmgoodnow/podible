@@ -22,7 +22,7 @@ const registrations = (app: App) => app.sql(`
   SELECT t.native_id,s.file_id FROM lifecycle_seed_files s JOIN lifecycle_transfers t ON t.id=s.transfer_id
   WHERE s.acquisition_id IS NULL AND s.operation_id IS NOT NULL ORDER BY t.native_id,s.file_id`);
 const effects = (app: App) => app.sql(`
-  SELECT d.value->>'$.action.kind' FROM lifecycle_engine_events e, json_each(e.decision,'$.effects') d
+  SELECT d.value->>'$.action.kind' FROM engine_trace e, json_each(e.decision,'$.effects') d
   WHERE e.acquisition_id IS NULL ORDER BY e.id`).flat();
 const subjects = (root: string, kind: string) => calls(root).filter(c => c.kind === kind).map(c => c.subject);
 
@@ -93,8 +93,8 @@ test("A crash while recording either add preserves the grant and reconciles exac
   await app.present([film("North","first"),film("South","renamed")]);
   await app.rpc("movies.request",movie);
   const latest = () => app.sql(`SELECT event->>'$.kind', decision->>'$.effects[0].action.kind'
-    FROM lifecycle_engine_events ORDER BY id DESC LIMIT 1`);
-  const pending = () => app.sql("SELECT id FROM lifecycle_engine_events WHERE decision IS NULL");
+    FROM engine_trace ORDER BY id DESC LIMIT 1`);
+  const pending = () => app.sql("SELECT id FROM engine_trace WHERE decision IS NULL");
 
   // The worker has inserted the client's response on its own connection,
   // but the transaction stops before it records transfer ownership. A second

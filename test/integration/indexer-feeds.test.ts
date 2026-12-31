@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { operationRow } from "../fixtures/operation-row";
 import { forMovieRequestView } from "../fixtures/inputs";
 import { pollIndexers, feedTask, discoveryTick, type FeedHost } from "../fixtures/feed-worker";
@@ -77,7 +78,7 @@ async function setup() {
   );
   const db = new Database(path.join(root, "app.sqlite"));
   initializeApplication(db);
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const settings = repo.settings.ensureSettings();
   Object.assign(settings.movies, {
     managedRoot: root,
@@ -451,7 +452,7 @@ test("committed anchors survive a later provider failure and restart without dup
     expect(matches).toBe(3);
     await s.stop();
     reopened = new Database(path.join(s.root, "app.sqlite"));
-    const repo = testStores(reopened);
+    const repo = testStores(traceFixture(reopened));
     expect(repo.releaseInbox.feed(feedId)).toEqual(committed);
     s.context.db = repo.db;
     s.context.getSettings = () => repo.settings.ensureSettings();
@@ -477,7 +478,7 @@ function pageHistory(db:Database) {
     "SELECT id,payload_json->>'$.title' AS title FROM release_inbox ORDER BY id").all();
   const pages=db.query<{event_id:string;event:string;at:string;job:number;run_id:string;ids:string},[]>(`
     SELECT e.event_id,e.event,e.at,e.source_job_id AS job,j.id AS run_id,j.input_json->'$.releaseIds' AS ids
-    FROM lifecycle_engine_events e LEFT JOIN operations j ON j.receipt=e.source_job_id AND j.kind='movie_feed_match'
+    FROM engine_trace e LEFT JOIN operations j ON j.receipt=e.source_job_id AND j.kind='movie_feed_match'
     WHERE e.event->>'$.kind'='arrived' ORDER BY e.id`).all();
   expect(pages.every(p=>!!p.run_id && !!p.job && !!p.ids)).toBe(true);
   expect(pages.flatMap(p=>JSON.parse(p.ids) as number[])).toEqual(rows.map(r=>r.id));
@@ -532,7 +533,7 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       expect(held.pages).toHaveLength(1+survived);
       expect(s.count("operation_receipts")).toBe(jobs+survived);
       expect(s.count("operations")).toBe(commands+survived);
-      expect(s.db.query("SELECT id FROM lifecycle_engine_events WHERE decision IS NOT NULL").values()).toEqual([]);
+      expect(s.db.query("SELECT id FROM engine_trace WHERE decision IS NOT NULL").values()).toEqual([]);
       expect(s.repo.releaseInbox.feed(feedId)).toEqual(before);
       s.db.exec("DROP TRIGGER reject_feed");
       await pollIndexers(s.context);
@@ -588,7 +589,7 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
     expect(held.rows.slice(5).map(r=>r.title)).toEqual(fresh.map(r=>r.title));
     expect(held.pages).toHaveLength(2);
     reopened = new Database(path.join(s.root, "app.sqlite"));
-    const repo = testStores(reopened);
+    const repo = testStores(traceFixture(reopened));
     const requests = s.requests.length;
     await pollIndexers({
       ...s.context,
@@ -901,7 +902,7 @@ function movieFeed(s: Awaited<ReturnType<typeof setup>>) {
       await pollIndexers(s.context);
       const row = s.db.query<{release:number; source:number; event:string},[]>(`
         SELECT r.id AS release,e.source_job_id AS source,e.event_id AS event FROM release_inbox r
-        JOIN lifecycle_engine_events e ON e.event->>'$.kind'='arrived'
+        JOIN engine_trace e ON e.event->>'$.kind'='arrived'
         JOIN operations o ON o.receipt=e.source_job_id
         WHERE r.id IN (SELECT value FROM json_each(o.input_json,'$.releaseIds'))
         ORDER BY r.id DESC LIMIT 1`).get()!;
@@ -934,18 +935,28 @@ test("RSS delivery rolls back the acquisition and decision together and retries 
     expect(movie.acquisitions()).toEqual([]);
     expect(movie.deliveries()).toEqual([]);
     expect(s.db.query("SELECT id FROM operations WHERE kind='acquisition'").values()).toEqual([]);
-    expect(s.db.query("SELECT event_id,decision IS NULL FROM lifecycle_engine_events WHERE source_job_id=?")
+    expect(s.db.query("SELECT event_id,decision IS NULL FROM engine_trace WHERE source_job_id=?")
       .values(page.source)).toEqual([[page.event,1]]);
     expect(s.fixture.stats.snatches).toBe(0);
-    s.db.exec("DROP TRIGGER reject_delivery");
+    const receipts=()=>s.db.query("SELECT event_id FROM lifecycle_engine_receipts WHERE source_job_id=? ORDER BY event_id")
+      .values(page.source).flat();
+    expect(receipts()).toEqual([]);
+    // Only the accepted operation and inbox rows survive the rollback.
+    // Retrying must succeed even if the diagnostic recorder disappears.
+    s.db.exec("DROP TRIGGER reject_delivery; DROP TABLE engine_trace");
     expect(await feedTask(s.context,page.receipt)).toBe("done");
+    const committed=receipts();
+    expect(committed).toContain(page.event);
     const saved = movie.deliveries();
     expect(saved).toHaveLength(1);
     const {owner} = saved[0]!;
     expect(saved[0]).toMatchObject({release:page.release,source:page.source});
     const expected = releaseOfferFromResult({...page.offer,provider:source.name});
     expect(pendingFeed(s.db,owner)).toMatchObject([{key:expected.key,via:"rss"}]);
+    // A retried match can re-read the source with no cached interpretation.
+    expect(s.db.run("DELETE FROM lifecycle_engine_readings").changes).toBeGreaterThan(0);
     expect(await feedTask(s.context,page.receipt)).toBe("done");
+    expect(receipts()).toEqual(committed);
     expect(movie.deliveries()).toEqual(saved);
     expect(movie.acquisitions()).toHaveLength(1);
     expect(s.requests).toHaveLength(1);

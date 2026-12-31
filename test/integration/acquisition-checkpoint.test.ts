@@ -1,7 +1,9 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { step } from "@podible/engine/step";
+import { forgetExecution } from "@podible/lifecycle/engine-commit";
 import { acquisitionStore, decide } from "@podible/lifecycle/engine-decision";
 import { openDatabase } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { receive } from "../../src/runtime/lifecycle-session";
 import { restore } from "../../src/runtime/lifecycle-replay";
 import { fixture } from "../fixtures/audio-editions";
@@ -15,6 +17,12 @@ test("a long book download resumes from bounded current facts with identical dec
     await f.observing(jobId!);
     const owner=f.source(jobId!);
     const store=acquisitionStore(f.db,owner);
+    const counts=()=>f.db.query(`SELECT
+      (SELECT count(*) FROM lifecycle_engine_checkpoints) AS checkpoints,
+      (SELECT count(*) FROM lifecycle_engine_pending) AS pending,
+      (SELECT count(*) FROM lifecycle_engine_receipts) AS receipts,
+      (SELECT count(*) FROM lifecycle_engine_targets) AS targets`).get();
+    const original=counts();
     const before=store.current()!;
     const record=f.torrentClient.records.get(f.hash("reading"))!;
     for (let poll=1;poll<=150;poll++) {
@@ -24,6 +32,8 @@ test("a long book download resumes from bounded current facts with identical dec
       await f.tick();
     }
     const saved=store.current()!;
+    expect(counts()).toEqual(original);
+    expect(f.db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_engine_events'").get()).toBeNull();
     expect(saved.turn).toBe(before.turn+300);
     expect(saved.state.intents).toEqual([]);
     expect(saved.state.receipts).toEqual([]);
@@ -39,12 +49,24 @@ test("a long book download resumes from bounded current facts with identical dec
     expect(decision.effects[0]?.action.kind).toBe("observe-transfer");
     expect(step(saved.state,saved.input).reasons[0]?.reason).toBe("stale");
 
-    // With every earlier payload inaccessible the real dispatcher must still
-    // finish, inspect and publish. Only the current input may be read.
-    f.db.run(`UPDATE lifecycle_engine_events SET decision='{}',event='{}',facts=NULL,metainfo=NULL
-      WHERE acquisition_id=?`,[owner]);
+    // The real worker must finish even if its diagnostic recorder disappears.
+    f.db.exec("DROP TABLE engine_trace");
+    for (const delta of [-1,1]) {
+      expect(()=>f.db.transaction(()=>{
+        f.db.run("UPDATE lifecycle_engine_work SET turn=turn+? WHERE acquisition_id=?",[delta,owner]);
+        forgetExecution(f.db,[owner]);
+      })()).toThrow("Unresolved acquisition");
+    }
+    // Open a new worker connection without registering a diagnostic observer.
+    using restarted=openDatabase(f.db.filename);
+    expect(acquisitionStore(restarted,owner).current()).toEqual(saved);
     await f.complete("reading");
-    await f.published("narrated",jobId!);
+    setSystemTime(f.op(jobId!).due_ms+1);
+    using ports=f.io.ports();
+    const run=operationDispatcher({db:restarted,getSettings:()=>f.repo.settings.ensureSettings()});
+    await run();
+    expect(f.op(jobId!).status).toBe("done");
+    expect((await f.status("narrated")).status).toBe("ready");
     expect(f.torrentClient.adds).toHaveLength(1);
     expect(f.io.searches).toBe(1);
   } finally { await f.close(); }
@@ -97,7 +119,7 @@ test("an interrupted checkpoint rolls back the decision and resumes the one pend
         store.checkpoint(commit,frame.setup,frame.discovery,before);
         expect(store.current()!.turn).toBe(before.turn+1);
         throw Error("Lost transaction");
-      });
+      },{pending:true});
     })()).toThrow("Lost transaction");
     expect(store.current()).toEqual(before);
     expect(store.pending()).toEqual(row);

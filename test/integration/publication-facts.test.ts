@@ -38,13 +38,14 @@ test("current publication facts survive conversion and append without completed 
       expect(converted.query("PRAGMA foreign_key_check").values()).toEqual([]);
     }
     const history=db.query<{id:number;decision:string},[string]>(
-      "SELECT id,decision FROM lifecycle_engine_events WHERE acquisition_id=?").all(original.owner);
+      "SELECT id,decision FROM engine_trace WHERE acquisition_id=?").all(original.owner);
     using reopened = openDatabase(join(root,"62.sqlite"));
     for (const connection of [db,reopened]) {
       const extents=previousExtents(connection,null,[item]);
       expect(extents.length).toBeGreaterThan(0);
-      expect(connection.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",[original.owner]).changes)
-        .toBeGreaterThan(0);
+      expect(connection.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_engine_events'").all()).toEqual([]);
+      if (connection===db) expect(db.run("UPDATE engine_trace SET decision='{}' WHERE acquisition_id=?",
+        [original.owner]).changes).toBeGreaterThan(0);
       expect(readActive(connection,item)).toEqual(first.version);
       expect(previousExtents(connection,null,[item])).toEqual(extents);
       expect(new LifecycleStore(connection).reuseFiles([item]).get(item)).toEqual(sources());
@@ -72,7 +73,7 @@ test("current publication facts survive conversion and append without completed 
     expect(await listen()).toEqual([1,2]);
     // The fixture independently replays the journal when it exits. Restore
     // it only after playback, acquisition and multi-writer provenance passed.
-    for (const row of history) db.run("UPDATE lifecycle_engine_events SET decision=? WHERE id=?",[row.decision,row.id]);
+    for (const row of history) db.run("UPDATE engine_trace SET decision=? WHERE id=?",[row.decision,row.id]);
     const appended=join(root,"appended.sqlite");
     previousDatabase(db,appended,62).close();
     using upgraded=openDatabase(appended);
@@ -132,7 +133,7 @@ test("an accepted book report survives an interrupted upgrade and restart withou
     {
       using converted=openDatabase(path);
       expect(reportedDefects(converted,[item])).toEqual(report);
-      expect(converted.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE target=?",["defect:"+item]).changes).toBe(1);
+      expect(converted.query("SELECT name FROM sqlite_schema WHERE name IN ('lifecycle_engine_events','engine_trace')").all()).toEqual([]);
     }
     using reopened=openDatabase(path);
     expect(reportedDefects(reopened,[item])).toEqual(report);

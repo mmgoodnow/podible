@@ -4,7 +4,7 @@ import { apply, emptySlice, step } from "@podible/engine/step";
 import { readCheckpoint, type Work } from "./engine-work";
 import { rememberReading } from "./engine-readings";
 import type { Facts, Input, Decision, Action, Receipt, Event, OwnershipGraph, ResourceRef } from "@podible/engine/values/engine";
-import { appendEvent, commitEvent, journal, recorded, type Commit, type Origin } from "./engine-journal";
+import { acceptInput, commitEvent, acquisitionInputs, type Commit, type Origin } from "./engine-commit";
 
 export { emptySlice };
 
@@ -15,7 +15,7 @@ function evaluate(state: Facts, input: Input) {
   return { decision, next: apply(state, decision) };
 }
 
-// Repeated healthy samples do not need a journal entry. Only the reducer
+// Repeated healthy samples need no new work. Only the reducer
 // determines whether a new observation requires action or another poll.
 export function transferObservation(event:Extract<Event,{kind:"layout-observed"}>) {
   const state=emptySlice([{scope:"transfer",id:event.target,revision:event.revision}]);
@@ -41,7 +41,7 @@ export function acquisitionStore(db:Database, owner:string) {
       throw Error("Mismatched acquisition instruction");
     return saved;
   }
-  return {...journal(db,owner),current};
+  return {...acquisitionInputs(db,owner),current};
 }
 
 // Scheduling and progress readers need only the current action's identity
@@ -59,19 +59,24 @@ export function currentWork(decision:Decision):Work {
   };
 }
 
-// One append, decision and projection boundary for every observation.
-// A duplicate input may inspect its original decision but cannot project
-// the same effects, acquire a second lease or open another claim.
+// One transaction applies each decision and all its projections. On RSS
+// retries only a read-only lookup may run again against the same page.
 export function decide(db: Database, state: Facts, input: Input,
   project?: (decision: Decision, next: Facts, commit: Commit)=>void, origin: Origin = {}): Decision {
   if (!db.inTransaction) throw Error("Unfenced engine decision");
-  const existing = recorded(db,input);
-  if (existing?.decision) return existing.decision;
-  if (!existing) appendEvent(db,input,origin);
+  if (!acceptInput(db,input,origin)) {
+    if (input.event.kind==="arrived") {
+      const lookup=evaluate(state,input).decision;
+      if (lookup.effects.some(e=>e.action.kind!=="lookup")) throw Error("Unexpected arrival action");
+      return lookup;
+    }
+    return {guards:state.guards,changes:[],effects:[],wakes:[],
+      reasons:[{subject:input.id,reason:"duplicate",evidence:[]}]};
+  }
   const { decision, next } = evaluate(state, input);
   const action = decision.effects[0]?.action;
   const grant = action?.kind==="publish" ? action.handoff ?? null : undefined;
-  commitEvent(db,input,state,decision,next,grant,currentWork(decision),commit=>project?.(decision,next,commit));
+  commitEvent(db,input,state,decision,next,grant,currentWork(decision),commit=>project?.(decision,next,commit),origin);
   rememberReading(db,input);
   return decision;
 }
@@ -101,8 +106,8 @@ export function publicationDecision(event: Extract<Event,{kind:"view-observed"}>
   return {action:decision.reasons.some(r=>r.reason==="duplicate") ? "none" as const : "blocked" as const};
 }
 
-// Read-only eligibility checks and pressure previews must not grow the
-// journal. Reserve the exact removal through decide in the writer transaction.
+// Read-only eligibility and pressure previews can never reserve a removal.
+// Only the writer transaction can apply that decision.
 function collection(graph: OwnershipGraph, candidates: readonly ResourceRef[], at: string,
   mode: { db: Database } | { release?: readonly ResourceRef[] }) {
   const state = emptySlice([{ scope: "owners", id: "collection", revision: graph.revision }]);
@@ -127,17 +132,15 @@ export function authorizeSweep(db: Database, graph: OwnershipGraph, candidates: 
   return collection(graph, candidates, at, { db });
 }
 
-// Standalone work stores its pre-decision facts so the next receipt can
-// resume exactly where the preceding committed authorization left off.
+// A resumable target already holds its current state after the latest
+// decision, or the preceding state while its new input awaits processing.
 export function lastDecision(db:Database,target:string) {
-  const row=typedGet(db,sql<{id:number;event_id:string;at:string;event:string;state:string;decision:string|null}>`
-    SELECT id,event_id,at,event,state,decision FROM lifecycle_engine_events
-    WHERE source_job_id IS NULL AND target=${target} AND acquisition_id IS NULL ORDER BY id DESC LIMIT 1`);
+  const row=typedGet(db,sql<{turn:number;event_id:string;at:string;event:string;state:string;decision:string|null}>`
+    SELECT turn,event_id,at,event,state,decision FROM lifecycle_engine_targets WHERE target=${target}`);
   if (!row) return;
-  const last=row.decision ? JSON.parse(row.decision) as Decision : undefined;
-  const before=JSON.parse(row.state) as Facts;
   const input:Input={id:row.event_id,at:row.at,event:JSON.parse(row.event)};
-  return {turn:row.id,input,state:last ? apply(before,last) : before,last};
+  const last=row.decision ? JSON.parse(row.decision) as Decision : undefined;
+  return {turn:row.turn,input,state:JSON.parse(row.state) as Facts,last};
 }
 
 // A resumed acquisition can refresh its requesters only between actions.

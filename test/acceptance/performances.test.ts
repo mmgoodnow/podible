@@ -156,7 +156,7 @@ test("a wrong alternate narration is repaired for its viewer without replacing t
     expect(f.db.query("SELECT count(*) FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([[0]]);
     const {jobId}=await report(issue);
     expect(await report(issue)).toMatchObject({jobId,releaseId:issue.releaseId});
-    expect(f.db.query("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.kind'='defect'").values()).toEqual([[1]]);
+    expect(f.db.query("SELECT count(*) FROM engine_trace WHERE event->>'$.kind'='defect'").values()).toEqual([[1]]);
     f.discover("replacement",query+" English Read by Paul Smith MP3");
     await f.observing(jobId);
     expect(f.torrentClient.adds).toEqual([f.hash("copy0"),f.hash("copy1"),f.hash("replacement")]);
@@ -196,12 +196,12 @@ test("replaying a repaired default report cannot target a named request for the 
     await expect(f.caller.library.reportImportIssue(issue)).rejects.toThrow();
     f.db.exec("DROP TRIGGER interrupt_report");
     expect(f.db.query("SELECT id FROM lifecycle_reported_defects").values()).toEqual([]);
-    expect(f.db.query("SELECT id FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").values()).toEqual([]);
+    expect(f.db.query("SELECT id FROM engine_trace WHERE target LIKE 'defect:%'").values()).toEqual([]);
     expect(f.db.query("SELECT id FROM lifecycle_acquisitions WHERE reason='recovery'").values()).toEqual([]);
     const {jobId}=await f.caller.library.reportImportIssue(issue);
     expect(await f.caller.library.reportImportIssue(issue)).toMatchObject({jobId});
     // Both repair and the alias check must survive without the old decision.
-    expect(f.db.run("DELETE FROM lifecycle_engine_events WHERE target LIKE 'defect:%'").changes).toBe(1);
+    expect(f.db.run("DELETE FROM engine_trace WHERE target LIKE 'defect:%'").changes).toBe(1);
     f.discover("replacement",title);
     await f.observing(jobId);
     await f.complete("replacement");

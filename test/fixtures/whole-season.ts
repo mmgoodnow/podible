@@ -1,3 +1,4 @@
+import { traceFixture } from "./engine-history";
 import { reconcileFixtureView, sealVideoSource, registerVideo, storeVideo, stageVideo, publishVideo, clearVideo } from "./video-state";
 import { operationRow } from "./operation-row";
 import { forStateWrite, forTvRetentionService } from "./inputs";
@@ -31,7 +32,7 @@ export const integrationTimeoutMs = jobWaitMs + 10_000;
 export async function fixture(options: { identicalMembers?: boolean; multi?: boolean; crossSeasonFile?: boolean } = {}, shared?: Pick<Awaited<ReturnType<typeof import("./pressure").fixture>>,"root"|"db"|"repo"|"settings">) {
   const root = shared?.root ?? await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-retention-")));
   const db = shared?.db ?? openDatabase(path.join(root, "app.sqlite"));
-  const repo = shared?.repo ?? testStores(db), settings = shared?.settings ?? repo.settings.ensureSettings();
+  const repo = shared?.repo ?? testStores(traceFixture(db)), settings = shared?.settings ?? repo.settings.ensureSettings();
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv"; settings.tv.plexSectionId = "3";
   settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.settings.updateSettings(settings);
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(forStateWrite(repo), roots.contentRoot);

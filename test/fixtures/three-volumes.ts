@@ -1,3 +1,4 @@
+import { traceFixture } from "./engine-history";
 import { forBookAdmission, forQueueBookSelection } from "./inputs";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { bookProviders, bookTorrent } from "./book-providers";
@@ -21,7 +22,7 @@ export function threeVolumes(audio?: readonly Buffer[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(),"transfer-group-")));
   const file = join(root,"app.sqlite");
   let db = openDatabase(file);
-  let repo = testStores(db);
+  let repo = testStores(traceFixture(db));
   const settings = defaultSettings({libraryRoot:root});
   repo.settings.ensureSettings();
   repo.settings.updateSettings(settings);
@@ -89,7 +90,7 @@ export function threeVolumes(audio?: readonly Buffer[]) {
       expect(op(0)).toMatchObject({stage:"run",status:"waiting"});
       return jobId;
     },
-    reopen() {db.close();db=openDatabase(file);repo=testStores(db);},
+    reopen() {db.close();db=openDatabase(file);repo=testStores(traceFixture(db));},
     complete(i:number) {
       expect(client.records.has(hashes[i]!),"Missing registration for part "+(i+1)).toBe(true);
       const record = client.records.get(hashes[i]!)!;

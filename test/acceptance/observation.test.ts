@@ -358,7 +358,7 @@ test("full storage before and after torrent admission preserves the same selecte
   expect(state()).toEqual([["waiting",0]]);
   expect(app.count("search")).toBe(1);
   expect(app.count("add-request")).toBe(0);
-  expect(app.sql("SELECT 1 FROM lifecycle_engine_events WHERE event->>'$.receipt.result.kind'='measured'")).toEqual([[1]]);
+  expect(app.sql("SELECT 1 FROM engine_trace WHERE event->>'$.receipt.result.kind'='measured'")).toEqual([[1]]);
   settings.retention.minimumFreeBytes = minimum;
   repo.settings.updateSettings(settings);
   setSystemTime(deadline() + 1);

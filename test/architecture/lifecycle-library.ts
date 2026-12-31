@@ -53,7 +53,7 @@ export async function scenario(f:Awaited<ReturnType<typeof fixture>>,name:string
   const notices=()=>sql("SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:pending:%'").length;
   const count=(kind:string)=>calls(root).filter(c=>c.kind===kind).length;
   const present=(entries:Offering[])=>writeFile(join(root,"offerings.json"),JSON.stringify(entries));
-  const turns=()=>sql("SELECT acquisition_id,turn, json_extract(decision,'$.effects[0].action.kind'),json_extract(decision,'$.reasons[0].reason') FROM lifecycle_engine_events ORDER BY acquisition_id,turn");
+  const turns=()=>sql("SELECT acquisition_id,turn, json_extract(decision,'$.effects[0].action.kind'),json_extract(decision,'$.reasons[0].reason') FROM engine_trace ORDER BY acquisition_id,turn");
   async function run(mode="finish"){
     let signal;
     try { signal=await worker(root,mode); }

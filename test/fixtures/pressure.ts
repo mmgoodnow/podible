@@ -1,3 +1,4 @@
+import { traceFixture } from "./engine-history";
 import { reconcileFixtureView, finishVideo, storeVideo, registerVideo, sealVideoSource } from "./video-state";
 import { claimOperation, operationRow } from "./operation-row";
 import { forBookViewEntries, forMovieAdmission, forStateWrite } from "./inputs";
@@ -42,7 +43,7 @@ export async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-execution-")));
   const databasePath = path.join(root, "app.sqlite");
   let db = openDatabase(databasePath);
-  let repo = testStores(db);
+  let repo = testStores(traceFixture(db));
   const settings = repo.settings.ensureSettings();
   settings.movies.managedRoot = path.join(root, "movies");
   settings.movies.plexViewPath = "/fixture/movies";
@@ -110,7 +111,7 @@ export async function fixture() {
   return { root, roots, contentRoot, settings, user, context, adapters, add, watches, torrents, rpcCalls,
     get repo() { return repo; }, get db() { return db; }, get watchCalls() { return watchCalls; },
     setAvailable(value: number) { available = value; },
-    async reopen() { db.close(); db = openDatabase(databasePath); repo = testStores(db); },
+    async reopen() { db.close(); db = openDatabase(databasePath); repo = testStores(traceFixture(db)); },
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }

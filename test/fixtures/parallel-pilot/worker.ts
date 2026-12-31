@@ -1,3 +1,4 @@
+import { traceFixture } from "../engine-history";
 import { operationRow } from "../operation-row";
 import { Database } from "bun:sqlite";
 import path from "node:path";
@@ -22,7 +23,7 @@ const run = lab(root, fault);
 const db = new Database(path.join(root, "app.sqlite"));
 db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
 initializeApplication(db);
-const repo = testStores(db);
+const repo = testStores(traceFixture(db));
 const services = packServices(run);
 using ports = kind === "tv" ? videoProviders({ tv: services, entry: () => repo.tv.entries()[0]! }) : null;
 const { reader } = registrationFor("tv");

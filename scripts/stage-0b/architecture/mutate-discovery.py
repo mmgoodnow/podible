@@ -1,4 +1,4 @@
-"""Exercise deliberate decision and journal bypasses in a disposable staged export."""
+"""Exercise deliberate decision and receipt bypasses in a disposable staged export."""
 
 import os
 from pathlib import Path
@@ -13,7 +13,6 @@ TARGETS = "src/runtime/persistence/engine-feed-targets.ts"
 ROUTE = "src/runtime/persistence/engine-feed.ts"
 INTAKE = "src/runtime/persistence/engine-intake.ts"
 GATEWAY = "packages/lifecycle/engine-decision.ts"
-JOURNAL = "packages/lifecycle/engine-journal.ts"
 
 
 def run(folder, case, expected=None):
@@ -80,18 +79,18 @@ def main():
         mutate(folder, INTAKE, "revision,listings:index};", "revision,listings:index.slice(1)};",
                MIXED, "Every inbox row must reach the reducer")
         print("Blocked dropping the unmatched listing", flush=True)
-        anchor = 'if (!db.inTransaction) throw Error("Unfenced engine observation");'
-        mutate(folder, JOURNAL, anchor, anchor + """
-          if (input.event.kind==="arrived") turn={acquisitionId:db.query("SELECT id FROM lifecycle_acquisitions ORDER BY id LIMIT 1").get().id,turn:999};""",
+        anchor = "const job=jobs.schedule(command);"
+        mutate(folder, INTAKE, anchor, anchor + """
+          db.run("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId','forced') WHERE receipt=?",[job.id]);""",
                MIXED, "An arrival has no acquisition job")
         print("Blocked forcing acquisition ownership onto an arrival", flush=True)
         call = "const { decision, next } = evaluate(state, input);"
         mutate(folder, GATEWAY, call, """
           if (input.event.kind==="arrived")
-            db.run("UPDATE lifecycle_engine_events SET decision=? WHERE event_id=?",
-              [JSON.stringify({effects:[{action:{kind:"lookup",page:input.event.page.id}}]}),input.id]);
+            db.run("INSERT INTO lifecycle_engine_receipts(event_id,digest,source_job_id) VALUES(?,'premature',?)",
+              [input.id,origin.sourceJobId]);
           """ + call, MIXED, "Intake cannot authorize an effect before step")
-        print("Blocked writing an effect before the reducer ran", flush=True)
+        print("Blocked accepting an input before the reducer ran", flush=True)
 
 
 if __name__ == "__main__":

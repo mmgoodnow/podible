@@ -22,7 +22,7 @@ async function capture(db:Database,root:string,scenario:string,results:object) {
   await mkdir(target,{recursive:true});
   for (const file of ["decisions.jsonl","external.jsonl"]) await copyFile(join(root,file),join(target,file));
   const committed=db.query(`SELECT acquisition_id,turn,at,event,facts,decision
-    FROM lifecycle_engine_events ORDER BY acquisition_id,turn`).all();
+    FROM engine_trace ORDER BY acquisition_id,turn`).all();
   await writeFile(join(target,"observations.json"),JSON.stringify({
     scenario,origin:"fresh",bun:Bun.version,committed,ownership:ownership(db),results,
   },null,2));
@@ -68,7 +68,7 @@ test("Real requests share a decision path, reconcile accepted adds and expose ex
   expect(acquisitions(db)).toHaveLength(4);
   await prepare(root);
   const halted=await stoppedCopy(db,root,"stopped");
-  const actionLog=()=>query(db,"SELECT acquisition_id,turn,json_extract(decision,'$.effects[0].action.kind') FROM lifecycle_engine_events ORDER BY acquisition_id,turn");
+  const actionLog=()=>query(db,"SELECT acquisition_id,turn,json_extract(decision,'$.effects[0].action.kind') FROM engine_trace ORDER BY acquisition_id,turn");
   try {
     for(let i=0;i<4;i++) {
       const signal=await worker(root,"crash");
@@ -76,8 +76,8 @@ test("Real requests share a decision path, reconcile accepted adds and expose ex
       expect(calls(root).filter(c=>c.kind==="accepted")).toHaveLength(i+1);
       await Bun.sleep(780);
       const pending=query(db,`SELECT acquisition_id || ':' || (turn+1)
-        FROM lifecycle_engine_events e WHERE json_extract(decision,'$.effects[0].action.kind')='add'
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_engine_events later WHERE later.acquisition_id=e.acquisition_id
+        FROM engine_trace e WHERE json_extract(decision,'$.effects[0].action.kind')='add'
+        AND NOT EXISTS (SELECT 1 FROM engine_trace later WHERE later.acquisition_id=e.acquisition_id
           AND later.turn>e.turn)`);
       // A fresh request can win the next lease before an interrupted acquisition.
       // Every outstanding add must reach the decision step before any client call.

@@ -52,7 +52,7 @@ test("Incompatible or uncertain editions do not displace a working audiobook", (
       offer(credit.replace("Reed", "Reed WEB"), "mp3", "original.mp3"),
     ];
     await poll(candidates);
-    const seen = app.sql(`SELECT DISTINCT r.value->>'$.listing' FROM lifecycle_engine_events e,
+    const seen = app.sql(`SELECT DISTINCT r.value->>'$.listing' FROM engine_trace e,
       json_each(coalesce(e.event->>'$.receipt.result.value.results',e.event->>'$.reading.results')) r
       WHERE e.acquisition_id IS NULL`);
     expect(seen).toHaveLength(candidates.length);

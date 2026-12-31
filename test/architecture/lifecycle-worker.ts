@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { setSystemTime, spyOn } from "bun:test";
 import { join, relative, sep } from "node:path";
 import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
@@ -20,6 +21,8 @@ if(clock)setSystemTime(Number(clock));
 if(process.env.DISCOVERY_CLOCK_MS)setSystemTime(Number(process.env.DISCOVERY_CLOCK_MS));
 if(mode==="next-search")setSystemTime(new Date(Date.now()+31*60_000));
 const db=openDatabase(join(root,"app.sqlite"));
+const withTrace=!existsSync(join(root,"disable-trace"));
+if (withTrace) traceFixture(db);
 const getSettings=()=>settings(db).ensureSettings();
 const config=getSettings();
 const catalogPath=join(root,"tv-catalog.json");
@@ -50,8 +53,10 @@ function served(serverPath:string, kind:"movies"|"tv") {
 }
 movies.library.verify=async (_movie,paths)=>paths.length===1 && served(paths[0],"movies");
 tv.library.verify=async (_entry,files)=>files.length===1 && served(files[0].serverPath,"tv");
-// Stop after a decision is durable and before the worker invokes its actor.
-// Both kinds of work must traverse this same dispatch boundary.
+// Check the dispatch authority on the worker's actual connection. RSS
+// interpretation can be repeated and runs within the page transaction.
+let currentPage:string|undefined;
+const readings=new Set<string>();
 if (mode.startsWith("crash-shared-")) {
   const wanted=mode==="crash-shared-acquisition" ? "get-file-list" : mode==="crash-shared-reuse" ? "reuse-add" :
     mode==="crash-shared-rss" ? "read-listings" : "repair-view";
@@ -59,7 +64,11 @@ if (mode.startsWith("crash-shared-")) {
   spyOn(gateway,"runEffect").mockImplementation((decision,observe,commit,at)=>{
     const effect=decision.effects[0];
     if (effect?.action.kind===wanted) {
-      const saved=db.query("SELECT id FROM lifecycle_engine_events WHERE decision->>'$.effects[0].id'=?").get(effect.id);
+      const saved=wanted==="read-listings"
+        ? db.inTransaction && readings.has(effect.id) && currentPage &&
+          db.query("SELECT 1 FROM lifecycle_engine_receipts WHERE event_id=?").get(currentPage)
+        : db.query(`SELECT 1 FROM lifecycle_engine_work WHERE decided=1 AND intent_id=?
+          UNION ALL SELECT 1 FROM lifecycle_engine_targets WHERE decision->>'$.effects[0].id'=?`).get(effect.id,effect.id);
       if (!saved || (db.inTransaction && !["read-listings","repair-view"].includes(wanted))) throw Error("Action was not durably committed");
       record(root,"stopped-effect",wanted);
       process.kill(process.pid,"SIGKILL");
@@ -75,29 +84,35 @@ function traced(...[state,input]:Parameters<typeof original>) {
   if(event.kind==="arrived" || event.kind==="view-observed" || state.claims?.length) {
     // This uses the worker's own connection, so a later transaction rollback
     // cannot conceal early admission or effects.
-    const persisted=db.query<{premature:number;owned:number},[string]>(
-      "SELECT decision IS NOT NULL AS premature, acquisition_id IS NOT NULL AS owned FROM lifecycle_engine_events WHERE event_id=?"
-    ).get(input.id);
+    if (event.kind==="arrived") currentPage=input.id;
+    const persisted=db.query<{premature:number;owned:number},[string,string,string]>(`SELECT
+      EXISTS(SELECT 1 FROM lifecycle_engine_receipts WHERE event_id=?) OR
+      EXISTS(SELECT 1 FROM lifecycle_engine_targets WHERE event_id=? AND decision IS NOT NULL) AS premature,
+      EXISTS(SELECT 1 FROM lifecycle_engine_pending WHERE event_id=?) AS owned`).get(input.id,input.id,input.id);
     record(root,"library-step",JSON.stringify({id:input.id,kind:event.kind,
       premature:Boolean(persisted?.premature),owned:Boolean(persisted?.owned),
       acquisitions:db.query("SELECT id,reason FROM lifecycle_acquisitions ORDER BY id").values()}));
   } else {
     // Recover the acquisition and position directly from its saved observation.
     const cursor=db.query<{position:string},[string]>(
-      "SELECT acquisition_id||':'||turn AS position FROM lifecycle_engine_events WHERE event_id=?"
+      "SELECT acquisition_id||':'||turn AS position FROM lifecycle_engine_pending WHERE event_id=?"
     ).get(input.id)?.position;
     record(root,"step",cursor ?? input.id);
   }
   if(mode==="stop")throw new Error("Stopped before lifecycle decision");
   const decision=original(state,input);
   assertData(decision);
+  if (mode==="crash-shared-rss") for (const e of decision.effects) if (e.action.kind==="read-listings") readings.add(e.id);
   if ((mode==="crash-record-add" || mode==="crash-record-seed") && event.kind==="receipt" &&
       event.receipt.result.kind==="transfer" && decision.changes.some(c=>c.kind==="record-transfer")) {
-    const kind=db.query<{kind:string},[string]>(
-      "SELECT decision->>'$.effects[0].action.kind' AS kind FROM lifecycle_engine_events WHERE decision->>'$.effects[0].id'=?"
-    ).get(event.receipt.intent)?.kind;
+    const kind=state.intents.find(i=>i.id===event.receipt.intent)?.action.kind;
     if (kind===(mode==="crash-record-add" ? "add" : "reuse-add")) {
-      const pending=db.query("SELECT id FROM lifecycle_engine_events WHERE event_id=? AND decision IS NULL").get(input.id);
+      const pending=db.query(`SELECT 1 FROM lifecycle_engine_pending p
+        JOIN lifecycle_engine_checkpoints c USING(acquisition_id)
+        WHERE p.event_id=? AND c.decision->>'$.effects[0].id'=?
+        UNION ALL SELECT 1 FROM lifecycle_engine_targets t, json_each(t.state,'$.intents') i
+        WHERE t.event_id=? AND t.decision IS NULL AND i.value->>'$.id'=?`)
+        .get(input.id,event.receipt.intent,input.id,event.receipt.intent);
       if (!db.inTransaction || !pending) throw Error("Expected a receipt awaiting projection under lock");
       record(root,"stopped-receipt",kind);
       process.kill(process.pid,"SIGKILL");
@@ -113,7 +128,7 @@ function traced(...[state,input]:Parameters<typeof original>) {
     appendFileSync(join(root,"decisions.jsonl"),JSON.stringify({pid:process.pid,state,input,decision})+"\n");
   return decision;
 }
-if (!process.env.DISCOVERY_CLOCK_MS) spyOn(engine,"step").mockImplementation(traced);
+if (withTrace && !process.env.DISCOVERY_CLOCK_MS) spyOn(engine,"step").mockImplementation(traced);
 if (existsSync(join(root,"trace-readings"))) {
   // Count actual reader calls independently of how they are journaled.
   for (const {reader} of Object.values(registrations)) {

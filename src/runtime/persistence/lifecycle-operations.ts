@@ -96,7 +96,7 @@ export function inspectionCheckpoint(db: Database, claim: Claim, active: () => v
   };
 }
 
-// The engine journal gives each search a unique turn within this operation.
+// Each search has a unique turn within this operation.
 // Keep its minimum network time even if a feed wake moves the runnable time.
 export function searchCooldown(db: Database, claim: Claim, check: () => void) {
   const prior = JSON.parse(claim.state_json ?? "{}")?.searchHold;

@@ -3,7 +3,7 @@ import { sql, typedAll } from "@podible/database";
 import { libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { reservationManifest } from "@podible/lifecycle/store";
 import { scopes } from "./engine-feed-targets";
-import { consumeAssignments, publicationHandoff, type Commit } from "@podible/lifecycle/engine-journal";
+import { consumeAssignments, publicationHandoff, type Commit } from "@podible/lifecycle/engine-commit";
 import { stagedShares } from "@podible/lifecycle/shared-publications";
 import { admit } from "../../db/lifecycle/admission";
 

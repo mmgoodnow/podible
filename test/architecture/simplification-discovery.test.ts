@@ -61,7 +61,7 @@ test("S3 missed pages and duplicate offers are safe", async () => {
   expect(feed()).toEqual(prior);
   // A successful first page is already durable even if page two fails.
   const retained=()=>app.sql("SELECT id FROM release_inbox ORDER BY id");
-  const pages=()=>app.sql("SELECT event_id FROM lifecycle_engine_events WHERE event->>'$.kind'='arrived' ORDER BY event_id");
+  const pages=()=>app.sql("SELECT event_id FROM engine_trace WHERE event->>'$.kind'='arrived' ORDER BY event_id");
   const saved={rows:retained(),pages:pages()};
   expect(saved.rows).toHaveLength(2);
   expect(saved.pages).toHaveLength(2);

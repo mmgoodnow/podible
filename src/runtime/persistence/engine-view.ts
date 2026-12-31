@@ -9,7 +9,8 @@ import { observeRecoveryMount, observeRecoveryView, recoveryIdentity, recoverySt
   repairRecoveryView, type RecoveryMount } from "../../media/recovery-filesystem";
 import { withKeyedMutex } from "../keyed-mutex";
 import { settings as settingsStore } from "./accounts";
-import { decide, emptySlice, lastDecision, runEffect } from "@podible/lifecycle/engine-decision";
+import { clearTarget } from "@podible/lifecycle/engine-commit";
+import { awaitingEffect, decide, emptySlice, lastDecision, runEffect } from "@podible/lifecycle/engine-decision";
 import { readViewSource } from "./engine-request";
 import { videoLink, publicationViewRows } from "../../db/lifecycle/video-links";
 import { contentFile, resolveVideoLinks } from "../../media/publication";
@@ -100,7 +101,7 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
       const pending = lastDecision(db, origin.target);
       if (!pending?.last || pending.input.event.kind !== "view-observed") return;
       const { event } = pending.input;
-      return runEffect(pending.last, action => {
+      runEffect(pending.last, action => {
         if (action.kind !== "repair-view" || action.target !== event.target || action.revision !== event.revision)
           throw Error("Unexpected library view authorization");
         const freshMount = mount();
@@ -125,6 +126,12 @@ export async function reconcileViews(db: Database, family: "movie" | "tv", setti
       }, receipt => decide(db, pending.state, {
         id: receipt.receipt.intent + ":receipt", at: receipt.receipt.at, event: receipt,
       }, undefined, origin));
+      // The observation and any resulting repair are now settled. A later
+      // scan always starts from fresh ownership and filesystem evidence.
+      const settled=lastDecision(db,origin.target);
+      if (!settled?.last || awaitingEffect(settled.last) || settled.state.wakes.length)
+        throw Error("Incomplete view repair");
+      clearTarget(db,origin.target,settled.turn);
     };
     if (lastDecision(db, origin.target)?.input.event.kind === "view-observed")
       db.transaction(settle).immediate();

@@ -108,10 +108,10 @@ export function interrupted(name: string, change: (f: Host, id: number, files: s
     expect(upgrades()).toHaveLength(1);
     const writer = upgrades()[0]!.id;
     const receipts = f.db.query<{ path: string }, [string]>(`
-      SELECT o.value->>'$.path' AS path FROM lifecycle_engine_events e,
+      SELECT o.value->>'$.path' AS path FROM lifecycle_engine_pending e,
         json_each(e.event->>'$.receipt.result.value.result.proof', '$.output.objects') o
       WHERE e.acquisition_id=? AND e.event->>'$.receipt.result.kind'='publication'
-        AND e.decision IS NULL ORDER BY o.key`).all(writer);
+        ORDER BY o.key`).all(writer);
     expect(receipts).toHaveLength(candidates.length);
     const files = receipts.map(row => row.path);
     for (const [index, path] of files.entries()) {
@@ -123,7 +123,7 @@ export function interrupted(name: string, change: (f: Host, id: number, files: s
     await unchanged();
     expect(app.count("accepted")).toBe(baseline.accepted + candidates.length);
     expect(f.db.query("SELECT version_id FROM lifecycle_publications WHERE publisher_id=?").values(writer)).toEqual([]);
-    expect(f.db.query(`SELECT turn FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+    expect(f.db.query(`SELECT turn FROM engine_trace e, json_each(e.decision,'$.changes') c
       WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate'`).values(writer)).toEqual([]);
   }, { pending: true });
 }

@@ -142,8 +142,8 @@ for (const family of families) for (const shared of [true,false]) test(family + 
   const sent:string[] = [];
   let destination:DownloadLocation | undefined;
   const holds = () => f.db.query(`
-    WITH latest AS (SELECT decision->'$.effects[0]' AS effect FROM lifecycle_engine_events
-      WHERE acquisition_id=? ORDER BY turn DESC LIMIT 1)
+    WITH latest AS (SELECT decision->'$.effects[0]' AS effect FROM lifecycle_engine_checkpoints
+      WHERE acquisition_id=?)
     SELECT coalesce(effect->>'$.action.original',effect->>'$.id') FROM latest
     WHERE effect->>'$.action.kind' IN ('add','reconcile')`).values(acquisitionId);
   client.ensureAdded = async input=>{
@@ -249,8 +249,8 @@ for (const family of ["book","synthetic album"]) test(family+": reconcile the se
   // The mock mutates its snapshot on resume. A daemon reply is a point-in-time observation.
   client.inspect = async (ref,files)=>progress({...await inspect(ref,files)});
   const pending = () => f.db.query(`WITH latest AS (
-    SELECT decision->'$.effects[0].action' AS action FROM lifecycle_engine_events
-    WHERE acquisition_id=? ORDER BY turn DESC LIMIT 1)
+    SELECT decision->'$.effects[0].action' AS action FROM lifecycle_engine_checkpoints
+    WHERE acquisition_id=?)
     SELECT action->>'$.expected.revision' FROM latest WHERE action->>'$.kind' IN ('add','reconcile')`).values(acquisitionId);
   const registered=()=>f.db.query("SELECT native_id FROM lifecycle_transfers ORDER BY id").values().flat();
   await expect(until(f,services,()=>false)).rejects.toThrow("Lost second part");

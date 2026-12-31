@@ -33,7 +33,7 @@ test("a capacity rejection before restart leaves the movie blocked, not waiting 
   expect(app.count("search")).toBe(1);
   expect(app.count("add-request")).toBe(0);
   expect(app.sql("SELECT status FROM operations WHERE kind='acquisition'")).toEqual([["waiting"]]);
-  expect(app.sql("SELECT count(*) FROM lifecycle_engine_events WHERE decision LIKE '%\"capacity\"%'")).toEqual([[1]]);
+  expect(app.sql("SELECT count(*) FROM engine_trace WHERE decision LIKE '%\"capacity\"%'")).toEqual([[1]]);
 },20_000);
 
 test("Plex infrastructure failure retains the current version and does not reacquire unrelated releases", async () => {
@@ -239,7 +239,7 @@ test("an interrupted movie publication restores a missing view without another P
   await app.run();
   await app.run();
   expect((await stat(link)).ino).toBe(inode);
-  expect(app.sql("SELECT count(*) FROM lifecycle_engine_events WHERE event->>'$.receipt.result.kind'='view-repaired'")).toEqual([[1]]);
+  expect(app.sql("SELECT count(*) FROM engine_trace WHERE event->>'$.receipt.result.kind'='view-repaired'")).toEqual([[1]]);
   expect(app.count("accepted")).toBe(1);
   expect(app.count("plex")).toBe(1);
   expect(app.active()).toHaveLength(1);
@@ -261,7 +261,7 @@ test("a conflicting file at an interrupted publication path is preserved and blo
   expect(app.active()).toEqual([]);
   expect(app.count("accepted")).toBe(1);
   expect(app.count("plex")).toBe(1);
-  expect(app.sql("SELECT 1 FROM lifecycle_engine_events WHERE decision->>'$.effects[0].action.kind'='repair-view'")).toEqual([]);
+  expect(app.sql("SELECT 1 FROM engine_trace WHERE decision->>'$.effects[0].action.kind'='repair-view'")).toEqual([]);
 },20_000);
 
 test("a new automatic search excludes prior movie transfers even under another listing", async () => {

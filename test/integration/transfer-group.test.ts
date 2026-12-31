@@ -24,7 +24,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     // The current writer persists its proof before activation. Both the
     // asset and the public edition are created in the activation transaction.
     const published = () => f.db.query<{proof:string},[string]>(`
-      SELECT event->>'$.receipt.result.value.result.proof' AS proof FROM lifecycle_engine_events
+      SELECT event->>'$.receipt.result.value.result.proof' AS proof FROM engine_trace
       WHERE acquisition_id=? AND event->>'$.receipt.result.kind'='publication'
         AND event->>'$.receipt.result.value.result.kind'='ready'`).all(f.owner(0));
     const proofs = published();
@@ -78,7 +78,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     if (scenario==="manual") {
       const {journals}=await assertAssemblyReplay(f.db);
       expect(journals).toMatchObject([{adds:1,delivered:0,activated:["ebook:"+f.book.id]}]);
-      expect(f.db.query("SELECT facts->'$.audience' FROM lifecycle_engine_events WHERE event->>'$.receipt.result.kind'='publication'").values())
+      expect(f.db.query("SELECT facts->'$.audience' FROM engine_trace WHERE event->>'$.receipt.result.kind'='publication'").values())
         .toEqual([["[]"]]);
     }
   });
@@ -90,7 +90,7 @@ test("book activity shows a pending publication across restart until the ready r
   expect(stage()).toBe("run");
   f.complete(0);
   f.due(0);
-  f.db.exec(`CREATE TEMP TRIGGER stop_receipt BEFORE INSERT ON lifecycle_engine_events
+  f.db.exec(`CREATE TEMP TRIGGER stop_receipt BEFORE INSERT ON lifecycle_engine_pending
     WHEN NEW.event->>'$.receipt.result.kind'='publication' BEGIN SELECT raise(ABORT,'lost receipt'); END`);
   await expect(f.tick()).rejects.toThrow("lost receipt");
   f.reopen();
@@ -111,7 +111,7 @@ test.each(["before admission","before first turn","while downloading"])(
     f.reopen();
     expect(await f.tick()).toBe(true);
     if (timing==="while downloading") expect(f.withdraw()).toBe(true);
-    else expect(f.db.query("SELECT facts->'$.demands' FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0")
+    else expect(f.db.query("SELECT facts->'$.demands' FROM engine_trace WHERE acquisition_id=? AND turn=0")
       .values(acquisitionId)).toEqual([["[]"]]);
     f.complete(0);
     f.reopen();
@@ -267,7 +267,7 @@ test.each(["registration","first","later"])("a wake racing the %s group read sur
     // The pre-start read already saw completion, so no start or extra poll is due.
     expect(f.client.resumes).toEqual(f.hashes.slice(0,2));
     expect(observation).not.toHaveBeenCalled();
-    expect(f.db.query(`SELECT event->>'$.receipt.result.value.state' FROM lifecycle_engine_events
+    expect(f.db.query(`SELECT event->>'$.receipt.result.value.state' FROM engine_trace
       WHERE event->>'$.receipt.result.kind'='transfer' AND event->>'$.receipt.result.value.id'=?
       ORDER BY turn DESC LIMIT 1`).values("torrent:"+f.client.id+":"+f.hashes[2])).toEqual([["seeding"]]);
   } else expect(observation.mock.calls.map(([ref])=>ref.nativeId)).toEqual([f.hashes[2]!]);

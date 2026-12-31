@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { forgetJournals } from "@podible/lifecycle/engine-journal";
+import { forgetExecution } from "@podible/lifecycle/engine-commit";
 import { sql, typedGet } from "@podible/database";
 import { openDatabase } from "../../src/db";
 import { pendingWrite } from "../../src/db/lifecycle/reservations";
@@ -30,7 +30,7 @@ test("upgrading a two-part book keeps each outstanding transfer poll until its o
         using upgraded=openDatabase(path);
         expect(polls(upgraded)).toEqual(expected);
         // Once converted the scheduler can route completion without replay.
-        upgraded.run("UPDATE lifecycle_engine_events SET decision='{}' WHERE acquisition_id=?",[owner]);
+        expect(upgraded.query("SELECT name FROM sqlite_schema WHERE name IN ('lifecycle_engine_events','engine_trace')").all()).toEqual([]);
       }
       using reopened=openDatabase(path);
       const ops=operations(reopened);
@@ -71,6 +71,6 @@ test("an undecided add receipt still protects its writer after an interrupted up
       SELECT ${pendingWrite} AS held,e.decided,e.action_kind FROM lifecycle_acquisitions a
       JOIN lifecycle_engine_work e ON e.acquisition_id=a.id WHERE a.id=${owner}`))
       .toEqual({held:1,decided:0,action_kind:null});
-    expect(()=>upgraded.transaction(()=>forgetJournals(upgraded,[owner]))()).toThrow("Unresolved acquisition effects");
+    expect(()=>upgraded.transaction(()=>forgetExecution(upgraded,[owner]))()).toThrow("Unresolved acquisition effects");
   } finally { await f.close(); }
 },20_000);

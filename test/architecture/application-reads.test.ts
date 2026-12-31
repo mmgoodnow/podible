@@ -78,7 +78,7 @@ test("A5.1 reject false 4K readiness after job success scan or failed verificati
   expect(f.selections()).toEqual(before);
   expect(f.db.query("SELECT id FROM lifecycle_versions WHERE acquisition_id=?").values("movie:"+uhd.acquisition!.id))
     .toEqual([[expect.any(String)]]);
-  expect(f.db.query(`SELECT event->>'$.receipt.result.value.result.kind' FROM lifecycle_engine_events
+  expect(f.db.query(`SELECT event->>'$.receipt.result.value.result.kind' FROM engine_trace
     WHERE acquisition_id=? AND event->>'$.receipt.result.kind'='publication' ORDER BY turn DESC LIMIT 1`)
     .values("movie:"+uhd.acquisition!.id)).toEqual([["pending"]]);
   const pending = await moviePages(f, pair, false);

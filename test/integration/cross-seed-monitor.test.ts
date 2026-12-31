@@ -113,7 +113,7 @@ test("a protected seed with a lost link is rechecked and resumes across a worker
     await f.restart();
     await f.collect();
     expect(rechecks).toBe(1);
-    const decisions=()=>f.db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events WHERE target LIKE 'transfer-layout:%' ORDER BY id").values();
+    const decisions=()=>f.db.query("SELECT decision->>'$.effects[0].action.kind' FROM engine_trace WHERE target LIKE 'transfer-layout:%' ORDER BY id").values();
     const waiting=decisions();
     await f.collect();
     expect(decisions()).toEqual(waiting);

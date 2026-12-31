@@ -350,11 +350,11 @@ test("new acquisitions wait under pressure without spending retries, then resume
   const book = repo.catalog.createBook({ title: "Test", author: "Fixture" });
   const { acquisition } = repo.jobs.admit({ kind: "book", bookId: book.id, formats: ["audio"] }).primary!;
   const id = "acquisition:" + acquisition.id;
-  const events = () => db.query("SELECT 1 FROM lifecycle_engine_events WHERE acquisition_id=?").all(acquisition.id);
+  const work = () => db.query("SELECT 1 FROM lifecycle_engine_work WHERE acquisition_id=?").all(acquisition.id);
   for (let i = 0; i < 2; i++) {
     expect(await tick()).toBe(true);
     expect(repo.operations.get(id)).toMatchObject({ status: "waiting", stage: "run", failures: 0 });
-    expect(events()).toHaveLength(0);
+    expect(work()).toHaveLength(0);
     expect(await tick()).toBe(false);
     repo.operations.wake(id);
   }
@@ -362,7 +362,7 @@ test("new acquisitions wait under pressure without spending retries, then resume
   // failure, and the first time the operation should spend a retry.
   free = repo.settings.ensureSettings().retention.minimumFreeBytes;
   await expect(tick()).rejects.toThrow("No indexers are configured");
-  expect(events().length).toBeGreaterThan(0);
+  expect(work()).toHaveLength(1);
   expect(repo.operations.get(id)).toMatchObject({ status: "ready", failures: 1 });
   expect(offline).not.toHaveBeenCalled();
 });

@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { LibraryFormat } from "@podible/application/formats";
 import type { Page } from "@podible/engine/values/engine";
 import type { Some } from "@podible/engine/values/evidence";
-import { appendEvent, recorded } from "@podible/lifecycle/engine-journal";
+import { traceInput } from "@podible/lifecycle/engine-trace";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import type { LibraryStore } from "../../db/library-store";
 import { AUTOBRR_ID_PREFIX } from "../../media/autobrr";
@@ -55,16 +55,15 @@ export function arrival(db:Database, ids:number[]) {
   return {rows,input};
 }
 
-// Store each observation before the cursor or webhook can be acknowledged.
-// The delivery job only schedules consumption of the already durable input.
+// The operation's ordered IDs and their inbox rows commit together before
+// acknowledgement. They recover the same page identity after a restart.
 export function acceptFeed(db:Database, jobs:Pick<LibraryStore,"schedule">,
   source:string, media:LibraryFormat, ids:number[]) {
   if (!db.inTransaction) throw Error("Unfenced release intake");
   enqueueReleaseMatches({
     schedule(command) {
       const job=jobs.schedule(command);
-      const {input}=arrival(db,command.payload.releaseIds);
-      if (!recorded(db,input)) appendEvent(db,input,{sourceJobId:job.id});
+      traceInput(db,()=>arrival(db,command.payload.releaseIds).input,{sourceJobId:job.id});
       return job;
     },
   },source,media,ids);

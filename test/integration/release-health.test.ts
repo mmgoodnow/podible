@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { sealVideoSource, stageVideo } from "../fixtures/video-state";
 import { registrations } from "../../src/runtime/lifecycle-readers";
 import { videoClock, videoProviders } from "../fixtures/video-providers";
@@ -28,7 +29,7 @@ import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtu
 async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "release-health-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const settings = defaultSettings();
   Object.assign(settings.movies, { managedRoot: root, plexViewPath: "/data/views/plex/movies" });
   repo.settings.updateSettings(settings);
@@ -172,7 +173,7 @@ test("nuke repair invalidates only the affected target's prior RSS quality consi
     for (const targetId of [s.request.targetId, unrelated.request.targetId])
       await s.run(s.repo.movies.acquisitions(targetId)[0].id);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
-    expect(s.db.query(`SELECT r.value->>'$.subject' FROM lifecycle_engine_events e, json_each(e.decision,'$.reasons') r
+    expect(s.db.query(`SELECT r.value->>'$.subject' FROM engine_trace e, json_each(e.decision,'$.reasons') r
       WHERE e.source_job_id=? AND r.value->>'$.reason'='not-better'`).values(first.id)).toEqual([["movie:"+s.request.targetId]]);
     const unrelatedCount = s.repo.movies.acquisitions(unrelated.request.targetId).length;
     const { searches, snatches } = s.fixture.stats;
@@ -183,7 +184,7 @@ test("nuke repair invalidates only the affected target's prior RSS quality consi
     const repair = s.repo.movies.acquisitions(s.request.targetId)[0];
     expect(repair).toMatchObject({reason:"recovery", id:report.replacements[0].acquisitionId});
     expect(s.db.query(`SELECT facts->>'$.feed.listings[0].foundBy[0].entry', facts->>'$.defects[0].source.identity'
-      FROM lifecycle_engine_events WHERE acquisition_id=? AND turn=0`).values("movie:"+repair.id))
+      FROM engine_trace WHERE acquisition_id=? AND turn=0`).values("movie:"+repair.id))
       .toEqual([[String(releaseId),old.source.native_id]]);
     const next = s.repo.movies.target(s.request.targetId)!.active_version_id!;
     expect(next).not.toBe(old.versionId);
@@ -317,7 +318,7 @@ test("same-tier replacement cannot retire the old selected movie before exact Pl
     expect(JSON.parse(pending.state_json!)).toMatchObject({wake:"publication-poll"});
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
     expect(await s.links()).toContain(old.file);
-    expect(s.db.query(`SELECT 1 FROM lifecycle_engine_events e
+    expect(s.db.query(`SELECT 1 FROM engine_trace e
       WHERE e.acquisition_id=? AND e.event->>'$.receipt.result.kind'='publication'
         AND e.event->>'$.receipt.result.value.result.kind'='pending'`).all("movie:"+id)).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(2);
@@ -385,7 +386,7 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
     expect(s.report(old.source.id).replacements).toEqual([]);
     expect(s.fixture.stats.snatches).toBe(3);
     for (const owner of [first, repair.acquisitionId]) {
-      expect(s.db.query(`SELECT c.value->>'$.version' FROM lifecycle_engine_events e, json_each(e.decision,'$.changes') c
+      expect(s.db.query(`SELECT c.value->>'$.version' FROM engine_trace e, json_each(e.decision,'$.changes') c
         WHERE e.acquisition_id=? AND c.value->>'$.kind'='activate'`).all("movie:"+owner)).toHaveLength(1);
     }
     const selected = s.repo.movies.version(s.repo.movies.target(s.request.targetId)!.active_version_id!)!;
@@ -402,7 +403,7 @@ async function interruptAfterSelection(s: Awaited<ReturnType<typeof setup>>, acq
   // torrent metadata or acknowledging that the current copy wins.
   const selection = () => s.db.query<{offerKey:string|null},[string]>(`
     SELECT decision->>'$.effects[0].action.release' AS offerKey
-    FROM lifecycle_engine_events WHERE acquisition_id=? AND (
+    FROM engine_trace WHERE acquisition_id=? AND (
       decision->>'$.effects[0].action.kind'='get-file-list' OR
       (json_array_length(decision,'$.effects')=0 AND EXISTS (
         SELECT 1 FROM json_each(decision,'$.reasons') WHERE value->>'$.reason'='not-better')))
@@ -458,7 +459,7 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
     expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
     expect(s.report(old.source.id, "Another report of the same defect").replacements).toEqual(report.replacements);
     await s.run(acquisition.id);
-    expect(s.db.query(`SELECT event->>'$.defect.source.identity' FROM lifecycle_engine_events
+    expect(s.db.query(`SELECT event->>'$.defect.source.identity' FROM engine_trace
       WHERE acquisition_id=? AND event->>'$.kind'='defect'`).values("movie:"+acquisition.id))
       .toEqual([[old.source.native_id]]);
     expect(s.report(old.source.id).replacements).toEqual([]);

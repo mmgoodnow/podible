@@ -69,8 +69,8 @@ test("a multipart audiobook retires old and withdrawn registrations without chan
     const initial = inodes();
     // The current selection and each earlier source must stand on their own
     // even after the original decisions are no longer available for replay.
-    f.db.exec("CREATE TEMP TABLE archived_decisions AS SELECT id,decision FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL");
-    expect(f.db.run("UPDATE lifecycle_engine_events SET decision=NULL WHERE acquisition_id IS NOT NULL").changes)
+    f.db.exec("CREATE TEMP TABLE archived_decisions AS SELECT id,decision FROM engine_trace WHERE acquisition_id IS NOT NULL");
+    expect(f.db.run("UPDATE engine_trace SET decision=NULL WHERE acquisition_id IS NOT NULL").changes)
       .toBeGreaterThan(0);
     const { review,removed }=maintenance(f,[...originalParts,...replacement]);
     const part = current[1]!.path;
@@ -102,7 +102,7 @@ test("a multipart audiobook retires old and withdrawn registrations without chan
     expect(inodes()).toEqual(initial);
     expect(active()).toEqual(selected);
     // The test harness also replays the entire acquisition for comparison.
-    f.db.exec("UPDATE lifecycle_engine_events SET decision=a.decision FROM archived_decisions a WHERE a.id=lifecycle_engine_events.id");
+    f.db.exec("UPDATE engine_trace SET decision=a.decision FROM archived_decisions a WHERE a.id=engine_trace.id");
   }, { original:originalParts }), 60_000);
 
 function thirdPart(root: string) {

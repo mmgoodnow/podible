@@ -1,7 +1,7 @@
 import { defectFactsSchema } from "@podible/lifecycle/defect-facts";
 import { sharedPublicationSchema } from "@podible/lifecycle/shared-publications";
 import { engineWorkSchema, checkpointSchema } from "@podible/lifecycle/engine-work";
-import { journalSchema } from "@podible/lifecycle/engine-journal";
+import { engineCommitSchema } from "@podible/lifecycle/engine-commit";
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
@@ -9,7 +9,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./reservations";
 
-export const revision = 67;
+export const revision = 68;
 export const decisionFactsSchema = defectFactsSchema + sharedPublicationSchema;
 
 // Assign the Plex destination before the first external write. The same
@@ -28,8 +28,8 @@ export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
   installCatalogSuspensions(db);
   installHandoffs(db);
-  db.exec(journalSchema);
   db.exec(engineWorkSchema + checkpointSchema);
+  db.exec(engineCommitSchema);
   db.exec(decisionFactsSchema);
   db.exec(videoLinkSchema);
   db.exec(publicationReviewSchema);
@@ -53,7 +53,7 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
         HAVING count(*)=8`) ||
       !typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='view' AND name='operation_receipts'`)))
     throw Error("Incomplete operation installation");
-  const required = ["lifecycle_engine_terms","lifecycle_engine_readings","lifecycle_engine_events","lifecycle_engine_deliveries","lifecycle_release_sources","lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
+  const required = ["lifecycle_engine_terms","lifecycle_engine_readings","lifecycle_engine_deliveries","lifecycle_release_sources","lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
@@ -62,10 +62,17 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
   if (expected >= 65) required.push("lifecycle_reported_defects","lifecycle_shared_publications");
   if (expected >= 66) required.push("lifecycle_engine_work","lifecycle_engine_wakes");
   if (expected >= 67) required.push("lifecycle_engine_checkpoints","lifecycle_engine_facts","lifecycle_engine_descriptors","lifecycle_engine_seen");
+  if (expected >= 68) {
+    required.push("lifecycle_engine_pending","lifecycle_engine_targets","lifecycle_engine_receipts","lifecycle_engine_clock");
+    if (tables.has("lifecycle_engine_events") ||
+        !typedGet(db,sql`SELECT 1 FROM pragma_table_info('lifecycle_engine_readings') WHERE name='reading'`) ||
+        typedGet(db,sql`SELECT 1 FROM pragma_table_info('lifecycle_engine_deliveries') WHERE name='event_id'`))
+      throw Error("Incomplete engine storage upgrade");
+  } else if (!typedGet(db, sql`SELECT count(*) FROM pragma_table_info('lifecycle_engine_events')
+        HAVING sum(name='acquisition_id' AND type='TEXT')=1 AND sum(name='turn')=1 AND sum(name='job_id')=0`))
+    throw Error("Incomplete lifecycle installation");
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
   if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
-      !typedGet(db, sql`SELECT count(*) FROM pragma_table_info('lifecycle_engine_events')
-        HAVING sum(name='acquisition_id' AND type='TEXT')=1 AND sum(name='turn')=1 AND sum(name='job_id')=0`) ||
       !typedGet(db, sql`SELECT 1 FROM pragma_table_info('lifecycle_selections') WHERE name='acquisition_id' AND type='TEXT'`) ||
       !typedGet(db, sql`SELECT count(*) FROM pragma_table_xinfo('lifecycle_selected_copies') WHERE name IN ('target_id','acquisition_id') AND type='TEXT' HAVING count(*)=2`) ||
       !typedGet(db, sql`SELECT id FROM pragma_foreign_key_list('lifecycle_version_origins')

@@ -55,7 +55,7 @@ test("An RSS episode starts between movie effects and the interrupted movie resu
     expect(observed("file-list")).toEqual([]);
     expect(operations()).toContainEqual([film[0], "ready", 1, 0]);
     const pending = app.sql(`SELECT 'acquisition:'||acquisition_id, event->>'$.kind', event->>'$.receipt.result.kind'
-      FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL AND decision IS NULL`);
+      FROM lifecycle_engine_pending`);
     expect(pending).toEqual([[film[0], "receipt", "discovery"]]);
 
     // Reopening for each admission rules out a private in-memory handoff.

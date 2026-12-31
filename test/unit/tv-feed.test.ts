@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { storeVideo, stageVideo, publishVideo, clearVideo } from "../fixtures/video-state";
 import { feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { expect, test } from "bun:test";
@@ -25,7 +26,7 @@ function release(episode: number, guid: string): SearchResult<"tv"> {
 }
 function setup() {
   const db = openDatabase(":memory:");
-  const repo = testStores(db);
+  const repo = testStores(traceFixture(db));
   const settings = repo.settings.ensureSettings();
   const users = ["first", "second"].map(username => repo.identity.upsertUser({ provider: "local",
     providerUserId: username, username, isAdmin: false }));
@@ -66,7 +67,7 @@ test("published coverage, withdrawn requests, future/undated episodes never trig
   f.repo.tv.withdrawRequest(requested.requestId);
   expect(await feedTask(f.ctx,job)).toBe("done");
   expect(f.acquisitions()).toHaveLength(before);
-  const events = f.db.query("SELECT event->>'$.kind' FROM lifecycle_engine_events WHERE source_job_id=? ORDER BY id");
+  const events = f.db.query("SELECT event->>'$.kind' FROM engine_trace WHERE source_job_id=? ORDER BY id");
   expect(events.values(job.id)).toContainEqual(["batch"]);
   const deliveries = f.db.query("SELECT release_id FROM lifecycle_engine_deliveries WHERE source_job_id=?");
   expect(deliveries.values(job.id)).toEqual([]);

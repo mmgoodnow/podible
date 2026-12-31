@@ -185,7 +185,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
   }
   let session=requireValue(advance(prior));
   // A repair can join a live acquisition after its initial observation.
-  // Every report already has its own committed decision in the journal.
+  // Accepted reports are already current facts.
   session.state={...session.state,defects};
   // The reading keys must keep their actual revision, even after an unrelated
   // addition to the catalog. Apply the same fence to a recovered add receipt.
@@ -319,7 +319,6 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
       }
       media.report?.(decision,state.attempts,session.discovery.listings,session.input.at);
       if (batch.length) media.activate(batch,next.files);
-      if (refresh && session.turn===prior.turn) store.publicationAudience(commit,state.demands);
       if (!next.catalog || !next.policy) throw Error("Lost acquisition scope");
       store.checkpoint(commit,session.setup,session.discovery,saved);
       const committed={...session,last:decision,state:{...next,catalog:next.catalog,policy:next.policy}};

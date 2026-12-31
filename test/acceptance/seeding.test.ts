@@ -40,7 +40,7 @@ test("restart reconciles a lost seed add before rejecting a newly confirmed bad 
   expect(await app.daemon(mirror)).toEqual(paused);
   expect(f.repo.crossSeed.registrationOwner(paused.ref)).toBe(operationId);
   expect(f.repo.reuse.reuseTorrent(paused.ref)?.id).toBe(before.torrentId);
-  expect(f.db.query("SELECT COUNT(*) FROM lifecycle_engine_events WHERE target=? AND decision->>'$.effects[0].action.kind'='reuse-reconcile'")
+  expect(f.db.query("SELECT COUNT(*) FROM engine_trace WHERE target=? AND decision->>'$.effects[0].action.kind'='reuse-reconcile'")
     .values("reuse:"+operationId)).toEqual([[1]]);
   expect(f.repo.crossSeed.optimisticRegistration(operationId)?.torrentId).toBe(before.torrentId);
   expect(before.torrentId).not.toBe(source.id);

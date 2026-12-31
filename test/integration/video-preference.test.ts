@@ -36,7 +36,7 @@ for (const { name, label, member, version, webOnly, hevcOnly, outcome } of cases
     await app.run();
     expect(app.count("accepted")).toBe(outcome === "reject" ? 0 : 1);
     if (outcome !== "reject")
-      expect(app.sql("SELECT event FROM lifecycle_engine_events WHERE event LIKE '%probe-codec%'").length).toBeGreaterThan(0);
+      expect(app.sql("SELECT event FROM engine_trace WHERE event LIKE '%probe-codec%'").length).toBeGreaterThan(0);
     if (outcome === "ready") {
       expect(app.active()).toHaveLength(1);
       const facts = JSON.parse(String(app.sql("SELECT facts_json FROM movie_version_keys")[0]![0]));

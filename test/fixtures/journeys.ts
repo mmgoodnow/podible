@@ -16,7 +16,7 @@ import { queueBookSelection } from "../../src/media/book-selection";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
 import type { WorkerHost } from "./native-worker";
-import * as journals from "@podible/lifecycle/engine-journal";
+import * as journals from "@podible/lifecycle/engine-commit";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -62,10 +62,10 @@ function caller(f: Host, options: RpcOptions = {}) {
 // Leave the verified receipt in the journal, then expire the lease before
 // the next reducer turn can promote the version.
 export function interruptVerifiedPublication(f:Host, onInterrupt?:()=>void) {
-  const journal = journals.journal;
+  const inputs = journals.acquisitionInputs;
   let interrupted = false;
-  return spyOn(journals,"journal").mockImplementation((db,id) => {
-    const store = journal(db,id);
+  return spyOn(journals,"acquisitionInputs").mockImplementation((db,id) => {
+    const store = inputs(db,id);
     return {...store,append(turn,event,facts,metainfo) {
       store.append(turn,event,facts,metainfo);
       if (interrupted || event.kind !== "receipt") return;

@@ -1,3 +1,4 @@
+import { traceFixture } from "../fixtures/engine-history";
 import { operationRow } from "../fixtures/operation-row";
 import { videoProviders } from "../fixtures/video-providers";
 import { forScreenWithdrawal } from "../fixtures/inputs";
@@ -25,7 +26,7 @@ function fixture() {
   const tv = fixtureServices(root, "transmission:" + crypto.randomUUID());
   function open() {
     const db = openDatabase(join(root, "app.sqlite"));
-    const repo = testStores(db);
+    const repo = testStores(traceFixture(db));
     const services = {
       movieServices: movie.services,
       tvServices: tv.services,
@@ -140,7 +141,7 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
     if (ref.nativeId===identity.infoHash) {
       expect(f.app.db.inTransaction).toBe(false);
       expect(f.app.db.query("SELECT native_id FROM lifecycle_transfers").values()).toEqual([[ref.nativeId]]);
-      expect(f.app.db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL ORDER BY id DESC LIMIT 1").values()).toEqual([["resume-transfer"]]);
+      expect(f.app.db.query("SELECT decision->>'$.effects[0].action.kind' FROM engine_trace WHERE acquisition_id IS NOT NULL ORDER BY id DESC LIMIT 1").values()).toEqual([["resume-transfer"]]);
     }
     await originalResume(ref);
   };
@@ -148,7 +149,7 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   expect(saved.stage).toBe("run");
   const acquisitionId = saved.id.slice("acquisition:".length);
   const intent = () => f.app.db.query<{action:string},[string]>(`
-    SELECT decision->'$.effects[0].action' AS action FROM lifecycle_engine_events
+    SELECT decision->'$.effects[0].action' AS action FROM engine_trace
     WHERE acquisition_id=? AND decision->>'$.effects[0].action.kind'='add' ORDER BY turn`).all(acquisitionId);
   const pinned = intent();
   expect(pinned).toHaveLength(1);
@@ -160,8 +161,8 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
   // binds a transfer. A reconciliation must refer to that same intent.
   const holds = () => f.app.db.query<{id:string},[string]>(`
     WITH latest AS (
-      SELECT decision->'$.effects[0]' AS effect FROM lifecycle_engine_events
-      WHERE acquisition_id=? ORDER BY turn DESC LIMIT 1
+      SELECT decision->'$.effects[0]' AS effect FROM lifecycle_engine_checkpoints
+      WHERE acquisition_id=?
     )
     SELECT CASE effect->>'$.action.kind' WHEN 'add' THEN effect->>'$.id'
       WHEN 'reconcile' THEN effect->>'$.action.original' END AS id
@@ -232,7 +233,7 @@ async function interruptedAdd(media: "movies" | "tv", outcome: "eligible" | "ove
     expect(stats.searches).toBe(replace ? 2 : 1);
     expect(links().map(row => row.native_id).sort()).toEqual([...sends].sort());
     expect(holds()).toEqual([]);
-    const decisions = f.app.db.query(`SELECT r.value->>'$.reason' FROM lifecycle_engine_events e,
+    const decisions = f.app.db.query(`SELECT r.value->>'$.reason' FROM engine_trace e,
       json_each(e.decision,'$.reasons') r WHERE acquisition_id=? AND r.value->>'$.reason' IN ('preferred','oversize')
       ORDER BY e.turn,r.key`).values(acquisitionId).flat();
     expect(decisions).toEqual(replace ? ["preferred","oversize","preferred"] : ["preferred"]);
@@ -286,8 +287,8 @@ async function interruptedPublication(ambiguous: boolean) {
   await f.app.tick();
   f.app.repo.operations.signalTransfers();
   const saved=await f.interrupted(job);
-  const pending=()=>f.app.db.query(`SELECT decision->'$.effects[0]' FROM lifecycle_engine_events
-    WHERE acquisition_id=? ORDER BY turn DESC LIMIT 1`).values(saved.id.slice("acquisition:".length));
+  const pending=()=>f.app.db.query(`SELECT decision->'$.effects[0]' FROM lifecycle_engine_checkpoints
+    WHERE acquisition_id=?`).values(saved.id.slice("acquisition:".length));
   const grant=pending();
   expect(JSON.parse(String(grant[0]![0])).action.kind).toBe("publish");
   const joined=await f.app.rpc<Result>("movies.request",params,"second");
@@ -304,7 +305,7 @@ async function interruptedPublication(ambiguous: boolean) {
     expect(f.reopen().operation(job).status).toBe("done");
     const result=await f.app.rpc<{request:{available:boolean}}>("requests.get",{requestId:joined.request.id},"second");
     expect(result.request.available).toBe(true);
-    expect(f.app.db.query(`SELECT event->>'$.receipt.result.notice.actor' FROM lifecycle_engine_events
+    expect(f.app.db.query(`SELECT event->>'$.receipt.result.notice.actor' FROM engine_trace
       WHERE event->>'$.receipt.result.kind'='delivered'`).values()).toEqual([[String(f.users[1])]]);
   }
   expect(seen).toEqual([expect.any(String),seen[0]!]);
@@ -322,7 +323,7 @@ async function interruptedRemoval(ambiguous: boolean) {
     expect(()=>assertTorrentDatabaseWritable(s.db,s.ref)).toThrow("retiring");
     const reads=s.readCount();
     using db=openDatabase(s.db.filename);
-    const repo=testStores(db);
+    const repo=testStores(traceFixture(db));
     if (ambiguous) s.setRecord({...original,id:original.id+100});
     await s.sweep("books",{db,repo});
     expect(s.readCount()).toBeGreaterThan(reads);

@@ -91,7 +91,7 @@ async function checkDelivery(sweep: Sweep, f: Fixture, kind: "movie_feed_match" 
   expect(expired).toThrow(LostLease);
   const rows = f.db.query(`
     SELECT i.format, d.release_id, f.state, f.event, f.decision FROM lifecycle_engine_deliveries d
-    JOIN lifecycle_engine_events f ON f.event_id=d.event_id AND f.source_job_id=d.source_job_id
+    JOIN engine_trace f ON f.source_job_id=d.source_job_id
     JOIN json_each(f.decision,'$.changes') c ON c.value->>'$.kind'='assign' AND f.acquisition_id IS NULL
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=d.acquisition_id AND m.item_id=c.value->>'$.item'
     JOIN lifecycle_items i ON i.id=m.item_id WHERE d.source_job_id=?`).values(id);

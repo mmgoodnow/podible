@@ -8,7 +8,10 @@ const route = "src/runtime/persistence/engine-feed.ts";
 const reservation = "src/runtime/persistence/engine-feed-storage.ts";
 const binding = "src/worker/bindings/discovery.ts";
 const admission = "src/db/lifecycle/admission-evidence.ts";
-const journal = "packages/lifecycle/engine-journal.ts";
+const commit = "packages/lifecycle/engine-commit.ts";
+const trace = "packages/lifecycle/engine-trace.ts";
+const readings = "packages/lifecycle/engine-readings.ts";
+const historyUpgrade = "src/db/lifecycle/history-upgrade.ts";
 const work = "packages/lifecycle/engine-work.ts";
 const step = "packages/engine/step.ts";
 const collector = "packages/engine/reachability.ts";
@@ -33,14 +36,14 @@ const candidates = "packages/engine/reuse-candidates.ts";
 const matcher = "packages/engine/reuse-match.ts";
 const layout = "src/media/reuse-plan.ts";
 const required = new Map([
-  [route, [intake, matching, targets, reservation, journal, gateway, seed]],
-  [intake, [journal]], [binding, [intake]], ["src/http.ts", [intake]],
+  [route, [intake, matching, targets, reservation, commit, gateway, seed]],
+  [binding, [intake]], ["src/http.ts", [intake]],
   [allocation,[gateway]], [dispatcher,[lifecycle]], [scheduling,[reservation]], [step,[demand, seedDecision, candidates, collector]],
-  [journal, [work]], [gateway, [step, journal]], [view, [gateway]], [lifecycle, [gateway, driver, host, seedAdapter, seedStore, seed, scheduling]],
+  [commit, [work]], [gateway, [step, commit]], [view, [gateway]], [lifecycle, [gateway, driver, host, seedAdapter, seedStore, seed, scheduling]],
   [seed, [gateway, seedStore]], [driver, [gateway]],
   [seedDecision, [matcher]], [candidates, [matcher]], [layout, [matcher]],
 ]);
-const boundaries = [matching, targets, intake, route, reservation, binding, admission, journal, work, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling, driver, seed, seedStore, seedAdapter, seedDecision, candidates, matcher, layout];
+const boundaries = [matching, targets, intake, route, reservation, binding, admission, commit, work, step, host, gateway, view, lifecycle, allocation, dispatcher, scheduling, driver, seed, seedStore, seedAdapter, seedDecision, candidates, matcher, layout];
 const privateDecisions = /^packages\/engine\/(?:consider|offer|quality|plans|consolidation|receipts|apply|reuse|reuse-candidates|transfer-repair)\.ts$/;
 // Readers and catalog adapters translate names into evidence. A decision
 // must survive substituting an opaque family and quality vocabulary.
@@ -68,9 +71,9 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
         (dep === matcher && file !== layout && !file.startsWith("packages/engine/")) ||
         (dep === seedStore && ![lifecycle, seed].includes(file)) ||
         (dep === seedAdapter && file !== lifecycle) ||
-        (dep === work && ![journal, gateway, "src/db/lifecycle/installation.ts", "src/db/lifecycle/work-upgrade.ts"].includes(file)) ||
+        (dep === work && ![commit, gateway, "src/db/lifecycle/installation.ts", "src/db/lifecycle/work-upgrade.ts"].includes(file)) ||
         (dep === collector && file !== step) ||
-        (dep === replay && file !== "src/db/lifecycle/work-upgrade.ts") ||
+        (dep === replay && !["src/db/lifecycle/work-upgrade.ts", historyUpgrade].includes(file)) ||
         (dep === step && ![gateway, replay].includes(file)) ||
         (privateDecisions.test(dep) && !file.startsWith("packages/engine/")) ||
         (([admission, reservation, binding, gateway, "src/worker/indexer-feeds.ts"].includes(file) ||
@@ -83,17 +86,21 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
   // Include overloads, renamed imports and re-exports. Transpilation alone
   // drops declarations and would miss a second public decision signature.
   for (const [file, source] of files) {
-    if (file !== journal && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:events|deliveries|terms|readings)\b/i.test(source))
-      errors.push(file + " writes the engine journal");
+    // The upgrade is the only reader of legacy payloads. Even the commit
+    // gateway must resume without a diagnostic recording or event history.
+    if (/\blifecycle_engine_events\b/i.test(source) && ![historyUpgrade, "src/db/lifecycle/installation.ts",
+        "src/db/lifecycle/publication-upgrade.ts", "src/db/lifecycle/work-upgrade.ts"].includes(file))
+      errors.push(file + " uses retired engine history");
+    if (file !== historyUpgrade && /\brestoreExecution\b/.test(source) && file !== commit)
+      errors.push(file + " imports execution state outside installation");
+    if (/\bengine_trace\b/i.test(source) || (file !== trace && /\b(?:captureEngineTrace|observeEngine)\b/.test(source)))
+      errors.push(file + " depends on diagnostics");
+    if (file !== commit && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:pending|clock|targets|receipts|deliveries|terms)\b/i.test(source))
+      errors.push(file + " writes engine state outside the commit gateway");
+    if (file !== readings && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_readings\b/i.test(source))
+      errors.push(file + " writes the reader cache outside its storage adapter");
     if (file !== work && /\b(?:update|insert(?:\s+or\s+\w+)?\s+into|delete\s+from|replace\s+into)\s+["`\[]?lifecycle_engine_(?:checkpoints|facts|descriptors|seen)\b/i.test(source))
       errors.push(file + " writes acquisition checkpoints outside current work");
-    if (/\blifecycle_engine_events\b/i.test(source)) {
-      if (file !== "src/db/lifecycle/publication-upgrade.ts" && /\$\.(?:changes|effects|wakes)\b/.test(source))
-        errors.push(file + " rebuilds current facts from historical engine decisions");
-      // Only journal removal compares the last turn to reject a stale cursor.
-      if (file !== journal && /\bmax\s*\(\s*(?:\w+\.)?turn\s*\)/i.test(source))
-        errors.push(file + " infers the current turn from engine history");
-    }
     if (source.includes("lifecycle_engine_feed_decisions")) errors.push(file + " uses the separate feed journal");
     if (isolated.test(file)) errors.push("Retired workflow " + file);
     if (file === "packages/engine/consolidation.ts" || file === "packages/policy/quality.ts")
@@ -131,7 +138,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     if (file === "src/library/quality-agent.ts") errors.push("Retired book reviewer " + file);
     if (retiredBookWorkflow.test(source) && !file.endsWith(".sql"))
       reject(file, retiredBookWorkflow, "uses the retired book upgrade workflow");
-    if (!file.startsWith("packages/engine/") && !edges.get(file)?.has(demand) && !edges.get(file)?.has(step) && !edges.get(file)?.has(journal)) continue;
+    if (!file.startsWith("packages/engine/") && !edges.get(file)?.has(demand) && !edges.get(file)?.has(step) && !edges.get(file)?.has(commit)) continue;
     const scan = createScanner(true, undefined, source);
     let declarations = 0, previous = "";
     while (scan.scan() !== SyntaxKind.EndOfFile) {
@@ -148,7 +155,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
       }
       if (file === step && previous === "function" && token === "step") declarations++;
       if (file !== gateway && ((edges.get(file)?.has(step) && token === "step") ||
-          (edges.get(file)?.has(journal) && token === "commitEvent") ||
+          (edges.get(file)?.has(commit) && token === "commitEvent") ||
           ((previous === "import" || previous === "export") && token === "*"))) {
         errors.push(file + " bypasses the decision gateway");
         break;
@@ -194,7 +201,7 @@ export function discoveryViolations(files: Map<string, string>, edges: Graph) {
     "admission assigned work to a job or planned outside step");
   reject(scheduling, /\b(?:jobs|JobStore|jobId|job_executions|job_id)\b/, "acquisition scheduling depends on a job");
   reject(invoker, /\b(?:dispatchLifecycle|driveLifecycle|projectContinuation)\b/, "acquisition dispatched as a job");
-  for (const file of [host, lifecycle, journal, session, "src/runtime/persistence/engine-request.ts"])
+  for (const file of [host, lifecycle, commit, session, "src/runtime/persistence/engine-request.ts"])
     reject(file, /\b(?:job_id|jobId|job_executions|execution_generation|JobRow|BaseTurn)\b/,
       "acquisition execution depends on a job");
   reject(matching, /\b(?:active|busy|quality|policy|defaults|coverage|edition|eligibleAt|upgrade|transfer|owners|format|fetch|Bun|process|globalThis)\b/,
@@ -227,7 +234,7 @@ export function checkDiscoveryControls() {
   const edges: Graph = new Map([...required].map(([file, deps]) => [file, new Set(deps)]));
   const files = new Map(boundaries.map(f => [f, ""]));
   edges.set(replay,new Set([step]));
-  edges.set(host,new Set([journal]));
+  edges.set(host,new Set([commit]));
   edges.set(admission, new Set([demand]));
   files.set(step, "export function step() {}");
   files.set(dispatcher, "export function pump(work) { return lifecycle.run(work) }");
@@ -268,7 +275,7 @@ export function checkDiscoveryControls() {
     [step, "export function step(i: string): void; export function step(i: unknown) {}"],
     [step, "export function step() {} type FeedDecision = unknown"],
     [replay, 'import { step as evaluate } from "@podible/engine/step"'],
-    [route, files.get(route)! + '; import { commitEvent as save } from "@podible/lifecycle/engine-journal"'],
+    [route, files.get(route)! + '; import { commitEvent as save } from "@podible/lifecycle/engine-commit"'],
     [admission, 'import {reserveItems as choose} from "@podible/engine/demand"'],
     [allocation, 'function project() { ensureJob() }'],
     [host, 'export const owner = input.jobId'],
@@ -304,10 +311,17 @@ export function checkDiscoveryControls() {
     ["src/db/lifecycle/book-versions.ts", "export const winner = chooseBookPublications(db, id)"],
     ["src/runtime/persistence/engine-book-output.ts", "if (acceptCandidate(copy)) publish(copy)"],
     [host, 'db.run("UPDATE lifecycle_engine_events SET decision = ?")'],
+    [commit, 'db.query("SELECT event FROM engine_trace")'],
+    [host, 'const history = captureEngineTrace(db)'],
+    [host, 'restoreExecution(db, oldInputs)'],
+    [host, 'db.run("UPDATE lifecycle_engine_pending SET event = ?")'],
+    [host, 'db.run("DELETE FROM lifecycle_engine_targets")'],
+    [host, 'db.run("DELETE FROM lifecycle_engine_receipts")'],
+    [host, 'db.run("DELETE FROM lifecycle_engine_readings")'],
     [host, 'db.run("UPDATE lifecycle_engine_facts SET value = ?")'],
     [host, `db.query("SELECT c.value FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.changes') c")`],
     [host, `db.query("SELECT MAX(e.turn) FROM lifecycle_engine_events e WHERE e.acquisition_id = ?")`],
-    [journal, `db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events ORDER BY turn DESC LIMIT 1")`],
+    [commit, `db.query("SELECT decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events ORDER BY turn DESC LIMIT 1")`],
     [host, `db.query("SELECT w.value FROM lifecycle_engine_events e JOIN json_each(e.decision,'$.wakes') w")`],
   ] as const) {
     assert.equal(discoveryViolations(new Map(files).set(file, source), edges).length, 1, source);

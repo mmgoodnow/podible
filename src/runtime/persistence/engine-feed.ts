@@ -4,7 +4,7 @@ import type { LibraryFormat } from "@podible/application/formats";
 import type { BatchIndex, Decision, Event, Facts, File, Inspection, Slice } from "@podible/engine/values/engine";
 import type { Catalog } from "@podible/engine/values/evidence";
 import type { Registration } from "@podible/engine/values/family";
-import { assignFeed, indexTerms, type Commit } from "@podible/lifecycle/engine-journal";
+import { assignFeed, indexTerms, type Commit } from "@podible/lifecycle/engine-commit";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { listing, type FeedOffer } from "../../media/lifecycle-listings";
 import type { ReleaseOffer } from "../../media/release-offer";
@@ -184,7 +184,9 @@ function readGroup(db: Database, registry: Registry, registration: Registration,
   sourceJobId:number, target:number, claims:Claim[]) {
   const {media,ids,listings,index}=group;
   const {catalog,key,state,at}=evidenceFor(db,registration,group,claims,sourceJobId);
-  const origin={sourceJobId,target:String(target)};
+  // These IDs are minted and consumed inside this transaction. A retry
+  // reconsiders current claims, while the durable page keeps its identity.
+  const origin={sourceJobId,target:String(target),ephemeral:true as const};
   function project(decision: Decision,next: Facts,commit:Commit) {
     if (next.versions.length && next.readings.length)
       forwardCandidates(db,next,{scope:{media,targetId:target},rows:offers(db,ids)});

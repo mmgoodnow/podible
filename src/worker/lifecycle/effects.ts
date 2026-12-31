@@ -213,7 +213,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         query:query.id,text:query.text}}));
       const {input,facts}=await observeListings(rows,setup,discovery,boundary,session.input.id);
       // Use viable results immediately. Only an unresolved search needs the
-      // earliest retry deadline, and only the deadline goes into the journal.
+      // earliest retry deadline, and only the deadline needs to persist.
       const retryAt=deferred?.map(row=>row.retryAt).sort()[0];
       return {result:{kind:"discovery",search:{...search,status:"answered",...(retryAt && {retryAt})},batches:[input]},facts};
     }
@@ -469,7 +469,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           await io.client.resume(ref);
         }
       }
-      // A denied add can still have happened. Keep custody and journal the
+      // A denied add can still have happened. Keep custody and record the
       // new admission alongside this receipt, including the verified hash.
       const facts:Discovery|undefined=blocked()?{
         offers:[{...offer(release),infoHash:meta.infoHash}],listings:[],devices:[],

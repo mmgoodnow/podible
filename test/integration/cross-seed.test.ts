@@ -8,6 +8,10 @@ import path from "node:path";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { InventoryStore } from "@podible/lifecycle/store";
+import { descriptor } from "@podible/lifecycle/engine-commit";
+import { lastDecision } from "@podible/lifecycle/engine-decision";
+import { openDatabase } from "../../src/db";
+import { previousDatabase } from "../fixtures/operation-upgrade";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { MetainfoHttpError } from "../../src/media/offers";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -673,7 +677,25 @@ test("a lost add checkpoint reconciles the same owned record and never repeats p
   const before=f.repo.crossSeed.optimisticRegistration(command.operationId)!;
   expect(before.ref.nativeId).toBe(app.hash(mirror));
   expect(app.count("seed-start")).toBe(0);
+  const target=app.owner(command).id;
+  const state=lastDecision(f.db,target);
+  expect(state?.last?.effects[0]?.action.kind).toBe("reuse-add");
+  expect(descriptor(f.db,target)?.length).toBeGreaterThan(0);
+  // The metadata came from an earlier observation than the interrupted add.
+  // An upgraded installation must keep the same binding and descriptor.
+  const snapshot=path.join(f.root,"interrupted-67.sqlite");
+  previousDatabase(f.db,snapshot,67).close();
+  {
+    using upgraded=openDatabase(snapshot);
+    expect(lastDecision(upgraded,target)?.last).toEqual(state!.last);
+    expect(descriptor(upgraded,target)).toEqual(descriptor(f.db,target));
+  }
+  await fs.writeFile(path.join(f.root,"disable-trace"),"");
+  f.db.exec("DROP TABLE engine_trace");
   await app.run();
+  expect(app.sql("SELECT name FROM sqlite_schema WHERE name IN ('engine_trace','lifecycle_engine_events')")).toEqual([]);
+  expect(lastDecision(f.db,target)).toBeUndefined();
+  expect(descriptor(f.db,target)).toBeUndefined();
   expect(app.receipt(command).outcome).toMatchObject({kind:"seeding",torrentId:before.torrentId});
   expect(app.subjects("linked-add")).toEqual([app.hash(mirror)]);
   expect(app.subjects("seed-start")).toEqual([app.hash(mirror)]);
@@ -866,7 +888,7 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
     reuseWork.concurrency=2;
     running.push(ports.tick(),ports.tick());
     const deadline=Date.now()+5000;
-    while (app.sql(`SELECT target FROM lifecycle_engine_events
+    while (app.sql(`SELECT target FROM engine_trace
       WHERE json_extract(decision,'$.effects[0].action.kind')='reuse-add'`).length!==2) {
       if (Date.now()>deadline) throw Error("Both targets must have authorized the add before either can reserve it");
       await Bun.sleep(10);

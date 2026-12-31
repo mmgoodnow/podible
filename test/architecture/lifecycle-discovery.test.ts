@@ -91,10 +91,10 @@ async function setup(f: Awaited<ReturnType<typeof fixture>>, { includeFuture = f
     FROM release_inbox i ORDER BY i.id`).all() as {id:number;endpoint:string;seen:string;title:string;provider:string}[];
   const notices = () => sql("SELECT key FROM app_state WHERE key LIKE 'notifications:delivery:v1:pending:%'");
   const actions = () => sql(`SELECT acquisition_id,event_id,turn,at,event->>'$.kind',
-    decision->>'$.effects[0].action.kind' FROM lifecycle_engine_events ORDER BY acquisition_id,turn`);
+    decision->>'$.effects[0].action.kind' FROM engine_trace ORDER BY acquisition_id,turn`);
   const origins = () => sql(`SELECT l.value->>'$.title',l.value->>'$.id',p.value->>'$.transport',
     p.value->>'$.entry',p.value->>'$.endpoint',p.value->>'$.firstSeenAt'
-    FROM lifecycle_engine_events e JOIN json_each(e.facts,'$.listings') l
+    FROM engine_trace e JOIN json_each(e.facts,'$.listings') l
     JOIN json_each(l.value,'$.foundBy') p WHERE e.acquisition_id IS NOT NULL AND p.value->>'$.via'='feed'`);
   const operations = () => sql(`SELECT receipt,kind,status,due_ms FROM operations WHERE kind NOT IN ('acquisition','reuse')
     UNION ALL
@@ -121,7 +121,7 @@ async function save(f: Awaited<ReturnType<typeof fixture>>, name: string, observ
   await writeFile(join(target, "observations.json"), JSON.stringify({ ...observations, replay }, null, 2));
   await copyFile(join(f.root, "external.jsonl"), join(target, "external.jsonl"));
   const turns = f.db.query(`SELECT id,event_id,acquisition_id,turn,at,event,state,facts,decision
-    FROM lifecycle_engine_events ORDER BY id`).all();
+    FROM engine_trace ORDER BY id`).all();
   await writeFile(join(target, "journal.json"), JSON.stringify(turns, null, 2));
 }
 
@@ -184,12 +184,12 @@ for (const intake of ["push", "rss"] as const) test("S02." + intake + " reaches 
     if (intake === "rss") {
       expect(ambiguousOrigins).toHaveLength(1);
       const unresolved = app.sql(`SELECT l.value->>'$.listing',json_array_length(l.value,'$.prospects'),
-        l.value->>'$.unresolved[0].reason' FROM lifecycle_engine_events e
+        l.value->>'$.unresolved[0].reason' FROM engine_trace e
         JOIN json_each(coalesce(e.event->'$.reading.results',e.event->'$.receipt.result.value.results')) l
         WHERE e.acquisition_id IS NOT NULL AND l.value->>'$.unresolved[0].reason' IS NOT NULL`);
       expect(unresolved).toEqual([[ambiguousOrigins[0]![1], 0, "missing-evidence"]]);
     } else expect(ambiguousOrigins).toEqual([]);
-    expect(app.sql("SELECT facts->>'$.policy.assistance.mode' FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL AND turn=0")).toEqual([["off"]]);
+    expect(app.sql("SELECT facts->>'$.policy.assistance.mode' FROM engine_trace WHERE acquisition_id IS NOT NULL AND turn=0")).toEqual([["off"]]);
     const deliveries = app.sql("SELECT acquisition_id,release_id,source_job_id FROM lifecycle_engine_deliveries");
     expect(deliveries.some(d => d[0] === app.waiting[0] && d[1] === original.id)).toBe(true);
     expect(app.actions().some(r => r[0] === app.waiting[0] && r[4] === "batch")).toBe(true);
@@ -297,7 +297,7 @@ test("a push wakes the same acquisition while the worker's title search is still
     expect(flow.find(c => c.kind === "accepted")?.subject).toBe(sourceRow(root, clear).infoHash!);
     expect(app.count("search")).toBe(1);
     expect(app.count("model")).toBe(0);
-    expect(app.sql("SELECT DISTINCT acquisition_id FROM lifecycle_engine_events WHERE acquisition_id IS NOT NULL")).toEqual([[app.waiting[0]!]]);
+    expect(app.sql("SELECT DISTINCT acquisition_id FROM engine_trace WHERE acquisition_id IS NOT NULL")).toEqual([[app.waiting[0]!]]);
     expect(app.sql("SELECT acquisition_id FROM lifecycle_engine_deliveries")).toEqual([[app.waiting[0]!]]);
     expect(app.operations().every(row => row[2] === "done")).toBe(true);
     expect(app.notices()).toHaveLength(1);

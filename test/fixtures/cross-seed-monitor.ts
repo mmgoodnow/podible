@@ -1,3 +1,4 @@
+import { traceFixture } from "./engine-history";
 import { operationRow } from "./operation-row";
 import { forStateWrite } from "./inputs";
 import { expect } from "bun:test";
@@ -20,7 +21,7 @@ import { testWorker } from "../fixtures/native-worker";
 export async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic") {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "optimistic-monitor-")));
   const app = path.join(root, "app.sqlite");
-  let db = openDatabase(app); let repo = testStores(db);
+  let db = openDatabase(app); let repo = testStores(traceFixture(db));
   const settings = repo.settings.ensureSettings(); settings.movies.managedRoot = root; repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "monitor", username: "monitor", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
@@ -106,6 +107,6 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
       inFlightJobId = id;
       db.run("UPDATE operations SET status='ready',due_ms=? WHERE id=?", [Date.now()+3600000,run]);
     },
-    restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = testStores(db); },
+    restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = testStores(traceFixture(db)); },
     close: async () => { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }

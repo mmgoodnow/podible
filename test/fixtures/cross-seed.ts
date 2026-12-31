@@ -1,3 +1,4 @@
+import { traceFixture } from "./engine-history";
 import { storeVideo } from "./video-state";
 import { forMovieAdmission, forStateWrite } from "./inputs";
 import { finishFixtureVideo } from "./pressure";
@@ -18,7 +19,7 @@ export async function fixture(cancelAcquisition=false) {
   const original = "abcdefgh";
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-cross-seed-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
-  const repo = testStores(db), settings = repo.settings.ensureSettings();
+  const repo = testStores(traceFixture(db)), settings = repo.settings.ensureSettings();
   settings.movies.managedRoot = root; repo.settings.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
