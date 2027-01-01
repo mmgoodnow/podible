@@ -13,6 +13,8 @@ test("the worker rejects misleading book titles and preserves multipart gaps thr
     ["Dune", "Frank Herbert", "Dune Messiah Frank Herbert", "Dune", "skip"],
     ["Dune", "Frank Herbert", "Dune Brian Herbert", "Dune Brian Herbert", "skip"],
     ["Dune", "Frank Herbert", "Dune Frank Herbert", "Frank Herbert - Dune Messiah", "skip"],
+    ["Dune", "Frank Herbert", "Dune Messiah by Frank Herbert [English / MP3]", "Dune", "skip"],
+    ["Dune", "Frank Herbert", "Dune by Frank Herbert [English / MP3]", "Frank Herbert - Dune", "play"],
     ["Dune", "Frank Herbert", "Dune by Frank Herbert", "Frank Herbert - Dune", "play"],
     ["Red Rising", "Pierce Brown", "Red Rising Pierce Brown GA Vol II", "Red Rising Pierce Brown GA Vol II", "wait"],
     ["1984", "George Orwell", "1984 George Orwell", "1984", "play"],

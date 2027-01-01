@@ -53,7 +53,6 @@ export function defaultSettings(overrides?: SettingsOverrides): AppSettings {
     },
     agents: {
       apiKey: "",
-      editionPreference: "",
       timeoutMs: 30000,
     },
     notifications: parseNotificationSettings(undefined),
@@ -188,8 +187,6 @@ export function parseSettings(value: string): AppSettings {
     },
     agents: {
       apiKey: typeof parsedAgents.apiKey === "string" ? parsedAgents.apiKey : defaults.agents.apiKey,
-      editionPreference:
-        typeof parsedAgents.editionPreference === "string" ? parsedAgents.editionPreference : defaults.agents.editionPreference,
       timeoutMs:
         typeof parsedAgents.timeoutMs === "number" && Number.isFinite(parsedAgents.timeoutMs)
           ? Math.max(1000, Math.trunc(parsedAgents.timeoutMs))

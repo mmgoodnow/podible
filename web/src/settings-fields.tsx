@@ -185,25 +185,13 @@ function rowField<T>(form: SettingsForm, collection: string, index: number, key:
 }
 
 export function BookSettings({ form }: { form: SettingsForm }) {
-  const root = fields(form), feed = root.group("feed"), agents = root.group("agents");
-  return <>
-    <SettingsGroup title="Reader feed">
-      <Grid>
-        <TextField label="Feed title" field={feed.field("title")} help="Name shown for your library in feed readers." />
-        <TextField label="Feed author" field={feed.field("author")} help="Author or publisher credited on the feed." />
-      </Grid>
-    </SettingsGroup>
-    <SettingsGroup title="Edition matching">
-      <EditionPreference field={agents.field("editionPreference")} />
-    </SettingsGroup>
-  </>;
-}
-
-function EditionPreference({ field }: { field: Field<string> }) {
-  const label = "Edition preference";
-  return <Frame field={field} label={label} help="Applies only to the audiobook search planner. For automatic downloads, request a specific performance on the book page.">
-    {props => <textarea {...props} rows={4} value={field.value} onChange={event => field.set(event.target.value, label)} />}
-  </Frame>;
+  const feed = fields(form).group("feed");
+  return <SettingsGroup title="Reader feed">
+    <Grid>
+      <TextField label="Feed title" field={feed.field("title")} help="Name shown for your library in feed readers." />
+      <TextField label="Feed author" field={feed.field("author")} help="Author or publisher credited on the feed." />
+    </Grid>
+  </SettingsGroup>;
 }
 
 export function AiSettings({ form }: { form: SettingsForm }) {

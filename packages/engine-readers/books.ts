@@ -127,7 +127,9 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
       evidence: "either", use: ["quality", "join"] },
   ];
   const interpret = reader(format, fields, (catalog, source) => {
-    const filename = source.text.split(/[\\/]/).pop()!;
+    // A listing can use a slash between tags such as [English / MP3].
+    // Directory semantics apply only to a member of a release.
+    const filename = source.file ? source.text.split(/[\\/]/).pop()! : source.text;
     if (/(?:^|[ ._-])(?:sample|preview|trailer)(?:[ ._-]|$)/i.test(filename)) return "extra-or-archive";
     const names = [...catalog.groups.flatMap(g => g.names), ...catalog.subjects.flatMap(s => s.titles)];
     const title = titleContext(filename, names);
@@ -165,7 +167,7 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     return { matches, inferred, part };
   }, ["performance", "narrator"]);
   return {
-    format, fields, schema: "1", readerVersion: "books-4", defaults: { default: profile("container", containers.slice(0, 2)) },
+    format, fields, schema: "1", readerVersion: "books-5", defaults: { default: profile("container", containers.slice(0, 2)) },
     ...(format === "audiobook" && { playback: "gap-free", source: "audio" }),
     reader: {
       readListings: interpret.readListings,

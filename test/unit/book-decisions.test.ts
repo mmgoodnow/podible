@@ -166,7 +166,7 @@ const offer: TorznabResult = {
   title: "Dune Frank Herbert [EPUB]", mediaType: "ebook", provider: "fixture", guid: "private-guid",
   url: "https://fixture.invalid/download?key=private-indexer-key", sizeBytes: 100, seeders: 5, leechers: 0, infoHash: null, raw: {},
 };
-const settings = defaultSettings({ agents: { ...defaultSettings().agents, apiKey: options.apiKey, editionPreference: "Narrated only" } });
+const settings = defaultSettings({ agents: { ...defaultSettings().agents, apiKey: options.apiKey } });
 const singletonAnswer = { ...answer, confidence: 0.98, probabilities: [{ value: "c1", probability: 0.98 }, { value: "abstain", probability: 0.02 }] };
 
 function searchFixture(db: Database) {

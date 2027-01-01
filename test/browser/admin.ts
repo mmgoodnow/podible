@@ -263,8 +263,7 @@ async function verify() {
 
   await page.getByRole("button", { name: "Clear OpenAI API key", exact: true }).click();
   await openSettings("Books & feed");
-  const editionPreference = "Prefer full-cast audio.\nKeep unabridged narration when available.";
-  await page.locator("textarea").and(page.getByLabel("Edition preference", { exact: true })).fill(editionPreference);
+  assert.equal(await page.getByLabel("Edition preference", { exact: true }).count(), 0);
   await openSettings("Indexers");
   const indexerTable = page.getByRole("table", { name: "Discovered indexers" });
   const discoveredRow = indexerTable.getByRole("row").filter({ has: page.getByRole("rowheader", { name: "Fixture Prowlarr indexer", exact: true }) });
@@ -301,7 +300,7 @@ async function verify() {
   await page.getByText("Settings saved.", { exact: true }).waitFor();
   const grouped = (await rpc("settings.get")).result;
   const [best, second, ...rest] = [...saved.movies.qualityPolicy.tiers].reverse();
-  assert.deepEqual(grouped, { ...otherEdit, agents: { ...saved.agents, apiKey: "", editionPreference },
+  assert.deepEqual(grouped, { ...otherEdit, agents: { ...saved.agents, apiKey: "" },
     torznab: [{ name: "Fixture Torznab", baseUrl: torznabUrl, apiKey: "torznab-replacement-fixture", categories: { audio: "3030,3040" } }],
     movies: { ...saved.movies, qualityPolicy: { ...saved.movies.qualityPolicy, tiers: [second, best, ...rest].reverse() } },
     retention: { minimumFreeBytes: 2.5 * 1024 ** 3 },
@@ -319,7 +318,7 @@ async function verify() {
   await page.setViewportSize({ width: 390, height: 844 });
   await openSettings("Books & feed");
   await title.waitFor();
-  assert.equal(await page.getByLabel("Edition preference", { exact: true }).inputValue(), editionPreference);
+  assert.equal(await title.inputValue(), grouped.feed.title);
   const mobileTitleHelp = (await titleHelp.boundingBox())!;
   assert.ok((await title.boundingBox())!.y >= mobileTitleHelp.y + mobileTitleHelp.height, "Mobile controls should stack below their descriptions");
   await page.evaluate("scrollTo(0, 0)");

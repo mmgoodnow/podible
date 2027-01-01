@@ -219,7 +219,6 @@ Bridge constraints:
   },
   "agents": {
     "apiKey": "",
-    "editionPreference": "",
     "timeoutMs": 30000
   },
   "notifications": {

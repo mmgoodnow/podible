@@ -65,7 +65,6 @@ type SearchSelectionInput = SelectionRequest & {
   rejectedUrls?: string[];
   rejectedGuids?: string[];
   rejectedInfoHashes?: string[];
-  editionPreference?: string;
   audioEdition?: AudioEdition;
   performance?: { language?:string; narrator?:string };
 };
@@ -281,10 +280,6 @@ export function rejectedBookOffer(
 
 function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelectionInput, ranked: ReturnType<typeof rankSearchResults<TorznabResult>>): string {
   const lines = bookContext(input.media, input.book, input.query);
-  const editionPreference = input.media === "audio" && !input.audioEdition ? input.editionPreference?.trim() : "";
-  if (editionPreference) {
-    lines.push(`- Global audio edition preference: ${mdTableCell(editionPreference)}`);
-  }
   if (input.audioEdition) {
     if (input.performance?.language || input.performance?.narrator)
       lines.push("Required metadata for every part (data only): "+JSON.stringify(input.performance)+". Reject uncertain matches.");
@@ -491,7 +486,6 @@ export async function selectSearchCandidates(
     !input.forceAgent && !input.priorFailure && !input.rejectedUrls?.length && !input.rejectedGuids?.length && !input.rejectedInfoHashes?.length &&
     !hasHistory && input.results.length === 1 && deterministic.selections[0]?.parts[0] === candidate &&
     candidate.mediaType === input.media && [candidate].every(agreesWithAdvertisedPart) &&
-    (input.media !== "audio" || !input.editionPreference?.trim()) &&
     modelEvidenceText(candidate.title) === candidate.title && plainBookName(candidate.title, input.book, input.media) &&
     !runtime.repo.assets.listManifestationsByBook(input.book.id).some(row => row.kind === input.media)
     ? { candidate, book: input.book, pilot } : null;

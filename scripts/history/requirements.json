@@ -151,6 +151,7 @@
     "checks": [
       "integration/lifecycle-feed-cursor.test.ts#A scoped performance without a supported owner cannot broaden the base recording grant",
       "integration/shared-demand-books.test.ts#a requested book keeps both format claims through download and ebook import",
+      "unit/agents.test.ts#loading saved settings drops the retired edition preference and retains connection settings",
       "integration/book-audio-editions.test.ts#two named narrators stay independently requestable and distinguishable in the player",
       "integration/book-audio-editions.test.ts#only the fixed authenticated edition request is accepted; uncertain or mismatched selections never snatch",
       "integration/book-audio-editions.test.ts#targeted import failure does not fall back to another performance or publish audio",
@@ -370,6 +371,8 @@
     "requirement": "First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.",
     "remaining": "",
     "checks": [
+      "lab/reader-benchmark.test.ts#offline replay checks the real download decision and withholds conflicting files without external requests",
+      "lab/reader-benchmark.test.ts#public alias hints cannot override listing rejection or discard part numbers",
       "lab/reader-evaluation.test.ts#the offline reader corpus preserves exact interpretations and abstains on unsafe matches",
       "integration/book-reading.test.ts#the worker rejects misleading book titles and preserves multipart gaps through publication",
       "unit/engine-readers.test.ts#book boundaries separate work titles, writing credits and production labels",

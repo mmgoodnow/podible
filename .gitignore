@@ -14,4 +14,5 @@ podible.sqlite
 podible.sqlite-shm
 podible.sqlite-wal
 outputs/
+*.podible-reader-cases.json
 web/dist/

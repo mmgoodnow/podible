@@ -27,11 +27,10 @@ function makeMultiFileTorrentBytes(rootName: string, files: Array<{ path: string
   });
 }
 
-function agentSettings(overrides?: Partial<ReturnType<typeof defaultSettings>["agents"]>) {
+function agentSettings() {
   return {
     ...defaultSettings().agents,
     apiKey: "test-key",
-    ...overrides,
   };
 }
 
@@ -279,11 +278,11 @@ describe("agent decisions", () => {
           },
         ],
         confidence: 0.82,
-        reason: "GraphicAudio is split across two releases and matches the global preference.",
+        reason: "GraphicAudio is split across two releases in order.",
       })),
     ]);
     const settings = defaultSettings({
-      agents: agentSettings({ editionPreference: "prefer GraphicAudio dramatizations" }),
+      agents: agentSettings(),
     });
     const decision = await selectSearchCandidates(
       settings,
@@ -291,7 +290,6 @@ describe("agent decisions", () => {
         query: "Red Rising Pierce Brown",
         media: "audio",
         forceAgent: true,
-        editionPreference: settings.agents.editionPreference,
         results: [
           {
             title: "Red Rising GraphicAudio Part 1 [MP3]",
@@ -345,8 +343,6 @@ describe("agent decisions", () => {
       "https://example.com/ga-part-1.torrent",
       "https://example.com/ga-part-2.torrent",
     ]);
-    // Verify the edition preference was included in the prompt sent to the model
-    expect(JSON.stringify(fakeProvider.requests[0]?.input)).toContain("prefer GraphicAudio");
   });
 
   test("search agent inspect tool can inspect torrent file list before selecting", async () => {
@@ -652,6 +648,12 @@ describe("agent decisions", () => {
         { modelProvider: failingProvider }
       )
     ).rejects.toThrow("500");
+  });
+
+  test("loading saved settings drops the retired edition preference and retains connection settings", () => {
+    const agents = { apiKey: "fixture-key", timeoutMs: 42000 };
+    const restored = parseSettings(JSON.stringify({ ...defaultSettings(), agents: { ...agents, editionPreference: "old preference" } }));
+    expect(restored.agents).toEqual(agents);
   });
 
   test("legacy settings without nested agent domain config do not crash search selection", async () => {

@@ -42,7 +42,6 @@ export function bindings(db: Database, jobs: LibraryStore) {
             const settings = current();
             decision = await selectSearchCandidates(settings, {
               query, media, results,
-              editionPreference: settings.agents.editionPreference,
               rejectedUrls: rejectedUrls ?? [], forceAgent, priorFailure, book,
             }, { repo: inspection });
           },

@@ -1,0 +1,80 @@
+import { expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { capture, type HistoricalCase } from "./capture-reader-cases";
+import { benchmark, pairs, partition } from "./reader-benchmark";
+import { replay, context } from "./reader-replay";
+import { parseName, validateMatches } from "./public-reader-trial";
+
+test("local capture strips paths and private fields and never treats a blocked release as an import", () => {
+  using db=new Database(":memory:");
+  db.exec(`
+    CREATE TABLE books(id,title,author);
+    CREATE TABLE book_offers(id,book_id,media_type,title,url);
+    CREATE TABLE assets(id,book_id,source_release_id);
+    CREATE TABLE asset_file_keys(id,asset_id,source_path,start);
+    CREATE TABLE movie_shadow_cases(input_json);
+    CREATE TABLE tv_shadow_cases(input_json);
+    INSERT INTO books VALUES(1,'Orchard','J Lane');
+    INSERT INTO book_offers VALUES(2,1,'audio','Orchard by J Lane [English / MP3]','https://private.invalid/admin'),
+      (3,1,'ebook','https://private.invalid/book','private');
+    INSERT INTO assets VALUES(4,1,2),(5,1,3);
+    INSERT INTO asset_file_keys VALUES(6,4,'/private/Orchard.mp3',0),(7,5,'/private/Orchard.epub',0);
+  `);
+  for (const outcome of ["blocked","imported","imported"]) {
+    const observation={movie:{title:"Other",year:1994},radarr:{outcome},
+      releaseTitle:outcome==="blocked"?"blocked":"Other 1994 1080p",account:"private"};
+    db.query("INSERT INTO movie_shadow_cases VALUES(?)").run(JSON.stringify({observation,
+      files:[{name:"C:\\private\\Other.mkv",path:"private",device:42}]}));
+  }
+  const episode={key:"private-key",numbering:[{scheme:"tvdb:aired",season:1,episode:2,absolute:2}]};
+  db.query("INSERT INTO tv_shadow_cases VALUES(?)").run(JSON.stringify({
+    entry:{title:"Garden",episodes:[episode],posterUrl:"private"},
+    observation:{sonarr:{outcome:"imported"},releaseTitle:"Garden - 02",episodeKeys:[episode.key]},
+    files:[{name:"Garden S01E02.mkv"}],
+  }));
+  db.exec("PRAGMA query_only=ON");
+  const snapshot=capture(db);
+  expect(snapshot.cases).toHaveLength(3);
+  expect(snapshot.cases[0]).toMatchObject({files:["Orchard.mp3"],release:"Orchard by J Lane [English / MP3]"});
+  expect(snapshot.cases[1].files).toEqual(["Other.mkv"]);
+  expect(snapshot.cases[2]).toMatchObject({items:["S01E02"],episodes:[{id:"S01E02",absolute:[2]}]});
+  expect(snapshot.skipped.duplicate).toBe(1);
+  expect(JSON.stringify(snapshot)).not.toMatch(/private|blocked|https?:|account|device|posterUrl/i);
+});
+
+test("offline replay checks the real download decision and withholds conflicting files without external requests", () => {
+  using network=spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network"));
+  const first:HistoricalCase = {format:"ebook",title:"Orchard",author:"J Lane",source:"library",
+    items:["work"],release:"Orchard by J Lane [English / EPUB]",files:["Orchard.epub"]};
+  const another={...first,title:"Orchard Life",release:"Orchard Life by J Lane [English / EPUB]",files:["Orchard Life.epub"]};
+  const [pair]=pairs([first,another]);
+  expect(replay(pair.input).selected).toBe(pair.linked);
+  const bad={...first,files:["Orchard Life.epub"]};
+  const run=replay(pairs([bad])[0].input);
+  expect(run.selected).toBeUndefined();
+  expect(run.inspections).toBe(1);
+  expect(partition("ORCHARD!")).toBe(partition(first.title));
+  const split=partition(first.title);
+  const reserve=Array.from({length:32},(_,i)=>({...first,title:"Another "+i})).find(c=>partition(c.title)!==split)!;
+  const report=benchmark([first,reserve],split,2);
+  expect(report.total).toMatchObject({cases:1,contrasts:0,choseLinked:1,inspections:1});
+  expect(report.modelCalls).toBe(0);
+  expect(report.estimatedUsd).toBe(0);
+  expect(network).not.toHaveBeenCalled();
+});
+
+test("public alias hints cannot override listing rejection or discard part numbers", () => {
+  const catalog=context({title:"The Grove",author:"Lane",format:"audiobook",items:["work"]});
+  const path="TheGrove-64kb-Part2_librivox.m4b";
+  expect(parseName(path)).toEqual({alias:"TheGrove",path:"TheGrove Part 2.m4b"});
+  expect(parseName("/private/"+path)).toBeUndefined();
+  const run=replay({catalog,format:"audiobook",releases:[{title:"Another by Lane",files:[path]}]},
+    file=>parseName(file.path));
+  expect(run.inspections).toBe(0);
+  expect(run.selected).toBeUndefined();
+  expect(run.files.get("0")?.bundles[0]?.coverage).toMatchObject({kind:"parts",parts:[{position:2}]});
+  const mapping={alias:0,work:-1};
+  expect(validateMatches({matches:[mapping]},1,2).get(0)).toBe(-1);
+  for (const matches of [[],[mapping,mapping],[{alias:1,work:0}],[{alias:0,work:2}],[{alias:0,work:0,path:"x"}]])
+    expect(()=>validateMatches({matches},1,2)).toThrow();
+});

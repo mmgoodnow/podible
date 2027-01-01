@@ -169,7 +169,6 @@ export const appSettingsSchema = z.object({
   }),
   agents: z.object({
     apiKey: z.string(),
-    editionPreference: z.string(),
     timeoutMs: z.number(),
   }),
   notifications: z.object({

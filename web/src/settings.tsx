@@ -14,7 +14,7 @@ const saveKey = ["admin-settings-save"] as const;
 const selectKey = ["admin-settings-plex-select"] as const;
 const emptyDraft: SettingsDraft = {};
 const sections = {
-  books: { title: "Books & feed", description: "Reader feed and edition matching.", roots: ["feed"] },
+  books: { title: "Books & feed", description: "Set the title and author of your reader feed.", roots: ["feed"] },
   ai: { title: "AI", description: "OpenAI connection for books, movies and TV.", roots: ["agents"] },
   indexers: { title: "Indexers", description: "Manage search providers and release sources.", roots: ["prowlarr", "torznab"] },
   acquisition: { title: "Acquisition", description: "Set size limits for movie and TV downloads.", roots: [
@@ -28,7 +28,7 @@ const sections = {
 type Section = keyof typeof sections;
 const sectionKeys = Object.keys(sections) as Section[];
 const keywords: Record<Section, string> = {
-  books: "author title edition preference audiobook ebook",
+  books: "author title audiobook ebook",
   ai: "api key timeout",
   indexers: "prowlarr torznab categories api key rss",
   acquisition: "maximum release size gib",
@@ -39,7 +39,6 @@ const keywords: Record<Section, string> = {
   notifications: "smtp sender recipients alerts delivery mode dry run",
 };
 const sectionFor = (path: string): Section | undefined => {
-  if (path === "agents.editionPreference") return "books";
   return sectionKeys.find(key => sections[key].roots.some(root => path === root || path.startsWith(root + ".")));
 };
 

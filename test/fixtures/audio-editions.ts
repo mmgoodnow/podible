@@ -41,7 +41,6 @@ export async function fixture(options: { badImport?: string; copies?: string[]; 
   await mkdir(settings.libraryRoot);
   settings.polling.rtorrentMs = 500;
   settings.agents.apiKey = "never-expose-fixture-key";
-  settings.agents.editionPreference = "global preference must not appear";
   repo.settings.updateSettings(settings);
   const offers = [...(options.onlyCopies ? [] : releases), ...(options.copies ?? []).map((title, i) => ({ id: `copy${i}`, title }))];
   const parts = Object.fromEntries(offers.map(({ id, title }, i) => {

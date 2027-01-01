@@ -107,3 +107,74 @@ Any unexpected positive claim counts as a false positive, including a wrong
 part or an incorrect claim of completeness. These are targeted regression
 cases. They measure interpretation only. Catalog retrieval, final selection
 and playback have separate integration tests.
+
+## Private historical benchmark
+
+The private runner uses an owner-only snapshot outside the repository. It has
+no network or model client. Keep the snapshot on the collecting machine. Names
+alone can disclose someone's library. Do not upload the data or check it in.
+
+To capture from the pre-rewrite Podible database, run the exporter where the
+database is mounted. For example, from a checkout on the Docker host, use a
+fresh filename and owner-only permissions.
+
+```sh
+set -eu
+set -o noclobber
+umask 077
+dir="$HOME/.local/share/podible-benchmarks"
+mkdir -p "$dir"
+sample="$dir/$(date -u +%F).podible-reader-cases.json"
+docker exec -i podible bun - /config/podible.sqlite --private-stream \
+  < test/lab/capture-reader-cases.ts > "$sample"
+bun test/lab/reader-benchmark.ts "$sample" dev 5
+```
+
+The exporter opens SQLite read-only. It collects linked book releases and a
+bounded sample of historical Radarr and Sonarr imports, including catalog names,
+episode coordinates and file basenames. It skips blocked or incomplete rows
+and duplicates. Only the listed fields leave the database host. An import
+is historical evidence and can be wrong. The sample favors successful imports.
+
+Keep the snapshot fingerprint fixed across comparisons. Develop against
+`dev`. Once a change is frozen, run `bun test/lab/reader-benchmark.ts "$sample" holdout 5`.
+A stable hash of the normalized title keeps a series, book formats and repeated
+releases together. Refresh the holdout for future experiments after inspecting
+its failures. The last argument controls repetitions. Each case counts once.
+The runner checks that repeated selections and item assignments agree.
+
+Each replay pairs an import with a competing release of another title in the
+same format and split, favoring word and author overlap. The pairing and the
+historical answer stay separate from the reader and reducer inputs. These
+constructed alternatives are a check for accidental selection. They cannot
+estimate a real tracker's false positive rate.
+
+- `recognized` counts listings claiming every requested item.
+- `filesRecognized` counts file sets where the reader found those items,
+  including diagnostic reads after the engine stopped. This measures item
+  identity only. It does not establish completeness, edition or playability.
+- `choseLinked`, `choseContrast` and `withheld` count the first add decision or
+  the absence of one. `inspections` counts requests for file metadata.
+- Latency covers the production reducer and registered readers from the request
+  through the first add decision or stop. Inputs are in memory. Catalog lookup,
+  network, downloads, post-run diagnostic reads and publication are excluded.
+  Size and free space are fixed test values. No action reaches a torrent client.
+
+## Public filename experiment
+
+`bun test/lab/public-reader-trial.ts` fetches [Internet Archive item metadata](https://archive.org/developers/metadata.html)
+for a fixed set of LibriVox works. It never fetches the media. A correct file set
+and deliberately mismatched sets are tested against each listing. Compare
+unmodified interpretation with a rule that recognizes compact spellings of a
+title and preserves explicit part numbers.
+
+`bun test/lab/public-reader-trial.ts --live-public` makes one paid request when
+unresolved names remain and an approved `OPENAI_API_KEY` is available.
+It accepts no dataset path. The public metadata must match a reviewed digest.
+Only unpaired public aliases and public titles and authors go to the model.
+The response maps observed aliases to catalog indices or abstains. The same
+file reader and reducer make the simulated decision. The trial reports local
+processing time separately from API latency, token counts and estimated cost.
+The [model rates](https://developers.openai.com/api/docs/models/gpt-6-luna)
+are applied by Podible's existing usage meter. Neither the benchmark nor
+the model experiment changes production acquisition policy.
