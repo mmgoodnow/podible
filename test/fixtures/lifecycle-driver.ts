@@ -50,7 +50,7 @@ export function drive(s: Slice, releases: Offer[], revision = "first", mode: "no
   const at = (mode !== "arrival" && s.wakes[0]?.at) || "2026-01-01T00:00:00.000Z";
   const key = (release: string, stage: FileKey["stage"]) => ({ ...basis, release, revision: release + stage, kind: "files" as const, stage });
   const offer = (id:string) => [...releases,...retained].find(o => o.id === id)!;
-  const members = (id:string) => many((offer(id).separate ? offer(id).contributions : [null])
+  const members = (id:string) => many((offer(id).separate ? offer(id).declared ?? offer(id).contributions : [null])
     .map((_,index) => ({index,bytes:offer(id).memberBytes ?? 1})));
   const actions: Action[] = [];
   const admissions = releases.map(({ id }) => ({ release: id, approval: "granted" as const, revision,

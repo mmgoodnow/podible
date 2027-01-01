@@ -30,6 +30,22 @@ test("an independent episode starts during an unfinished transfer without moving
   expect(tight.s.wakes).toEqual(first.s.wakes);
 });
 
+test("numbered members of an unnumbered offer obey end policy and cannot lose a member at verification", () => {
+  const members=(end?:number) => many([1,2].map(n=>part("set",[n],end).contributions[0]));
+  const offer:Offer={id:"set",contributions:[{item:"item"}],separate:true,declared:members(),observed:members()};
+  expect(drive(initial(["item"],"require-end"),[offer]).adds).toEqual([]);
+  expect(drive(initial(),[{...offer,separate:false}]).adds).toEqual([]);
+  const open=drive(initial(),[offer]);
+  expect(open.ready[0]?.content).toMatchObject({kind:"parts",availability:"best-effort",end:{kind:"open"}});
+  const stated=drive(initial(["item"],"require-end"),[{...offer,declared:members(2),observed:members(2)}]);
+  expect(stated.ready[0]?.content).toMatchObject({kind:"parts",availability:"complete",end:{kind:"stated",total:2}});
+  const changed=drive(initial(),[{...offer,observed:[members()[0]]}]);
+  expect(changed.adds).toEqual(["set"]);
+  expect(changed.ready).toEqual([]);
+  const mixed=drive(initial(),[{...offer,observed:[{...members()[0],language:"en"},{...members()[1],language:"fr"}]}]);
+  expect(mixed.ready).toEqual([]);
+});
+
 test("declared positions start independently and become playable together after out-of-order receipts", () => {
   const rows = [part("last", [3], 3), part("first", [1], 3), part("middle", [2], 3)];
   const started = drive(initial(), rows, "start", "hold");

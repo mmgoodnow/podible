@@ -371,6 +371,10 @@
     "requirement": "First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.",
     "remaining": "",
     "checks": [
+      "integration/book-reading.test.ts#an unnumbered listing can publish one ordered recording from numbered files after restart",
+      "unit/engine-readers.test.ts#book filenames can separate a series number from a credited title without dropping sequel words",
+      "unit/lifecycle-coverage.test.ts#numbered members of an unnumbered offer obey end policy and cannot lose a member at verification",
+      "lab/reader-benchmark.test.ts#refining a whole listing requires one consistent gap-free set and preserves an unstated end",
       "lab/reader-benchmark.test.ts#offline replay checks the real download decision and withholds conflicting files without external requests",
       "lab/reader-benchmark.test.ts#public alias hints cannot override listing rejection or discard part numbers",
       "lab/reader-evaluation.test.ts#the offline reader corpus preserves exact interpretations and abstains on unsafe matches",

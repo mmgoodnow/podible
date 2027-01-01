@@ -50,6 +50,21 @@ function titleContext(text: string, names: readonly string[]) {
   }
 }
 
+// A compact file stem must spell the entire catalog title. A trailing
+// part marker remains evidence. Never use substring similarity or a listing
+// alone to assign a short or differently named file to the work.
+function expandStem(filename: string, names: readonly string[]) {
+  const stem = /^([\p{L}\p{M}\p{N} ]+?)(?=part\d+\b|part\d+_|[._-])/iu.exec(filename)?.[1];
+  if (!stem) return filename;
+  const compact = words(stem).replaceAll(" ", "");
+  if (compact.length < 6) return filename;
+  const matches = names.filter(name => {
+    const full = words(name);
+    return full.includes(" ") && [full, full.replace(/^the /, "")].some(s => s.replaceAll(" ", "") === compact);
+  });
+  return matches.length === 1 ? matches[0] + " " + filename.slice(stem.length) : filename;
+}
+
 function authorNames(author: string) {
   const name = words(author);
   const tokens = name.split(" ");
@@ -66,7 +81,7 @@ function titleRemainder(text: string) {
   const stripped = text.replace(/[\[(][^\]()\[]*(?:\bbook\s*|#)\d+[^\]()\[]*[\])]/gi, " ")
     .replace(/[._]/g, " ").replace(partLabel, " ");
   return words(stripped)
-    .replace(/\b(?:\d+\s*kbps|(?:19|20)\d{2}|audio ?book|e ?book|m4[ab]|mp3|mp4|pdf|epub|aac|audible)\b/g, " ")
+    .replace(/\b(?:\d+\s*kb(?:ps)?|librivox|(?:19|20)\d{2}|audio ?book|e ?book|m4[ab]|mp3|mp4|pdf|epub|aac|audible)\b/g, " ")
     .replace(/\b(?:unabridged|abridged|graphic ?audio|ga|full cast|dramati[sz]ed|complete|\d+ of \d+)\b/g, " ")
     .replace(/\b(?:edition \d+|\d+(?:st|nd|rd|th) edition|revised|expanded|illustrated|annotated|adaptation|retelling|translation|remastered)\b/g, " ")
     .split(" ").filter(word => word && !languages.some(([label]) => word === label)).join(" ");
@@ -76,11 +91,17 @@ function titleRemainder(text: string) {
 // same author. Check the words immediately on *both* sides of the title.
 function titleBoundary(before: string, after: string, author: string) {
   const names = authorNames(author);
-  const prefix = titleRemainder(before), suffix = titleRemainder(after);
+  // Accept an explicitly delimited series position next to an independent
+  // credit. Bare numbers and arbitrary subtitles can identify another work.
+  const series = /(?:^|\s+[-–—]\s+)\[?[\p{L}\p{M}][\p{L}\p{M} '\u2019,]{0,70}\s+(?:book\s+|#)?\d{1,3}\]?\s+[-–—]\s*$/iu;
+  const prefix = titleRemainder(before.replace(series, ""));
+  const suffix = titleRemainder(after.replace(/^\s*[:_–—-]?\s*a novel\b/i, " "));
+  const credited = names.some(name => (suffix.replace(/^(?:by|written by|author) /, "")+" ").startsWith(name+" "));
+  if (!prefix && !credited && series.test(before) && titleRemainder(before)) return false;
+  if (prefix === "the" && credited) return true;
   if (prefix && !names.some(name => (" " + prefix).endsWith(" " + name))) return false;
   if (!suffix || /^(?:narrated by|read by|narrator|translated by|adapted by)\b/.test(suffix)) return true;
-  return names.some(name => (suffix+" ").startsWith(name+" ") ||
-    (suffix.replace(/^(?:by|written by|author) /, "")+" ").startsWith(name+" "));
+  return credited;
 }
 
 // Work names can contain words like "English" or "Abridged". Only the
@@ -129,13 +150,14 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
   const interpret = reader(format, fields, (catalog, source) => {
     // A listing can use a slash between tags such as [English / MP3].
     // Directory semantics apply only to a member of a release.
-    const filename = source.file ? source.text.split(/[\\/]/).pop()! : source.text;
+    const basename = source.file ? source.text.split(/[\\/]/).pop()! : source.text;
+    const names = [...new Set([...catalog.groups.flatMap(g => g.names), ...catalog.subjects.flatMap(s => s.titles)])];
+    const filename = source.file ? expandStem(basename, names) : basename;
     if (/(?:^|[ ._-])(?:sample|preview|trailer)(?:[ ._-]|$)/i.test(filename)) return "extra-or-archive";
-    const names = [...catalog.groups.flatMap(g => g.names), ...catalog.subjects.flatMap(s => s.titles)];
     const title = titleContext(filename, names);
     const part = format === "audiobook" ? parts(title ? title.before + " " + title.after : filename) : undefined;
     if (typeof part === "string") return part;
-    const folder = source.text.slice(0, source.text.length - filename.length);
+    const folder = source.text.slice(0, source.text.length - basename.length);
     if (format === "audiobook" && folder && !part && parts(folder)) return "missing-evidence";
     // A pack may supply the work for simply numbered members. A different
     // named work in that folder cannot inherit the pack's identity.
@@ -167,7 +189,7 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     return { matches, inferred, part };
   }, ["performance", "narrator"]);
   return {
-    format, fields, schema: "1", readerVersion: "books-5", defaults: { default: profile("container", containers.slice(0, 2)) },
+    format, fields, schema: "1", readerVersion: "books-6", defaults: { default: profile("container", containers.slice(0, 2)) },
     ...(format === "audiobook" && { playback: "gap-free", source: "audio" }),
     reader: {
       readListings: interpret.readListings,

@@ -113,6 +113,7 @@ test("book boundaries separate work titles, writing credits and production label
     .toContainEqual(["narrator","andy serkis"]);
   expect(read("The Final Empire","Brandon Sanderson","Brandon Sanderson - The Final Empire (Mistborn #1) MP3")?.coverage.kind)
     .toBe("whole");
+  expect(dune("Part 1 - Dune M4B")?.coverage).toMatchObject({kind:"parts",parts:[{position:1}]});
   expect(dune("Dune GA Vol. II of III M4B")?.coverage).toMatchObject({
     kind:"parts", end:{kind:"stated", total:3}, parts:[{position:2}],
   });
@@ -126,6 +127,22 @@ test("book boundaries separate work titles, writing credits and production label
   for (const text of ["Weir, Andy - Project Hail Mary (Unabridged)","Andy Weir - Project Hail Mary (Audible)",
     "Project Hail Mary [ENG]","Andy Weir - [Series #2] - Project Hail Mary"]) {
     expect(read("Project Hail Mary","Andy Weir",text)?.coverage.kind,text).toBe("whole");
+  }
+});
+
+test("book filenames can separate a series number from a credited title without dropping sequel words", () => {
+  for (const format of ["audiobook","ebook"]) {
+    const scope=catalog(format);
+    scope.subjects[0].properties=[["author","J Lane"]];
+    const {files}=fixture(format,scope);
+    const ext=format==="audiobook"?".m4b":".epub";
+    for (const stage of ["declared","observed"] as const) {
+      for (const label of ["J Lane - [Seasons 02] - Orchard","Seasons 02 - Orchard - J Lane","Orchard: A Novel - J Lane"])
+        expect(files(stage,file(label+ext)).bundles,label).toHaveLength(1);
+      for (const label of ["J Lane - [Seasons 02] - Orchard Returns","Orchard: Another Story by J Lane",
+        "Seasons 02 - Orchard - Other Writer","Orchard 2","OrchardReturns"])
+        expect(files(stage,file(label+ext)).bundles,label).toHaveLength(0);
+    }
   }
 });
 

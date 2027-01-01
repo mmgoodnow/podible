@@ -186,6 +186,36 @@ function compatibleClaim(s: Slice, before: Prospect | Bundle, after: Bundle) {
     a.parts.some(p => b.parts.some(q => q.position === p.position));
 }
 
+// An unnumbered listing can describe a single item delivered in several
+// files. Only refine the listing at admission. Observations must still match
+// the exact declared members, and an open end stays open for later additions.
+function numberedSet(s: Slice, listing: Description, reading: FileReading, bundles: Bundle[]) {
+  const first = bundles[0];
+  if (bundles.length < 2 || first.coverage.kind !== "parts" ||
+      reading.unresolved.length || reading.conflicts.some(c => c.reason !== "extra-or-archive") ||
+      reading.bundles.length !== bundles.length) return false;
+  const seen = new Set<number>(), members = new Set<number>();
+  let stated = false;
+  for (const b of bundles) {
+    const c = b.coverage;
+    if (c.kind !== "parts" || c.group !== first.coverage.group || c.parts.length !== 1 ||
+        !sameEdition(s, listing, b) || !sameTerms(first.edition, b.edition) ||
+        !sameTerms(first.quality, b.quality)) return false;
+    const position = c.parts[0].position;
+    if (!Number.isSafeInteger(position) || position < 1 || position > bundles.length || seen.has(position)) return false;
+    seen.add(position);
+    for (const m of c.parts[0].content) {
+      if (members.has(m.index)) return false;
+      members.add(m.index);
+    }
+    if (c.end.kind === "stated") {
+      if (c.end.total !== bundles.length) return false;
+      stated = true;
+    }
+  }
+  return stated || canOpen(s, listing.item);
+}
+
 export function validDeclared(s: Slice, { release, item, candidate }: Attempt) {
   const declared = fileReading(s, release, "declared");
   if (!declared?.reading) return [];
@@ -198,15 +228,17 @@ export function validDeclared(s: Slice, { release, item, candidate }: Attempt) {
     expected = declared.reading.bundles.find(b => b.id === candidate.bundle);
   }
   if (!expected || expected.item !== item) return [];
-  return compatibleBundles(declared.reading, item).filter(b => {
+  const bundles = compatibleBundles(declared.reading, item).filter(b => {
     const members = contents(b);
-    const covered = candidate.kind === "prospect" ? compatibleClaim(s, expected, b) :
-      expected.coverage.kind === "whole" ? b.id === expected.id :
-      b.coverage.kind === "parts" && expected.coverage.kind === "parts" && b.coverage.group === expected.coverage.group &&
-        sameEdition(s, expected, b);
-    return covered && permitsChoice(s, release, b) && grade(s, b, "declared") !== undefined && members.some(m => m.role === "primary") &&
+    return permitsChoice(s, release, b) && grade(s, b, "declared") !== undefined && members.some(m => m.role === "primary") &&
       members.every(m => declared.files.members.some(f => f.index === m.index && f.bytes > 0));
   });
+  if (candidate.kind === "prospect" && expected.coverage.kind === "whole" &&
+      numberedSet(s, expected, declared.reading, bundles)) return bundles;
+  return bundles.filter(b => candidate.kind === "prospect" ? compatibleClaim(s, expected, b) :
+    expected.coverage.kind === "whole" ? b.id === expected.id :
+    b.coverage.kind === "parts" && expected.coverage.kind === "parts" && b.coverage.group === expected.coverage.group &&
+      sameEdition(s, expected, b));
 }
 
 type Checked = Pick<Bundle, "edition" | "quality" | "id" | "item"> & {
@@ -225,11 +257,12 @@ function verifiedItem(s: Slice, attempt: Attempt, reuse?: Bundle): Checked[] {
   if (!inspection) return [];
   const accepted = reuse ? [reuse] : validDeclared(s, attempt);
   const result: Checked[] = [];
+  const confirmed = new Set<Bundle>();
   for (const choice of compatibleBundles(reading, item)) {
     const rank = reuse ? evaluate(s, choice, "final")?.rank : grade(s, choice, "final");
     if (rank === undefined || !permitsChoice(s, release, choice)) continue;
     const coverage = choice.coverage;
-    const expected = accepted.some(bundle => {
+    const expected = accepted.find(bundle => {
       if (!compatibleClaim(s, bundle, choice)) return false;
       const before = bundle.coverage;
       if (before.kind === "parts" && coverage.kind === "parts") {
@@ -256,7 +289,15 @@ function verifiedItem(s: Slice, attempt: Attempt, reuse?: Bundle): Checked[] {
       { kind: "whole", content: map(coverage.content) } :
       { ...coverage, parts: [{ position: coverage.parts[0].position, content: map(coverage.parts[0].content) },
         ...coverage.parts.slice(1).map(p => ({ position: p.position, content: map(p.content) }))] };
+    confirmed.add(expected);
     result.push({ id: choice.id, item, release, rank, edition: choice.edition, quality: choice.quality, content });
+  }
+  // A missing last member can look like a shorter gap-free recording. A
+  // declaration has already established that the missing position exists.
+  if (accepted.some(b => b.coverage.kind === "parts" && !confirmed.has(b))) return [];
+  if (result.length > 1 && result[0].content.kind === "parts") {
+    const combined = { edition: result.flatMap(b => b.edition), quality: result.flatMap(b => b.quality) };
+    if (!result.every(b => sameEdition(s, combined, b))) return [];
   }
   return result;
 }

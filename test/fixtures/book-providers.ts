@@ -6,7 +6,10 @@ import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import type { MockBookTorrentClient } from "../mocks/book-torrents";
 
 export function bookTorrent(title: string, filename: string, bytes: Buffer) {
-  const torrentBytes = bookTorrentMetainfo(filename, bytes);
+  return bookOffer(title, bookTorrentMetainfo(filename, bytes));
+}
+
+export function bookOffer(title: string, torrentBytes: Uint8Array) {
   const {infoHash, size} = inspectMetainfo(torrentBytes);
   return {title, torrentBytes, infoHash, sizeBytes:size, provider:"Fixture",
     providerGuid:infoHash, url:"https://fixture.invalid/"+infoHash};

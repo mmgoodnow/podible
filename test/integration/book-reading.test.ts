@@ -1,8 +1,11 @@
 import {expect, setSystemTime, test} from "bun:test";
-import {writeFileSync} from "node:fs";
+import bencode from "bencode";
+import {createHash} from "node:crypto";
+import {dirname} from "node:path";
+import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
 import {admitBookFormats} from "../../src/library/service";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
-import {bookProviders, bookTorrent} from "../fixtures/book-providers";
+import {bookOffer, bookProviders, bookTorrent} from "../fixtures/book-providers";
 import {forBookAdmission} from "../fixtures/inputs";
 import {recording} from "../fixtures/three-volumes";
 import {silentMp3} from "../mocks/book-torrent";
@@ -41,4 +44,32 @@ test("the worker rejects misleading book titles and preserves multipart gaps thr
     }
     expect(!!f.repo.assets.editions(book.id).audio,release).toBe(expected==="play");
   }
+},15000);
+
+test("an unnumbered listing can publish one ordered recording from numbered files after restart", async () => {
+  using f=recording();
+  const book=f.repo.catalog.createBook({title:"The Amber Grove",author:"J Lane"});
+  f.repo.catalog.recordRequest(book.id,f.reader.id);
+  const payloads=[Buffer.concat([silentMp3(),silentMp3()]),silentMp3()];
+  const files=payloads.map((bytes,i)=>({path:["AmberGrovePart"+(2-i)+".mp3"],length:bytes.length}));
+  const pieces=createHash("sha1").update(Buffer.concat(payloads)).digest();
+  const offer=bookOffer("The Amber Grove by J Lane [English / MP3]",
+    bencode.encode({info:{name:"The Amber Grove", "piece length":16384, pieces, files}}));
+  using ports=bookProviders(f.client,()=>[offer]).ports();
+  const tick=()=>operationDispatcher({db:f.db,getSettings:()=>f.settings,onLog(){}})();
+  const {acquisitionId}=admitBookFormats(forBookAdmission(f.repo),book.id,["audio"]);
+  expect(await tick()).toBe(true);
+  expect(f.client.adds).toEqual([offer.infoHash]);
+  const row=f.client.records.get(offer.infoHash)!;
+  for (const file of row.files) {
+    mkdirSync(dirname(file.path),{recursive:true});
+    writeFileSync(file.path,payloads[file.index]);
+  }
+  Object.assign(row.snapshot,{state:"seeding",complete:true,bytesDone:offer.sizeBytes});
+  f.reopen();
+  setSystemTime(f.repo.operations.get("acquisition:"+acquisitionId)!.due_ms+2);
+  expect(await tick()).toBe(true);
+  const audio=f.repo.assets.editions(book.id).audio;
+  const played=audio?.containers.flatMap(asset=>f.repo.assets.getAssetFiles(asset.id).map(file=>readFileSync(file.path).length));
+  expect(played).toEqual([payloads[1].length,payloads[0].length]);
 },15000);

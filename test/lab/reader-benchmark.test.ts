@@ -78,3 +78,20 @@ test("public alias hints cannot override listing rejection or discard part numbe
   for (const matches of [[],[mapping,mapping],[{alias:1,work:0}],[{alias:0,work:2}],[{alias:0,work:0,path:"x"}]])
     expect(()=>validateMatches({matches},1,2)).toThrow();
 });
+
+test("refining a whole listing requires one consistent gap-free set and preserves an unstated end", () => {
+  const format="audiobook", catalog=context({title:"The Amber Grove",author:"J Lane",format,items:["work"]});
+  const trial=(files:string[], title="The Amber Grove by J Lane")=>replay({format,catalog,releases:[{title,files}]});
+  const one="AmberGrovePart1.m4b", two="AmberGrovePart2.m4b";
+  const open=trial([two,one]);
+  expect(open.selected).toBe("0");
+  expect(open.files.get("0")?.bundles.map(b=>b.coverage)).toMatchObject([2,1].map(position=>({
+    kind:"parts", end:{kind:"open"}, parts:[{position}]})));
+  expect(trial(["The Amber Grove Part 1 of 2.m4b","The Amber Grove Part 2 of 2.m4b"]).selected).toBe("0");
+  for (const files of [[one],[two],[one,one],[one,"AmberGrovePart3.m4b"],[one,"The Amber Grove Part 2 of 3.m4b"],
+    [one,"The Amber Grove Part 2 GraphicAudio.m4b"],[one,"AmberGrovePart2.mp3"],[one,"AmberGroveReturnsPart2.m4b"],
+    [one,two,"Other Book Part 3.m4b"],[one,"The Amber Grove by Another Author Part 2.m4b"]]) {
+    expect(trial(files).selected,files.join(", ")).toBeUndefined();
+  }
+  expect(trial([one,two],"The Amber Grove Part 3").selected).toBeUndefined();
+});
