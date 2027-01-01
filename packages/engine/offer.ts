@@ -2,8 +2,8 @@ import { inputKey, sameBindings } from "./apply";
 import { bindPlan, comparePlans, compareQuality, cover, failedPreflight, playing, projectedPlans, replacement, type Placement, type Replacement } from "./plans";
 import { eligibility, rate } from "./values/preference";
 import { evaluate, has, sameTerms } from "./quality";
-import type { Admission, Attempt, Playable, SequenceExtent, Slice, VerifiedMember, Version } from "./values/engine";
-import type { Bundle, Coverage, Description, End, FileReading, Id, ListingReading, Member, Prospect, Some } from "./values/evidence";
+import type { Admission, Attempt, BatchIndex, Playable, SequenceExtent, Slice, VerifiedMember, Version } from "./values/engine";
+import type { Bundle, Hints, InputKey, ReadingKey, Coverage, Description, End, Terms, FileReading, Id, ListingReading, Member, Prospect, Some } from "./values/evidence";
 
 type Evaluation = Pick<Slice, "catalog" | "policy" | "versions" | "extents" | "defects">;
 
@@ -146,6 +146,25 @@ export function contribution(s: Slice, row: ListingReading["results"][number], i
   return choice.claim;
 }
 
+function authorized<K extends InputKey>(s:Slice,key:K,hints?:Hints<K>) {
+  const policy=s.policy.assistance;
+  return hints && inputKey(hints.input)===inputKey(key) && policy.mode!=="off" &&
+    hints.model.model===policy.model.model && hints.model.prompt===policy.model.prompt &&
+    hints.model.schema===policy.model.schema ? hints : undefined;
+}
+function matchesReading(key:ReadingKey<InputKey>, input:InputKey, hints?:Hints<InputKey>) {
+  if (inputKey(key.input)!==inputKey(input)) return false;
+  const used=key.assistance;
+  return hints ? used.kind==="used" && used.reply===hints.reply && used.model.model===hints.model.model &&
+    used.model.prompt===hints.model.prompt && used.model.schema===hints.model.schema : used.kind==="off";
+}
+
+export function listingReading(s:Slice,batch:BatchIndex) {
+  const hints=authorized(s,batch.key,batch.hints);
+  const reading=s.readings.find((r):r is ListingReading=>"results" in r && matchesReading(r.key,batch.key,hints));
+  return {reading,hints};
+}
+
 export function fileReading(s: Slice, release: Id, stage: "declared" | "observed") {
   const files = s.fileLists.find(r => r.key.release === release && r.key.stage === stage);
   if (!files || files.key.catalog !== s.catalog.revision) return;
@@ -153,25 +172,19 @@ export function fileReading(s: Slice, release: Id, stage: "declared" | "observed
   // the same spans against the actual members and all newly observed facts.
   const declared = stage === "declared" ? files :
     s.fileLists.find(r => r.key.release === release && r.key.stage === "declared");
-  const prior = declared?.hints;
-  const policy = s.policy.assistance;
-  const hints = prior && declared && inputKey(prior.input) === inputKey(declared.key) &&
-    files.key.reader === prior.input.reader && files.key.catalog === prior.input.catalog &&
-    policy.mode !== "off" && prior.model.model === policy.model.model &&
-    prior.model.prompt === policy.model.prompt && prior.model.schema === policy.model.schema
+  const prior=declared && authorized(s,declared.key,declared.hints);
+  const hints=prior && files.key.reader===prior.input.reader && files.key.catalog===prior.input.catalog &&
+    files.key.schema===prior.input.schema && files.key.work===prior.input.work && files.key.format===prior.input.format
     ? {...prior,input:files.key} : undefined;
-  const reading = s.readings.find((r): r is FileReading => {
-    if (!("bundles" in r) || inputKey(r.key.input) !== inputKey(files.key)) return false;
-    const used = r.key.assistance;
-    return hints ? used.kind === "used" && used.reply === hints.reply &&
-      used.model.model === hints.model.model && used.model.prompt === hints.model.prompt &&
-      used.model.schema === hints.model.schema : used.kind === "off";
-  });
+  const reading=s.readings.find((r):r is FileReading=>"bundles" in r && matchesReading(r.key,files.key,hints));
   return { files, reading, hints };
 }
 
 function sameEdition(s: Evaluation, a: Pick<Version, "edition" | "quality">, b: Pick<Description, "edition" | "quality">) {
-  const left = [...a.edition, ...a.quality], right = [...b.edition, ...b.quality];
+  return agrees(s,[...a.edition,...a.quality],[...b.edition,...b.quality]);
+}
+
+function agrees(s:Evaluation, left:Terms, right:Terms) {
   return s.catalog.fields.filter(f => f.use.includes("join")).every(f => {
     const before = left.filter(t => t[0] === f.key), after = right.filter(t => t[0] === f.key);
     return !before.length || !after.length ||
@@ -194,10 +207,23 @@ export function compatibleBundles(reading: FileReading, item: Id) {
     !reading.conflicts.some(c => (!c.item || c.item === item) && c.indices.includes(member.index))));
 }
 
+// Only a reader that supplied the grouping facts can refine a group.
+// A later observation of the SAME release may add a fact, never reverse
+// or drop one. Joining different releases still requires the exact group.
+function refines(before:Prospect | Bundle, after:Prospect | Bundle) {
+  const a=before.coverage, b=after.coverage;
+  if (before.item!==after.item || a.kind!=="parts" || b.kind!=="parts") return false;
+  const known=a.groupFacts, found=b.groupFacts;
+  return !!known && !!found && known.length<found.length && known.every(term=>has(found,term)) &&
+    found.every(([key],i)=>found.findIndex(([other])=>other===key)===i);
+}
+
 function compatibleClaim(s: Slice, before: Prospect | Bundle, after: Bundle) {
   const a = before.coverage, b = after.coverage;
-  if (a.kind !== "parts" || b.kind !== "parts") return a.kind === b.kind;
-  return a.group === b.group && sameEdition(s, before, after) &&
+  // A whole release may offer multiple containers. An explicit identity
+  // conflict (for example two edition numbers) still disqualifies it.
+  if (a.kind !== "parts" || b.kind !== "parts") return a.kind === b.kind && agrees(s,before.edition,after.edition);
+  return (a.group === b.group || refines(before,after)) && sameEdition(s, before, after) &&
     !(a.end.kind === "stated" && b.end.kind === "stated" && a.end.total !== b.end.total) &&
     a.parts.some(p => b.parts.some(q => q.position === p.position));
 }
@@ -237,8 +263,8 @@ export function validDeclared(s: Slice, { release, item, candidate }: Attempt) {
   if (!declared?.reading) return [];
   let expected: Prospect | Bundle | undefined;
   if (candidate.kind === "prospect") {
-    const reading = s.readings.find((r): r is ListingReading => "results" in r &&
-      inputKey(r.key.input) === inputKey(candidate.key.input) && r.key.assistance.kind === "off");
+    const batch=s.batches.find(b=>inputKey(b.key)===inputKey(candidate.key.input));
+    const reading=batch && listingReading(s,batch).reading;
     expected = reading?.results.find(row => row.listing === release)?.prospects.find(row => row.id === candidate.prospect);
   } else {
     expected = declared.reading.bundles.find(b => b.id === candidate.bundle);
@@ -282,7 +308,7 @@ function verifiedItem(s: Slice, attempt: Attempt, reuse?: Bundle): Checked[] {
       if (!compatibleClaim(s, bundle, choice)) return false;
       const before = bundle.coverage;
       if (before.kind === "parts" && coverage.kind === "parts") {
-        if (before.group !== coverage.group || before.parts.length !== coverage.parts.length) return false;
+        if (before.parts.length !== coverage.parts.length) return false;
         return before.parts.every((p, i) => p.position === coverage.parts[i].position &&
           sameMembers(p.content, coverage.parts[i].content));
       }
@@ -327,8 +353,7 @@ export function currentPlan(s: Slice, release: Id, eligible: readonly Id[]) {
   const batch = [...s.batches].reverse().find(b => b.key.catalog === s.catalog.revision && b.key.work === s.catalog.work &&
     b.listings.some(l => l.id === release));
   if (!batch) return;
-  const reading = s.readings.find((r): r is ListingReading => "results" in r &&
-    r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(batch.key));
+  const {reading}=listingReading(s,batch);
   const row = reading?.results.find(r => r.listing === release);
   if (row) return replacementPlan(s, row, eligible);
 }
@@ -438,6 +463,19 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
   // can make a source unavailable without making the known ending disappear.
   const offers: Offer[] = [];
   const capacity = new Map<Id, Id>();
+  // For an uninspected companion, an already chosen group is only a
+  // reason to snatch. Its metafile must independently establish that group.
+  let chosen:Bundle[]|undefined;
+  function forRanking(claim:Prospect, reading?:FileReading):Prospect {
+    const c=claim.coverage;
+    if (c.kind!=="parts" || !c.groupFacts) return claim;
+    const candidates=reading ? compatibleBundles(reading,claim.item).filter(b=>compatibleClaim(s,claim,b)) :
+      chosen ??= attempts.flatMap(a=>a.phase==="receiving" || a.phase==="checked" ? validDeclared(s,a) : []);
+    const match=candidates.find(b=>refines(claim,b) && sameEdition(s,claim,b));
+    const group=match?.coverage;
+    if (group?.kind!=="parts") return claim;
+    return {...claim,coverage:{...c,group:group.group,groupFacts:group.groupFacts}};
+  }
   // A later batch re-reads prior listings with their new neighbors. Keep the
   // history for replay, but never rank both versions of the same claim.
   const latest = new Map<Id, string>();
@@ -446,8 +484,7 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       for (const listing of listings) latest.set(listing.id, key.batch);
   for (const batch of s.batches) {
     if (batch.key.catalog !== s.catalog.revision || batch.key.work !== s.catalog.work) continue;
-    const reading = s.readings.find((r): r is ListingReading => "results" in r &&
-      r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(batch.key));
+    const {reading}=listingReading(s,batch);
     if (!reading) continue;
     for (const listing of batch.listings) {
       if (latest.get(listing.id) !== batch.key.batch) continue;
@@ -471,8 +508,9 @@ export function collect(s: Slice, items: readonly Id[], attempts: readonly Attem
       }
       for (const item of items) {
         if (attempts.some(a => a.item === item && a.release === listing.id && a.phase === "rejected")) continue;
-        const claim = contribution(s, row, item);
-        if (!claim) continue;
+        const raw = contribution(s, row, item);
+        if (!raw) continue;
+        const claim = forRanking(raw,declared?.reading);
         const c = claim.coverage;
         if (c.kind === "parts") {
           const seq = sequence(claim, c.group, c.end, c.parts.map(p => p.position), claim.id);

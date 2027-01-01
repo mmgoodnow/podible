@@ -1,10 +1,10 @@
 import { repairTransfer } from "./transfer-repair";
 import { publicationRepair } from "./activation";
 import type { Acquisition, Action, Attempt, Binding, Change, Decision, Facts, Guard, Input, Reason, Slice, Wake } from "./values/engine";
-import type { Id, ListingReading, Some } from "./values/evidence";
+import type { Alias, InputKey, Id, ListingReading, Some } from "./values/evidence";
 import { recoveryDue } from "./observation";
 import { change, inputKey, sameBindings } from "./apply";
-import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, fileReading, admissionFor, rankOffers, reusableVersion, validDeclared, verified, versionBindings, versionMembers } from "./offer";
+import { bestClaim, collect, compareId, contribution, currentPlan, replacementPlan, listingReading, fileReading, admissionFor, rankOffers, reusableVersion, validDeclared, verified, versionBindings, versionMembers } from "./offer";
 import { bindPlan, failedPreflight } from "./plans";
 import { sameTerms } from "./quality";
 import { matchesBatch, observation, receiptChanges, reuseReading } from "./receipts";
@@ -653,8 +653,11 @@ export function step(state: Facts, input: Input): Decision {
   }
 
   const unread = s.batches.find(b => b.key.catalog === catalog.revision && b.key.work === catalog.work &&
-    !s.readings.some(r => r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(b.key)));
-  if (unread) return finish({ kind: "read-listings", key: unread.key });
+    !listingReading(evaluation,b).reading);
+  if (unread) {
+    const {hints}=listingReading(evaluation,unread);
+    return finish({ kind: "read-listings", key: unread.key, ...(hints && {hints}) });
+  }
   // A transfer remains ours even when its original pack narrows. An attempt
   // for a withdrawn member cannot block a still-wanted member's publication.
   const held = attempts().filter(a=>a.phase==="receiving" && a.reason==="no-progress");
@@ -797,24 +800,43 @@ export function step(state: Facts, input: Input): Decision {
     return notify(owner);
   }
 
-  // Spend at most one batch on the already snatched, plausible alternatives.
-  // A failed identity check, incomplete coverage or a mere upgrade is no
-  // reason to ask for speculative help. Never delay a usable release.
+  // Prefer questions about paid snatches. Only reconsider a listing when
+  // the reader identified a specific ambiguity and a snatch is still possible.
+  // Neither an upgrade nor a hard conflict warrants spending this budget.
   const assistance = policy.assistance;
   if ((atLimit || (!offer && !search)) && unresolved.length && owner.reason !== "upgrade" &&
       owner.remaining.assistance > 0 && assistance.mode !== "off" &&
       !s.intents.some(i=>i.action.kind==="search" || i.action.kind==="assist")) {
     const releases = new Set(s.attempts.filter(a=>a.acquisition===owner.id && a.phase==="rejected" &&
       a.reason==="conflict" && unresolved.includes(a.item)).map(a=>a.release));
-    const entries = [...releases].sort(compareId).flatMap(release=>{
+    const entries:{key:InputKey,alias:Alias}[] = [...releases].sort(compareId).flatMap(release=>{
       const d=fileReading(evaluation,release,"declared");
       return d?.reading?.alias && !d.files.hints && !d.reading.bundles.length && !d.reading.conflicts.length
         ? [{key:d.files.key,alias:d.reading.alias}] : [];
     });
+    if (!atLimit && owner.remaining.inspections && owner.remaining.alternatives &&
+        rejected.size < (policy.maxRejected ?? Infinity)) {
+      const seen=new Set<Id>();
+      for (const batch of [...s.batches].reverse()) {
+        if (batch.key.catalog!==catalog.revision || batch.key.work!==catalog.work) continue;
+        const {reading}=listingReading(s,batch);
+        for (const row of reading?.results ?? []) {
+          if (seen.has(row.listing)) continue;
+          seen.add(row.listing);
+          const review=row.review;
+          if (!review || row.prospects.length || row.conflicts.length || !unresolved.includes(review.item) ||
+              rejected.has(row.listing)) continue;
+          const listing=batch.listings.find(l=>l.id===row.listing);
+          const placement=listing && admissionFor(s,listing.id,listing.bytes);
+          if (!placement?.fits || placement.admission.revision!==listing?.source.revision) continue;
+          entries.push({key:batch.key,alias:review.alias});
+        }
+      }
+    }
     if (entries.length) {
       setAcquisition({...owner,revision:input.id,remaining:{...owner.remaining,assistance:owner.remaining.assistance-1}});
       return finish({kind:"assist",key:entries[0].key,model:assistance.model,
-        request:{owner:owner.id,entries:nonempty(entries)}});
+        request:{owner:owner.id,entries:nonempty(entries.slice(0,8))}});
     }
   }
   if (atLimit) {

@@ -173,12 +173,22 @@ episodes. Historical captures deliberately omit private directory names.
 
 A configured agent key enables one confirmation batch per new acquisition,
 after deterministic candidates within the existing snatch budget are exhausted.
-The book reader can ask about a shortened spelling or a small typo, shared by
-all files. The worker sends the catalog title and that spelling to OpenAI.
-It omits paths, tracker details, account information and release URLs.
-The reply can confirm zero or more entries by index. The reader checks the
-original evidence again before download and on inspection. Without a key,
-on refusal or after five seconds at most, ordinary discovery can continue.
+The book reader can ask about a shortened spelling, a small typo or a
+possible subtitle or series label. The worker sends just the catalog title,
+the proposed spelling or phrase and its role if applicable. It omits paths,
+author fields, tracker details, account information and release URLs.
+The reply can confirm up to eight proposals by index. A listing confirmation
+can lead to a snatch. It grants no permission to download. The reader checks
+the metafile and the observed files separately. With no key, on refusal or
+after five seconds at most, ordinary discovery can continue.
+
+Run `bun test/lab/book-decisions.ts` for labelled public examples with
+constructed listings and filenames. This runs offline. Measure the fraction
+of good opportunities taken (recall) alongside the fraction of picks that
+are acceptable (precision). Picking a wrong release when a good one was
+available counts against both metrics. The always-yes run measures exposure
+to bad confirmations. It is not a prediction of actual model quality.
+The separate series examples check the direction of book and series names.
 The public experiment below uses a larger comparison catalog. Its accuracy
 and latency cannot predict those of an individual acquisition.
 

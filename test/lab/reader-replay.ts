@@ -1,7 +1,7 @@
 import type { HistoricalCase } from "./capture-reader-cases";
 import { emptySlice, step, apply } from "@podible/engine/step";
 import type { Event, Receipt, Slice } from "@podible/engine/values/engine";
-import type { Catalog, Term, FileEntry, FileKey, Hints, FileReading, Listing, ListingReading, Some } from "@podible/engine/values/evidence";
+import type { Alias, Catalog, Term, FileEntry, FileKey, Hints, FileReading, Listing, ListingReading, Some } from "@podible/engine/values/evidence";
 import { registrationFor } from "../../src/runtime/lifecycle-readers";
 import { defaultPolicy } from "../../src/media/lifecycle-policy";
 
@@ -25,7 +25,7 @@ function some<T>(rows: T[]): Some<T> {
 // Every external action is answered from local evidence or stops the replay.
 export function replay({format,catalog,releases}: Input,
   fileHint?: (raw:FileEntry) => { alias:string; path:string } | undefined,
-  confirm?: (spellings:readonly string[])=>readonly number[]): Replay {
+  confirm?: (spellings:readonly string[], aliases:readonly Alias[])=>readonly number[]): Replay {
   const {work,revision,items} = catalog;
   const registration = registrationFor(format);
   const {reader,readerVersion,schema,fields} = registration;
@@ -98,7 +98,7 @@ export function replay({format,catalog,releases}: Input,
           batches:[{key:{...basis,kind:"listings",batch:"batch"},listings:index}]};
         break;
       case "read-listings":
-        readings=reader.readListings({catalog,listings,key:a.key});
+        readings=reader.readListings({catalog,listings,key:a.key},a.hints);
         result={kind:"listings-read",value:readings};
         break;
       case "get-file-list":
@@ -113,10 +113,11 @@ export function replay({format,catalog,releases}: Input,
         if (!confirm || !a.request) throw Error("Unexpected assistance");
         const spellings=a.request.entries.map(({key,alias})=>{
           const {text,start,end}=alias.words[0];
-          if (text.in!=="path") throw Error("Expected a file span");
+          if (key.kind==="listings" && text.in==="listing") return listings[Number(text.id)].title.slice(start,end);
+          if (key.kind!=="files" || text.in!=="path") throw Error("Unbound question");
           return members(key.release)[text.index].path.slice(start,end);
         });
-        result={kind:"hints",input:a.key,model:a.model,reply:"offline"+(++modelCalls),accepted:confirm(spellings)};
+        result={kind:"hints",input:a.key,model:a.model,reply:"offline"+(++modelCalls),accepted:confirm(spellings,a.request.entries.map(e=>e.alias))};
         break;
       }
       case "add": return finish(a.release);

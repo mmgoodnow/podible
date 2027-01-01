@@ -98,8 +98,8 @@ test("untagged MP3 tracks respect disc and part folders through restart and publ
   await publishInOrder(["Part Two/03","Part One/01"],false);
 },15000);
 
-test("configured assistance confirms only the remaining spelling and survives inspection and restart", async () => {
-  for (const mode of ["confirm","clear","disabled","timeout","invalid","decline"] as const) {
+test("configured assistance confirms only unresolved book names and survives inspection and restart", async () => {
+  for (const mode of ["confirm","clear","disabled","timeout","invalid","decline","subtitle","series","alternative","contradiction"] as const) {
     using f=recording();
     f.settings.agents.apiKey=mode==="disabled"?"":"fixture-key";
     const title="The Amber Tree in the Grove";
@@ -107,9 +107,13 @@ test("configured assistance confirms only the remaining spelling and survives in
     f.repo.catalog.recordRequest(book.id,f.reader.id);
     const bytes=silentMp3();
     const release=title+" by J Lane [English / MP3]";
-    const short=bookTorrent(release,"AmberTreeGrove.mp3",bytes);
+    const subtitle=["subtitle","alternative","contradiction"].includes(mode);
+    const phrase="Finding a Path Through Darkness";
+    const short=subtitle ? bookTorrent(title+": "+phrase+" by J Lane [English / MP3]",
+      title+" "+phrase+(mode==="contradiction"?" Returns":"")+".mp3",bytes) :
+      bookTorrent(release,mode==="series"?title+" Whispering Woods, Book 2.mp3":"AmberTreeGrove.mp3",bytes);
     const clear=bookTorrent(release,title+".mp3",bytes);
-    const io=bookProviders(f.client,()=>mode==="clear"?[short,clear]:[short]);
+    const io=bookProviders(f.client,()=>mode==="clear"||mode==="alternative"?[short,clear]:[short]);
     using ports=io.ports();
     const calls:unknown[]=[];
     using network=spyOn(globalThis,"fetch").mockImplementation((async (_,init)=>{
@@ -122,9 +126,11 @@ test("configured assistance confirms only the remaining spelling and survives in
     const tick=()=>operationDispatcher({db:f.db,getSettings:()=>f.settings,onLog(){}})();
     const {acquisitionId}=admitBookFormats(forBookAdmission(f.repo),book.id,["audio"]);
     expect(await tick()).toBe(true);
-    const selected=mode==="confirm"?short:mode==="clear"?clear:null;
-    expect(calls,mode).toEqual(mode==="disabled"||mode==="clear"?[]:
-      [{input:[{title,spelling:"AmberTreeGrove"}],store:false}]);
+    const clean=mode==="clear" || mode==="alternative";
+    const selected=["confirm","subtitle","series"].includes(mode)?short:clean?clear:null;
+    const query=subtitle?{book:title,subtitle:phrase}:mode==="series"?
+      {book:title,series:"Whispering Woods"}:{title,spelling:"AmberTreeGrove"};
+    expect(calls,mode).toEqual(mode==="disabled"||clean?[]:[{input:[query],store:false}]);
     expect(f.client.adds,mode).toEqual(selected?[selected.infoHash]:[]);
     if (!selected) continue;
     const row=f.client.records.get(selected.infoHash)!;
@@ -134,6 +140,34 @@ test("configured assistance confirms only the remaining spelling and survives in
     setSystemTime(f.repo.operations.get("acquisition:"+acquisitionId)!.due_ms+2);
     expect(await tick()).toBe(true);
     expect(f.repo.assets.editions(book.id).audio,mode).toBeTruthy();
-    expect(network).toHaveBeenCalledTimes(mode==="confirm"?1:0);
+    expect(network).toHaveBeenCalledTimes(clean?0:1);
+  }
+},15000);
+
+test("multipart files can identify a performance omitted from the listing without mixing recordings",async()=>{
+  for(const mixed of [false,true]){
+    using f=recording();
+    const title="Glass Harbor";
+    const book=f.repo.catalog.createBook({title,author:"Nora Vale"});
+    f.repo.catalog.recordRequest(book.id,f.reader.id);
+    const bytes=silentMp3();
+    const offers=[1,2].map(n=>bookTorrent(title+" ("+n+" of 2) by Nora Vale MP3",
+      title+" ("+n+" of 2) "+(mixed&&n===2?"Narrated by Jane Stone":"[Dramatized Adaptation]")+".mp3",bytes));
+    using ports=bookProviders(f.client,()=>offers).ports();
+    const tick=()=>operationDispatcher({db:f.db,getSettings:()=>f.settings,onLog(){}})();
+    const {acquisitionId}=admitBookFormats(forBookAdmission(f.repo),book.id,["audio"]);
+    await tick();
+    expect(f.client.adds.length).toBe(mixed?1:2);
+    for(const row of f.client.records.values()){
+      writeFileSync(row.files[0]!.path,bytes);
+      Object.assign(row.snapshot,{state:"seeding",complete:true,bytesDone:bytes.length});
+    }
+    f.reopen();
+    for(let i=0;i<f.client.adds.length;i++){
+      if(f.repo.assets.editions(book.id).audio)break;
+      setSystemTime(f.repo.operations.get("acquisition:"+acquisitionId)!.due_ms+2);
+      await tick();
+    }
+    expect(!!f.repo.assets.editions(book.id).audio).toBe(!mixed);
   }
 },15000);

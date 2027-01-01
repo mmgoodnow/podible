@@ -1,7 +1,7 @@
 import { advanceDownloadProgress } from "./observation";
 import { inputKey, sameBindings } from "./apply";
 import type { Action, BatchIndex, Change, Event, Facts, Receipt } from "./values/engine";
-import type { ListingReading } from "./values/evidence";
+import type { BatchKey, Hints, ListingReading } from "./values/evidence";
 
 // The delivery stamp can change when the same evidence reaches a different
 // owner. Every content and interpretation revision must still match.
@@ -74,20 +74,31 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
           policy.model.prompt !== result.model.prompt || policy.model.schema !== result.model.schema ||
           !s.acquisitions.some(a=>a.id===request.owner && a.phase==="open")) return [];
       const changes: Change[] = [];
+      const batches = new Map<BatchIndex,Hints<BatchKey>>();
       for (const index of new Set(result.accepted)) {
         const entry = request.entries[index];
         if (!Number.isInteger(index) || !entry || entry.key.catalog !== s.catalog?.revision) return [];
-        const files = s.fileLists.find(f=>inputKey(f.key)===inputKey(entry.key));
+        const key=entry.key;
+        if (key.kind==="listings") {
+          const batch=s.batches.find(b=>inputKey(b.key)===inputKey(key));
+          if (!batch || batch.hints) continue;
+          const proposals=batches.get(batch)?.proposals ?? [];
+          batches.set(batch,{input:key,model:result.model,reply:result.reply,
+            proposals:[...proposals,{id:result.reply+"/"+index,hint:entry.alias}]});
+          continue;
+        }
+        const files = s.fileLists.find(f=>inputKey(f.key)===inputKey(key));
         if (!files || files.hints) continue;
-        const attempts = s.attempts.filter(a=>a.acquisition===request.owner && a.release===entry.key.release &&
+        const attempts = s.attempts.filter(a=>a.acquisition===request.owner && a.release===key.release &&
           a.phase==="rejected" && a.reason==="conflict" && s.demands.some(d=>d.item===a.item && d.state==="wanted") &&
           !s.attempts.some(b=>b.item===a.item && b.phase!=="rejected" && b.phase!=="checked"));
         if (!attempts.length) continue;
-        changes.push({kind:"save-files",input:{...files,hints:{input:entry.key,model:result.model,reply:result.reply,
+        changes.push({kind:"save-files",input:{...files,hints:{input:key,model:result.model,reply:result.reply,
           proposals:[{id:result.reply+"/"+index,hint:entry.alias}]}}});
         for (const {reason,...attempt} of attempts)
           changes.push({kind:"set-attempt", attempt:{...attempt,phase:"inspecting"}});
       }
+      for(const [batch,hints] of batches) changes.push({kind:"save-batch",input:{...batch,hints}});
       return changes;
     }
     case "discovery":
@@ -107,8 +118,21 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
       break;
     case "file-list":
       if (action.kind === "get-file-list" && result.input.key.release === action.release &&
-          result.input.key.stage === "declared")
+          result.input.key.stage === "declared") {
+        // Carry only confirmations for this exact listing into its metafile.
+        // The reader must still find the same question and verify the files.
+        const candidate=s.attempts.find(a=>a.release===action.release && a.phase==="inspecting")?.candidate;
+        if (candidate?.kind==="prospect" && candidate.key.assistance.kind==="used") {
+          const hints=s.batches.find(b=>inputKey(b.key)===inputKey(candidate.key.input))?.hints;
+          if (hints && hints.reply===candidate.key.assistance.reply) {
+            const proposals=hints.proposals.filter(({hint})=>hint.kind==="alias" && hint.words.every(({text})=>
+              text.in==="listing" && text.id===action.release));
+            if (proposals.length) return [{kind:"save-files",input:{...result.input,
+              hints:{...hints,input:result.input.key,proposals}}}];
+          }
+        }
         return [{ kind: "save-files", input: result.input }];
+      }
       break;
     case "transfer": {
       const {value,sample} = result;

@@ -12,6 +12,7 @@ export type CatalogIndex = {
 }
 export type BatchIndex = {
   key: BatchKey
+  hints?: Hints<BatchKey>
   listings: Some<{ id: Id, source: ReleaseRef, bytes?: number }>
 }
 export type FileIndex = {
@@ -248,10 +249,10 @@ export type Action =
   | { kind: "lookup", page: Id }
   | { kind: "repair-view", target: Id, revision: Revision }
   | { kind: "search", endpoint: Id, query: Id, items: Some<Id> }
-  | { kind: "read-listings", key: BatchKey, reply?: Revision }
+  | { kind: "read-listings", key: BatchKey, hints?: Hints<BatchKey> }
   | { kind: "read-files", key: FileKey, hints?: Hints<FileKey> }
   | { kind: "assist", key: InputKey, model: ModelRevision,
-      request?: { owner: Id, entries: Some<{key: FileKey, alias: Alias}> } }
+      request?: { owner: Id, entries: Some<{key: InputKey, alias: Alias}> } }
   | { kind: "get-file-list", release: Id, revision: Revision }
   | { kind: "add", release: Id, expected: FileKey, placement: Placement,
       access: { kind: "isolated-writes", peer?: Id } | { kind: "read-only", existing: Some<Binding> } }

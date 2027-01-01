@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { resolve, relative, isAbsolute } from "node:path";
 import { words } from "@podible/engine/values/reading";
 import type { HistoricalCase } from "./capture-reader-cases";
-import { replay, context, latency } from "./reader-replay";
+import { replay, context, latency, type Input } from "./reader-replay";
 
 const hash = (s:string) => createHash("sha256").update(s).digest("hex");
 export function partition(title:string) {
@@ -28,6 +28,34 @@ export function pairs(rows: HistoricalCase[]) {
     return {input:{format:c.format,catalog:context(c),releases:candidates.map(({release,files})=>({title:release,files}))},
       linked:String(candidates.indexOf(c)), source:c.source, items:c.items};
   });
+}
+
+// A linked historical import is a useful positive, but a contrast drawn
+// from another import is not a labelled negative. Score explicit judgements
+// separately. An incorrect pick can also leave a good option on the table.
+export type DecisionCase = {input:Input, acceptable:readonly string[]};
+export function scoreDecisions(cases:readonly DecisionCase[], confirm?:Parameters<typeof replay>[2]) {
+  let available=0, correctPicks=0, wrongPicks=0, correctAbstentions=0;
+  let rescued=0, lost=0, calls=0, unusedSnatches=0, callsDespiteGoodChoice=0;
+  for (const {input,acceptable} of cases) {
+    if (acceptable.some(id=>!input.releases.some((_,i)=>String(i)===id))) throw Error("Unknown release label");
+    const base=replay(input);
+    const run=confirm ? replay(input,undefined,confirm) : base;
+    const good=(id?:string)=>id!==undefined && acceptable.includes(id);
+    if (acceptable.length) available++;
+    if (good(run.selected)) correctPicks++;
+    else if (run.selected!==undefined) wrongPicks++;
+    else if (!acceptable.length) correctAbstentions++;
+    if (!good(base.selected) && good(run.selected)) rescued++;
+    if (good(base.selected) && !good(run.selected)) lost++;
+    if (good(base.selected)) callsDespiteGoodChoice+=run.modelCalls;
+    calls+=run.modelCalls;
+    unusedSnatches+=run.inspections-Number(run.selected!==undefined);
+  }
+  const picks=correctPicks+wrongPicks;
+  return {cases:cases.length,available,correctPicks,missed:available-correctPicks,wrongPicks,correctAbstentions,
+    precision:picks ? correctPicks/picks : null,recall:available ? correctPicks/available : null,
+    rescued,lost,calls,callsDespiteGoodChoice,unusedSnatches};
 }
 
 export function benchmark(rows:HistoricalCase[], split:"dev"|"holdout", repeat=3) {

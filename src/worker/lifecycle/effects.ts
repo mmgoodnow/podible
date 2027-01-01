@@ -229,7 +229,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       return {result:{kind:"discovery",search:{...search,status:"answered",...(retryAt && {retryAt})},batches:[input]},facts};
     }
     case "assist": {
-      const accepted=await confirmAliases(action,catalog,entries,boundary.agents,boundary.assistSignal);
+      const accepted=await confirmAliases(action,catalog,entries,boundary.agents,boundary.assistSignal,listing);
       return {result:{kind:"hints",input:action.key,model:action.model,accepted,
         reply:digest([action.model,action.request,accepted])}};
     }
@@ -244,7 +244,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         const listings=batch.listings.map(row=>listing(row.id));
         if (digest(listings)!==action.key.revision) throw Error("Discovery batch changed before reading");
         return {result:{kind:"listings-read",value:reg.reader.readListings({
-          key:action.key,catalog,listings:some(listings)})}};
+          key:action.key,catalog,listings:some(listings)},action.hints)}};
       }
       const source=listing(action.key.release);
       const context=[...state.batches].reverse().find(batch=>batch.listings.some(l=>l.id===source.id));

@@ -43,9 +43,10 @@ function coverage<T>(description: Description, content: T, part: Reading["part"]
   if (!part) return { kind: "whole", content };
   const [first, ...rest] = part.positions;
   const recording = description.edition.filter(([key]) => groupKeys.includes(key))
-    .map(([key, value]) => [key, words(value)]).sort();
+    .map(([key, value]) => [key, words(value)] as const).sort();
   return {
     kind: "parts", group: JSON.stringify([description.item, recording]),
+    ...(groupKeys.length && {groupFacts:recording}),
     end: part.total
       ? { kind: "stated", basis: "count", total: part.total, cites: description.cites }
       : { kind: "open" },

@@ -1,3 +1,4 @@
+import type { Alias, Catalog, TextRef } from "../engine/values/evidence";
 import { hasName, words } from "../engine/values/reading";
 import { partLabel, partNumber } from "./book-parts";
 
@@ -91,12 +92,12 @@ function titleRemainder(text: string) {
 
 // A descriptive subtitle is admissible with an explicit delimiter and the
 // expected writing credit. A bare colon cannot license a sequel or a guide.
-function descriptiveSubtitle(label: string, names: string[]) {
+export function descriptiveSubtitle(label: string, names: string[]) {
   const printed = /[:꞉]\s*([^:꞉]{3,180}?)\s+by\s+(.+)$/i.exec(label);
   if (!printed || !names.some(name => (words(printed[2])+" ").startsWith(name+" "))) return;
   const subtitle = words(printed[1]);
   if (/\b(?:book|part|vol|volume|edition|sequel|prequel|guide|summary|companion|analysis|workbook|collection|omnibus|series|trilogy|by)\b|\d/i.test(subtitle)) return;
-  if (/^(?:(?:a|an|the) (?:\w+ )?(?:history|biography|memoir|true story)\b|how \S+ \S+ \S+|essays \S+ \S+)/.test(subtitle))
+  if (/^(?:(?:a|an|the) (?:\w+ )?(?:history|biography|memoir|true story)\b|how \S+ \S+ \S+|essays \S+ \S+|life (?:in|on|at|with) \S+ \S+|(?:a|an) \w+ (?:account|portrait|journey|exploration) (?:of|through|into) )/.test(subtitle))
     return subtitle;
 }
 
@@ -112,6 +113,12 @@ export function titleBoundary(before: string, after: string, author: string, rel
     const claim = words(release.split("[", 1)[0]).replace(/ \d+ of \d+ by /, " by ");
     if (names.some(writer => claim === words(title) + " by " + writer)) {
       if (mark && mark.index + mark[0].length === before.length) before = before.slice(0,mark.index);
+      // A zero-padded, delimited series position is common on files that
+      // omit the writer. Require the full independent credit above.
+      if (/^[\p{L}\p{M} '\u2019]{2,70}\s+0\d{1,2}\s+[-–—]\s*$/iu.test(before) &&
+          !/\b(?:by|narrator|author|part|volume|vol|edition)\b/i.test(before)) before="";
+      after=after.replace(/^\s+[\p{L}\p{M} '\u2019]{1,60}\s+(?:chronicles|trilogy|saga|series),\s*book\s+\d{1,3}\b/iu,
+        label=>/\b(?:by|author|sequel|returns|retelling|summary|guide|companion|edition|part)\b/i.test(label)?label:" ");
       // A series position is separate from a work only after a delimiter.
       // "Dune Messiah, Book 2" must never collapse to "Dune".
       after = after.replace(/^\s*[-–—:]\s*([\p{L}\p{M} '\u2019]{1,72}),\s*book\s+\d{1,3}\b/iu,
@@ -130,7 +137,7 @@ export function titleBoundary(before: string, after: string, author: string, rel
   if (suffix) {
     // A flattened filename often omits the colon and the writing credit.
     // It must still repeat the exact subtitle from the credited release.
-    const subtitle = descriptiveSubtitle(release ?? rest, names);
+    const subtitle = release || /^\s*[:꞉]/.test(rest) ? descriptiveSubtitle(release ?? rest, names) : undefined;
     if (subtitle && (suffix+" ").startsWith(subtitle+" ")) suffix = suffix.slice(subtitle.length).trim();
   }
   const writing = suffix.replace(/^(?:by|written by|author) /, "");
@@ -142,4 +149,49 @@ export function titleBoundary(before: string, after: string, author: string, rel
   if (!prefix && !credited && series.test(before) && titleRemainder(before)) return false;
   if (!suffix || /^(?:narrated by|read by|narrator|translated by|adapted by)\b/.test(suffix)) return true;
   return credited;
+}
+
+type BookLabel = Alias & {role:"subtitle" | "series"};
+
+// The question must be a specific, delimited phrase next to an exact work
+// name. The rest of the release has to pass the ordinary reader on its own.
+export function qualification(catalog:Catalog, text:string, ref:TextRef, release?:string):BookLabel|undefined {
+  const [group]=catalog.groups;
+  const writers=catalog.subjects[0].properties.filter(([key])=>key==="author");
+  if (catalog.groups.length!==1 || group.ambiguousNames?.length || group.subjects.length!==1 ||
+      catalog.subjects.length!==1 || writers.length!==1) return;
+  const names=authorNames(writers[0][1]);
+  const base=ref.in==="path" ? text.split(/[\\/]/).pop()! : text;
+  const match=matchBookTitle(base,group.names,[writers[0][1]]);
+  if (!match || match.before.trim() || words(base.slice(0,base.length-match.after.length))!==words(group.names[0])) return;
+  const tail=match.after;
+  const series=/^(\s+)([\p{L}\p{M} ’'-]{3,80}?),\s*book\s+\d{1,3}\b/iu.exec(tail);
+  const subtitle=/^(\s*[:꞉]\s*)([\p{L}\p{M} ’'-]{3,80}?)(?=\s+by\s+|\s+[-–—]\s+|\.(?:epub|pdf|m4b|mp3)$)/iu.exec(tail);
+  const phrase=series ?? subtitle;
+  if (!phrase) return;
+  const extra=words(phrase[2]);
+  if (extra.split(" ").length<2 || (!series && !/\S+ (?:of|from|for|at|in|to|the|on|with|and|across|through|behind) \S+/.test(extra)) ||
+      /\b(?:ii|iii|iv|v|vi|book|edition|version|part|vol|volume|author|by|returns|sequel|prequel|summary|guide|companion|workbook|analysis|collection|adaptation|retelling|translation|omnibus|abridged|unabridged|narrated|dramati[sz]ed|revised|illustrated|expanded|annotated|remastered)\b/.test(extra) ||
+      languages.some(([lang])=>hasName(extra,lang))) return;
+  const rest=tail.slice(phrase[0].length);
+  if (ref.in==="listing") {
+    if (!names.some(name=>words(rest.split("[",1)[0])==="by "+name)) return;
+  } else {
+    if (!release || !names.some(name=>words(release.split("[",1)[0])===words(match.name)+" by "+name)) return;
+    const credit=words(rest.replace(/\.(?:epub|pdf|m4b|mp3)$/i,"")).replace(/^by /,"");
+    if (credit && !names.includes(credit)) return;
+  }
+  const start=text.length-tail.length+phrase[1].length;
+  return {kind:"alias",role:series?"series":"subtitle",group:group.id,words:[{text:ref,start,end:start+phrase[2].length}]};
+}
+
+// Keep spans, file names, part labels and credits intact. Only the title
+// boundary check can use the answer to exempt the proposed qualifier.
+export function qualifiedTail(after:string, length:number, alias?:Alias) {
+  if (!alias?.role) return after;
+  const {start,end}=alias.words[0];
+  const offset=length-after.length;
+  if (start<offset || end>length) return after;
+  const suffix=after.slice(end-offset);
+  return after.slice(0,start-offset)+(alias.role==="series"?suffix.replace(/^,\s*book\s+\d{1,3}\b/i,""):suffix);
 }

@@ -115,19 +115,32 @@ export function sequenceFiles(files: Some<FileEntry>): ReadonlyMap<number,string
 
 // A track number restarts inside each disc or release part. Keep both
 // coordinates until the reader has verified every member of the recording.
-export function directoryTracks(files: Some<FileEntry>) {
+export function directoryTracks(files: Some<FileEntry>, context?: {
+  credited(root:string):boolean;
+  subtitle?:string;
+  normalize(text:string):string;
+}) {
   const audio = files.filter(f => /\.(?:m4[ab]|mp3|mp4)$/i.test(f.path) && !preview(f.path.split(/[\\/]/).pop()!));
   if (audio.length < 2) return;
   const tracks = audio.map(f => {
-    const match = /^(.+)[\\/](?:(?:track|chapter)[ ._-]*)?(\d{1,4})\.mp3$/i.exec(f.path);
-    if (!match) return;
-    const folder = match[1];
+    const split = /^(.+)[\\/]([^\\/]+)\.mp3$/i.exec(f.path);
+    if (!split) return;
+    const [,folder,base]=split;
+    const bare=/^(?:(?:track|chapter)[ ._-]*)?(\d{1,4})$/i.exec(base);
+    const titled=/^(\d{2,4})\s+[-–—]\s+(.+)$/.exec(base);
+    const nested=/^(.+?)\s+part\s+(\d{1,3})\s+[-–—]\s+(\d{1,4})$/i.exec(base);
+    if (!bare && !titled && !nested) return;
     const section = /^(.*)[\\/](part|cd|disc)[ ._-]*(\d{1,3}|[ivx]+|one|two|three|four|five|six|seven|eight|nine|ten)(?: of (\d{1,3}))?$/i.exec(folder);
     const root = section?.[1] ?? folder;
     const kind = !section ? "flat" : section[2].toLowerCase()==="part" ? "part" : "disc";
     const word = section?.[3].toLowerCase() ?? "1";
     const number = ["one","two","three","four","five","six","seven","eight","nine","ten"].indexOf(word)+1 || partNumber(word);
-    return {root,folder,kind,number,total:section?.[4],track:Number(match[2]),index:f.index};
+    if (titled && (audio.length<3 || !context?.credited(root) ||
+        /\b(?:by|narrated|edition|abridged|unabridged|book|vol(?:ume)?|part|omnibus|collection|dramati[sz]ed)\b/i.test(titled[2]))) return;
+    if (nested && (kind!=="part" || number!==Number(nested[2]) || !context?.subtitle ||
+        context.normalize(nested[1])!==context.subtitle || !context.credited(root))) return;
+    return {root,folder,kind,number,total:section?.[4],track:Number(bare?.[1]??titled?.[1]??nested?.[3]),
+      layout:bare?"bare":titled?"titled":"nested",index:f.index};
   });
   if (!tracks.every(t=>t!==undefined)) return;
   tracks.sort((a,b)=>a.number-b.number || a.track-b.track);
@@ -136,7 +149,7 @@ export function directoryTracks(files: Some<FileEntry>) {
   const sections=new Map<number,number>();
   for (const [i,t] of tracks.entries()) {
     const prev=tracks[i-1];
-    if (t.root!==first.root || t.kind!==first.kind || t.total!==first.total || !t.number ||
+    if (t.layout!==first.layout || t.root!==first.root || t.kind!==first.kind || t.total!==first.total || !t.number ||
         (t.total && Number(t.total)!==tracks.at(-1)!.number) || order.has(t.index)) return "inconsistent-parts" as const;
     if (!prev || prev.number!==t.number) {
       if (t.track>1 || t.number!==(prev?.number ?? 0)+1) return "inconsistent-parts" as const;

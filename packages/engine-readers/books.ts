@@ -1,7 +1,7 @@
-import type { Citation, FileInput, Field, Term, Terms, FileReading, Member } from "../engine/values/evidence";
+import type { Alias, ListingReading, Citation, FileInput, Field, Term, Terms, FileReading, Member } from "../engine/values/evidence";
 import type { Registration } from "../engine/values/family";
 import { hasName, identityFields, profile, reader, titles, words } from "../engine/values/reading";
-import { authorNames, languages, matchBookTitle, titleBoundary } from "./book-titles";
+import { authorNames, descriptiveSubtitle, languages, matchBookTitle, qualification, qualifiedTail, titleBoundary } from "./book-titles";
 import { expandStem, question } from "./book-filenames";
 import { directoryTracks, parts, preview, sequenceFiles } from "./book-parts";
 
@@ -88,7 +88,7 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     { key: "container", values: [ [containers[0]], ...containers.slice(1).map(v => [v] as const) ],
       evidence: "either", use: ["quality", "join"] },
   ];
-  const interpret = (sequence?: ReturnType<typeof sequenceFiles>, root?: string) => reader(format, fields, (catalog, source) => {
+  const interpret = (sequence?: ReturnType<typeof sequenceFiles>, root?: string, qualifier?: Alias) => reader(format, fields, (catalog, source) => {
     if (sequence === "inconsistent-parts") return sequence;
     // A listing can use a slash between tags such as [English / MP3].
     // Directory semantics apply only to a member of a release.
@@ -102,7 +102,11 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     const chapter = source.file && sequence?.get(source.file.index);
     const filename = source.file ? expandStem(chapter ?? basename, spellings, writers, source.release?.title) : basename;
     if (preview(filename)) return "extra-or-archive";
-    const title = matchBookTitle(filename, names, writers);
+    // Packaging revisions are meaningful only as a trailing ebook tag.
+    // Leave the original path, title numbers and edition evidence intact.
+    const label = format==="ebook" && source.file ?
+      filename.replace(/\s+\(v\d+\.\d+(?:\.\d+)?\)(?=\s*(?:\((?:pdf|epub)\))?\.(?:pdf|epub)$)/i,"") : filename;
+    const title = matchBookTitle(label, names, writers);
     const part = format === "audiobook" ? parts(title ? title.before + " " + title.after : filename) : undefined;
     if (typeof part === "string") return part;
     const folder = root ?? source.text.slice(0, source.text.length - basename.length);
@@ -117,7 +121,7 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     const matches = titles(catalog, context.name);
     const authors = catalog.subjects.filter(s => matches.some(m => m.subject === s.id))
       .flatMap(s => s.properties.filter(([key]) => key === "author"));
-    if (authors.length && !authors.some(([, name]) => titleBoundary(context.before, context.after, name, source.release?.title, context.name)))
+    if (authors.length && !authors.some(([, name]) => titleBoundary(context.before, qualifiedTail(context.after,source.text.length,qualifier), name, source.release?.title, context.name)))
       return "missing-evidence";
     const advertised = containers.filter(ext => hasName(filename, ext));
     const container = source.file ? filename.split(".").pop()!.toLowerCase()
@@ -144,16 +148,32 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     return { matches, inferred, part, cites };
   }, ["performance", "narrator"]);
   const ordinary = interpret();
-  function read(input: FileInput): FileReading {
+  function read(input: FileInput, qualifier?:Alias): FileReading {
     if (format === "audiobook" && input.files.length > 1) {
-      const tracks = directoryTracks(input.files);
+      const names=input.catalog.groups.flatMap(g=>g.names);
+      const authors=input.catalog.subjects.flatMap(s=>s.properties.filter(([k])=>k==="author").map(([,v])=>v));
+      const title=matchBookTitle(input.title,names,authors);
+      const writers=authors.length===1?authorNames(authors[0]):[];
+      const subtitle=title && descriptiveSubtitle(title.after,writers);
+      const tracks = directoryTracks(input.files,{
+        normalize:words, subtitle,
+        credited(root){
+          if (!title || !writers.length || input.catalog.groups.length!==1 || input.catalog.subjects.length!==1) return false;
+          const work=words(title.name);
+          const printed=words(input.title.split("[",1)[0]);
+          const folder=words(root.split(/[\\/]/).pop()!).replace(/ unabridged$/,"");
+          const name=work+(subtitle?" "+subtitle:"");
+          return writers.some(writer=>printed===name+" by "+writer &&
+            (folder===printed || folder===writer+" "+name || folder===name+" "+writer));
+        },
+      });
       if (tracks === "inconsistent-parts") return interpret(tracks).readFiles(input);
       if (tracks) return bindChapters(interpret(tracks.order,tracks.root).readFiles(input),tracks.order,tracks.sections);
       const order = sequenceFiles(input.files);
       if (order === "inconsistent-parts") return interpret(order).readFiles(input);
       if (order.size) return bindChapters(interpret(order).readFiles(input), order);
     }
-    const result = ordinary.readFiles(input);
+    const result = (qualifier ? interpret(undefined,undefined,qualifier) : ordinary).readFiles(input);
     const listing = input.listing;
     if (format !== "ebook" || !pageLayout(input.title,listing?.labels ?? [])) return result;
     // A caution on the release survives an uninformative file name. It
@@ -169,23 +189,64 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     })};
   }
   return {
-    format, fields, schema: "1", readerVersion: "books-8", defaults: { default: profile("container", containers.slice(0, 2)) },
+    format, fields, schema: "1", readerVersion: "books-9", defaults: { default: profile("container", containers.slice(0, 2)) },
     ...(format === "audiobook" && { playback: "gap-free", source: "audio" }),
     reader: {
-      readListings: ordinary.readListings,
+      readListings(input,hints) {
+        const initial=ordinary.readListings(input);
+        const current=hints && JSON.stringify(hints.input)===JSON.stringify(input.key) ? hints : undefined;
+        function reconsider(row:ListingReading["results"][number],index:number):typeof row {
+          if (row.prospects.length || row.conflicts.length || !row.unresolved.some(u=>u.reason==="missing-evidence")) return row;
+          const listing=input.listings[index];
+          const alias=qualification(input.catalog,listing.title,{in:"listing",id:listing.id});
+          if (!alias) return row;
+          const checked=interpret(undefined,undefined,alias).readListings({...input,listings:[listing]}).results[0];
+          if (checked.prospects.length!==1 || checked.conflicts.length || checked.unresolved.length) return row;
+          const proposal=current?.proposals.find(p=>JSON.stringify(p.hint)===JSON.stringify(alias));
+          if (!proposal) return {...row,review:{alias,item:checked.prospects[0].item}};
+          return {...checked,prospects:checked.prospects.map(p=>({...p,
+            cites:[...p.cites,{kind:"hint",id:proposal.id}] as const}))};
+        }
+        const [first,...others]=initial.results.map(reconsider);
+        return {key:current ? {input:input.key,assistance:{kind:"used",model:current.model,reply:current.reply}} : initial.key,
+          results:[first,...others]};
+      },
       readFiles(input,hints) {
         const initial = read(input);
-        const alias = question(input,initial);
+        const file=input.files[0];
+        const proposal=hints?.proposals[0];
+        const confirmed=proposal?.hint.kind==="alias" && proposal.hint.words[0].text.in==="listing";
+        const fromListing=confirmed && input.listing && input.listing.title===input.title ?
+          qualification(input.catalog,input.title,{in:"listing",id:input.listing.id}) : undefined;
+        const label=input.files.length===1 && !initial.bundles.length && !initial.conflicts.length &&
+          initial.unresolved.some(u=>u.reason==="missing-evidence") ?
+          qualification(input.catalog,file.path,{in:"path",index:file.index},input.title) : undefined;
+        const candidate=label && read(input,label);
+        const alias = fromListing ?? (candidate?.bundles.length && !candidate.conflicts.length ? label : question(input,initial));
         if (!hints) return alias ? {...initial,alias} : initial;
         const key = {input:input.key,assistance:{kind:"used" as const,model:hints.model,reply:hints.reply}};
-        const proposal=hints.proposals[0];
         if (!alias || !proposal || hints.proposals.length!==1 ||
             JSON.stringify(hints.input)!==JSON.stringify(input.key) ||
             JSON.stringify(proposal.hint)!==JSON.stringify(alias)) return {...initial,key};
         const first=input.catalog.groups[0];
         const {start,end}=alias.words[0];
-        const spelling=input.files[0].path.slice(start,end);
-        const checked=read({...input,catalog:{...input.catalog,groups:[{...first,names:[...first.names,spelling]}]}});
+        let checked=initial;
+        if (fromListing) {
+          // The colon may disappear in a filename. Require the full title
+          // and exact confirmed phrase. Never drop a part number or credit.
+          const base=file.path.split(/[\\/]/).pop()!;
+          const ext=/\.(?:m4b|mp3|epub|pdf)$/i.exec(base);
+          if (alias.role==="subtitle" && input.files.length===1 && ext &&
+              words(base.slice(0,ext.index))===words(first.names[0])+" "+words(input.title.slice(start,end))) {
+            const match=matchBookTitle(base,[first.names[0]],[]);
+            if (match) checked=read(input,{...alias,words:[{text:{in:"path",index:file.index},
+              start:file.path.length-match.after.length,end:file.path.length-ext[0].length}]});
+          }
+        } else if (alias.role && candidate) checked=candidate;
+        else {
+          const spelling=file.path.slice(start,end);
+          checked=read({...input,catalog:{...input.catalog,groups:[{...first,names:[...first.names,spelling]}]}});
+        }
         return {...checked,key,bundles:checked.bundles.map(b=>({...b,
           cites:[...b.cites,{kind:"hint",id:proposal.id}] as const}))};
       },

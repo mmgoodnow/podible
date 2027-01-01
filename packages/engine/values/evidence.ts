@@ -117,7 +117,9 @@ export type Citation =
   | { kind: "probe", index: number, field: string }
   | { kind: "hint", id: Id }
 export type Hint =
-  | { kind: "alias", words: Some<Span>, group: Id }
+  // An omitted role means a spelling. Other roles are identifiers owned by
+  // the reader, just like a property key. The engine only relays them.
+  | { kind: "alias", words: Some<Span>, group: Id, role?: Id }
   | { kind: "number", digits: Span, table: Id, label: string }
   | { kind: "part", position: Span, total?: Span }
   | { kind: "same-edition", left: Span, right: Span }
@@ -142,7 +144,7 @@ export type End =
   | { kind: "stated", total: number, basis: "count" | "final-marker" | "catalog", cites: Some<Citation> }
 export type Coverage<T> =
   | { kind: "whole", content: T }
-  | { kind: "parts", group: Id, end: End, parts: Some<{ position: number, content: T }> }
+  | { kind: "parts", group: Id, groupFacts?: Terms, end: End, parts: Some<{ position: number, content: T }> }
 // One printed label can have several valid readings, even when only one
 // corresponding subject has a requested item. Preserve the other readings too.
 export type LabelEvidence = {
@@ -183,6 +185,7 @@ export type ListingReading = {
   key: ReadingKey<BatchKey>
   results: Some<{
     listing: Id
+    review?: { alias: Alias, item: Id }
     prospects: readonly Prospect[]
     leads: readonly Lead[]
     unresolved: readonly Unresolved<Prospect>[]

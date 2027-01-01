@@ -1,7 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { capture, type HistoricalCase } from "./capture-reader-cases";
-import { benchmark, pairs, partition } from "./reader-benchmark";
+import { decisions, seriesChecks } from "./book-decisions";
+import { benchmark, pairs, partition, scoreDecisions } from "./reader-benchmark";
 import { replay, context } from "./reader-replay";
 import { parseName, validateMatches } from "./public-reader-trial";
 
@@ -143,9 +144,87 @@ test("even an always-yes model cannot turn a shared word or a franchise into a d
     ["The Second Jungle Book","JungleBook"],["Pride and Prejudice and Zombies","PrideAndPrejudice"],
     ["Dracula's Guest","Dracula"],["Frankenstein Unbound","Frankenstein"],["A Clockwork Orange","Clockwork"],
     ["The Prince and the Pauper","Prince"],["The Lost World","Lost"],
+    ["The Secret of the Old Clock","TheSecret"],["Red Rising","RedRisingGuide"],
+    ["The Jungle Book","JungleBookReturns"],["The Time Machine","TimeMachineII"],["The War of the Worlds","TheTimeMachine"],
   ]) {
     const catalog=context({title,format,items:["work"]});
     const r=replay({format,catalog,releases:[{title,files:[name+".m4b"]}]},undefined,()=>[0]);
     expect([r.inspections,r.modelCalls,r.selected],title).toEqual([1,0,undefined]);
   }
+});
+
+test("count both missed good releases and wrong picks, including a model that always agrees",()=>{
+  const before={cases:20,available:10,correctPicks:7,missed:3,wrongPicks:0,correctAbstentions:10,recall:.7,precision:1};
+  expect(scoreDecisions(decisions)).toMatchObject({...before,calls:0});
+  expect(scoreDecisions(decisions,()=>[])).toMatchObject({...before,calls:5});
+  // Two genuine near misses can fool a model that always agrees. Keep them
+  // in the score even if all easy, deterministic negatives remain safe.
+  const yes=scoreDecisions(decisions,questions=>questions.map((_,i)=>i));
+  expect(yes).toMatchObject({rescued:3,lost:0,calls:5,callsDespiteGoodChoice:0,correctPicks:10,missed:0,recall:1});
+  expect(yes.wrongPicks).toBeLessThanOrEqual(2);
+  // Rejecting every proposed series would also hide two real misses.
+  const series=scoreDecisions(seriesChecks,()=>[]);
+  expect(series).toMatchObject({available:2,missed:2,correctAbstentions:2,calls:4});
+  const alternate=decisions.find(d=>d.input.releases.length===2)!;
+  const wrong=scoreDecisions([{...alternate,acceptable:["0"]}]);
+  expect(wrong).toMatchObject({correctPicks:0,wrongPicks:1,missed:1,precision:0,recall:0});
+});
+
+test("review ambiguous listings in one batch and never override an explicit conflict",()=>{
+  const format="audiobook", title="The Amber Grove";
+  const catalog=context({title,author:"J Lane",format,items:["work"]});
+  const offer=(extra:string,path=title)=>({title:title+extra+" by J Lane",files:[path+".m4b"]});
+  const releases=[offer(": Following the Old Trails"),offer(": Deep in the Forest")];
+  const r=replay({format,catalog,releases},undefined,(phrases,aliases)=>{
+    expect(phrases).toEqual(["Following the Old Trails","Deep in the Forest"]);
+    expect(aliases.map(a=>a.role)).toEqual(["subtitle","subtitle"]);
+    return [1];
+  });
+  expect([r.modelCalls,r.inspections,r.selected]).toEqual([1,1,"1"]);
+  for (const release of [offer(" Returns: Deep in the Forest"),offer(": A Guide to the Forest"),
+    offer(": Part 2 of the Journey"),offer(": Secrets of the Coast by Other Writer"),
+  ]) {
+    const run=replay({format,catalog,releases:[release]},undefined,()=>[0]);
+    expect([run.modelCalls,run.inspections,run.selected],release.title).toEqual([0,0,undefined]);
+  }
+  const mixed=replay({format,catalog,releases:[offer("","The Amber Grove Hidden Valleys, Book 2"),releases[0]]},
+    undefined,(phrases,aliases)=>{
+      expect(phrases).toEqual(["Hidden Valleys","Following the Old Trails"]);
+      expect(aliases.map(a=>a.role)).toEqual(["series","subtitle"]);
+      return [0];
+    });
+  expect([mixed.modelCalls,mixed.inspections,mixed.selected]).toEqual([1,1,"0"]);
+});
+
+test("ebook packaging revisions do not change an edition or erase the end of a work name",()=>{
+  const format="ebook", title="The Amber Grove";
+  const catalog=context({title,author:"J Lane",format,items:["work"]});
+  const trial=(file:string)=>replay({format,catalog,releases:[{title:title+" Edition 2 by J Lane",files:[file+".epub"]}]});
+  expect(trial(title+" Edition 2 (v1.2)").selected).toBe("0");
+  for(const file of [title+" Edition 3 (v1.2)",title+" (v1.2) Returns",title+" (v2)",title+" 2 (v1.2)"])
+    expect(trial(file).selected,file).toBeUndefined();
+});
+
+test("use credited folders for ordered chapters and validate every subtitle and part number",()=>{
+  const format="audiobook", title="The Secrets of Glass Harbor", author="Nora Vale";
+  const catalog=context({title,author,format,items:["work"]});
+  const trial=(files:string[],label=title)=>replay({format,catalog,releases:[{title:label+" by "+author,files}]});
+  const tracks=Array.from({length:32},(_,i)=>String(i).padStart(2,"0")+" - Chapter "+i+".mp3");
+  const paths=tracks.map(t=>title+" by "+author+"/"+t).reverse();
+  const flat=trial(paths);
+  expect(flat.selected).toBe("0");
+  const coverage=flat.files.get("0")!.bundles[0].coverage;
+  expect(coverage.kind==="whole" && coverage.content.map(m=>m.index)).toEqual(tracks.map((_,i)=>31-i));
+  for (const files of [tracks,paths.filter((_,i)=>i!==12),[paths[0],...paths],
+    paths.map(t=>t.replace(author,"Other Writer")),paths.map(t=>t.replace("Chapter 5.","Narrated by Someone."))])
+    expect(trial(files).selected).toBeUndefined();
+  const subtitle="A History of Tides",label=title+": "+subtitle;
+  const files=[45,54,51].flatMap((count,i)=>Array.from({length:count},(_,j)=>
+    author+" - "+label+" (Unabridged)/Part "+(i+1)+"/"+subtitle+" Part "+(i+1)+" - "+String(j+1).padStart(2,"0")+".mp3")).reverse();
+  const nested=trial(files,label);
+  expect(nested.selected).toBe("0");
+  expect(nested.files.get("0")!.bundles.map(b=>b.coverage.kind==="parts" && b.coverage.parts[0].content.length)).toEqual([45,54,51]);
+  for (const changed of [files.filter((_,i)=>i!==50),files.filter(f=>!f.includes("/Part 2/")),
+      files.map((f,i)=>i?f:f.replace("/Part 3/","/Part 2/")),files.map((f,i)=>i?f:f.replace("/A History","/Other"))])
+    expect(trial(changed,label).selected).toBeUndefined();
 });
