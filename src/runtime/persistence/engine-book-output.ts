@@ -129,7 +129,11 @@ export function activateBook(db: Database, request: LibraryRequest, version: Ver
     throw Error("Recording extension changed previously published files");
   const manifestationId = shared ? Number(shared.publication.split(":")[1]) : append ? request.manifestation! :
     assets.ensureManifestation(key, { bookId, kind, preferredScore: PENDING_EDITION_SCORE,
-      ...(performance && { label: audioEditionLabels[performance.edition], language: performance.spec?.language }),
+      ...(performance && {
+        label: [audioEditionLabels[performance.edition], performance.spec?.narrator, performance.spec?.language]
+          .filter(Boolean).join(" · "),
+        language: performance.spec?.language,
+      }),
     }).id;
   const destination = "book:" + manifestationId;
   const sources = origins.filter((o,i) => i === 0 || origins[i-1]!.transfer !== o.transfer);

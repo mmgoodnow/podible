@@ -159,10 +159,13 @@ export function publishedVideoTerms({edition, quality}: {edition: Terms; quality
   return { edition, quality };
 }
 
-function cutName(cut: string | null) {
-  const name = cut?.trim().toLowerCase() ?? "normal";
-  if (/^director(?:['’]?s)?(?: cut)?$/.test(name)) return "director";
-  return name.replace(/ (?:edition|cut)$/, "");
+// A requested name and the label stored on a copy use the same spelling.
+// Preserve every word of the name, including any qualifying first name.
+export function cutName(cut: string | null) {
+  const name = (cut ?? "normal").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim()
+    .replace(/^the /, "").replace(/ (?:edition|cut)$/, "").replace(/ s$/, "");
+  return name === "directors" ? "director" : name;
 }
 
 export function videoProfile(raw: VideoQualityPolicy): Profile {

@@ -4,6 +4,7 @@ import { formatJobs, libraryFormats } from "@podible/application/formats";
 import { IndexerSearchError, providerStep } from "@podible/application/providers";
 import { OperationDeferred } from "@podible/operations/store";
 import type { AppSettings } from "@podible/application/settings-schema";
+import type { SearchOptions } from "../../media/indexer-gateway";
 import { searchInventory } from "../../media/indexer-discovery";
 import { managedRoots, type RootId } from "../../media/managed-roots";
 import { managedPaths } from "../../media/managed-storage";
@@ -33,7 +34,8 @@ export interface Providers {
   rootId: RootId;
   root: string;
   contentRoot?: string;
-  search(query: string, provider?: string): Promise<Pick<ReleaseSearch,"offers"|"deferred">>;
+  search(query: string, provider?: string, options?: SearchOptions):
+    Promise<Pick<ReleaseSearch,"offers"|"deferred"> & { matchedQueries?: Map<string,string> }>;
   metainfo(offer: ReleaseOffer): Promise<Uint8Array>;
 }
 
@@ -64,12 +66,18 @@ export function providers(settings: AppSettings, format: string, transmissionDir
   return {
     get client() { return client ??= managedClient(rootId, root, transmissionDirectory); },
     rootId, root, contentRoot,
-    async search(query, provider) {
+    async search(query, provider, options) {
       if (!query.trim()) throw Error("Empty acquisition search");
       const { results, failures } = await searchInventory(settings, media, query,
-        provider === undefined ? undefined : { provider, refresh: true });
+        provider === undefined ? options : {...options, provider, refresh: true });
       if (!results.length && failures.length) throw new IndexerSearchError(failures);
-      return {offers:results.map(releaseOfferFromResult),deferred:deferredProviders(failures)};
+      const matchedQueries = new Map<string,string>();
+      const offers = results.map(result=>{
+        const offer = releaseOfferFromResult(result);
+        if (result.matchedQuery) matchedQueries.set(offer.key,result.matchedQuery);
+        return offer;
+      });
+      return {offers,matchedQueries,deferred:deferredProviders(failures)};
     },
     metainfo: fetchReleaseMetainfo,
   };

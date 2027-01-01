@@ -15,6 +15,7 @@ import { readManagedObject, resolveManagedSource } from "../../media/managed-obj
 import { assertLinkedLayout, linkBoundFiles, verifiedSources, verifySeed } from "./isolated-seed";
 import type { Registration } from "@podible/engine/values/family";
 import { some, type Discovery, type FeedOffer, type Session, type Setup } from "../../runtime/lifecycle-session";
+import type { SearchOptions } from "../../media/indexer-gateway";
 import type { ReleaseOffer } from "../../media/release-offer";
 import { fetchRetainedMetainfo, readRelease, retainedRelease } from "../../media/release-retrieval";
 import { feedOrigin, listing as describeListing } from "../../media/lifecycle-listings";
@@ -48,6 +49,7 @@ function assertWritableDownload(directory:string, files:readonly {path:string}[]
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
 type Boundary = PeerBoundary & {
+  searchOptions?: Pick<SearchOptions, "ids" | "coordinates" | "requireCoordinates">;
   online?():Promise<boolean>;
   selected?: readonly ReleaseOffer[];
   withdrawn?: boolean;
@@ -198,7 +200,9 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const query = requireValue(catalog.searches.find(q=>q.id===action.query));
       const search = {endpoint:action.endpoint,query:query.id,items:action.items};
       let batch;
-      try { batch = await providerRead(check, () => io.search(query.text), boundary.searchHold?.(session.turn)); }
+      const alternateQuery = catalog.searches[1]?.text;
+      try { batch = await providerRead(check, () => io.search(query.text,undefined,
+        {...boundary.searchOptions,alternateQuery}), boundary.searchHold?.(session.turn)); }
       catch (error) {
         if (!(error instanceof OperationDeferred) || !state.attempts.some(a=>a.phase==="receiving" && a.reason==="no-progress"))
           throw error;
@@ -209,8 +213,11 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const {offers,deferred}=batch;
       if (!offers.length) return {result:{kind:"discovery",search:{...search,status:"empty"},batches:[]},
         facts:{offers:[],listings:[],admissions:[],devices:[]}};
-      const rows=offers.map(offer=>({offer,origin:{via:"search" as const,endpoint:offer.provider,
-        query:query.id,text:query.text}}));
+      const rows=offers.map(offer=>{
+        const found = batch.matchedQueries?.get(offer.key);
+        const origin = found ? requireValue(catalog.searches.find(q=>q.text===found)) : query;
+        return {offer,origin:{via:"search" as const,endpoint:offer.provider,query:origin.id,text:origin.text}};
+      });
       const {input,facts}=await observeListings(rows,setup,discovery,boundary,session.input.id);
       // Use viable results immediately. Only an unresolved search needs the
       // earliest retry deadline, and only the deadline needs to persist.
@@ -269,7 +276,8 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
           feed?.via==="feed" ? feed.endpoint : undefined) : o;
       const origin=source.foundBy.find(v=>v.via==="search" && v.endpoint===o.provider);
       const refresh=boundary.restored && o.inboxId===undefined && origin?.via==="search" ?
-        async () => (await io.search(origin.text,o.provider)).offers : undefined;
+        async () => (await io.search(origin.text,o.provider,
+          origin.query===catalog.searches[0]?.id ? boundary.searchOptions : undefined)).offers : undefined;
       try {
         const bytes=await providerRead(check, () => fetchRetainedMetainfo(check,current,offer=>io.metainfo(offer),refresh));
         const {metainfo,metadata:meta}=readRelease(bytes,o.infoHash);

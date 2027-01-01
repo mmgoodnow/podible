@@ -23,7 +23,7 @@ function occurrences(text: string, names: readonly string[]) {
 }
 
 export const movie: Registration = {
-  format: "movie", fields, schema: "1", readerVersion: "movies-4",
+  format: "movie", fields, schema: "1", readerVersion: "movies-5",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("movie", fields, (catalog, source) => {
     const name = source.text.split(/[\\/]/).pop()!;

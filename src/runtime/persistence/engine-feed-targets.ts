@@ -43,11 +43,26 @@ export function scopes(db: Database, media: LibraryFormat, works: string[]) {
   return groups;
 }
 
+// An aggregate and a run can share episodes. An external series ID or
+// a sequel relation alone never makes a run's numbering applicable.
+export const runMembership = sql`
+  FROM tv_entries run
+  JOIN tv_episode_numbering n ON n.entry_id=run.id AND n.scheme IN ('anidb','anidb:episode')
+  JOIN tv_entry_episodes m ON m.episode_id=n.episode_id
+  WHERE run.catalog_key GLOB 'anidb:*' AND n.episode IS NOT NULL`;
+
+function runAliases(db: Database) {
+  return typedAll(db,sql<{work:string; names:string}>`
+    SELECT DISTINCT 'tv:'||m.entry_id AS work,
+      json_insert(coalesce(run.metadata_json->'$.aliases','[]'),'$[#]',run.metadata_json->>'$.title') AS names
+    ${runMembership} AND run.id<>m.entry_id`);
+}
+
 // The catalog is a source of possible identities, independent of demand.
 // Fetch only names here. Project episodes, contents and live authority
 // separately, for the groups returned by the index.
 export function aliases(db:Database, media:LibraryFormat) {
-  return typedAll(db,sql<{work:string; names:string}>`
+  const rows = typedAll(db,sql<{work:string; names:string}>`
     SELECT w.id AS work, CASE
       WHEN m.id IS NOT NULL THEN json_array(m.metadata_json->>'$.title',m.metadata_json->>'$.originalTitle')
       WHEN t.id IS NOT NULL THEN json_insert(coalesce(t.metadata_json->'$.aliases','[]'),'$[#]',t.metadata_json->>'$.title')
@@ -57,5 +72,9 @@ export function aliases(db:Database, media:LibraryFormat) {
     LEFT JOIN tv_entries t ON w.id LIKE 'tv:%' AND t.id=CAST(substr(w.id,4) AS INTEGER)
     LEFT JOIN books b ON w.id LIKE 'book:%' AND b.id=CAST(substr(w.id,6) AS INTEGER)
     WHERE EXISTS(SELECT 1 FROM lifecycle_items i WHERE i.work_id=w.id AND i.format=${media})
-    ORDER BY w.id`).map(({work,names})=>({work,names:(JSON.parse(names) as (string|null)[]).filter((n):n is string=>!!n)}));
+    ORDER BY w.id`);
+  const names = new Map(rows.map(row=>[row.work,new Set((JSON.parse(row.names) as (string|null)[]).filter((n):n is string=>!!n))]));
+  if (media==="tv") for (const run of runAliases(db))
+    for (const alias of JSON.parse(run.names) as string[]) names.get(run.work)?.add(alias);
+  return [...names].map(([work,values])=>({work,names:[...values]}));
 }

@@ -537,6 +537,23 @@ try {
   await editionRequests.getByText("Request queued.", { exact: false }).waitFor();
   assert.equal(await dramatizedRequest.isDisabled(), true);
   assert.equal(await editionRequests.getByRole("button", { name: "Request Narrated audiobook" }).isEnabled(), true);
+  const narrated = editionRequests.getByRole("button", { name: "Request Narrated audiobook" });
+  const narrator = editionRequests.getByLabel("Narrator", { exact: true });
+  const language = editionRequests.getByLabel("Audio language", { exact: true });
+  await narrator.fill("Jane Reader");
+  await language.fill("English");
+  await editionRequests.getByRole("alert").filter({ hasText: "two-letter language code" }).waitFor();
+  assert.equal(await narrated.count(), 0);
+  await language.fill("EN");
+  await narrated.click();
+  await editionRequests.getByText("Request queued.", {exact:false}).waitFor();
+  assert.equal(await narrated.isDisabled(), true);
+  assert.equal(await dramatizedRequest.isEnabled(), true);
+  await narrator.clear();
+  await language.clear();
+  await editionRequests.getByText("Request queued.", {exact:false}).waitFor();
+  assert.equal(await narrated.isEnabled(), true);
+  assert.equal(await dramatizedRequest.isDisabled(), true);
   assert.equal(await page.getByLabel("Audio edition").inputValue(), selectedBeforeRequest);
   const forbiddenDiagnostics = await context.request.get(
     new URL(`/api/trpc/book.diagnostics?input=${encodeURIComponent(JSON.stringify({ bookId: fixture.bookId }))}`, fixture.url).href,

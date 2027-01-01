@@ -53,7 +53,8 @@ export function record(root:string,kind:string,subject:string) {
 }
 export function calls(root:string):{pid:number,kind:string,subject:string,clockMs:number,realMs:number}[] {
   const file=join(root,"external.jsonl");
-  return existsSync(file)?readFileSync(file,"utf8").trim().split("\n").map(x=>JSON.parse(x)):[];
+  // The worker can still be appending the final record. A newline commits it.
+  return existsSync(file)?readFileSync(file,"utf8").split("\n").slice(0,-1).map(x=>JSON.parse(x)):[];
 }
 
 export function release(root:string, candidate:Offering) {

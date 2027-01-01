@@ -10,6 +10,7 @@ import { INDEXER_RETRY_MS, IndexerError, indexerCooldown, indexerFailure, parseI
 
 export type IndexerMedia = import("@podible/application/formats").LibraryFormat;
 export type SearchResult<TMedia extends string> = {
+  matchedQuery?: string;
   title: string;
   provider: string;
   mediaType: TMedia;
@@ -324,7 +325,7 @@ export class IndexerGateway {
         let results = await run(idRequest ? { ...request, ...idRequest } : { ...request, query });
         if (!results.length && idRequest && query.trim()) results = await run({ ...request, query });
         else if (!results.length && options.alternateQuery && options.alternateQuery !== query)
-          results = await run({ ...request, query: options.alternateQuery });
+          results = (await run({ ...request, query: options.alternateQuery })).map(result=>({...result, matchedQuery: options.alternateQuery!}));
         return { results, failures: [] };
       } catch (error) {
         if (isExecutionInterruption(error)) throw error;

@@ -201,7 +201,7 @@ export function BookSettings({ form }: { form: SettingsForm }) {
 
 function EditionPreference({ field }: { field: Field<string> }) {
   const label = "Edition preference";
-  return <Frame field={field} label={label} help="Tell Podible which editions you prefer, such as full-cast audio or EPUB.">
+  return <Frame field={field} label={label} help="Applies only to the audiobook search planner. For automatic downloads, request a specific performance on the book page.">
     {props => <textarea {...props} rows={4} value={field.value} onChange={event => field.set(event.target.value, label)} />}
   </Frame>;
 }

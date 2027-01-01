@@ -13,7 +13,8 @@ import { previousExtents } from "@podible/lifecycle/publication-facts";
 import { playbackRecord, type InspectionRecord } from "../../db/lifecycle/playback-record";
 import { attemptDemand, blockedOffer, hasDefects, incompleteClaims, reservationManifest } from "@podible/lifecycle/store";
 import { publishedVideoTerms, videoReadingProfile } from "@podible/video/quality";
-import { airedNumber } from "@podible/tv/episodes";
+import { movieQueryEvidence, movieSearchIds, tvSearchEvidence } from "../../media/indexer-coordinates";
+import { tvRoster } from "./engine-tv-catalog";
 import type { Catalog, Some, Term } from "@podible/engine/values/evidence";
 import type { Defect, Demand, File, ImportGrant, Inspection, LocalVersion, Restoration, Version } from "@podible/engine/values/engine";
 import { titleTerms } from "../../lifecycle-matching";
@@ -500,15 +501,8 @@ export function projectCatalog(db: Database, work: string, stored: string, ids: 
   });
   // Include future and unrequested members in the roster, never in the
   // set of authorized items. Season membership follows public aired numbers.
-  const seasons = new Map<number, string[]>();
-  const rows = tv?.episodes.flatMap(ep => {
-    const n = airedNumber(ep);
-    if (n?.season == null || n.episode == null) return [];
-    const season = seasons.get(n.season) ?? [];
-    season.push("tv:" + target + ":" + ep.id);
-    seasons.set(n.season, season);
-    return [{ label: "S" + String(n.season).padStart(2, "0") + "E" + String(n.episode).padStart(2, "0"), subject: ep.key }];
-  }) ?? [];
+  const roster = tv && tvRoster(db,work,tv,target);
+  const { seasons, tables, groups } = roster ?? {seasons: new Map<number,string[]>(),tables:[],groups:[]};
   const policy = (movie || tv) && typedGet(db, sql<{ policy_json: string }>`
     SELECT policy_json FROM ${sql.table(movie ? "movie_target_keys" : "tv_target_keys")} WHERE id=${target}`);
   const profile = policy ? videoReadingProfile(JSON.parse(policy.policy_json)) : undefined;
@@ -518,15 +512,32 @@ export function projectCatalog(db: Database, work: string, stored: string, ids: 
   if (identity?.length) for (const item of items) item.identity = identity;
   const ambiguousNames = movie ? ambiguousMovieNames(db,movie,names) : [];
   const itemSets = [...seasons].map(([season, members]) => ({ id: work + ":season:" + season, items: required(members) }));
-  const revision = fingerprint([work, names, properties, subjects, items, rows, ...itemSets, ...ambiguousNames, ...(profile ? [profile] : [])]);
+  const requested = items.map(i=>i.subject);
+  const selected = new Set(requested);
+  const series = tv && tvSearchEvidence(tv,tv.episodes.filter(ep=>selected.has(ep.key)));
+  const run = groups.find(group=>requested.every(id=>group.subjects.includes(id)));
+  // One provider operation. Try one narrower text form first, then fall
+  // back only when the provider returned no results. IDs never come from a model.
+  const primary = series?.evidence.query ?? (movie ? movieQueryEvidence(movie).query :
+    book?.author.trim() ? title + " " + book.author.trim() : title);
+  const alternate = [run?.names[0], ...names.slice(1),title].find(name=>name && name!==primary);
+  const searchOptions = movie ? {ids:movieSearchIds(movie)} : series?.options;
+  const searches = [primary,...(alternate ? [alternate] : [])].map((text,i)=>({
+    id:work+":"+format+(i ? ":alternate" : ""), group:i && run?.names.includes(text) ? run.id : work,
+    subjects:requested, text,
+  }));
+  // A different query can find the same evidence. Keep provider and text
+  // search tactics out of the revision that authorizes pending effects.
+  const revision = fingerprint([work, names, properties, subjects, items, tables,
+    ...itemSets, ...ambiguousNames, ...(profile ? [profile] : []), ...groups]);
   const source = { provider: "catalog", revision };
   const catalog: Catalog = {
     work, revision, subjects, items, ...(itemSets.length && { itemSets }),
-    groups: [{ id: work, source, names, ...(ambiguousNames.length && { ambiguousNames }), subjects: required(subjects.map(s => s.id)), scope: "work", properties }],
-    numbers: tv ? [{ id: "tvdb:aired", source, group: work, scheme: "aired", rows }] : [],
-    searches: [{ id: work + ":" + format, group: work, subjects: items.map(i => i.subject), text: title }],
+    groups: [{ id: work, source, names, ...(ambiguousNames.length && { ambiguousNames }), subjects: required(subjects.map(s => s.id)), scope: "work", properties },
+      ...groups.map(g=>({...g, source}))],
+    numbers: tables.map(t=>({...t, source})), searches,
   };
-  return { catalog, format, stored, target, workId, book, movie, tv, title, profile };
+  return { catalog, format, stored, target, workId, book, movie, tv, title, profile, searchOptions };
 }
 
 export type LibraryRequest = ReturnType<typeof readRequest>;

@@ -1,6 +1,6 @@
 import type { Catalog, Field, LabelEvidence, NumberTable } from "../engine/values/evidence";
 import type { Registration } from "../engine/values/family";
-import { hasName, identityFields, profile, reader, type Match, type Source } from "../engine/values/reading";
+import { hasName, identityFields, profile, reader, words, type Match, type Source } from "../engine/values/reading";
 
 import { videoFields, describeVideo } from "./video";
 
@@ -24,9 +24,15 @@ function episodes(catalog: Catalog, source: Source) {
   if (source.file && !/\.(?:mkv|mp4|m4v|avi|mov|ts)$/i.test(name)) return "extra-or-archive";
   const groups = catalog.groups.filter(g => g.names.some(n => hasName(text, n)));
   if (!groups.length) return "unknown-title";
-  const scoped = groups.filter(g => g.scope === "run");
+  // A longer title can contain the entire name of an earlier run. Keep
+  // independent matches and ties, but do not count the same text twice.
+  const named = groups.filter(g=>g.scope==="run").flatMap(group=>
+    group.names.filter(name=>hasName(text,name)).map(name=>({group,name:words(name)})));
+  const scoped = named.filter(({name})=>!named.some(other=>other.name!==name && hasName(other.name,name)))
+    .map(({group})=>group);
   const tables = catalog.numbers.filter(t => (scoped.length ? scoped : groups).some(g => g.id === t.group));
   const aired = catalog.numbers.filter(t => t.scheme === "aired" || t.scheme === "special");
+  const coordinates = [...aired,...catalog.numbers.filter(t => t.scheme === "alternate")];
   const overall = catalog.numbers.filter(t => t.scheme === "series" || t.scheme === "release");
   const matches: Match[] = [];
   const add = (first: LabelEvidence, second?: LabelEvidence) => {
@@ -55,7 +61,7 @@ function episodes(catalog: Catalog, source: Source) {
       : [...new Set([first, last])];
     for (const ep of episodes) {
       const label = "S" + token[1]!.padStart(2, "0") + "E" + String(ep).padStart(2, "0");
-      const issue = add(lookup(aired, label, source, start, end), second);
+      const issue = add(lookup(coordinates, label, source, start, end), second);
       if (issue) return issue;
     }
   }
@@ -91,7 +97,7 @@ function episodes(catalog: Catalog, source: Source) {
 }
 
 export const tv: Registration = {
-  format: "tv", fields, schema: "1", readerVersion: "tv-4",
+  format: "tv", fields, schema: "1", readerVersion: "tv-5",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("tv", fields, episodes),
 };

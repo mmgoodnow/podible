@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { resolutionTiers, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
+import { cutName, resolutionTiers, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
 
 const languageNames = new Intl.DisplayNames(["en"], { type: "language", fallback: "none" });
 const language = z.string().trim().min(2).max(35).transform((value, ctx) => {
@@ -11,7 +11,7 @@ const language = z.string().trim().min(2).max(35).transform((value, ctx) => {
 });
 export const movieVersionSpecSchema = z.object({
   resolution: z.union([z.literal(480), z.literal(720), z.literal(1080), z.literal(2160)]).optional(),
-  cut: z.string().trim().min(1).max(100).transform(value => value.toLowerCase()).optional(),
+  cut: z.string().trim().min(1).max(100).transform(cutName).pipe(z.string().min(1)).optional(),
   audioLanguage: language.optional(),
   sdrOnly: z.literal(true).optional(),
 }).strict().refine(value => Object.values(value).some(value => value !== undefined), "Choose at least one version requirement.");

@@ -299,7 +299,20 @@ const requestStatus = {
 function AudioEditionRequests({ bookId, refresh }: { bookId: number; refresh: () => void }) {
   const trpc = useTRPC();
   const cache = useQueryClient();
-  const options = trpc.book.audioEditionRequests.queryOptions({ bookId }, { refetchInterval: 5_000 });
+  const [narrator, setNarrator] = useState("");
+  const [language, setLanguage] = useState("");
+  const name = narrator.trim(), code = language.trim().toLowerCase();
+  const valid = !code || /^[a-z]{2}$/.test(code);
+  const [spec, setSpec] = useState<{ narrator?: string; language?: string }>({});
+  const current = name === (spec.narrator ?? "") && code === (spec.language ?? "");
+  // Only poll the chosen performance. While a field is being edited, never
+  // show another request's status or allow submission against the old scope.
+  useEffect(() => {
+    if (!valid || current) return;
+    const timer = setTimeout(() => setSpec({ ...(name && { narrator: name }), ...(code && { language: code }) }), 300);
+    return () => clearTimeout(timer);
+  }, [name, code, valid, current]);
+  const options = trpc.book.audioEditionRequests.queryOptions({ bookId, ...spec }, { enabled: current, refetchInterval: 5_000 });
   const requests = useQuery(options);
   const readyIds = requests.data?.requests.flatMap((entry) => entry.manifestationId ?? []).join(",");
   useEffect(() => {
@@ -319,9 +332,16 @@ function AudioEditionRequests({ bookId, refresh }: { bookId: number; refresh: ()
     <section className="panel">
       <h2>Request an audiobook edition</h2>
       <p className="muted">Find a specific performance. It won&apos;t replace the audio you already have.</p>
-      {requests.isPending && <p role="status">Checking edition requests...</p>}
-      {requests.isError && <Failure error={requests.error} retry={() => void requests.refetch()} />}
-      {requests.data?.requests.map(({ edition, status, manifestationId }) => (
+      <div className="actions">
+        <label>Narrator <input value={narrator} onChange={event => setNarrator(event.target.value)}
+          disabled={request.isPending} maxLength={120} placeholder="Any narrator" /></label>
+        <label>Audio language <input value={language} onChange={event => setLanguage(event.target.value)}
+          disabled={request.isPending} placeholder="Any language (e.g. en)" aria-invalid={!valid} /></label>
+      </div>
+      {!valid && <p role="alert">Use a two-letter language code such as en or es.</p>}
+      {valid && (!current || requests.isPending) && <p role="status">Checking edition requests...</p>}
+      {current && requests.isError && <Failure error={requests.error} retry={() => void requests.refetch()} />}
+      {current && requests.data?.requests.map(({ edition, status, manifestationId }) => (
         <div key={edition}>
           <p><strong>{requestLabels[edition]}</strong><span role="status">{requestStatus[status] && `: ${requestStatus[status]}`}</span></p>
           {manifestationId ? (
@@ -332,7 +352,7 @@ function AudioEditionRequests({ bookId, refresh }: { bookId: number; refresh: ()
             <button
               className="secondary"
               disabled={request.isPending || status === "queued" || status === "searching" || status === "importing"}
-              onClick={() => request.mutate({ bookId, edition })}
+              onClick={() => request.mutate({ bookId, edition, ...spec })}
             >
               {status === "failed" || status === "no_match" ? "Retry" : "Request"} {requestLabels[edition]}
             </button>

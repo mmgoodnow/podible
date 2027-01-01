@@ -33,6 +33,18 @@ function labelsIn(catalog: Catalog, raw: string): Term[] {
   const names = catalog.groups.flatMap(group => group.names).map(words).sort((a,b) => b.length - a.length);
   for (const name of names) if (name) text = text.replaceAll(" " + name + " ", " ");
   const terms: Term[] = patterns.filter(([pattern]) => pattern.test(text)).map(([, k, v]) => [k, v]);
+  // Read an explicit named cut after the title, year or technical labels.
+  // Never interpolate the requested cut into a matcher. "Richard Donner Cut"
+  // cannot satisfy a request for just "Donner" or for an unlabeled version.
+  if (/\bcut\b/.test(text)) {
+    for (const segment of text.split(/\b(?:\d{4}|\d{3,4}p|web(?: dl|rip)?|blu ?ray)\b/)) {
+      for (const prefix of segment.split(/\bcut\b/).slice(0,-1)) {
+        const name = prefix.trim().replace(/^the /, "").replace(/ s$/, "");
+        if (/^directors?$/.test(name)) continue;
+        if (/^\p{L}+(?: \p{L}+){0,3}$/u.test(name)) terms.push(["cut",name]);
+      }
+    }
+  }
   for (const [size] of text.matchAll(/\b\d{3,4}p\b/g)) terms.push(["resolution", size]);
   return terms;
 }

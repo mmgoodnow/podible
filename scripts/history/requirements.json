@@ -151,6 +151,7 @@
     "checks": [
       "integration/lifecycle-feed-cursor.test.ts#A scoped performance without a supported owner cannot broaden the base recording grant",
       "integration/shared-demand-books.test.ts#a requested book keeps both format claims through download and ebook import",
+      "integration/book-audio-editions.test.ts#two named narrators stay independently requestable and distinguishable in the player",
       "integration/book-audio-editions.test.ts#only the fixed authenticated edition request is accepted; uncertain or mismatched selections never snatch",
       "integration/book-audio-editions.test.ts#targeted import failure does not fall back to another performance or publish audio",
       "integration/lifecycle-startup.test.ts#offline conversion preserves search identity and keeps specific performances separate"
@@ -202,6 +203,7 @@
     "requirement": "Use the same item model for movies. A request for an additional 4K copy leaves the normal 1080p copy in place. A separately requested cut also stays distinct. A better encode of the same requested copy is an upgrade, not another item. Apply quality preferences separately to each.",
     "remaining": "",
     "checks": [
+      "integration/video-preference.test.ts#one-off named cuts preserve the existing movie and remain distinct across restart",
       "integration/movie-versions.test.ts#independent 1080p and 4K movie targets publish together; compatible requests reuse canonical bytes without snatching",
       "integration/movie-dual-write.test.ts#4K Seerr intent creates a 2160-only target without dropping explicit cut/language/HDR constraints"
     ],
@@ -213,6 +215,8 @@
     "requirement": "Honor exact seasons, episodes, specials, numbering and air dates. Upcoming episodes wait and become eligible without another request. No accidental whole-series request or widening of consent.",
     "remaining": "",
     "checks": [
+      "integration/catalog-discovery.test.ts#the native worker publishes an absolute episode and never its unrequested sibling",
+      "integration/catalog-discovery.test.ts#stored numbering conflicts survive demand filtering and invalidate old readings",
       "architecture/lifecycle-tv-consolidation.test.ts#An episode added to the catalog after consolidation starts from its own RSS release without replacing the pack",
       "unit/lifecycle-catalog.test.ts#season membership includes future and unrequested episodes without granting their acquisition",
       "unit/lifecycle-feed-commit.test.ts#independently approved episodes can span seasons while an explicit upgrade holds its full roster",
@@ -261,6 +265,7 @@
     "requirement": "Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.",
     "remaining": "",
     "checks": [
+      "integration/catalog-discovery.test.ts#the worker uses provider coordinates and refreshes only the alias that found the release",
       "unit/lifecycle-feed.test.ts#a partial indexer outage preserves the first retry without holding usable releases",
       "unit/lifecycle-feed.test.ts#a partial indexer outage preserves the first retry without holding unrelated releases",
       "unit/indexer-gateway.test.ts#refreshing an expired locator bypasses cached XML but respects provider cooldown",
@@ -280,6 +285,7 @@
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
     "remaining": "Exercise concurrent optional enrichment through the running worker, repeat discovery across local files and rescans, and verify latency under sustained load.",
     "checks": [
+      "integration/catalog-discovery.test.ts#RSS routes a run alias to its exact catalog members without another search",
       "integration/indexer-feeds.test.ts#RSS delivery rolls back the acquisition and decision together and retries the saved page once",
       "integration/indexer-feeds.test.ts#replaying a promoted RSS upgrade preserves playback and never downloads or promotes it twice",
       "integration/indexer-feeds.test.ts#an RSS upgrade received during publication waits for its owner then promotes without another poll",
@@ -364,6 +370,15 @@
     "requirement": "First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.",
     "remaining": "",
     "checks": [
+      "lab/reader-evaluation.test.ts#the offline reader corpus preserves exact interpretations and abstains on unsafe matches",
+      "integration/book-reading.test.ts#the worker rejects misleading book titles and preserves multipart gaps through publication",
+      "unit/engine-readers.test.ts#book boundaries separate work titles, writing credits and production labels",
+      "integration/video-preference.test.ts#movie acquisition checks a named cut in a file",
+      "integration/video-preference.test.ts#movie acquisition checks a named cut with a possessive",
+      "integration/video-preference.test.ts#movie acquisition checks a name without a cut marker",
+      "integration/video-preference.test.ts#movie acquisition checks a shorter name in a different cut",
+      "integration/video-preference.test.ts#movie acquisition checks a named cut contradicting the file",
+      "integration/video-preference.test.ts#movie acquisition checks an ordinary version excludes a named cut",
       "unit/engine-readers.test.ts#movie title tokens are not release evidence",
       "unit/engine-readers.test.ts#movie inherits release labels without inventing measurements or losing contradictions",
       "unit/engine-readers.test.ts#tv inherits release labels without inventing measurements or losing contradictions",

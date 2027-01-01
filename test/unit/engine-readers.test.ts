@@ -94,6 +94,41 @@ test("open GraphicAudio releases retain gaps, a late fourth part and one stable 
   }
 });
 
+test("book boundaries separate work titles, writing credits and production labels", () => {
+  const read = (title: string, author: string, label: string) => {
+    const scope = catalog("audiobook");
+    scope.groups[0].names = [title];
+    scope.subjects[0].properties = [["author",author]];
+    return fixture("audiobook",scope).listings(listing("a",label)).results[0].prospects[0];
+  };
+  const dune = (text:string) => read("Dune","Frank Herbert",text);
+  for (const text of ["Dune [English] by Brian Herbert","Dune Graphic Audio by Brian Herbert",
+    "[MP3] Children of Dune - Frank Herbert","Frank Herbert - Children of Dune",
+    "Dune - Vol 1 of 2 - Part 1 of 6","Dune Vol IIX","Dune Vol. II and III"]) {
+    expect(dune(text),text).toBeUndefined();
+  }
+  expect(dune("Dune Read by Simon Vance MP3")?.edition).toContainEqual(["narrator","simon vance"]);
+  expect(dune("Dune Full Cast MP3")?.edition).toEqual([]);
+  expect(read("The Hobbit","J.R.R. Tolkien","The Hobbit Narrated by Andy Serkis (2020) M4B")?.edition)
+    .toContainEqual(["narrator","andy serkis"]);
+  expect(read("The Final Empire","Brandon Sanderson","Brandon Sanderson - The Final Empire (Mistborn #1) MP3")?.coverage.kind)
+    .toBe("whole");
+  expect(dune("Dune GA Vol. II of III M4B")?.coverage).toMatchObject({
+    kind:"parts", end:{kind:"stated", total:3}, parts:[{position:2}],
+  });
+  expect(read("Part II","John Smith","John Smith - Part II MP3")?.coverage.kind).toBe("whole");
+  expect(read("The Hobbit","J.R.R. Tolkien","J R R Tolkien - The Hobbit - 64 kbps MP3")?.coverage.kind).toBe("whole");
+  for (const label of ["JRR Tolkien - The Hobbit","Tolkien, JRR - The Hobbit","The Hobbit by JRR Tolkien"])
+    expect(read("The Hobbit","J. R. R. Tolkien",label)?.edition,label).toContainEqual(["author","J. R. R. Tolkien"]);
+  for (const label of ["JRS Tolkien - The Hobbit","The Hobbit by JR Tolkien","Tolkien, JRR - The Hobbit 2"])
+    expect(read("The Hobbit","J. R. R. Tolkien",label),label).toBeUndefined();
+  expect(read("The Hobbit","John Ronald Reuel Tolkien","JRR Tolkien - The Hobbit")).toBeUndefined();
+  for (const text of ["Weir, Andy - Project Hail Mary (Unabridged)","Andy Weir - Project Hail Mary (Audible)",
+    "Project Hail Mary [ENG]","Andy Weir - [Series #2] - Project Hail Mary"]) {
+    expect(read("Project Hail Mary","Andy Weir",text)?.coverage.kind,text).toBe("whole");
+  }
+});
+
 test("a pack advertises a range but each declared and observed member supplies only its own part", () => {
   const { listings, files } = fixture("audiobook");
   const pack = "Orchard GraphicAudio Parts 1-3 of 3";

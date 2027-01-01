@@ -232,7 +232,7 @@ export function library(db: Database, acquisitionId: string, settings: AppSettin
     if (!db.inTransaction) throw Error("Library projection requires a fenced transaction");
   };
   return {
-    catalog, demands, active, format, files, inspections, extents, defects,
+    catalog, demands, active, format, files, inspections, extents, defects, searchOptions: request.searchOptions,
     local:()=>localVersions(db,request).map(l=>l.facts),
     currentLocal:(version:Version)=>!!localSource(version),
     selected: request.selected, importGrant: request.importGrant, withdrawn: request.withdrawn, released: request.released, restored: request.restored, profile: request.profile, readProperties: inspection?.readProperties,

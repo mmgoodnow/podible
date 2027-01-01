@@ -23,6 +23,7 @@ export type Media = {
   format: string;
   catalog: Catalog;
   profile?: Profile;
+  searchOptions?: Parameters<typeof execute>[2]["searchOptions"];
   maximumBytes?():number|undefined;
   readProperties?(file: File): Promise<Terms>;
   demands: Demand[];
@@ -136,11 +137,11 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     sameGrant(prior.state.demands,media.demands) && JSON.stringify(prior.state.demands)!==JSON.stringify(media.demands);
   if (refresh) prior.state={...prior.state,demands:media.demands};
   const audience=!importGrant && !withdrawn && !settling && !completed && prior && requestChange(prior,observed,restart);
+  const {registrationFor}=await import("../../runtime/lifecycle-readers");
+  const registration=registrationFor(media.format,readers);
   let initial:Setup;
   if (prior) initial=prior.setup;
   else {
-    const {registrationFor}=await import("../../runtime/lifecycle-readers");
-    const registration=registrationFor(media.format,readers);
     const { readerVersion, schema, fields, source }=registration;
     const {catalog,active,files,inspections,extents}=media;
     const local=media.local?.(), maximumBytes=media.maximumBytes?.();
@@ -184,6 +185,10 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     });
   }
   let session=requireValue(advance(prior));
+  // Stamp only new observations with today's compatible reader. Existing
+  // readings and pending actions retain the exact keys that produced them.
+  if (registration.schema===session.setup.schema && registration.readerVersion!==session.setup.reader)
+    session={...session,setup:{...session.setup,reader:registration.readerVersion}};
   // A repair can join a live acquisition after its initial observation.
   // Accepted reports are already current facts.
   session.state={...session.state,defects};
@@ -351,7 +356,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     async observe(action) {
       if (withdrawn && action.kind!=="reconcile") throw Error("Only registration reconciliation is allowed");
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
-      const boundary={io,online,access,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
+      const boundary={io,online,access,searchOptions:media.searchOptions,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
         lostSources:media.lostSources,publish:media.publish,currentLocal:media.currentLocal,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },

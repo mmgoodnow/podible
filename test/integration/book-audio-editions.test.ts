@@ -252,3 +252,34 @@ test("targeted download failure cannot enqueue generic recovery or leak private 
     expect((await f.playback()).audioOptions).toEqual([]);
   } finally { await f.close(); }
 }, 15_000);
+
+test("two named narrators stay independently requestable and distinguishable in the player", async () => {
+  const names = ["Jane Reader", "Paul Smith"];
+  const f = await fixture({ onlyCopies: true, copies: names.map(name => query+" English Read by "+name+" MP3") });
+  try {
+    const request = (narrator: string) => f.caller.book.requestAudioEdition({
+      ...f.params, edition:"narrated", narrator, language:"EN",
+    });
+    const editions: number[] = [];
+    for (const [index,name] of names.entries()) {
+      const {jobId} = await request(name);
+      await f.observing(jobId!);
+      await f.complete("copy"+index);
+      await f.until(() => f.op(jobId!).status === "done");
+      const ready = await request(name);
+      expect(ready.status).toBe("ready");
+      if (ready.manifestationId === null) throw Error("Ready performance has no stream");
+      editions.push(ready.manifestationId);
+    }
+    expect(new Set(editions).size).toBe(2);
+    const playback = await f.playback();
+    expect(playback.audio?.manifestationId).toBe(editions[0]);
+    for (const [index,name] of names.entries()) {
+      expect(playback.audioOptions).toContainEqual(expect.objectContaining({
+        manifestationId: editions[index], label: "Narrated audiobook · "+name+" · en",
+      }));
+      expect((await request(name)).manifestationId).toBe(editions[index]);
+    }
+    expect(f.torrentClient.adds).toEqual([f.hash("copy0"), f.hash("copy1")]);
+  } finally { await f.close(); }
+}, 15000);

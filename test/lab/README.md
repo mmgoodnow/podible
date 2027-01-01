@@ -90,3 +90,20 @@ loopback peers); its tracker, webseed and peers are entirely local.
 ```sh
 docker run --rm --network bridge -e TRANSMISSION_BINARY=/usr/local/bin/transmission-daemon -v "$PWD/test:/app/test:ro" --entrypoint bun podible-movies-poc:local run test/lab/symlink-seeding-inner.ts
 ```
+
+## Offline release interpretation
+
+Run `bun test/lab/reader-evaluation.ts` to print counts by format and stage with
+each disagreement. The matching CI test checks all 34 listings and 27 declared
+file lists. The corpus uses public work names, synthetic labels and small
+catalogs supplied directly to the registered readers. Sources and recreated
+examples are identified in `reader-corpus.ts`. No tracker, model or credentials
+are used.
+
+A match requires exactly the expected items, positions and stated end, plus
+the performance for audio or cut for movies. Withheld means the reader offered
+no match on an expected negative. Missed means it withheld on a positive.
+Any unexpected positive claim counts as a false positive, including a wrong
+part or an incorrect claim of completeness. These are targeted regression
+cases. They measure interpretation only. Catalog retrieval, final selection
+and playback have separate integration tests.
