@@ -36,7 +36,7 @@ test("the native worker publishes an absolute episode and never its unrequested 
   const entry=series();
   app.tv.setEntry(entry);
   const title="Code Geass - 13 [1080p]";
-  await app.present([{title,media:"tv",path:title+".mkv",file:"video.mkv"}]);
+  await app.present([{title,media:"tv",path:"[Group]_Code_Geass_Ep13v2_[1080p].mkv",file:"video.mkv"}]);
   const {request}=await app.rpc("tv.request",{tmdbId:70,seasonNumbers:[2]});
   await app.run();
   expect(app.count("accepted")).toBe(1);
@@ -87,6 +87,7 @@ test("stored numbering conflicts survive demand filtering and invalidate old rea
       listings:[{id:"release",revision:"1",title,labels:[],foundBy:[{via:"manual",source:"fixture"}]}]}).results[0];
   }
   expect(inspect("Code Geass - 13 [1080p]").prospects[0]?.item).toBe(item);
+  expect(inspect("Code Geass 2x01 [1080p]").prospects[0]?.item).toBe(item);
   expect(inspect("Code Geass S01E01 - 13 [1080p]").conflicts[0]?.reason).toBe("contradictory-labels");
   f.repo.tv.upsertEntry(run(entry,0));
   f.repo.tv.upsertEntry(run(entry,1));

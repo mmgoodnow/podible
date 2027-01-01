@@ -1,6 +1,6 @@
 import { unusedRuntimeFunctions } from "./runtime-exports";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
-import { applicationGraph, applicationViolations } from "../../history/application-boundaries";
+import { applicationGraph, applicationViolations, reachable } from "../../history/application-boundaries";
 import { audit, sources } from "../../history/writers";
 import { discoveryViolations } from "./discovery";
 import { schedulingViolations } from "./scheduling";
@@ -18,9 +18,12 @@ const current: Roots = {
   readerHelpers: ["packages/engine/values/reading.ts"],
   sharedReaders: { "packages/engine-readers/video.ts": ["movies", "tv"] },
   readers: {
-    books: ["packages/engine-readers/books.ts"],
+    // Each family starts with its production entry point, followed by its private modules.
+    books: ["packages/engine-readers/books.ts", "packages/engine-readers/book-titles.ts",
+      "packages/engine-readers/book-filenames.ts", "packages/engine-readers/book-parts.ts"],
     movies: ["packages/engine-readers/movies.ts"],
-    tv: ["packages/engine-readers/tv.ts"],
+    tv: ["packages/engine-readers/tv.ts", "packages/engine-readers/episode-coordinates.ts",
+      "packages/engine-readers/episode-numbers.ts"],
   },
   composition: ["src/runtime/lifecycle-readers.ts"],
 };
@@ -93,16 +96,24 @@ export function boundaries(edges: Map<string, Set<string>>, roots: Roots) {
   return errors.sort();
 }
 
+export function readerLoadingErrors(runtime: Map<string, Set<string>>, roots: Roots) {
+  const errors: string[] = [];
+  for (const [entry, ...modules] of Object.values(roots.readers)) {
+    if (!roots.composition.some(root => runtime.get(root)?.has(entry)))
+      errors.push("composition must load " + entry);
+    const loaded = reachable(runtime, [entry]);
+    for (const file of modules) if (!loaded.has(file)) errors.push(entry + " must load " + file);
+  }
+  return errors;
+}
+
 export async function inspect() {
   const files = sources();
   const graph = applicationGraph(process.cwd());
   const writers = await audit(files);
   const layers = boundaries(graph.edges, current);
   layers.push(...discoveryViolations(files, graph.edges), ...schedulingViolations(files, graph));
-  for (const file of Object.values(current.readers).flat()) {
-    if (!current.composition.some(root => graph.runtime.get(root)?.has(file)))
-      layers.push("composition must load " + file);
-  }
+  layers.push(...readerLoadingErrors(graph.runtime, current));
   const { modules, callbacks } = obsolete(files);
   callbacks.push(...await unusedRuntimeFunctions(files));
   const violations = applicationViolations(graph);

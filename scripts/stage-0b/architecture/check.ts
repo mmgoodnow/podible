@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { applicationGraph } from "../../history/application-boundaries";
 import { audit } from "../../history/writers";
 import { assertData, assertPromptEpisode, assertSelection, assertSharedHost, assertStopped } from "./observations";
-import { boundaries, inspect, obsolete } from "./structure";
+import { boundaries, inspect, obsolete, readerLoadingErrors } from "./structure";
 import { checkDiscoveryControls } from "./discovery";
 import { checkSchedulingControls } from "./scheduling";
 
@@ -23,6 +23,18 @@ function checkImports() {
     write("packages/engine/step.ts", 'export type { Item } from "../data/types";');
     write("packages/books/read.ts", 'export type { Item } from "../data/types";');
     assert.deepEqual(check(), []);
+    const entry = "packages/books/read.ts", labels = "packages/books/labels.ts";
+    const registered = { ...roots, readers: { books: [entry, labels] } };
+    const loading = () => readerLoadingErrors(applicationGraph(root).runtime, registered);
+    write(labels, 'export type Label = string; export const parse = () => "word";');
+    write(entry, 'import type { Label } from "./labels";');
+    assert.deepEqual(loading(), [entry + " must load " + labels]);
+    write(entry, 'export { parse } from "./labels";');
+    assert.deepEqual(loading(), []);
+    write("server.ts", 'import "./packages/books/labels";');
+    assert.deepEqual(loading(), ["composition must load " + entry]);
+    write("server.ts", 'import "./packages/books/read";');
+    write(entry, 'export type { Item } from "../data/types";');
     write("packages/engine/barrel.ts", 'export type { Item } from "../books/read";');
     write("packages/engine/step.ts", 'export type { Item } from "./barrel";');
     write("src/worker/shortcut.ts", 'import "../../packages/books/read";');

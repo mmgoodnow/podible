@@ -95,3 +95,16 @@ test("refining a whole listing requires one consistent gap-free set and preserve
   }
   expect(trial([one,two],"The Amber Grove Part 3").selected).toBeUndefined();
 });
+
+test("a matching book listing cannot authorize a sequel, conflicting credit or incomplete chapter set", () => {
+  const format = "audiobook";
+  const catalog = context({title:"The Amber Grove", author:"J Lane", format, items:["work"]});
+  const title = "The Amber Grove by J Lane [English / M4B]";
+  const choose = (...files:string[]) => replay({catalog, format, releases:[{ title, files }]}).selected;
+  expect(choose("AmberGrove10-19.m4b","AmberGrove00-09.m4b")).toBe("0");
+  for (const files of [
+    ["The Amber Grove Returns.m4b"], ["Other Writer - The Amber Grove.m4b"],
+    ["AmberGroveII_librivox.m4b"], ["AmberGrove10-19.m4b","AmberGrove01-08.m4b"],
+    ["AmberGrove01-10.m4b","AmberGrove10-19.m4b"], ["AmberGrove10-19.m4b","AmberGroveReturns00-09.m4b"],
+  ]) expect(choose(...files), files.join(", ")).toBeUndefined();
+});

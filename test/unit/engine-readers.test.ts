@@ -201,8 +201,10 @@ test("season titles suggest only requested episodes and never prove the contents
   const prospects = (title: string) => listings(listing("p",title)).results[0].prospects.map(p=>p.item);
   for (const title of ["Orchard.S01.1080p","Orchard Season 1 1080p","Orchard.S01E01-E02.1080p"])
     expect(prospects(title)).toEqual(["item-a","item-b"]);
-  for (const title of ["Orchard.S02.1080p","Orchard.S01-S02","Orchard Season 1 Episode 2",
-    "Orchard.S01-02","Orchard S01 E02","Other.S01.1080p","Orchard.S01.sample"])
+  for (const title of ["Orchard Season 1 Episode 2","Orchard S01 E02","Orchard 1x02"])
+    expect(prospects(title)).toEqual(["item-b"]);
+  for (const title of ["Orchard.S02.1080p","Orchard.S01-S02",
+    "Orchard.S01-02","Other.S01.1080p","Orchard.S01.sample"])
     expect(prospects(title)).toEqual([]);
   for (const stage of ["declared","observed"] as const) {
     expect(files(stage,file("Orchard.S01.1080p.mkv")).bundles).toEqual([]);
@@ -278,6 +280,44 @@ test("a pack folder does not assign every episode to every member", () => {
   expect(r.bundles.map(b => b.item)).toEqual(["item-b"]);
   const span = r.bundles[0]!.identification!.labels[0].printed;
   expect(path.slice(span.start, span.end)).toBe("S01E02");
+});
+
+test("an episode number must resolve against the catalog and cite its original digits outside the series name", () => {
+  const scope = catalog("tv");
+  scope.groups = [{ ...scope.groups[0], names: ["Orchard", "Orchard 100 Years", "Café Sample", "The Meadow"] }];
+  scope.numbers = [...scope.numbers, { id:"absolute", group:"work", source, scheme:"series", rows:[
+    {label:"100",subject:"a"}, {label:"2",subject:"b"}, {label:"1",subject:"a"},
+  ] }];
+  const { files, listings } = fixture("tv",scope);
+  for (const title of ["[Group] Orchard - 100 Years - 02v2", "Cafe.Sample.Ep02", "Orchard_#02_[1080p]", "Meadow, The.Ep02"]) {
+    expect(listings(listing("p",title)).results[0].prospects.map(p=>p.item)).toEqual(["item-b"]);
+    const path = "📺/"+title+".mkv";
+    for (const stage of ["declared","observed"] as const) {
+      const rows = files(stage,file(path)).bundles;
+      expect(rows.map(b=>b.item)).toEqual(["item-b"]);
+      const span = rows[0].identification!.labels[0].printed;
+      expect(path.slice(span.start,span.end)).toBe("02");
+    }
+  }
+  for (const title of ["Orchard - 100 Years", "Orchard 1080p", "Orchard 1x01 - 02", "Orchard 02 Preview",
+    "Orchard - 01.5", "Orchard 02.patch.7z", "Another Orchard 1x01", "Barney & Orchard 1x01",
+    "Orchard's Adventures 1x01", "Orchard.S01.mkv", "Orchard.S01E01.proof.jpg", "Orchard Season 1 Episode 3"])
+    expect(listings(listing("p",title)).results[0].prospects,title).toEqual([]);
+});
+
+test("one season directory can qualify an episode number without claiming other files in the pack", () => {
+  const {files} = fixture("tv");
+  for (const path of ["Orchard/Season 1/E02 - Finale.mkv", "Orchard S01/Orchard - 02.mkv",
+      "Orchard/1st Season/02.mp4"]) {
+    const result = files("declared",file(path));
+    expect(result.bundles.map(b=>b.item),path).toEqual(["item-b"]);
+    const printed = result.bundles[0].identification!.labels[0].printed;
+    expect(path.slice(printed.start,printed.end)).toMatch(/(?:1st Season|Season 1|S01)\/.*02$/);
+  }
+  for (const path of ["Orchard/02.mkv","Orchard S01/Another Title - 02.mkv","Orchard S01/02-04.mkv",
+    "Orchard S01/Season 2/E01.mkv","Orchard S01-02/01.mkv", "Orchard S01/1080p.mkv",
+    "Orchard S01/Another Title S01E02.mkv", "Orchard S01/Extras/01.mkv","Orchard S01/Season 1 105 E02.mkv"])
+    expect(files("observed",file(path)).bundles,path).toEqual([]);
 });
 
 test("interpret local numbering in scope and keep competing series numbers unresolved", () => {
