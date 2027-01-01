@@ -2,7 +2,7 @@ import type { Field } from "../engine/values/evidence";
 import type { Registration } from "../engine/values/family";
 import { identityFields, profile, reader, titles, words } from "../engine/values/reading";
 
-import { videoFields, describeVideo } from "./video";
+import { videoFields, describeVideo, videoName } from "./video";
 
 const fields: Field[] = [
   ...identityFields("year", "spoken", "language"), ...videoFields,
@@ -23,12 +23,13 @@ function occurrences(text: string, names: readonly string[]) {
 }
 
 export const movie: Registration = {
-  format: "movie", fields, schema: "1", readerVersion: "movies-5",
+  format: "movie", fields, schema: "1", readerVersion: "movies-6",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("movie", fields, (catalog, source) => {
-    const name = source.text.split(/[\\/]/).pop()!;
+    const member = videoName(source);
+    if (!member) return "extra-or-archive";
+    const {name, inherited} = member;
     if (/(?:^|[ ._-])(?:sample|trailer|preview)(?:[ ._-]|$)/i.test(name)) return "extra-or-archive";
-    if (source.file && !/\.(?:mkv|mp4|m4v|avi|mov|ts)$/i.test(name)) return "extra-or-archive";
     if (/\bS\d{1,3}E\d{1,4}/i.test(name)) return "wrong-identity";
     const candidates = titles(catalog, name);
     if (!candidates.length) return "unknown-title";
@@ -45,6 +46,8 @@ export const movie: Registration = {
     });
     if (!matches.length) return "missing-evidence";
     const year = /(?:^|[ ._(-])((?:19|20)\d\d)(?:[ ._)-]|$)/.exec(name)?.[1];
+    if (inherited && (!year || !matches.some(m=>catalog.subjects.some(s=>s.id===m.subject &&
+        s.properties.some(([k,v])=>k==="year" && v===year))))) return "missing-evidence";
     return describeVideo(catalog, source, matches, year ? [["year", year]] : []);
   }),
 };

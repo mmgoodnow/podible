@@ -177,8 +177,8 @@ test("a pack cannot turn a differently named work or ambiguous member into a com
   const dir = "Orchard GraphicAudio Parts 1-3 of 3/";
   const r = files("observed", file(dir + "Another Book Part 2.m4b", 2), file(dir + "Orchard.m4b", 3));
   expect(r.bundles).toEqual([]);
-  expect(r.conflicts[0]?.indices).toEqual([2]);
-  expect(r.unresolved[0]?.reason).toBe("missing-evidence");
+  expect(r.unresolved.map(f=>f.reason)).toEqual(["unknown-title","missing-evidence"]);
+  expect(r.unresolved[0]?.cites[0]).toMatchObject({span:{text:{in:"path",index:2}}});
   for (const label of ["Part 1.5", "Parts 1 & 3", "Parts 1 and 3"]) {
     const row = listings(listing("bad", "Orchard " + label + " M4B")).results[0];
     expect(row.prospects).toEqual([]);
@@ -532,4 +532,40 @@ test("movie title tokens are not release evidence", () => {
   scope.groups = [{ ...scope.groups[0], names: ["Madame Web"] }];
   const result = fixture("movie", scope).listings(listing("A", "Madame.Web.2024.1080p"));
   expect(result.results[0].prospects[0]!.quality).toEqual([["resolution", "1080p"], ["unlabeled-resolution", "1080p"]]);
+});
+
+test("only a single opaque video can inherit one unambiguous parent identity",()=>{
+  const tv=fixture("tv");
+  const scope=catalog("movie");
+  scope.subjects[0].properties=[["year","2020"]];
+  const movie=fixture("movie",scope);
+  const hash="0123456789abcdef0123456789abcdef.mkv";
+  for(const stage of ["declared","observed"] as const) {
+    expect(tv.files(stage,file("Orchard.S01E02.1080p/"+hash)).bundles.map(b=>b.item)).toEqual(["item-b"]);
+    for(const directory of ["Orchard.S01E01-E02","Orchard.S01","Another.S01E02","Orchard.S01E02.Sample"])
+      expect(tv.files(stage,file(directory+"/"+hash)).bundles,directory).toHaveLength(0);
+    expect(tv.files(stage,file("Orchard.S01E02/"+hash),file("Orchard.S01E02/video.mp4",1)).bundles).toHaveLength(0);
+    expect(movie.files(stage,file("Orchard.2020/feature.mkv")).bundles).toHaveLength(1);
+    for(const path of ["Orchard/feature.mkv","Orchard.2021/feature.mkv","Orchard.2020/Extras/video.mkv",
+        "Orchard.2020/Another.2020.mkv","Orchard.2020.Collection/"+hash])
+      expect(movie.files(stage,file(path)).bundles,path).toHaveLength(0);
+  }
+});
+
+test("book folders keep tracks inside each part and protect conflicting names",()=>{
+  const audio=fixture("audiobook"), text=fixture("ebook");
+  const paths=["Part Two/02","Part One/01","Part One/02","Part Two/01"].map((n,i)=>file("Orchard/"+n+".mp3",i));
+  for(const stage of ["declared","observed"] as const) {
+    const r=audio.files(stage,paths[0],...paths.slice(1));
+    expect(r.bundles.map(b=>b.coverage.kind==="parts" && b.coverage.parts.map(p=>
+      [p.position,p.content.map(m=>m.index)]))).toEqual([[[1,[1,2]]],[[2,[3,0]]]]);
+    expect(audio.files(stage,paths[0],paths[1],paths[2],file("Another/Part Two/01.mp3",3)).bundles).toHaveLength(0);
+    expect(text.files(stage,file("Orchard/book.epub")).bundles).toHaveLength(1);
+    expect(text.files(stage,file("Orchard/Another.epub")).bundles).toHaveLength(0);
+    expect(text.files(stage,file("Orchard/book.epub"),file("Orchard/text.pdf",1)).bundles).toHaveLength(0);
+  }
+  const scope=catalog("audiobook");
+  scope.subjects=[scope.subjects[0]];
+  scope.groups[0].names=["White Company","WhiteCompany"];
+  expect(fixture("audiobook",scope).files("declared",file("WhiteCompanyPart1.m4b")).bundles).toHaveLength(1);
 });

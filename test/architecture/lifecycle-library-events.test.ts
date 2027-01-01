@@ -333,8 +333,7 @@ test("one RSS page records every arrival and acts promptly before a job exists",
     expect(app.count("client-open")).toBe(0);
     expect({ bookings: bookings(), active: active(), accepted: accepted(), searches: app.count("search"),
       adds: app.count("add-request"), lists: app.count("file-list"), notices: app.notices() }).toEqual(prior);
-    // The worker has no optional assistance adapter. This run exercises
-    // the model-off path, with a separate live indexer still outstanding.
+    // Exercise the model-off path with a separate live indexer still outstanding.
     const committed = history();
     const modes = committed.flatMap(({ event }) =>
       event.kind === "receipt" && event.receipt.result.kind === "listings-read"

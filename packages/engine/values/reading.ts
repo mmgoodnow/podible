@@ -3,7 +3,7 @@ import type { Catalog, Citation, Coverage, Description, Field, FileEntry, FileIn
 import type { Reader } from "./family";
 
 // Pure constructors shared by the readers. Only the resulting evidence crosses to the engine.
-export type Source = { text: string; ref: TextRef; terms: Terms; file?: FileEntry; release?: Pick<FileInput, "title" | "listing"> };
+export type Source = { text: string; ref: TextRef; terms: Terms; file?: FileEntry; release?: Pick<FileInput, "title" | "listing" | "files"> };
 export type Match = { subject: string; identification?: Identification };
 type Parts = { positions: Some<number>; total?: number };
 export type Reading = { matches: readonly Match[]; inferred: Terms; part?: Parts; cites?: readonly Citation[] };
@@ -83,7 +83,7 @@ export function reader(format: string, fields: readonly Field[],
     if (typeof finding !== "string" && finding.cites) cites.push(...finding.cites);
     const parsed = typeof finding !== "string" && "issue" in finding ? finding.issue : finding;
     if (typeof parsed === "string") {
-      if (parsed === "ambiguous-number" || parsed === "missing-evidence" || (parsed === "unknown-title" && !source.file)) {
+      if (parsed === "ambiguous-number" || parsed === "missing-evidence" || parsed === "unknown-title") {
         unresolved.push({ reason: parsed, cites, alternatives: [] });
       } else conflicts.push({ reason: parsed, cites });
       return result;
@@ -149,7 +149,7 @@ export function reader(format: string, fields: readonly Field[],
       const conflicts: FileReading["conflicts"][number][] = [];
       const unresolved: FileReading["unresolved"][number][] = [];
       for (const file of input.files) {
-        const row = describe(input.catalog, file, input.key.stage === "observed", { title: input.title, listing: input.listing });
+        const row = describe(input.catalog, file, input.key.stage === "observed", { title: input.title, listing: input.listing, files: input.files });
         const content = [{ index: file.index, role: "primary" }] as const;
         for (const d of row.descriptions) bundles.push({ ...d, coverage: coverage(d, content, row.part, groupKeys) });
         for (const finding of row.conflicts) conflicts.push({ ...finding, indices: [file.index] });

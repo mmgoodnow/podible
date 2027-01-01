@@ -35,13 +35,16 @@ export function benchmark(rows:HistoricalCase[], split:"dev"|"holdout", repeat=3
   if (!group.length || !Number.isInteger(repeat) || repeat<1 || repeat>20) throw Error("Empty split or invalid repetitions");
   const cases = pairs(group);
   const zero = () => ({cases:0,recognized:0,filesRecognized:0,contrasts:0,contrastMatches:0,
-    choseLinked:0,choseContrast:0,withheld:0,inspections:0});
+    choseLinked:0,choseContrast:0,withheld:0,inspections:0,snatchesWithoutDownload:0,aliasCandidates:0});
   const formats:Record<string,ReturnType<typeof zero>>=Object.create(null);
   const total=zero(), durations:number[]=[];
   const outcomes:string[]=[];
   const issues:Record<string,number>={};
   for (let i=0;i<repeat;i++) for (const [index,{input,linked,items}] of cases.entries()) {
-    const run=replay(input);
+    let questions=0;
+    // Simulate a refusal locally so the reducer, including its rejection
+    // budget, decides which snatches would actually need a model request.
+    const run=replay(input,undefined,spellings=>{questions+=spellings.length;return [];});
     durations.push(run.ms);
     const outcome=JSON.stringify([run.selected,run.inspections,run.listings.results.map(r=>r.prospects.map(p=>p.item)),
       [...run.files].map(([key,f])=>[key,f.bundles.map(b=>b.item)])]);
@@ -64,6 +67,8 @@ export function benchmark(rows:HistoricalCase[], split:"dev"|"holdout", repeat=3
       if (input.releases.length>1) counts.contrasts++;
       if (run.listings.results.some(r=>r.listing!==linked && r.prospects.length)) counts.contrastMatches++;
       counts.inspections+=run.inspections;
+      counts.snatchesWithoutDownload+=run.inspections-Number(run.selected!==undefined);
+      counts.aliasCandidates+=questions;
       if (run.selected===linked) counts.choseLinked++;
       else if (run.selected!==undefined) counts.choseContrast++;
       else counts.withheld++;

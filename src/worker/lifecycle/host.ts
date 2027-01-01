@@ -1,3 +1,4 @@
+import { aliasModel } from "./assistance";
 import { preservesCatalogScope, sameGrant, sameImport } from "@podible/engine/demand";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Execution, LifecycleTurn } from "./driver";
@@ -55,6 +56,19 @@ type Incoming = {
 // when a committed delivery can answer the request before the title search.
 async function observe(action: Parameters<typeof execute>[0], session: Session,
   boundary: Parameters<typeof execute>[2], incoming: Incoming): ReturnType<typeof execute> {
+  // A committed feed delivery takes precedence over optional assistance.
+  // A recovered call may already have incurred a charge. Never submit twice.
+  if (action.kind === "assist") {
+    const listener = incoming.watch();
+    const controller = new AbortController();
+    try {
+      if (boundary.restored || incoming.pending().length) controller.abort();
+      else void listener.arrival.then(()=>controller.abort());
+      return await execute(action,session,{...boundary,assistSignal:controller.signal});
+    } finally {
+      listener.close();
+    }
+  }
   if (action.kind !== "search") return execute(action, session, boundary);
   const listener = incoming.watch();
   let attached = true;
@@ -147,7 +161,8 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     const local=media.local?.(), maximumBytes=media.maximumBytes?.();
     initial={catalog,demands:observed,importGrant,active,files,inspections,extents,defects,source,fields,reader:readerVersion,schema,
       ...(local?.length && {local}),
-      policy:{...defaultPolicy(catalog,registration,media.profile),...(maximumBytes!==undefined && {maximumBytes})}};
+      policy:{...defaultPolicy(catalog,registration,media.profile,
+        settings.agents.apiKey.trim() ? aliasModel : undefined),...(maximumBytes!==undefined && {maximumBytes})}};
   }
   const io=providers(settings,initial.source ?? media.format);
   if (!prior) {
@@ -356,7 +371,7 @@ export async function acquisitionSession(id:string,turn:LifecycleTurn, settings:
     async observe(action) {
       if (withdrawn && action.kind!=="reconcile") throw Error("Only registration reconciliation is allowed");
       if (action.kind==="notify") return {result:{kind:"delivered",notice:action.notice}};
-      const boundary={io,online,access,searchOptions:media.searchOptions,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
+      const boundary={io,online,access,agents:settings.agents,searchOptions:media.searchOptions,check:()=>check(action),blocked,readers,minimumFree,searchHold,currentFeed,selected:media.selected,withdrawn:!!withdrawn,restored:prior?.turn===session.turn,
         lostSources:media.lostSources,publish:media.publish,currentLocal:media.currentLocal,maximumBytes:media.maximumBytes,readProperties:media.readProperties};
       return observe(action,session,boundary,{pending,watch,cached});
     },

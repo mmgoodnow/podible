@@ -112,3 +112,41 @@ export function sequenceFiles(files: Some<FileEntry>): ReadonlyMap<number,string
   }
   return names;
 }
+
+// A track number restarts inside each disc or release part. Keep both
+// coordinates until the reader has verified every member of the recording.
+export function directoryTracks(files: Some<FileEntry>) {
+  const audio = files.filter(f => /\.(?:m4[ab]|mp3|mp4)$/i.test(f.path) && !preview(f.path.split(/[\\/]/).pop()!));
+  if (audio.length < 2) return;
+  const tracks = audio.map(f => {
+    const match = /^(.+)[\\/](?:(?:track|chapter)[ ._-]*)?(\d{1,4})\.mp3$/i.exec(f.path);
+    if (!match) return;
+    const folder = match[1];
+    const section = /^(.*)[\\/](part|cd|disc)[ ._-]*(\d{1,3}|[ivx]+|one|two|three|four|five|six|seven|eight|nine|ten)(?: of (\d{1,3}))?$/i.exec(folder);
+    const root = section?.[1] ?? folder;
+    const kind = !section ? "flat" : section[2].toLowerCase()==="part" ? "part" : "disc";
+    const word = section?.[3].toLowerCase() ?? "1";
+    const number = ["one","two","three","four","five","six","seven","eight","nine","ten"].indexOf(word)+1 || partNumber(word);
+    return {root,folder,kind,number,total:section?.[4],track:Number(match[2]),index:f.index};
+  });
+  if (!tracks.every(t=>t!==undefined)) return;
+  tracks.sort((a,b)=>a.number-b.number || a.track-b.track);
+  const first=tracks[0];
+  const order=new Map<number,string>();
+  const sections=new Map<number,number>();
+  for (const [i,t] of tracks.entries()) {
+    const prev=tracks[i-1];
+    if (t.root!==first.root || t.kind!==first.kind || t.total!==first.total || !t.number ||
+        (t.total && Number(t.total)!==tracks.at(-1)!.number) || order.has(t.index)) return "inconsistent-parts" as const;
+    if (!prev || prev.number!==t.number) {
+      if (t.track>1 || t.number!==(prev?.number ?? 0)+1) return "inconsistent-parts" as const;
+    } else if (prev.folder!==t.folder || prev.track+1!==t.track) return "inconsistent-parts" as const;
+    // Preserve explicit outer parts for late discoveries. Discs are local
+    // playback order, just like tracks in a single folder.
+    const position=t.kind==="part" ? t.number : i+1;
+    const count=t.kind==="part" && t.total ? " of "+t.total : "";
+    order.set(t.index,"Part "+position+count+".mp3");
+    if (t.kind==="part") sections.set(t.index,t.number);
+  }
+  return {root:first.root, order, sections};
+}

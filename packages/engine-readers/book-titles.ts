@@ -80,7 +80,7 @@ export function matchBookTitle(text: string, names: readonly string[], authors: 
 // Remove only recognized release information. A tag at one end of the text
 // cannot hide a longer title or an unexpected credit at the other end.
 function titleRemainder(text: string) {
-  const stripped = text.replace(/[\[(][^\]()\[]*(?:\bbook\s*|#)\d+[^\]()\[]*[\])]/gi, " ")
+  const stripped = text.replace(/\[B0[A-Z0-9]{8}\]/gi, " ").replace(/[\[(][^\]()\[]*(?:\bbook\s*|#)\d+[^\]()\[]*[\])]/gi, " ")
     .replace(/[._]/g, " ").replace(partLabel, " ");
   return words(stripped)
     .replace(/\b(?:\d+\s*kb(?:ps)?|librivox|(?:19|20)\d{2}|audio ?book|e ?book|m4[ab]|mp3|mp4|pdf|epub|aac|audible|retail)\b/g, " ")
@@ -106,12 +106,17 @@ export function titleBoundary(before: string, after: string, author: string, rel
   const names = authorNames(author);
   const mark = markedSeries.exec(before);
   if (mark && /\b(?:by|author|narrator)\b/i.test(mark[0])) return false;
-  if (mark && mark.index + mark[0].length === before.length && release && title) {
+  if (release && title) {
     // The release must independently identify this work and author. A
     // numbered part is still parsed from the original, unmodified filename.
     const claim = words(release.split("[", 1)[0]).replace(/ \d+ of \d+ by /, " by ");
-    if (names.some(writer => claim === words(title) + " by " + writer))
-      before = before.slice(0,mark.index);
+    if (names.some(writer => claim === words(title) + " by " + writer)) {
+      if (mark && mark.index + mark[0].length === before.length) before = before.slice(0,mark.index);
+      // A series position is separate from a work only after a delimiter.
+      // "Dune Messiah, Book 2" must never collapse to "Dune".
+      after = after.replace(/^\s*[-–—:]\s*([\p{L}\p{M} '\u2019]{1,72}),\s*book\s+\d{1,3}\b/iu,
+        (label,series:string)=>/\b(?:by|author|sequel|retelling|summary|guide|companion|edition|part)\b/i.test(series)?label:" ");
+    }
   }
   // Accept a delimited series position next to an independent credit.
   const series = /(?:^|\s+[-–—]\s+)\[?[\p{L}\p{M}][\p{L}\p{M} '\u2019,]{0,70}\s+(?:book\s+|#)?\d{1,3}\]?\s+[-–—]\s*$/iu;

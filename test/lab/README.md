@@ -154,11 +154,33 @@ estimate a real tracker's false positive rate.
   including diagnostic reads after the engine stopped. This measures item
   identity only. It does not establish completeness, edition or playability.
 - `choseLinked`, `choseContrast` and `withheld` count the first add decision or
-  the absence of one. `inspections` counts requests for file metadata.
+  the absence of one. Each `inspections` entry is a simulated snatch of a
+  metafile. `snatchesWithoutDownload` counts those left unused at first add
+  or stop. This replay has no actual transfer or tracker accounting.
+- `aliasCandidates` counts spellings the engine would send for confirmation
+  with a configured key. The offline benchmark always supplies an empty answer
+  locally, regardless of credentials. It never sends captured examples.
 - Latency covers the production reducer and registered readers from the request
   through the first add decision or stop. Inputs are in memory. Catalog lookup,
   network, downloads, post-run diagnostic reads and publication are excluded.
   Size and free space are fixed test values. No action reaches a torrent client.
+
+The public reader corpus can supply a complete list of relative paths per
+release. Use it to test disc and part folders, competing members and numbered
+episodes. Historical captures deliberately omit private directory names.
+
+## Assistance during acquisition
+
+A configured agent key enables one confirmation batch per new acquisition,
+after deterministic candidates within the existing snatch budget are exhausted.
+The book reader can ask about a shortened spelling or a small typo, shared by
+all files. The worker sends the catalog title and that spelling to OpenAI.
+It omits paths, tracker details, account information and release URLs.
+The reply can confirm zero or more entries by index. The reader checks the
+original evidence again before download and on inspection. Without a key,
+on refusal or after five seconds at most, ordinary discovery can continue.
+The public experiment below uses a larger comparison catalog. Its accuracy
+and latency cannot predict those of an individual acquisition.
 
 ## Public filename experiment
 

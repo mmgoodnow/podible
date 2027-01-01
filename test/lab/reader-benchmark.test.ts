@@ -108,3 +108,44 @@ test("a matching book listing cannot authorize a sequel, conflicting credit or i
     ["AmberGrove01-10.m4b","AmberGrove10-19.m4b"], ["AmberGrove10-19.m4b","AmberGroveReturns00-09.m4b"],
   ]) expect(choose(...files), files.join(", ")).toBeUndefined();
 });
+
+test("only unresolved shortlisted spellings need one batch after deterministic alternatives",()=>{
+  using network=spyOn(globalThis,"fetch").mockRejectedValue(Error("Unexpected network"));
+  const format="audiobook";
+  const catalog=context({title:"The Amber Tree in the Grove",author:"J Lane",format,items:["work"]});
+  const release=(name:string)=>({title:"The Amber Tree in the Grove by J Lane",files:[name+".m4b"]});
+  const abbreviations=[release("AmberTreeGrove"),release("AmberTreeInGrove")];
+  const input={format,catalog,releases:abbreviations};
+  const before=replay(input);
+  expect([before.selected,before.inspections,before.modelCalls]).toEqual([undefined,2,0]);
+  const withHelp=replay(input,undefined,spellings=>{
+    expect(spellings).toEqual(["AmberTreeGrove","AmberTreeInGrove"]);
+    return [1];
+  });
+  expect([withHelp.selected,withHelp.inspections,withHelp.modelCalls]).toEqual(["1",2,1]);
+  const all=replay(input,undefined,()=>[0,1]);
+  expect(all.selected).toBe("0");
+  const clean=release("The Amber Tree in the Grove");
+  const fallback=replay({...input,releases:[...abbreviations,clean]},undefined,()=>{throw Error("Unneeded call")});
+  expect([fallback.selected,fallback.modelCalls]).toEqual(["2",0]);
+  for (const bad of ["AmberGroveReturns","AmberGrove2","The Amber Tree in the Grove by Another Writer"]) {
+    const run=replay({...input,releases:[release(bad)]},undefined,()=>[0]);
+    expect([run.selected,run.modelCalls]).toEqual([undefined,0]);
+  }
+  expect(network).not.toHaveBeenCalled();
+});
+
+test("even an always-yes model cannot turn a shared word or a franchise into a different book",()=>{
+  const format="audiobook";
+  for (const [title,name] of [
+    ["Dune Messiah","Dune"],["Children of Dune","Dune"],["God Emperor of Dune","Dune"],
+    ["Foundation and Empire","Foundation"],["Second Foundation","Foundation"],
+    ["The Second Jungle Book","JungleBook"],["Pride and Prejudice and Zombies","PrideAndPrejudice"],
+    ["Dracula's Guest","Dracula"],["Frankenstein Unbound","Frankenstein"],["A Clockwork Orange","Clockwork"],
+    ["The Prince and the Pauper","Prince"],["The Lost World","Lost"],
+  ]) {
+    const catalog=context({title,format,items:["work"]});
+    const r=replay({format,catalog,releases:[{title,files:[name+".m4b"]}]},undefined,()=>[0]);
+    expect([r.inspections,r.modelCalls,r.selected],title).toEqual([1,0,undefined]);
+  }
+});

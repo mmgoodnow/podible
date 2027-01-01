@@ -149,9 +149,25 @@ export function contribution(s: Slice, row: ListingReading["results"][number], i
 export function fileReading(s: Slice, release: Id, stage: "declared" | "observed") {
   const files = s.fileLists.find(r => r.key.release === release && r.key.stage === stage);
   if (!files || files.key.catalog !== s.catalog.revision) return;
-  const reading = s.readings.find((r): r is FileReading => "bundles" in r &&
-    r.key.assistance.kind === "off" && inputKey(r.key.input) === inputKey(files.key));
-  return { files, reading };
+  // A confirmation belongs to this exact metafile. Inspection rechecks
+  // the same spans against the actual members and all newly observed facts.
+  const declared = stage === "declared" ? files :
+    s.fileLists.find(r => r.key.release === release && r.key.stage === "declared");
+  const prior = declared?.hints;
+  const policy = s.policy.assistance;
+  const hints = prior && declared && inputKey(prior.input) === inputKey(declared.key) &&
+    files.key.reader === prior.input.reader && files.key.catalog === prior.input.catalog &&
+    policy.mode !== "off" && prior.model.model === policy.model.model &&
+    prior.model.prompt === policy.model.prompt && prior.model.schema === policy.model.schema
+    ? {...prior,input:files.key} : undefined;
+  const reading = s.readings.find((r): r is FileReading => {
+    if (!("bundles" in r) || inputKey(r.key.input) !== inputKey(files.key)) return false;
+    const used = r.key.assistance;
+    return hints ? used.kind === "used" && used.reply === hints.reply &&
+      used.model.model === hints.model.model && used.model.prompt === hints.model.prompt &&
+      used.model.schema === hints.model.schema : used.kind === "off";
+  });
+  return { files, reading, hints };
 }
 
 function sameEdition(s: Evaluation, a: Pick<Version, "edition" | "quality">, b: Pick<Description, "edition" | "quality">) {

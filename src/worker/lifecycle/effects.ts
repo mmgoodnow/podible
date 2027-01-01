@@ -1,3 +1,5 @@
+import type { AppSettings } from "@podible/application/settings-schema";
+import { confirmAliases } from "./assistance";
 import { destinationBusy } from "@podible/engine/activation";
 import { needsConnectivity } from "@podible/engine/observation";
 import { controlTransfer } from "../../media/transfer-controls";
@@ -49,6 +51,8 @@ function assertWritableDownload(directory:string, files:readonly {path:string}[]
 type Conflict = { rejected: { release:string; revision:string; expected:string|null; observed:string } };
 type Observation = { result:Receipt["result"]; facts?:Discovery|Conflict; metainfo?:Uint8Array };
 type Boundary = PeerBoundary & {
+  agents?: AppSettings["agents"];
+  assistSignal?: AbortSignal;
   searchOptions?: Pick<SearchOptions, "ids" | "coordinates" | "requireCoordinates">;
   online?():Promise<boolean>;
   selected?: readonly ReleaseOffer[];
@@ -224,6 +228,11 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
       const retryAt=deferred?.map(row=>row.retryAt).sort()[0];
       return {result:{kind:"discovery",search:{...search,status:"answered",...(retryAt && {retryAt})},batches:[input]},facts};
     }
+    case "assist": {
+      const accepted=await confirmAliases(action,catalog,entries,boundary.agents,boundary.assistSignal);
+      return {result:{kind:"hints",input:action.key,model:action.model,accepted,
+        reply:digest([action.model,action.request,accepted])}};
+    }
     case "read-listings":
     case "read-files": {
       const {registrationFor}=await import("../../runtime/lifecycle-readers");
@@ -260,7 +269,7 @@ export async function execute(action:Action, session:Session, boundary:Boundary)
         }
       }
       return {result:{kind:"files-read",value:reg.reader.readFiles({key:action.key,catalog,listing:source,
-        title:source.title,neighbors,files:some(files)})}};
+        title:source.title,neighbors,files:some(files)},action.hints)}};
     }
     case "get-file-list": {
       const saved=offer(action.release);

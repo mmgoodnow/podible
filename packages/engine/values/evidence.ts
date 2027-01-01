@@ -122,6 +122,7 @@ export type Hint =
   | { kind: "part", position: Span, total?: Span }
   | { kind: "same-edition", left: Span, right: Span }
   | { kind: "property", words: Some<Span>, term: Term }
+export type Alias = Extract<Hint, {kind:"alias"}>
 export type ModelRevision = { model: Id, prompt: Revision, schema: Revision }
 export type Hints<K extends InputKey> = {
   input: K
@@ -190,6 +191,8 @@ export type ListingReading = {
 }
 export type FileReading<K extends FileKey = FileKey> = {
   key: ReadingKey<K>
+  // A single, evidence-bound question. It supplies no coverage.
+  alias?: Alias
   bundles: readonly Bundle[]
   unresolved: readonly Unresolved<Bundle>[]
   conflicts: readonly (Finding & { item?: Id, indices: Some<number> })[]

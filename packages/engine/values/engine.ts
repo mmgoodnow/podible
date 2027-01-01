@@ -1,5 +1,5 @@
 // Proposed decision boundary. A slice is a bounded relational projection, never a stored blob.
-import type { BatchKey, Coverage, End, Field, FileKey, FileReading,
+import type { Alias, Hints, BatchKey, Coverage, End, Field, FileKey, FileReading,
               Id, InputKey, Instant, Item, ItemSet, ListingReading, Member,
               ModelRevision, Profile, ReadingKey, ReleaseRef, Revision, Some, Terms } from "./evidence"
 
@@ -15,7 +15,7 @@ export type BatchIndex = {
   listings: Some<{ id: Id, source: ReleaseRef, bytes?: number }>
 }
 export type FileIndex = {
-  key: FileKey, members: Some<{ index: number, bytes: number }>
+  key: FileKey, hints?: Hints<FileKey>, members: Some<{ index: number, bytes: number }>
 }
 // This describes the decision when a version was staged. Later discoveries
 // change the known extent of a recording without rewriting the playable files.
@@ -249,8 +249,9 @@ export type Action =
   | { kind: "repair-view", target: Id, revision: Revision }
   | { kind: "search", endpoint: Id, query: Id, items: Some<Id> }
   | { kind: "read-listings", key: BatchKey, reply?: Revision }
-  | { kind: "read-files", key: FileKey, reply?: Revision }
-  | { kind: "assist", key: InputKey, model: ModelRevision }
+  | { kind: "read-files", key: FileKey, hints?: Hints<FileKey> }
+  | { kind: "assist", key: InputKey, model: ModelRevision,
+      request?: { owner: Id, entries: Some<{key: FileKey, alias: Alias}> } }
   | { kind: "get-file-list", release: Id, revision: Revision }
   | { kind: "add", release: Id, expected: FileKey, placement: Placement,
       access: { kind: "isolated-writes", peer?: Id } | { kind: "read-only", existing: Some<Binding> } }
@@ -276,7 +277,7 @@ export type Receipt = {
     | { kind: "references", page: Id, matches: readonly { work: Id, listings: readonly Id[] }[] }
     | { kind: "view-repaired", target: Id, revision: Revision }
     | { kind: "discovery", search: Search, batches: readonly BatchIndex[], reading?: ListingReading }
-    | { kind: "hints", input: InputKey, model: ModelRevision, reply: Revision }
+    | { kind: "hints", input: InputKey, model: ModelRevision, reply: Revision, accepted?: readonly number[] }
     | { kind: "listings-read", value: ListingReading }
     | { kind: "files-read", value: FileReading }
     | { kind: "file-list", input: FileIndex }

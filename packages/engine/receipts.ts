@@ -64,13 +64,32 @@ export function receiptChanges(s: Facts, action: Action, result: Receipt["result
         return [{ kind: "record-view", view: { ...view, view: "present" } }];
       break;
     }
-    case "hints":
-      // Keep late assistance as a receipt. It cannot authorize an add or
-      // revise an already verified decision by itself.
-      if (action.kind === "assist" && inputKey(action.key) === inputKey(result.input) &&
-          action.model.model === result.model.model && action.model.prompt === result.model.prompt &&
-          action.model.schema === result.model.schema) return [];
-      break;
+    case "hints": {
+      if (action.kind !== "assist" || inputKey(action.key) !== inputKey(result.input) ||
+          action.model.model !== result.model.model || action.model.prompt !== result.model.prompt ||
+          action.model.schema !== result.model.schema) break;
+      const {request} = action;
+      const policy = s.policy?.assistance;
+      if (!request || !policy || policy.mode === "off" || policy.model.model !== result.model.model ||
+          policy.model.prompt !== result.model.prompt || policy.model.schema !== result.model.schema ||
+          !s.acquisitions.some(a=>a.id===request.owner && a.phase==="open")) return [];
+      const changes: Change[] = [];
+      for (const index of new Set(result.accepted)) {
+        const entry = request.entries[index];
+        if (!Number.isInteger(index) || !entry || entry.key.catalog !== s.catalog?.revision) return [];
+        const files = s.fileLists.find(f=>inputKey(f.key)===inputKey(entry.key));
+        if (!files || files.hints) continue;
+        const attempts = s.attempts.filter(a=>a.acquisition===request.owner && a.release===entry.key.release &&
+          a.phase==="rejected" && a.reason==="conflict" && s.demands.some(d=>d.item===a.item && d.state==="wanted") &&
+          !s.attempts.some(b=>b.item===a.item && b.phase!=="rejected" && b.phase!=="checked"));
+        if (!attempts.length) continue;
+        changes.push({kind:"save-files",input:{...files,hints:{input:entry.key,model:result.model,reply:result.reply,
+          proposals:[{id:result.reply+"/"+index,hint:entry.alias}]}}});
+        for (const {reason,...attempt} of attempts)
+          changes.push({kind:"set-attempt", attempt:{...attempt,phase:"inspecting"}});
+      }
+      return changes;
+    }
     case "discovery":
       if (action.kind === "search" && result.search.endpoint === action.endpoint &&
           result.search.query === action.query)

@@ -513,7 +513,8 @@ export function step(state: Facts, input: Input): Decision {
     const reserved = [...new Set([...items,...released])].sort(compareId);
     acquisition = { id: identity("acquisition", s.catalog.work, input.id), revision: "1", items: nonempty(reserved),
       phase: "open", reason: repair ? "repair" : items.every(id => s.versions.some(v => v.item === id && v.status === "active")) ?
-        "upgrade" : "obtain", remaining: { inspections: s.policy.maxInspections, alternatives: s.policy.maxAttempts, assistance: 0 } };
+        "upgrade" : "obtain", remaining: { inspections: s.policy.maxInspections, alternatives: s.policy.maxAttempts,
+          assistance: policy.assistance.mode === "off" ? 0 : policy.assistance.limit } };
     setAcquisition(acquisition);
   }
   if (repair && acquisition.reason !== "repair") {
@@ -619,7 +620,7 @@ export function step(state: Facts, input: Input): Decision {
     }
     const observed = fileReading(s, release, "observed");
     if (!observed) return finish({ kind: "inspect", release, transfer: t.id, expected: expected.files.key });
-    if (!observed.reading) return finish({ kind: "read-files", key: observed.files.key });
+    if (!observed.reading) return finish({ kind: "read-files", key: observed.files.key, ...(observed.hints && {hints:observed.hints}) });
     const valid = verified(s, receiving.filter(a => a.release === release), eligibleSet);
     for (const a of receiving) {
       if (a.release !== release) continue;
@@ -639,6 +640,8 @@ export function step(state: Facts, input: Input): Decision {
       why(release,"oversize");
       continue;
     }
+    if (declared?.hints && !declared.reading)
+      return finish({kind:"read-files",key:declared.files.key,hints:declared.hints});
     if (!declared?.reading) continue;
     const plan = currentPlan(s, release, eligibleSet);
     if (plan && bindPlan(s, plan, declared.files, declared.reading)) continue;
@@ -794,6 +797,26 @@ export function step(state: Facts, input: Input): Decision {
     return notify(owner);
   }
 
+  // Spend at most one batch on the already snatched, plausible alternatives.
+  // A failed identity check, incomplete coverage or a mere upgrade is no
+  // reason to ask for speculative help. Never delay a usable release.
+  const assistance = policy.assistance;
+  if ((atLimit || (!offer && !search)) && unresolved.length && owner.reason !== "upgrade" &&
+      owner.remaining.assistance > 0 && assistance.mode !== "off" &&
+      !s.intents.some(i=>i.action.kind==="search" || i.action.kind==="assist")) {
+    const releases = new Set(s.attempts.filter(a=>a.acquisition===owner.id && a.phase==="rejected" &&
+      a.reason==="conflict" && unresolved.includes(a.item)).map(a=>a.release));
+    const entries = [...releases].sort(compareId).flatMap(release=>{
+      const d=fileReading(evaluation,release,"declared");
+      return d?.reading?.alias && !d.files.hints && !d.reading.bundles.length && !d.reading.conflicts.length
+        ? [{key:d.files.key,alias:d.reading.alias}] : [];
+    });
+    if (entries.length) {
+      setAcquisition({...owner,revision:input.id,remaining:{...owner.remaining,assistance:owner.remaining.assistance-1}});
+      return finish({kind:"assist",key:entries[0].key,model:assistance.model,
+        request:{owner:owner.id,entries:nonempty(entries)}});
+    }
+  }
   if (atLimit) {
     setAcquisition({ ...owner, phase: "exhausted", revision: input.id });
     why(owner.id, unresolved.every(item=>fixed.has(item)) ? "pin" : "exhausted");
@@ -839,7 +862,7 @@ export function step(state: Facts, input: Input): Decision {
     why(owner.id, "preferred", [release]);
   }
   if (!declared) return finish({ kind: "get-file-list", release, revision: offer.revision });
-  if (!declared.reading) return finish({ kind: "read-files", key: declared.files.key });
+  if (!declared.reading) return finish({ kind: "read-files", key: declared.files.key, ...(declared.hints && {hints:declared.hints}) });
   const placement = admissionFor(s, release, declared.files.members.reduce((n, f) => n + f.bytes, 0));
   if (!placement?.fits) {
     why(release, "capacity");

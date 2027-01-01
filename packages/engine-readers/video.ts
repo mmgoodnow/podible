@@ -87,3 +87,21 @@ export function describeVideo(catalog: Catalog, source: Source, matches: Match[]
   }
   return {matches, inferred:[...extra, ...fields], cites};
 }
+
+const playable = /\.(?:mkv|mp4|m4v|avi|mov|ts)$/i;
+
+// Only an opaque filename can inherit identity. A competing video or a
+// sample directory makes the parent inconclusive. Keep the original offsets.
+export function videoName(source: Source) {
+  const text = source.text;
+  const base = text.split(/[\\/]/).pop()!;
+  const start = text.length - base.length;
+  if (!source.file) return {name:base, offset:start, inherited:false};
+  if (!playable.test(base) || /(?:^|[\\/])(?:extras?|samples?|trailers?|previews?)[\\/]/i.test(text)) return;
+  if (!start || !/^(?:[a-f0-9]{24,64}|movie|video|feature)\.[^.]+$/i.test(base))
+    return {name:base, offset:start, inherited:false};
+  if (!source.release || source.release.files.some(f=>f.index!==source.file!.index && playable.test(f.path))) return;
+  const name = text.slice(0,start-1).split(/[\\/]/).pop()!;
+  if (/(?:^|[ ._-])(?:complete|pack|batch|collection|extras?|sample|trailer|preview)(?:$|[ ._-])/i.test(name)) return;
+  return {name, offset:start-1-name.length, inherited:true};
+}

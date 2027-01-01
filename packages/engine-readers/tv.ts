@@ -4,7 +4,7 @@ import { hasName, identityFields, profile, reader, words, type Match, type Sourc
 
 import { coordinatesIn } from "./episode-coordinates";
 import { episodeNumber } from "./episode-numbers";
-import { videoFields, describeVideo } from "./video";
+import { videoFields, describeVideo, videoName } from "./video";
 
 const fields: Field[] = [
   ...identityFields("spoken", "language"), ...videoFields,
@@ -40,8 +40,9 @@ const seasonPrefix = (season: number) => "S" + String(season).padStart(2, "0") +
 
 function episodes(catalog: Catalog, source: Source) {
   const text = source.text;
-  const basename = text.split(/[\\/]/).pop()!;
-  if (source.file && !mediaFile.test(basename)) return "extra-or-archive";
+  const member = videoName(source);
+  if (!member) return "extra-or-archive";
+  const {name:basename, offset, inherited} = member;
   // A localized season marker can directly follow the series name.
   const searchable = text.replace(/(?<=\p{Script=Han})(?=第[一二三四五六七八九十\d]+季)/gu," ");
   const namesIn = (names: readonly string[]) => names.flatMap(n => {
@@ -57,7 +58,6 @@ function episodes(catalog: Catalog, source: Source) {
   if (/(?:\p{Script=Latin}|&)[\s._]+$/u.test(before) || (titleEnd && /^['’]s\b/i.test(name.slice(titleEnd))))
     return "unknown-title";
   if (/(?:^|[ ._-])(?:sample|trailer|preview)(?:[ ._-]|$)|\.(?:7z|rar|zip|srt|ass|nfo|jpe?g|png)$/i.test(name)) return "extra-or-archive";
-  const offset = text.length - basename.length;
   // A longer title can contain the entire name of an earlier run. Keep
   // independent matches and ties, but do not count the same text twice.
   const named = groups.filter(g=>g.scope==="run").flatMap(group=>
@@ -84,6 +84,13 @@ function episodes(catalog: Catalog, source: Source) {
   const printed = coordinatesIn(name, !overall.length && !scoped.length);
   // A pack can supply the title for "S01E02.mkv", but never relabel a
   // different series named in the member.
+  if (inherited) {
+    const coordinate = printed[0];
+    if (!titleEnd || printed.length !== 1 || coordinate.first !== coordinate.last) return "missing-evidence";
+    const listed = coordinatesIn(source.release!.title, false);
+    if (listed.some(c=>c.season!==coordinate.season || c.first!==coordinate.first || c.last!==coordinate.last))
+      return "contradictory-labels";
+  }
   const unnamed = source.file && titleEnd === undefined;
   const unlabelledPrefix = (end: number) => /^(?:[\s._#-]|\[[^\]]+\])*(?:e(?:p(?:isode)?)?[ ._-]*)?$/i.test(name.slice(0,end));
   if (unnamed && printed.length && !unlabelledPrefix(printed[0].start)) return "unknown-title";
@@ -153,7 +160,7 @@ function episodes(catalog: Catalog, source: Source) {
 }
 
 export const tv: Registration = {
-  format: "tv", fields, schema: "1", readerVersion: "tv-6",
+  format: "tv", fields, schema: "1", readerVersion: "tv-7",
   defaults: { default: profile("resolution", ["1080p", "720p"]) },
   reader: reader("tv", fields, episodes),
 };

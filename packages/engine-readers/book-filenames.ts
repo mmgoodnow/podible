@@ -1,4 +1,6 @@
+import type { Alias, FileInput, FileReading, Span } from "../engine/values/evidence";
 import { words } from "../engine/values/reading";
+import { sequenceFiles } from "./book-parts";
 import { languages } from "./book-titles";
 
 const normalize = (text: string) => words(text.replaceAll("&", " and "));
@@ -72,4 +74,55 @@ export function expandStem(filename: string, names: readonly string[], authors: 
   if (matches.length !== 1) return filename;
   const suffix = filename.slice(raw.trimEnd().length);
   return matches[0] + (/^part/i.test(suffix) ? " " : "") + suffix;
+}
+
+// Also recognize an isolated typo as a question, never an identity.
+function nearSpelling(a:string,b:string) {
+  if (a.length<9 || b.length<9 || Math.abs(a.length-b.length)>1) return false;
+  let i=0;
+  while (i<a.length && a[i]===b[i]) i++;
+  if (i===b.length || i===a.length) return false;
+  if (a.length!==b.length) return a.length>b.length ? a.slice(i+1)===b.slice(i) : a.slice(i)===b.slice(i+1);
+  return a.slice(i+1)===b.slice(i+1) ||
+    (a[i]===b[i+1] && a[i+1]===b[i] && a.slice(i+2)===b.slice(i+2));
+}
+
+// Ask only about one shortened spelling shared by the whole release. The
+// reader retains every part number. No model can supply or rewrite a path.
+export function question(input:FileInput, result:FileReading): Alias | undefined {
+  const [group] = input.catalog.groups;
+  if (!input.listing || input.catalog.groups.length!==1 || group.subjects.length!==1 ||
+      group.ambiguousNames?.length || result.bundles.length || result.conflicts.length ||
+      result.unresolved.length!==input.files.length || result.unresolved.some(r=>r.reason!=="unknown-title")) return;
+  const spans: Span[]=[];
+  const order = input.files.length>1 ? sequenceFiles(input.files) : undefined;
+  if (order==="inconsistent-parts") return;
+  let spelling:string | undefined;
+  for (const file of input.files) {
+    const base=file.path.split(/[\\/]/).pop()!;
+    const name=/^([a-z]{4,72}?)(?:[-_]64kb)?(?:[ -]?part[ -]?\d{1,3})?(?:_librivox)?\.(?:m4[ab]|mp3|epub|pdf)$/i.exec(order?.get(file.index) ?? base)?.[1];
+    if (!name || !base.startsWith(name) || (spelling && name!==spelling)) return;
+    spelling=name;
+    const start=file.path.length-base.length;
+    spans.push({text:{in:"path",index:file.index},start,end:start+name.length});
+  }
+  if (!spelling) return;
+  const alias=words(spelling);
+  const related=group.names.some(title=>{
+    const text=normalize(title);
+    if (/\d|\b(?:ii|iii|iv|vol|volume|part|edition|version|abridged|revised|sequel|prequel|first|second|third|guide|summary|workbook|companion|retelling)\b/.test(text)) return false;
+    const compact=text.replace(/^(?:the|an|a) /,"").replaceAll(" ","");
+    if (nearSpelling(alias,compact)) return true;
+    // A shared word or franchise is never a question. Even a confident
+    // model cannot turn "Dune" into "Dune Messiah" or "Children of Dune".
+    const main=normalize(title.split(/[:;]/,1)[0]);
+    const anchors=main.split(" ").filter(t=>!/^(?:a|an|and|in|on|the|to|of|for|from|with)$/.test(t));
+    const first=anchors[0],last=anchors.at(-1);
+    if (!first || !last || first===last || alias.length<7 || alias.length>=compact.length ||
+        !alias.startsWith(first) || !alias.endsWith(last) || alias.length<first.length+last.length) return false;
+    let position=0;
+    for (const letter of compact) if (letter===alias[position]) position++;
+    return position===alias.length;
+  });
+  return related ? {kind:"alias",group:group.id,words:[spans[0],...spans.slice(1)]} : undefined;
 }

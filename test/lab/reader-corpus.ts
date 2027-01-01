@@ -9,7 +9,7 @@ type Case = {
   // Each expected member is an item, its advertised or declared coverage,
   // and (for audio and movies) performance or cut. [] means do not match.
   // Separate file expectations are allowed when labels differ.
-  examples: Some<[title: string, expected: string[], file?: string, declared?: string[]]>;
+  examples: Some<[title: string, expected: string[], file?: string | Some<string>, declared?: string[]]>;
 };
 const source = { provider: "fixture", revision: "1" };
 function work(format: Format, title: string, properties: Terms = [], identity: Terms = [],
@@ -43,6 +43,13 @@ geass.catalog.numbers = [...geass.catalog.numbers, { id: "r2-local", group: "r2"
 export const corpus: Case[] = [
   // Reconstruction of the wrong-work and missing part cases from the audit.
   { context: work("audiobook", "Dune", [["author","Frank Herbert"]]), examples: [
+    ["Frank Herbert - Dune", ["work"], "Dune - Frank Herbert.m4b"],
+    ["Dune by Frank Herbert", ["work"], "Dune [B012345678].m4b"],
+    ["Dune by Frank Herbert", ["work"], "Dune - Chronicles, Book 1.m4b"],
+    ["Dune by Frank Herbert", ["work"], "Dune Messiah, Book 2.m4b", []],
+    ["Dune by Frank Herbert MP3", ["work"], ["Dune/CD 1/01.mp3","Dune/CD 2/01.mp3"]],
+    ["Dune by Frank Herbert MP3", ["work"], ["Dune/Part 1/01.mp3","Dune/Part 2/01.mp3"], ["work 1/?","work 2/?"]],
+    ["Dune by Frank Herbert MP3", ["work"], ["Dune/CD 1/01.mp3","Dune/CD 3/01.mp3"], []],
     ["Dune by Frank Herbert M4B", ["work"], "Frank Herbert - Dune.m4b"],
     ["Dune Messiah Frank Herbert MP3", [], "Dune Messiah Frank Herbert.mp3"],
     ["Dune Brian Herbert M4B", [], "Dune Brian Herbert.m4b"],
@@ -65,11 +72,13 @@ export const corpus: Case[] = [
     ["George Orwell - 1984 Part 3 of 3", ["work 3/3"], "George Orwell - 1984 Part 3 of 3.m4b"],
   ]},
   { context: work("ebook", "Piranesi", [["author","Susanna Clarke"]]), examples: [
+    ["Piranesi by Susanna Clarke EPUB", ["work"], "Piranesi/book.epub"],
     ["Piranesi Susanna Clarke EPUB", ["work"], "Piranesi Susanna Clarke.epub"],
     ["Piranesi by Susanna Clarke PDF", ["work"], "001.pdf", []],
     ["Piranesi by Another Writer EPUB", [], "Piranesi by Another Writer.epub"],
   ]},
   { context: work("movie", "Justice League", [["year","2017"]]), examples: [
+    ["Justice League 2017 WEB", ["work normal"], "Justice.League.2017.WEB/movie.mkv"],
     ["Justice League 2017 1080p", ["work normal"], "Justice.League.2017.1080p.mkv"],
     ["Zack Snyder's Justice League 2021 1080p", [], "Zack.Snyders.Justice.League.2021.mkv"],
   ]},
@@ -84,6 +93,8 @@ export const corpus: Case[] = [
   ]},
   // docs/one-piece-canary.md records absolute 590 as special S00E39.
   { context: episodes("One Piece", ["S00E39","S21E01"], [["590","S00E39"],["892","S21E01"]]), examples: [
+    ["One Piece S21E01", ["S21E01"], "One.Piece.S21E01/video.mkv"],
+    ["One Piece S21E01", ["S21E01"], "One.Piece.S00E39/video.mkv", []],
     ["One Piece - 590 [1080p]", ["S00E39"], "One Piece - 590.mkv"],
     ["One Piece S21E01 - 590", []],
   ]},

@@ -44,10 +44,12 @@ export function assessReaders() {
       if (!row) throw Error("Reader omitted listing " + title);
       score(format + " listings", title, expected, describe(format, row.prospects));
       if (!path) continue;
+      const [first,...others] = typeof path==="string" ? [path] as const : path;
+      const entry=(path:string,index:number)=>({index,path,bytes:1024,properties:[],tracks:[]});
       const files = reader.readFiles({catalog,listing,title,neighbors:listings.filter(l=>l.id!==listing.id),
         key:{...basis,kind:"files",release:listing.id,stage:"declared"},
-        files:[{index:0,path,bytes:1024,properties:[],tracks:[]}]});
-      score(format + " files", path, declared ?? expected, describe(format, files.bundles));
+        files:[entry(first,0),...others.map((p,i)=>entry(p,i+1))]});
+      score(format + " files", first, declared ?? expected, describe(format, files.bundles));
     }
   }
   return { totals, errors };

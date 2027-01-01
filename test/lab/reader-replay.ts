@@ -1,7 +1,7 @@
 import type { HistoricalCase } from "./capture-reader-cases";
 import { emptySlice, step, apply } from "@podible/engine/step";
 import type { Event, Receipt, Slice } from "@podible/engine/values/engine";
-import type { Catalog, Term, FileEntry, FileReading, Listing, ListingReading, Some } from "@podible/engine/values/evidence";
+import type { Catalog, Term, FileEntry, FileKey, Hints, FileReading, Listing, ListingReading, Some } from "@podible/engine/values/evidence";
 import { registrationFor } from "../../src/runtime/lifecycle-readers";
 import { defaultPolicy } from "../../src/media/lifecycle-policy";
 
@@ -11,6 +11,7 @@ export type Replay = {
   files: Map<string, FileReading>;
   selected?: string;
   inspections: number;
+  modelCalls: number;
   ms: number;
 };
 
@@ -23,11 +24,12 @@ function some<T>(rows: T[]): Some<T> {
 // are deliberately absent. Use the production reducer up to its first add.
 // Every external action is answered from local evidence or stops the replay.
 export function replay({format,catalog,releases}: Input,
-  fileHint?: (raw:FileEntry) => { alias:string; path:string } | undefined): Replay {
+  fileHint?: (raw:FileEntry) => { alias:string; path:string } | undefined,
+  confirm?: (spellings:readonly string[])=>readonly number[]): Replay {
   const {work,revision,items} = catalog;
   const registration = registrationFor(format);
   const {reader,readerVersion,schema,fields} = registration;
-  const policy = defaultPolicy(catalog,registration);
+  const policy = defaultPolicy(catalog,registration,undefined,confirm?{model:"offline",prompt:"1",schema:"1"}:undefined);
   const at = "2026-01-01T00:00:00Z";
   const source = "fixture";
   const basis = {work, catalog:revision, format, reader:readerVersion, schema, revision:"1"};
@@ -49,11 +51,11 @@ export function replay({format,catalog,releases}: Input,
       placement:{client:"local",device:"disk",root:"root",target:"release"+id}})),
   };
   const files = new Map<string,FileReading>();
-  let readings:ListingReading|undefined, inspections=0;
+  let readings:ListingReading|undefined, inspections=0, modelCalls=0;
   const members = (release:string) => some<FileEntry>(releases[Number(release)].files.map((path,index)=>({
     index, path, bytes:1024, properties:[], tracks:[],
   })));
-  const readFiles = (release:string) => {
+  const readFiles = (release:string, hints?:Hints<FileKey>) => {
     const listing = listings[Number(release)];
     // File-stage hints are evaluated after listing selection. Only an
     // observed spelling may be attached to the requested catalog work.
@@ -68,7 +70,7 @@ export function replay({format,catalog,releases}: Input,
     const scope:Catalog = spellings.size ? {...catalog,groups:[
       {...first,names:[...first.names,...spellings]}, ...rest]} : catalog;
     const result = reader.readFiles({catalog:scope,listing,title:listing.title,files:some(paths),
-      neighbors:listings.filter(l=>l!==listing),key:{...basis,kind:"files",stage:"declared",release}});
+      neighbors:listings.filter(l=>l!==listing),key:{...basis,kind:"files",stage:"declared",release}},hints);
     files.set(release,result);
     return result;
   };
@@ -78,7 +80,7 @@ export function replay({format,catalog,releases}: Input,
     // Separately measure file recognition even on candidates skipped during
     // acquisition. Exclude diagnostic work from elapsed acquisition time.
     for (const {id} of listings) if (!files.has(id)) readFiles(id);
-    return { listings:readings, files, selected, inspections, ms };
+    return { listings:readings, files, selected, inspections, modelCalls, ms };
   }
   let event:Event = {kind:"requested", demand:state.demands[0]};
   const start = performance.now();
@@ -105,8 +107,18 @@ export function replay({format,catalog,releases}: Input,
           members:some(members(a.release).map(({index,bytes})=>({index,bytes})))}};
         break;
       case "read-files":
-        result={kind:"files-read",value:readFiles(a.key.release)};
+        result={kind:"files-read",value:readFiles(a.key.release,a.hints)};
         break;
+      case "assist": {
+        if (!confirm || !a.request) throw Error("Unexpected assistance");
+        const spellings=a.request.entries.map(({key,alias})=>{
+          const {text,start,end}=alias.words[0];
+          if (text.in!=="path") throw Error("Expected a file span");
+          return members(key.release)[text.index].path.slice(start,end);
+        });
+        result={kind:"hints",input:a.key,model:a.model,reply:"offline"+(++modelCalls),accepted:confirm(spellings)};
+        break;
+      }
       case "add": return finish(a.release);
       default: throw Error("Unsupported replay action "+a.kind);
     }
