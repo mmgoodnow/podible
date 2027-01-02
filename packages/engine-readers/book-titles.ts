@@ -84,8 +84,8 @@ function titleRemainder(text: string) {
   const stripped = text.replace(/\[B0[A-Z0-9]{8}\]/gi, " ").replace(/[\[(][^\]()\[]*(?:\bbook\s*|#)\d+[^\]()\[]*[\])]/gi, " ")
     .replace(/[._]/g, " ").replace(partLabel, " ");
   return words(stripped)
-    .replace(/\b(?:\d+\s*kb(?:ps)?|librivox|(?:19|20)\d{2}|audio ?book|e ?book|m4[ab]|mp3|mp4|pdf|epub|aac|audible|retail)\b/g, " ")
-    .replace(/\b(?:unabridged|abridged|graphic ?audio|ga|full cast|dramati[sz]ed|complete|\d+ of \d+)\b/g, " ")
+    .replace(/\b(?:\d+\s*kb(?:ps)?|librivox|(?:19|20)\d{2}|audio ?book|e ?book|m4[ab]|mp3|mp4|pdf|epub|azw3?|mobi|djvu|aac|audible|retail)\b/g, " ")
+    .replace(/\b(?:unabridged|abridged|graphic ?audio|ga|full cast(?: production)?|dramati[sz]ed|complete|\d+ of \d+)\b/g, " ")
     .replace(/\b(?:version \d+|updated version|special edition|edition \d+|\d+(?:st|nd|rd|th) edition|revised|expanded|illustrated|annotated|adaptation|retelling|translation|remastered)\b/g, " ")
     .split(" ").filter(word => word && !languages.some(([label]) => word === label)).join(" ");
 }

@@ -40,6 +40,15 @@ function archiveTitle(name: string, release?: string) {
   return main;
 }
 
+// A delimited ISBN-13 is packaging metadata. A bare number, even a
+// thirteen-digit one, can be part of the title or a series position.
+export function ebookLabel(filename:string) {
+  return filename.replace(/[ _-](97[89]\d{10})(?=\.(?:pdf|epub)$)/i,(suffix,isbn:string)=>{
+    const sum = [...isbn].reduce((n,digit,i)=>n+Number(digit)*(i%2 ? 3 : 1),0);
+    return sum%10===0 ? "" : suffix;
+  }).replace(/\s+\(v\d+\.\d+(?:\.\d+)?\)(?=\s*(?:\((?:pdf|epub)\))?\.(?:pdf|epub)$)/i,"");
+}
+
 export function expandStem(filename: string, names: readonly string[], authors: readonly string[], release?: string): string {
   const archive = /_librivox\.(?:m4b|mp3)$/i.test(filename);
   const family = authors.length === 1 ? words(authors[0]).split(" ").at(-1) : undefined;

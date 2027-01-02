@@ -11,6 +11,7 @@ import { withKeyedMutex } from "../keyed-mutex";
 import { settings as settingsStore } from "./accounts";
 import { clearTarget } from "@podible/lifecycle/engine-commit";
 import { awaitingEffect, decide, emptySlice, lastDecision, runEffect } from "@podible/lifecycle/engine-decision";
+import { videoSourceSeal } from "../../media/video-storage";
 import { readViewSource } from "./engine-request";
 import { videoLink, publicationViewRows } from "../../db/lifecycle/video-links";
 import { contentFile, resolveVideoLinks } from "../../media/publication";
@@ -37,10 +38,16 @@ function observe(db: Database, family: "movie" | "tv", mount: RecoveryMount, ent
   const view = observeRecoveryView(mount, [entry]);
   const link = path.join(mount.viewRoot, entry.relativePath);
   const target = selected[0]!.item;
-  // These are the exact objects from the publication receipt. Do not infer
-  // ownership from the managed filename, the file size or the title.
+  // A link observed in place has a narrower receipt than a publication.
+  // Recheck it on every attempt. Never infer a version for upgrades from it.
   const sources = mount.state === "verified" && view.state === "missing" ?
-    selected.map(({ item }) => readViewSource(db, item, { link, object: entry.contentPath })) : [];
+    selected.map(({ item, version }) => {
+      const row = videoLink(db,version,item);
+      if (!row?.sourceSeal) return readViewSource(db,item,{link,object:entry.contentPath});
+      if (row.relativePath!==entry.relativePath || path.join(mount.contentRoot,row.content)!==entry.contentPath ||
+          row.sourceSeal!==videoSourceSeal(mount,row.content,row.sizeBytes)) return "unverified" as const;
+      return {id:row.seal};
+    }) : [];
   const source = sources.length ? recoveryStat(entry.contentPath) : null;
   const revision = fingerprint([selected, mount.evidence, link, entry.contentPath, view.fence,
     sources.map(v => v && v !== "unverified" ? v.id : v), recoveryIdentity(source)]);

@@ -127,7 +127,8 @@ export function directoryTracks(files: Some<FileEntry>, context?: {
     if (!split) return;
     const [,folder,base]=split;
     const bare=/^(?:(?:track|chapter)[ ._-]*)?(\d{1,4})$/i.exec(base);
-    const titled=/^(\d{2,4})\s+[-–—]\s+(.+)$/.exec(base);
+    const bracketed=/^\[(\d{2,4})\]\s+(.+)$/.exec(base);
+    const titled=bracketed ?? /^(\d{2,4})\s+[-–—]\s+(.+)$/.exec(base);
     const nested=/^(.+?)\s+part\s+(\d{1,3})\s+[-–—]\s+(\d{1,4})$/i.exec(base);
     if (!bare && !titled && !nested) return;
     const section = /^(.*)[\\/](part|cd|disc)[ ._-]*(\d{1,3}|[ivx]+|one|two|three|four|five|six|seven|eight|nine|ten)(?: of (\d{1,3}))?$/i.exec(folder);
@@ -140,7 +141,7 @@ export function directoryTracks(files: Some<FileEntry>, context?: {
     if (nested && (kind!=="part" || number!==Number(nested[2]) || !context?.subtitle ||
         context.normalize(nested[1])!==context.subtitle || !context.credited(root))) return;
     return {root,folder,kind,number,total:section?.[4],track:Number(bare?.[1]??titled?.[1]??nested?.[3]),
-      layout:bare?"bare":titled?"titled":"nested",index:f.index};
+      layout:bare?"bare":bracketed?"bracketed":titled?"titled":"nested",index:f.index};
   });
   if (!tracks.every(t=>t!==undefined)) return;
   tracks.sort((a,b)=>a.number-b.number || a.track-b.track);

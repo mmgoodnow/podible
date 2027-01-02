@@ -2,7 +2,7 @@ import type { Alias, ListingReading, Citation, FileInput, Field, Term, Terms, Fi
 import type { Registration } from "../engine/values/family";
 import { hasName, identityFields, profile, reader, titles, words } from "../engine/values/reading";
 import { authorNames, descriptiveSubtitle, languages, matchBookTitle, qualification, qualifiedTail, titleBoundary } from "./book-titles";
-import { expandStem, question } from "./book-filenames";
+import { ebookLabel, expandStem, question } from "./book-filenames";
 import { directoryTracks, parts, preview, sequenceFiles } from "./book-parts";
 
 // Work names can contain words like "English" or "Abridged". Only the
@@ -80,12 +80,17 @@ function pageLayout(text:string, terms:Terms) {
 }
 
 function books(format: "audiobook" | "ebook", containers: [string, ...string[]]): Registration {
+  // A listing can advertise more formats than the publisher can open.
+  // Keep that evidence for the profile. Never admit such a file for playback.
+  const labels = format==="ebook" ? [...containers,"azw3","azw","mobi","djvu"] : containers;
+  const preference = profile("container", containers.slice(0, 2));
+  if (format==="ebook") preference.require = [containers.map(value=>["container",value])];
   const fields: Field[] = [
     ...identityFields("author", "spoken", "translator", "adapter", "translation", "adaptation", "variant"),
     ...(format === "ebook" ? identityFields("layoutFormat") : []),
     ...identityFields("language", "edition", ...(format === "audiobook" ? ["narrator", "performance", "abridgement"] : []))
       .map(field => ({ ...field, use: ["identity", "join"] as const })),
-    { key: "container", values: [ [containers[0]], ...containers.slice(1).map(v => [v] as const) ],
+    { key: "container", values: [ [containers[0]], ...labels.slice(1).map(v => [v] as const) ],
       evidence: "either", use: ["quality", "join"] },
   ];
   const interpret = (sequence?: ReturnType<typeof sequenceFiles>, root?: string, qualifier?: Alias) => reader(format, fields, (catalog, source) => {
@@ -102,10 +107,7 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     const chapter = source.file && sequence?.get(source.file.index);
     const filename = source.file ? expandStem(chapter ?? basename, spellings, writers, source.release?.title) : basename;
     if (preview(filename)) return "extra-or-archive";
-    // Packaging revisions are meaningful only as a trailing ebook tag.
-    // Leave the original path, title numbers and edition evidence intact.
-    const label = format==="ebook" && source.file ?
-      filename.replace(/\s+\(v\d+\.\d+(?:\.\d+)?\)(?=\s*(?:\((?:pdf|epub)\))?\.(?:pdf|epub)$)/i,"") : filename;
+    const label = format==="ebook" && source.file ? ebookLabel(filename) : filename;
     const title = matchBookTitle(label, names, writers);
     const part = format === "audiobook" ? parts(title ? title.before + " " + title.after : filename) : undefined;
     if (typeof part === "string") return part;
@@ -123,13 +125,16 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
       .flatMap(s => s.properties.filter(([key]) => key === "author"));
     if (authors.length && !authors.some(([, name]) => titleBoundary(context.before, qualifiedTail(context.after,source.text.length,qualifier), name, source.release?.title, context.name)))
       return "missing-evidence";
-    const advertised = containers.filter(ext => hasName(filename, ext));
+    const advertised = source.file ? [] : labels.filter(ext => hasName(context.before+" "+context.after, ext));
     const container = source.file ? filename.split(".").pop()!.toLowerCase()
       : advertised.length === 1 ? advertised[0] : undefined;
-    if (container && !containers.includes(container)) return "wrong-identity";
+    if (source.file && container && !containers.includes(container)) return "wrong-identity";
     if (source.terms.some(([key, value]) => fields.some(f => f.key === key && f.use.includes("identity")) &&
         /^(?:unknown|unspecified|n a|tbd)$/.test(words(value)))) return "missing-evidence";
-    const inferred: Term[] = container ? [["container", container]] : [];
+    // A mixed listing describes alternatives, not a promise that the
+    // selected file will be in every advertised container.
+    const inferred: Term[] = container ? [["container", container]] :
+      advertised.some(value=>containers.includes(value)) ? [] : advertised.map(value=>["container",value]);
     if (format === "ebook" && container && pageLayout(source.text,source.terms))
       inferred.push(["layoutFormat",container]);
     const text = part || generic ? source.text : filename;
@@ -189,7 +194,7 @@ function books(format: "audiobook" | "ebook", containers: [string, ...string[]])
     })};
   }
   return {
-    format, fields, schema: "1", readerVersion: "books-9", defaults: { default: profile("container", containers.slice(0, 2)) },
+    format, fields, schema: "1", readerVersion: "books-10", defaults: { default: preference },
     ...(format === "audiobook" && { playback: "gap-free", source: "audio" }),
     reader: {
       readListings(input,hints) {

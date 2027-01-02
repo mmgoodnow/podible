@@ -27,8 +27,14 @@ test("A library-owned ebook starts from RSS without a personal request", async (
   expect(app.active()).toEqual([]);
   expect(app.sql("SELECT id FROM lifecycle_acquisitions")).toEqual([]);
   const copy: Offering = { title: "Low Tide Reed EPUB", media: "ebook",
-    path: "Low Tide Reed.epub", file: "book.epub", visible: false };
-  await app.present([copy]);
+    path: "Low Tide by Reed_9780306406157.epub", file: "book.epub", visible: false };
+  const other = { ...copy, title: "Low Tide by Reed [ENG / AZW3]", path: "Low Tide.azw3" };
+  await app.present([other,copy]);
+  await presentFeed(f.root, "ebook", [other]);
+  await app.rpc("indexerFeeds.sync", {});
+  await app.run();
+  expect(app.count("file-list")).toBe(0);
+  expect(app.sql("SELECT id FROM lifecycle_acquisitions")).toEqual([]);
   await presentFeed(f.root, "ebook", [copy]);
   await app.rpc("indexerFeeds.sync", {});
   await app.run();

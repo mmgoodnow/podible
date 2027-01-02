@@ -1,6 +1,6 @@
 import type { SettingsStore } from "../db/settings-store";
 import { isVideoExtension } from "@podible/video/containers";
-import { readMountPin, recoveryContained, recoveryDirectory, recoveryIdentity, recoveryStat, type MountRead, type RecoveryMount } from "./recovery-filesystem";
+import { readMountPin, recoveryContained, recoveryDigest, recoveryDirectory, recoveryIdentity, recoveryStat, type MountRead, type RecoveryMount } from "./recovery-filesystem";
 import { managedId, managedPath } from "./storage-paths";
 import { observeManagedObject } from "./recovery-filesystem";
 import { promises as fs } from "node:fs";
@@ -42,6 +42,17 @@ export async function prepareVideoStorage(
     repo.setJsonState(key(contentRoot), id);
   }
   await assertVideoStorage(repo, contentRoot);
+}
+
+// An already published link may predate recorded inspections. Pin the
+// observed object on its verified volume, independent of the link inode.
+export function videoSourceSeal(mount: RecoveryMount, content: string, sizeBytes: number) {
+  if (mount.state!=="verified" || !mount.contentId || !Number.isSafeInteger(sizeBytes) || sizeBytes<=0) return;
+  const object = recoveryContained(mount.contentRoot,content);
+  if (!recoveryDirectory(path.dirname(object))) return;
+  const stat = recoveryStat(object);
+  if (!stat?.isFile() || stat.size!==BigInt(sizeBytes)) return;
+  return recoveryDigest([mount.contentId,object,recoveryIdentity(stat)]);
 }
 
 export function observeVideoFile(mount: RecoveryMount, file: { id: string; relativePath: string; sizeBytes: number }) {

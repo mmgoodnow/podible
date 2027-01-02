@@ -157,7 +157,7 @@ function convert(db: Database) {
 
 export function upgradeOperations(db: Database) {
   const previous = () => !!typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'`)
-    && typedGet(db, sql<{revision:number}>`SELECT revision FROM lifecycle_installation WHERE revision IN (61,62,63,64,65,66,67)`);
+    && typedGet(db, sql<{revision:number}>`SELECT revision FROM lifecycle_installation WHERE revision IN (61,62,63,64,65,66,67,68)`);
   if (!previous()) return;
   if (db.inTransaction) throw Error("Operation upgrade requires its own transaction");
   db.exec("PRAGMA foreign_keys=OFF");
@@ -172,7 +172,8 @@ export function upgradeOperations(db: Database) {
       if (prior.revision<64) db.exec(videoLinkSchema);
       if (prior.revision<65) installDecisionFacts(db);
       if (prior.revision<67) installEngineWork(db,prior.revision);
-      retireEngineHistory(db);
+      if (prior.revision<68) retireEngineHistory(db);
+      if (prior.revision>=64) db.exec("ALTER TABLE video_playback_links ADD COLUMN source_seal TEXT");
       typedRun(db,sql`UPDATE lifecycle_installation SET revision=${revision}`);
       requireCurrentInstallation(db);
       if (typedGet(db,sql`PRAGMA foreign_key_check`)) throw Error("Invalid reference after operation upgrade");

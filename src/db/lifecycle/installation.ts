@@ -9,7 +9,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./reservations";
 
-export const revision = 68;
+export const revision = 69;
 export const decisionFactsSchema = defectFactsSchema + sharedPublicationSchema;
 
 // Assign the Plex destination before the first external write. The same
@@ -17,7 +17,7 @@ export const decisionFactsSchema = defectFactsSchema + sharedPublicationSchema;
 export const videoLinkSchema = `
   CREATE TABLE IF NOT EXISTS video_playback_links(
     version_id TEXT NOT NULL, item_id TEXT NOT NULL, file_id TEXT NOT NULL,
-    relative_path TEXT NOT NULL, seal TEXT NOT NULL,
+    relative_path TEXT NOT NULL, seal TEXT NOT NULL, source_seal TEXT,
     PRIMARY KEY(version_id,item_id,file_id),
     FOREIGN KEY(version_id,item_id,file_id) REFERENCES lifecycle_version_files ON DELETE CASCADE
   ) STRICT;
@@ -62,6 +62,8 @@ export function requireCurrentInstallation(db: Database, expected = revision) {
   if (expected >= 65) required.push("lifecycle_reported_defects","lifecycle_shared_publications");
   if (expected >= 66) required.push("lifecycle_engine_work","lifecycle_engine_wakes");
   if (expected >= 67) required.push("lifecycle_engine_checkpoints","lifecycle_engine_facts","lifecycle_engine_descriptors","lifecycle_engine_seen");
+  if (expected >= 69 && !typedGet(db,sql`SELECT 1 FROM pragma_table_info('video_playback_links') WHERE name='source_seal'`))
+    throw Error("Incomplete playback link storage");
   if (expected >= 68) {
     required.push("lifecycle_engine_pending","lifecycle_engine_targets","lifecycle_engine_receipts","lifecycle_engine_clock");
     if (tables.has("lifecycle_engine_events") ||

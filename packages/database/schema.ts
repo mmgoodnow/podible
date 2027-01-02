@@ -1057,5 +1057,6 @@ export interface DB {
     "file_id": string;
     "relative_path": string;
     "seal": string;
+    "source_seal": string | null;
   };
 }

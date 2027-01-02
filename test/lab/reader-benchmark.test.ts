@@ -97,6 +97,39 @@ test("refining a whole listing requires one consistent gap-free set and preserve
   expect(trial([one,two],"The Amber Grove Part 3").selected).toBeUndefined();
 });
 
+test("ebook profile skips named unsupported formats before a snatch and checks ISBN suffixes",()=>{
+  const format="ebook";
+  const catalog=context({title:"The Amber Grove",author:"J Lane",format,items:["work"]});
+  const trial=(label:string,file="The Amber Grove by J Lane_9780306406157.epub")=>
+    replay({catalog,format,releases:[{title:"The Amber Grove by J Lane "+label,files:[file]}]});
+  for (const label of ["[ENG / AZW3]","[AZW3 / MOBI]","MOBI",".azw","[DJVU]"]) {
+    const result=trial(label);
+    expect([result.inspections,result.selected],label).toEqual([0,undefined]);
+  }
+  for (const label of ["[ENG / EPUB]","[AZW3 / EPUB]",""]) {
+    const result=trial(label);
+    expect([result.inspections,result.selected],label).toEqual([1,"0"]);
+  }
+  for (const file of ["The Amber Grove by J Lane_9780306406158.epub","The Amber Grove 2_9780306406157.pdf",
+    "The Amber Grove by Another Writer_9780306406157.epub","The Amber Grove.azw3"])
+    expect(trial("",file).selected,file).toBeUndefined();
+});
+
+test("full cast production and bracketed audiobook tracks keep the work and writing credit",()=>{
+  const format="audiobook";
+  const catalog=context({title:"The Amber Grove",author:"J Lane",format,items:["work"]});
+  const title="The Amber Grove by J Lane [ENG / MP3]";
+  const select=(files:string[],label=title)=>replay({catalog,format,releases:[{title:label,files}]}).selected;
+  const tracks=(...names:string[])=>names.map(name=>"J Lane - The Amber Grove (Unabridged)/"+name+".mp3");
+  expect(select(["The Amber Grove Full Cast Production.m4b"],"The Amber Grove by J Lane [ENG / M4B]")).toBe("0");
+  expect(select(["The Amber Grove Returns Full Cast Production.m4b"])).toBeUndefined();
+  const good=tracks("[02] Audible Outro","[00] Audible Intro","[01] Chapter One");
+  expect(select([...good,"folder.jpg"])).toBe("0");
+  expect(select(good.map(path=>path.replace("J Lane","Other Author")))).toBeUndefined();
+  for (const invalid of ["[01] Duplicate","[03] Gap","02 - Other","[02] Book Two"])
+    expect(select(tracks("[00] Intro","[01] Chapter One",invalid)),invalid).toBeUndefined();
+});
+
 test("a matching book listing cannot authorize a sequel, conflicting credit or incomplete chapter set", () => {
   const format = "audiobook";
   const catalog = context({title:"The Amber Grove", author:"J Lane", format, items:["work"]});

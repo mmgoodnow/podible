@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test";
-import { readFile, readlink, realpath, unlink, writeFile } from "node:fs/promises";
+import { readFile, readlink, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixture } from "../fixtures/pressure";
 import { calls } from "./lifecycle-client";
+import { assignVideoLink, videoLink } from "../../src/db/lifecycle/video-links";
+import { observeRecoveryMount } from "../../src/media/recovery-filesystem";
+import { videoSourceSeal } from "../../src/media/video-storage";
+import { settings } from "../../src/runtime/persistence/accounts";
 import { scenario } from "./lifecycle-library";
 
 test("local view repair stops at the shared effect boundary before creating the link and resumes without a download", async () => {
@@ -55,4 +59,43 @@ test("local view repair stops at the shared effect boundary before creating the 
   expect(receipts()).toEqual([grants()[0]]);
   expect(snapshot()).toEqual(before);
   await app.save({ content, grants: grants(), receipts: receipts() });
+}, 45_000);
+
+test("a link witnessed in place can be restored without a download history but never from substitute bytes", async () => {
+  await using f = await fixture();
+  const app = await scenario(f, "observed-view-repair");
+  const title = "A Fixture Film 2024 1080p WEB";
+  await app.present([{ media: "movie", title, path: title + ".mkv", file: "video.mkv" }]);
+  await app.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
+  await app.run();
+  const mount = observeRecoveryMount(settings(f.db),f.settings.movies.managedRoot,"movies");
+  const binding = f.db.query<{item:string;version:string;file:string;relativePath:string},[]>(
+    "SELECT item_id item,version_id version,file_id file,relative_path relativePath FROM video_playback_links").get()!;
+  const row = videoLink(f.db,binding.version,binding.item)!;
+  const link = join(mount.viewRoot,row.relativePath);
+  const content = join(mount.contentRoot,row.content);
+  expect(await realpath(link)).toBe(content);
+  const source = videoSourceSeal(mount,row.content,row.sizeBytes);
+  expect(source).toBeTruthy();
+  f.db.transaction(()=>{
+    f.db.exec("DELETE FROM video_playback_links; DELETE FROM lifecycle_playback_records; UPDATE lifecycle_publications SET publisher_id=NULL");
+    assignVideoLink(f.db,binding,source);
+  }).immediate();
+  const reconcile = async () => {
+    f.repo.jobs.schedule({type:"movie_reconcile",maxAttempts:2});
+    await app.run("no-client");
+  };
+  const adds = app.count("add-request");
+  await unlink(link);
+  await reconcile();
+  expect(await realpath(link)).toBe(content);
+  await unlink(link);
+  await rename(content,content+".original");
+  await writeFile(content,Buffer.alloc(row.sizeBytes),{flag:"wx"});
+  await reconcile();
+  expect(await readlink(link).catch(e=>e.code)).toBe("ENOENT");
+  expect(app.count("add-request")).toBe(adds);
+  expect(app.sql("SELECT * FROM lifecycle_playback_records")).toEqual([]);
+  f.db.exec("UPDATE video_playback_links SET source_seal=NULL");
+  expect(()=>videoLink(f.db,row.version,row.item)).toThrow("Incomplete playback link assignment");
 }, 45_000);

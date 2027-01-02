@@ -6,19 +6,25 @@ import { checkSharedLinks } from "./publication-reads";
 
 type Binding = {version:string; item:string; file:string; relativePath:string};
 type Evidence=ReturnType<typeof playbackEvidence>;
-type Assigned = Binding & {seal:string; content:string; sizeBytes:number} & Evidence;
-const evidence=sql`r.publisher_id AS writer,r.version AS recording,r.publication AS receipt,r.seal AS receiptSeal`;
+type Assigned = Binding & {seal:string; sourceSeal:string|null; content:string; sizeBytes:number} & Evidence;
+const evidence=sql`l.source_seal AS sourceSeal,r.publisher_id AS writer,r.version AS recording,r.publication AS receipt,r.seal AS receiptSeal`;
 
-function signature(row:Binding,proof?:Evidence) {
+function signature(row:Binding,proof?:Evidence,sourceSeal?:string|null) {
   const {version,item,file,relativePath}=row;
   if (!relativePath || relativePath.includes("\\") || relativePath.includes("\0") ||
       relativePath.split("/").some(p=>!p || p==="." || p===".." || p.startsWith(".podible")))
     throw Error("Invalid playback link assignment");
+  // An observed source can authorize restoring this exact link. It never
+  // supplies a reading or grants permission to replace a version.
+  if (sourceSeal!=null) {
+    if (!sourceSeal || proof?.receipt) throw Error("Conflicting playback evidence");
+    return fingerprint([version,item,file,relativePath,"observed",sourceSeal]);
+  }
   return fingerprint([version,item,file,relativePath,proof?.writer,proof?.recording,proof?.receipt,proof?.receiptSeal]);
 }
 
 function checked<T extends Assigned>(row:T) {
-  if (!row.content || row.seal!==signature(row,row)) throw Error("Incomplete playback link assignment");
+  if (!row.content || row.seal!==signature(row,row,row.sourceSeal)) throw Error("Incomplete playback link assignment");
   return row;
 }
 
@@ -35,17 +41,17 @@ export function videoLink(db:Database,version:string,item:string,file?:string) {
 
 // Retries can observe the original assignment, never rename it. Only
 // siblings in the same target using the same version and file may share it.
-export function assignVideoLink(db:Database,binding:Binding) {
+export function assignVideoLink(db:Database,binding:Binding,sourceSeal?:string) {
   if (!db.inTransaction) throw Error("Unfenced playback link assignment");
   const {version,item,file,relativePath}=binding;
-  const seal=signature(binding);
+  const seal=signature(binding,undefined,sourceSeal);
   const scope=item.split(":").slice(0,2).join(":");
   if (typedGet(db,sql`SELECT 1 FROM video_playback_links
       WHERE relative_path=${relativePath} AND (version_id<>${version} OR file_id<>${file}
         OR (item_id<>${scope} AND item_id NOT GLOB ${scope+":*"})) LIMIT 1`))
     throw Error("Conflicting playback link assignment");
-  typedRun(db,sql`INSERT INTO video_playback_links(version_id,item_id,file_id,relative_path,seal)
-    VALUES (${version},${item},${file},${relativePath},${seal}) ON CONFLICT DO NOTHING`);
+  typedRun(db,sql`INSERT INTO video_playback_links(version_id,item_id,file_id,relative_path,seal,source_seal)
+    VALUES (${version},${item},${file},${relativePath},${seal},${sourceSeal ?? null}) ON CONFLICT DO NOTHING`);
   const assigned=videoLink(db,version,item,file);
   if (!assigned || assigned.seal!==seal) throw Error("Changed playback link assignment");
   return assigned;
@@ -54,7 +60,7 @@ export function assignVideoLink(db:Database,binding:Binding) {
 // The activation and its receipt commit in one transaction. Subsequent
 // lookups can validate the exact receipt in the same query as the link.
 export function bindPlayback(db:Database,binding:Binding,proof:Evidence) {
-  if (!db.inTransaction || !typedRun(db,sql`UPDATE video_playback_links SET seal=${signature(binding,proof)}
+  if (!db.inTransaction || !typedRun(db,sql`UPDATE video_playback_links SET source_seal=NULL,seal=${signature(binding,proof)}
     WHERE version_id=${binding.version} AND item_id=${binding.item} AND file_id=${binding.file}
       AND relative_path=${binding.relativePath}`).changes) throw Error("Lost video link assignment");
 }

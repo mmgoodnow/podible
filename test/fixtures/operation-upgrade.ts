@@ -107,6 +107,7 @@ export function previousDatabase(db: Database, path: string, from: 62|63|64|65|6
   if (from<66) old.exec("DROP TABLE lifecycle_engine_wakes; DROP TABLE lifecycle_engine_work");
   if (from<65) old.exec("DROP TABLE lifecycle_reported_defects; DROP TABLE lifecycle_shared_publications");
   if (from<64) old.exec("DROP TABLE video_playback_links");
+  else old.exec("ALTER TABLE video_playback_links DROP COLUMN source_seal");
   if (from===62) old.exec(`DROP TABLE lifecycle_playback_records;
     DROP TABLE lifecycle_source_observations;
     DROP TABLE lifecycle_publish_grants`);

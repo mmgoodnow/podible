@@ -15,6 +15,15 @@ function queued(db: Database, id: number, kind = "tv_sync", status = "ready", st
     VALUES (?,?,?,?,?,123456,1000,?)`,[run,kind,stage,JSON.stringify({v:1,jobId:id,generation:0}),status,status==="running" ? "hold" : null]);
 }
 
+test("a current-state database gains link source verification without replaying retired history",()=>{
+  using db=openDatabase(":memory:");
+  db.exec("ALTER TABLE video_playback_links DROP COLUMN source_seal; UPDATE lifecycle_installation SET revision=68");
+  initializeApplication(db);
+  initializeApplication(db);
+  expect(db.query("SELECT source_seal FROM video_playback_links").all()).toEqual([]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 test("operation upgrade keeps receipts, retry checkpoints and scheduled work across restart", () => {
   using db = previous();
   queued(db,1,"chapter_analysis","failed","transcribe");
