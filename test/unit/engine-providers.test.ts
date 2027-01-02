@@ -61,7 +61,7 @@ test("the search adapter preserves every offer and distinguishes unavailable sou
     expect(offers.map(o => o.title)).toEqual(["Orchard MP3", "An obscure volume", "Orchard M4B"]);
     expect(search.mock.calls[0]?.[2]).toBe("audio");
     search.mockResolvedValue({ results: [], failures: [] });
-    expect(await provider.search("Nothing")).toEqual({offers:[],deferred:[]});
+    expect(await provider.search("Nothing")).toEqual({offers:[],deferred:[],matchedQueries:new Map()});
   } finally {
     search.mockRestore();
   }

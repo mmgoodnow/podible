@@ -295,8 +295,9 @@
     "id": "S02",
     "title": "Recognize repeat offers",
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected. For a newly received wanted episode, begin checks promptly and dispatch the download as soon as eligible. Never wait for a batching timer, further releases, another poll or optional model assistance.",
-    "remaining": "Exercise concurrent optional enrichment through the running worker, repeat discovery across local files and rescans, and verify latency under sustained load.",
+    "remaining": "",
     "checks": [
+      "acceptance/discovery-load.test.ts#a continuing RSS stream interrupts pending assistance and starts each clear release promptly",
       "integration/catalog-discovery.test.ts#RSS routes a run alias to its exact catalog members without another search",
       "integration/indexer-feeds.test.ts#RSS delivery rolls back the acquisition and decision together and retries the saved page once",
       "integration/indexer-feeds.test.ts#replaying a promoted RSS upgrade preserves playback and never downloads or promotes it twice",

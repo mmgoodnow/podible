@@ -33,6 +33,8 @@ export function pendingFeedOwners(db: Database, owners: string[]) {
   return new Set(rows.map(row => row.id));
 }
 
+// Searches and optional assistance can yield to committed feed deliveries.
+// Keep other in-flight effects exclusive, including when no action is recorded.
 export function openOwners(db: Database, items: readonly string[], sourceJobId: number) {
   return typedAll(db, sql<Recipient>`
       SELECT m.item_id AS item, a.id AS owner,
@@ -40,7 +42,7 @@ export function openOwners(db: Database, items: readonly string[], sourceJobId: 
           AND d.acquisition_id=a.id) AS delivered,
         (a.status='open' AND o.status IN ('running','ready','waiting')
           AND (o.status='running' OR last.turn IS NOT NULL)
-          AND last.action_kind IS NOT 'search'
+          AND last.action_kind IS NOT 'search' AND last.action_kind IS NOT 'assist'
           AND NOT EXISTS(SELECT 1 FROM lifecycle_engine_wakes w WHERE w.acquisition_id=a.id
             AND o.status IN ('waiting','ready') AND o.state_json->>'$.turn'=last.turn
             AND w.why=o.state_json->>'$.wake' AND w.why IN ('retry','transfer-poll'))) AS busy

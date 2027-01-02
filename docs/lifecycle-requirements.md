@@ -18,8 +18,8 @@ class or a claim that it passes. Apply it to every supported family where
 the situation can arise. Exceptions need a product reason, not a precedent.
 The 51 outcomes reproduce the [reviewed requirements](../scripts/history/requirements.json).
 The [engine contract](engine-contract/README.md) explains F02's automatic
-audiobook extensions and S02's prompt episode downloads. Both still need
-the [production-path evidence](engine-acceptance.md) for those changes.
+audiobook extensions and S02's prompt episode downloads. The checks above
+exercise both through the [shared worker](engine-acceptance.md).
 
 ## Who wants what?
 

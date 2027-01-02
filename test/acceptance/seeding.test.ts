@@ -72,6 +72,7 @@ test("saved search, RSS and rescan share one live add in either order", async ()
       expect(await app.rpc("crossSeed.backfillStatus",input)).toMatchObject({status:"completed",queued:0,scanned:1});
     };
     for(const ingest of reverse?[scan,sync]:[sync,scan]) await ingest();
+    await scan();
     expect(app.count("seed-start")).toBe(0);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()[0]!.outcome).toBeUndefined();
